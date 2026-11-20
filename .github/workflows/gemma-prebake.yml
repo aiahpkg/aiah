@@ -1,0 +1,150 @@
+name: Prebake Gemma cache
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  prebake:
+    if: >-
+      github.event.repository.private == true &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ vars.AIAH_GEMMA_RUNNER || 'aiah-gemma-linux-x64' }}
+    permissions:
+      contents: write
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Reclaim disposable runner space
+        if: runner.environment == 'github-hosted' || vars.AIAH_PREBAKE_EPHEMERAL == 'true'
+        env:
+          AIAH_PREBAKE_MIN_FREE_GIB: '22'
+        run: scripts/repo/prebake/reclaim-linux.sh --disposable-runner
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Check runner and configuration
+        env:
+          AIAH_GEMMA_BASE_IMAGE: ${{ vars.AIAH_GEMMA_BASE_IMAGE }}
+        run: |
+          if [[ "$RUNNER_OS:$RUNNER_ARCH" != 'Linux:X64' ]]; then
+            echo 'Choose a Linux x64 runner for Gemma.' >&2
+            exit 1
+          fi
+          if (( EUID == 0 )); then
+            echo 'Run the Gemma workflow as a non-root user with Docker access.' >&2
+            exit 1
+          fi
+          if [[ ! "$AIAH_GEMMA_BASE_IMAGE" =~ ^[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}$ ]]; then
+            echo 'Set AIAH_GEMMA_BASE_IMAGE to a Node slim image with a SHA256 digest.' >&2
+            exit 1
+          fi
+          docker info --format '{{.ServerVersion}}'
+          for tool in gh jq python3 tar; do
+            if ! command -v "$tool" >/dev/null; then
+              printf 'Install %s on the Gemma runner.\n' "$tool" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install dependencies
+        run: |
+          npm install --global pnpm@12.12.0
+          pnpm install --frozen-lockfile
+
+      - name: Create cache workspace
+        id: workspace
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/aiah-gemma.XXXXXXXX")
+          printf 'path=%s\n' "$work" >> "$GITHUB_OUTPUT"
+
+      - name: Build the pinned browser image
+        env:
+          AIAH_GEMMA_BASE_IMAGE: ${{ vars.AIAH_GEMMA_BASE_IMAGE }}
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: |
+          node scripts/repo/cache/run.mts prepare-image \
+            --base-image "$AIAH_GEMMA_BASE_IMAGE" \
+            --destination "$AIAH_GEMMA_WORK/image" --json > "$AIAH_GEMMA_WORK/image.json"
+
+      - name: Provision, export, and verify the model offline
+        env:
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: |
+          receipt="$AIAH_GEMMA_WORK/image.json"
+          image=$(jq -er '.data.imageId' "$receipt")
+          seccomp=$(jq -er '.data.seccompPath' "$receipt")
+          browser=$(jq -er '.data.browserPath' "$receipt")
+          package="$AIAH_GEMMA_WORK/package"
+          mkdir -m 700 "$package"
+          node scripts/repo/cache/run.mts provision \
+            --image "$image" --seccomp "$seccomp" --browser "$browser" \
+            --profile "$AIAH_GEMMA_WORK/provisioned" --timeout 1800000 --json
+          node scripts/repo/cache/run.mts export \
+            --profile "$AIAH_GEMMA_WORK/provisioned" --destination "$package/profile"
+          node scripts/repo/cache/run.mts verify \
+            --image "$image" --seccomp "$seccomp" --browser "$browser" \
+            --profile "$package/profile" --destination "$AIAH_GEMMA_WORK/verified" \
+            --json
+
+      - name: Release temporary profile copies before packaging
+        env:
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: rm -rf -- "$AIAH_GEMMA_WORK/provisioned" "$AIAH_GEMMA_WORK/verified"
+
+      - name: Package the verified cache inputs
+        env:
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: |
+          package="$AIAH_GEMMA_WORK/package"
+          image=$(jq -er '.data.imageId' "$AIAH_GEMMA_WORK/image.json")
+          seccomp=$(jq -er '.data.seccompPath' "$AIAH_GEMMA_WORK/image.json")
+          printf '%s\n' "$image" > "$package/image-id"
+          cp -- "$seccomp" "$package/seccomp.json"
+          docker image save --output "$package/image.tar" "$image"
+          tar -C "$package" -czf "$AIAH_GEMMA_WORK/cache.tar.gz" \
+            image-id image.tar seccomp.json profile
+          rm -rf -- "$package"
+
+      - name: Stage and publish the private cache release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: |
+          require_private_repo() {
+            if [[ $(gh api "repos/$GH_REPO" --jq .visibility) != private ]]; then
+              echo 'The cache release requires a private repository.' >&2
+              return 1
+            fi
+          }
+          require_private_repo
+          tag="gemma-cache-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" --target "$GITHUB_SHA" --draft --prerelease \
+            --latest=false --title "$tag" --notes 'Offline verified Gemma cache.'
+          node scripts/repo/cache/run.mts upload \
+            --archive "$AIAH_GEMMA_WORK/cache.tar.gz" --release-tag "$tag" --json \
+            > "$AIAH_GEMMA_WORK/upload.json"
+          digest=$(jq -er '.data.manifestSha256 | select(test("^[a-f0-9]{64}$"))' "$AIAH_GEMMA_WORK/upload.json")
+          require_private_repo
+          gh release edit "$tag" --draft=false --latest=false
+          printf '### Verified Gemma cache\n\n- release_tag: %s\n- manifest_sha256: %s\n' \
+            "$tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove cache workspace
+        if: always() && steps.workspace.outputs.path != ''
+        env:
+          AIAH_GEMMA_WORK: ${{ steps.workspace.outputs.path }}
+        run: rm -rf -- "$AIAH_GEMMA_WORK"

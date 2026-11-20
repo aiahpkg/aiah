@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz:
+        type: boolean
+        description: Run the coverage-guided fuzzer
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run Vowen fuzz target
+        if: github.event_name == 'schedule' || inputs.fuzz
+        run: pnpm run fuzz
+      - name: Run Vowen checks
+        if: github.event_name != 'schedule' && !inputs.fuzz
+        run: pnpm run check
+
+      - name: Check packed package
+        if: github.event_name != 'schedule' && !inputs.fuzz
+        run: pnpm run check:package

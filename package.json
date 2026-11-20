@@ -1,0 +1,175 @@
+{
+  "name": "@jdalton/aiah",
+  "version": "0.3.0-prerelease",
+  "private": false,
+  "description": "Local on-device AI library for browser and Node, with the bench evaluation harness",
+  "homepage": "https://github.com/jdalton/aiah",
+  "bugs": {
+    "url": "https://github.com/jdalton/aiah/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jdalton/aiah.git"
+  },
+  "bin": {
+    "aiah": "./dist/cli.js"
+  },
+  "files": [
+    "dist/**/*",
+    "src/**/*",
+    "CHANGELOG.md",
+    "LICENSE-odai"
+  ],
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "source": "./src/index.mts",
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.js"
+    },
+    "./bench": {
+      "source": "./src/bench/index.mts",
+      "types": "./dist/bench/index.d.mts",
+      "default": "./dist/bench/index.js"
+    },
+    "./node": {
+      "source": "./src/node.mts",
+      "types": "./dist/node.d.mts",
+      "default": "./dist/node.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "bench": "node scripts/repo/bench.mts",
+    "build": "node scripts/repo/build.mts",
+    "cache": "node scripts/repo/cache/run.mts",
+    "cache:diagnose": "node scripts/repo/cache/diagnostic/run.mts",
+    "check": "node .vowen/scripts/repository/commands.mts check",
+    "check:package": "node scripts/repo/check/packed-package-is-valid.mts",
+    "check:publish": "node .vowen/scripts/repository/commands.mts check:publish",
+    "check:release": "node .vowen/scripts/repository/commands.mts check:release",
+    "coverage": "node .vowen/scripts/repository/commands.mts coverage",
+    "fix": "node .vowen/scripts/repository/commands.mts fix",
+    "format": "node .vowen/scripts/repository/commands.mts format",
+    "format:check": "node .vowen/scripts/repository/commands.mts format:check",
+    "fuzz": "node .vowen/scripts/repository/commands.mts fuzz",
+    "lint": "node .vowen/scripts/repository/commands.mts lint",
+    "lint:fix": "node .vowen/scripts/repository/commands.mts lint:fix",
+    "perf:context": "node scripts/repo/perf/context.mts",
+    "perf:footprint": "node scripts/repo/perf/footprint.mts",
+    "perf:lockstep": "node scripts/repo/perf/lockstep.mts",
+    "prepublishOnly": "pnpm run check && pnpm run check:package",
+    "setup:actions": "node scripts/repo/cache/setup-actions.mts",
+    "setup:e2e": "node test/scripts/setup-e2e.mts",
+    "test": "node .vowen/scripts/repository/commands.mts test",
+    "test:conformance": "node test/scripts/llama-cpp-server-conformance-runner.mts",
+    "test:fuzz": "node scripts/repo/fuzz.mts",
+    "typecheck": "pnpm exec tsc --project tsconfig.json --noEmit",
+    "update": "node .vowen/scripts/repository/commands.mts update",
+    "update:chrome": "node scripts/repo/update/chrome.mts"
+  },
+  "dependencies": {
+    "@sinclair/typebox": "catalog:",
+    "@types/dom-chromium-ai": "0.0.17"
+  },
+  "devDependencies": {
+    "@actions/artifact": "6.3.1",
+    "@bcoe/v8-coverage": "catalog:",
+    "@mdn/browser-compat-data": "catalog:",
+    "@modelcontextprotocol/client": "catalog:",
+    "@playwright/mcp": "catalog:",
+    "@shadscan/cli": "catalog:",
+    "@socketregistry/packageurl-js": "catalog:",
+    "@socketregistry/packageurl-js-stable": "catalog:",
+    "@socketsecurity/lib": "catalog:",
+    "@socketsecurity/lib-stable": "catalog:",
+    "@socketsecurity/sdk": "catalog:",
+    "@socketsecurity/sdk-stable": "catalog:",
+    "@termless/core": "0.11.0",
+    "@termless/xtermjs": "0.11.0",
+    "@types/mdast": "catalog:",
+    "@types/node": "catalog:",
+    "@types/semver": "catalog:",
+    "@types/shell-quote": "catalog:",
+    "@ultrathink/acorn.rs.wasm": "catalog:",
+    "@vitest/coverage-v8": "catalog:",
+    "@vitest/ui": "catalog:",
+    "@vitiate/core": "catalog:",
+    "ast-v8-to-istanbul": "catalog:",
+    "ata-validator": "catalog:",
+    "c8": "catalog:",
+    "chrome-devtools-mcp": "catalog:",
+    "fallow": "catalog:",
+    "fast-check": "catalog:",
+    "istanbul-lib-coverage": "3.2.2",
+    "magic-string": "catalog:",
+    "markdownlint-cli2": "catalog:",
+    "mcp-tada": "catalog:",
+    "mdast-util-from-markdown": "catalog:",
+    "mdast-util-gfm": "catalog:",
+    "mdast-util-to-markdown": "catalog:",
+    "micromark": "catalog:",
+    "micromark-extension-gfm": "catalog:",
+    "neosanitize": "catalog:",
+    "nock": "catalog:",
+    "npm-high-impact": "catalog:",
+    "oxfmt": "catalog:",
+    "oxlint": "catalog:",
+    "oxlint-tsgolint": "catalog:",
+    "parse5": "catalog:",
+    "playwright-core": "catalog:",
+    "portless": "catalog:",
+    "regjsparser": "catalog:",
+    "rolldown": "catalog:",
+    "run-local-ci": "catalog:",
+    "semver": "catalog:",
+    "shell-quote": "catalog:",
+    "svgo": "catalog:",
+    "taze": "catalog:",
+    "typebox": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "vitiate": "catalog:",
+    "yaml": "catalog:"
+  },
+  "peerDependencies": {
+    "playwright-core": ">=1.49.0"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    }
+  },
+  "devEngines": {
+    "packageManager": [
+      {
+        "name": "npm",
+        "version": ">=12.2.0",
+        "onFail": "error"
+      },
+      {
+        "name": "pnpm",
+        "version": ">=12.12.0",
+        "onFail": "error"
+      }
+    ]
+  },
+  "engines": {
+    "node": ">=24",
+    "npm": ">=12.2.0",
+    "pnpm": ">=12.12.0"
+  },
+  "allowScripts": {
+    "cpu-features": false,
+    "protobufjs": false,
+    "puppeteer": false,
+    "ssh2": false
+  }
+}

@@ -1,0 +1,180 @@
+name: Gemma cache evaluation
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Private prebake release tag from the prebake run summary
+        required: true
+        type: string
+      manifest_sha256:
+        description: Manifest SHA256 from the prebake run summary
+        required: true
+        type: string
+      scenario:
+        description: Exact Aiah benchmark scenario name
+        default: aiah-github-actions-private-app-setup
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  evaluate:
+    if: >-
+      github.event.repository.visibility == 'private' && !github.event.repository.fork &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ${{ vars.AIAH_GEMMA_RUNNER || 'aiah-gemma-linux-x64' }}
+    timeout-minutes: 60
+    env:
+      # The offline container mounts only the workspace and the restored profile.
+      PNPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE: 'false'
+    steps:
+      - name: Select the private cache source
+        id: prepare
+        env:
+          CACHE_SOURCE: ${{ vars.AIAH_GITHUB_CACHE_REPOSITORY || github.repository }}
+          CACHE_RELEASE_TAG: ${{ inputs.release_tag }}
+          CACHE_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          if [[ "$(uname -sm)" != 'Linux x86_64' || "$(id -u)" == 0 ]]; then
+            echo 'Use a non-root Linux x64 runner for the Gemma cache.' >&2
+            exit 1
+          fi
+          if [[ ! "$CACHE_SOURCE" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}/[a-zA-Z0-9_.-]{1,100}$ || \
+                ! "$CACHE_RELEASE_TAG" =~ ^gemma-cache-[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$ || \
+                ! "$CACHE_MANIFEST_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
+            echo 'Provide an owner/repo, a Gemma cache tag, and the prebake manifest SHA256.' >&2
+            exit 1
+          fi
+          docker info --format '{{.ServerVersion}}'
+          command -v gh python3
+          work="$(mktemp -d "$RUNNER_TEMP/aiah-gemma-consume.XXXXXXXX")"
+          {
+            printf 'work=%s\n' "$work"
+            printf 'source=%s\n' "$CACHE_SOURCE"
+            printf 'owner=%s\n' "${CACHE_SOURCE%%/*}"
+            printf 'repository=%s\n' "${CACHE_SOURCE#*/}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check out Aiah
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Check Gemma runner capacity
+        run: |
+          node --input-type=module - "$RUNNER_TEMP" <<'NODE'
+          import { statfsSync } from 'node:fs'
+          import { availableParallelism, totalmem } from 'node:os'
+          import process from 'node:process'
+
+          const disk = statfsSync(process.argv[2])
+          const memory = Math.min(totalmem(), process.constrainedMemory() || Infinity)
+          const capacity = [
+            [availableParallelism(), 4, 'CPU cores'],
+            [Math.floor(memory / 1024 ** 2), 15_000, 'MiB RAM'],
+            [Math.floor((disk.bavail * disk.bsize) / 1024 ** 3), 22, 'GiB free disk'],
+          ]
+          for (const [available, minimum, unit] of capacity) {
+            if (available < minimum) {
+              console.error(`Gemma needs at least ${minimum} ${unit}. This runner has ${available}.`)
+              process.exitCode = 1
+            }
+          }
+          NODE
+
+      - name: Install dependencies
+        run: |
+          npm install --global pnpm@12.12.0
+          pnpm install --frozen-lockfile
+
+      - name: Create read-only cache repository token
+        if: steps.prepare.outputs.source != github.repository
+        id: app-token
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf # v2.2.1
+        with:
+          app-id: ${{ secrets.AIAH_GITHUB_APP_ID }}
+          private-key: ${{ secrets.AIAH_GITHUB_APP_PRIVATE_KEY }}
+          owner: ${{ steps.prepare.outputs.owner }}
+          repositories: ${{ steps.prepare.outputs.repository }}
+          permission-contents: read
+
+      - name: Download the private cache parts
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+          GH_PROMPT_DISABLED: '1'
+          CACHE_SOURCE: ${{ steps.prepare.outputs.source }}
+          CACHE_RELEASE_TAG: ${{ inputs.release_tag }}
+          CACHE_WORK: ${{ steps.prepare.outputs.work }}
+        run: node scripts/repo/cache/restore.mts download "$CACHE_SOURCE" "$CACHE_RELEASE_TAG" "$CACHE_WORK/parts"
+
+      - name: Verify and restore the cache archive
+        id: restore
+        env:
+          CACHE_MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          CACHE_WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          image_id="$(node scripts/repo/cache/restore.mts restore "$CACHE_WORK/parts" "$CACHE_MANIFEST_SHA256" "$CACHE_WORK/bundle")"
+          rm -rf -- "$CACHE_WORK/parts"
+          if ! docker image inspect "$image_id" >/dev/null 2>&1; then
+            printf 'loaded_image=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+            docker load --input "$CACHE_WORK/bundle/image.tar"
+          fi
+          docker image inspect "$image_id" --format '{{.Id}} {{.Os}}/{{.Architecture}}' | \
+            awk -v image="$image_id" '$0 == image " linux/amd64" { found = 1 } END { exit !found }'
+          rm -- "$CACHE_WORK/bundle/image.tar"
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Verify offline Gemma inference
+        env:
+          CACHE_IMAGE_ID: ${{ steps.restore.outputs.image_id }}
+          CACHE_WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          pnpm run cache verify --image "$CACHE_IMAGE_ID" \
+            --seccomp "$CACHE_WORK/bundle/seccomp.json" \
+            --profile "$CACHE_WORK/bundle/profile" \
+            --destination "$CACHE_WORK/verification" --json
+          rm -rf -- "$CACHE_WORK/verification"
+
+      - name: Run the Aiah scenario offline
+        env:
+          CACHE_IMAGE_ID: ${{ steps.restore.outputs.image_id }}
+          CACHE_WORK: ${{ steps.prepare.outputs.work }}
+          BENCH_SCENARIO: ${{ inputs.scenario }}
+        run: |
+          pnpm run cache export --profile "$CACHE_WORK/bundle/profile" \
+            --destination "$CACHE_WORK/benchmark"
+          container="aiah-gemma-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          timeout --kill-after=15s 10m docker run --rm --name "$container" \
+            --pull never --platform linux/amd64 --network none \
+            --user "$(id -u):$(id -g)" --shm-size 2g \
+            --security-opt "seccomp=$CACHE_WORK/bundle/seccomp.json" \
+            --env HOME=/tmp --env AIAH_CHROME=/usr/bin/google-chrome-beta \
+            --env AIAH_CHROME_USER_DATA_DIR=/profile \
+            --mount "type=bind,src=$GITHUB_WORKSPACE,dst=/workspace,readonly" \
+            --mount "type=bind,src=$CACHE_WORK/benchmark,dst=/profile" \
+            --workdir /workspace --entrypoint node "$CACHE_IMAGE_ID" \
+            scripts/repo/cache/restore.mts bench -- "$BENCH_SCENARIO"
+
+      - name: Clean up the restored cache files
+        if: always() && steps.prepare.outputs.work != ''
+        env:
+          CACHE_LOADED_IMAGE: ${{ steps.restore.outputs.loaded_image }}
+          CACHE_WORK: ${{ steps.prepare.outputs.work }}
+        run: |
+          docker container rm --force "aiah-gemma-bench-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >/dev/null 2>&1 || true
+          if [[ -n "$CACHE_LOADED_IMAGE" ]]; then
+            docker image rm "$CACHE_LOADED_IMAGE" >/dev/null || true
+          fi
+          rm -rf -- "$CACHE_WORK"

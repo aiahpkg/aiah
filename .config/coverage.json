@@ -1,0 +1,9 @@
+{
+  "threshold": 98,
+  "include": [
+    "src/**/*.{mts,ts,mjs,cjs,js}",
+    "scripts/**/*.{mts,ts,mjs,cjs,js}"
+  ],
+  "exclude": ["**/*.d.ts", "**/*.d.mts", "**/*.d.cts"],
+  "platformExclude": {}
+}

@@ -1,0 +1,169 @@
+--- a/upstream.patch
++++ b/upstream.patch
+@@ -4062,10 +4062,10 @@
+          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+          ret = status;
+ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+-index cffd083d3..37a8bef46 100644
++index 3cee72df0..671282eb2 100644
+ --- a/src/llama-graph.cpp
+ +++ b/src/llama-graph.cpp
+-@@ -24,6 +24,8 @@
++@@ -26,6 +26,8 @@
+  #include <sstream>
+  #include <string>
+  #include <unordered_set>
+@@ -4074,8 +4074,8 @@
+  
+  // dedup helpers
+  
+-@@ -1639,10 +1641,53 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
+-     return x;
++@@ -1680,10 +1682,53 @@ ggml_tensor * llm_graph_context::build_rope_indexer(ggml_tensor * cur, ggml_tens
++     return rp.n_rot > 0 && rp.n_offs > 0 ? ggml_rope_set_offset(res, rp.n_offs) : res;
+  }
+  
+ +// tvbox: activation-sparsity simulation (TEAL / CATS style, training-free). LLAMA_SPARSE_SIM="a,d,g": before every
+@@ -4128,7 +4128,7 @@
+      // a Hadamard-folded weight reads the transformed input; a LoRA delta lives in the primal basis and reads `cur`
+      ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+      ggml_tensor * res = ggml_mul_mat(ctx0, w, cur_mm);
+-@@ -2643,7 +2688,144 @@ ggml_tensor * llm_graph_context::build_moe_cache_slots(
++@@ -2730,7 +2775,144 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
+  }
+  
+  // input embeddings with optional lora
+@@ -4274,7 +4274,7 @@
+      const int64_t n_embd_inp = hparams.n_embd_inp();
+      const int64_t n_embd     = hparams.n_embd;
+  
+-@@ -2687,7 +2869,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
++@@ -2774,7 +2956,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+      // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
+      // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
+      {
+@@ -4292,10 +4292,10 @@
+  
+          embd1 = inp->embd;
+ diff --git a/src/llama-graph.h b/src/llama-graph.h
+-index c1a7d36ee..0efed9cb9 100644
++index d3b527dce..5b5a19cde 100644
+ --- a/src/llama-graph.h
+ +++ b/src/llama-graph.h
+-@@ -1239,7 +1239,10 @@ struct llm_graph_context {
++@@ -1265,7 +1265,10 @@ struct llm_graph_context {
+      //
+  
+      // tok_scale: applied to token rows only
+@@ -4304,9 +4304,9 @@
+ +    // rows are then read from the resident head when the token is in it (see tv_head_embd_rows)
+ +    ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f,
+ +                                 ggml_tensor * head = nullptr, ggml_tensor * head_ids = nullptr) const;
+-     ggml_tensor * build_inp_pos() const;
+-     ggml_tensor * build_inp_attn_scale() const;
+-     ggml_tensor * build_inp_out_ids() const;
++ 
++     // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
++     // or uploaded from ubatch.embd_state
+ diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+ index a963f2480..65d18e451 100644
+ --- a/src/llama-model-loader.cpp
+@@ -4570,7 +4570,7 @@
+      struct ggml_tensor * output_norm_enc = nullptr;
+  
+ diff --git a/src/models/bailingmoe2.cpp b/src/models/bailingmoe2.cpp
+-index d7003ef7e..1cfd4b756 100644
++index 651623e0e..f85a6004a 100644
+ --- a/src/models/bailingmoe2.cpp
+ +++ b/src/models/bailingmoe2.cpp
+ @@ -1,3 +1,4 @@
+@@ -4626,9 +4626,9 @@
+ +}
+ +
+  std::unique_ptr<llm_graph_context> llama_model_bailingmoe2::build_arch_graph(const llm_graph_params & params) const {
+-     return std::make_unique<graph>(*this, params);
++     return std::make_unique<graph>(params);
+  }
+-@@ -203,6 +226,7 @@ llama_model_bailingmoe2::graph::graph(const llama_model & model, const llm_graph
++@@ -201,6 +224,7 @@ llama_model_bailingmoe2::graph::graph(const llm_graph_params & params) :
+  
+      // lm_head
+      cur = build_lora_mm(model.output, cur, model.output_s);
+@@ -4637,7 +4637,7 @@
+      cb(cur, "result_output", -1);
+      res->t_logits = cur;
+ diff --git a/src/models/bailingmoe3.cpp b/src/models/bailingmoe3.cpp
+-index 49c0f7fea..951621f83 100644
++index ad1f0ee27..588e67fb0 100644
+ --- a/src/models/bailingmoe3.cpp
+ +++ b/src/models/bailingmoe3.cpp
+ @@ -1,3 +1,4 @@
+@@ -4672,7 +4672,7 @@
+  
+      const int64_t head_dim = hparams.n_embd_head_kda;
+ @@ -160,6 +170,19 @@ std::unique_ptr<llm_graph_context> llama_model_bailingmoe3::build_arch_graph(con
+-     return std::make_unique<graph>(*this, params);
++     return std::make_unique<graph>(params);
+  }
+  
+ +// pruned LM head (TV-box experiment, same as qwen3.cpp): scatter [n_keep, n_out] logits into [n_vocab, n_out], -inf for dropped tokens
+@@ -4688,10 +4688,10 @@
+ +    return ggml_cont(ctx0, ggml_transpose(ctx0, full));
+ +}
+ +
+- static ggml_tensor * bailingmoe3_causal_conv1d(
+-         ggml_cgraph * gf,
+-         ggml_context * ctx0,
+-@@ -283,7 +306,19 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
++ ggml_tensor * llama_model_bailingmoe3::graph::build_causal_conv1d(
++         llm_graph_input_rs * inp_rs, ggml_tensor * conv_states_all, ggml_tensor * conv_state_all,
++         int64_t qkv, ggml_tensor * x, ggml_tensor * proj_w, ggml_tensor * conv_w,
++@@ -254,7 +277,19 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+              k = build_gdn_l2_norm(ctx0, k, hparams.f_norm_rms_eps);
+  
+              ggml_tensor * states_all = mctx_cur->get_s_l(il);
+@@ -4712,7 +4712,7 @@
+              state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head, n_seqs);
+  
+              ggml_tensor * out = ggml_cont(ctx0, build_recurrent_attn(
+-@@ -410,6 +445,7 @@ llama_model_bailingmoe3::graph::graph(const llama_model & model, const llm_graph
++@@ -372,6 +407,7 @@ llama_model_bailingmoe3::graph::graph(const llm_graph_params & params) :
+      res->t_embd = cur;
+  
+      cur = ggml_mul_mat(ctx0, model.output, cur);
+@@ -4830,7 +4830,7 @@
+      res->t_logits = cur;
+  }
+ diff --git a/src/models/granite-swa.cpp b/src/models/granite-swa.cpp
+-index 60c1eb8ba..08edf2e8a 100644
++index be9e55778..c08a926ec 100644
+ --- a/src/models/granite-swa.cpp
+ +++ b/src/models/granite-swa.cpp
+ @@ -53,7 +53,7 @@ void llama_model_granite_swa::load_arch_hparams(llama_model_loader & ml) {
+@@ -4856,20 +4856,20 @@
+                  layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {hparams.n_ff_shexp, n_embd}, 0);
+              }
+          }
+-@@ -290,7 +295,12 @@ ggml_tensor * llama_model_granite_swa::graph::build_layer_ffn(
++@@ -285,7 +290,12 @@ ggml_tensor * llama_model_granite_swa::graph::build_layer_ffn(
+  
+          // For Granite MoE Shared - gate+up kept fused in ffn_up_shexp
+          if (hparams.n_ff_shexp > 0) {
+ -            ggml_tensor * ffn_shexp = build_ffn(cur,
+ +            ggml_tensor * ffn_shexp = model.layers[il].ffn_gate_shexp ? build_ffn(cur,
+-+                model.layers[il].ffn_up_shexp,   NULL, NULL,
+-+                model.layers[il].ffn_gate_shexp, NULL, NULL,
+-+                model.layers[il].ffn_down_shexp, NULL, NULL,
+++                model.layers[il].ffn_up_shexp,   NULL, model.layers[il].ffn_up_shexp_s,
+++                model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
+++                model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+ +                NULL,
+ +                LLM_FFN_SILU, LLM_FFN_PAR, il) : build_ffn(cur,
+-                 model.layers[il].ffn_up_shexp,   NULL, NULL,
++                 model.layers[il].ffn_up_shexp,   NULL, model.layers[il].ffn_up_shexp_s,
+                  NULL,                            NULL, NULL,
+-                 model.layers[il].ffn_down_shexp, NULL, NULL,
++                 model.layers[il].ffn_down_shexp, NULL, model.layers[il].ffn_down_shexp_s,
+ diff --git a/src/models/qwen3.cpp b/src/models/qwen3.cpp
+ index c01f83829..978fc06ce 100644
+ --- a/src/models/qwen3.cpp

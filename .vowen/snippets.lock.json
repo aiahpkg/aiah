@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "sources": {
+    "vowen-config-schema": {
+      "config.schema.json": "7259f5fc9c64265e3e58aafc2bfdc16865be2d40e8470db65312b388fc2dc21c"
+    },
+    "coverage/accumulate": {
+      "coverage/accumulate.mts": "f3b8a92facbe06083a882d35864a822f01081efb8e52c3e7a0732215b719027b",
+      "coverage/collect.mts": "ae741a0dd7cc35095220f14e247e73009240aeecf26ec71b5b78e2c6d29dd27c",
+      "coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
+      "coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
+    },
+    "repository/commands": {
+      "repository/commands.mts": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec",
+      "repository/README.md": "1c8196cf5d3df52ba0c8c8e2053e0645849f1f216c73f6f81f0b85ff7195aa63",
+      "repository/update.mts": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c",
+      "repository/scope.mts": "34dae1bd240f046dea3acc1b1aa9169131187dbadbd05d2432103b3608bbeeda",
+      "repository/checks.mts": "8bbe03c67a0284759a2619b23f8a0ae2e4d824e69de787836cebd4eb4219ed5c",
+      "repository/aliases.mts": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5"
+    },
+    "settings/quality": {
+      "settings/oxlintrc.json": "222f9d85878b307688748b4fa9b0cfaa61646b4feb8c1e713df6196fc5dadfc1",
+      "settings/oxfmtrc.json": "db930572e8d55d01fafc67f0a011a5e8bd9d36a24b1215525504df9d122c5fab"
+    },
+    "repository-context": {
+      ".:settings/editorconfig": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
+    }
+  },
+  "files": {
+    ".vowen/config.schema.json": {
+      "sha256": "7259f5fc9c64265e3e58aafc2bfdc16865be2d40e8470db65312b388fc2dc21c"
+    },
+    ".config/coverage/accumulate.mts": {
+      "sha256": "f3b8a92facbe06083a882d35864a822f01081efb8e52c3e7a0732215b719027b"
+    },
+    ".config/coverage/collect.mts": {
+      "sha256": "ae741a0dd7cc35095220f14e247e73009240aeecf26ec71b5b78e2c6d29dd27c"
+    },
+    ".config/coverage/gate.mts": {
+      "sha256": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc"
+    },
+    ".config/coverage/README.md": {
+      "sha256": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
+    },
+    ".vowen/scripts/repository/commands.mts": {
+      "sha256": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec"
+    },
+    ".config/repository-commands.md": {
+      "sha256": "1c8196cf5d3df52ba0c8c8e2053e0645849f1f216c73f6f81f0b85ff7195aa63"
+    },
+    ".vowen/scripts/repository/update.mts": {
+      "sha256": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c"
+    },
+    ".vowen/scripts/repository/scope.mts": {
+      "sha256": "34dae1bd240f046dea3acc1b1aa9169131187dbadbd05d2432103b3608bbeeda"
+    },
+    ".vowen/scripts/repository/checks.mts": {
+      "sha256": "8bbe03c67a0284759a2619b23f8a0ae2e4d824e69de787836cebd4eb4219ed5c"
+    },
+    ".vowen/scripts/repository/aliases.mts": {
+      "sha256": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5"
+    },
+    ".oxlintrc.json": {
+      "sha256": "222f9d85878b307688748b4fa9b0cfaa61646b4feb8c1e713df6196fc5dadfc1"
+    },
+    ".oxfmtrc.json": {
+      "sha256": "db930572e8d55d01fafc67f0a011a5e8bd9d36a24b1215525504df9d122c5fab"
+    },
+    ".editorconfig": {
+      "sha256": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
+    },
+    ".vowen/context.json": {
+      "sha256": "19378df58f529d022d0ec37ec7ec6e27735614f5545c8d7a0f373be868226b2d"
+    }
+  }
+}

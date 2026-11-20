@@ -1,0 +1,49 @@
+{
+  "area": "aiah",
+  "description": "lockstep manifest for aiah.",
+  "upstreams": {
+    "smolmaxxing": {
+      "submodule": "upstream/smolmaxxing",
+      "repo": "https://github.com/hyperionaidev/smolmaxxing"
+    },
+    "llama.cpp": {
+      "submodule": "upstream/llama.cpp",
+      "repo": "https://github.com/ggml-org/llama.cpp"
+    }
+  },
+  "rows": [
+    {
+      "kind": "version-pin",
+      "id": "smolmaxxing-runtime-pin",
+      "upstream": "smolmaxxing",
+      "criticality": 5,
+      "materialization": "sparse",
+      "sparse_cone": ["patches/"],
+      "conformance_test": "test/scripts/smolmaxxing-conformance.sh",
+      "upgrade_policy": "locked",
+      "notes": "The Linux runtime prebake applies Hyperion’s CPU patch to its matching llama.cpp base, followed by the Aiah portability overlay. Review changes in patches/, then rebuild and run the Gemma conformance check before advancing the gitlink."
+    },
+    {
+      "kind": "version-pin",
+      "id": "llama-cpp-server-pin",
+      "upstream": "llama.cpp",
+      "criticality": 5,
+      "materialization": "sparse",
+      "sparse_cone": ["tools/server/"],
+      "conformance_test": "test/integration/llama-cpp-server-conformance.test.mts",
+      "notes": "This protocol pin covers requests and responses. Aiah speaks the protocol on both sides, as a client through the llama-server backend and as a server through the shim. Only tools/server/ is tracked — the route table in server.cpp, the endpoint reference in README.md, and the test suite the conformance runner drives. A commit anywhere else in llama.cpp (ggml, the CLI, the model code) is not drift for us. Upgrade policy is locked because llama.cpp tags a b<build> release every few hours with no semver: adopting a pin is a deliberate re-verification, not an auto-bump.",
+      "upgrade_policy": "locked"
+    },
+    {
+      "kind": "spec-conformance",
+      "id": "llama-cpp-server-wire-format",
+      "upstream": "llama.cpp",
+      "criticality": 5,
+      "local_impl": "src/shim",
+      "spec_version": "b10488",
+      "spec_path": "tools/server/tests",
+      "conformance_test": "test/integration/llama-cpp-server-conformance.test.mts",
+      "notes": "The shim answers the same routes llama-server answers, so llama-server's own pytest suite is the spec. Drift here means an upstream test changed: re-run `pnpm run test:conformance` and either implement the new behavior or move the case into .config/repo/llama-cpp-server.allowlist with a reason. The runner already fails on an allowlisted case that starts passing and on an allowlist id the run never reports, so the two directions of drift are both covered."
+    }
+  ]
+}

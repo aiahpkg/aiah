@@ -1,0 +1,95 @@
+{
+  "tasks": {
+    "check": [
+      ["pnpm", "run", "format:check"],
+      ["pnpm", "run", "lint"],
+      ["pnpm", "run", "typecheck"],
+      ["pnpm", "run", "test"],
+      ["pnpm", "run", "build"]
+    ],
+    "fix": [
+      ["pnpm", "run", "format"],
+      ["pnpm", "run", "lint:fix"],
+      ["pnpm", "run", "format:check"],
+      ["pnpm", "run", "lint"]
+    ],
+    "lint": [["pnpm", "exec", "oxlint", "--deny-warnings", "."]],
+    "lint:fix": [["pnpm", "exec", "oxlint", "--fix", "."]],
+    "format": [["pnpm", "exec", "oxfmt", "."]],
+    "format:check": [["pnpm", "exec", "oxfmt", "--check", "."]],
+    "test": [["pnpm", "exec", "vitest", "run"]],
+    "fuzz": [["pnpm", "run", "test:fuzz"]]
+  },
+  "fileTools": {
+    "lint": [
+      {
+        "name": "JavaScript/TypeScript",
+        "extensions": [
+          ".js",
+          ".mjs",
+          ".cjs",
+          ".jsx",
+          ".ts",
+          ".mts",
+          ".cts",
+          ".tsx"
+        ],
+        "check": ["pnpm", "exec", "oxlint", "--deny-warnings", "--", "{files}"],
+        "fix": ["pnpm", "exec", "oxlint", "--fix", "--", "{files}"]
+      }
+    ],
+    "format": [
+      {
+        "name": "Source and documents",
+        "extensions": [
+          ".js",
+          ".mjs",
+          ".cjs",
+          ".jsx",
+          ".ts",
+          ".mts",
+          ".cts",
+          ".tsx",
+          ".json",
+          ".jsonc",
+          ".md",
+          ".mdx",
+          ".yaml",
+          ".yml",
+          ".css",
+          ".html"
+        ],
+        "check": ["pnpm", "exec", "oxfmt", "--check", "--", "{files}"],
+        "fix": ["pnpm", "exec", "oxfmt", "--", "{files}"]
+      }
+    ]
+  },
+  "updateStages": [
+    {
+      "name": "vowen",
+      "gate": [["node", "scripts/repo/vowen.mts", "plan"]],
+      "apply": [
+        [
+          "node",
+          "scripts/repo/vowen.mts",
+          "inline",
+          "repository/commands",
+          "--apply"
+        ],
+        ["pnpm", "install"]
+      ],
+      "verify": [["pnpm", "run", "check"]]
+    }
+  ],
+  "testPatterns": [
+    "test/**/*.test.mts",
+    "test/**/*.test.mjs",
+    "test/**/*.test.js",
+    "test/**/*.test.cjs"
+  ],
+  "fuzzPatterns": [
+    "test/fuzz/**/*.test.mts",
+    "test/fuzz/**/*.test.mjs",
+    "test/fuzz/**/*.test.js"
+  ]
+}

@@ -1,0 +1,151 @@
+name: Smolmaxxing runtime prebake
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &runtime_paths
+      - '.github/workflows/smolmaxxing-prebake.yml'
+      - '.github/actions/prepare-gemma/**'
+      - '.github/actions/vowen/**'
+      - '.vowen/scripts/**'
+      - '.gitmodules'
+      - 'LICENSE'
+      - '.config/repo/lockstep.json'
+      - 'test/scripts/smolmaxxing-conformance.sh'
+      - 'test/scripts/gemma-response.py'
+      - 'upstream/smolmaxxing'
+      - 'patches/smolmaxxing/**'
+      - 'scripts/repo/smolmaxxing/**'
+      - 'scripts/repo/prebake/**'
+  pull_request:
+    paths: *runtime_paths
+
+permissions:
+  contents: read
+
+jobs:
+  prebake:
+    runs-on: ${{ vars.AIAH_RUNTIME_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      AIAH_TEST_BOTH_CACHE_MODES: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Reclaim disposable runner space
+        if: runner.environment == 'github-hosted' || vars.AIAH_PREBAKE_EPHEMERAL == 'true'
+        run: scripts/repo/prebake/reclaim-linux.sh --disposable-runner
+      - name: Verify combined patch against its pinned inputs
+        run: scripts/repo/smolmaxxing/runtime.sh check
+      - name: Compute runtime build key
+        id: build
+        env:
+          INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/repo/smolmaxxing/runtime.pin', 'scripts/repo/smolmaxxing/runtime.sh', 'scripts/repo/smolmaxxing/extract-includes.py', 'scripts/repo/prebake/smolmaxxing.sh') }}
+        run: |
+          # A runner without a versioned image gets a run-specific key.
+          image=${ImageVersion:-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
+          key=$(printf '%s\n' "$INPUTS" "$(git rev-parse :upstream/smolmaxxing)" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "$image" | sha256sum)
+          echo "key=${key%% *}" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Restore runtime package
+        id: runtime
+        env:
+          CACHE_KEY: aiah-runtime-v1-${{ steps.build.outputs.key }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path prebake
+      - name: Build and verify the complete Aiah runtime
+        if: steps.runtime.outputs.cache-hit != 'true'
+        run: scripts/repo/prebake/smolmaxxing.sh prebake
+      - name: Verify package and identify the Gemma validation
+        id: validation
+        env:
+          INPUTS: ${{ hashFiles('scripts/repo/smolmaxxing/gemma.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/repo/smolmaxxing/download-model.py') }}
+          BUILD_KEY: ${{ steps.build.outputs.key }}
+        run: |
+          (cd prebake && sha256sum -c SHA256SUMS)
+          key=$(printf '%s\n' "$BUILD_KEY" "$(sha256sum < prebake/llama-server)" "$INPUTS" "$AIAH_TEST_BOTH_CACHE_MODES" | sha256sum)
+          echo "key=${key%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore successful validation
+        id: verified
+        env:
+          CACHE_KEY: aiah-verified-v1-${{ steps.validation.outputs.key }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path verified-prebake
+      - name: Validate cached runtime against the pinned model
+        if: steps.runtime.outputs.cache-hit == 'true' && steps.verified.outputs.cache-hit != 'true'
+        run: test/scripts/smolmaxxing-conformance.sh prebake/llama-server
+      - name: Record verified inputs
+        env:
+          VERIFIED_KEY: ${{ steps.validation.outputs.key }}
+          BUILD_KEY: ${{ steps.build.outputs.key }}
+        run: |
+          printf '%s\n' "$VERIFIED_KEY" > verified-prebake
+          cp scripts/repo/smolmaxxing/gemma.pin prebake/
+          printf 'build=%s\nverified=%s\n' "$BUILD_KEY" "$VERIFIED_KEY" > prebake/keys
+      - name: Save runtime package
+        if: steps.runtime.outputs.cache-hit != 'true'
+        env:
+          CACHE_KEY: aiah-runtime-v1-${{ steps.build.outputs.key }}
+        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path prebake
+      - name: Save successful validation
+        if: steps.verified.outputs.cache-hit != 'true'
+        env:
+          CACHE_KEY: aiah-verified-v1-${{ steps.validation.outputs.key }}
+        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path verified-prebake
+      - uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: llama-server-smolmaxxing-linux-x64
+          path: prebake
+
+  publish-image:
+    needs: prebake
+    if: github.event_name != 'pull_request' && github.ref_name == 'main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: llama-server-smolmaxxing-linux-x64
+          path: prebake
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd prebake && sha256sum -c SHA256SUMS)
+          chmod +x prebake/llama-server
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-runtime"
+          tag="$image:$GITHUB_SHA"
+          docker build -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" prebake
+          docker run --rm "$tag" --version
+          docker push "$tag"
+          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
+          echo "image=$ref" >> "$GITHUB_OUTPUT"
+          echo "Runtime image: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke-image:
+    needs: publish-image
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - id: prepare
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ needs.publish-image.outputs.image }}
+          token: ${{ github.token }}
+          serve: 'true'
+      - name: Verify two requests on one server
+        env:
+          ENDPOINT: ${{ steps.prepare.outputs.endpoint }}
+        run: |
+          python3 test/scripts/gemma-response.py "$ENDPOINT"
+          python3 test/scripts/gemma-response.py "$ENDPOINT"

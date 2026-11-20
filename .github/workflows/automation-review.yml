@@ -1,0 +1,100 @@
+name: Aiah automation review
+on:
+  pull_request:
+    paths: ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.rst']
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  review:
+    runs-on: ubuntu-24.04
+    outputs:
+      work: ${{ steps.discover.outputs.work }}
+    timeout-minutes: 30
+    env:
+      KIND: ${{ github.event_name == 'pull_request' && 'prose' || 'dependencies' }}
+      IMAGE: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-runtime@sha256:97e8eaafd4abfbf735d1f24793528819af6bc62154a83eff2e1a98e8483e6890' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+      - if: env.KIND == 'dependencies'
+        uses: ./.github/actions/setup-project
+      - id: discover
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ $KIND == prose ]]; then git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; fi
+          python3 scripts/repo/automation/review.py discover "$KIND" "$RUNNER_TEMP/items.json" "$BASE" "$HEAD_SHA"
+      - id: prepare
+        if: steps.discover.outputs.work == 'true'
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ env.IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+      - if: steps.discover.outputs.work == 'true'
+        env:
+          ENDPOINT: ${{ steps.prepare.outputs.endpoint }}
+        run: python3 scripts/repo/automation/review.py review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
+      - name: Install and fuzz candidate updates
+        if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run fuzz
+          git diff --binary -- package.json pnpm-workspace.yaml pnpm-lock.yaml > dependency-updates.patch
+          test -s dependency-updates.patch
+      - if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: fuzz-tested-dependency-updates
+          path: dependency-updates.patch
+
+  open-pr:
+    needs: review
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.review.outputs.work == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    concurrency: aiah-weekly-update-pr
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: fuzz-tested-dependency-updates
+          path: ${{ runner.temp }}/candidate
+      - name: Commit tested dependency changes
+        run: |
+          git switch -c "aiah/dependencies-${GITHUB_RUN_ID}"
+          git apply --index --include=package.json --include=pnpm-workspace.yaml --include=pnpm-lock.yaml "$RUNNER_TEMP/candidate/dependency-updates.patch"
+          git -c user.name='Aiah PR bot' -c user.email='noreply@github.com' commit -m 'chore: update dependencies'
+      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
+        id: app
+        with:
+          app-id: ${{ vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open dependency pull request
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          gh auth setup-git
+          branch=$(git branch --show-current)
+          if ! git ls-remote --exit-code --heads origin "$branch"; then git push origin "$branch"; fi
+          if [[ -z $(gh pr list --head "$branch" --base "$BASE" --state all --json number --jq '.[0].number // empty') ]]; then
+            gh pr create --base "$BASE" --head "$branch" --title 'Weekly dependency updates' --body 'These patch updates passed the Aiah dependency review workflow and fuzz tests.'
+          fi

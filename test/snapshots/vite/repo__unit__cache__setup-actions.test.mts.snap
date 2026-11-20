@@ -1,0 +1,67 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`previews separate credentials and least privilege for a Organization 1`] = `
+"Create a separate PR bot under sample. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository Contents and Pull requests read and write. Leave other optional permissions disabled.
+https://github.com/organizations/sample/settings/apps/new
+
+Install the PR bot on Only select repositories: sample/tools.
+https://github.com/organizations/sample/settings/apps
+
+Record the numeric App ID and generate a private key for this bot.
+https://github.com/organizations/sample/settings/apps
+
+Set AIAH_PR_BOT_PRIVATE_KEY to this bot’s PEM.
+https://github.com/sample/tools/settings/secrets/actions
+
+Set AIAH_PR_BOT_APP_ID to this bot’s numeric App ID.
+https://github.com/sample/tools/settings/variables/actions
+
+Create a separate RELEASE bot under sample. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository Contents read and write. Leave other optional permissions disabled.
+https://github.com/organizations/sample/settings/apps/new
+
+Install the RELEASE bot on Only select repositories: sample/tools.
+https://github.com/organizations/sample/settings/apps
+
+Record the numeric App ID and generate a private key for this bot.
+https://github.com/organizations/sample/settings/apps
+
+Set AIAH_RELEASE_BOT_PRIVATE_KEY to this bot’s PEM.
+https://github.com/sample/tools/settings/secrets/actions
+
+Set AIAH_RELEASE_BOT_APP_ID to this bot’s numeric App ID.
+https://github.com/sample/tools/settings/variables/actions
+"
+`;
+
+exports[`previews separate credentials and least privilege for a User 1`] = `
+"Create a separate PR bot under sample. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository Contents and Pull requests read and write. Leave other optional permissions disabled.
+https://github.com/settings/apps/new
+
+Install the PR bot on Only select repositories: sample/tools.
+https://github.com/settings/apps
+
+Record the numeric App ID and generate a private key for this bot.
+https://github.com/settings/apps
+
+Set AIAH_PR_BOT_PRIVATE_KEY to this bot’s PEM.
+https://github.com/sample/tools/settings/secrets/actions
+
+Set AIAH_PR_BOT_APP_ID to this bot’s numeric App ID.
+https://github.com/sample/tools/settings/variables/actions
+
+Create a separate RELEASE bot under sample. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository Contents read and write. Leave other optional permissions disabled.
+https://github.com/settings/apps/new
+
+Install the RELEASE bot on Only select repositories: sample/tools.
+https://github.com/settings/apps
+
+Record the numeric App ID and generate a private key for this bot.
+https://github.com/settings/apps
+
+Set AIAH_RELEASE_BOT_PRIVATE_KEY to this bot’s PEM.
+https://github.com/sample/tools/settings/secrets/actions
+
+Set AIAH_RELEASE_BOT_APP_ID to this bot’s numeric App ID.
+https://github.com/sample/tools/settings/variables/actions
+"
+`;
