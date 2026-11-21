@@ -35,7 +35,6 @@ jobs:
         with:
           image: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-runtime@sha256:97e8eaafd4abfbf735d1f24793528819af6bc62154a83eff2e1a98e8483e6890' }}
           token: ${{ github.token }}
-          cache: 'true'
           serve: 'true'
           warmup: 'false'
           context: ${{ env.AIAH_CONTEXT }}
