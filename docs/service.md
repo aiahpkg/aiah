@@ -100,13 +100,18 @@ counting locally, set `AIAH_REVIEW_BASE_URL` to the native server’s loopback
 `/v1` URL. If a count is unavailable, the reviewer keeps the conservative
 limit and reports the reason for any skip.
 
-The workflow reads the frozen Git diff, asks Aiah about one hunk at a time,
-and checks each proposed counterexample against the old and new expressions.
-The **Focused code review** job summary records the input and both outputs
-when the old result matches the proposed caller expectation and the new result
-differs. A human still needs to confirm the requirement and impact. Unsupported expressions, inconclusive
-responses, and skipped changes are listed separately. Pullfrog receives this
-report for its final response.
+Focused reviews prioritize avoiding false alarms. Aiah reports an assertion
+mismatch only when an unchanged test imports the changed function, the same
+literal input satisfied its assertion before the change, and replay shows it
+fails afterward. This applies to a narrow set of single-return JavaScript,
+TypeScript, and Python functions. The verifier reads committed source without
+running code from the proposed change. A free-form review contract can
+supersede a test, so those runs produce model diagnostics only.
+
+The Actions summary contains the independently checked assertion and its
+location, input, expected value, and observed value. Model suggestions,
+unsupported changes, and skips stay in the run log. A review with no findings
+can include changes that the verifier could not assess.
 
 ## Agent client compatibility
 

@@ -13,6 +13,8 @@ import {
   readChanges,
 } from '../../../../scripts/pullfrog/review.mts'
 
+import { confirmedFinding } from '../../../../scripts/pullfrog/review/finding.mts'
+
 const roots: string[] = []
 afterEach(() => {
   vi.unstubAllEnvs()
@@ -298,7 +300,7 @@ it('performs isolated HTTP completions and verifies them via the normal CLI', as
     const script = fileURLToPath(
       new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
     )
-    const { stdout } = await promisify(execFile)(
+    const { stdout, stderr } = await promisify(execFile)(
       process.execPath,
       [script, '--base', base, '--head', head, '--contract', 'preserve zero'],
       {
@@ -311,11 +313,54 @@ it('performs isolated HTTP completions and verifies them via the normal CLI', as
     )
     expect(prompts.map(p => p.path)).toEqual([name, 'keep.ts'])
     expect(prompts[0]!.contract).toBe('preserve zero')
-    expect(stdout).toContain('Reproduced behavioral differences: 1')
-    expect(stdout).toContain('No finding proposed: 1')
+    expect(stdout.trim()).toBe('No independently verified findings.')
+    expect(stderr).toContain('diagnostic: candidate')
   } finally {
     await new Promise<void>((resolve, reject) =>
       server.close(error => (error ? reject(error) : resolve())),
     )
   }
+})
+
+it('reports only a surviving assertion that actually breaks across the two commits', async () => {
+  const { cwd, write, commit } = fixture()
+  const name = 'quota.mjs'
+  const test = 'quota.test.mjs'
+  const old =
+    'export function allowed(used, limit) {\n  return used <= limit;\n}\n'
+  const suite = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { allowed } from './quota.mjs'
+test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
+`
+  write(name, old)
+  write(test, suite)
+  const base = commit()
+  const changed = old.replace('<=', '<')
+  write(name, changed)
+  const head = commit()
+  const inspect = async (revision: string) => {
+    const changes = await readChanges(cwd, { base, head: revision, path: name })
+    return confirmedFinding(cwd, base, revision, changes.units[0]!)
+  }
+  expect(await inspect(head)).toMatchObject({
+    test,
+    line: 4,
+    expected: true,
+    actual: false,
+  })
+  write(test, suite.replace(', true)', ', false)'))
+  expect(await inspect(commit())).toBeUndefined()
+  write(test, suite)
+  write(name, old.replace('used <= limit', 'limit >= used'))
+  expect(await inspect(commit())).toBeUndefined()
+  write(
+    name,
+    changed.replace('  return', '  if (used === limit) return true;\n  return'),
+  )
+  expect(await inspect(commit())).toBeUndefined()
+  write(name, changed)
+  write(test, suite.replace('./quota.mjs', './original.mjs'))
+  write('original.mjs', old)
+  expect(await inspect(commit())).toBeUndefined()
 })

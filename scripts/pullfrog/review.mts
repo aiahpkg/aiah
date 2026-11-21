@@ -5,6 +5,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { isMainModule } from '../../src/is-main-module.mts'
 import { extractJsonFence } from '../../src/json.mts'
 import { contextTokens } from './context.mts'
+import { confirmedFinding } from './review/finding.mts'
 import { findEvidence } from './review/evidence.mts'
 import {
   countPromptTokens,
@@ -374,9 +375,10 @@ export async function main(args: string[]): Promise<void> {
     contract,
     tokenizerBase: process.env.AIAH_REVIEW_BASE_URL,
   })
-  console.log('Focused review ' + changes.base + ' → ' + changes.head)
+  console.error('Focused review ' + changes.base + ' → ' + changes.head)
   const counts = { candidate: 0, unknown: 0, 'no finding': 0 }
   let failed = 0
+  let findings = 0
   for (const unit of changes.units) {
     let result: Verdict
     try {
@@ -389,51 +391,39 @@ export async function main(args: string[]): Promise<void> {
       }
     }
     counts[result.status]++
-    if (unit.evidence) {
+    // A free-form contract may intentionally supersede an existing test.
+    // Only report an assertion we can independently check without resolving intent.
+    const finding =
+      !contract.trim() &&
+      confirmedFinding(process.cwd(), changes.base, changes.head, unit)
+    if (finding) {
+      findings++
       console.log(
-        'Related ' +
-          unit.evidence.kind +
-          ': ' +
-          JSON.stringify(unit.evidence.path) +
-          ':' +
-          unit.evidence.line,
+        `${JSON.stringify(unit.path)}:${unit.line} — ${finding.function} with ${JSON.stringify(finding.input)} now returns ${JSON.stringify(finding.actual)}. ` +
+          `The unchanged assertion at ${JSON.stringify(finding.test)}:${finding.line} expects ${JSON.stringify(finding.expected)}, which the previous version returned.`,
       )
     }
-    if (unit.countedTokens !== undefined) {
-      console.log(
-        'Formatted prompt: ' + unit.countedTokens + ' tokens (native count)',
-      )
-    }
-    console.log(
+    console.error(
       JSON.stringify(unit.path) +
         ':' +
         unit.line +
-        ' (' +
-        unit.side +
-        ') — ' +
+        ' — diagnostic: ' +
         result.status +
         ' — ' +
         result.detail,
     )
+    if (unit.countedTokens !== undefined) {
+      console.error(
+        'Formatted prompt: ' + unit.countedTokens + ' tokens (native count)',
+      )
+    }
   }
   for (const gap of changes.gaps) {
-    console.log('Unreviewed: ' + gap)
+    console.error('Unreviewed: ' + gap)
   }
-  console.log(
-    'Hunks assessed: ' +
-      changes.units.length +
-      '. Reproduced behavioral differences: ' +
-      counts.candidate +
-      '. No finding proposed: ' +
-      counts['no finding'] +
-      '. Unknown: ' +
-      counts.unknown +
-      '.',
-  )
-  if (counts.candidate) {
-    console.log(
-      'A reproducing input verifies the difference. The claimed caller contract and impact still need review.',
-    )
+  console.error('Model diagnostics: ' + JSON.stringify(counts))
+  if (!findings) {
+    console.log('No independently verified findings.')
   }
   if (failed) {
     throw new Error('Model or verification errors on ' + failed + ' hunk(s).')
