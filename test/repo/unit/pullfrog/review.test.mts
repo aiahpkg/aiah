@@ -65,11 +65,10 @@ const candidate = {
   contract: 'preserve a configured delay',
   explanation: 'zero is replaced',
   input: { value: 0 },
-  before: 0,
-  after: 30,
+  expected: 0,
 }
 
-it('corroborates matching input and output values and labels contract as claimed', () => {
+it('computes both outputs and checks the old result against the caller expectation', () => {
   const result = assess(unit, JSON.stringify(candidate))
   expect(result.status).toBe('candidate')
   expect(JSON.parse(result.detail)).toEqual({
@@ -82,7 +81,13 @@ it('corroborates matching input and output values and labels contract as claimed
 })
 
 it.each([
-  ['invented output', { ...candidate, after: 42 }, 'disagree'],
+  [
+    'new behavior fixes the requirement',
+    { ...candidate, expected: 30 },
+    'old behavior',
+  ],
+  ['wrong type', { ...candidate, expected: '0' }, 'old behavior'],
+  ['absent expectation', { ...candidate, expected: undefined }, 'incomplete'],
   [
     'equal observed values',
     { ...candidate, input: { value: 10 } },

@@ -103,8 +103,8 @@ limit and reports the reason for any skip.
 The workflow reads the frozen Git diff, asks Aiah about one hunk at a time,
 and checks each proposed counterexample against the old and new expressions.
 The **Focused code review** job summary records the input and both outputs
-when they match the claim. A reproduced difference still needs a human to
-confirm the requirement and impact. Unsupported expressions, inconclusive
+when the old result matches the proposed caller expectation and the new result
+differs. A human still needs to confirm the requirement and impact. Unsupported expressions, inconclusive
 responses, and skipped changes are listed separately. Pullfrog receives this
 report for its final response.
 
