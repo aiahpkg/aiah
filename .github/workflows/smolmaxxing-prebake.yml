@@ -124,6 +124,7 @@ jobs:
           tag="$image:$GITHUB_SHA"
           docker build -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" prebake
           docker run --rm "$tag" --version
+          docker image inspect --format 'Image size: {{.Size}} bytes' "$tag"
           docker push "$tag"
           ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
           echo "image=$ref" >> "$GITHUB_OUTPUT"
