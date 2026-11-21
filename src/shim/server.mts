@@ -128,6 +128,7 @@ export async function handleChatCompletions(
   body: string,
   response: ServerResponse,
 ): Promise<void> {
+  const started = performance.now()
   const parsed = parseChatCompletionsRequest(body, state.modelId)
   const messages = openAiToBackendMessages(parsed)
   const promptTokens = estimateTokens(joinContent(messages))
@@ -160,8 +161,12 @@ export async function handleChatCompletions(
     'content-type': 'text/event-stream',
   })
   const frames = buildChatCompletionChunks(completion, { includeUsage })
-  for (const frame of frames) {
+  for (const [index, frame] of frames.entries()) {
     response.write(`data: ${JSON.stringify(frame)}\n\n`)
+    // The second frame carries the first content or tool delta for nonempty replies.
+    if (index === 1 && (choice.message.content || choice.message.tool_calls?.length)) {
+      state.log(`  -> first_output_ms=${Math.round(performance.now() - started)}`)
+    }
   }
   response.write('data: [DONE]\n\n')
   response.end()
