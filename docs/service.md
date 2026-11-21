@@ -37,7 +37,7 @@ Aiah’s [Pullfrog workflow](../.github/workflows/pullfrog.yml) starts Gemma on
 the job runner, starts Aiah with the llama-server backend, and directs
 Pullfrog’s OpenCode client to Aiah’s loopback Chat Completions endpoint.
 The workflow calls `scripts/pullfrog/adapter.mts` to configure OpenCode and
-`scripts/pullfrog/verify.mts` to check Aiah’s completion log.
+`scripts/pullfrog/check/request-has-finish-reason.mts` to check Aiah’s completion log.
 The provider key is a local placeholder. GitHub Actions runner usage still
 applies.
 
