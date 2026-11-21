@@ -45,7 +45,7 @@ try {
     assert.match(pin ?? '', /^[0-9a-f]{40}$/)
     await run(
       process.execPath,
-      ['scripts/update/submodule/agent-clients.mts', 'init', suite.name],
+      ['scripts/update/submodule/pins.mts', 'init', suite.name],
       { cwd: root },
     )
     assert.equal(
