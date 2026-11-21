@@ -88,7 +88,7 @@ tests run offline.
 
 ### Refresh upstream protocol references
 
-Run `node scripts/update/protocol-refs.mts check` to compare pins with the
+Run `node scripts/update/submodule/protocol-refs.mts check` to compare pins with the
 latest stable release tags (within each supported OpenCode major). A stale pin
 returns exit code 1. Use `update` to stage the new gitlinks and refresh the
 tag metadata, source links and CLI versions. Use `init` to inspect the pinned
