@@ -66,6 +66,12 @@ The pinned Pullfrog OpenCode v2 runner counts text deltas as progress and
 logs the answer when the text block ends. Prompt processing still happens
 before the first text arrives. [Pullfrog event handler](https://github.com/pullfrog/pullfrog/blob/1f9a2b759b9328677661afb465550adeff6e5b58/agents/opencode2.ts#L372-L391)
 
+The read-only adapter allows Pullfrog to select its review mode, read files,
+and report progress. In **Verify Pullfrog reached Aiah**, `first_output_ms`
+measures time from the streaming handler starting to Aiah writing the first
+content or tool delta. `stream_duration_ms` measures through the end of that
+response. Pullfrog can make several requests per review.
+
 Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
