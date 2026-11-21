@@ -33,7 +33,7 @@ jobs:
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
-          image: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-runtime@sha256:97e8eaafd4abfbf735d1f24793528819af6bc62154a83eff2e1a98e8483e6890' }}
+          image: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-llama@sha256:fe3307b15ab7b0ae48f06a97e10c6d60a94e7e22faedf1e5d965ab874083e9c5' }}
           token: ${{ github.token }}
           serve: 'true'
           warmup: 'false'

@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 30
     env:
       KIND: ${{ github.event_name == 'pull_request' && 'prose' || 'dependencies' }}
-      IMAGE: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-runtime@sha256:97e8eaafd4abfbf735d1f24793528819af6bc62154a83eff2e1a98e8483e6890' }}
+      IMAGE: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-llama@sha256:fe3307b15ab7b0ae48f06a97e10c6d60a94e7e22faedf1e5d965ab874083e9c5' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

@@ -47,6 +47,14 @@ Use `scripts/repo/smolmaxxing/runtime.sh prepare NEW_DIRECTORY` to inspect the p
 
 The Chrome-based Gemma cache uses the existing provider-independent `pnpm run cache prepare-image` recipe. It accepts a named Buildx builder with `--builder`. Mounting the Chrome installer and decoder packages only during the build keeps their compressed copies out of the image layers. Decoder extraction uses a temporary mount. The final image keeps objdump, its libraries and package copyrights, and omits Playwright's TypeScript declarations and interactive viewer assets. For Depot remote container builds, configure the Depot Buildx driver and select it as the recipe’s builder. [Browser cache guide](cache-diagnostics.md) · [Depot Buildx integration](https://depot.dev/docs/container-builds/how-to-guides/docker-build)
 
+## The aiah-llama container
+
+`ghcr.io/jdalton/aiah-llama` runs the Linux x64 `llama-server` executable
+built from Aiah’s patched llama.cpp. The image includes the loader, shared
+libraries, CA certificates, and license notices. The prepare action supplies
+the GGUF model as a separate read-only mount. Pullfrog and automation review
+pin this image by digest.
+
 ## Start a short-lived automation job
 
 On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. Pass the immutable image reference from the prebake’s **publish-image** summary to the local action:
