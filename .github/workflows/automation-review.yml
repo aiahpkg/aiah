@@ -12,7 +12,7 @@ jobs:
   review:
     runs-on: ubuntu-24.04
     outputs:
-      work: ${{ steps.discover.outputs.work }}
+      changes: ${{ steps.patch.outputs.changes }}
     timeout-minutes: 30
     env:
       KIND: ${{ github.event_name == 'pull_request' && 'prose' || 'dependencies' }}
@@ -43,14 +43,26 @@ jobs:
         env:
           ENDPOINT: ${{ steps.prepare.outputs.endpoint }}
         run: python3 scripts/repo/automation/review.py review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
-      - name: Install and fuzz candidate updates
+      - name: Detect changes eligible for a dependency PR
+        id: patch
         if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
         run: |
+          if git diff --quiet -- package.json pnpm-workspace.yaml pnpm-lock.yaml; then
+            echo 'changes=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changes=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install and check candidate updates
+        if: steps.patch.outputs.changes == 'true'
+        run: |
           pnpm install --no-frozen-lockfile
+          pnpm install --frozen-lockfile
+          pnpm run check
+          node scripts/repo/check/snapshot-files.mts
           pnpm run fuzz
           git diff --binary -- package.json pnpm-workspace.yaml pnpm-lock.yaml > dependency-updates.patch
           test -s dependency-updates.patch
-      - if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
+      - if: steps.patch.outputs.changes == 'true'
         uses: ./.github/actions/vowen/upload-artifact
         with:
           name: fuzz-tested-dependency-updates
@@ -58,7 +70,7 @@ jobs:
 
   open-pr:
     needs: review
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.review.outputs.work == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.review.outputs.changes == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: read

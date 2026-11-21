@@ -103,6 +103,27 @@ and saving their separate credentials. Add `--preview` to inspect the steps.
 Use the numeric App ID as a repository variable and its PEM as a repository
 secret. GitHub supplies Metadata read for both installations.
 
+For the GitHub App name, use `@<user>/pr-bot` and `@<user>/release-bot`.
+For example, `@jdalton/pr-bot` appears in the App settings and GitHub uses
+`jdalton-pr-bot` in the App URL. Choose globally unique names within GitHub’s
+34-character limit. Use the repository URL as the homepage, disable webhooks,
+and choose **Only on this account**. During installation, select **Only select
+repositories** and choose the repository that runs the workflow.
+[GitHub App registration guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+
+Use Vowen’s `setting-up-private-github-apps/scripts/prepare-badge.mts`
+with `--owner OWNER --out bot-avatar.png`. It resolves the GitHub avatar and
+renders the shared robot SVG at 112 px on a 200 px badge with a 6 px white
+silhouette contour. The contour sits 8 px from the right and 4 px from the
+top or bottom. The generator selects the quieter corner by measuring detail
+and contrast under the silhouette, preferring the bottom on a tie. Use the
+printed background color and check the circular preview at 32 px.
+
+In each App’s **General → Display information**, upload the generated PNG,
+choose **Set new avatar**, and enter the printed hex value in **Badge
+background color**.
+[GitHub badge guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-custom-badge-for-your-github-app)
+
 | Bot     | App ID variable         | Private key secret           | Repository permissions              |
 | ------- | ----------------------- | ---------------------------- | ----------------------------------- |
 | PR      | AIAH_PR_BOT_APP_ID      | AIAH_PR_BOT_PRIVATE_KEY      | Contents write, Pull requests write |
@@ -114,3 +135,11 @@ Run **Aiah automation review** manually on the default branch to exercise the
 same flow. The Release bot publishes a GitHub release after a `v*` tag passes
 release checks. Configure it before pushing a release tag. Each delivery job
 mints a short-lived token for the current repository.
+
+### Verify a weekly maintenance run locally
+
+From the Aiah checkout, run `node scripts/repo/update/check-brace-expansion.mts VERSION`
+to test an unpatched candidate in an isolated package. Weekly discovery includes
+eligible patched candidates in the review and holds their manifest changes
+for patch maintenance. Run `pnpm install --frozen-lockfile`, `pnpm run check`,
+and `node scripts/repo/check/snapshot-files.mts` after refreshing a patch.

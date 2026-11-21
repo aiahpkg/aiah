@@ -58,11 +58,7 @@ if (values.bots) {
     steps.push(
       [
         apps + '/new',
-        'Create a separate ' +
-          role +
-          ' bot under ' +
-          target.owner.login +
-          '. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository ' +
+        `Create @${target.owner.login}/${role.toLowerCase()}-bot. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository ` +
           permissions +
           ' read and write. Leave other optional permissions disabled.',
       ],
@@ -76,7 +72,7 @@ if (values.bots) {
       ],
       [
         apps,
-        'Record the numeric App ID and generate a private key for this bot.',
+        `Get the owner’s photo with gh api users/${target.owner.login} --jq .avatar_url. Under Display information, upload the photo with a large outlined 🤖 in the lower right. Match Badge background color to the image edge. Record the numeric App ID and generate a private key for this bot.`,
         true,
       ],
       [

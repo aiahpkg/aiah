@@ -76,6 +76,21 @@ Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
 
+### Review a pull request one change at a time
+
+In **Actions → Pullfrog → Run workflow**, enter a PR number in `review`.
+A full commit SHA with a parent reviews the commit against its first parent. Use `contract`
+for the caller’s expected behavior and `path` to limit the review to one file.
+For example, run `gh workflow run pullfrog.yml -f review=123 -f path=src/example.mts -f 'contract=A configured zero must be preserved.'`.
+
+The workflow reads the frozen Git diff, asks Aiah about one hunk at a time,
+and checks each proposed counterexample against the old and new expressions.
+The **Focused code review** job summary records the input and both outputs
+when they match the claim. A reproduced difference still needs a human to
+confirm the requirement and impact. Unsupported expressions, inconclusive
+responses, and skipped changes are listed separately. Pullfrog receives this
+report for its final response.
+
 ## Agent client compatibility
 
 | Client             | Local API               | Configuration                                                                                                                                   |

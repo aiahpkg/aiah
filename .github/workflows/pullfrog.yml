@@ -7,6 +7,15 @@ on:
         description: Task for the local Aiah model
         type: string
         default: 'Reply with the phrase Aiah is serving Pullfrog.'
+      review:
+        description: Focused review of a PR number or full commit SHA
+        type: string
+      contract:
+        description: Expected caller-visible behavior for the focused review
+        type: string
+      path:
+        description: Optional exact file path within the review
+        type: string
       opencode:
         description: OpenCode client generation
         type: choice
@@ -18,17 +27,19 @@ on:
 permissions:
   contents: read
   packages: read
+  pull-requests: read
   id-token: write
 jobs:
   pullfrog:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.review && 45 || 30 }}
     env:
       AIAH_CONTEXT: '32768'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: ${{ inputs.review && '0' || '1' }}
       - uses: ./.github/actions/setup-project
       - id: gemma
         uses: ./.github/actions/prepare-gemma
@@ -49,17 +60,26 @@ jobs:
             http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
       - name: Configure Pullfrog for local Aiah inference
         run: node scripts/pullfrog/adapter.mts
+      - name: Verify focused review findings
+        id: review
+        if: inputs.review != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_TARGET: ${{ inputs.review }}
+          REVIEW_CONTRACT: ${{ inputs.contract }}
+          REVIEW_PATH: ${{ inputs.path }}
+        run: node scripts/pullfrog/review-workflow.mts
       - name: Run Pullfrog against Aiah
         uses: pullfrog/pullfrog@1f9a2b759b9328677661afb465550adeff6e5b58
         with:
           model: openai-compatible/byok
-          prompt: ${{ inputs.prompt }}
+          prompt: ${{ steps.review.outputs.prompt || inputs.prompt }}
           push: disabled
           shell: disabled
           timeout: 12m
         env:
           # The default connectivity probe has no repository learnings to record.
-          PULLFROG_DISABLE_LEARNINGS_REFLECTION: ${{ inputs.prompt == 'Reply with the phrase Aiah is serving Pullfrog.' && '1' || '0' }}
+          PULLFROG_DISABLE_LEARNINGS_REFLECTION: ${{ (inputs.review || inputs.prompt == 'Reply with the phrase Aiah is serving Pullfrog.') && '1' || '0' }}
           PULLFROG_OPENCODE_VERSION: ${{ inputs.opencode || '2' }}
       - name: Verify Pullfrog reached Aiah
         if: always()

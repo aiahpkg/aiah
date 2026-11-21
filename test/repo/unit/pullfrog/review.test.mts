@@ -1,0 +1,246 @@
+import { execFile, execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { afterEach, expect, it } from 'vitest'
+
+import {
+  assess,
+  completionUrl,
+  readChanges,
+} from '../../../../scripts/pullfrog/review.mts'
+
+const roots: string[] = []
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { force: true, recursive: true })
+  }
+})
+
+function fixture() {
+  const cwd = mkdtempSync(join(tmpdir(), 'aiah-review-'))
+  roots.push(cwd)
+  function git(...args: string[]) {
+    return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  }
+  function write(path: string, body: string | Buffer) {
+    writeFileSync(join(cwd, path), body)
+  }
+  function commit() {
+    git('add', '--all')
+    git(
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.org',
+      '-c',
+      'commit.gpgsign=false',
+      'commit',
+      '-qm',
+      'fixture',
+    )
+    return git('rev-parse', 'HEAD')
+  }
+  git('init', '-q')
+  const name = 'defaults.ts'
+  const old =
+    'function delay(value: number | undefined) {\n  return value ?? 30;\n}'
+  write(name, old)
+  return { cwd, write, commit, git, name, old }
+}
+
+const unit = {
+  path: 'defaults.ts',
+  line: 2,
+  side: 'head' as const,
+  patch:
+    '@@ -1,3 +1,3 @@\n function delay(value: number | undefined) {\n-  return value ?? 30;\n+  return value || 30;\n }',
+}
+const candidate = {
+  verdict: 'regression',
+  contract: 'preserve a configured delay',
+  explanation: 'zero is replaced',
+  input: { value: 0 },
+  before: 0,
+  after: 30,
+}
+
+it('corroborates matching input and output values and labels contract as claimed', () => {
+  const result = assess(unit, JSON.stringify(candidate))
+  expect(result.status).toBe('candidate')
+  expect(JSON.parse(result.detail)).toEqual({
+    input: { value: 0 },
+    before: 0,
+    after: 30,
+    claimedContract: candidate.contract,
+    suspectedImpact: candidate.explanation,
+  })
+})
+
+it.each([
+  ['invented output', { ...candidate, after: 42 }, 'disagree'],
+  [
+    'equal observed values',
+    { ...candidate, input: { value: 10 } },
+    'no difference',
+  ],
+  ['insufficient evidence', { ...candidate, contract: '' }, 'incomplete'],
+  ['missing bindings', { ...candidate, input: [0] }, 'incomplete'],
+  ['missing claim', { verdict: 'unknown' }, 'missing context'],
+  [
+    'unreplayable input',
+    { ...candidate, input: { other: 0 } },
+    'outside verifier',
+  ],
+])('abstains on %s', (_label, result, detail) => {
+  expect(assess(unit, JSON.stringify(result))).toEqual({
+    status: 'unknown',
+    detail: expect.stringContaining(detail),
+  })
+})
+
+it('distinguishes model-level no finding from gaps and handles fenced JSON', () => {
+  expect(assess(unit, '```json\n{"verdict":"no finding"}\n```').status).toBe(
+    'no finding',
+  )
+  expect(assess(unit, 'Approved!').status).toBe('unknown')
+  expect(assess(unit, 'x'.repeat(32_769)).status).toBe('unknown')
+})
+
+it('isolates hunks, picks the change line and handles added, deleted and binary files', () => {
+  const { cwd, write, commit, name, old } = fixture()
+  const padding = '\n// unchanged'.repeat(12)
+  write(name, old + padding + '\nconst a = 1\n')
+  write('removed.py', 'return list(names)\n')
+  const base = commit()
+  write(name, old.replace('??', '||') + padding + '\nconst a = 2\n')
+  rmSync(join(cwd, 'removed.py'))
+  write('file\twith spaces.ts', 'export const version = 1\n')
+  write('image.bin', Buffer.from([0, 1, 2]))
+  const head = commit()
+  const { units, gaps } = readChanges(cwd, { base, head })
+  expect(units.map(x => [x.path, x.line, x.side])).toEqual([
+    [name, 2, 'head'],
+    [name, 16, 'head'],
+    ['file\twith spaces.ts', 1, 'head'],
+    ['removed.py', 1, 'base'],
+  ])
+  expect(units[0]!.patch).not.toContain('const a')
+  expect(gaps).toEqual(['"image.bin" (binary change)'])
+  expect(readChanges(cwd, { base, head, path: name }).units).toHaveLength(2)
+})
+
+it('uses merge-base for diverged branches without inspecting the working tree', () => {
+  const { cwd, write, commit, git, name, old } = fixture()
+  const ancestor = commit()
+  write('base.ts', 'export const x = true\n')
+  const base = commit()
+  git('checkout', '-q', '--detach', ancestor)
+  write(name, old.replace('??', '||'))
+  const head = commit()
+  write(name, 'uncommitted text')
+  const review = readChanges(cwd, { base, head })
+  expect(review.base).toBe(ancestor)
+  expect(review.units.map(u => u.path)).toEqual([name])
+  expect(review.units[0]!.patch).not.toContain('uncommitted')
+  expect(() => readChanges(cwd, { base: '--help', head })).toThrow(
+    'full Git commit SHAs',
+  )
+})
+
+it('records coverage for oversized changes and limits on the number of hunks', () => {
+  const { cwd, write, commit } = fixture()
+  const base = commit()
+  write('0-large.ts', 'x'.repeat(8001))
+  for (let i = 0; i < 11; i++) {
+    write('item' + i + '.ts', 'const x=1\n')
+  }
+  const head = commit()
+  const { units, gaps } = readChanges(cwd, { base, head })
+  expect(units).toHaveLength(10)
+  expect(gaps).toHaveLength(2)
+  expect(gaps.join('\n')).toContain('8000 characters')
+  expect(gaps.join('\n')).toContain('hunk limit')
+})
+
+it('requires an explicit loopback address', () => {
+  expect(completionUrl('http://[::1]:8911/v1/').pathname).toBe(
+    '/v1/chat/completions',
+  )
+  for (const address of [
+    'https://example.org/v1',
+    'http://localhost.example.org/v1',
+    'http://me@127.0.0.1/v1',
+    'http://127.0.0.1/bad',
+  ]) {
+    expect(() => completionUrl(address)).toThrow('loopback')
+  }
+})
+
+it('performs isolated HTTP completions and verifies them via the normal CLI', async () => {
+  const { cwd, write, commit, name, old } = fixture()
+  const base = commit()
+  write(name, old.replace('??', '||'))
+  write('keep.ts', 'export const value = true\n')
+  const head = commit()
+  const prompts: Array<{ path: string; contract: string; patch: string }> = []
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) {
+      chunks.push(chunk)
+    }
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString())
+    expect(messages.map((m: { role: string }) => m.role)).toEqual([
+      'system',
+      'user',
+    ])
+    const prompt = JSON.parse(messages[1].content)
+    prompts.push(prompt)
+    res.end(
+      JSON.stringify({
+        choices: [
+          {
+            finish_reason: 'stop',
+            message: {
+              content: JSON.stringify(
+                prompt.path === name ? candidate : { verdict: 'no finding' },
+              ),
+            },
+          },
+        ],
+      }),
+    )
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      throw new Error('Expected TCP')
+    }
+    const script = fileURLToPath(
+      new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
+    )
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [script, '--base', base, '--head', head, '--contract', 'preserve zero'],
+      {
+        cwd,
+        env: {
+          ...process.env,
+          AIAH_REVIEW_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
+        },
+      },
+    )
+    expect(prompts.map(p => p.path)).toEqual([name, 'keep.ts'])
+    expect(prompts[0]!.contract).toBe('preserve zero')
+    expect(stdout).toContain('Reproduced behavioral differences: 1')
+    expect(stdout).toContain('No finding proposed: 1')
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close(error => (error ? reject(error) : resolve())),
+    )
+  }
+})
