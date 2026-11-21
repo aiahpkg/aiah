@@ -46,14 +46,8 @@ jobs:
           echo "$!" > "$RUNNER_TEMP/aiah-serve.pid"
           curl --fail --silent --show-error --retry 10 --retry-connrefused \
             http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
-      - name: Limit the pilot agent to reading files and reporting its result
-        run: |
-          # Keep the CPU runner's prompt within Pullfrog's first-response budget.
-          # This agent configuration is local to the disposable job checkout.
-          mkdir -p .opencode
-          cat > .opencode/opencode.json <<'JSON'
-          {"agent":{"build":{"permission":{"*":"deny","read":"allow","pullfrog_report_progress":"allow"}}}}
-          JSON
+      - name: Configure Pullfrog for local Aiah inference
+        run: node scripts/pullfrog/adapter.mts
       - name: Run Pullfrog against Aiah
         uses: pullfrog/pullfrog@1f9a2b759b9328677661afb465550adeff6e5b58
         with:
@@ -64,17 +58,10 @@ jobs:
           timeout: 12m
         env:
           PULLFROG_OPENCODE_VERSION: ${{ inputs.opencode || '2' }}
-          OPENAI_COMPATIBLE_BASE_URL: http://127.0.0.1:8402/v1
-          OPENAI_COMPATIBLE_API_KEY: local
-          OPENAI_COMPATIBLE_MODEL: llama-server
-          OPENAI_COMPATIBLE_CONTEXT: ${{ env.AIAH_CONTEXT }}
-          OPENAI_COMPATIBLE_MAX_OUTPUT: '1024'
       - name: Verify Pullfrog reached Aiah
         if: always()
         run: |
-          log="$RUNNER_TEMP/aiah-serve.log"
           if [[ -f "$RUNNER_TEMP/aiah-serve.pid" ]]; then
             kill "$(cat "$RUNNER_TEMP/aiah-serve.pid")" || true
           fi
-          grep '^POST /v1/chat/completions model=llama-server ' "$log"
-          grep '^  -> finish_reason=' "$log"
+          node scripts/pullfrog/verify.mts
