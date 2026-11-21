@@ -85,7 +85,7 @@ export function cancelStreamReader(
 
 export async function consumeStream(
   iterable: AsyncIterable<string> | ReadableStream<string>,
-  onChunk: (chunk: string) => void | Promise<void>,
+  onChunk: (chunk: string) => unknown,
   signal?: AbortSignal | undefined,
 ): Promise<boolean> {
   const reader = createStreamReader(iterable)
@@ -159,9 +159,7 @@ export async function readChunks(
   iterable: AsyncIterable<string> | ReadableStream<string>,
 ): Promise<string[]> {
   const chunks: string[] = []
-  await consumeStream(iterable, chunk => {
-    chunks.push(chunk)
-  })
+  await consumeStream(iterable, chunk => chunks.push(chunk))
   return chunks
 }
 
