@@ -17,12 +17,17 @@ on:
       - 'upstream/smolmaxxing'
       - 'patches/smolmaxxing/**'
       - 'scripts/repo/smolmaxxing/**'
+      - '!scripts/repo/smolmaxxing/images.pin'
       - 'scripts/repo/prebake/**'
   pull_request:
     paths: *runtime_paths
 
 permissions:
   contents: read
+
+concurrency:
+  group: smolmaxxing-runtime-prebake-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   prebake-aiah-llama:
@@ -106,33 +111,27 @@ jobs:
       packages: write
       actions: read
     outputs:
-      image: ${{ steps.publish.outputs.image }}
-      baked_ranges: ${{ steps.publish.outputs.baked_ranges }}
-    env:
-      BAKE_MODEL_RANGES: ${{ vars.AIAH_BAKE_MODEL_RANGES != 'false' }}
+      lean: ${{ steps.publish.outputs.lean }}
+      baked: ${{ steps.publish.outputs.baked }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - uses: ./.github/actions/vowen/download-artifact
         with:
           name: llama-server-smolmaxxing-linux-x64
           path: prebake
-      - if: env.BAKE_MODEL_RANGES == 'true'
-        uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Compute baked model range cache key
         id: range-key
-        if: env.BAKE_MODEL_RANGES == 'true'
         env:
           INPUTS: ${{ hashFiles('scripts/repo/smolmaxxing/gemma.pin', 'scripts/repo/smolmaxxing/download-model.py', 'scripts/repo/smolmaxxing/update-model.py') }}
         run: echo "key=aiah-baked-model-ranges-v1-$INPUTS" >> "$GITHUB_OUTPUT"
       - name: Restore baked model ranges
         id: ranges
-        if: env.BAKE_MODEL_RANGES == 'true'
         env:
           RANGE_CACHE_KEY: ${{ steps.range-key.outputs.key }}
         run: node .vowen/scripts/cache/restore.mts --key "$RANGE_CACHE_KEY" --path prebake/model-ranges
       - name: Verify or fetch baked model ranges
         id: bake
-        if: env.BAKE_MODEL_RANGES == 'true'
         run: |
           cmp scripts/repo/smolmaxxing/gemma.pin prebake/gemma.pin
           if [[ ! -d prebake/model-ranges ]] || ! python3 scripts/repo/smolmaxxing/download-model.py --pin prebake/gemma.pin --verify-baked prebake/model-ranges; then
@@ -151,28 +150,37 @@ jobs:
         run: |
           (cd prebake && sha256sum -c SHA256SUMS)
           chmod +x prebake/llama-server
-          labels=()
-          if [[ $BAKE_MODEL_RANGES == true ]]; then
-            range_pin=$(sha256sum < prebake/gemma.pin)
-            labels=(--label "io.aiah.model-range-pin=${range_pin%% *}")
-            echo 'baked_ranges=true' >> "$GITHUB_OUTPUT"
-          else
-            mkdir prebake/model-ranges
-            echo 'baked_ranges=false' >> "$GITHUB_OUTPUT"
-          fi
-          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
-          tag="$image:$GITHUB_SHA"
-          docker build -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" "${labels[@]}" prebake
-          docker run --rm "$tag" --version
-          docker image inspect --format 'Image size: {{.Size}} bytes' "$tag"
-          docker push "$tag"
-          ref=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
-          echo "image=$ref" >> "$GITHUB_OUTPUT"
-          echo "Runtime image: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+          range_pin=$(sha256sum < prebake/gemma.pin)
+          for variant in lean baked; do
+            tag="$image:$GITHUB_SHA-$variant"
+            labels=()
+            if [[ $variant == baked ]]; then
+              labels=(--label "io.aiah.model-range-pin=${range_pin%% *}")
+            fi
+            docker build --target "$variant" -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" "${labels[@]}" prebake
+            docker run --rm "$tag" --version
+            docker push "$tag"
+            ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")
+            echo "$variant=$ref" >> "$GITHUB_OUTPUT"
+            echo "- $variant: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+            docker buildx imagetools inspect --raw "$ref" > "$RUNNER_TEMP/$variant-manifest.json"
+          done
+          layer_sizes=$(jq -nc --slurpfile lean "$RUNNER_TEMP/lean-manifest.json" --slurpfile baked "$RUNNER_TEMP/baked-manifest.json" '
+            $lean[0].layers as $runtime | $baked[0].layers as $full |
+            if ($full[:($runtime | length)] == $runtime and ($full | length) == ($runtime | length) + 1) then
+              {lean_layer_bytes: ($runtime | map(.size) | add), baked_layer_bytes: ($full | map(.size) | add), extra_baked_range_bytes: $full[-1].size}
+            else error("the baked image must reuse all lean layers and add one range layer") end
+          ')
+          printf '%s\n' "$layer_sizes" | tee -a "$GITHUB_STEP_SUMMARY"
 
   smoke-image:
     needs: publish-aiah-llama
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [lean, baked]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -182,8 +190,8 @@ jobs:
       - id: prepare
         uses: ./.github/actions/prepare-gemma
         with:
-          image: ${{ needs.publish-aiah-llama.outputs.image }}
-          baked_ranges: ${{ needs.publish-aiah-llama.outputs.baked_ranges }}
+          image: ${{ needs.publish-aiah-llama.outputs[matrix.variant] }}
+          baked_ranges: ${{ matrix.variant == 'baked' }}
           token: ${{ github.token }}
           serve: 'true'
       - name: Verify two requests on one server
@@ -192,3 +200,20 @@ jobs:
         run: |
           python3 test/scripts/gemma-response.py "$ENDPOINT"
           python3 test/scripts/gemma-response.py "$ENDPOINT"
+
+  tag-verified-images:
+    needs: [publish-aiah-llama, smoke-image]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Update the lean and baked tags after smoke tests pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LEAN_IMAGE: ${{ needs.publish-aiah-llama.outputs.lean }}
+          BAKED_IMAGE: ${{ needs.publish-aiah-llama.outputs.baked }}
+        run: |
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
+          docker buildx imagetools create --prefer-index=false --tag "$image:lean" "$LEAN_IMAGE"
+          docker buildx imagetools create --prefer-index=false --tag "$image:baked" --tag "$image:$GITHUB_SHA" "$BAKED_IMAGE"

@@ -50,10 +50,13 @@ The Chrome-based Gemma cache uses the existing provider-independent `pnpm run ca
 ## The aiah-llama container
 
 `ghcr.io/jdalton/aiah-llama` runs the Linux x64 `llama-server` executable
-built from Aiah’s patched llama.cpp. The image includes the loader, shared
-libraries, CA certificates, license notices, and a set of verified model
-ranges. The prepare action assembles the complete GGUF in a read-only mount.
-Pullfrog and automation review select an image by digest from `images.pin`.
+built from Aiah’s patched llama.cpp. The `:lean` and `:baked` tags share the
+runtime layers, which include the loader, shared libraries, CA certificates,
+and license notices. `:baked` adds one layer of verified model ranges. The
+prepare action assembles the complete GGUF and mounts it read-only. Pullfrog
+and automation review select an image by digest from `images.pin`. Prebake
+publishes both `<commit>-lean` and `<commit>-baked` and updates the short tags
+after both smoke tests pass.
 
 ## Start a short-lived automation job
 

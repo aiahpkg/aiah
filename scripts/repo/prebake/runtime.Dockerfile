@@ -13,8 +13,10 @@ RUN set -eu; \
     mkdir -m 1777 /rootfs/tmp; \
     chroot /rootfs /usr/local/bin/llama-server --version
 
-FROM scratch
+FROM scratch AS lean
 COPY --from=build /rootfs/ /
 COPY LICENSE-* SOURCES /usr/share/doc/aiah-llama/
-COPY model-ranges/ /usr/share/aiah/model-ranges/
 ENTRYPOINT ["/usr/local/bin/llama-server"]
+
+FROM lean AS baked
+COPY model-ranges/ /usr/share/aiah/model-ranges/
