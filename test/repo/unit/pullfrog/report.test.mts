@@ -39,27 +39,31 @@ it('keeps model accusations out of the Actions summary and escapes finding text'
     }
     mkdirSync(join(cwd, 'scripts/pullfrog'), { recursive: true })
     const summary = join(cwd, 'summary.md')
-    const run = (stdout: string, status: number) => {
+    const run = (stdout: string, status: number, contract = '') => {
       writeFileSync(summary, '')
       writeFileSync(
         join(cwd, 'scripts/pullfrog/review.mts'),
-        `console.error('UNVERIFIED BUG'); console.log(${JSON.stringify(stdout)}); process.exitCode=${status}`,
+        `console.error('UNVERIFIED BUG', process.argv.includes('--verify-only') ? 'assertions only' : 'diagnostics enabled'); console.log(${JSON.stringify(stdout)}); process.exitCode=${status}`,
       )
       return spawnSync(process.execPath, [script], {
         cwd,
         encoding: 'utf8',
         env: {
           ...process.env,
-          REVIEW_TARGET: git('rev-parse', 'HEAD').trim(),
           GITHUB_STEP_SUMMARY: summary,
+          REVIEW_CONTRACT: contract,
+          REVIEW_DIAGNOSTICS: 'false',
+          REVIEW_TARGET: git('rev-parse', 'HEAD').trim(),
         },
       })
     }
     const successful = run('literal mismatch for "<title>"', 0)
     expect(successful.status).toBe(0)
     expect(successful.stdout).toContain('UNVERIFIED BUG')
+    expect(successful.stdout).toContain('assertions only')
     expect(readFileSync(summary, 'utf8')).toContain('&lt;title&gt;')
     expect(readFileSync(summary, 'utf8')).not.toContain('UNVERIFIED')
+    expect(run('', 0, 'preserve zero').stdout).toContain('diagnostics enabled')
     expect(run('', 1).status).not.toBe(0)
     expect(readFileSync(summary, 'utf8')).toContain('incomplete')
   } finally {

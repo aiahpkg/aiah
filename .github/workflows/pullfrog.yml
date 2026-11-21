@@ -16,6 +16,10 @@ on:
       path:
         description: Optional exact file path within the review
         type: string
+      diagnostics:
+        description: Run Gemma diagnostics in addition to focused verification
+        type: boolean
+        default: false
       opencode:
         description: OpenCode client generation
         type: choice
@@ -33,6 +37,8 @@ jobs:
   pullfrog:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.review && 45 || 30 }}
+    env:
+      REVIEW_DIAGNOSTICS: ${{ inputs.diagnostics || inputs.contract != '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -40,10 +46,12 @@ jobs:
           fetch-depth: ${{ inputs.review && '0' || '1' }}
       - uses: ./.github/actions/setup-project
       - name: Set the model and review context window
+        if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
         env:
           AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
         run: node scripts/pullfrog/context.mts >> "$GITHUB_ENV"
       - id: gemma
+        if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
         uses: ./.github/actions/prepare-gemma
         with:
           image: ${{ vars.AIAH_RUNTIME_IMAGE }}
@@ -68,11 +76,11 @@ jobs:
       - name: Verify focused review findings
         if: inputs.review != ''
         env:
-          GH_TOKEN: ${{ github.token }}
           AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outputs.endpoint }}
-          REVIEW_TARGET: ${{ inputs.review }}
+          GH_TOKEN: ${{ github.token }}
           REVIEW_CONTRACT: ${{ inputs.contract }}
           REVIEW_PATH: ${{ inputs.path }}
+          REVIEW_TARGET: ${{ inputs.review }}
         run: node scripts/pullfrog/review-workflow.mts
       - name: Run Pullfrog against Aiah
         uses: pullfrog/pullfrog@1f9a2b759b9328677661afb465550adeff6e5b58

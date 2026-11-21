@@ -36,6 +36,7 @@ interface Range {
   path?: string | undefined
   contract?: string | undefined
   tokenizerBase?: string | undefined
+  verifyOnly?: boolean | undefined
 }
 
 const gitOptions = [
@@ -96,7 +97,7 @@ async function addHunks(
   cwd: string,
   base: string,
   range: Range,
-  window: number,
+  window: number | undefined,
 ): Promise<void> {
   const label = JSON.stringify(path)
   const patches = diff.split(/\n(?=@@ -\d)/).slice(1)
@@ -127,6 +128,10 @@ async function addHunks(
       Number(side === 'base' ? header[1] : header[2]) + Math.max(0, context)
     const unit: ReviewUnit = { path, line, side, patch }
     unit.evidence = findEvidence(cwd, side === 'base' ? base : range.head, unit)
+    if (window === undefined) {
+      units.push(unit)
+      continue
+    }
     let gap = await fitReview(
       unit,
       range.contract ?? '',
@@ -170,8 +175,8 @@ export async function readChanges(cwd: string, range: Range) {
   ])
     .split('\0')
     .filter(Boolean)
-  const window = contextTokens()
-  if (window <= REVIEW_OUTPUT_TOKENS) {
+  const window = range.verifyOnly ? undefined : contextTokens()
+  if (window !== undefined && window <= REVIEW_OUTPUT_TOKENS) {
     throw new Error('The context window is too small for the response reserve.')
   }
   const units: ReviewUnit[] = []
@@ -346,40 +351,38 @@ export function assess(unit: ReviewUnit, answer: string): Verdict {
   }
 }
 
-export async function main(args: string[]): Promise<void> {
-  const { values } = parseArgs({
-    args,
-    options: {
-      base: { type: 'string' },
-      head: { type: 'string' },
-      path: { type: 'string' },
-      contract: { type: 'string' },
-    },
-  })
-  const { base, head, path, contract = '' } = values
-  if (!base || !head) {
-    throw new Error(
-      'Usage: node scripts/pullfrog/review.mts --base SHA --head SHA [--path FILE] [--contract TEXT]',
-    )
+function reportVerifiedFindings(
+  cwd: string,
+  changes: Awaited<ReturnType<typeof readChanges>>,
+  contract: string,
+): void {
+  let findings = 0
+  // A free-form contract may intentionally supersede an existing test.
+  if (!contract.trim()) {
+    for (const unit of changes.units) {
+      const finding = confirmedFinding(cwd, changes.base, changes.head, unit)
+      if (finding) {
+        findings++
+        console.log(
+          `${JSON.stringify(unit.path)}:${unit.line} — ${finding.function} with ${JSON.stringify(finding.input)} now returns ${JSON.stringify(finding.actual)}. ` +
+            `The unchanged assertion at ${JSON.stringify(finding.test)}:${finding.line} expects ${JSON.stringify(finding.expected)}, which the previous version returned.`,
+        )
+      }
+    }
   }
-  if (contract.length > 3000) {
-    throw new Error('Contract exceeds 3000 characters.')
+  if (!findings) {
+    console.log('No independently verified findings.')
   }
-  const endpoint = completionUrl(
-    process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
-  )
-  const changes = await readChanges(process.cwd(), {
-    base,
-    head,
-    path,
-    contract,
-    tokenizerBase: process.env.AIAH_REVIEW_BASE_URL,
-  })
-  console.error('Focused review ' + changes.base + ' → ' + changes.head)
+}
+
+async function reportDiagnostics(
+  units: ReviewUnit[],
+  contract: string,
+  endpoint: URL,
+): Promise<void> {
   const counts = { candidate: 0, unknown: 0, 'no finding': 0 }
   let failed = 0
-  let findings = 0
-  for (const unit of changes.units) {
+  for (const unit of units) {
     let result: Verdict
     try {
       result = assess(unit, await askReviewer(unit, contract, endpoint))
@@ -391,18 +394,6 @@ export async function main(args: string[]): Promise<void> {
       }
     }
     counts[result.status]++
-    // A free-form contract may intentionally supersede an existing test.
-    // Only report an assertion we can independently check without resolving intent.
-    const finding =
-      !contract.trim() &&
-      confirmedFinding(process.cwd(), changes.base, changes.head, unit)
-    if (finding) {
-      findings++
-      console.log(
-        `${JSON.stringify(unit.path)}:${unit.line} — ${finding.function} with ${JSON.stringify(finding.input)} now returns ${JSON.stringify(finding.actual)}. ` +
-          `The unchanged assertion at ${JSON.stringify(finding.test)}:${finding.line} expects ${JSON.stringify(finding.expected)}, which the previous version returned.`,
-      )
-    }
     console.error(
       JSON.stringify(unit.path) +
         ':' +
@@ -418,15 +409,60 @@ export async function main(args: string[]): Promise<void> {
       )
     }
   }
+  console.error('Model diagnostics: ' + JSON.stringify(counts))
+  if (failed) {
+    throw new Error('Model diagnostic errors on ' + failed + ' hunk(s).')
+  }
+}
+
+export async function main(args: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      base: { type: 'string' },
+      head: { type: 'string' },
+      path: { type: 'string' },
+      contract: { type: 'string' },
+      'verify-only': { type: 'boolean' },
+    },
+  })
+  const { base, head, path, contract = '', 'verify-only': verifyOnly } = values
+  if (!base || !head) {
+    throw new Error(
+      'Usage: node scripts/pullfrog/review.mts --base SHA --head SHA [--path FILE] [--contract TEXT | --verify-only]',
+    )
+  }
+  if (contract.length > 3000) {
+    throw new Error('Contract exceeds 3000 characters.')
+  }
+  if (verifyOnly && contract.trim()) {
+    throw new Error(
+      'Reviewing a free-form contract requires model diagnostics.',
+    )
+  }
+  const endpoint = verifyOnly
+    ? undefined
+    : completionUrl(
+        process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
+      )
+  const cwd = process.cwd()
+  const changes = await readChanges(cwd, {
+    base,
+    head,
+    path,
+    contract,
+    verifyOnly,
+    tokenizerBase: process.env.AIAH_REVIEW_BASE_URL,
+  })
+  console.error('Focused review ' + changes.base + ' → ' + changes.head)
+  reportVerifiedFindings(cwd, changes, contract)
   for (const gap of changes.gaps) {
     console.error('Unreviewed: ' + gap)
   }
-  console.error('Model diagnostics: ' + JSON.stringify(counts))
-  if (!findings) {
-    console.log('No independently verified findings.')
-  }
-  if (failed) {
-    throw new Error('Model or verification errors on ' + failed + ' hunk(s).')
+  if (endpoint) {
+    await reportDiagnostics(changes.units, contract, endpoint)
+  } else {
+    console.error('Focused review used committed assertions only.')
   }
 }
 

@@ -6,10 +6,11 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 
 const {
-  REVIEW_TARGET: target = '',
-  REVIEW_CONTRACT: contract,
-  REVIEW_PATH: path,
   GITHUB_STEP_SUMMARY: summary,
+  REVIEW_CONTRACT: contract,
+  REVIEW_DIAGNOSTICS: modelDiagnostics,
+  REVIEW_PATH: path,
+  REVIEW_TARGET: target = '',
 } = process.env
 assert(summary, 'Expected a GitHub Actions summary file')
 const sha = /^[0-9a-f]{40}$/
@@ -50,6 +51,7 @@ if (sha.test(target)) {
 const env = { ...process.env }
 delete env.GH_TOKEN
 delete env.GITHUB_TOKEN
+const diagnostics = modelDiagnostics === 'true' || Boolean(contract?.trim())
 const run = spawnSync(
   process.execPath,
   [
@@ -60,6 +62,7 @@ const run = spawnSync(
     head,
     ...(path ? ['--path', path] : []),
     ...(contract ? ['--contract', contract] : []),
+    ...(diagnostics ? [] : ['--verify-only']),
   ],
   { encoding: 'utf8', env, maxBuffer: 1024 * 1024 },
 )

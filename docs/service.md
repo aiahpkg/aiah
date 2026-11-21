@@ -110,8 +110,17 @@ A full commit SHA with a parent reviews the commit against its first parent. Use
 for the caller’s expected behavior and `path` to limit the review to one file.
 For example, run `gh workflow run pullfrog.yml -f review=123 -f path=src/example.mts -f 'contract=A configured zero must be preserved.'`.
 
-The repository variable `AIAH_CONTEXT` sets the server and reviewer context
-window (default 32,768 tokens). Each request reserves 512 tokens for the answer
+Focused reviews check supported committed assertions by default. Enable
+`diagnostics` to start Gemma and record its review suggestions in the run log.
+Supplying a `contract` also starts Gemma. Use `--verify-only` with the local
+`scripts/pullfrog/review.mts` CLI to run the verifier without a model server.
+
+When diagnostics run, the repository variable `AIAH_CONTEXT` sets the context
+window. CI defaults to 32,768 tokens on the two-core runner. The pinned
+Gemma 4 E2B model supports up to 131,072 tokens.
+[Gemma model card](https://huggingface.co/google/gemma-4-E2B-it#models-overview)
+
+Each request reserves 512 tokens for the answer
 and 256 for chat formatting, then budgets one token per UTF-8 byte of the
 instructions and JSON-encoded path, contract, and patch. This conservative
 estimate handles Unicode and JSON escaping without an extra request. Before
@@ -122,7 +131,7 @@ reserve fits the model window. The ten-hunk run cap is separate.
 Aiah looks in the reviewed revision for one related test or caller and includes
 a short excerpt and its location when it finds a match. If the excerpt would
 displace the hunk, Aiah retries the budget check with the hunk alone. The
-workflow uses its native Gemma endpoint for focused reviews. To enable exact
+workflow uses its native Gemma endpoint for focused diagnostics. To enable exact
 counting locally, set `AIAH_REVIEW_BASE_URL` to the native server’s loopback
 `/v1` URL. If a count is unavailable, the reviewer keeps the conservative
 limit and reports the reason for any skip.

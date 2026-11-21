@@ -349,6 +349,24 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
     expected: true,
     actual: false,
   })
+  const script = fileURLToPath(
+    new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
+  )
+  const { stdout, stderr } = await promisify(execFile)(
+    process.execPath,
+    [script, '--base', base, '--head', head, '--path', name, '--verify-only'],
+    {
+      cwd,
+      env: {
+        ...process.env,
+        AIAH_CONTEXT: '512',
+        AIAH_REVIEW_BASE_URL: 'https://invalid.example/v1',
+      },
+    },
+  )
+  expect(stdout).toContain('now returns false')
+  expect(stdout).toContain('expects true')
+  expect(stderr).toContain('used committed assertions only')
   write(test, suite.replace(', true)', ', false)'))
   expect(await inspect(commit())).toBeUndefined()
   write(test, suite)
