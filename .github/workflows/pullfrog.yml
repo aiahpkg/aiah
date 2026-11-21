@@ -37,6 +37,7 @@ jobs:
           token: ${{ github.token }}
           cache: 'true'
           serve: 'true'
+          warmup: 'false'
           context: ${{ env.AIAH_CONTEXT }}
       - name: Start Aiah and verify its model
         env:

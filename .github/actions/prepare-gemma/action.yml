@@ -13,6 +13,9 @@ inputs:
   context:
     description: Context window in tokens for the job-scoped server
     default: '4096'
+  warmup:
+    description: Run llama-server's synthetic inference pass before serving
+    default: 'true'
   serve:
     description: Start a job-scoped server shared by subsequent steps
     default: 'false'
