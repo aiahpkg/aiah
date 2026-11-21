@@ -52,8 +52,10 @@ git diff --unified=1 HEAD^ HEAD -- .github/workflows/pullfrog.yml |
 The job sets the server and client context window from the same value.
 Keep the tool list small on the two-core runner. The initial 45-tool prompt
 exceeded 16,384 tokens, and at 32,768 it hit Pullfrog’s first-response
-deadline. File reads and progress reporting reduced the first prompt to
-about 6,435 tokens. Aiah currently buffers a completion before emitting
+deadline. The scoped OpenCode v1 run advertised two tools and used about
+6,435 input tokens. OpenCode v2 is the workflow default. Its verified run
+advertised six tools and used about 5,233 input tokens. Select v1 with the
+workflow’s `opencode` input to compare the clients. Aiah currently buffers a completion before emitting
 its first streaming event, so generation time counts against that deadline.
 
 Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
