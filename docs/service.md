@@ -82,13 +82,13 @@ with a link to its source. Scope it to the affected code and use it to guide
 future reviews. The verifier still requires independent evidence before a
 finding appears in a focused review summary.
 
-Prebake publishes `aiah-llama:baked` and `aiah-llama:lean` from the same
-runtime layers. The baked image adds up to eight verified model ranges and
-is the CI default. Set `AIAH_BAKE_MODEL_RANGES` to `false` to use the lean
-image. Prebake and the downloader share `gemma.pin`. The runner reserves the
-baked ranges in that pin and pulls the image while it downloads the other
-ranges. It checks the
-image's pin label before using any baked data and fetches a baked range over
+Prebake publishes `aiah-llama` and `aiah-llama:gemma-preload` from the same
+runtime layers. `gemma-preload` adds up to eight verified model ranges and
+is the CI default. Set `AIAH_BAKE_MODEL_RANGES` to `false` to use the
+runtime-only image. Prebake and the downloader share `gemma.pin`. The runner
+reserves the baked ranges in that pin and pulls the image while it downloads
+the other ranges. It checks the image's pin label before using any baked data
+and fetches a baked range over
 HTTP only if a matching image is missing that range or it fails verification.
 The baked-range cache key includes the pin and the scripts that generate and
 bake it. The budget is at most 256 MiB before image compression. Run

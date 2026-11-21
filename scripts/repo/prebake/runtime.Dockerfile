@@ -13,10 +13,10 @@ RUN set -eu; \
     mkdir -m 1777 /rootfs/tmp; \
     chroot /rootfs /usr/local/bin/llama-server --version
 
-FROM scratch AS lean
+FROM scratch AS runtime
 COPY --from=build /rootfs/ /
 COPY LICENSE-* SOURCES /usr/share/doc/aiah-llama/
 ENTRYPOINT ["/usr/local/bin/llama-server"]
 
-FROM lean AS baked
+FROM runtime AS gemma-preload
 COPY model-ranges/ /usr/share/aiah/model-ranges/

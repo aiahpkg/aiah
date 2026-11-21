@@ -111,8 +111,8 @@ jobs:
       packages: write
       actions: read
     outputs:
-      lean: ${{ steps.publish.outputs.lean }}
-      baked: ${{ steps.publish.outputs.baked }}
+      runtime: ${{ steps.publish.outputs.runtime }}
+      gemma-preload: ${{ steps.publish.outputs.gemma-preload }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
       - uses: ./.github/actions/vowen/download-artifact
@@ -153,10 +153,11 @@ jobs:
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
           range_pin=$(sha256sum < prebake/gemma.pin)
-          for variant in lean baked; do
-            tag="$image:$GITHUB_SHA-$variant"
+          for variant in runtime gemma-preload; do
+            tag="$image:$GITHUB_SHA"
             labels=()
-            if [[ $variant == baked ]]; then
+            if [[ $variant == gemma-preload ]]; then
+              tag="${tag}-gemma-preload"
               labels=(--label "io.aiah.model-range-pin=${range_pin%% *}")
             fi
             docker build --target "$variant" -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" "${labels[@]}" prebake
@@ -167,11 +168,11 @@ jobs:
             echo "- $variant: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
             docker buildx imagetools inspect --raw "$ref" > "$RUNNER_TEMP/$variant-manifest.json"
           done
-          layer_sizes=$(jq -nc --slurpfile lean "$RUNNER_TEMP/lean-manifest.json" --slurpfile baked "$RUNNER_TEMP/baked-manifest.json" '
-            $lean[0].layers as $runtime | $baked[0].layers as $full |
+          layer_sizes=$(jq -nc --slurpfile base "$RUNNER_TEMP/runtime-manifest.json" --slurpfile preload "$RUNNER_TEMP/gemma-preload-manifest.json" '
+            $base[0].layers as $runtime | $preload[0].layers as $full |
             if ($full[:($runtime | length)] == $runtime and ($full | length) == ($runtime | length) + 1) then
-              {lean_layer_bytes: ($runtime | map(.size) | add), baked_layer_bytes: ($full | map(.size) | add), extra_baked_range_bytes: $full[-1].size}
-            else error("the baked image must reuse all lean layers and add one range layer") end
+              {runtime_layer_bytes: ($runtime | map(.size) | add), gemma_preload_layer_bytes: ($full | map(.size) | add), extra_range_bytes: $full[-1].size}
+            else error("gemma-preload must reuse all runtime layers and add one range layer") end
           ')
           printf '%s\n' "$layer_sizes" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -180,7 +181,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [lean, baked]
+        variant: [runtime, gemma-preload]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -191,7 +192,7 @@ jobs:
         uses: ./.github/actions/prepare-gemma
         with:
           image: ${{ needs.publish-aiah-llama.outputs[matrix.variant] }}
-          baked_ranges: ${{ matrix.variant == 'baked' }}
+          baked_ranges: ${{ matrix.variant == 'gemma-preload' }}
           token: ${{ github.token }}
           serve: 'true'
       - name: Verify two requests on one server
@@ -207,13 +208,13 @@ jobs:
     permissions:
       packages: write
     steps:
-      - name: Update the lean and baked tags after smoke tests pass
+      - name: Update the default and gemma-preload tags after smoke tests pass
         env:
           GH_TOKEN: ${{ github.token }}
-          LEAN_IMAGE: ${{ needs.publish-aiah-llama.outputs.lean }}
-          BAKED_IMAGE: ${{ needs.publish-aiah-llama.outputs.baked }}
+          RUNTIME_IMAGE: ${{ needs.publish-aiah-llama.outputs.runtime }}
+          PRELOAD_IMAGE: ${{ needs.publish-aiah-llama.outputs.gemma-preload }}
         run: |
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
-          docker buildx imagetools create --prefer-index=false --tag "$image:lean" "$LEAN_IMAGE"
-          docker buildx imagetools create --prefer-index=false --tag "$image:baked" --tag "$image:$GITHUB_SHA" "$BAKED_IMAGE"
+          docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$RUNTIME_IMAGE"
+          docker buildx imagetools create --prefer-index=false --tag "$image:gemma-preload" "$PRELOAD_IMAGE"

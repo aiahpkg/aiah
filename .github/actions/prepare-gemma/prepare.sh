@@ -15,8 +15,8 @@ fi
 
 baked_ranges=${INPUT_BAKED_RANGES:-true}
 if [[ -z ${INPUT_IMAGE:-} ]]; then
-  mode=lean
-  if [[ $baked_ranges == true ]]; then mode=baked; fi
+  mode=runtime
+  if [[ $baked_ranges == true ]]; then mode=gemma-preload; fi
   INPUT_IMAGE=$(awk -v mode="$mode" '$1 == mode { print $2 }' "$AIAH_ROOT/scripts/repo/smolmaxxing/images.pin")
 fi
 export INPUT_IMAGE
