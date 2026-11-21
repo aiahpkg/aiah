@@ -60,6 +60,22 @@ Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
 
+## Agent client compatibility
+
+| Client             | Local API               | Configuration                                                                                                                                   |
+| ------------------ | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| OpenCode v1 and v2 | OpenAI Chat Completions | Configure a project provider with `@ai-sdk/openai-compatible`, the base URL `http://127.0.0.1:8402/v1`, and the model ID from `GET /v1/models`. |
+| Claude Code        | Anthropic Messages      | Set `ANTHROPIC_BASE_URL=http://127.0.0.1:8402` and `ANTHROPIC_API_KEY=local`. The client appends `/v1/messages`.                                |
+
+Both clients send requests directly to Aiah. OpenCode v2 can reuse a
+background service, so use `opencode run --standalone` to exercise a fresh
+project configuration. The client compatibility CI job runs real binaries
+against a scripted loopback backend. Each client must display the model’s
+text and complete a file-read tool round trip. To repeat those tests locally,
+set `AIAH_TEST_OPENCODE_V1`, `AIAH_TEST_OPENCODE_V2`, and `AIAH_TEST_CLAUDE`
+to their executable paths and run
+`pnpm exec vitest run test/integration/agent-clients.test.mts`.
+
 ## Related references
 
 - See the [command reference](./commands.md) for CLI task and server options.

@@ -43,3 +43,24 @@ jobs:
       - name: Check packed package
         if: github.event_name != 'schedule' && !inputs.fuzz
         run: pnpm run check:package
+
+  agent-clients:
+    name: Agent client compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Install pinned client binaries outside the project
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/agent-clients" --ignore-scripts --no-audit --no-fund \
+            opencode-linux-x64@1.18.29 @opencode/cli-linux-x64@2.3.2 @anthropic-ai/claude-code-linux-x64@2.1.316
+      - name: Test both OpenCode clients and Claude Code against the loopback server
+        env:
+          AIAH_TEST_OPENCODE_V1: ${{ runner.temp }}/agent-clients/node_modules/opencode-linux-x64/bin/opencode
+          AIAH_TEST_OPENCODE_V2: ${{ runner.temp }}/agent-clients/node_modules/@opencode/cli-linux-x64/bin/opencode
+          AIAH_TEST_CLAUDE: ${{ runner.temp }}/agent-clients/node_modules/@anthropic-ai/claude-code-linux-x64/claude
+        run: pnpm exec vitest run test/integration/agent-clients.test.mts

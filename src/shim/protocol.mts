@@ -83,8 +83,24 @@ export function chunkText(text: string, size = 120): string[] {
     return []
   }
   const pieces: string[] = []
-  for (let i = 0; i < text.length; i += size) {
-    pieces.push(text.slice(i, i + size))
+  if (!Number.isSafeInteger(size) || size < 1) {
+    throw new RangeError('Chunk size must be a positive integer.')
+  }
+  for (let start = 0; start < text.length;) {
+    let end = Math.min(start + size, text.length)
+    // Keep each delta independently decodable by UTF-8 based clients.
+    const next = text.charCodeAt(end)
+    const last = text.charCodeAt(end - 1)
+    if (
+      last >= 0xd8_00 &&
+      last <= 0xdb_ff &&
+      next >= 0xdc_00 &&
+      next <= 0xdf_ff
+    ) {
+      end++
+    }
+    pieces.push(text.slice(start, end))
+    start = end
   }
   return pieces
 }
