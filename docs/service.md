@@ -115,9 +115,10 @@ Focused reviews check supported committed assertions by default. Enable
 Supplying a `contract` also starts Gemma. Use `--verify-only` with the local
 `scripts/pullfrog/review.mts` CLI to run the verifier without a model server.
 
-When diagnostics run, the repository variable `AIAH_CONTEXT` sets the context
-window. CI defaults to 32,768 tokens on the two-core runner. The pinned
-Gemma 4 E2B model supports up to 131,072 tokens.
+Pullfrog uses a 32,768-token context by default when it starts Gemma on CI.
+The repository variable `AIAH_CONTEXT` overrides that setting. The shared
+Gemma action uses 4,096 tokens when called without a context. The pinned
+Gemma 4 E2B GGUF reports a limit of 131,072 tokens.
 [Gemma model card](https://huggingface.co/google/gemma-4-E2B-it#models-overview)
 
 Each request reserves 512 tokens for the answer

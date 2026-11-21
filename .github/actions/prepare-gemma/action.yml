@@ -14,8 +14,7 @@ inputs:
     description: Pull the image with baked ranges while downloading the other pinned ranges
     default: 'true'
   context:
-    description: Context window in tokens for the job-scoped server
-    default: '4096'
+    description: Context window in tokens for the job-scoped server (defaults to 4096)
   warmup:
     description: Run llama-server's synthetic inference pass before serving
     default: 'true'

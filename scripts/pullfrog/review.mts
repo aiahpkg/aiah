@@ -4,7 +4,7 @@ import { isDeepStrictEqual, parseArgs } from 'node:util'
 
 import { isMainModule } from '../../src/is-main-module.mts'
 import { extractJsonFence } from '../../src/json.mts'
-import { contextTokens } from './context.mts'
+import { focusedContextTokens, REVIEW_OUTPUT_TOKENS } from './context.mts'
 import { confirmedFinding } from './review/finding.mts'
 import { findEvidence } from './review/evidence.mts'
 import {
@@ -16,7 +16,6 @@ import { verifyCounterexample } from './review/verify.mts'
 
 const MAX_FILES = 100
 const MAX_HUNKS = 10
-const REVIEW_OUTPUT_TOKENS = 512
 // Allow room for the model's chat template and special tokens.
 const CHAT_TEMPLATE_TOKENS = 256
 const REQUEST_MS = 120_000
@@ -175,10 +174,7 @@ export async function readChanges(cwd: string, range: Range) {
   ])
     .split('\0')
     .filter(Boolean)
-  const window = range.verifyOnly ? undefined : contextTokens()
-  if (window !== undefined && window <= REVIEW_OUTPUT_TOKENS) {
-    throw new Error('The context window is too small for the response reserve.')
-  }
+  const window = range.verifyOnly ? undefined : focusedContextTokens()
   const units: ReviewUnit[] = []
   const gaps: string[] = []
   for (const record of records.slice(0, MAX_FILES)) {

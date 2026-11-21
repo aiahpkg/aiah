@@ -49,7 +49,11 @@ jobs:
         if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
         env:
           AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
-        run: node scripts/pullfrog/context.mts >> "$GITHUB_ENV"
+          FOCUSED_REVIEW: ${{ inputs.review != '' }}
+        run: |
+          args=()
+          if [[ $FOCUSED_REVIEW == true ]]; then args+=(--focused); fi
+          node scripts/pullfrog/context.mts "${args[@]}" >> "$GITHUB_ENV"
       - id: gemma
         if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
         uses: ./.github/actions/prepare-gemma

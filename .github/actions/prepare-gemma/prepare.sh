@@ -62,6 +62,9 @@ if [[ ${1:-} == extract ]]; then
   extract_baked_ranges "$2"
   exit
 fi
+if [[ ${INPUT_SERVE:-false} == true ]]; then
+  context=$("$AIAH_NODE" "$AIAH_ROOT/scripts/repo/smolmaxxing/context.mts" "${INPUT_CONTEXT:-}")
+fi
 scratch=$(mktemp -d)
 tmp=''
 trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi; rm -rf -- "$scratch"' EXIT
@@ -100,8 +103,6 @@ elif [[ $image_prepared == false ]]; then
 fi
 echo "model=$cached" >> "$GITHUB_OUTPUT"
 if [[ ${INPUT_SERVE:-false} == true ]]; then
-  context=${INPUT_CONTEXT:-4096}
-  [[ $context =~ ^[1-9][0-9]{0,5}$ ]] && (( context <= 131072 )) || exit 2
   warmup_args=()
   if [[ ${INPUT_WARMUP:-true} == false ]]; then warmup_args+=(--no-warmup); fi
   start_ms=$(date +%s%3N)
