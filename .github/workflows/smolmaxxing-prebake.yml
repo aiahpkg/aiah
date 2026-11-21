@@ -97,7 +97,7 @@ jobs:
           name: llama-server-smolmaxxing-linux-x64
           path: prebake
 
-  publish-image:
+  publish-aiah-llama:
     needs: prebake
     if: github.event_name != 'pull_request' && github.ref_name == 'main'
     runs-on: ubuntu-24.04
@@ -131,7 +131,7 @@ jobs:
           echo "Runtime image: \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
 
   smoke-image:
-    needs: publish-image
+    needs: publish-aiah-llama
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -141,7 +141,7 @@ jobs:
       - id: prepare
         uses: ./.github/actions/prepare-gemma
         with:
-          image: ${{ needs.publish-image.outputs.image }}
+          image: ${{ needs.publish-aiah-llama.outputs.image }}
           token: ${{ github.token }}
           serve: 'true'
       - name: Verify two requests on one server

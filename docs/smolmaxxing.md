@@ -57,7 +57,7 @@ pin this image by digest.
 
 ## Start a short-lived automation job
 
-On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. Pass the immutable image reference from the prebake’s **publish-image** summary to the local action:
+On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. Pass the immutable image reference from the prebake’s **publish-aiah-llama** summary to the local action:
 
 ```yaml
 - id: gemma
