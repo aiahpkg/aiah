@@ -12,6 +12,7 @@ const permission = {
   '*': 'deny',
   read: 'allow',
   pullfrog_report_progress: 'allow',
+  pullfrog_select_mode: 'allow',
 }
 mkdirSync('.opencode', { recursive: true })
 writeFileSync(
