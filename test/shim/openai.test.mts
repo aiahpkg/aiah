@@ -309,6 +309,12 @@ describe('buildChatCompletionChunks', () => {
       promptTokens: 4,
     })
     const frames = buildChatCompletionChunks(completion, { includeUsage: true })
+    for (const frame of frames.slice(0, -1)) {
+      expect(frame).toHaveProperty('usage', null)
+    }
+    for (const frame of buildChatCompletionChunks(completion)) {
+      expect(frame).not.toHaveProperty('usage')
+    }
     const usageFrame = frames.at(-1)!
     expect(usageFrame['choices']).toEqual([])
     expect(usageFrame['usage']).toEqual(completion.usage)

@@ -7,6 +7,9 @@
  *   rides the shared prompt-engineered protocol in `protocol.mts`, so an
  *   OpenAI client's `tools` and a Messages client's `tools` reach the backend
  *   identically and come back in their own wire shape.
+ *
+ * @see https://github.com/openai/openai-node/blob/2442a0ca8a934aa4b41fe1c797717e4713568739/src/resources/chat/completions/completions.ts
+ * @see https://github.com/openai/openai-node/blob/2442a0ca8a934aa4b41fe1c797717e4713568739/src/lib/ChatCompletionStream.ts
  */
 
 import {
@@ -149,6 +152,9 @@ export function buildChatCompletionChunks(
     model: completion.model,
     object: 'chat.completion.chunk',
     system_fingerprint: completion.system_fingerprint,
+    // ChatCompletionStreamOptions.include_usage requires explicit null on all ordinary chunks.
+    // oxlint-disable-next-line socket/prefer-undefined-over-null -- OpenAI wire contract
+    ...(opts.includeUsage ? { usage: null } : {}),
   }
   const frames: Array<Record<string, unknown>> = [
     {

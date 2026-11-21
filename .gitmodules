@@ -14,3 +14,13 @@
 	branch = main
 	shallow = true
 	sparse-checkout = patches/
+[submodule "upstream/openai-node"]
+	path = upstream/openai-node
+	url = https://github.com/openai/openai-node.git
+	shallow = true
+	sparse-checkout = tests/api-resources/chat/completions/completions.test.ts
+[submodule "upstream/anthropic-sdk-typescript"]
+	path = upstream/anthropic-sdk-typescript
+	url = https://github.com/anthropics/anthropic-sdk-typescript.git
+	shallow = true
+	sparse-checkout = tests/api-resources/messages/messages.test.ts

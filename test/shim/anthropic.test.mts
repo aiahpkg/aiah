@@ -165,3 +165,23 @@ describe('flattenContent edge cases', () => {
     )
   })
 })
+
+it('preserves an inline system turn between user and assistant messages', () => {
+  expect(
+    toBackendMessages({
+      model: 'local',
+      messages: [
+        { role: 'user', content: 'question' },
+        {
+          role: 'system',
+          content: [{ type: 'text', text: 'additional instructions' }],
+        },
+        { role: 'assistant', content: 'answer' },
+      ],
+    }),
+  ).toEqual([
+    { role: 'user', content: 'question' },
+    { role: 'system', content: 'additional instructions' },
+    { role: 'assistant', content: 'answer' },
+  ])
+})

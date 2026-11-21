@@ -5,6 +5,8 @@
  *   `Message[]`, and read the reply back into Anthropic content blocks. The
  *   tool protocol, tool-call detection, token estimate, and id generator are
  *   protocol-neutral and live in `protocol.mts`.
+ *
+ * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/3edf5ebe90b1b40a5ed3b065139b3c7727c88b01/src/resources/messages/messages.ts
  */
 
 import {
@@ -37,7 +39,7 @@ export interface AnthropicTool {
 
 export interface AnthropicRequestMessage {
   content: unknown
-  role: 'assistant' | 'user'
+  role: 'assistant' | 'system' | 'user'
 }
 
 export interface AnthropicMessagesRequest {
@@ -207,7 +209,7 @@ export function toBackendMessages(
   for (const turn of request.messages) {
     messages.push({
       content: flattenContent(turn.content),
-      role: turn.role === 'assistant' ? 'assistant' : 'user',
+      role: turn.role,
     })
   }
   return messages

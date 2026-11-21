@@ -64,3 +64,5 @@ jobs:
           AIAH_TEST_OPENCODE_V2: ${{ runner.temp }}/agent-clients/node_modules/@opencode/cli-linux-x64/bin/opencode
           AIAH_TEST_CLAUDE: ${{ runner.temp }}/agent-clients/node_modules/@anthropic-ai/claude-code-linux-x64/claude
         run: pnpm exec vitest run test/integration/agent-clients.test.mts
+      - name: Run official SDK conformance tests against Aiah
+        run: node test/scripts/official-client-conformance.mts

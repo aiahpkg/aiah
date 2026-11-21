@@ -4,6 +4,9 @@
  *   complete before the first frame is written — the shim replays it as SSE
  *   rather than proxying token deltas, because tool-call detection needs the
  *   whole reply.
+ *
+ * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/3edf5ebe90b1b40a5ed3b065139b3c7727c88b01/src/lib/MessageStream.ts
+ * @see https://platform.claude.com/docs/en/build-with-claude/streaming
  */
 
 import { chunkText } from './protocol.mts'

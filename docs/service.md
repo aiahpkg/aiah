@@ -78,6 +78,14 @@ set `AIAH_TEST_OPENCODE_V1`, `AIAH_TEST_OPENCODE_V2`, and `AIAH_TEST_CLAUDE`
 to their executable paths and run
 `pnpm exec vitest run test/integration/agent-clients.test.mts`.
 
+Run `node test/scripts/official-client-conformance.mts` to check the HTTP routes
+against the official SDKs. On first use it fetches pinned, sparse Git submodules
+and installs the matching SDK releases in a temporary directory. It runs six
+unmodified upstream tests covering chat completion creation, message creation,
+and token counting. These tests check request and response handling. The real
+client tests above exercise streamed text and tool calls. The ordinary shim unit
+tests run offline.
+
 ## Related references
 
 - See the [command reference](./commands.md) for CLI task and server options.
