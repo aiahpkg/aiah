@@ -58,6 +58,8 @@ jobs:
           shell: disabled
           timeout: 12m
         env:
+          # The default connectivity probe has no repository learnings to record.
+          PULLFROG_DISABLE_LEARNINGS_REFLECTION: ${{ inputs.prompt == 'Reply with the phrase Aiah is serving Pullfrog.' && '1' || '0' }}
           PULLFROG_OPENCODE_VERSION: ${{ inputs.opencode || '2' }}
       - name: Verify Pullfrog reached Aiah
         if: always()
