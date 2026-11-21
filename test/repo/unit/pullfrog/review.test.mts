@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 
 import {
   assess,
@@ -15,6 +15,7 @@ import {
 
 const roots: string[] = []
 afterEach(() => {
+  vi.unstubAllEnvs()
   for (const root of roots.splice(0)) {
     rmSync(root, { force: true, recursive: true })
   }
@@ -110,7 +111,7 @@ it('distinguishes model-level no finding from gaps and handles fenced JSON', () 
   expect(assess(unit, 'x'.repeat(32_769)).status).toBe('unknown')
 })
 
-it('isolates hunks, picks the change line and handles added, deleted and binary files', () => {
+it('isolates hunks, picks the change line and handles added, deleted and binary files', async () => {
   const { cwd, write, commit, name, old } = fixture()
   const padding = '\n// unchanged'.repeat(12)
   write(name, old + padding + '\nconst a = 1\n')
@@ -121,7 +122,7 @@ it('isolates hunks, picks the change line and handles added, deleted and binary 
   write('file\twith spaces.ts', 'export const version = 1\n')
   write('image.bin', Buffer.from([0, 1, 2]))
   const head = commit()
-  const { units, gaps } = readChanges(cwd, { base, head })
+  const { units, gaps } = await readChanges(cwd, { base, head })
   expect(units.map(x => [x.path, x.line, x.side])).toEqual([
     [name, 2, 'head'],
     [name, 16, 'head'],
@@ -130,10 +131,12 @@ it('isolates hunks, picks the change line and handles added, deleted and binary 
   ])
   expect(units[0]!.patch).not.toContain('const a')
   expect(gaps).toEqual(['"image.bin" (binary change)'])
-  expect(readChanges(cwd, { base, head, path: name }).units).toHaveLength(2)
+  expect(
+    (await readChanges(cwd, { base, head, path: name })).units,
+  ).toHaveLength(2)
 })
 
-it('uses merge-base for diverged branches without inspecting the working tree', () => {
+it('uses merge-base for diverged branches without inspecting the working tree', async () => {
   const { cwd, write, commit, git, name, old } = fixture()
   const ancestor = commit()
   write('base.ts', 'export const x = true\n')
@@ -142,28 +145,95 @@ it('uses merge-base for diverged branches without inspecting the working tree', 
   write(name, old.replace('??', '||'))
   const head = commit()
   write(name, 'uncommitted text')
-  const review = readChanges(cwd, { base, head })
+  const review = await readChanges(cwd, { base, head })
   expect(review.base).toBe(ancestor)
   expect(review.units.map(u => u.path)).toEqual([name])
   expect(review.units[0]!.patch).not.toContain('uncommitted')
-  expect(() => readChanges(cwd, { base: '--help', head })).toThrow(
+  await expect(readChanges(cwd, { base: '--help', head })).rejects.toThrow(
     'full Git commit SHAs',
   )
 })
 
-it('records coverage for oversized changes and limits on the number of hunks', () => {
+it('records coverage for oversized changes and limits on the number of hunks', async () => {
   const { cwd, write, commit } = fixture()
   const base = commit()
+  vi.stubEnv('AIAH_CONTEXT', '4096')
   write('0-large.ts', 'x'.repeat(8001))
   for (let i = 0; i < 11; i++) {
     write('item' + i + '.ts', 'const x=1\n')
   }
   const head = commit()
-  const { units, gaps } = readChanges(cwd, { base, head })
+  const { units, gaps } = await readChanges(cwd, { base, head })
   expect(units).toHaveLength(10)
   expect(gaps).toHaveLength(2)
-  expect(gaps.join('\n')).toContain('8000 characters')
+  expect(gaps.join('\n')).toContain('review context budget')
   expect(gaps.join('\n')).toContain('hunk limit')
+})
+
+it('sizes the same hunk against the configured window, serialized bytes, and caller contract', async () => {
+  const { cwd, write, commit } = fixture()
+  const base = commit()
+  write('change.ts', 'é'.repeat(1700))
+  const head = commit()
+  vi.stubEnv('AIAH_CONTEXT', '6144')
+  expect((await readChanges(cwd, { base, head })).units).toHaveLength(1)
+  expect(
+    (await readChanges(cwd, { base, head, contract: 'x'.repeat(2200) })).units,
+  ).toHaveLength(0)
+  vi.stubEnv('AIAH_CONTEXT', '4096')
+  expect((await readChanges(cwd, { base, head })).units).toHaveLength(0)
+  vi.stubEnv('AIAH_CONTEXT', '64')
+  await expect(readChanges(cwd, { base, head })).rejects.toThrow('too small')
+})
+
+it('consults Gemma only at the limit and preserves the response reserve', async () => {
+  const { cwd, write, commit } = fixture()
+  const base = commit()
+  const source = 'é'.repeat(2300)
+  write('large.ts', source)
+  write('small.ts', 'export const x = 1')
+  const head = commit()
+  vi.stubEnv('AIAH_CONTEXT', '4096')
+  const requests: string[] = []
+  let count = 4096 - 512
+  const server = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) {
+      chunks.push(chunk)
+    }
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString())
+    requests.push(req.url ?? '')
+    expect(JSON.parse(messages[1].content).patch).toContain(source)
+    res.end(JSON.stringify({ input_tokens: count }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') {
+      throw new Error('Expected TCP')
+    }
+    const range = {
+      base,
+      head,
+      tokenizerBase: `http://127.0.0.1:${address.port}/v1`,
+    }
+    const accepted = await readChanges(cwd, range)
+    expect(accepted.units.map(hunk => hunk.path)).toEqual([
+      'large.ts',
+      'small.ts',
+    ])
+    expect(accepted.units[0]?.countedTokens).toBe(count)
+    expect(requests).toEqual(['/v1/chat/completions/input_tokens'])
+    count++
+    const rejected = await readChanges(cwd, range)
+    expect(rejected.units.map(hunk => hunk.path)).toEqual(['small.ts'])
+    expect(rejected.gaps[0]).toContain('3585 tokens')
+    expect(requests).toHaveLength(2)
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close(error => (error ? reject(error) : resolve())),
+    )
+  }
 })
 
 it('requires an explicit loopback address', () => {

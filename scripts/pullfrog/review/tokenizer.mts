@@ -1,0 +1,53 @@
+const REQUEST_MS = 120_000
+
+export interface ReviewMessage {
+  role: 'system' | 'user'
+  content: string
+}
+
+export function reviewEndpoint(base: string, path: string): URL {
+  const url = new URL(base)
+  if (
+    url.protocol !== 'http:' ||
+    !['127.0.0.1', '[::1]'].includes(url.hostname) ||
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    !/^\/v1\/?$/.test(url.pathname)
+  ) {
+    throw new Error('Set AIAH_REVIEW_BASE_URL to a loopback HTTP /v1 endpoint.')
+  }
+  url.pathname = path
+  return url
+}
+
+export async function countPromptTokens(
+  base: string,
+  messages: ReviewMessage[],
+): Promise<number> {
+  const endpoint = reviewEndpoint(base, '/v1/chat/completions/input_tokens')
+  // The native server applies the chat template and counts special tokens
+  // with the same settings it uses to generate a completion.
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    redirect: 'error',
+    signal: AbortSignal.timeout(REQUEST_MS),
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      messages,
+      response_format: { type: 'json_object' },
+    }),
+  })
+  if (!response.ok) {
+    throw new Error('Local tokenizer returned HTTP ' + response.status)
+  }
+  const result = (await response.json()) as {
+    input_tokens?: unknown
+  } | null
+  const count = result?.input_tokens
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) {
+    throw new Error('Local tokenizer returned an invalid input token count.')
+  }
+  return count
+}

@@ -33,14 +33,16 @@ jobs:
   pullfrog:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ inputs.review && 45 || 30 }}
-    env:
-      AIAH_CONTEXT: '32768'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
           fetch-depth: ${{ inputs.review && '0' || '1' }}
       - uses: ./.github/actions/setup-project
+      - name: Set the model and review context window
+        env:
+          AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
+        run: node scripts/pullfrog/context.mts >> "$GITHUB_ENV"
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
@@ -65,6 +67,7 @@ jobs:
         if: inputs.review != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outputs.endpoint }}
           REVIEW_TARGET: ${{ inputs.review }}
           REVIEW_CONTRACT: ${{ inputs.contract }}
           REVIEW_PATH: ${{ inputs.path }}
