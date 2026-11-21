@@ -57,7 +57,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           npm install --prefix "$RUNNER_TEMP/agent-clients" --ignore-scripts --no-audit --no-fund \
-            opencode-linux-x64@1.18.29 @opencode/cli-linux-x64@2.3.2 @anthropic-ai/claude-code-linux-x64@2.1.316
+            opencode-linux-x64@1.19.6 @opencode/cli-linux-x64@2.3.2 @anthropic-ai/claude-code-linux-x64@2.1.330
       - name: Test both OpenCode clients and Claude Code against the loopback server
         env:
           AIAH_TEST_OPENCODE_V1: ${{ runner.temp }}/agent-clients/node_modules/opencode-linux-x64/bin/opencode

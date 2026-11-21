@@ -43,30 +43,11 @@ try {
     const module = 'upstream/' + suite.name
     const pin = git('ls-files', '--stage', '--', module).split(/\s+/)[1]
     assert.match(pin ?? '', /^[0-9a-f]{40}$/)
-    // Configure sparsity before Git checks out the first tree. Git only fetches
-    // the blobs for the two paths. No hooks or upstream test scripts are run.
-    try {
-      await readFile(path.join(root, module, '.git'), 'utf8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw error
-      }
-      git(
-        '-c',
-        'submodule.' +
-          module +
-          '.update=!git sparse-checkout set --no-cone /package.json /' +
-          suite.file +
-          ' && git checkout --detach',
-        'submodule',
-        'update',
-        '--init',
-        '--depth=1',
-        '--filter=blob:none',
-        '--',
-        module,
-      )
-    }
+    await run(
+      process.execPath,
+      ['scripts/update/protocol-refs.mts', 'init', suite.name],
+      { cwd: root },
+    )
     assert.equal(
       git('-C', module, 'rev-parse', 'HEAD'),
       pin,

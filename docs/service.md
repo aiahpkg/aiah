@@ -86,6 +86,19 @@ and token counting. These tests check request and response handling. The real
 client tests above exercise streamed text and tool calls. The ordinary shim unit
 tests run offline.
 
+### Refresh upstream protocol references
+
+Run `node scripts/update/protocol-refs.mts check` to compare pins with the
+latest stable release tags (within each supported OpenCode major). A stale pin
+returns exit code 1. Use `update` to stage the new gitlinks and refresh the
+tag metadata, source links and CLI versions. Use `init` to inspect the pinned
+files in a depth-one sparse checkout. Each command accepts optional names,
+for example `init opencode-v2`. The Claude Code checkout supplies public
+release notes. The Anthropic SDK supplies the Messages protocol reference.
+
+Review upstream changes and rerun the SDK and real-client tests before
+accepting changes to Aiah’s protocol behavior.
+
 ## Related references
 
 - See the [command reference](./commands.md) for CLI task and server options.

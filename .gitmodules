@@ -18,9 +18,34 @@
 	path = upstream/openai-node
 	url = https://github.com/openai/openai-node.git
 	shallow = true
-	sparse-checkout = tests/api-resources/chat/completions/completions.test.ts
+	sparse-checkout = package.json tests/api-resources/chat/completions/completions.test.ts src/resources/chat/completions/completions.ts src/lib/ChatCompletionStream.ts
+	ref = 02e2995540d35d92d7f6e814ee40009cc9c8c83d
+	tag = v7.62.0
 [submodule "upstream/anthropic-sdk-typescript"]
 	path = upstream/anthropic-sdk-typescript
 	url = https://github.com/anthropics/anthropic-sdk-typescript.git
 	shallow = true
-	sparse-checkout = tests/api-resources/messages/messages.test.ts
+	sparse-checkout = package.json tests/api-resources/messages/messages.test.ts src/resources/messages/messages.ts src/lib/MessageStream.ts
+	ref = 3edf5ebe90b1b40a5ed3b065139b3c7727c88b01
+	tag = sdk-v1.12.0
+[submodule "upstream/opencode-v1"]
+	path = upstream/opencode-v1
+	url = https://github.com/anomalyco/opencode.git
+	shallow = true
+	sparse-checkout = packages/llm/test/provider/openai-compatible-chat.test.ts
+	ref = f4e363c8295fa90a03dddc451882fffe8fbce357
+	tag = v1.19.6
+[submodule "upstream/opencode-v2"]
+	path = upstream/opencode-v2
+	url = https://github.com/anomalyco/opencode.git
+	shallow = true
+	sparse-checkout = packages/ai/test/provider/openai-compatible-chat.test.ts
+	ref = c0ad18b402eb2827fc1ee71c171b1177b3fc02d1
+	tag = v2.3.2
+[submodule "upstream/claude-code"]
+	path = upstream/claude-code
+	url = https://github.com/anthropics/claude-code.git
+	shallow = true
+	sparse-checkout = CHANGELOG.md README.md
+	ref = e791a1c41eee7504672a109fd6eb66b11566b8a1
+	tag = v2.1.330
