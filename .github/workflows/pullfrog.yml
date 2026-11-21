@@ -7,6 +7,11 @@ on:
         description: Task for the local Aiah model
         type: string
         default: 'Reply with the phrase Aiah is serving Pullfrog.'
+      opencode:
+        description: OpenCode client generation
+        type: choice
+        options: ['2', '1']
+        default: '2'
       name:
         description: Run name
         type: string
@@ -58,7 +63,7 @@ jobs:
           shell: disabled
           timeout: 12m
         env:
-          PULLFROG_OPENCODE_VERSION: '1'
+          PULLFROG_OPENCODE_VERSION: ${{ inputs.opencode || '2' }}
           OPENAI_COMPATIBLE_BASE_URL: http://127.0.0.1:8402/v1
           OPENAI_COMPATIBLE_API_KEY: local
           OPENAI_COMPATIBLE_MODEL: llama-server
