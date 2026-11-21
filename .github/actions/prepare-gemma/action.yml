@@ -10,6 +10,9 @@ inputs:
   cache:
     description: Restore and save the model with the Actions cache service
     default: 'false'
+  context:
+    description: Context window in tokens for the job-scoped server
+    default: '4096'
   serve:
     description: Start a job-scoped server shared by subsequent steps
     default: 'false'

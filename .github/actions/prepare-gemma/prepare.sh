@@ -57,9 +57,11 @@ fi
 wait "$pull_pid"
 echo "model=$cached" >> "$GITHUB_OUTPUT"
 if [[ ${INPUT_SERVE:-false} == true ]]; then
+  context=${INPUT_CONTEXT:-4096}
+  [[ $context =~ ^[1-9][0-9]{0,5}$ ]] && (( context <= 131072 )) || exit 2
   start_ms=$(date +%s%3N)
   id=$(docker run -d -p 127.0.0.1::8080 -v "$cached:/model.gguf:ro" "$INPUT_IMAGE" \
-    --host 0.0.0.0 --port 8080 -m /model.gguf -t 2 -c 4096 -np 1 --reasoning-budget 0 \
+    --host 0.0.0.0 --port 8080 -m /model.gguf -t 2 -c "$context" -np 1 --reasoning-budget 0 \
     --chat-template-kwargs '{"enable_thinking":false}')
   echo "container=$id" >> "$GITHUB_STATE"
   port=$(docker port "$id" 8080/tcp)

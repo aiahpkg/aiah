@@ -1,0 +1,65 @@
+name: Pullfrog
+run-name: ${{ inputs.name || 'Pullfrog with Aiah' }}
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: Task for the local Aiah model
+        type: string
+        default: 'Reply with the phrase Aiah is serving Pullfrog.'
+      name:
+        description: Run name
+        type: string
+permissions:
+  contents: read
+  packages: read
+  id-token: write
+jobs:
+  pullfrog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - id: gemma
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-runtime@sha256:97e8eaafd4abfbf735d1f24793528819af6bc62154a83eff2e1a98e8483e6890' }}
+          token: ${{ github.token }}
+          serve: 'true'
+          context: '16384'
+      - name: Start Aiah and verify its model
+        env:
+          ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: |
+          export AIAH_LLAMA_URL="${ENDPOINT%/v1}"
+          node src/cli.mts serve --backend llama-server --port 8402 >"$RUNNER_TEMP/aiah-serve.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/aiah-serve.pid"
+          curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
+      - name: Run Pullfrog against Aiah
+        uses: pullfrog/pullfrog@1f9a2b759b9328677661afb465550adeff6e5b58
+        with:
+          model: openai-compatible/byok
+          prompt: ${{ inputs.prompt }}
+          push: disabled
+          shell: disabled
+          timeout: 12m
+        env:
+          PULLFROG_OPENCODE_VERSION: '1'
+          OPENAI_COMPATIBLE_BASE_URL: http://127.0.0.1:8402/v1
+          OPENAI_COMPATIBLE_API_KEY: local
+          OPENAI_COMPATIBLE_MODEL: llama-server
+          OPENAI_COMPATIBLE_CONTEXT: '16384'
+          OPENAI_COMPATIBLE_MAX_OUTPUT: '1024'
+      - name: Verify Pullfrog reached Aiah
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/aiah-serve.log"
+          if [[ -f "$RUNNER_TEMP/aiah-serve.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/aiah-serve.pid")" || true
+          fi
+          grep '^POST /v1/chat/completions model=llama-server ' "$log"
+          grep '^  -> finish_reason=' "$log"
