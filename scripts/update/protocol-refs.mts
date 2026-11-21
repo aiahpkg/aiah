@@ -94,10 +94,10 @@ for (const [name, repo, prefix, major, files] of specs) {
       }),
   )
   const tag = [...refs.keys()].find(
-    tag =>
-      tag.startsWith(prefix) &&
-      /^\d+\.\d+\.\d+$/.test(tag.slice(prefix.length)) &&
-      (!major || tag.slice(prefix.length).startsWith(major + '.')),
+    candidate =>
+      candidate.startsWith(prefix) &&
+      /^\d+\.\d+\.\d+$/.test(candidate.slice(prefix.length)) &&
+      (!major || candidate.slice(prefix.length).startsWith(major + '.')),
   )
   assert(tag)
   const sha = refs.get(tag + '^{}') ?? refs.get(tag)
