@@ -120,7 +120,7 @@ jobs:
           (cd prebake && sha256sum -c SHA256SUMS)
           chmod +x prebake/llama-server
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-runtime"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
           tag="$image:$GITHUB_SHA"
           docker build -f scripts/repo/prebake/runtime.Dockerfile -t "$tag" prebake
           docker run --rm "$tag" --version
