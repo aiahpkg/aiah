@@ -1,2 +1,2 @@
-gemma-preload ghcr.io/jdalton/aiah-llama@sha256:5299eeddbaf7b17e91b4d00c19a59de688515ca620ca81279447f292f5a22aef
-runtime ghcr.io/jdalton/aiah-llama@sha256:c663b0cf39e5036c8a13e02adc2bcac3303eeba8a495602c8b4536b55c1cb192
+gemma-preload ghcr.io/jdalton/aiah-llama@sha256:f8eec4f98e821c7259e3bf56452413a8498cc12da0642bf53428517e3a8ceed6
+runtime ghcr.io/jdalton/aiah-llama@sha256:23eb80fe0ce53f31297fcbceedfd584e5671c0931b1b07f83ffc28ad1d759497
