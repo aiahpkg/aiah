@@ -64,4 +64,4 @@ jobs:
           if [[ -f "$RUNNER_TEMP/aiah-serve.pid" ]]; then
             kill "$(cat "$RUNNER_TEMP/aiah-serve.pid")" || true
           fi
-          node scripts/pullfrog/check/request-has-finish-reason.mts
+          node scripts/pullfrog/check/finish-reason.mts
