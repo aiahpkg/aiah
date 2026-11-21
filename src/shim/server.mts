@@ -12,27 +12,38 @@
  *   llama-server doctrine: the shim never listens on a routable interface.
  */
 
+import { once } from 'node:events'
 import { createServer } from 'node:http'
 
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
 import { selectBackend } from '../backends/registry.mts'
 import { createWithFallback } from '../session.mts'
+import {
+  STREAM_ABORTED,
+  awaitStreamValue,
+  consumeStream,
+  mergeStreamChunk,
+} from '../stream.mts'
 import { destroySession } from '../model.mts'
 import { replyToMessage, toBackendMessages } from './anthropic.mts'
 import {
   buildChatCompletionChunks,
+  chatChunkEnvelope,
+  chatRoleFrame,
+  openStreamChoice,
+  toStopSequences,
   openAiToBackendMessages,
   replyToChatCompletion,
   toModelList,
 } from './openai.mts'
-import { estimateTokens } from './protocol.mts'
+import { estimateTokens, newId } from './protocol.mts'
 import { buildSseFrames } from './sse.mts'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { BackendName, AiahBackend } from '../backends/types.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { AnthropicMessagesRequest } from './anthropic.mts'
-import type { OpenAiChatRequest } from './openai.mts'
+import type { OpenAiChatCompletion, OpenAiChatRequest } from './openai.mts'
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
 
@@ -128,7 +139,6 @@ export async function handleChatCompletions(
   body: string,
   response: ServerResponse,
 ): Promise<void> {
-  const started = performance.now()
   const parsed = parseChatCompletionsRequest(body, state.modelId)
   const messages = openAiToBackendMessages(parsed)
   const promptTokens = estimateTokens(joinContent(messages))
@@ -137,39 +147,219 @@ export async function handleChatCompletions(
       `turns=${parsed.messages.length} tools=${parsed.tools?.length ?? 0} ` +
       `stream=${parsed.stream === true} input~${promptTokens}tok`,
   )
+  if (parsed.stream === true) {
+    await streamChatResponse(state, parsed, messages, promptTokens, response)
+    return
+  }
   const raw = await promptOnce(state, messages)
   const completion = replyToChatCompletion(raw, parsed, {
     createdAt: nowSeconds(),
     fingerprint: `aiah-${state.modelId}`,
     promptTokens,
   })
+  logChatCompletion(state, completion)
+  writeJson(response, 200, completion)
+}
+
+function logChatCompletion(
+  state: ShimState,
+  completion: OpenAiChatCompletion,
+): void {
   const choice = completion.choices[0]!
+  const tool = choice.message.tool_calls?.[0]?.function.name
   state.log(
-    `  -> finish_reason=${choice.finish_reason} output~` +
-      `${completion.usage.completion_tokens}tok ` +
-      (choice.message.tool_calls === undefined
-        ? ''
-        : `tool=${choice.message.tool_calls[0]!.function.name}`),
+    `  -> finish_reason=${choice.finish_reason} output~${completion.usage.completion_tokens}tok` +
+      (tool === undefined ? '' : ` tool=${tool}`),
   )
-  if (parsed.stream !== true) {
-    writeJson(response, 200, completion)
-    return
-  }
-  const includeUsage = parsed.stream_options?.include_usage === true
-  response.writeHead(200, {
-    'cache-control': 'no-cache',
-    'content-type': 'text/event-stream',
-  })
-  const frames = buildChatCompletionChunks(completion, { includeUsage })
-  for (const [index, frame] of frames.entries()) {
-    response.write(`data: ${JSON.stringify(frame)}\n\n`)
-    // The second frame carries the first content or tool delta for nonempty replies.
-    if (index === 1 && (choice.message.content || choice.message.tool_calls?.length)) {
-      state.log(`  -> first_output_ms=${Math.round(performance.now() - started)}`)
+}
+
+/**
+ * Keep possible stop sequences and a trailing high surrogate for the next
+ * chunk.
+ */
+function safeTextEnd(text: string, start: number, stops: string[]): number {
+  let end = text.length
+  for (const stop of stops) {
+    const match = text.indexOf(stop, start)
+    if (match !== -1) {
+      end = Math.min(end, match)
+    }
+    for (
+      let length = Math.min(stop.length - 1, end - start);
+      length > 0;
+      length--
+    ) {
+      if (text.endsWith(stop.slice(0, length), end)) {
+        end -= length
+        break
+      }
     }
   }
-  response.write('data: [DONE]\n\n')
-  response.end()
+  const last = text.charCodeAt(end - 1)
+  return last >= 0xd8_00 && last <= 0xdb_ff ? end - 1 : end
+}
+
+function mayStartToolCall(text: string): boolean {
+  const prefix = text.trimStart()
+  if (prefix === '' || prefix.startsWith('{')) {
+    return true
+  }
+  if (!prefix.startsWith('`')) {
+    return false
+  }
+  // Match extractJsonFence's opening line, including trailing whitespace and CRLF.
+  const newline = prefix.indexOf('\n')
+  if (newline < 0) {
+    const opening = prefix.trimEnd()
+    return (
+      '```json'.startsWith(prefix) || opening === '```' || opening === '```json'
+    )
+  }
+  const opening = prefix.slice(0, newline).trimEnd()
+  if (opening !== '```' && opening !== '```json') {
+    return false
+  }
+  const body = prefix.slice(newline + 1).trimStart()
+  return body === '' || body.startsWith('{')
+}
+
+async function streamChatResponse(
+  state: ShimState,
+  request: OpenAiChatRequest,
+  messages: Message[],
+  promptTokens: number,
+  response: ServerResponse,
+): Promise<void> {
+  const started = performance.now()
+  const elapsed = (): number => Math.round(performance.now() - started)
+  const controller = new AbortController()
+  const signal = controller.signal
+  const disconnect = (): void => controller.abort()
+  response.once('close', disconnect)
+  const metadata = {
+    createdAt: nowSeconds(),
+    fingerprint: `aiah-${state.modelId}`,
+    promptTokens,
+  }
+  const id = newId('chatcmpl', '-')
+  const includeUsage = request.stream_options?.include_usage === true
+  const envelope = chatChunkEnvelope(
+    {
+      created: metadata.createdAt,
+      id,
+      model: request.model,
+      system_fingerprint: metadata.fingerprint,
+    },
+    includeUsage,
+  )
+  const stops = toStopSequences(request.stop)
+  let session: SessionLike | undefined
+  let raw = ''
+  let emitted = 0
+  let pendingTool = Boolean(request.tools?.length)
+  let firstOutput = false
+
+  async function writeFrame(
+    frame: Record<string, unknown>,
+    semantic = false,
+  ): Promise<void> {
+    signal.throwIfAborted()
+    const ready = response.write(`data: ${JSON.stringify(frame)}\n\n`)
+    if (semantic && !firstOutput) {
+      firstOutput = true
+      state.log(`  -> first_output_ms=${elapsed()}`)
+    }
+    if (!ready) {
+      await once(response, 'drain', { signal })
+    }
+  }
+
+  async function acceptChunk(chunk: string): Promise<void> {
+    raw =
+      state.modelId === 'llama-server'
+        ? raw + chunk
+        : mergeStreamChunk(raw, chunk)
+    if (pendingTool) {
+      pendingTool = mayStartToolCall(raw)
+      if (pendingTool) {
+        return
+      }
+    }
+    const end = safeTextEnd(raw, emitted, stops)
+    if (end > emitted) {
+      await writeFrame(
+        {
+          ...envelope,
+          choices: [openStreamChoice({ content: raw.slice(emitted, end) })],
+        },
+        true,
+      )
+      emitted = end
+    }
+  }
+
+  try {
+    if (response.destroyed) {
+      return
+    }
+    session = await createWithFallback(state.factory, {
+      temperature: 0,
+      topK: 1,
+    })
+    signal.throwIfAborted()
+    response.writeHead(200, {
+      'cache-control': 'no-cache',
+      'content-type': 'text/event-stream',
+    })
+    await writeFrame(chatRoleFrame(envelope))
+    if (typeof session.promptStreaming === 'function') {
+      await consumeStream(
+        session.promptStreaming(messages, { abortSignal: signal }),
+        acceptChunk,
+        signal,
+      )
+    } else {
+      const result = await awaitStreamValue(
+        session.prompt(messages, { abortSignal: signal }),
+        signal,
+      )
+      if (result === STREAM_ABORTED) {
+        return
+      }
+      raw = result
+    }
+    signal.throwIfAborted()
+    const completion = replyToChatCompletion(raw, request, metadata)
+    completion.id = id
+    const choice = completion.choices[0]!
+    if (choice.message.content !== null) {
+      choice.message.content = choice.message.content.slice(emitted)
+    }
+    const frames = buildChatCompletionChunks(completion, { includeUsage })
+    const finishIndex = frames.length - (includeUsage ? 2 : 1)
+    for (let index = 1; index < frames.length; index++) {
+      await writeFrame(frames[index]!, index < finishIndex)
+    }
+    response.end('data: [DONE]\n\n')
+    state.log(`  -> stream_duration_ms=${elapsed()}`)
+    logChatCompletion(state, completion)
+  } catch (error) {
+    if (!signal.aborted && !response.destroyed) {
+      if (!response.headersSent) {
+        throw error
+      }
+      const message = errorMessage(error)
+      state.log(`shim stream failed: ${message}`)
+      response.end(
+        `data: ${JSON.stringify({ error: { code: 500, message, type: 'api_error' } })}\n\n`,
+      )
+    }
+  } finally {
+    response.off('close', disconnect)
+    if (session !== undefined) {
+      destroySession(session)
+    }
+  }
 }
 
 export function handleGetRequest(

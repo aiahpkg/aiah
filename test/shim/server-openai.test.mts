@@ -1,8 +1,87 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { startShimServer } from '../../src/shim/server.mts'
 import { createScriptedBackend } from './_shared/scripted-backend.mts'
+import type { AiahBackend } from '../../src/backends/types.mts'
+import type {
+  OpenAiChatRequest,
+  OpenAiTool,
+  OpenAiUsage,
+} from '../../src/shim/openai.mts'
 import type { ShimServerHandle } from '../../src/shim/server.mts'
+import type { SessionLike } from '../../src/types.mts'
+
+const timeTool: OpenAiTool = {
+  function: {
+    description: 'Get the current time.',
+    name: 'get_time',
+    parameters: {
+      properties: { zone: { type: 'string' } },
+      type: 'object',
+    },
+  },
+  type: 'function',
+}
+
+interface ChatChunk {
+  choices: Array<{
+    delta: {
+      content?: string | null
+      role?: string
+      tool_calls?: Array<{
+        function: { arguments: string; name?: string }
+        id?: string
+        index: number
+        type?: string
+      }>
+    }
+    finish_reason: string | null
+  }>
+  created: number
+  id: string
+  model: string
+  object: string
+  system_fingerprint: string
+  usage?: OpenAiUsage | null
+}
+
+function createStreamingBackend(
+  promptStreaming: SessionLike['promptStreaming'],
+  destroy = vi.fn(),
+): AiahBackend {
+  return {
+    ...createScriptedBackend([]),
+    async languageModel() {
+      return {
+        availability: async () => 'available',
+        create: async () => ({
+          destroy,
+          prompt: async () => 'unexpected non-streaming reply',
+          promptStreaming,
+        }),
+      }
+    },
+  }
+}
+
+function streamChat(
+  handle: ShimServerHandle,
+  body?: Partial<OpenAiChatRequest>,
+  signal?: AbortSignal,
+): Promise<Response> {
+  // Assert on the raw SSE wire format.
+  // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+  return fetch(`${handle.url}/v1/chat/completions`, {
+    body: JSON.stringify({
+      messages: [{ content: 'hi', role: 'user' }],
+      stream: true,
+      ...body,
+    }),
+    headers: { 'content-type': 'application/json' },
+    method: 'POST',
+    signal,
+  })
+}
 
 function parseDataFrames(text: string): string[] {
   const frames: string[] = []
@@ -14,6 +93,12 @@ function parseDataFrames(text: string): string[] {
     }
   }
   return frames
+}
+
+function parseChatChunks(text: string): ChatChunk[] {
+  const frames = parseDataFrames(text)
+  expect(frames.pop()).toBe('[DONE]')
+  return frames.map(frame => JSON.parse(frame) as ChatChunk)
 }
 
 describe('startShimServer OpenAI routes', () => {
@@ -85,25 +170,191 @@ describe('startShimServer OpenAI routes', () => {
     })
   })
 
+  it.each([
+    { label: 'without tools', declareTools: false, opening: ['First words'] },
+    { label: 'with tools', declareTools: true, opening: ['First words'] },
+    {
+      label: 'with tools and an inline filename',
+      declareTools: true,
+      opening: ['`', 'src/model.mts` needs a guard'],
+    },
+  ])(
+    'streams prose $label before the backend completes',
+    async ({ declareTools, opening }) => {
+      const gate = Promise.withResolvers<void>()
+      const destroy = vi.fn()
+      const backend = createStreamingBackend(async function* () {
+        yield* opening
+        await gate.promise
+        yield ' and more 🌙.'
+      }, destroy)
+      handle = await startShimServer({ backend })
+
+      try {
+        const response = await streamChat(
+          handle,
+          {
+            model: 'local-model',
+            stream_options: { include_usage: true },
+            tools: declareTools ? [timeTool] : undefined,
+          },
+          AbortSignal.timeout(2000),
+        )
+        expect(response.status).toBe(200)
+        expect(response.headers.get('content-type')).toBe('text/event-stream')
+        const reader = response
+          .body!.pipeThrough(new TextDecoderStream())
+          .getReader()
+        let text = ''
+        while (!text.includes(opening.at(-1)!)) {
+          const result = await reader.read()
+          expect(result.done).toBe(false)
+          text += result.value
+        }
+        expect(destroy).not.toHaveBeenCalled()
+
+        gate.resolve()
+        for (;;) {
+          const result = await reader.read()
+          if (result.done) {
+            break
+          }
+          text += result.value
+        }
+        reader.releaseLock()
+
+        const chunks = parseChatChunks(text)
+        const first = chunks[0]!
+        expect(first.choices[0]).toMatchObject({
+          delta: { content: null, role: 'assistant' },
+          finish_reason: null,
+        })
+        expect(
+          chunks.map(chunk => chunk.choices[0]?.delta.content ?? '').join(''),
+        ).toBe(`${opening.join('')} and more 🌙.`)
+        expect(chunks.at(-2)?.choices[0]?.finish_reason).toBe('stop')
+        for (const chunk of chunks) {
+          expect(chunk).toMatchObject({
+            created: first.created,
+            id: first.id,
+            model: 'local-model',
+            object: 'chat.completion.chunk',
+            system_fingerprint: first.system_fingerprint,
+          })
+        }
+        expect(chunks.slice(0, -1).every(chunk => chunk.usage === null)).toBe(
+          true,
+        )
+        const final = chunks.at(-1)!
+        expect(final.choices).toEqual([])
+        expect(final.usage?.completion_tokens).toBeGreaterThan(0)
+        expect(final.usage?.total_tokens).toBe(
+          final.usage!.prompt_tokens + final.usage!.completion_tokens,
+        )
+        expect(destroy).toHaveBeenCalledOnce()
+      } finally {
+        gate.resolve()
+      }
+    },
+  )
+
+  it('stops across backend chunk boundaries without emitting the stop sequence', async () => {
+    const backend = createScriptedBackend([['good EN', 'D hidden']])
+    handle = await startShimServer({ backend })
+    const response = await streamChat(handle, { stop: ['END'] })
+    const chunks = parseChatChunks(await response.text())
+    expect(
+      chunks.map(chunk => chunk.choices[0]?.delta.content ?? '').join(''),
+    ).toBe('good ')
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe('stop')
+    expect(chunks.some(chunk => 'usage' in chunk)).toBe(false)
+  })
+
+  it.each([
+    [
+      'an undeclared tool',
+      ['  {"tool_call":', '{"name":"other","input":{}}}\n'],
+    ],
+    ['a non-tool fence', ['``', '`json\n{"answer":', '42}\n```']],
+    ['prose containing JSON', ['Example: ', '{"name":"get_time","input":{}}']],
+  ])('preserves literal output for %s', async (_label, pieces) => {
+    handle = await startShimServer({ backend: createScriptedBackend([pieces]) })
+    const response = await streamChat(handle, { tools: [timeTool] })
+    const chunks = parseChatChunks(await response.text())
+    expect(
+      chunks.every(chunk => chunk.choices[0]?.delta.tool_calls === undefined),
+    ).toBe(true)
+    expect(
+      chunks.map(chunk => chunk.choices[0]?.delta.content ?? '').join(''),
+    ).toBe(pieces.join(''))
+    expect(chunks.at(-1)?.choices[0]?.finish_reason).toBe('stop')
+  })
+
+  it('sends an SSE error when the backend fails after sending content', async () => {
+    const destroy = vi.fn()
+    handle = await startShimServer({
+      backend: createStreamingBackend(async function* () {
+        yield 'partial answer'
+        throw new Error('backend stopped')
+      }, destroy),
+    })
+    const response = await streamChat(handle)
+    expect(response.status).toBe(200)
+    const frames = parseDataFrames(await response.text())
+    expect(frames).not.toContain('[DONE]')
+    expect(frames.some(frame => frame.includes('partial answer'))).toBe(true)
+    expect(JSON.parse(frames.at(-1)!)).toMatchObject({
+      error: { message: 'backend stopped' },
+    })
+    expect(destroy).toHaveBeenCalledOnce()
+  })
+
+  it('aborts generation and destroys the session when the client disconnects', async () => {
+    const destroy = vi.fn()
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    handle = await startShimServer({
+      backend: createStreamingBackend((_messages, options) => {
+        started.resolve(options?.abortSignal)
+        return new ReadableStream<string>({
+          start(controller) {
+            controller.enqueue('partial answer')
+          },
+        })
+      }, destroy),
+    })
+    const client = new AbortController()
+    try {
+      const response = await streamChat(
+        handle,
+        undefined,
+        AbortSignal.any([client.signal, AbortSignal.timeout(2000)]),
+      )
+      expect(response.status).toBe(200)
+      const backendSignal = await started.promise
+      expect(backendSignal?.aborted).toBe(false)
+      client.abort()
+      await vi.waitFor(() => {
+        expect(backendSignal?.aborted).toBe(true)
+        expect(destroy).toHaveBeenCalledOnce()
+      })
+    } finally {
+      client.abort()
+    }
+  })
+
   it('drives a full streaming tool_calls round-trip', async () => {
     const backend = createScriptedBackend([
-      '{"tool_call": {"name": "get_time", "input": {"zone": "UTC"}}}',
+      [
+        ' \n`',
+        '``j',
+        'son\n{"tool_',
+        'call": {"name": "get_time", "input": {"zone": "UTC"}}}\n``',
+        '`\n',
+      ],
       'The time is 12:00 UTC.',
     ])
     handle = await startShimServer({ backend })
-    const tools = [
-      {
-        function: {
-          description: 'Get the current time.',
-          name: 'get_time',
-          parameters: {
-            properties: { zone: { type: 'string' } },
-            type: 'object',
-          },
-        },
-        type: 'function',
-      },
-    ]
+    const tools = [timeTool]
 
     // Exercising the shim's raw HTTP surface end to end, SSE text included.
     // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
@@ -120,30 +371,24 @@ describe('startShimServer OpenAI routes', () => {
     })
     expect(first.status).toBe(200)
     expect(first.headers.get('content-type')).toBe('text/event-stream')
-    const frames = parseDataFrames(await first.text())
-    expect(frames.at(-1)).toBe('[DONE]')
-    const payloads = frames
-      .slice(0, -1)
-      .map(frame => JSON.parse(frame) as Record<string, unknown>)
-    const opening = (
-      payloads[1]!['choices'] as Array<{
-        delta: { tool_calls: Array<{ function: { name: string }; id: string }> }
-      }>
-    )[0]!
-    expect(opening.delta.tool_calls[0]?.function.name).toBe('get_time')
-    const toolCallId = opening.delta.tool_calls[0]!.id
+    const chunks = parseChatChunks(await first.text())
+    const toolDeltas = chunks.flatMap(
+      chunk => chunk.choices[0]?.delta.tool_calls ?? [],
+    )
+    const opening = toolDeltas[0]!
+    expect(opening).toMatchObject({
+      function: { arguments: '', name: 'get_time' },
+      index: 0,
+      type: 'function',
+    })
+    const toolCallId = opening.id!
     expect(toolCallId).toMatch(/^call-/)
-    const finishFrame = payloads.find(payload => {
-      const choices = payload['choices'] as Array<{
-        finish_reason: string | null
-      }>
-      return choices[0]?.finish_reason !== null
-    })!
-    expect(
-      (finishFrame['choices'] as Array<{ finish_reason: string }>)[0]
-        ?.finish_reason,
-    ).toBe('tool_calls')
-    expect(payloads.at(-1)!['usage']).toBeDefined()
+    expect(toolDeltas.map(delta => delta.function.arguments).join('')).toBe(
+      '{"zone":"UTC"}',
+    )
+    expect(chunks.every(chunk => !chunk.choices[0]?.delta.content)).toBe(true)
+    expect(chunks.at(-2)?.choices[0]?.finish_reason).toBe('tool_calls')
+    expect(chunks.at(-1)?.usage?.total_tokens).toBeGreaterThan(0)
     const systemMessage = backend.prompts[0]?.[0]
     expect(systemMessage?.content).toContain('# Tool protocol')
 

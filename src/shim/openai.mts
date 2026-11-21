@@ -146,25 +146,8 @@ export function buildChatCompletionChunks(
 ): Array<Record<string, unknown>> {
   const opts = { __proto__: null, ...options } as BuildChunkOptions
   const choice = completion.choices[0]!
-  const envelope = {
-    created: completion.created,
-    id: completion.id,
-    model: completion.model,
-    object: 'chat.completion.chunk',
-    system_fingerprint: completion.system_fingerprint,
-    // ChatCompletionStreamOptions.include_usage requires explicit null on all ordinary chunks.
-    // oxlint-disable-next-line socket/prefer-undefined-over-null -- OpenAI wire contract
-    ...(opts.includeUsage ? { usage: null } : {}),
-  }
-  const frames: Array<Record<string, unknown>> = [
-    {
-      ...envelope,
-      // The opening frame carries an explicit null content beside the role,
-      // which is the shape llama-server sends and an OpenAI client reads.
-      // oxlint-disable-next-line socket/prefer-undefined-over-null -- chat.completion.chunk wire format
-      choices: [openStreamChoice({ content: null, role: 'assistant' })],
-    },
-  ]
+  const envelope = chatChunkEnvelope(completion, opts.includeUsage)
+  const frames: Array<Record<string, unknown>> = [chatRoleFrame(envelope)]
   const pushDelta = (delta: Record<string, unknown>): void => {
     frames.push({ ...envelope, choices: [openStreamChoice(delta)] })
   }
@@ -198,6 +181,35 @@ export function buildChatCompletionChunks(
     frames.push({ ...envelope, choices: [], usage: completion.usage })
   }
   return frames
+}
+
+export function chatChunkEnvelope(
+  completion: Pick<
+    OpenAiChatCompletion,
+    'created' | 'id' | 'model' | 'system_fingerprint'
+  >,
+  includeUsage?: boolean | undefined,
+): Record<string, unknown> {
+  return {
+    created: completion.created,
+    id: completion.id,
+    model: completion.model,
+    object: 'chat.completion.chunk',
+    system_fingerprint: completion.system_fingerprint,
+    // ChatCompletionStreamOptions.include_usage requires explicit null on all ordinary chunks.
+    // oxlint-disable-next-line socket/prefer-undefined-over-null -- OpenAI wire contract
+    ...(includeUsage ? { usage: null } : {}),
+  }
+}
+
+export function chatRoleFrame(
+  envelope: Record<string, unknown>,
+): Record<string, unknown> {
+  return {
+    ...envelope,
+    // oxlint-disable-next-line socket/prefer-undefined-over-null -- OpenAI opening frame
+    choices: [openStreamChoice({ content: null, role: 'assistant' })],
+  }
 }
 
 /**

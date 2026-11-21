@@ -57,8 +57,14 @@ exceeded 16,384 tokens, and at 32,768 it hit Pullfrog’s first-response
 deadline. The scoped OpenCode v1 run advertised two tools and used about
 6,435 input tokens. OpenCode v2 is the workflow default. Its verified run
 advertised six tools and used about 5,233 input tokens. Select v1 with the
-workflow’s `opencode` input to compare the clients. Aiah currently buffers a completion before emitting
-its first streaming event, so generation time counts against that deadline.
+workflow’s `opencode` input to compare the clients.
+
+On a streaming Chat Completions request, Aiah forwards ordinary text from
+a streaming backend as it arrives. It holds ambiguous prefixes and possible
+tool calls until it can safely choose between text and a structured tool call.
+The pinned Pullfrog OpenCode v2 runner counts text deltas as progress and
+logs the answer when the text block ends. Prompt processing still happens
+before the first text arrives. [Pullfrog event handler](https://github.com/pullfrog/pullfrog/blob/1f9a2b759b9328677661afb465550adeff6e5b58/agents/opencode2.ts#L372-L391)
 
 Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and

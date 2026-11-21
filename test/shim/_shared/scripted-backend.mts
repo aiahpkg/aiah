@@ -1,8 +1,7 @@
 /**
  * @file A backend whose replies are scripted, shared by the shim route tests.
- *   Each `prompt` call pops the next scripted reply and records the messages it
- *   was given, so a test can assert both what the shim answered and what it
- *   sent to the model.
+ *   Each prompt pops the next scripted reply and records the messages it was
+ *   given. Array replies specify the chunks in a streaming reply.
  */
 
 import type { AiahBackend } from '../../../src/backends/types.mts'
@@ -12,9 +11,17 @@ export interface ScriptedBackend extends AiahBackend {
   prompts: Message[][]
 }
 
-export function createScriptedBackend(replies: string[]): ScriptedBackend {
+export function createScriptedBackend(
+  replies: Array<string | string[]>,
+): ScriptedBackend {
   const prompts: Message[][] = []
   let call = 0
+  function nextReply(messages: Message[]): string[] {
+    prompts.push(messages)
+    const reply = replies[call] ?? 'no scripted reply left'
+    call += 1
+    return typeof reply === 'string' ? [reply] : reply
+  }
   return {
     async availability() {
       return { available: true }
@@ -23,14 +30,10 @@ export function createScriptedBackend(replies: string[]): ScriptedBackend {
       return {
         availability: async () => 'available',
         create: async () => ({
-          prompt: async (messages: Message[]) => {
-            prompts.push(messages)
-            const reply = replies[call] ?? 'no scripted reply left'
-            call += 1
-            return reply
+          prompt: async messages => nextReply(messages).join(''),
+          async *promptStreaming(messages) {
+            yield* nextReply(messages)
           },
-          promptStreaming: () =>
-            (async function* generate(): AsyncGenerator<string> {})(),
         }),
       }
     },
