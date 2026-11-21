@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-{ read -r repo; read -r revision; read -r filename; read -r digest; } < "$AIAH_ROOT/scripts/repo/smolmaxxing/gemma.pin"
+pin="$AIAH_ROOT/scripts/repo/smolmaxxing/gemma.pin"
+{ read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
 cached="$HOME/.cache/aiah/models/$digest.gguf"
 key="aiah-gguf-v1-$digest"
 cache() {
@@ -12,6 +13,13 @@ if [[ ${1:-} == save ]]; then
   exit 0
 fi
 
+baked_ranges=${INPUT_BAKED_RANGES:-true}
+if [[ -z ${INPUT_IMAGE:-} ]]; then
+  mode=lean
+  if [[ $baked_ranges == true ]]; then mode=baked; fi
+  INPUT_IMAGE=$(awk -v mode="$mode" '$1 == mode { print $2 }' "$AIAH_ROOT/scripts/repo/smolmaxxing/images.pin")
+fi
+export INPUT_IMAGE
 [[ $INPUT_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
 pull_image() (
   if [[ -z ${INPUT_TOKEN:-} ]]; then
@@ -35,8 +43,34 @@ pull_image() (
   printf '%s\n' "$INPUT_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
   timeout 180 docker pull "$INPUT_IMAGE"
 )
-pull_image &
-pull_pid=$!
+extract_baked_ranges() {
+  local directory=$1 image_pin expected_pin container status=0
+  expected_pin=$(sha256sum < "$pin")
+  image_pin=$(docker image inspect --format '{{ index .Config.Labels "io.aiah.model-range-pin" }}' "$INPUT_IMAGE")
+  if [[ $image_pin != "${expected_pin%% *}" ]]; then
+    echo 'The runtime image lacks the baked ranges for this Gemma pin. Publish the matching image and update AIAH_RUNTIME_IMAGE.' >&2
+    return 1
+  fi
+  mkdir "$directory"
+  container=$(docker create "$INPUT_IMAGE")
+  docker cp "$container:/usr/share/aiah/model-ranges/." "$directory" || status=$?
+  docker rm "$container" >/dev/null || true
+  return "$status"
+}
+if [[ ${1:-} == extract ]]; then
+  pull_image
+  extract_baked_ranges "$2"
+  exit
+fi
+scratch=$(mktemp -d)
+tmp=''
+trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi; rm -rf -- "$scratch"' EXIT
+pull_pid=''
+if [[ $baked_ranges != true ]]; then
+  pull_image &
+  pull_pid=$!
+fi
+image_prepared=false
 mkdir -p "$(dirname "$cached")"
 valid() { [[ -f $cached ]] && echo "$digest  $cached" | sha256sum --check --status; }
 if ! valid; then
@@ -46,15 +80,24 @@ if ! valid; then
     if valid; then restored=true; fi
   fi
   if [[ $restored == false ]]; then
+    seed_args=()
+    if [[ $baked_ranges == true ]]; then
+      seed_args=(--seed-dir "$scratch/model-ranges" --prepare-seed "${BASH_SOURCE[0]}")
+    fi
     tmp=$(mktemp "$(dirname "$cached")/.download.XXXXXXXX")
-    trap 'rm -f "$tmp"' EXIT
-    python3 "$AIAH_ROOT/scripts/repo/smolmaxxing/download-model.py" "$tmp"
+    python3 "$AIAH_ROOT/scripts/repo/smolmaxxing/download-model.py" "$tmp" "${seed_args[@]}"
+    image_prepared=true
     chmod 444 "$tmp"
     mv -f "$tmp" "$cached"
+    tmp=''
     if [[ ${INPUT_CACHE:-false} == true ]]; then echo 'save=true' >> "$GITHUB_STATE"; fi
   fi
 fi
-wait "$pull_pid"
+if [[ -n $pull_pid ]]; then
+  wait "$pull_pid"
+elif [[ $image_prepared == false ]]; then
+  pull_image
+fi
 echo "model=$cached" >> "$GITHUB_OUTPUT"
 if [[ ${INPUT_SERVE:-false} == true ]]; then
   context=${INPUT_CONTEXT:-4096}

@@ -51,19 +51,18 @@ The Chrome-based Gemma cache uses the existing provider-independent `pnpm run ca
 
 `ghcr.io/jdalton/aiah-llama` runs the Linux x64 `llama-server` executable
 built from Aiah’s patched llama.cpp. The image includes the loader, shared
-libraries, CA certificates, and license notices. The prepare action supplies
-the GGUF model as a separate read-only mount. Pullfrog and automation review
-pin this image by digest.
+libraries, CA certificates, license notices, and a set of verified model
+ranges. The prepare action assembles the complete GGUF in a read-only mount.
+Pullfrog and automation review select an image by digest from `images.pin`.
 
 ## Start a short-lived automation job
 
-On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. Pass the immutable image reference from the prebake’s **publish-aiah-llama** summary to the local action:
+On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. The action uses the baked image from `images.pin` by default. Pass `baked_ranges: 'false'` to select the lean image or `image` to supply an explicit digest.
 
 ```yaml
 - id: gemma
   uses: ./.github/actions/prepare-gemma
   with:
-    image: ${{ vars.AIAH_RUNTIME_IMAGE }}
     token: ${{ github.token }} # Omit for a public image.
     serve: 'true'
 ```

@@ -16,4 +16,5 @@ RUN set -eu; \
 FROM scratch
 COPY --from=build /rootfs/ /
 COPY LICENSE-* SOURCES /usr/share/doc/aiah-llama/
+COPY model-ranges/ /usr/share/aiah/model-ranges/
 ENTRYPOINT ["/usr/local/bin/llama-server"]

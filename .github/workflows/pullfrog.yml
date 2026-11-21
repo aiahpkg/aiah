@@ -46,12 +46,14 @@ jobs:
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
-          image: ${{ vars.AIAH_RUNTIME_IMAGE || 'ghcr.io/jdalton/aiah-llama@sha256:fe3307b15ab7b0ae48f06a97e10c6d60a94e7e22faedf1e5d965ab874083e9c5' }}
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
           token: ${{ github.token }}
+          baked_ranges: ${{ vars.AIAH_BAKE_MODEL_RANGES != 'false' }}
           serve: 'true'
           warmup: 'false'
           context: ${{ env.AIAH_CONTEXT }}
       - name: Start Aiah and verify its model
+        if: inputs.review == ''
         env:
           ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
         run: |
@@ -61,6 +63,7 @@ jobs:
           curl --fail --silent --show-error --retry 10 --retry-connrefused \
             http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
       - name: Configure Pullfrog for local Aiah inference
+        if: inputs.review == ''
         run: node scripts/pullfrog/adapter.mts
       - name: Verify focused review findings
         if: inputs.review != ''
@@ -81,8 +84,8 @@ jobs:
           shell: disabled
           timeout: 12m
         env:
-          # The default connectivity probe has no repository learnings to record.
-          PULLFROG_DISABLE_LEARNINGS_REFLECTION: ${{ inputs.prompt == 'Reply with the phrase Aiah is serving Pullfrog.' && '1' || '0' }}
+          # Keep model reflections out of persistent review guidance.
+          PULLFROG_DISABLE_LEARNINGS_REFLECTION: '1'
           PULLFROG_OPENCODE_VERSION: ${{ inputs.opencode || '2' }}
       - name: Verify Pullfrog reached Aiah
         if: always() && inputs.review == ''
@@ -90,7 +93,7 @@ jobs:
           node scripts/pullfrog/check/finish-reason.mts
           grep -E '^  -> (first_output_ms|stream_duration_ms)=' "$RUNNER_TEMP/aiah-serve.log" || true
       - name: Stop Aiah
-        if: always()
+        if: always() && inputs.review == ''
         run: |
           if [[ -f "$RUNNER_TEMP/aiah-serve.pid" ]]; then
             kill "$(cat "$RUNNER_TEMP/aiah-serve.pid")" || true

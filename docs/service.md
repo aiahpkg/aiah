@@ -76,6 +76,32 @@ Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
 
+The workflow disables Pullfrog’s automatic post-run reflection. Capture
+confirmed review feedback as a maintainer-reviewed test or documented contract
+with a link to its source. Scope it to the affected code and use it to guide
+future reviews. The verifier still requires independent evidence before a
+finding appears in a focused review summary.
+
+By default, `aiah-llama` includes up to eight verified model ranges. Set
+`AIAH_BAKE_MODEL_RANGES` to `false` to publish and use the lean image. The
+prebake job and
+downloader share `gemma.pin`. The runner reserves the baked ranges in that
+pin and pulls the image while it downloads the other ranges. It checks the
+image's pin label before using any baked data and fetches a baked range over
+HTTP only if a matching image is missing that range or it fails verification.
+The baked-range cache key includes the pin and the scripts that generate and
+bake it. The budget is at most 256 MiB before image compression. Run
+**Smolmaxxing runtime prebake** on `main` after changing the model pin, then
+update the matching digest in `images.pin`. `AIAH_RUNTIME_IMAGE` overrides that
+digest for the repository.
+
+To update the model, run
+`python3 scripts/repo/smolmaxxing/update-model.py REPO COMMIT_SHA FILE.gguf`.
+The script verifies the published SHA-256, writes the per-range hashes, and
+selects which ranges to bake. Repeated ranges share one baked copy. For ranges
+that save the same download volume, the script favors ones that compress well.
+Pass `--source PATH` to use a GGUF you already have.
+
 ### Review a pull request one change at a time
 
 In **Actions → Pullfrog → Run workflow**, enter a PR number in `review`.
