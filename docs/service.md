@@ -31,6 +31,35 @@ The server accepts loopback clients without authentication. Point Anthropic clie
 
 The adapter ignores `max_tokens` because the model session interface has no output-token budget. It does not emit a `max_tokens` stop reason. Backend-level output limits may still end a reply.
 
+## Pullfrog on GitHub Actions
+
+Aiah’s [Pullfrog workflow](../.github/workflows/pullfrog.yml) starts Gemma on
+the job runner, starts Aiah with the llama-server backend, and directs
+Pullfrog’s OpenCode client to Aiah’s loopback Chat Completions endpoint.
+The provider key is a local placeholder. GitHub Actions runner usage still
+applies.
+
+Use **Actions → Pullfrog → Run workflow** for a short, read-only task. To
+review a small change, include the diff in the prompt. For example, from
+the Aiah checkout:
+
+```sh
+git diff --unified=1 HEAD^ HEAD -- .github/workflows/pullfrog.yml |
+  jq -Rs '{name: "Summarize workflow change", prompt: ("Summarize the user-visible effect of this diff in one sentence.\n" + .)}' |
+  gh workflow run pullfrog.yml --ref main --json
+```
+
+The job sets the server and client context window from the same value.
+Keep the tool list small on the two-core runner. The initial 45-tool prompt
+exceeded 16,384 tokens, and at 32,768 it hit Pullfrog’s first-response
+deadline. File reads and progress reporting reduced the first prompt to
+about 6,435 tokens. Aiah currently buffers a completion before emitting
+its first streaming event, so generation time counts against that deadline.
+
+Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
+reached Aiah** step confirms the local model received a request and
+finished a completion. Review the answer separately for accuracy.
+
 ## Related references
 
 - See the [command reference](./commands.md) for CLI task and server options.
