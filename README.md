@@ -2,7 +2,7 @@
 
 <picture><img src="https://raw.githubusercontent.com/jdalton/aiah/HEAD/assets/repo/coverage.svg?v=66258ab9f3b4" height="20" alt="Coverage" /></picture>
 
-Aiah (pronounced like the trickster) runs local AI tasks with the models and
+Aiah runs local AI tasks with the models and
 tools available in your environment.
 
 aiah is local-only - the primary backend is Chrome's built-in AI (the Prompt
