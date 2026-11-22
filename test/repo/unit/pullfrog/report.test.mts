@@ -8,11 +8,12 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { expect, it, vi } from 'vitest'
 
 import { runReviewWorkflow } from '../../../../scripts/pullfrog/review-workflow.mts'
 
-it('keeps model accusations out of the Actions summary and escapes finding text', () => {
+it('keeps model accusations out of the Actions summary and escapes finding text', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-report-'))
   try {
     const git = (...args: string[]) =>
@@ -72,6 +73,37 @@ it('keeps model accusations out of the Actions summary and escapes finding text'
     expect(() =>
       runReviewWorkflow({ GITHUB_STEP_SUMMARY: summary }, cwd),
     ).toThrow('full commit SHA')
+
+    const originalArgs = process.argv
+    const originalCwd = process.cwd()
+    const target = git('rev-parse', 'HEAD').trim()
+    const log = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
+    try {
+      writeFileSync(
+        join(cwd, 'scripts/pullfrog/review.mts'),
+        'console.log("CLI review completed")',
+      )
+      vi.stubEnv('GITHUB_STEP_SUMMARY', summary)
+      vi.stubEnv('REVIEW_TARGET', target)
+      process.chdir(cwd)
+      process.argv = [
+        process.execPath,
+        fileURLToPath(
+          new URL(
+            '../../../../scripts/pullfrog/review-workflow.mts',
+            import.meta.url,
+          ),
+        ),
+      ]
+      vi.resetModules()
+      await import('../../../../scripts/pullfrog/review-workflow.mts')
+      expect(readFileSync(summary, 'utf8')).toContain('CLI review completed')
+    } finally {
+      process.argv = originalArgs
+      process.chdir(originalCwd)
+      vi.unstubAllEnvs()
+      log.mockRestore()
+    }
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
