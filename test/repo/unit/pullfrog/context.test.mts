@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 
 import {
   DEFAULT_CONTEXT_TOKENS,
   contextTokens,
   focusedContextTokens,
+  main,
 } from '../../../../scripts/pullfrog/context.mts'
 import {
   CI_PREFILL_TOKENS_PER_SECOND,
@@ -46,4 +47,12 @@ it('applies the pinned Gemma ceiling in the action and focused review', () => {
     '512-token response reserve',
   )
   expect(() => focusedContextTokens('131073')).toThrow('131072 tokens')
+})
+
+it('prints the budget for regular and focused workflow requests', () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  main([], '')
+  expect(output).toHaveBeenLastCalledWith('AIAH_CONTEXT=32768')
+  main(['--focused'], '2000')
+  expect(output).toHaveBeenLastCalledWith('AIAH_CONTEXT=2000')
 })

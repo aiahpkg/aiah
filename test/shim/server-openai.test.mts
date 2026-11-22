@@ -309,6 +309,24 @@ describe('startShimServer OpenAI routes', () => {
     expect(destroy).toHaveBeenCalledOnce()
   })
 
+  it('matches the complete streamed smoke answer and rejects extra text', async () => {
+    const log = vi.fn()
+    handle = await startShimServer({
+      backend: createScriptedBackend([
+        ['Aiah is', ' serving Pullfrog.'],
+        ['Answer: ', 'Aiah is serving Pullfrog.'],
+      ]),
+      env: { AIAH_SMOKE_EXPECTED: 'Aiah is serving Pullfrog.' },
+      log,
+    })
+    for (const expected of ['matched', 'unmatched']) {
+      parseChatChunks(await (await streamChat(handle)).text())
+      expect(log).toHaveBeenLastCalledWith(
+        expect.stringMatching(new RegExp(` expected_output=${expected}$`)),
+      )
+    }
+  })
+
   it('aborts generation and destroys the session when the client disconnects', async () => {
     const destroy = vi.fn()
     const started = Promise.withResolvers<AbortSignal | undefined>()

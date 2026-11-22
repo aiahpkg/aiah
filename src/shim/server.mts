@@ -632,7 +632,7 @@ export async function startShimServer(
     }))
   const factory = await backend.languageModel()
   const state: ShimState = {
-    expectedCompletion: (opts.env ?? process.env).AIAH_SMOKE_EXPECTED,
+    expectedCompletion: (opts.env ?? process.env)['AIAH_SMOKE_EXPECTED'],
     factory,
     log,
     modelId: backend.name,

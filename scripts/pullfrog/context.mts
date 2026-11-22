@@ -25,9 +25,16 @@ export function focusedContextTokens(value = process.env.AIAH_CONTEXT): number {
   return window
 }
 
-if (isMainModule(import.meta.url)) {
-  const tokens = process.argv.includes('--focused')
-    ? focusedContextTokens()
-    : contextTokens()
+export function main(
+  args = process.argv.slice(2),
+  value = process.env.AIAH_CONTEXT,
+): void {
+  const tokens = args.includes('--focused')
+    ? focusedContextTokens(value)
+    : contextTokens(value)
   console.log('AIAH_CONTEXT=' + tokens)
+}
+
+if (isMainModule(import.meta.url)) {
+  main()
 }

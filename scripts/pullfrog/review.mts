@@ -50,7 +50,11 @@ const gitOptions = [
   '--no-textconv',
   '--no-color',
 ]
-function git(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024): string {
+export function git(
+  cwd: string,
+  args: string[],
+  maxBuffer = 4 * 1024 * 1024,
+): string {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
@@ -59,7 +63,7 @@ function git(cwd: string, args: string[], maxBuffer = 4 * 1024 * 1024): string {
   })
 }
 
-async function fitReview(
+export async function fitReview(
   unit: ReviewUnit,
   contract: string,
   window: number,
@@ -99,7 +103,7 @@ async function fitReview(
   }
 }
 
-async function addHunks(
+export async function addHunks(
   path: string,
   diff: string,
   units: ReviewUnit[],
@@ -259,7 +263,10 @@ const instructions = [
   'For no suspected regression use {"verdict":"no finding"}. For insufficient context use {"verdict":"unknown"}.',
 ].join('\n')
 
-function reviewMessages(unit: ReviewUnit, contract: string): ReviewMessage[] {
+export function reviewMessages(
+  unit: ReviewUnit,
+  contract: string,
+): ReviewMessage[] {
   return [
     { role: 'system', content: instructions },
     {
@@ -274,7 +281,7 @@ function reviewMessages(unit: ReviewUnit, contract: string): ReviewMessage[] {
   ]
 }
 
-async function askReviewer(
+export async function askReviewer(
   unit: ReviewUnit,
   contract: string,
   endpoint: URL,
@@ -311,7 +318,7 @@ async function askReviewer(
   return choice.message.content
 }
 
-function isCandidate(result: Record<string, unknown>): boolean {
+export function isCandidate(result: Record<string, unknown>): boolean {
   return (
     typeof result.contract === 'string' &&
     Boolean(result.contract.trim()) &&
@@ -377,7 +384,7 @@ export function assess(unit: ReviewUnit, answer: string): Verdict {
   }
 }
 
-function reportVerifiedFindings(
+export function reportVerifiedFindings(
   cwd: string,
   changes: Awaited<ReturnType<typeof readChanges>>,
   contract: string,
@@ -401,7 +408,7 @@ function reportVerifiedFindings(
   }
 }
 
-async function reportDiagnostics(
+export async function reportDiagnostics(
   units: ReviewUnit[],
   contract: string,
   endpoint: URL,
@@ -453,7 +460,7 @@ async function reportDiagnostics(
   }
 }
 
-export async function main(args: string[]): Promise<void> {
+export async function main(args: string[], cwd = process.cwd()): Promise<void> {
   const { values } = parseArgs({
     args,
     options: {
@@ -484,7 +491,6 @@ export async function main(args: string[]): Promise<void> {
         process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
       )
   const signal = endpoint && AbortSignal.timeout(FOCUSED_REVIEW_TARGET_MS)
-  const cwd = process.cwd()
   const changes = await readChanges(cwd, {
     base,
     head,

@@ -4,7 +4,7 @@ import { parseAst } from 'rolldown/parseAst'
 type AstNode = { type: string; [key: string]: unknown }
 type Program = ReturnType<typeof parseAst>
 
-function isNode(value: unknown): value is AstNode {
+export function isNode(value: unknown): value is AstNode {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -13,17 +13,17 @@ function isNode(value: unknown): value is AstNode {
   )
 }
 
-function child(node: AstNode, key: string): AstNode | undefined {
+export function child(node: AstNode, key: string): AstNode | undefined {
   const value = node[key]
   return isNode(value) ? value : undefined
 }
 
-function children(node: AstNode, key: string): AstNode[] | undefined {
+export function children(node: AstNode, key: string): AstNode[] | undefined {
   const value = node[key]
   return Array.isArray(value) && value.every(isNode) ? value : undefined
 }
 
-function literal(node: AstNode | undefined): unknown {
+export function literal(node: AstNode | undefined): unknown {
   if (node?.type !== 'Literal') {
     return undefined
   }
@@ -36,7 +36,7 @@ function literal(node: AstNode | undefined): unknown {
 }
 
 // oxlint-disable-next-line complexity -- expression grammar must reject every unsupported AST node.
-function safeExpression(
+export function safeExpression(
   node: AstNode | undefined,
   names: Set<string>,
 ): boolean {
@@ -99,7 +99,7 @@ function safeExpression(
   }
 }
 
-function parse(source: string, filename: string): Program | undefined {
+export function parse(source: string, filename: string): Program | undefined {
   try {
     return parseAst(
       source,
@@ -111,7 +111,7 @@ function parse(source: string, filename: string): Program | undefined {
   }
 }
 
-function exactSpecifier(testPath: string, target: string): string {
+export function exactSpecifier(testPath: string, target: string): string {
   const relative = posix.relative(posix.dirname(testPath), target)
   return relative.startsWith('.') ? relative : `./${relative}`
 }

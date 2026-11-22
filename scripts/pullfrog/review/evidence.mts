@@ -13,7 +13,7 @@ const extension = /\.(?:[cm]?[jt]sx?|py)$/
 const declaration =
   /^(?:(?:export|default|async)\s+)*(?:(?:function\s*\*?|def|class)\s+|(?:const|let)\s+(?=[\w$]+\s*=\s*(?:async\s+)?(?:\(|function)))([A-Za-z_$][\w$]*)/
 
-function readGit(cwd: string, args: string[], maxBuffer: number) {
+export function readGit(cwd: string, args: string[], maxBuffer: number) {
   const result = spawnSync('git', ['--no-replace-objects', ...args], {
     cwd,
     encoding: 'utf8',
@@ -24,17 +24,17 @@ function readGit(cwd: string, args: string[], maxBuffer: number) {
   return result.status === 0 ? result.stdout : undefined
 }
 
-function testPath(path: string) {
+export function testPath(path: string) {
   return /(?:^|\/)(?:__tests__|tests?)(?:\/|_)|[._](?:spec|test)\./i.test(path)
 }
 
-function distance(from: string, to: string) {
+export function distance(from: string, to: string) {
   return posix.relative(posix.dirname(from), to).split('/').length
 }
 
 type Unit = { path: string; line: number; patch: string }
 
-function changedSymbol(cwd: string, revision: string, unit: Unit) {
+export function changedSymbol(cwd: string, revision: string, unit: Unit) {
   const source = readGit(
     cwd,
     ['cat-file', 'blob', revision + ':' + unit.path],

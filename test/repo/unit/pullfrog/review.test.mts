@@ -8,9 +8,13 @@ import { promisify } from 'node:util'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import {
+  addHunks,
   assess,
   completionUrl,
+  fitReview,
+  main,
   readChanges,
+  reportDiagnostics,
 } from '../../../../scripts/pullfrog/review.mts'
 
 import { confirmedFinding } from '../../../../scripts/pullfrog/review/finding.mts'
@@ -311,20 +315,15 @@ it('performs isolated HTTP completions and verifies them via the normal CLI', as
     if (!address || typeof address === 'string') {
       throw new Error('Expected TCP')
     }
-    const script = fileURLToPath(
-      new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
+    vi.stubEnv('AIAH_REVIEW_BASE_URL', `http://127.0.0.1:${address.port}/v1`)
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const diagnostics = vi.spyOn(console, 'error').mockImplementation(() => {})
+    await main(
+      ['--base', base, '--head', head, '--contract', 'preserve zero'],
+      cwd,
     )
-    const { stdout, stderr } = await promisify(execFile)(
-      process.execPath,
-      [script, '--base', base, '--head', head, '--contract', 'preserve zero'],
-      {
-        cwd,
-        env: {
-          ...process.env,
-          AIAH_REVIEW_BASE_URL: `http://127.0.0.1:${address.port}/v1`,
-        },
-      },
-    )
+    const stdout = output.mock.calls.flat().join('\n')
+    const stderr = diagnostics.mock.calls.flat().join('\n')
     expect(prompts.map(p => p.path)).toEqual([name, 'keep.ts'])
     expect(prompts[0]!.contract).toBe('preserve zero')
     expect(stdout).toContain('Committed assertion verification skipped')
@@ -356,7 +355,7 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
   const head = commit()
   const inspect = async (revision: string) => {
     const changes = await readChanges(cwd, { base, head: revision, path: name })
-    return confirmedFinding(cwd, base, revision, changes.units[0]!)
+    return confirmedFinding(cwd, base, revision, changes.verificationUnits[0]!)
   }
   expect(await inspect(head)).toMatchObject({
     test,
@@ -376,6 +375,23 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
   )
   expect(oversized.stdout).toContain('now returns false')
   expect(oversized.stdout).toContain('Coverage gap: Model diagnostics skipped')
+  const summary = vi.spyOn(console, 'log').mockImplementation(() => {})
+  vi.spyOn(console, 'error').mockImplementation(() => {})
+  vi.stubEnv('AIAH_CONTEXT', '513')
+  vi.stubEnv('AIAH_REVIEW_BASE_URL', undefined)
+  await main(['--base', base, '--head', head, '--path', name], cwd)
+  expect(summary.mock.calls.flat().join('\n')).toContain('now returns false')
+  await main(['--base', base, '--head', head, '--verify-only'], cwd)
+  await expect(main([], cwd)).rejects.toThrow('Usage')
+  await expect(
+    main(['--base', base, '--head', head, '--contract', 'x'.repeat(3001)], cwd),
+  ).rejects.toThrow('Contract exceeds')
+  await expect(
+    main(
+      ['--base', base, '--head', head, '--contract', 'x', '--verify-only'],
+      cwd,
+    ),
+  ).rejects.toThrow('requires model diagnostics')
   const { stdout, stderr } = await promisify(execFile)(
     process.execPath,
     [script, '--base', base, '--head', head, '--path', name, '--verify-only'],
@@ -405,4 +421,185 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
   write(test, suite.replace('./quota.mjs', './original.mjs'))
   write('original.mjs', old)
   expect(await inspect(commit())).toBeUndefined()
+})
+
+it('replays a Python assertion and abstains when pytest can change module resolution', async () => {
+  const { cwd, write, commit } = fixture()
+  const path = 'sample.py'
+  write(path, 'def normalize(value):\n    return value + value\n')
+  write(
+    'test_sample.py',
+    'from sample import normalize\ndef test_normalize():\n    assert normalize(4) == 8\n',
+  )
+  const base = commit()
+  write(path, 'def normalize(value):\n    return value - value\n')
+  const head = commit()
+  const range = { base, head, path, verifyOnly: true }
+  const { verificationUnits } = await readChanges(cwd, range)
+  expect(
+    confirmedFinding(cwd, base, head, verificationUnits[0]!),
+  ).toMatchObject({
+    expected: 8,
+    actual: 0,
+  })
+  write('conftest.py', '# pytest collection hook location\n')
+  expect(
+    confirmedFinding(cwd, base, commit(), verificationUnits[0]!),
+  ).toBeUndefined()
+})
+
+it('reports partial diagnostics when the shared deadline aborts the first model request', async () => {
+  const signal = new AbortController()
+  const fetchModel = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () => {
+      signal.abort()
+      throw new Error('deadline')
+    })
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const diagnostics = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const hunk = {
+    path: 'review.mts',
+    line: 1,
+    side: 'head' as const,
+    patch: '',
+    countedTokens: 12,
+  }
+  const url = completionUrl('http://127.0.0.1:8402/v1')
+  await expect(
+    reportDiagnostics([hunk, hunk], '', url, signal.signal),
+  ).rejects.toThrow('Model diagnostic errors on 1 hunk')
+  expect(fetchModel).toHaveBeenCalledOnce()
+  expect(output.mock.calls.flat().join('\n')).toContain('attempted 1 of 2')
+  expect(output.mock.calls.flat().join('\n')).toContain('shared deadline')
+  expect(diagnostics.mock.calls.flat().join('\n')).toContain(
+    'Formatted prompt: 12 tokens',
+  )
+})
+
+it('distinguishes incomplete completions from HTTP errors', async () => {
+  const fetchModel = vi.spyOn(globalThis, 'fetch')
+  fetchModel.mockResolvedValueOnce(new Response('', { status: 500 }))
+  fetchModel.mockResolvedValueOnce(
+    Response.json({ choices: [{ finish_reason: 'length' }] }),
+  )
+  vi.spyOn(console, 'log').mockImplementation(() => {})
+  const diagnostics = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const hunk = { path: 'review.mts', line: 1, side: 'head' as const, patch: '' }
+  await expect(
+    reportDiagnostics(
+      [hunk, hunk],
+      '',
+      completionUrl('http://127.0.0.1:8402/v1'),
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow('Model diagnostic errors on 2 hunk(s)')
+  expect(diagnostics.mock.calls.flat().join('\n')).toContain('HTTP 500')
+  expect(diagnostics.mock.calls.flat().join('\n')).toContain(
+    'Incomplete local model response',
+  )
+})
+
+it('handles empty and malformed hunks and reports how many remain beyond the cap', async () => {
+  const { cwd, commit } = fixture()
+  const base = commit()
+  const range = { base, head: base }
+  const units: Parameters<typeof addHunks>[2] = []
+  const verificationUnits: typeof units = []
+  const gaps: string[] = []
+  await addHunks(
+    'file.mts',
+    'mode changed',
+    units,
+    verificationUnits,
+    gaps,
+    cwd,
+    base,
+    range,
+    undefined,
+  )
+  expect(gaps).toContain('"file.mts" (no text hunks)')
+  await expect(
+    addHunks(
+      'file.mts',
+      'header\n@@ -1 oops\n',
+      units,
+      verificationUnits,
+      gaps,
+      cwd,
+      base,
+      range,
+      undefined,
+    ),
+  ).rejects.toThrow('Invalid diff hunk')
+  const patch = Array.from(
+    { length: 12 },
+    () => '@@ -1 +1 @@\n-return 1\n+return 2',
+  ).join('\n')
+  await addHunks(
+    'file.mts',
+    'header\n' + patch,
+    units,
+    verificationUnits,
+    gaps,
+    cwd,
+    base,
+    range,
+    undefined,
+  )
+  expect(verificationUnits).toHaveLength(10)
+  expect(gaps).toContain('"file.mts" (2 remaining hunks exceed the limit)')
+})
+
+it('reports tokenizer failure and the deadline that interrupts token counting', async () => {
+  const hunk = {
+    path: 'file.mts',
+    line: 1,
+    side: 'head' as const,
+    patch: 'large',
+  }
+  const address = 'http://127.0.0.1:8402/v1'
+  const fetchModel = vi.spyOn(globalThis, 'fetch')
+  fetchModel.mockRejectedValueOnce(new Error('offline'))
+  await expect(fitReview(hunk, '', 513, address)).resolves.toBe(
+    'tokenizer unavailable: offline',
+  )
+  const deadline = new AbortController()
+  fetchModel.mockImplementationOnce(async () => {
+    deadline.abort()
+    throw new Error('request aborted')
+  })
+  await expect(
+    fitReview(hunk, '', 513, address, deadline.signal),
+  ).resolves.toBe('model diagnostics deadline reached')
+})
+
+it('reports file limits and oversized Git patches without dropping other assertions', async () => {
+  const { cwd, write, commit } = fixture()
+  const base = commit()
+  write('000-large.mts', 'x'.repeat(270_000))
+  for (let index = 0; index < 101; index++) {
+    write(`item-${index}.mts`, 'export const value = 1\n')
+  }
+  const head = commit()
+  const result = await readChanges(cwd, { base, head, verifyOnly: true })
+  expect(result.verificationUnits).toHaveLength(10)
+  expect(result.gaps).toContain('"000-large.mts" (file patch exceeds 256 KiB)')
+  expect(result.gaps).toContain('2 additional files exceed the file limit')
+})
+
+it('reports failed Git reads without treating them as oversized patches', async () => {
+  const { cwd, write, commit } = fixture()
+  const base = commit()
+  write('review.mts', 'export const value = 1\n')
+  const head = commit()
+  const signal = new AbortController()
+  signal.abort()
+  const invalid = 'a'.repeat(40)
+  await expect(
+    readChanges(cwd, { base, head: invalid, signal: signal.signal }),
+  ).rejects.toThrow()
+  expect(
+    (await readChanges(cwd, { base, head, path: 'missing.mts' })).units,
+  ).toHaveLength(0)
 })

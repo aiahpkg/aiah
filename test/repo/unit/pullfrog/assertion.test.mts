@@ -1,6 +1,10 @@
 import { expect, it } from 'vitest'
 
-import { assertionWitness } from '../../../../scripts/pullfrog/review/assertion.mts'
+import {
+  assertionWitness,
+  parse,
+  safeExpression,
+} from '../../../../scripts/pullfrog/review/assertion.mts'
 
 const source =
   'export function classify(value) { return value > 3 ? "large" : "small" }'
@@ -84,4 +88,76 @@ test('quota', () => { assert.equal(quota(2), true) })`
         .replace('import { test }', 'import type { test }'),
     ),
   ).toBeUndefined()
+})
+
+it('accepts only supported expression forms', () => {
+  const names = new Set(['value'])
+  for (const expression of [
+    'value.length',
+    'Boolean(value)',
+    '!value',
+    '-value',
+    'value && false',
+    'value || true',
+    'value ?? null',
+  ]) {
+    const node = parse(expression, 'case.mjs')?.body[0]
+    expect(node?.type).toBe('ExpressionStatement')
+    if (node?.type === 'ExpressionStatement') {
+      expect(
+        safeExpression(
+          node.expression as unknown as Parameters<typeof safeExpression>[0],
+          names,
+        ),
+      ).toBe(true)
+    }
+  }
+  for (const expression of [
+    'value?.length',
+    "value['length']",
+    'value.name',
+    'value.trim()',
+    'Boolean(value, false)',
+    'Boolean?.(value)',
+    '+value',
+    'value + 1',
+    'unknown',
+    '[value]',
+  ]) {
+    const node = parse(expression, 'case.mjs')?.body[0]
+    expect(node?.type).toBe('ExpressionStatement')
+    if (node?.type === 'ExpressionStatement') {
+      expect(
+        safeExpression(
+          node.expression as unknown as Parameters<typeof safeExpression>[0],
+          names,
+        ),
+      ).toBe(false)
+    }
+  }
+  expect(safeExpression(undefined, names)).toBe(false)
+  expect(parse('export function {', 'invalid.mjs')).toBeUndefined()
+})
+
+it('rejects ambiguous source, imports and assertion call shapes before replay', () => {
+  const cases = [
+    [source.replace('export function', 'export async function'), test],
+    [source.replace('value > 3', 'value + 3'), test],
+    [source, test + '\nconsole.log("extra")'],
+    [source, test.replace('node:test', './untrusted-test.mts')],
+    [source, test.replace("'node:test'", "'node:test' with { type: 'json' }")],
+    [source, test.replace("test('classifies'", 'test(42')],
+    [source, test.replace('() =>', '(context) =>')],
+    [source, test.replace('classify(4)', 'classify()')],
+  ] as const
+  for (const [implementation, suite] of cases) {
+    expect(
+      assertionWitness(
+        'src/classify.mts',
+        'test/repo/classify.test.mts',
+        implementation,
+        suite,
+      ),
+    ).toBeUndefined()
+  }
 })

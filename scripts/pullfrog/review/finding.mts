@@ -7,7 +7,12 @@ import type { ReviewUnit } from '../review.mts'
 import { assertionWitness } from './assertion.mts'
 import { verifyCounterexample } from './verify.mts'
 
-function run(command: string, args: string[], cwd: string, input?: string) {
+export function run(
+  command: string,
+  args: string[],
+  cwd: string,
+  input?: string,
+) {
   const result = spawnSync(command, args, {
     cwd,
     input,
@@ -19,7 +24,7 @@ function run(command: string, args: string[], cwd: string, input?: string) {
   return result.status === 0 ? result.stdout : undefined
 }
 
-function regularBlob(cwd: string, revision: string, path: string) {
+export function regularBlob(cwd: string, revision: string, path: string) {
   const git = (args: string[]) =>
     run('git', ['--no-replace-objects', '--literal-pathspecs', ...args], cwd)
   const entry = git(['ls-tree', '-z', revision, '--', path])
@@ -28,7 +33,7 @@ function regularBlob(cwd: string, revision: string, path: string) {
   return source && !source.includes('\uFFFD') ? source : undefined
 }
 
-function witness(
+export function witness(
   cwd: string,
   path: string,
   testPath: string,
@@ -53,7 +58,7 @@ function witness(
     : undefined
 }
 
-function plainPythonModules(
+export function plainPythonModules(
   cwd: string,
   base: string,
   head: string,
@@ -86,7 +91,7 @@ function plainPythonModules(
   return true
 }
 
-function matchingCalls(
+export function matchingCalls(
   cwd: string,
   base: string,
   head: string,
@@ -114,7 +119,7 @@ function matchingCalls(
   return [oldCall, newCall] as const
 }
 
-function breaksAssertion(
+export function breaksAssertion(
   python: boolean,
   expected: unknown,
   observed: { before: unknown; after: unknown },

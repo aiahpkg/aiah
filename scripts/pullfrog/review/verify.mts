@@ -11,7 +11,7 @@ type Expression = Extract<
   { type: 'ExpressionStatement' }
 >['expression']
 
-function memberValue(
+export function memberValue(
   node: Extract<Expression, { type: 'MemberExpression' }>,
   bindings: object,
 ): unknown {
@@ -34,7 +34,7 @@ function memberValue(
     : unsupported
 }
 
-function conditionalValue(
+export function conditionalValue(
   node: Extract<Expression, { type: 'ConditionalExpression' }>,
   bindings: object,
 ): unknown {
@@ -44,7 +44,7 @@ function conditionalValue(
     : evaluate(condition ? node.consequent : node.alternate, bindings)
 }
 
-function unaryValue(
+export function unaryValue(
   node: Extract<Expression, { type: 'UnaryExpression' }>,
   bindings: object,
 ): unknown {
@@ -57,7 +57,7 @@ function unaryValue(
     : unsupported
 }
 
-function booleanCallValue(
+export function booleanCallValue(
   node: Extract<Expression, { type: 'CallExpression' }>,
   bindings: object,
 ): unknown {
@@ -77,7 +77,7 @@ function booleanCallValue(
   return value === unsupported ? unsupported : Boolean(value)
 }
 
-function logicalValue(
+export function logicalValue(
   node: Extract<Expression, { type: 'LogicalExpression' }>,
   bindings: object,
 ): unknown {
@@ -96,7 +96,7 @@ function logicalValue(
   return unsupported
 }
 
-function comparisonValue(
+export function comparisonValue(
   node: Extract<Expression, { type: 'BinaryExpression' }>,
   bindings: object,
 ): unknown {
@@ -129,7 +129,7 @@ function comparisonValue(
   return unsupported
 }
 
-function evaluate(node: Expression, bindings: object): unknown {
+export function evaluate(node: Expression, bindings: object): unknown {
   switch (node.type) {
     case 'Identifier':
       return Object.hasOwn(bindings, node.name)
@@ -157,7 +157,7 @@ function evaluate(node: Expression, bindings: object): unknown {
   return unsupported
 }
 
-function jsResult(source: string, bindings: object): unknown {
+export function jsResult(source: string, bindings: object): unknown {
   try {
     const program = parseAst('(' + source + '\n)')
     const statement = program.body[0]
@@ -173,7 +173,7 @@ function jsResult(source: string, bindings: object): unknown {
   return unsupported
 }
 
-function changedExpression(line: string, python: boolean) {
+export function changedExpression(line: string, python: boolean) {
   const match = python
     ? /^(\s*)return\s+(.+?)\s*$/.exec(line)
     : /^(\s*)(return\s+|[A-Za-z_$][\w$]*\s*:\s*)(.+?)\s*$/.exec(line)
@@ -188,7 +188,7 @@ function changedExpression(line: string, python: boolean) {
   return { indent: match[1], field, source: match[3]!.replace(terminator, '') }
 }
 
-function changedPair(patch: string, python: boolean) {
+export function changedPair(patch: string, python: boolean) {
   const lines = patch.split(/\r?\n/)
   const header = lines.findIndex(line => line.startsWith('@@ '))
   const body = header === -1 ? lines : lines.slice(header + 1)
