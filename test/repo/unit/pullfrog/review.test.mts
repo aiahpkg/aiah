@@ -202,7 +202,7 @@ it('consults Gemma only at the limit and preserves the response reserve', async 
   const head = commit()
   vi.stubEnv('AIAH_CONTEXT', '4096')
   const requests: string[] = []
-  let count = 4096 - 512
+  let count = 4096 - 512 - 256
   const server = createServer(async (req, res) => {
     const chunks = []
     for await (const chunk of req) {
@@ -234,7 +234,7 @@ it('consults Gemma only at the limit and preserves the response reserve', async 
     count++
     const rejected = await readChanges(cwd, range)
     expect(rejected.units.map(hunk => hunk.path)).toEqual(['small.ts'])
-    expect(rejected.gaps[0]).toContain('3585 tokens')
+    expect(rejected.gaps[0]).toContain('3329 tokens')
     expect(requests).toHaveLength(2)
   } finally {
     await new Promise<void>((resolve, reject) =>

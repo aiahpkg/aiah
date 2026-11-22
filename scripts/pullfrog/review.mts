@@ -66,8 +66,8 @@ async function fitReview(
     (total, m) => total + Buffer.byteLength(m.content),
     0,
   )
-  const available = window - REVIEW_OUTPUT_TOKENS
-  if (bytes + CHAT_TEMPLATE_TOKENS <= available) {
+  const available = window - REVIEW_OUTPUT_TOKENS - CHAT_TEMPLATE_TOKENS
+  if (bytes <= available) {
     return undefined
   }
   if (!tokenizerBase) {

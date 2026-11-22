@@ -115,13 +115,21 @@ Focused reviews check supported committed assertions by default. Enable
 Supplying a `contract` also starts Gemma. Use `--verify-only` with the local
 `scripts/pullfrog/review.mts` CLI to run the verifier without a model server.
 
-Focused Pullfrog reviews derive their default context from the three-minute
-prompt-processing target and the measured 20 input tokens per second on the
-two-core CI runner. The formula yields 3,600 input tokens, with the answer
-reserve and chat-format allowance handled separately. The `AIAH_CONTEXT`
-repository variable can override the default up to the model limit. The shared
-Gemma action defaults to 4,096 tokens. The pinned Gemma 4 E2B GGUF supports up
-to 131,072 tokens, though that maximum is too slow for routine CI reviews.
+Focused Pullfrog reviews use a 2,400-token context window by default. The
+three-minute target is the outer review-request budget, but Aiah's llama
+backend currently stops each request after 120 seconds. At the measured 20
+input tokens per second, that stricter deadline allows 2,400 tokens total.
+Subtracting 512 tokens for the answer and 256 for chat formatting leaves a
+1,632-token prompt budget. This budgets roughly 82 seconds for prefill and
+leaves about 38 seconds of the request deadline for startup and generation;
+the 20 tokens/second measurement is a prefill estimate, not a generation
+speed guarantee. The review fit check enforces this prompt budget for both
+its conservative byte estimate and Gemma's native token count. The
+`AIAH_CONTEXT` repository variable can override the focused default up to the
+model limit. Ordinary Pullfrog prompts keep the generic 32,768-token default.
+The shared Gemma action defaults to 4,096 tokens. The pinned Gemma 4 E2B GGUF
+supports up to 131,072 tokens, though that maximum is too slow for routine CI
+reviews.
 [Gemma model card](https://huggingface.co/google/gemma-4-E2B-it#models-overview)
 
 On 2026-11-22, context stress tests on fresh two-core `ubuntu-24.04` runners

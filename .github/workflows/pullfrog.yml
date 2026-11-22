@@ -81,6 +81,7 @@ jobs:
         if: inputs.review != ''
         env:
           AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outputs.endpoint }}
+          AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
           GH_TOKEN: ${{ github.token }}
           REVIEW_CONTRACT: ${{ inputs.contract }}
           REVIEW_PATH: ${{ inputs.path }}
