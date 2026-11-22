@@ -99,7 +99,8 @@ jobs:
         if: inputs.review == ''
         with:
           model: openai-compatible/byok
-          prompt: ${{ inputs.smoke && 'Task mode. Call pullfrog_set_output with exactly AIAH_PULLFROG_OK as the final result. There is no pull request to check out.' || inputs.prompt }}
+          prompt: ${{ inputs.smoke && 'Task mode. There is no pull request to check out. Submit the final result by calling pullfrog_set_output with the arguments {"answer":"AIAH_PULLFROG_OK"}.' || inputs.prompt }}
+          output_schema: ${{ inputs.smoke && '{"type":"object","properties":{"answer":{"const":"AIAH_PULLFROG_OK"}},"required":["answer"],"additionalProperties":false}' || '' }}
           push: disabled
           shell: disabled
           timeout: 12m
@@ -117,7 +118,7 @@ jobs:
         env:
           PULLFROG_RESULT: ${{ steps.pullfrog.outputs.result }}
         run: |
-          if [[ $PULLFROG_RESULT != AIAH_PULLFROG_OK ]]; then
+          if ! jq -en --arg result "$PULLFROG_RESULT" '($result | fromjson) == {answer: "AIAH_PULLFROG_OK"}' >/dev/null; then
             echo 'Pullfrog did not return the expected final result.' >&2
             exit 1
           fi
