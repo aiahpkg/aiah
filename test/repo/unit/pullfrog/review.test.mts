@@ -179,6 +179,16 @@ it('records coverage for oversized changes and limits on the number of hunks', a
   expect(gaps).toHaveLength(3)
   expect(gaps.join('\n')).toContain('review context budget')
   expect(gaps.join('\n')).toContain('hunk limit')
+  const expired = await readChanges(cwd, {
+    base,
+    head,
+    signal: AbortSignal.abort(),
+  })
+  expect(expired.units).toHaveLength(0)
+  expect(expired.verificationUnits).toEqual(verificationUnits)
+  expect(expired.gaps).toContain(
+    'Model diagnostics skipped "0-large.ts":1 (model diagnostics deadline reached)',
+  )
 })
 
 it('sizes the same hunk against the configured window, serialized bytes, and caller contract', async () => {
