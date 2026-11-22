@@ -162,7 +162,7 @@ export async function handleChatCompletions(
   writeJson(response, 200, completion)
 }
 
-function logChatCompletion(
+export function logChatCompletion(
   state: ShimState,
   completion: OpenAiChatCompletion,
   content = completion.choices[0]!.message.content,

@@ -11,10 +11,12 @@ export function checkCompletion(log: string, expectAnswer = false): void {
     /^POST \/v1\/chat\/completions model=llama-server .*\n(?:[\s\S]*?\n)?  -> finish_reason=\S+/m,
   )
   if (expectAnswer) {
-    const completions = log.match(/^  -> finish_reason=.*$/gm)
+    const lastRequest = log.lastIndexOf(
+      'POST /v1/chat/completions model=llama-server ',
+    )
     assert.match(
-      completions!.at(-1)!,
-      / expected_output=matched$/,
+      log.slice(lastRequest),
+      /^  -> finish_reason=stop .* expected_output=matched$/m,
       'Pullfrog did not return the expected final response.',
     )
   }

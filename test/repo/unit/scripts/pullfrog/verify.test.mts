@@ -119,3 +119,41 @@ describe('verifyCounterexample', () => {
     }
   })
 })
+
+it('replays string length and logical negation on literal bindings', () => {
+  expect(
+    verifyCounterexample(
+      hunk('return value.length;', 'return !value;'),
+      'sample.mts',
+      { value: '' },
+    ),
+  ).toEqual({ before: 0, after: true })
+})
+
+it.each([
+  ['computed member', 'return value["length"];', 'return 1;', { value: 'x' }],
+  [
+    'unsupported ordering',
+    'return value < 2;',
+    'return false;',
+    { value: 'x' },
+  ],
+  ['array expression', 'return [value];', 'return null;', { value: 1 }],
+  ['invalid syntax', 'return value +;', 'return 1;', { value: 1 }],
+  ['missing return', 'let value = 1;', 'return 1;', {}],
+  ['non-object bindings', 'return 0;', 'return 1;', []],
+])('abstains for %s', (_label, before, after, input) => {
+  expect(
+    verifyCounterexample(hunk(before, after), 'sample.mts', input),
+  ).toBeUndefined()
+})
+
+it('rejects non-adjacent diff lines', () => {
+  expect(
+    verifyCounterexample(
+      '@@ -1 +1 @@\n-return 1\n unchanged line\n+return 2',
+      'sample.mts',
+      {},
+    ),
+  ).toBeUndefined()
+})

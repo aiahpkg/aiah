@@ -19,7 +19,14 @@ it('quotes the related call from the frozen tree and skips same-name modules', (
       'src/delay.ts',
       'export function delay() {\n  const value = 42\n  return value\n}',
     )
-    write('delay.spec.ts', "import { delay } from './other/delay.js'\ndelay()")
+    write(
+      'delay.spec.ts',
+      "// import { delay } from './src/delay.js'\nimport { delay } from './other/delay.js'\ndelay()",
+    )
+    write(
+      'src/delay-big.spec.ts',
+      "import { delay } from './delay.js'\n" + ' '.repeat(140_000),
+    )
     write(
       'timing.test.ts',
       "import { delay } from './src/delay.js'\nconst result = delay()\nexpect(result).toBe(42)",
@@ -51,4 +58,12 @@ it('quotes the related call from the frozen tree and skips same-name modules', (
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
+})
+
+it('rejects invalid revisions and unsupported paths before invoking Git', () => {
+  const unit = { path: 'info.ts', line: 1, patch: '' }
+  expect(findEvidence('/missing', 'main', unit)).toBeUndefined()
+  expect(
+    findEvidence('/missing', 'a'.repeat(40), { ...unit, path: 'info.md' }),
+  ).toBeUndefined()
 })

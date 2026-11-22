@@ -34,11 +34,11 @@ it('keeps model accusations out of the Actions summary and escapes finding text'
     }
     mkdirSync(join(cwd, 'scripts/pullfrog'), { recursive: true })
     const summary = join(cwd, 'summary.md')
-    const run = (stdout: string, status: number, contract = '') => {
+    const run = (stdout: string, status: number, contract = '', log = true) => {
       writeFileSync(summary, '')
       writeFileSync(
         join(cwd, 'scripts/pullfrog/review.mts'),
-        `console.error('UNVERIFIED BUG', process.argv.includes('--verify-only') ? 'assertions only' : 'diagnostics enabled'); console.log(${JSON.stringify(stdout)}); process.exitCode=${status}`,
+        `${log ? `console.error('UNVERIFIED BUG', process.argv.includes('--verify-only') ? 'assertions only' : 'diagnostics enabled');` : ''} console.log(${JSON.stringify(stdout)}); process.exitCode=${status}`,
       )
       const output = vi.spyOn(process.stdout, 'write').mockReturnValue(true)
       try {
@@ -62,6 +62,9 @@ it('keeps model accusations out of the Actions summary and escapes finding text'
     expect(successful).toContain('assertions only')
     expect(readFileSync(summary, 'utf8')).toContain('&lt;title&gt;')
     expect(readFileSync(summary, 'utf8')).not.toContain('UNVERIFIED')
+    expect(run('', 0, '', false)).toContain(
+      'No independently verified findings.',
+    )
     expect(run('', 0, 'preserve zero')).toContain('diagnostics enabled')
     expect(() => run('', 1)).toThrow('Focused review failed')
     expect(readFileSync(summary, 'utf8')).toContain('incomplete')

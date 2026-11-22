@@ -17,7 +17,11 @@ import {
   reportDiagnostics,
 } from '../../../../scripts/pullfrog/review.mts'
 
-import { confirmedFinding } from '../../../../scripts/pullfrog/review/finding.mts'
+import {
+  breaksAssertion,
+  confirmedFinding,
+  matchingCalls,
+} from '../../../../scripts/pullfrog/review/finding.mts'
 
 const roots: string[] = []
 afterEach(() => {
@@ -363,6 +367,22 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
     expected: true,
     actual: false,
   })
+  const { verificationUnits } = await readChanges(cwd, {
+    base,
+    head,
+    path: name,
+    verifyOnly: true,
+  })
+  expect(
+    confirmedFinding(cwd, base, head, {
+      ...verificationUnits[0]!,
+      patch: '-return false\n+return true',
+    }),
+  ).toBeUndefined()
+  expect(
+    matchingCalls(cwd, base, head, 'missing.mjs', test, suite),
+  ).toBeUndefined()
+  expect(breaksAssertion(true, 1, { before: true, after: 0 })).toBe(false)
   const script = fileURLToPath(
     new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
   )
