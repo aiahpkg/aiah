@@ -71,6 +71,7 @@ jobs:
       - name: Start Aiah and verify its model
         if: inputs.review == ''
         env:
+          AIAH_SMOKE_EXPECTED: ${{ inputs.smoke && 'Aiah is serving Pullfrog.' || '' }}
           ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
         run: |
           export AIAH_LLAMA_URL="${ENDPOINT%/v1}"
@@ -80,8 +81,6 @@ jobs:
             http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
       - name: Configure Pullfrog for local Aiah inference
         if: inputs.review == ''
-        env:
-          PULLFROG_SMOKE: ${{ inputs.smoke }}
         run: node scripts/pullfrog/adapter.mts
       - name: Verify focused review findings
         if: inputs.review != ''
@@ -94,13 +93,11 @@ jobs:
           REVIEW_TARGET: ${{ inputs.review }}
         run: node scripts/pullfrog/review-workflow.mts
       - name: Run Pullfrog against Aiah
-        id: pullfrog
         uses: pullfrog/pullfrog@1f9a2b759b9328677661afb465550adeff6e5b58
         if: inputs.review == ''
         with:
           model: openai-compatible/byok
-          prompt: ${{ inputs.smoke && 'Task mode. There is no pull request to check out. Submit the final result by calling pullfrog_set_output with the arguments {"answer":"AIAH_PULLFROG_OK"}.' || inputs.prompt }}
-          output_schema: ${{ inputs.smoke && '{"type":"object","properties":{"answer":{"const":"AIAH_PULLFROG_OK"}},"required":["answer"],"additionalProperties":false}' || '' }}
+          prompt: ${{ inputs.smoke && 'Task mode. There is no pull request to check out. Reply with exactly "Aiah is serving Pullfrog." as plain text.' || inputs.prompt }}
           push: disabled
           shell: disabled
           timeout: 12m
@@ -115,10 +112,8 @@ jobs:
           grep -E '^  -> (first_output_ms|stream_duration_ms)=' "$RUNNER_TEMP/aiah-serve.log" || true
       - name: Verify the Pullfrog smoke answer
         if: inputs.review == '' && inputs.smoke
-        env:
-          PULLFROG_RESULT: ${{ steps.pullfrog.outputs.result }}
         run: |
-          if ! jq -en --arg result "$PULLFROG_RESULT" '($result | fromjson) == {answer: "AIAH_PULLFROG_OK"}' >/dev/null; then
+          if ! grep -F '  -> finish_reason=' "$RUNNER_TEMP/aiah-serve.log" | tail -n 1 | grep -q ' expected_output=matched$'; then
             echo 'Pullfrog did not return the expected final result.' >&2
             exit 1
           fi

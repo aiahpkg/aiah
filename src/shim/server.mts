@@ -94,6 +94,7 @@ export interface ShimServerOptions {
 }
 
 export interface ShimState {
+  expectedCompletion?: string | undefined
   factory: LanguageModelLike
   log: (line: string) => void
   /**
@@ -164,12 +165,17 @@ export async function handleChatCompletions(
 function logChatCompletion(
   state: ShimState,
   completion: OpenAiChatCompletion,
+  content = completion.choices[0]!.message.content,
 ): void {
   const choice = completion.choices[0]!
   const tool = choice.message.tool_calls?.[0]?.function.name
+  const matched = state.expectedCompletion
+    ? ` expected_output=${choice.finish_reason === 'stop' && content?.trim() === state.expectedCompletion ? 'matched' : 'unmatched'}`
+    : ''
   state.log(
     `  -> finish_reason=${choice.finish_reason} output~${completion.usage.completion_tokens}tok` +
-      (tool === undefined ? '' : ` tool=${tool}`),
+      (tool === undefined ? '' : ` tool=${tool}`) +
+      matched,
   )
 }
 
@@ -332,6 +338,7 @@ async function streamChatResponse(
     const completion = replyToChatCompletion(raw, request, metadata)
     completion.id = id
     const choice = completion.choices[0]!
+    const content = choice.message.content
     if (choice.message.content !== null) {
       choice.message.content = choice.message.content.slice(emitted)
     }
@@ -342,7 +349,7 @@ async function streamChatResponse(
     }
     response.end('data: [DONE]\n\n')
     state.log(`  -> stream_duration_ms=${elapsed()}`)
-    logChatCompletion(state, completion)
+    logChatCompletion(state, completion, content)
   } catch (error) {
     if (!signal.aborted && !response.destroyed) {
       if (!response.headersSent) {
@@ -624,7 +631,12 @@ export async function startShimServer(
       ...(opts.env === undefined ? {} : { env: opts.env }),
     }))
   const factory = await backend.languageModel()
-  const state: ShimState = { factory, log, modelId: backend.name }
+  const state: ShimState = {
+    expectedCompletion: (opts.env ?? process.env).AIAH_SMOKE_EXPECTED,
+    factory,
+    log,
+    modelId: backend.name,
+  }
   const server: Server = createServer((request, response) => {
     void handleRequest(state, request, response)
   })

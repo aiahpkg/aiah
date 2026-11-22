@@ -76,7 +76,7 @@ Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
 Dispatch with `smoke: true` to require Pullfrog to return the expected final
-result through the action output.
+text in the last completed response from Aiah.
 
 The workflow disables Pullfrog’s automatic post-run reflection. Capture
 confirmed review feedback as a maintainer-reviewed test or documented contract

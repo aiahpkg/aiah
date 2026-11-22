@@ -13,9 +13,6 @@ const permission = {
   read: 'allow',
   pullfrog_report_progress: 'allow',
   pullfrog_select_mode: 'allow',
-  ...(process.env.PULLFROG_SMOKE === 'true'
-    ? { pullfrog_set_output: 'allow' }
-    : {}),
 }
 mkdirSync('.opencode', { recursive: true })
 writeFileSync(
