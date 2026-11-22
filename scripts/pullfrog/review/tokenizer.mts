@@ -25,6 +25,7 @@ export function reviewEndpoint(base: string, path: string): URL {
 export async function countPromptTokens(
   base: string,
   messages: ReviewMessage[],
+  signal?: AbortSignal,
 ): Promise<number> {
   const endpoint = reviewEndpoint(base, '/v1/chat/completions/input_tokens')
   // The native server applies the chat template and counts special tokens
@@ -32,7 +33,10 @@ export async function countPromptTokens(
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.timeout(REQUEST_MS),
+    signal: AbortSignal.any([
+      ...(signal ? [signal] : []),
+      AbortSignal.timeout(REQUEST_MS),
+    ]),
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       messages,

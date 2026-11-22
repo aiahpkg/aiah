@@ -170,9 +170,13 @@ it('records coverage for oversized changes and limits on the number of hunks', a
     write('item' + i + '.ts', 'const x=1\n')
   }
   const head = commit()
-  const { units, gaps } = await readChanges(cwd, { base, head })
-  expect(units).toHaveLength(10)
-  expect(gaps).toHaveLength(2)
+  const { units, verificationUnits, gaps } = await readChanges(cwd, {
+    base,
+    head,
+  })
+  expect(units).toHaveLength(9)
+  expect(verificationUnits).toHaveLength(10)
+  expect(gaps).toHaveLength(3)
   expect(gaps.join('\n')).toContain('review context budget')
   expect(gaps.join('\n')).toContain('hunk limit')
 })
@@ -313,7 +317,8 @@ it('performs isolated HTTP completions and verifies them via the normal CLI', as
     )
     expect(prompts.map(p => p.path)).toEqual([name, 'keep.ts'])
     expect(prompts[0]!.contract).toBe('preserve zero')
-    expect(stdout.trim()).toBe('No independently verified findings.')
+    expect(stdout).toContain('Committed assertion verification skipped')
+    expect(stdout).toContain('Model diagnostics attempted 2 of 2')
     expect(stderr).toContain('diagnostic: candidate')
   } finally {
     await new Promise<void>((resolve, reject) =>
@@ -352,6 +357,15 @@ test('accepts exact quota', () => { assert.equal(allowed(3, 3), true) })
   const script = fileURLToPath(
     new URL('../../../../scripts/pullfrog/review.mts', import.meta.url),
   )
+  const oversizedEnv = { ...process.env, AIAH_CONTEXT: '513' }
+  Reflect.deleteProperty(oversizedEnv, 'AIAH_REVIEW_BASE_URL')
+  const oversized = await promisify(execFile)(
+    process.execPath,
+    [script, '--base', base, '--head', head, '--path', name],
+    { cwd, env: oversizedEnv },
+  )
+  expect(oversized.stdout).toContain('now returns false')
+  expect(oversized.stdout).toContain('Coverage gap: Model diagnostics skipped')
   const { stdout, stderr } = await promisify(execFile)(
     process.execPath,
     [script, '--base', base, '--head', head, '--path', name, '--verify-only'],

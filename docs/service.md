@@ -75,6 +75,8 @@ response. Pullfrog can make several requests per review.
 Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
+Dispatch with `smoke: true` to require Pullfrog to return the expected final
+result through the action output.
 
 The workflow disables Pullfrog’s automatic post-run reflection. Capture
 confirmed review feedback as a maintainer-reviewed test or documented contract
@@ -137,8 +139,9 @@ measured time to first text with prompt caching disabled. A 511-token prompt
 took 7–8 seconds, 31,999 tokens took 16–17 minutes, 64,003 tokens took about
 52 minutes, and 130,504 tokens took 108 minutes. A 130,497-token request
 through Aiah produced no text before its 120-second request deadline. The
-three-minute target applies to model prompt processing, not the full Pullfrog
-job. These are context stress measurements, not typical review timings.
+focused diagnostics share a three-minute deadline covering token counting and
+inference. The deadline starts inside the review script, after runner and model
+setup. These context stress measurements used synthetic prompts.
 
 Each request reserves 512 tokens for the answer
 and 256 for chat formatting, then budgets one token per UTF-8 byte of the
@@ -165,9 +168,11 @@ running code from the proposed change. A free-form review contract can
 supersede a test, so those runs produce model diagnostics only.
 
 The Actions summary contains the independently checked assertion and its
-location, input, expected value, and observed value. Model suggestions,
-unsupported changes, and skips stay in the run log. A review with no findings
-can include changes that the verifier could not assess.
+location, input, expected value, and observed value. It also reports coverage
+gaps and how many eligible hunks received model requests. Committed assertion
+checks still cover selected hunks when Gemma skips them. Unverified model
+suggestions stay in the run log. The assertion verifier supports a limited set
+of functions and test expressions.
 
 ## Agent client compatibility
 

@@ -4,6 +4,10 @@ import { isDeepStrictEqual, parseArgs } from 'node:util'
 
 import { isMainModule } from '../../src/is-main-module.mts'
 import { extractJsonFence } from '../../src/json.mts'
+import {
+  FOCUSED_REVIEW_TARGET_MS,
+  REVIEW_REQUEST_TIMEOUT_MS,
+} from '../repo/smolmaxxing/context.mts'
 import { focusedContextTokens, REVIEW_OUTPUT_TOKENS } from './context.mts'
 import { confirmedFinding } from './review/finding.mts'
 import { findEvidence } from './review/evidence.mts'
@@ -18,7 +22,6 @@ const MAX_FILES = 100
 const MAX_HUNKS = 10
 // Allow room for the model's chat template and special tokens.
 const CHAT_TEMPLATE_TOKENS = 256
-const REQUEST_MS = 120_000
 
 export interface ReviewUnit {
   path: string
@@ -36,6 +39,7 @@ interface Range {
   contract?: string | undefined
   tokenizerBase?: string | undefined
   verifyOnly?: boolean | undefined
+  signal?: AbortSignal | undefined
 }
 
 const gitOptions = [
@@ -60,7 +64,11 @@ async function fitReview(
   contract: string,
   window: number,
   tokenizerBase: string | undefined,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
+  if (signal?.aborted) {
+    return 'model diagnostics deadline reached'
+  }
   const messages = reviewMessages(unit, contract)
   const bytes = messages.reduce(
     (total, m) => total + Buffer.byteLength(m.content),
@@ -74,13 +82,16 @@ async function fitReview(
     return 'byte estimate exceeds review context budget; no native tokenizer configured'
   }
   try {
-    const count = await countPromptTokens(tokenizerBase, messages)
+    const count = await countPromptTokens(tokenizerBase, messages, signal)
     if (count <= available) {
       unit.countedTokens = count
       return undefined
     }
     return `formatted prompt needs ${count} tokens; review context budget allows ${available}`
   } catch (error) {
+    if (signal?.aborted) {
+      return 'model diagnostics deadline reached'
+    }
     return (
       'tokenizer unavailable: ' +
       (error instanceof Error ? error.message : String(error))
@@ -92,6 +103,7 @@ async function addHunks(
   path: string,
   diff: string,
   units: ReviewUnit[],
+  verificationUnits: ReviewUnit[],
   gaps: string[],
   cwd: string,
   base: string,
@@ -104,7 +116,7 @@ async function addHunks(
     gaps.push(label + ' (no text hunks)')
   }
   for (const [index, patch] of patches.entries()) {
-    if (units.length === MAX_HUNKS) {
+    if (verificationUnits.length === MAX_HUNKS) {
       gaps.push(
         label +
           ' (' +
@@ -127,6 +139,7 @@ async function addHunks(
       Number(side === 'base' ? header[1] : header[2]) + Math.max(0, context)
     const unit: ReviewUnit = { path, line, side, patch }
     unit.evidence = findEvidence(cwd, side === 'base' ? base : range.head, unit)
+    verificationUnits.push({ ...unit })
     if (window === undefined) {
       units.push(unit)
       continue
@@ -136,6 +149,7 @@ async function addHunks(
       range.contract ?? '',
       window,
       range.tokenizerBase,
+      range.signal,
     )
     if (gap && unit.evidence) {
       // Optional context should never displace the code being reviewed.
@@ -145,10 +159,11 @@ async function addHunks(
         range.contract ?? '',
         window,
         range.tokenizerBase,
+        range.signal,
       )
     }
     if (gap) {
-      gaps.push(`${label}:${line} (${gap})`)
+      gaps.push(`Model diagnostics skipped ${label}:${line} (${gap})`)
     } else {
       units.push(unit)
     }
@@ -176,6 +191,7 @@ export async function readChanges(cwd: string, range: Range) {
     .filter(Boolean)
   const window = range.verifyOnly ? undefined : focusedContextTokens()
   const units: ReviewUnit[] = []
+  const verificationUnits: ReviewUnit[] = []
   const gaps: string[] = []
   for (const record of records.slice(0, MAX_FILES)) {
     const [, added, , path] = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record) ?? []
@@ -187,7 +203,7 @@ export async function readChanges(cwd: string, range: Range) {
       gaps.push(label + ' (binary change)')
       continue
     }
-    if (units.length === MAX_HUNKS) {
+    if (verificationUnits.length === MAX_HUNKS) {
       gaps.push(label + ' (hunk limit reached)')
       continue
     }
@@ -205,14 +221,24 @@ export async function readChanges(cwd: string, range: Range) {
       gaps.push(label + ' (file patch exceeds 256 KiB)')
       continue
     }
-    await addHunks(path, diff, units, gaps, cwd, base, range, window)
+    await addHunks(
+      path,
+      diff,
+      units,
+      verificationUnits,
+      gaps,
+      cwd,
+      base,
+      range,
+      window,
+    )
   }
   if (records.length > MAX_FILES) {
     gaps.push(
       records.length - MAX_FILES + ' additional files exceed the file limit',
     )
   }
-  return { base, head: range.head, units, gaps }
+  return { base, head: range.head, units, verificationUnits, gaps }
 }
 
 export function completionUrl(base: string): URL {
@@ -252,11 +278,15 @@ async function askReviewer(
   unit: ReviewUnit,
   contract: string,
   endpoint: URL,
+  signal: AbortSignal,
 ): Promise<string> {
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.timeout(REQUEST_MS),
+    signal: AbortSignal.any([
+      signal,
+      AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
+    ]),
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model: 'llama-server',
@@ -355,7 +385,7 @@ function reportVerifiedFindings(
   let findings = 0
   // A free-form contract may intentionally supersede an existing test.
   if (!contract.trim()) {
-    for (const unit of changes.units) {
+    for (const unit of changes.verificationUnits) {
       const finding = confirmedFinding(cwd, changes.base, changes.head, unit)
       if (finding) {
         findings++
@@ -375,13 +405,19 @@ async function reportDiagnostics(
   units: ReviewUnit[],
   contract: string,
   endpoint: URL,
+  signal: AbortSignal,
 ): Promise<void> {
   const counts = { candidate: 0, unknown: 0, 'no finding': 0 }
   let failed = 0
+  let attempted = 0
   for (const unit of units) {
+    if (signal.aborted) {
+      break
+    }
+    attempted++
     let result: Verdict
     try {
-      result = assess(unit, await askReviewer(unit, contract, endpoint))
+      result = assess(unit, await askReviewer(unit, contract, endpoint, signal))
     } catch (error) {
       failed++
       result = {
@@ -406,6 +442,12 @@ async function reportDiagnostics(
     }
   }
   console.error('Model diagnostics: ' + JSON.stringify(counts))
+  console.log(
+    `Model diagnostics attempted ${attempted} of ${units.length} eligible hunks, with ${failed} request errors.`,
+  )
+  if (signal.aborted) {
+    console.log('Model diagnostics reached the shared deadline.')
+  }
   if (failed) {
     throw new Error('Model diagnostic errors on ' + failed + ' hunk(s).')
   }
@@ -441,6 +483,7 @@ export async function main(args: string[]): Promise<void> {
     : completionUrl(
         process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
       )
+  const signal = endpoint && AbortSignal.timeout(FOCUSED_REVIEW_TARGET_MS)
   const cwd = process.cwd()
   const changes = await readChanges(cwd, {
     base,
@@ -449,14 +492,20 @@ export async function main(args: string[]): Promise<void> {
     contract,
     verifyOnly,
     tokenizerBase: process.env.AIAH_REVIEW_BASE_URL,
+    signal,
   })
   console.error('Focused review ' + changes.base + ' → ' + changes.head)
   reportVerifiedFindings(cwd, changes, contract)
   for (const gap of changes.gaps) {
-    console.error('Unreviewed: ' + gap)
+    console.log('Coverage gap: ' + gap)
   }
-  if (endpoint) {
-    await reportDiagnostics(changes.units, contract, endpoint)
+  console.log(
+    contract.trim()
+      ? 'Committed assertion verification skipped for the supplied contract.'
+      : `Checked ${changes.verificationUnits.length} hunks for supported committed assertions.`,
+  )
+  if (endpoint && signal) {
+    await reportDiagnostics(changes.units, contract, endpoint, signal)
   } else {
     console.error('Focused review used committed assertions only.')
   }
