@@ -1,6 +1,6 @@
 # 🐦‍🔥 aiah
 
-<picture><img src="assets/repo/coverage.svg?v=44edb0293b68" height="20" alt="Source line coverage" /></picture>
+<picture><img src="assets/repo/coverage.svg?v=3caa7a522cfb" height="20" alt="Source line coverage" /></picture>
 
 Aiah runs local AI tasks with the models and
 tools available in your environment.
@@ -235,6 +235,13 @@ See the [API reference](./docs/api.md) for package exports and runtime guidance,
 pnpm install
 pnpm run check
 pnpm run test
+```
+
+Refresh the source coverage badge with a Vitest coverage summary.
+
+```sh
+pnpm exec vitest run --coverage --coverage.include='src/**/*.{mts,ts,mjs,cjs,js}' --coverage.exclude='**/*.d.{ts,mts,cts}' --coverage.reporter=json-summary
+pnpm run coverage:badge
 ```
 
 </details>

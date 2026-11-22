@@ -5,6 +5,7 @@
     "universal": "universal",
     "snippets": [
       "coverage/accumulate",
+      "coverage/badge",
       "repository/commands",
       "settings/quality"
     ],
@@ -14,14 +15,21 @@
     {
       "id": "coverage/accumulate",
       "status": "active",
-      "readiness": "unit tested",
+      "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "coverage/badge",
+      "status": "active",
+      "readiness": "consumer contract review required",
       "tests": [],
       "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
     },
     {
       "id": "repository/commands",
       "status": "active",
-      "readiness": "unit tested",
+      "readiness": "consumer contract review required",
       "tests": [],
       "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
     },

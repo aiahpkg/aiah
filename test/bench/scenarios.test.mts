@@ -10,6 +10,10 @@ import {
   sbomAnomalyScenario,
   scoreTaskResult,
 } from '../../src/bench/scenarios.mts'
+import {
+  vowenGuidedSetupScenario,
+  vowenSettingsMigrationScenario,
+} from '../../src/bench/vowen-scenarios.mts'
 import type { AiahModel } from '../../src/model.mts'
 import type { TaskResult } from '../../src/types.mts'
 
@@ -20,12 +24,12 @@ import { stubSession } from '../_shared/session-stub.mts'
  * scenario's schema check succeeds and its behavioral assertion can be steered
  * to fail — exercising every "expected X" branch without a live backend.
  */
-function fakeModel(data: unknown): AiahModel {
+function fakeModel(data: unknown, raw = JSON.stringify(data)): AiahModel {
   const result: TaskResult<unknown> = {
     ok: true,
     data,
     error: undefined,
-    raw: JSON.stringify(data),
+    raw,
   }
   return {
     async promptStructured<T>(): Promise<TaskResult<T>> {
@@ -139,4 +143,30 @@ describe('scenario behavioral assertions on wrong answers', () => {
     expect(result.score).toBe(1)
     expect(result.assertion).toContain('flagged duplicate component versions')
   })
+})
+
+it('reports a migration with incorrect field lists and an unsafe overwrite', async () => {
+  const result = await vowenSettingsMigrationScenario.run(
+    fakeModel({
+      supportedFields: ['extra', 'extra'],
+      unsupportedFields: [],
+      mode: 'apply',
+      overwriteExisting: true,
+    }),
+  )
+  expect(result.ok).toBe(false)
+  expect(result.assertion).toContain('duplicates ["extra"]')
+  expect(result.assertion).toContain('unsupported fields: missing')
+  expect(result.assertion).toContain('overwriteExisting false')
+})
+
+it('rejects malformed and schema-invalid raw setup and migration answers', async () => {
+  for (const [scenario, raw] of [
+    [vowenGuidedSetupScenario, '{'],
+    [vowenSettingsMigrationScenario, '{}'],
+  ] as const) {
+    const result = await scenario.run(fakeModel({}, raw))
+    expect(result).toMatchObject({ ok: false, raw })
+    expect(result.assertion).toContain('expected one JSON document')
+  }
 })

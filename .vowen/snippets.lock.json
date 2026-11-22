@@ -10,6 +10,9 @@
       "coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
       "coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
     },
+    "coverage/badge": {
+      "coverage/badge.mts": "bef7bfbefde91f447059b5ffed42a0488edc9a45327e98ac76f86a79304e7aa3"
+    },
     "repository/commands": {
       "repository/commands.mts": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec",
       "repository/README.md": "1c8196cf5d3df52ba0c8c8e2053e0645849f1f216c73f6f81f0b85ff7195aa63",
@@ -70,7 +73,10 @@
       "sha256": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
     },
     ".vowen/context.json": {
-      "sha256": "19378df58f529d022d0ec37ec7ec6e27735614f5545c8d7a0f373be868226b2d"
+      "sha256": "12bfbb98cac00955f4ffdfaf54826816b23d2870e6ea403c12c11f0cec592b4d"
+    },
+    ".vowen/scripts/coverage/badge.mts": {
+      "sha256": "bef7bfbefde91f447059b5ffed42a0488edc9a45327e98ac76f86a79304e7aa3"
     }
   }
 }

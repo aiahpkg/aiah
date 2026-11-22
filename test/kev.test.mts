@@ -317,3 +317,65 @@ async function startFakeKev(options: FakeKevOptions = {}): Promise<FakeKev> {
   servers.push(fake)
   return fake
 }
+
+it('rejects invalid client configuration before contacting Kev', () => {
+  expect(() => assertKevLoopbackUrl('not a URL')).toThrow('malformed URL')
+  expect(() => createKevClient({ requestTimeoutMs: 0 })).toThrow(
+    'positive integer',
+  )
+  expect(() => createKevClient({ model: ' ' })).toThrow('model name')
+  expect(() => createKevClient({ expectedRun: ' ' })).toThrow('expected run')
+})
+
+it('rejects a decision served by a different model', async () => {
+  const fake = await startFakeKev({ response: { answers, model: 'other' } })
+  await expect(
+    createKevClient({ url: fake.url }).decide(request),
+  ).rejects.toThrow('model response does not match')
+})
+
+it('rejects inconsistent answers before using any of their scores', () => {
+  const invalid = [
+    { ...answers, escalation: { type: 'score' } },
+    { ...answers, route: { ...answers.route, choice: 'other' } },
+    { ...answers, route: { ...answers.route, choice: 'shipping' } },
+    { ...answers, severity: { ...answers.severity, score: 1.9 } },
+    { ...answers, severity: { ...answers.severity, legend: null } },
+    {
+      ...answers,
+      severity: {
+        ...answers.severity,
+        legend: { ...answers.severity.legend, '0': 0 },
+      },
+    },
+    { ...answers, severity: { ...answers.severity, probabilities: [] } },
+  ]
+  for (const answer of invalid) {
+    expect(() =>
+      parseKevResponse(
+        { answers: answer, model: 'kev-latest' },
+        request.questions,
+      ),
+    ).toThrow(TypeError)
+  }
+  expect(() =>
+    parseKevResponse({ answers, model: 7 }, request.questions),
+  ).toThrow('model must be a string')
+  expect(() => parseModelCards({ models: null })).toThrow('models array')
+})
+
+it('rejects missing state, blank question names and unsupported modes', () => {
+  expect(() =>
+    validateDecisionRequest({ questions: {} } as KevDecisionRequest),
+  ).toThrow('JSON state')
+  expect(() =>
+    validateDecisionRequest({
+      state: null,
+      questions: { ' ': { type: 'noul' } },
+    }),
+  ).toThrow('non-empty')
+  const invalid = { state: null, questions: { route: { type: 'unknown' } } }
+  expect(() =>
+    validateDecisionRequest(invalid as unknown as KevDecisionRequest),
+  ).toThrow('unsupported type')
+})

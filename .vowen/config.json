@@ -3,6 +3,7 @@
   "schemaVersion": 2,
   "snippets": [
     "coverage/accumulate",
+    "coverage/badge",
     "repository/commands",
     "settings/quality"
   ],

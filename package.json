@@ -56,6 +56,7 @@
     "check:publish": "node .vowen/scripts/repository/commands.mts check:publish",
     "check:release": "node .vowen/scripts/repository/commands.mts check:release",
     "coverage": "node .vowen/scripts/repository/commands.mts coverage",
+    "coverage:badge": "node .vowen/scripts/coverage/badge.mts",
     "fix": "node .vowen/scripts/repository/commands.mts fix",
     "format": "node .vowen/scripts/repository/commands.mts format",
     "format:check": "node .vowen/scripts/repository/commands.mts format:check",
