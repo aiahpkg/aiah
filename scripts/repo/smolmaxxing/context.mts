@@ -2,6 +2,13 @@ import { isMainModule } from '../../../src/is-main-module.mts'
 
 // gemma4.context_length in the GGUF revision recorded in gemma.pin.
 export const GEMMA_CONTEXT_LIMIT = 131_072
+export const FOCUSED_REVIEW_TARGET_MS = 3 * 60 * 1000
+// 20 input tokens/s is a conservative estimate from the 64K and 130K
+// cold-prefill runs on the two-core CI runner (2026-11-22).
+export const CI_PREFILL_TOKENS_PER_SECOND = 20
+export const DEFAULT_FOCUSED_REVIEW_CONTEXT = Math.floor(
+  (FOCUSED_REVIEW_TARGET_MS / 1000) * CI_PREFILL_TOKENS_PER_SECOND,
+)
 const DEFAULT_ACTION_CONTEXT = 4096
 
 export function gemmaContextTokens(

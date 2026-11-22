@@ -7,6 +7,11 @@ import {
   contextTokens,
   focusedContextTokens,
 } from '../../../../scripts/pullfrog/context.mts'
+import {
+  CI_PREFILL_TOKENS_PER_SECOND,
+  DEFAULT_FOCUSED_REVIEW_CONTEXT,
+  FOCUSED_REVIEW_TARGET_MS,
+} from '../../../../scripts/repo/smolmaxxing/context.mts'
 
 it('applies the pinned Gemma ceiling in the action and focused review', () => {
   const actionContext = fileURLToPath(
@@ -24,7 +29,12 @@ it('applies the pinned Gemma ceiling in the action and focused review', () => {
   expect(resolveActionContext('')).toBe('4096')
   expect(resolveActionContext('131072')).toBe('131072')
   expect(() => resolveActionContext('131073')).toThrow()
-  expect(contextTokens('')).toBe(32_768)
+  expect(contextTokens('')).toBe(3600)
+  expect(DEFAULT_FOCUSED_REVIEW_CONTEXT).toBe(
+    Math.floor(
+      (FOCUSED_REVIEW_TARGET_MS / 1000) * CI_PREFILL_TOKENS_PER_SECOND,
+    ),
+  )
   expect(focusedContextTokens('513')).toBe(513)
   expect(focusedContextTokens('131072')).toBe(131_072)
   expect(() => focusedContextTokens('512')).toThrow(

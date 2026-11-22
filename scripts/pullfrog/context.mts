@@ -1,11 +1,17 @@
 import { isMainModule } from '../../src/is-main-module.mts'
-import { gemmaContextTokens } from '../repo/smolmaxxing/context.mts'
+import {
+  DEFAULT_FOCUSED_REVIEW_CONTEXT,
+  gemmaContextTokens,
+} from '../repo/smolmaxxing/context.mts'
 
-const DEFAULT_CONTEXT_TOKENS = 32_768
 export const REVIEW_OUTPUT_TOKENS = 512
 
 export function contextTokens(value = process.env.AIAH_CONTEXT): number {
-  return gemmaContextTokens(value, DEFAULT_CONTEXT_TOKENS, 'AIAH_CONTEXT')
+  return gemmaContextTokens(
+    value,
+    DEFAULT_FOCUSED_REVIEW_CONTEXT,
+    'AIAH_CONTEXT',
+  )
 }
 
 export function focusedContextTokens(value = process.env.AIAH_CONTEXT): number {
