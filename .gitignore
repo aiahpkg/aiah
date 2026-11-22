@@ -101,6 +101,8 @@
 node_modules/
 dist/
 coverage/
+!/.config/coverage/
+!/.vowen/scripts/coverage/
 .nyc_output/
 .cache/
 .swc/
