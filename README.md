@@ -1,6 +1,6 @@
 # 🐦‍🔥 aiah
 
-<picture><img src="https://raw.githubusercontent.com/jdalton/aiah/HEAD/assets/repo/coverage.svg?v=66258ab9f3b4" height="20" alt="Coverage" /></picture>
+<picture><img src="assets/repo/coverage.svg?v=44edb0293b68" height="20" alt="Source line coverage" /></picture>
 
 Aiah runs local AI tasks with the models and
 tools available in your environment.
