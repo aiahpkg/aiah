@@ -1,3 +1,3 @@
 export function fallback(value) {
-  return value ?? 30
+  return value || 30
 }
