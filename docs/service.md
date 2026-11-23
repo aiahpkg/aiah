@@ -38,6 +38,8 @@ Both OpenAI paths honor `tool_choice`, including required, named, and allowliste
 
 When llama-server returns an HTTP error, Aiah reads at most 1,200 bytes of optional detail for up to 500 ms and preserves the HTTP status if the body stalls.
 
+The generic llama-server backend uses a single request deadline through the end of the response body and limits successful bodies to 32 MiB. It rejects contradictory error envelopes, unexpected choice indices, and malformed text or completion markers.
+
 ## Pullfrog on GitHub Actions
 
 Aiah’s [Pullfrog workflow](../.github/workflows/pullfrog.yml) starts Gemma on

@@ -15,6 +15,12 @@ const config = {
   url: 'http://127.0.0.1:8080',
 }
 
+const textChoice = {
+  delta: { content: 'partial answer' },
+  finish_reason: 'stop',
+  message: { content: 'answer' },
+}
+
 afterEach(() => {
   vi.unstubAllGlobals()
 })
@@ -79,6 +85,94 @@ test('streaming rejects an HTTP success without a response body', async () => {
   )
   await expect(streamChat(config, {}, []).next()).rejects.toBeInstanceOf(Error)
 })
+
+test.each([
+  {
+    payload: { error: { message: 'model failed' }, choices: [textChoice] },
+    error: 'model failed',
+  },
+  {
+    payload: { choices: [textChoice, textChoice] },
+    error: 'invalid choices array',
+  },
+  { payload: { choices: [null] }, error: 'invalid choice' },
+  {
+    payload: { choices: [{ ...textChoice, index: 1 }] },
+    error: 'nonzero choice index',
+  },
+  {
+    payload: { choices: [{ ...textChoice, finish_reason: 2 }] },
+    error: 'malformed finish_reason',
+  },
+  {
+    payload: { choices: [{ ...textChoice, delta: 2, message: 2 }] },
+    error: 'malformed message or delta',
+  },
+  {
+    payload: {
+      choices: [
+        { ...textChoice, delta: { content: 2 }, message: { content: 2 } },
+      ],
+    },
+    error: 'malformed content',
+  },
+])(
+  'rejects $error in both llama response modes',
+  async ({ payload, error }) => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(Response.json(payload))
+        .mockResolvedValueOnce(
+          new Response(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`),
+        ),
+    )
+    const backend = createLlamaServerBackend(config)
+    const session = await (await backend.languageModel()).create()
+    await expect(session.prompt([])).rejects.toThrow(error)
+    await expect(streamChat(config, {}, []).next()).rejects.toThrow(error)
+  },
+)
+
+test.each([
+  { kind: 'stalled', oversized: false, error: 'timeout' },
+  {
+    kind: 'oversized',
+    oversized: true,
+    error: 'exceeded the response size limit',
+  },
+])(
+  'cancels a $kind body in both llama response modes',
+  async ({ oversized, error }) => {
+    const cancel = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  oversized
+                    ? new Uint8Array(32 * 1024 * 1024 + 1)
+                    : new Uint8Array([0x7b]),
+                )
+              },
+              cancel,
+            }),
+          ),
+      ),
+    )
+    const bounded = { ...config, requestTimeoutMs: 50 }
+    const session = await (
+      await createLlamaServerBackend(bounded).languageModel()
+    ).create()
+    await expect(session.prompt([])).rejects.toThrow(error)
+    await expect(streamChat(bounded, {}, []).next()).rejects.toThrow(error)
+    expect(cancel).toHaveBeenCalledTimes(2)
+  },
+)
 
 test.each(['data: [DONE]', 'data: {"choices":[{"finish_reason":"stop"}]}'])(
   'streaming accepts a terminal tail without a text delta: %s',

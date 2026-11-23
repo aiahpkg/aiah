@@ -12,6 +12,7 @@
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
 import { awaitCancellable } from '../cancellation.mts'
+import { readJsonResponse } from '../json-response.mts'
 import type { CreateOptions } from '../session.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { BackendAvailability, AiahBackend } from './types.mts'
@@ -22,6 +23,7 @@ export const AIAH_LLAMA_URL_ENV_VAR = 'AIAH_LLAMA_URL'
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
+const MAX_LLAMA_RESPONSE_BYTES = 32 * 1024 * 1024
 const ERROR_DETAIL_MAX_LENGTH = 300
 const ERROR_DETAIL_MAX_BYTES = 4 * ERROR_DETAIL_MAX_LENGTH
 const ERROR_DETAIL_TIMEOUT_MS = 500
@@ -58,25 +60,6 @@ export interface LlamaServerBackendOptions {
    * time, whichever source it came from.
    */
   url?: string | undefined
-}
-
-export interface ChatCompletionChunk {
-  choices?:
-    | Array<{
-        delta?: { content?: unknown | undefined } | undefined
-        finish_reason?: string | null | undefined
-      }>
-    | undefined
-  error?: { message?: unknown | undefined } | string | null | undefined
-}
-
-export interface ChatCompletionResponse {
-  choices?:
-    | Array<{
-        finish_reason?: string | null | undefined
-        message?: { content?: unknown | undefined } | undefined
-      }>
-    | undefined
 }
 
 export interface LlamaConfig {
@@ -287,34 +270,29 @@ export function createLlamaSession(
       messages: Message[],
       promptOptions?: Parameters<SessionLike['prompt']>[1],
     ): Promise<string> {
+      const abortSignal = AbortSignal.any([
+        controller.signal,
+        ...(promptOptions?.abortSignal === undefined
+          ? []
+          : [promptOptions.abortSignal]),
+      ])
+      const signal = llamaRequestSignal(config, abortSignal)
       const response = await postChat(
         config,
         buildRequestBody(config, createOptions, messages, {
           responseConstraint: promptOptions?.responseConstraint,
           stream: false,
         }),
-        {
-          abortSignal: AbortSignal.any([
-            controller.signal,
-            ...(promptOptions?.abortSignal === undefined
-              ? []
-              : [promptOptions.abortSignal]),
-          ]),
-        },
+        { abortSignal },
+        signal,
       )
-      const payload = (await response.json()) as ChatCompletionResponse
-      const choice = payload.choices?.[0]
-      if (
-        typeof choice?.finish_reason === 'string' &&
-        choice.finish_reason !== 'stop'
-      ) {
-        const content = choice.message?.content
-        throw new LlamaCompletionError(
-          choice.finish_reason,
-          typeof content === 'string' ? content : '',
-        )
-      }
-      const content = choice?.message?.content
+      const payload = await readJsonResponse(response, signal, {
+        bytes: MAX_LLAMA_RESPONSE_BYTES,
+        source: 'llama-server completion',
+      })
+      const choice = readLlamaChoice(payload, 'completion')
+      const content = readLlamaContent(choice?.['message'])
+      assertLlamaFinishReason(choice?.['finish_reason'], content)
       if (typeof content !== 'string') {
         throw new Error(
           `llama-server at ${config.url} returned no ` +
@@ -381,9 +359,6 @@ export function parseSseLine(line: string): SseEvent | undefined {
       cause: error,
     })
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('llama-server stream returned an invalid SSE payload.')
-  }
   return parseSsePayload(parsed)
 }
 
@@ -394,41 +369,105 @@ export function parseSseEvent(event: string): SseEvent | undefined {
   return parseSseLine(`data: ${payload}`)
 }
 
-function parseSsePayload(parsed: unknown): SseEvent {
-  const chunk = parsed as ChatCompletionChunk
-  if (chunk.error !== undefined && chunk.error !== null) {
-    const detail =
-      typeof chunk.error === 'string' ? chunk.error : chunk.error.message
+export function isLlamaRecord(
+  value: unknown,
+): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+export function readLlamaChoice(
+  payload: unknown,
+  source: 'stream' | 'completion',
+): Record<string, unknown> | undefined {
+  if (!isLlamaRecord(payload)) {
+    const type = source === 'stream' ? 'SSE' : 'completion'
+    throw new Error(`llama-server returned an invalid ${type} payload.`)
+  }
+  const { choices, error } = payload
+  if (error != null) {
+    const detail = isLlamaRecord(error) ? error['message'] : error
     throw new Error(
-      `llama-server stream returned an error: ${
+      `llama-server ${source} returned an error: ${
         typeof detail === 'string' ? detail : 'unspecified upstream error'
       }`,
     )
   }
-  const choice = chunk.choices?.[0]
-  const content = choice?.delta?.content
-  if (
-    typeof choice?.finish_reason === 'string' &&
-    choice.finish_reason !== 'stop'
-  ) {
-    throw new LlamaCompletionError(
-      choice.finish_reason,
-      typeof content === 'string' ? content : '',
-    )
+  if (choices === undefined && source === 'stream') {
+    return undefined
   }
+  if (!Array.isArray(choices) || choices.length > 1) {
+    throw new Error(`llama-server ${source} returned an invalid choices array.`)
+  }
+  if (choices.length === 0) {
+    return undefined
+  }
+  const choice: unknown = choices[0]
+  if (!isLlamaRecord(choice)) {
+    throw new Error(`llama-server ${source} returned an invalid choice.`)
+  }
+  if (choice['index'] !== undefined && choice['index'] !== 0) {
+    throw new Error(`llama-server ${source} returned a nonzero choice index.`)
+  }
+  return choice
+}
+
+export function readLlamaContent(message: unknown): string | undefined {
+  if (message == null) {
+    return undefined
+  }
+  if (!isLlamaRecord(message)) {
+    throw new Error('llama-server returned a malformed message or delta.')
+  }
+  const content = message['content']
+  if (content == null) {
+    return undefined
+  }
+  if (typeof content !== 'string') {
+    throw new Error('llama-server returned malformed content.')
+  }
+  return content
+}
+
+export function assertLlamaFinishReason(
+  reason: unknown,
+  content?: string,
+): void {
+  if (reason == null || reason === 'stop') {
+    return
+  }
+  if (typeof reason !== 'string') {
+    throw new Error('llama-server returned malformed finish_reason.')
+  }
+  throw new LlamaCompletionError(reason, content ?? '')
+}
+
+export function parseSsePayload(parsed: unknown): SseEvent {
+  const choice = readLlamaChoice(parsed, 'stream')
+  const content = readLlamaContent(choice?.['delta'])
+  const finishReason = choice?.['finish_reason']
+  assertLlamaFinishReason(finishReason, content)
   return {
-    delta: typeof content === 'string' ? content : undefined,
+    delta: content,
     // OpenAI-compatible servers may end on a finish_reason without sending
     // the optional [DONE] sentinel. Treat the protocol's terminal choice as
     // complete, while rejecting a connection that simply drops mid-response.
-    done: choice?.finish_reason === 'stop',
+    done: finishReason === 'stop',
   }
+}
+
+export function llamaRequestSignal(
+  config: LlamaConfig,
+  caller?: AbortSignal,
+): AbortSignal {
+  const timeout = AbortSignal.timeout(config.requestTimeoutMs)
+  return caller === undefined ? timeout : AbortSignal.any([timeout, caller])
 }
 
 export async function postChat(
   config: LlamaConfig,
   body: string,
   options: { abortSignal?: AbortSignal | undefined } = {},
+  signal = llamaRequestSignal(config, options.abortSignal),
 ): Promise<Response> {
   const endpoint = `${config.url}/v1/chat/completions`
   let response: Response
@@ -442,10 +481,7 @@ export async function postChat(
       headers: { 'content-type': 'application/json' },
       method: 'POST',
       redirect: 'error',
-      signal: AbortSignal.any([
-        AbortSignal.timeout(config.requestTimeoutMs),
-        ...(options.abortSignal === undefined ? [] : [options.abortSignal]),
-      ]),
+      signal,
     })
   } catch (error) {
     options.abortSignal?.throwIfAborted()
@@ -457,7 +493,7 @@ export async function postChat(
     )
   }
   if (!response.ok) {
-    const detail = await readErrorDetail(response, options.abortSignal)
+    const detail = await readErrorDetail(response, signal)
     options.abortSignal?.throwIfAborted()
     throw new Error(
       `llama-server request to ${endpoint} failed: ` +
@@ -513,10 +549,12 @@ export async function* streamChat(
   messages: Message[],
   options: { abortSignal?: AbortSignal | undefined } = {},
 ): AsyncGenerator<string> {
+  const signal = llamaRequestSignal(config, options.abortSignal)
   const response = await postChat(
     config,
     buildRequestBody(config, createOptions, messages, { stream: true }),
     options,
+    signal,
   )
   const body = response.body
   if (body === null) {
@@ -527,13 +565,16 @@ export async function* streamChat(
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
-  let readerCompleted = false
+  let bytes = 0
   try {
     while (true) {
-      const result = await reader.read()
+      const result = await awaitCancellable(reader.read(), signal)
       if (result.done) {
-        readerCompleted = true
         break
+      }
+      bytes += result.value.byteLength
+      if (bytes > MAX_LLAMA_RESPONSE_BYTES) {
+        throw new Error('llama-server stream exceeded the response size limit.')
       }
       buffer += decoder.decode(result.value, { stream: true })
       let separator = /\r?\n\r?\n/.exec(buffer)
@@ -559,9 +600,7 @@ export async function* streamChat(
       )
     }
   } finally {
-    if (!readerCompleted) {
-      void reader.cancel().catch(() => undefined)
-    }
+    void reader.cancel().catch(() => undefined)
     reader.releaseLock()
   }
 }
