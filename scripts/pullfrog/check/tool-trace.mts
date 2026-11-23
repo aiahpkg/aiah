@@ -13,10 +13,10 @@ export function checkToolTrace(
 ): void {
   const events = log
     .split(/\r?\n/)
-    .filter(line => line.includes('tool_trace'))
+    .filter(line => line.startsWith('  -> tool_trace '))
     .map(line => {
       const match =
-        /tool_trace seq=(\d+) call_sha256=([a-f\d]{16}) tool=read path_sha256=([a-f\d]{16}) outcome=(success|missing)/.exec(
+        /^  -> tool_trace seq=(\d+) call_sha256=([a-f\d]{16}) tool=read path_sha256=([a-f\d]{16}) outcome=(success|missing)$/.exec(
           line,
         )
       assert(match, 'Aiah emitted a malformed tool trace diagnostic.')
@@ -27,6 +27,14 @@ export function checkToolTrace(
         seq: Number(match[1]),
       }
     })
+  assert(
+    events.every(
+      (event, index) =>
+        Number.isSafeInteger(event.seq) &&
+        event.seq > (events[index - 1]?.seq ?? 0),
+    ),
+    'Aiah tool trace sequence numbers must strictly increase.',
+  )
   const expected = [
     { path: hash(paths.index), outcome: 'success' },
     { path: hash(paths.missing), outcome: 'missing' },

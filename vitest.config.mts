@@ -37,6 +37,7 @@ export default defineConfig({
       return path.join(repoRoot, 'test/snapshots/vite', filename)
     },
     environment: 'node',
+    setupFiles: ['test/_shared/setup.mts'],
     testTimeout: 30_000,
     hookTimeout: 30_000,
     clearMocks: true,

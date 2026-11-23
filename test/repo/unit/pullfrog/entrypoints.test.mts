@@ -60,18 +60,26 @@ it('writes the matching OpenCode provider configuration and rejects missing inpu
 
 it('requires the last completion to match when checking the smoke answer', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-smoke-'))
-  const request = 'POST /v1/chat/completions model=llama-server stream=true\n'
-  const nativeRequest = request.trimEnd() + ' transport=native\n'
+  const request = (id: string, native = false) =>
+    `POST /v1/chat/completions model=llama-server turns=1 tools=1 stream=true input~7tok${native ? ' transport=native' : ''} request_id=${id}\n`
+  const finish = (id: string, details: string) =>
+    `  -> finish_reason=${details} request_id=${id}\n`
+  const matched = finish('answer', 'stop output~6tok expected_output=matched')
   const tool =
-    nativeRequest +
-    '  -> finish_reason=tool_calls output~6tok transport=native tools=["read","list"]\n'
+    request('read', true) +
+    finish(
+      'read',
+      'tool_calls output~6tok transport=native tools=["read","list"]',
+    )
   const genericRead =
-    request + '  -> finish_reason=tool_calls output~6tok tool=read\n'
-  const outputTool =
-    nativeRequest +
-    '  -> finish_reason=tool_calls output~6tok transport=native tools=["pullfrog_set_output"]\n'
-  const answer =
-    request + '  -> finish_reason=stop output~6tok expected_output=matched\n'
+    request('generic-read') +
+    finish('generic-read', 'tool_calls output~6tok tool=read')
+  const outputFinish = finish(
+    'output',
+    'tool_calls output~6tok transport=native tools=["pullfrog_set_output"]',
+  )
+  const outputTool = request('output', true) + outputFinish
+  const answer = request('answer') + matched
   try {
     expect(() => checkLog([], '')).toThrow('RUNNER_TEMP')
     expect(() => checkCompletion('')).toThrow()
@@ -90,8 +98,20 @@ it('requires the last completion to match when checking the smoke answer', () =>
     expect(() => checkCompletion(answer + tool, true)).toThrow(
       'expected final response',
     )
-    expect(() => checkCompletion(answer + request, true)).toThrow(
+    expect(() => checkCompletion(answer + request('later'), true)).toThrow(
       'expected final response',
+    )
+    expect(() =>
+      checkCompletion(request('answer') + request('later') + matched, true),
+    ).toThrow('expected final response')
+    expect(() => checkCompletion(tool + outputFinish, false, true)).toThrow(
+      'structured output tool',
+    )
+    expect(() => checkCompletion(request('unrelated') + matched)).toThrow(
+      'did not complete an Aiah request',
+    )
+    expect(() => checkCompletion(request('answer', true) + matched)).toThrow(
+      'transport disagrees',
     )
     writeFileSync(join(cwd, 'aiah-serve.log'), tool + answer)
     expect(() => checkLog(['--expect-answer'], cwd)).not.toThrow()
@@ -152,7 +172,8 @@ it('runs the adapter, context resolver, and completion checker as CLI entrypoint
     vi.stubEnv('RUNNER_TEMP', cwd)
     writeFileSync(
       join(cwd, 'aiah-serve.log'),
-      'POST /v1/chat/completions model=llama-server stream=true\n  -> finish_reason=stop output~6tok expected_output=matched\n',
+      'POST /v1/chat/completions model=llama-server turns=1 tools=0 stream=true input~5tok request_id=cli\n' +
+        '  -> finish_reason=stop output~6tok expected_output=matched request_id=cli\n',
     )
     process.argv = [process.execPath, scriptPath('context.mts'), '--focused']
     vi.resetModules()

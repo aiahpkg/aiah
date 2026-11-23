@@ -91,9 +91,19 @@ it('accepts only the exact schema result and ordered redacted read trace', () =>
     paths,
   )
   expect(hashToolTracePath(paths.index)).toBe(hash(paths.index))
-  expect(() => checkToolTrace('tool_trace invalid', paths)).toThrow(
+  expect(() => checkToolTrace('  -> tool_trace invalid', paths)).toThrow(
     'malformed tool trace',
   )
+  expect(() =>
+    checkToolTrace(
+      [
+        event(1, paths.index, 'success', 'index'),
+        event(1, paths.missing, 'missing', 'missing'),
+        event(2, paths.fallback, 'success', 'fallback'),
+      ].join('\n'),
+      paths,
+    ),
+  ).toThrow('sequence numbers must strictly increase')
   expect(() =>
     checkToolTrace(
       [

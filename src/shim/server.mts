@@ -13,7 +13,7 @@
  */
 
 import { once } from 'node:events'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 
 import { errorMessage } from '@socketsecurity/lib/errors/message'
@@ -180,7 +180,8 @@ export async function handleChatCompletions(
   }
   const messages = openAiToBackendMessages(parsed)
   const promptTokens = estimateTokens(joinContent(messages))
-  state.log(
+  const requestState = withChatRequestLog(state)
+  requestState.log(
     `POST /v1/chat/completions model=${parsed.model} ` +
       `turns=${parsed.messages.length} tools=${parsed.tools?.length ?? 0} ` +
       `stream=${parsed.stream === true} input~${promptTokens}tok` +
@@ -192,7 +193,7 @@ export async function handleChatCompletions(
     // flattening them into Aiah's text-only session protocol.
     // @see https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md
     await handleNativeChatCompletion(
-      state,
+      requestState,
       parsed,
       JSON.stringify(parsed),
       response,
@@ -200,7 +201,13 @@ export async function handleChatCompletions(
     return
   }
   if (parsed.stream === true) {
-    await streamChatResponse(state, parsed, messages, promptTokens, response)
+    await streamChatResponse(
+      requestState,
+      parsed,
+      messages,
+      promptTokens,
+      response,
+    )
     return
   }
   const { raw, truncated } = await promptOnceWithLimit(
@@ -224,8 +231,17 @@ export async function handleChatCompletions(
     completion.choices[0]!.finish_reason,
     parsed.tool_choice === 'required',
   )
-  logChatCompletion(state, completion)
   writeJson(response, 200, completion)
+  logChatCompletion(requestState, completion)
+}
+
+export function withChatRequestLog(state: ShimState): ShimState {
+  const requestId = randomUUID()
+  return {
+    ...state,
+    log: line =>
+      state.log(`${line.replaceAll(/[\r\n]/g, ' ')} request_id=${requestId}`),
+  }
 }
 
 /**
@@ -471,8 +487,8 @@ export async function handleNativeChatCompletion(
     })) as Record<string, unknown>
     signal.throwIfAborted()
     const metadata = validateNativeCompletion(completion, policy)
-    logNativeCompletion(state, metadata)
     writeJson(response, 200, completion)
+    logNativeCompletion(state, metadata)
   } finally {
     response.off('close', disconnect)
   }
@@ -1538,7 +1554,7 @@ export async function handleRequest(
       return
     }
     const failure = describeShimFailure(error, format)
-    state.log(`shim request failed: ${failure.message}`)
+    state.log(`shim request failed: ${JSON.stringify(failure.message)}`)
     writeError(response, failure)
   }
 }

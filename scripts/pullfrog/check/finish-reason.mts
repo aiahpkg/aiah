@@ -5,12 +5,63 @@ import { join } from 'node:path'
 
 import { isMainModule } from '../../../src/is-main-module.mts'
 
-export function completedNativeTools(log: string): Set<string> {
+export interface LoggedChatRequest {
+  native: boolean
+  completion?: { reason: string; details: string }
+}
+
+export function readLoggedChatRequests(log: string): LoggedChatRequest[] {
+  const requests = new Map<string, LoggedChatRequest>()
+  for (const line of log.split(/\r?\n/)) {
+    const start =
+      /^POST \/v1\/chat\/completions model=llama-server turns=\d+ tools=\d+ stream=(?:true|false) input~\d+tok( transport=native)? request_id=([\w-]+)$/.exec(
+        line,
+      )
+    if (start) {
+      const id = start[2]!
+      assert(
+        !requests.has(id),
+        'Duplicate Aiah request ID in the Pullfrog log.',
+      )
+      requests.set(id, { native: start[1] !== undefined })
+      continue
+    }
+    const finish =
+      /^  -> finish_reason=(stop|length|tool_calls) output~\d+tok(?: (.+))? request_id=([\w-]+)$/.exec(
+        line,
+      )
+    const request = finish && requests.get(finish[3]!)
+    if (finish && request) {
+      const details = finish[2] ?? ''
+      const native =
+        details === 'transport=native' ||
+        details.startsWith('transport=native ')
+      assert.equal(
+        native,
+        request.native,
+        'Aiah completion transport disagrees with its request.',
+      )
+      assert(
+        request.completion === undefined,
+        'Duplicate Aiah completion in the Pullfrog log.',
+      )
+      request.completion = { reason: finish[1]!, details }
+    }
+  }
+  return [...requests.values()]
+}
+
+export function completedNativeTools(
+  requests: LoggedChatRequest[],
+): Set<string> {
   const tools = new Set<string>()
-  for (const [, list] of log.matchAll(
-    /^  -> finish_reason=tool_calls output~\d+tok transport=native tools=(\[.*\])$/gm,
-  )) {
-    for (const name of JSON.parse(list!) as string[]) {
+  for (const { native, completion } of requests) {
+    if (!native || completion?.reason !== 'tool_calls') {
+      continue
+    }
+    const match = /^transport=native tools=(\[.*\])$/.exec(completion.details)
+    assert(match, 'Aiah emitted an invalid native tool completion diagnostic.')
+    for (const name of JSON.parse(match[1]!) as string[]) {
       tools.add(name)
     }
   }
@@ -22,12 +73,13 @@ export function checkCompletion(
   expectAnswer = false,
   expectTaskTools = false,
 ): void {
-  assert.match(
-    log,
-    /^POST \/v1\/chat\/completions model=llama-server .*\n(?:[\s\S]*?\n)?  -> finish_reason=\S+/m,
+  const requests = readLoggedChatRequests(log)
+  assert(
+    requests.some(request => request.completion !== undefined),
+    'Pullfrog did not complete an Aiah request.',
   )
   if (expectTaskTools) {
-    const tools = completedNativeTools(log)
+    const tools = completedNativeTools(requests)
     assert(
       tools.size > 0,
       'Pullfrog did not use native tool calling through Aiah.',
@@ -42,12 +94,10 @@ export function checkCompletion(
     )
   }
   if (expectAnswer) {
-    const lastRequest = log.lastIndexOf(
-      'POST /v1/chat/completions model=llama-server ',
-    )
-    assert.match(
-      log.slice(lastRequest),
-      /^  -> finish_reason=stop .* expected_output=matched$/m,
+    const last = requests.at(-1)?.completion
+    assert(
+      last?.reason === 'stop' &&
+        /(?:^| )expected_output=matched$/.test(last.details),
       'Pullfrog did not return the expected final response.',
     )
   }

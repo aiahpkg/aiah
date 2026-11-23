@@ -3,6 +3,7 @@ import { request } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { startShimServer } from '../../src/shim/server.mts'
+import { checkCompletion } from '../../scripts/pullfrog/check/finish-reason.mts'
 import { LlamaCompletionError } from '../../src/backends/llama-server.mts'
 import { createScriptedBackend } from './_shared/scripted-backend.mts'
 import type { AiahBackend } from '../../src/backends/types.mts'
@@ -1520,20 +1521,32 @@ describe('startShimServer OpenAI routes', () => {
   )
 
   it('matches the complete streamed smoke answer and rejects extra text', async () => {
-    const log = vi.fn()
+    const log = vi.fn<(line: string) => void>()
     handle = await startShimServer({
-      backend: createScriptedBackend([
-        ['Aiah is', ' serving Pullfrog.'],
-        ['Answer: ', 'Aiah is serving Pullfrog.'],
-      ]),
+      backend: {
+        ...createScriptedBackend([
+          ['Aiah is', ' serving Pullfrog.'],
+          ['Answer: ', 'Aiah is serving Pullfrog.'],
+        ]),
+        name: 'llama-server',
+      },
       env: { AIAH_SMOKE_EXPECTED: 'Aiah is serving Pullfrog.' },
       log,
     })
     for (const expected of ['matched', 'unmatched']) {
       parseChatChunks(await (await streamChat(handle)).text())
       expect(log).toHaveBeenLastCalledWith(
-        expect.stringMatching(new RegExp(` expected_output=${expected}$`)),
+        expect.stringMatching(
+          new RegExp(` expected_output=${expected} request_id=[a-f0-9-]+$`),
+        ),
       )
+      const verify = () =>
+        checkCompletion(log.mock.calls.flat().join('\n'), true)
+      if (expected === 'matched') {
+        expect(verify).not.toThrow()
+      } else {
+        expect(verify).toThrow('expected final response')
+      }
     }
   })
 

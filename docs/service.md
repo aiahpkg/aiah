@@ -115,6 +115,9 @@ known verified finding; the unsupported case must be reported as uncertainty.
 The synthetic review cases still run if the ordered-read task fails after Gemma starts.
 When the model endpoint is available, the broken synthetic ref also records
 Gemma's diagnostic counts separately from independently verified findings.
+The smoke checks match completion logs to individual Aiah request IDs, so a
+late response from an earlier request cannot satisfy the final-answer check.
+The ordered-read canary also verifies that trace sequence numbers increase.
 The canary runs no proposed code and does not post or push a review.
 
 The workflow disables Pullfrog’s automatic post-run reflection. Capture
