@@ -5,9 +5,9 @@ import { fileURLToPath } from 'node:url'
 
 import { coverageBadge } from '../../../.config/coverage/accumulate.mts'
 
-const badgePath = 'assets/repo/coverage.svg'
+const badgePath = 'assets/coverage.svg'
 const existingBadge =
-  /<picture><img src="(?:https:\/\/raw\.githubusercontent\.com\/[^"\s]+\/)?(?:\.\/)?assets\/repo\/coverage\.svg(?:\?v=[^"]+)?"[^>]*\/><\/picture>/
+  /<picture><img src="(?:https:\/\/raw\.githubusercontent\.com\/[^"\s]+\/)?(?:\.\/)?assets\/(?:repo\/)?coverage\.svg(?:\?v=[^"]+)?"[^>]*\/><\/picture>/
 
 interface LineCounts {
   covered: number

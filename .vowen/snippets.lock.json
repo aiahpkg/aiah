@@ -11,7 +11,7 @@
       "coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
     },
     "coverage/badge": {
-      "coverage/badge.mts": "bef7bfbefde91f447059b5ffed42a0488edc9a45327e98ac76f86a79304e7aa3"
+      "coverage/badge.mts": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
     },
     "repository/commands": {
       "repository/commands.mts": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec",
@@ -76,7 +76,7 @@
       "sha256": "12bfbb98cac00955f4ffdfaf54826816b23d2870e6ea403c12c11f0cec592b4d"
     },
     ".vowen/scripts/coverage/badge.mts": {
-      "sha256": "bef7bfbefde91f447059b5ffed42a0488edc9a45327e98ac76f86a79304e7aa3"
+      "sha256": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
     }
   }
 }
