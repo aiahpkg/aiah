@@ -5,6 +5,16 @@ export async function readJsonResponse(
   signal: AbortSignal,
   limit: { bytes: number; source: string },
 ): Promise<unknown> {
+  const text = await readTextResponse(response, signal, limit)
+  signal.throwIfAborted()
+  return JSON.parse(text) as unknown
+}
+
+export async function readTextResponse(
+  response: Response,
+  signal: AbortSignal,
+  limit: { bytes: number; source: string },
+): Promise<string> {
   const reader = response.body?.getReader()
   if (reader === undefined) {
     throw new Error(limit.source + ' had no response body.')
@@ -17,7 +27,7 @@ export async function readJsonResponse(
       const result = await awaitCancellable(reader.read(), signal)
       if (result.done) {
         signal.throwIfAborted()
-        return JSON.parse(text + decoder.decode()) as unknown
+        return text + decoder.decode()
       }
       bytes += result.value.byteLength
       if (bytes > limit.bytes) {

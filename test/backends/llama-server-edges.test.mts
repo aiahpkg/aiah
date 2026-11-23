@@ -78,6 +78,61 @@ test('reads only a bounded prefix of an oversized error body', async () => {
   expect(cancel).toHaveBeenCalledOnce()
 })
 
+test.each([
+  { body: '{"status":"ok"}', status: 200, ready: true },
+  { body: 'ready', status: 200, ready: true },
+  { body: '', status: 200, ready: true },
+  { body: null, status: 204, ready: true },
+  { body: '<html>running</html>', status: 200, ready: false },
+  { body: '{"status":"loading"}', status: 200, ready: false },
+  { body: '{"status":"ok","error":"restarting"}', status: 200, ready: false },
+])(
+  'checks the health payload with HTTP $status and body $body',
+  async ({ body, status, ready }) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response(body, { status })),
+    )
+    const result = await createLlamaServerBackend(config).availability()
+    expect(result.available).toBe(ready)
+  },
+)
+
+test.each([200, 503])(
+  'cancels an unfinished HTTP %s health body',
+  async status => {
+    const cancel = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          new Response(new ReadableStream({ cancel }), { status }),
+        ),
+    )
+    const result = await createLlamaServerBackend({
+      ...config,
+      healthTimeoutMs: 25,
+    }).availability()
+    expect(result.available).toBe(false)
+    expect(result.reason).toContain(status === 503 ? 'HTTP 503' : 'timeout')
+    expect(cancel).toHaveBeenCalledOnce()
+  },
+)
+
+test('cancels a health response that arrives after the probe deadline', async () => {
+  const late = Promise.withResolvers<Response>()
+  const cancel = vi.fn()
+  vi.stubGlobal('fetch', vi.fn().mockReturnValue(late.promise))
+  const backend = createLlamaServerBackend({ ...config, healthTimeoutMs: 25 })
+  await expect(backend.availability()).resolves.toMatchObject({
+    available: false,
+    reason: expect.stringContaining('timed out after 25ms'),
+  })
+  late.resolve(new Response(new ReadableStream({ cancel })))
+  await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce())
+})
+
 test('streaming rejects an HTTP success without a response body', async () => {
   vi.stubGlobal(
     'fetch',

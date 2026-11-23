@@ -96,8 +96,10 @@ jobs:
           node src/cli.mts serve --backend llama-server --port 8402 >"$RUNNER_TEMP/aiah-serve.log" 2>&1 &
           echo "$!" > "$RUNNER_TEMP/aiah-serve.pid"
           curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --connect-timeout 2 --max-time 5 --retry-max-time 30 \
             http://127.0.0.1:8402/ready
           curl --fail --silent --show-error --retry 10 --retry-connrefused \
+            --connect-timeout 2 --max-time 5 --retry-max-time 30 \
             http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
       - name: Configure Pullfrog for local Aiah inference
         if: inputs.review == ''

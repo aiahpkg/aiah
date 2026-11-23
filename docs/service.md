@@ -24,7 +24,9 @@ The default bind address is `127.0.0.1`, and the default port is `8402`. Port `0
 | `POST` | `/v1/messages`                      | Accept Anthropic Messages requests.                                             |
 | `POST` | `/v1/messages/count_tokens`         | Count message input tokens using the server's supported request handling.       |
 
-The exact response shapes and status codes are defined in [`src/shim/server.mts`](../src/shim/server.mts). Readiness returns HTTP 503 with a reason when the selected backend probe fails. Its default timeout is two seconds.
+The exact response shapes and status codes are defined in [`src/shim/server.mts`](../src/shim/server.mts). Readiness returns HTTP 503 with a reason when the selected backend probe fails. Its default timeout is two seconds. Concurrent requests share the active probe, and the next request checks again. Readiness responses are marked `no-store`.
+
+When llama-server is explicitly configured, the shim can start while the backend is unavailable and report readiness once it recovers. A successful llama-server health response can be empty or report `ok` or `ready` as plain text or a JSON status. Pullfrog bounds each startup attempt to five seconds and stops starting retries after 30 seconds.
 
 Chat Completions and Messages streams forward ordinary text as it arrives, including on requests with tools. The shim holds a possible tool call until it can distinguish prose from tool JSON. It emits a Messages `tool_use` block only after generation completes and the arguments parse. Disconnecting cancels backend work for streaming requests. If a backend stream ends without a successful completion marker, the client receives a protocol error. Plain-text backends emulate tool calls through the control-token protocol described in the README.
 

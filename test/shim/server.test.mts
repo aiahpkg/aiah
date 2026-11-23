@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
 import { Readable } from 'node:stream'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  createReadinessProbe,
   handleMessages,
   parseMessagesRequest,
   readBody,
@@ -330,8 +332,73 @@ describe('startShimServer', () => {
     // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
     const ready = await fetch(`${handle.url}/v1/ready`)
     expect(ready.status).toBe(200)
+    expect(ready.headers.get('cache-control')).toBe('no-store')
     await expect(ready.json()).resolves.toEqual({ status: 'ready' })
   })
+
+  it('shares only the active readiness probe and checks again after a failure', async () => {
+    const firstProbe = Promise.withResolvers<{ available: boolean }>()
+    const availability = vi
+      .fn()
+      .mockReturnValueOnce(firstProbe.promise)
+      .mockResolvedValueOnce({ available: true })
+    const probe = createReadinessProbe(
+      { ...createScriptedBackend([]), availability },
+      1000,
+    )
+    const first = probe()
+    expect(probe()).toBe(first)
+    expect(availability).toHaveBeenCalledOnce()
+    firstProbe.resolve({ available: false })
+    await expect(first).resolves.toEqual({ available: false })
+    await expect(probe()).resolves.toEqual({ available: true })
+    expect(availability).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['option', 'environment'])(
+    'recovers when the llama backend selected by %s starts out unavailable',
+    async source => {
+      let upstreamReady = false
+      const upstream = createServer((_request, response) => {
+        response.statusCode = upstreamReady ? 200 : 503
+        response.end(
+          JSON.stringify({ status: upstreamReady ? 'ok' : 'loading' }),
+        )
+      })
+      await new Promise<void>(resolve =>
+        upstream.listen(0, '127.0.0.1', resolve),
+      )
+      try {
+        const address = upstream.address()
+        if (address === null || typeof address === 'string') {
+          throw new Error('Expected a local upstream port.')
+        }
+        handle = await startShimServer({
+          ...(source === 'option'
+            ? { backendName: 'llama-server' as const }
+            : {}),
+          env: {
+            ...(source === 'environment'
+              ? { AIAH_BACKEND: 'llama-server' }
+              : {}),
+            AIAH_LLAMA_URL: `http://127.0.0.1:${address.port}`,
+          },
+        })
+        // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+        const unavailable = await fetch(`${handle.url}/ready`)
+        expect(unavailable.status).toBe(503)
+        expect(unavailable.headers.get('cache-control')).toBe('no-store')
+        await unavailable.text()
+        upstreamReady = true
+        // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+        const recovered = await fetch(`${handle.url}/ready`)
+        expect(recovered.status).toBe(200)
+        await expect(recovered.json()).resolves.toEqual({ status: 'ready' })
+      } finally {
+        await new Promise<void>(resolve => upstream.close(() => resolve()))
+      }
+    },
+  )
 
   it('completes Anthropic SSE writes after the response drains', async () => {
     const backend = createScriptedBackend(['x'.repeat(40_000)])

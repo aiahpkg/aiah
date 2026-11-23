@@ -12,7 +12,7 @@
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
 import { awaitCancellable } from '../cancellation.mts'
-import { readJsonResponse } from '../json-response.mts'
+import { readJsonResponse, readTextResponse } from '../json-response.mts'
 import type { CreateOptions } from '../session.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { BackendAvailability, AiahBackend } from './types.mts'
@@ -22,6 +22,7 @@ export const AIAH_LLAMA_MODEL_ENV_VAR = 'AIAH_LLAMA_MODEL'
 export const AIAH_LLAMA_URL_ENV_VAR = 'AIAH_LLAMA_URL'
 
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000
+const MAX_HEALTH_RESPONSE_BYTES = 4096
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const MAX_LLAMA_RESPONSE_BYTES = 32 * 1024 * 1024
 const ERROR_DETAIL_MAX_LENGTH = 300
@@ -206,19 +207,23 @@ export function createLlamaServerBackend(
         `Start llama-server, or point ${AIAH_LLAMA_URL_ENV_VAR} at an ` +
         'OpenAI-compatible endpoint.'
       let response: Response
+      const timeout = AbortSignal.timeout(healthTimeoutMs)
+      const signal =
+        probeOptions?.abortSignal === undefined
+          ? timeout
+          : AbortSignal.any([timeout, probeOptions.abortSignal])
       try {
         // This file ships in the browser bundle and httpRequest is
         // Node-only; fetch is the one isomorphic client here.
         // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- isomorphic client
-        response = await fetch(endpoint, {
-          redirect: 'error',
-          signal: AbortSignal.any([
-            AbortSignal.timeout(healthTimeoutMs),
-            ...(probeOptions?.abortSignal === undefined
-              ? []
-              : [probeOptions.abortSignal]),
-          ]),
-        })
+        response = await awaitCancellable(
+          fetch(endpoint, {
+            redirect: 'error',
+            signal,
+          }),
+          signal,
+          late => void late.body?.cancel().catch(() => undefined),
+        )
       } catch (error) {
         return {
           available: false,
@@ -227,15 +232,16 @@ export function createLlamaServerBackend(
             `${describeRequestError(error, healthTimeoutMs)}. ${remedy}`,
         }
       }
-      if (response.ok) {
-        return { available: true }
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => undefined)
+        return {
+          available: false,
+          reason:
+            `llama-server health check at ${endpoint} returned ` +
+            `HTTP ${response.status}. ${remedy}`,
+        }
       }
-      return {
-        available: false,
-        reason:
-          `llama-server health check at ${endpoint} returned ` +
-          `HTTP ${response.status}. ${remedy}`,
-      }
+      return await readLlamaReadiness(response, signal, endpoint)
     },
     async languageModel(): Promise<LanguageModelLike> {
       return {
@@ -254,6 +260,49 @@ export function createLlamaServerBackend(
       return await postChat(config, body, requestOptions)
     },
     name: 'llama-server',
+  }
+}
+
+export async function readLlamaReadiness(
+  response: Response,
+  signal: AbortSignal,
+  endpoint: string,
+): Promise<BackendAvailability> {
+  if (response.body === null) {
+    return { available: true }
+  }
+  try {
+    const text = await readTextResponse(response, signal, {
+      bytes: MAX_HEALTH_RESPONSE_BYTES,
+      source: 'llama-server health check',
+    })
+    if (isLlamaReady(text)) {
+      return { available: true }
+    }
+    throw new Error('expected a ready health response')
+  } catch (error) {
+    return {
+      available: false,
+      reason: `llama-server health check at ${endpoint} failed: ${errorMessage(error)}.`,
+    }
+  }
+}
+
+export function isLlamaReady(text: string): boolean {
+  // https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#api-endpoints
+  const token = text.trim().toLowerCase()
+  if (token === '' || token === 'ok' || token === 'ready') {
+    return true
+  }
+  try {
+    const result: unknown = JSON.parse(text)
+    return (
+      isLlamaRecord(result) &&
+      result['error'] == null &&
+      (result['status'] === 'ok' || result['status'] === 'ready')
+    )
+  } catch {
+    return false
   }
 }
 

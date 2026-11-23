@@ -18,11 +18,14 @@ import { createServer } from 'node:http'
 
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
-import { selectBackend } from '../backends/registry.mts'
+import { readEnvBackend, selectBackend } from '../backends/registry.mts'
 import { awaitCancellable } from '../cancellation.mts'
 import { readJsonResponse } from '../json-response.mts'
 import { createWithFallback } from '../session.mts'
-import { LlamaCompletionError } from '../backends/llama-server.mts'
+import {
+  createLlamaServerBackend,
+  LlamaCompletionError,
+} from '../backends/llama-server.mts'
 import {
   STREAM_ABORTED,
   awaitStreamValue,
@@ -1601,6 +1604,7 @@ async function handleReadyRequest(
   state: ShimState,
   response: ServerResponse,
 ): Promise<void> {
+  response.setHeader('cache-control', 'no-store')
   let result: Awaited<ReturnType<ShimState['readiness']>>
   try {
     result = await state.readiness()
@@ -1620,6 +1624,24 @@ async function handleReadyRequest(
           status: 'not_ready',
         },
   )
+}
+
+export function createReadinessProbe(
+  backend: AiahBackend,
+  timeoutMs: number,
+): ShimState['readiness'] {
+  let inFlight: ReturnType<ShimState['readiness']> | undefined
+  const probe = async () => {
+    const abortSignal = AbortSignal.timeout(timeoutMs)
+    return await awaitCancellable(
+      backend.availability({ abortSignal }),
+      abortSignal,
+    )
+  }
+  return () =>
+    (inFlight ??= probe().finally(() => {
+      inFlight = undefined
+    }))
 }
 
 export function joinContent(messages: readonly Message[]): string {
@@ -1855,12 +1877,7 @@ export async function startShimServer(
     )
   }
   const log = opts.log ?? (() => undefined)
-  const backend =
-    opts.backend ??
-    (await selectBackend({
-      ...(opts.backendName === undefined ? {} : { backend: opts.backendName }),
-      ...(opts.env === undefined ? {} : { env: opts.env }),
-    }))
+  const backend = await selectShimBackend(opts)
   const factory = await backend.languageModel()
   const state: ShimState = {
     expectedCompletion: (opts.env ?? process.env)['AIAH_SMOKE_EXPECTED'],
@@ -1872,13 +1889,7 @@ export async function startShimServer(
       (opts.env ?? process.env)[AIAH_LLAMA_NATIVE_TOOLS_ENV_VAR] === 'true',
     toolTraceEnabled:
       (opts.env ?? process.env)[AIAH_TOOL_TRACE_ENV_VAR] === 'true',
-    readiness: async () => {
-      const abortSignal = AbortSignal.timeout(opts.readinessTimeoutMs ?? 2000)
-      return await awaitCancellable(
-        backend.availability({ abortSignal }),
-        abortSignal,
-      )
-    },
+    readiness: createReadinessProbe(backend, opts.readinessTimeoutMs ?? 2000),
   }
   const server: Server = createServer((request, response) => {
     void handleRequest(state, request, response)
@@ -1901,6 +1912,20 @@ export async function startShimServer(
     port,
     url,
   }
+}
+
+export async function selectShimBackend(
+  opts: ShimServerOptions,
+): Promise<AiahBackend> {
+  if (opts.backend !== undefined) {
+    return opts.backend
+  }
+  const env = opts.env ?? process.env
+  if ((opts.backendName ?? readEnvBackend(env)) === 'llama-server') {
+    // An explicitly configured upstream can recover while the shim is listening.
+    return createLlamaServerBackend({ env })
+  }
+  return await selectBackend({ backend: opts.backendName, env })
 }
 
 export async function closeShimServer(
