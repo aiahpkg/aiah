@@ -9,6 +9,8 @@ import {
   checkCompletion,
   main as checkLog,
 } from '../../../../scripts/pullfrog/check/finish-reason.mts'
+import { checkTaskResult } from '../../../../scripts/pullfrog/check/task-result.mts'
+import { FIXTURE_PATH } from '../../../../scripts/pullfrog/smoke/fixture.mts'
 
 it('writes the matching OpenCode provider configuration and rejects missing inputs', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-adapter-'))
@@ -30,6 +32,27 @@ it('writes the matching OpenCode provider configuration and rejects missing inpu
     ).toMatchObject({
       agent: { build: { permission: { '*': 'deny', read: 'allow' } } },
     })
+    configureAdapter(
+      {
+        GITHUB_ENV: envFile,
+        AIAH_CONTEXT: '2400',
+        PULLFROG_TOOL_SMOKE: 'true',
+      },
+      cwd,
+    )
+    expect(
+      JSON.parse(readFileSync(join(cwd, '.opencode/opencode.json'), 'utf8')),
+    ).toMatchObject({
+      agent: {
+        build: {
+          permission: {
+            '*': 'deny',
+            read: 'allow',
+            pullfrog_set_output: 'allow',
+          },
+        },
+      },
+    })
   } finally {
     rmSync(cwd, { force: true, recursive: true })
   }
@@ -38,14 +61,32 @@ it('writes the matching OpenCode provider configuration and rejects missing inpu
 it('requires the last completion to match when checking the smoke answer', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-smoke-'))
   const request = 'POST /v1/chat/completions model=llama-server stream=true\n'
+  const nativeRequest = request.trimEnd() + ' transport=native\n'
   const tool =
-    request + '  -> finish_reason=tool_calls expected_output=unmatched\n'
+    nativeRequest +
+    '  -> finish_reason=tool_calls output~6tok transport=native tools=["read","list"]\n'
+  const genericRead =
+    request + '  -> finish_reason=tool_calls output~6tok tool=read\n'
+  const outputTool =
+    nativeRequest +
+    '  -> finish_reason=tool_calls output~6tok transport=native tools=["pullfrog_set_output"]\n'
   const answer =
     request + '  -> finish_reason=stop output~6tok expected_output=matched\n'
   try {
     expect(() => checkLog([], '')).toThrow('RUNNER_TEMP')
     expect(() => checkCompletion('')).toThrow()
     expect(() => checkCompletion(tool)).not.toThrow()
+    expect(() => checkCompletion(tool + outputTool, false, true)).not.toThrow()
+    expect(() => checkCompletion(answer, false, true)).toThrow(
+      'native tool calling',
+    )
+    expect(() => checkCompletion(outputTool, false, true)).toThrow('read tool')
+    expect(() =>
+      checkCompletion(outputTool + genericRead, false, true),
+    ).toThrow('read tool')
+    expect(() => checkCompletion(tool, false, true)).toThrow(
+      'structured output tool',
+    )
     expect(() => checkCompletion(answer + tool, true)).toThrow(
       'expected final response',
     )
@@ -56,6 +97,43 @@ it('requires the last completion to match when checking the smoke answer', () =>
     expect(() => checkLog(['--expect-answer'], cwd)).not.toThrow()
   } finally {
     rmSync(cwd, { force: true, recursive: true })
+  }
+})
+
+it('requires the exact answer read from the task smoke fixture', () => {
+  const fixture = JSON.stringify({
+    answer: 'randomized-value',
+    source: '.pullfrog-smoke/fixture.json',
+  })
+  expect(() =>
+    checkTaskResult(
+      JSON.stringify({
+        answer: 'randomized-value',
+        source: '.pullfrog-smoke/fixture.json',
+      }),
+      fixture,
+    ),
+  ).not.toThrow()
+  for (const result of [
+    undefined,
+    '',
+    'refused',
+    JSON.stringify({
+      answer: 'guessed',
+      source: '.pullfrog-smoke/fixture.json',
+    }),
+    JSON.stringify({
+      answer: fixture,
+      source: '.pullfrog-smoke/fixture.json',
+    }),
+    JSON.stringify({ answer: 'randomized-value' }),
+    JSON.stringify({
+      answer: 'randomized-value',
+      source: '.pullfrog-smoke/fixture.json',
+      extra: true,
+    }),
+  ]) {
+    expect(() => checkTaskResult(result, fixture)).toThrow()
   }
 })
 
@@ -89,6 +167,20 @@ it('runs the adapter, context resolver, and completion checker as CLI entrypoint
       import('../../../../scripts/pullfrog/check/finish-reason.mts'),
     ).resolves.toBeDefined()
     process.chdir(cwd)
+    process.argv = [process.execPath, scriptPath('smoke/fixture.mts')]
+    vi.resetModules()
+    await import('../../../../scripts/pullfrog/smoke/fixture.mts')
+    const fixture = readFileSync(join(cwd, FIXTURE_PATH), 'utf8')
+    expect(JSON.parse(fixture)).toMatchObject({
+      answer: expect.stringMatching(/^[\da-f-]{36}$/),
+      source: FIXTURE_PATH,
+    })
+    vi.stubEnv('PULLFROG_RESULT', fixture)
+    process.argv = [process.execPath, scriptPath('check/task-result.mts')]
+    await import('../../../../scripts/pullfrog/check/task-result.mts')
+    expect(output).toHaveBeenCalledWith(
+      'Pullfrog returned the schema-checked value read from the smoke fixture.',
+    )
     process.argv = [process.execPath, scriptPath('adapter.mts')]
     await import('../../../../scripts/pullfrog/adapter.mts')
     expect(readFileSync(join(cwd, 'env'), 'utf8')).toContain(

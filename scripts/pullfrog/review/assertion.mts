@@ -116,12 +116,71 @@ export function exactSpecifier(testPath: string, target: string): string {
   return relative.startsWith('.') ? relative : `./${relative}`
 }
 
+// oxlint-disable-next-line complexity -- every accepted branch is a pure return/guard; fail closed otherwise.
+export function returnFlow(
+  source: string,
+  statements: AstNode[],
+  names: Set<string>,
+): string | undefined {
+  if (!statements.length) {
+    return undefined
+  }
+  const first = statements[0]!
+  if (first.type === 'ReturnStatement' && statements.length === 1) {
+    const expression = child(first, 'argument')
+    return safeExpression(expression, names) &&
+      typeof expression?.start === 'number' &&
+      typeof expression.end === 'number'
+      ? source.slice(expression.start, expression.end)
+      : undefined
+  }
+  if (first.type !== 'IfStatement' || child(first, 'alternate')) {
+    return undefined
+  }
+  const test = child(first, 'test')
+  const consequent = child(first, 'consequent')
+  const branch =
+    consequent?.type === 'BlockStatement'
+      ? children(consequent, 'body')
+      : consequent
+        ? [consequent]
+        : undefined
+  const branchReturn = branch?.[0]
+  const branchValue =
+    branchReturn?.type === 'ReturnStatement'
+      ? child(branchReturn, 'argument')
+      : undefined
+  const fallback = returnFlow(source, statements.slice(1), names)
+  if (
+    !test ||
+    !safeExpression(test, names) ||
+    branch?.length !== 1 ||
+    !safeExpression(branchValue, names) ||
+    typeof test.start !== 'number' ||
+    typeof test.end !== 'number' ||
+    typeof branchValue?.start !== 'number' ||
+    typeof branchValue.end !== 'number' ||
+    fallback === undefined
+  ) {
+    return undefined
+  }
+  return (
+    '(' +
+    source.slice(test.start, test.end) +
+    ') ? (' +
+    source.slice(branchValue.start, branchValue.end) +
+    ') : (' +
+    fallback +
+    ')'
+  )
+}
+
 /**
  * Extracts a witness from a pure exported function and a literal node:test
  * assertion.
  */
 // oxlint-disable-next-line complexity -- fail closed at each grammar boundary.
-export function assertionWitness(
+export function singleAssertionWitness(
   path: string,
   testPath: string,
   source: string,
@@ -170,18 +229,13 @@ export function assertionWitness(
     params.length < 1 ||
     params.some(p => p.type !== 'Identifier' || typeof p.name !== 'string') ||
     !statements ||
-    statements.length !== 1 ||
-    statements[0]?.type !== 'ReturnStatement'
+    statements.length < 1
   ) {
     return undefined
   }
-  const returned = child(statements[0], 'argument')
   const names = new Set(params.map(p => p.name as string))
-  if (
-    names.size !== params.length ||
-    names.has('Boolean') ||
-    !safeExpression(returned, names)
-  ) {
+  const expression = returnFlow(source, statements, names)
+  if (names.size !== params.length || names.has('Boolean') || !expression) {
     return undefined
   }
 
@@ -315,21 +369,212 @@ export function assertionWitness(
     }
     input[params[i]!.name as string] = value
   }
-  const start = returned?.start,
-    end = returned?.end,
-    assertionStart = assertion.start
-  if (
-    typeof start !== 'number' ||
-    typeof end !== 'number' ||
-    typeof assertionStart !== 'number'
-  ) {
+  const assertionStart = assertion.start
+  if (typeof assertionStart !== 'number') {
     return undefined
   }
   return {
     name: fnName.name,
     input,
     expected,
-    expression: source.slice(start, end),
+    expression,
     line: test.slice(0, assertionStart).split('\n').length,
   }
+}
+
+export function assertionWitnesses(
+  path: string,
+  testPath: string,
+  source: string,
+  test: string,
+) {
+  const suite = parse(test, testPath)
+  if (!suite || suite.body.length > 15) {
+    return []
+  }
+  const top = suite.body as unknown as AstNode[]
+  const calls = top.filter(node => node.type === 'ExpressionStatement')
+  if (
+    calls.length < 1 ||
+    top.some(
+      node =>
+        node.type !== 'ImportDeclaration' &&
+        node.type !== 'ExpressionStatement',
+    )
+  ) {
+    return []
+  }
+  const witnesses: Array<
+    NonNullable<ReturnType<typeof singleAssertionWitness>>
+  > = []
+  for (const selected of calls) {
+    const start = selected.start
+    const end = selected.end
+    if (typeof start !== 'number' || typeof end !== 'number') {
+      return []
+    }
+    let isolated = test
+    for (const other of calls) {
+      if (other === selected) {
+        continue
+      }
+      const otherStart = other.start
+      const otherEnd = other.end
+      if (typeof otherStart !== 'number' || typeof otherEnd !== 'number') {
+        return []
+      }
+      isolated =
+        isolated.slice(0, otherStart) +
+        isolated.slice(otherStart, otherEnd).replaceAll(/[^\n]/g, ' ') +
+        isolated.slice(otherEnd)
+    }
+    const witness = singleAssertionWitness(path, testPath, source, isolated)
+    // Every test in a multi-test file must fit the narrow grammar before any
+    // one of its assertions can count as evidence.
+    if (!witness) {
+      return []
+    }
+    witnesses.push(witness)
+  }
+  return witnesses
+}
+
+export function assertionWitness(
+  path: string,
+  testPath: string,
+  source: string,
+  test: string,
+) {
+  return assertionWitnesses(path, testPath, source, test)[0]
+}
+
+/**
+ * Recognize an unchanged, one-hop exported function that only forwards args.
+ */
+// oxlint-disable-next-line complexity -- validate the whole one-hop AST shape before trusting caller tests.
+export function callerPassthrough(
+  callerPath: string,
+  targetPath: string,
+  source: string,
+): { callerName: string; targetName: string } | undefined {
+  if (!/\.(?:mts|mjs)$/.test(callerPath) || /[?#%\\]/.test(callerPath)) {
+    return undefined
+  }
+  const program = parse(source, callerPath)
+  if (!program || program.body.length !== 2) {
+    return undefined
+  }
+  const importNode = program.body.find(
+    node => node.type === 'ImportDeclaration',
+  ) as unknown as AstNode | undefined
+  const exportNode = program.body.find(
+    node => node.type === 'ExportNamedDeclaration',
+  ) as unknown as AstNode | undefined
+  const importSource = importNode && child(importNode, 'source')?.value
+  const specifiers = importNode && children(importNode, 'specifiers')
+  const specifier = specifiers?.[0]
+  const imported = specifier && child(specifier, 'imported')
+  const local = specifier && child(specifier, 'local')
+  const fn = exportNode && child(exportNode, 'declaration')
+  const fnName = fn && child(fn, 'id')
+  const params = fn && children(fn, 'params')
+  const body = fn && child(fn, 'body')
+  const statements = body && children(body, 'body')
+  const returned = statements?.[0]
+  const call =
+    returned?.type === 'ReturnStatement'
+      ? child(returned, 'argument')
+      : undefined
+  const callee = call && child(call, 'callee')
+  const args = call && children(call, 'arguments')
+  if (
+    importSource !== exactSpecifier(callerPath, targetPath) ||
+    importNode?.importKind === 'type' ||
+    specifiers?.length !== 1 ||
+    specifier?.type !== 'ImportSpecifier' ||
+    specifier.importKind === 'type' ||
+    imported?.type !== 'Identifier' ||
+    local?.type !== 'Identifier' ||
+    typeof imported.name !== 'string' ||
+    typeof local.name !== 'string' ||
+    children(importNode!, 'attributes')?.length !== 0 ||
+    exportNode?.exportKind === 'type' ||
+    fn?.type !== 'FunctionDeclaration' ||
+    fn.async === true ||
+    fn.generator === true ||
+    typeof fnName?.name !== 'string' ||
+    !params ||
+    params.some(
+      parameter =>
+        parameter.type !== 'Identifier' ||
+        typeof parameter.name !== 'string' ||
+        parameter.name === local.name,
+    ) ||
+    new Set(params.map(parameter => parameter.name)).size !== params.length ||
+    statements?.length !== 1 ||
+    returned?.type !== 'ReturnStatement' ||
+    call?.type !== 'CallExpression' ||
+    call.optional === true ||
+    callee?.type !== 'Identifier' ||
+    callee.name !== local.name ||
+    args?.length !== params.length ||
+    args.some(
+      (argument, index) =>
+        argument.type !== 'Identifier' || argument.name !== params[index]?.name,
+    )
+  ) {
+    return undefined
+  }
+  return { callerName: String(fnName.name), targetName: String(imported.name) }
+}
+
+// oxlint-disable-next-line complexity -- rewrite only one exact named import after AST validation.
+export function passthroughTestSource(
+  callerPath: string,
+  targetPath: string,
+  callerName: string,
+  targetName: string,
+  testPath: string,
+  testSource: string,
+): string | undefined {
+  const program = parse(testSource, testPath)
+  if (!program) {
+    return undefined
+  }
+  const declarations = (program.body as unknown as AstNode[]).filter(
+    node =>
+      node.type === 'ImportDeclaration' &&
+      child(node, 'source')?.value === exactSpecifier(testPath, callerPath),
+  )
+  if (declarations.length !== 1) {
+    return undefined
+  }
+  const declaration = declarations[0]!
+  const specifiers = children(declaration, 'specifiers')
+  const specifier = specifiers?.[0]
+  const imported = specifier && child(specifier, 'imported')
+  const local = specifier && child(specifier, 'local')
+  const start = declaration.start
+  const end = declaration.end
+  if (
+    specifiers?.length !== 1 ||
+    specifier?.type !== 'ImportSpecifier' ||
+    imported?.type !== 'Identifier' ||
+    imported.name !== callerName ||
+    local?.type !== 'Identifier' ||
+    typeof local.name !== 'string' ||
+    declaration.importKind === 'type' ||
+    specifier.importKind === 'type' ||
+    children(declaration, 'attributes')?.length !== 0 ||
+    typeof start !== 'number' ||
+    typeof end !== 'number'
+  ) {
+    return undefined
+  }
+  const alias =
+    targetName === local.name ? targetName : `${targetName} as ${local.name}`
+  const replacement =
+    `import { ${alias} } from ${JSON.stringify(exactSpecifier(testPath, targetPath))}` +
+    '\n'.repeat(testSource.slice(start, end).split('\n').length - 1)
+  return testSource.slice(0, start) + replacement + testSource.slice(end)
 }

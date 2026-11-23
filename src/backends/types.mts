@@ -36,5 +36,14 @@ export interface AiahBackend {
    * never re-implements option handling.
    */
   languageModel(): Promise<LanguageModelLike>
+  /**
+   * Optional native OpenAI Chat Completions passthrough. Backends that expose
+   * this keep provider-native tool calls intact instead of translating them
+   * through Aiah's text-only session interface.
+   */
+  nativeChatCompletion?(
+    body: string,
+    options?: { abortSignal?: AbortSignal | undefined } | undefined,
+  ): Promise<Response>
   readonly name: BackendName
 }

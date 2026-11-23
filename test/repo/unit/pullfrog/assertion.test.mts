@@ -1,9 +1,17 @@
 import { expect, it } from 'vitest'
 
 import {
+  callerPassthrough,
   assertionWitness,
+  assertionWitnesses,
+  child,
+  children,
+  parse as parseModule,
+  passthroughTestSource,
   parse,
+  returnFlow,
   safeExpression,
+  singleAssertionWitness,
 } from '../../../../scripts/pullfrog/review/assertion.mts'
 
 const source =
@@ -28,6 +36,17 @@ it('extracts a literal assertion witness from a pure exported function', () => {
     expression: 'value > 3 ? "large" : "small"',
     line: 4,
   })
+})
+
+it('exposes the single-test parser used by the bounded suite parser', () => {
+  expect(
+    singleAssertionWitness(
+      'src/classify.mts',
+      'test/repo/classify.test.mts',
+      source,
+      test,
+    ),
+  ).toMatchObject({ name: 'classify', input: { value: 4 }, expected: 'large' })
 })
 
 it('rejects source with extra behavior, nonliteral inputs, and inactive assertions', () => {
@@ -63,6 +82,96 @@ it('rejects source with extra behavior, nonliteral inputs, and inactive assertio
       test.replace('assert.equal', 'assert.notEqual'),
     ),
   ).toBeUndefined()
+})
+
+it('accepts bounded multi-test files only when every top-level test is a pure literal assertion', () => {
+  const suite =
+    test +
+    `\ntest('classifies another value', () => { assert.equal(classify(1), 'small') })`
+  expect(
+    assertionWitnesses(
+      'src/classify.mts',
+      'test/repo/classify.test.mts',
+      source,
+      suite,
+    ),
+  ).toHaveLength(2)
+  expect(
+    assertionWitnesses(
+      'src/classify.mts',
+      'test/repo/classify.test.mts',
+      source,
+      suite + '\nglobalThis.changed = true',
+    ),
+  ).toEqual([])
+  expect(
+    assertionWitnesses(
+      'src/classify.mts',
+      'test/repo/classify.test.mts',
+      source,
+      suite.replace(
+        "assert.equal(classify(1), 'small')",
+        "globalThis.changed = true; assert.equal(classify(1), 'small')",
+      ),
+    ),
+  ).toEqual([])
+})
+
+it('exports and tests the guarded-return and one-hop caller recognizers', () => {
+  const guardedSource = `export function classify(value) {
+  if (value < 0) return 'small';
+  return value > 3 ? 'large' : 'small';
+}`
+  const program = parseModule(guardedSource, 'classify.mjs')!
+  const exported = program.body[0] as unknown as Parameters<typeof child>[0]
+  const fn = child(exported, 'declaration')!
+  const body = child(fn, 'body')!
+  const statements = children(body!, 'body')!
+  expect(returnFlow(guardedSource, statements, new Set(['value']))).toBe(
+    "(value < 0) ? ('small') : (value > 3 ? 'large' : 'small')",
+  )
+  expect(
+    returnFlow(
+      source,
+      [
+        ...statements,
+        parseModule('console.log(value)', 'side-effect.mjs')!
+          .body[0] as unknown as Parameters<typeof child>[0],
+      ],
+      new Set(['value']),
+    ),
+  ).toBeUndefined()
+
+  const caller = `import { classify as run } from './classify.mjs'
+export function publicClassify(value) { return run(value) }`
+  expect(callerPassthrough('public.mjs', 'classify.mjs', caller)).toEqual({
+    callerName: 'publicClassify',
+    targetName: 'classify',
+  })
+  expect(
+    callerPassthrough(
+      'public.mjs',
+      'classify.mjs',
+      caller.replace(
+        'return run(value)',
+        'console.log(value); return run(value)',
+      ),
+    ),
+  ).toBeUndefined()
+  const testSource = `import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { publicClassify as check } from '../public.mjs'
+test('classifies', () => { assert.equal(check(4), 'large') })`
+  expect(
+    passthroughTestSource(
+      'public.mjs',
+      'classify.mjs',
+      'publicClassify',
+      'classify',
+      'test/classify.test.mjs',
+      testSource,
+    ),
+  ).toContain('import { classify as check } from "../classify.mjs"')
 })
 
 it('requires exact same-directory imports and rejects type-only imports', () => {

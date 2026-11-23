@@ -18,6 +18,7 @@ function baseRequest(
 describe('buildSseFrames', () => {
   it('emits the full event sequence for a text reply', () => {
     const message = replyToMessage('short reply', baseRequest(), 5)
+    message.usage.cache_read_input_tokens = 2
     const frames = buildSseFrames(message)
     expect(frames.map(frame => frame.event)).toEqual([
       'message_start',
@@ -31,7 +32,10 @@ describe('buildSseFrames', () => {
       message: { stop_reason: null; usage: { output_tokens: number } }
     }
     expect(start.message.stop_reason).toBeNull()
-    expect(start.message.usage.output_tokens).toBe(0)
+    expect(start.message.usage).toMatchObject({
+      cache_read_input_tokens: 2,
+      output_tokens: 0,
+    })
     const delta = JSON.parse(frames[4]!.data) as {
       delta: { stop_reason: string }
       usage: { output_tokens: number }

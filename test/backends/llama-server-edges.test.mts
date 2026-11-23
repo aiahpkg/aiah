@@ -46,7 +46,7 @@ test('streaming rejects an HTTP success without a response body', async () => {
   await expect(streamChat(config, {}, []).next()).rejects.toBeInstanceOf(Error)
 })
 
-test.each(['', 'data: [DONE]', 'data: {"choices":[]}'])(
+test.each(['data: [DONE]', 'data: {"choices":[{"finish_reason":"stop"}]}'])(
   'streaming accepts a terminal tail without a text delta: %s',
   tail => {
     return (async () => {
@@ -59,6 +59,18 @@ test.each(['', 'data: [DONE]', 'data: {"choices":[]}'])(
       expect(chunks).toEqual([])
       expect(response.body?.locked).toBe(false)
     })()
+  },
+)
+
+test.each(['', 'data: {"choices":[]}'])(
+  'streaming rejects EOF without a terminal marker: %s',
+  async tail => {
+    const response = new Response(tail)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response))
+    await expect(streamChat(config, {}, []).next()).rejects.toThrow(
+      'ended before a finish_reason or [DONE] marker',
+    )
+    expect(response.body?.locked).toBe(false)
   },
 )
 

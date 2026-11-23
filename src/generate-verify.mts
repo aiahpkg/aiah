@@ -9,6 +9,12 @@
 
 import type { TaskResult } from './types.mts'
 
+export interface GenerateVerifiedAttempt<T> {
+  attempt: number
+  result: TaskResult<T>
+  verified: boolean
+}
+
 /**
  * Run `run` up to `attempts` times and return the first result that is `ok`,
  * carries `data`, and passes `verify`. Rejected candidates never become a
@@ -18,6 +24,7 @@ export async function generateVerified<T>(
   run: () => Promise<TaskResult<T>>,
   verify: (data: T) => boolean,
   attempts: number,
+  onAttempt?: ((attempt: GenerateVerifiedAttempt<T>) => void) | undefined,
 ): Promise<TaskResult<T>> {
   let last: TaskResult<T> = {
     error: 'model produced no result',
@@ -30,8 +37,11 @@ export async function generateVerified<T>(
     // oxlint-disable-next-line no-await-in-loop -- sequential attempts
     const result = await run()
     last = result
+    let verified = false
     if (result.ok && result.data !== undefined) {
-      if (verify(result.data)) {
+      verified = verify(result.data)
+      if (verified) {
+        onAttempt?.({ attempt: attempt + 1, result, verified })
         return result
       }
       last = {
@@ -48,6 +58,7 @@ export async function generateVerified<T>(
         raw: result.raw,
       }
     }
+    onAttempt?.({ attempt: attempt + 1, result, verified })
   }
   return last
 }

@@ -171,10 +171,24 @@ it('closes the backend after model setup fails', async () => {
   expect(boundary.run).not.toHaveBeenCalled()
 })
 
-it('destroys the model and closes the backend after scenario failure', async () => {
+it('reports a thrown scenario, continues, and releases the backend', async () => {
   const failure = new Error('fixture evaluation failed')
   boundary.run.mockRejectedValueOnce(failure)
-  await expect(main([])).rejects.toBe(failure)
+  await main(['--json'])
+  const report = JSON.parse(boundary.log.mock.calls[0]![0] as string)
+  expect(report).toMatchObject({
+    passed: 1,
+    total: 2,
+    results: [
+      {
+        name: 'example-first',
+        ok: false,
+        assertion: expect.stringContaining(failure.message),
+      },
+      { name: 'example-second', ok: true },
+    ],
+  })
+  expect(process.exitCode).toBe(1)
   expect(models[0]!.destroy).toHaveBeenCalledOnce()
   expect(backends[0]!.close).toHaveBeenCalledOnce()
 })

@@ -1,16 +1,20 @@
+import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  handleMessages,
   parseMessagesRequest,
   readBody,
   ShimRequestError,
   startShimServer,
 } from '../../src/shim/server.mts'
+import { LlamaCompletionError } from '../../src/backends/llama-server.mts'
 import { createScriptedBackend } from './_shared/scripted-backend.mts'
 import type { ShimServerHandle } from '../../src/shim/server.mts'
 import type { IncomingMessage } from 'node:http'
+import type { ServerResponse } from 'node:http'
 import type { AiahBackend } from '../../src/backends/types.mts'
 
 interface SseEvent {
@@ -83,9 +87,54 @@ describe('startShimServer', () => {
     })
   })
 
+  it.each([
+    'partial answer',
+    '{"tool_call":{"name":"get_time","input":{"zone":"UTC"}}}',
+  ])(
+    'returns truncated output as text with Anthropic max_tokens: %s',
+    async partial => {
+      const backend: AiahBackend = {
+        ...createScriptedBackend([]),
+        async languageModel() {
+          return {
+            availability: async () => 'available',
+            create: async () => ({
+              prompt: async () => {
+                throw new LlamaCompletionError('length', partial)
+              },
+            }),
+          }
+        },
+      }
+      handle = await startShimServer({ backend })
+      // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+      const response = await fetch(`${handle.url}/v1/messages`, {
+        body: JSON.stringify({
+          messages: [{ content: 'answer', role: 'user' }],
+          model: 'm',
+          tools: [{ name: 'get_time', input_schema: { type: 'object' } }],
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+      })
+      expect(response.status).toBe(200)
+      await expect(response.json()).resolves.toMatchObject({
+        content: [{ text: partial, type: 'text' }],
+        stop_reason: 'max_tokens',
+        stop_sequence: null,
+      })
+    },
+  )
+
   it('drives a full streaming tool_use round-trip', async () => {
     const backend = createScriptedBackend([
-      '{"tool_call": {"name": "get_time", "input": {"zone": "UTC"}}}',
+      [
+        '  `',
+        '``json\r\n',
+        '{"tool_call": {"name": "get_time", ',
+        '"input": {"zone": "UTC"}}}\n',
+        '```',
+      ],
       'The time is 12:00 UTC.',
     ])
     handle = await startShimServer({ backend })
@@ -130,6 +179,9 @@ describe('startShimServer', () => {
     }
     expect(blockStart.content_block.type).toBe('tool_use')
     expect(blockStart.content_block.name).toBe('get_time')
+    expect(events[2]!.data).toMatchObject({
+      delta: { partial_json: '{"zone":"UTC"}', type: 'input_json_delta' },
+    })
     const toolUseId = blockStart.content_block.id
     expect(toolUseId).toMatch(/^toolu_/)
     const messageDelta = events[4]!.data as {
@@ -247,6 +299,628 @@ describe('startShimServer', () => {
     expect(health.status).toBe(200)
   })
 
+  it('keeps liveness healthy while readiness reports a lost backend', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: false, reason: 'llama-server is restarting' }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({ prompt: async () => 'ok' }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const live = await fetch(`${handle.url}/health`)
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const ready = await fetch(`${handle.url}/ready`)
+    expect(live.status).toBe(200)
+    expect(ready.status).toBe(503)
+    await expect(ready.json()).resolves.toMatchObject({
+      reason: 'llama-server is restarting',
+      status: 'not_ready',
+    })
+  })
+
+  it('reports ready when the selected backend probe succeeds', async () => {
+    handle = await startShimServer({ backend: createScriptedBackend([]) })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const ready = await fetch(`${handle.url}/v1/ready`)
+    expect(ready.status).toBe(200)
+    await expect(ready.json()).resolves.toEqual({ status: 'ready' })
+  })
+
+  it('completes Anthropic SSE writes after the response drains', async () => {
+    const backend = createScriptedBackend(['x'.repeat(40_000)])
+    const state = {
+      factory: await backend.languageModel(),
+      log: () => undefined,
+      modelId: backend.name,
+      readiness: async () => ({ available: true }),
+    }
+    const response = new EventEmitter() as EventEmitter & {
+      destroyed: boolean
+      headersSent: boolean
+      writableEnded: boolean
+      writeHead: (status: number, headers: object) => void
+      write: (chunk: string) => boolean
+      end: () => void
+    }
+    response.destroyed = false
+    response.headersSent = false
+    response.writableEnded = false
+    response.writeHead = () => {
+      response.headersSent = true
+    }
+    response.write = () => {
+      setImmediate(() => response.emit('drain'))
+      return false
+    }
+    response.end = () => {
+      response.writableEnded = true
+    }
+    await handleMessages(
+      state,
+      JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      response as unknown as ServerResponse,
+    )
+    expect(response.writableEnded).toBe(true)
+  })
+
+  it('bounds readiness probes that do not settle', async () => {
+    const backend: AiahBackend = {
+      availability: async () => await new Promise<never>(() => undefined),
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({ prompt: async () => 'ok' }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend, readinessTimeoutMs: 10 })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const ready = await fetch(`${handle.url}/ready`)
+    expect(ready.status).toBe(503)
+    await expect(ready.json()).resolves.toMatchObject({ status: 'not_ready' })
+  })
+
+  it('cancels an Anthropic request while waiting for the first model output', async () => {
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    const destroy = vi.fn()
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            destroy,
+            prompt: async (_messages, options) => {
+              started.resolve(options?.abortSignal)
+              return await new Promise<string>(() => undefined)
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    const controller = new AbortController()
+    const pending = fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      signal: controller.signal,
+    })
+    const backendSignal = await started.promise
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => {
+      expect(backendSignal?.aborted).toBe(true)
+      expect(destroy).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('releases an uncooperative Anthropic stream after client disconnect', async () => {
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    const destroy = vi.fn()
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            destroy,
+            prompt: async () => 'unused',
+            async *promptStreaming(_messages, options) {
+              started.resolve(options?.abortSignal)
+              await new Promise<void>(() => undefined)
+              yield 'late output'
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    const controller = new AbortController()
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      signal: controller.signal,
+    })
+    const reading = response.text()
+    const backendSignal = await started.promise
+    controller.abort()
+    await expect(reading).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => {
+      expect(backendSignal?.aborted).toBe(true)
+      expect(destroy).toHaveBeenCalledOnce()
+    })
+  })
+
+  it.each([
+    { mode: 'without tools', tools: [] },
+    { mode: 'with tools', tools: [{ name: 'get_time' }] },
+  ])(
+    'forwards Anthropic text before generation completes $mode',
+    async ({ tools }) => {
+      const release = Promise.withResolvers<void>()
+      const backend: AiahBackend = {
+        async availability() {
+          return { available: true }
+        },
+        async languageModel() {
+          return {
+            availability: async () => 'available',
+            create: async () => ({
+              prompt: async () => 'unused',
+              async *promptStreaming() {
+                yield 'early text'
+                await release.promise
+                yield ' and final text'
+              },
+            }),
+          }
+        },
+        name: 'simulator',
+      }
+      handle = await startShimServer({ backend })
+      // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+      const response = await fetch(`${handle.url}/v1/messages`, {
+        body: JSON.stringify({
+          messages: [{ content: 'hi', role: 'user' }],
+          model: 'm',
+          stream: true,
+          tools,
+        }),
+        headers: { 'content-type': 'application/json' },
+        method: 'POST',
+        signal: AbortSignal.timeout(5000),
+      })
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toBe('text/event-stream')
+      const reader = response.body!.getReader()
+      const decoder = new TextDecoder()
+      let received = ''
+      while (!received.includes('early text')) {
+        const result = await reader.read()
+        expect(result.done).toBe(false)
+        received += decoder.decode(result.value, { stream: true })
+      }
+      expect(received).toContain('event: content_block_delta')
+      release.resolve()
+      while (true) {
+        const result = await reader.read()
+        if (result.done) {
+          break
+        }
+        received += decoder.decode(result.value, { stream: true })
+      }
+      expect(received).toContain('final text')
+      expect(received).toContain('event: message_stop')
+    },
+  )
+
+  it.each([
+    {
+      output: '{"tool_call":{"name":"unknown","input":{}}}',
+      reason: 'end_turn',
+    },
+    {
+      output: '{"tool_call":{"name":"get_time","input":{}}',
+      reason: 'max_tokens',
+    },
+  ])(
+    'returns a rejected tool candidate as text with $reason',
+    async ({ output, reason }) => {
+      const backend: AiahBackend = {
+        ...createScriptedBackend([]),
+        async languageModel() {
+          return {
+            availability: async () => 'available',
+            create: async () => ({
+              prompt: async () => 'unused',
+              async *promptStreaming() {
+                yield output
+                if (reason === 'max_tokens') {
+                  throw new LlamaCompletionError('length', '')
+                }
+              },
+            }),
+          }
+        },
+      }
+      handle = await startShimServer({ backend })
+      // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+      const response = await fetch(`${handle.url}/v1/messages`, {
+        body: JSON.stringify({
+          messages: [{ content: 'hi', role: 'user' }],
+          model: 'm',
+          stream: true,
+          tools: [{ name: 'get_time' }],
+        }),
+        method: 'POST',
+      })
+      const events = parseSse(await response.text())
+      expect(events.map(frame => frame.event)).toEqual([
+        'message_start',
+        'content_block_start',
+        'content_block_delta',
+        'content_block_stop',
+        'message_delta',
+        'message_stop',
+      ])
+      expect(events[1]!.data).toMatchObject({ content_block: { type: 'text' } })
+      expect(events[2]!.data).toMatchObject({
+        delta: { text: output, type: 'text_delta' },
+      })
+      expect(events[4]!.data).toMatchObject({ delta: { stop_reason: reason } })
+    },
+  )
+
+  it('stops Anthropic text generation at a stop sequence', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            prompt: async () => 'unused',
+            async *promptStreaming() {
+              yield 'visible<END>hidden'
+              yield ' later'
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stop_sequences: ['<END>'],
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain('visible')
+    expect(events).not.toContain('hidden')
+    expect(events).toContain('"stop_reason":"stop_sequence"')
+    expect(events).toContain('event: message_stop')
+  })
+
+  it('emits an Anthropic stream error when generation fails after text starts', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            prompt: async () => 'unused',
+            async *promptStreaming() {
+              yield 'partial'
+              throw new Error('engine failed mid-stream')
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain('partial')
+    expect(events).toContain('event: error')
+    expect(events).toContain('engine failed mid-stream')
+    expect(events).not.toContain('event: message_stop')
+  })
+
+  it('finishes a token-limited Anthropic text stream with max_tokens', async () => {
+    const backend: AiahBackend = {
+      ...createScriptedBackend([]),
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            prompt: async () => 'unused',
+            async *promptStreaming() {
+              yield 'partial '
+              throw new LlamaCompletionError('length', 'tail')
+            },
+          }),
+        }
+      },
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'answer', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain('"text":"partial "')
+    expect(events).toContain('"text":"tail"')
+    expect(events).toContain('"stop_reason":"max_tokens"')
+    expect(events).toContain('event: message_stop')
+    expect(events).not.toContain('event: error')
+  })
+
+  it('uses the prompt fallback for Anthropic streaming when a backend has no stream API', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            prompt: async () => 'complete fallback reply',
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain('complete fallback reply')
+    expect(events).toContain('event: message_stop')
+  })
+
+  it('stops waiting for a non-streaming prompt when an Anthropic stream disconnects', async () => {
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    const destroy = vi.fn()
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            destroy,
+            prompt: async (_messages, options) => {
+              started.resolve(options?.abortSignal)
+              return await new Promise<string>(() => undefined)
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    const controller = new AbortController()
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      signal: controller.signal,
+    })
+    const reading = response.text()
+    const backendSignal = await started.promise
+    controller.abort()
+    await expect(reading).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => {
+      expect(backendSignal?.aborted).toBe(true)
+      expect(destroy).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('flushes a withheld stop-sequence prefix after fallback completion', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({ prompt: async () => 'answer<EN' }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stop_sequences: ['<END>'],
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain('answer')
+    expect(events).toContain('<EN')
+    expect(events).toContain('event: message_stop')
+  })
+
+  it('returns a regular API error if Anthropic stream session creation fails', async () => {
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => {
+            throw new Error('session could not start')
+          },
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    expect(response.status).toBe(500)
+    await expect(response.json()).resolves.toMatchObject({
+      error: { message: 'session could not start', type: 'api_error' },
+    })
+  })
+
+  it('stops waiting for a non-streaming backend when an Anthropic client disconnects', async () => {
+    const started = Promise.withResolvers<AbortSignal | undefined>()
+    const destroy = vi.fn()
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            destroy,
+            prompt: async (_messages, options) => {
+              started.resolve(options?.abortSignal)
+              return await new Promise<string>(() => undefined)
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    const controller = new AbortController()
+    const pending = fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      signal: controller.signal,
+    })
+    const backendSignal = await started.promise
+    controller.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    await vi.waitFor(() => {
+      expect(backendSignal?.aborted).toBe(true)
+      expect(destroy).toHaveBeenCalledOnce()
+    })
+  })
+
+  it('drains large Anthropic SSE writes under backpressure', async () => {
+    const largeReply = 'x'.repeat(40_000)
+    const backend: AiahBackend = {
+      async availability() {
+        return { available: true }
+      },
+      async languageModel() {
+        return {
+          availability: async () => 'available',
+          create: async () => ({
+            prompt: async () => 'unused',
+            async *promptStreaming() {
+              yield largeReply
+            },
+          }),
+        }
+      },
+      name: 'simulator',
+    }
+    handle = await startShimServer({ backend })
+    // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+    const response = await fetch(`${handle.url}/v1/messages`, {
+      body: JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'm',
+        stream: true,
+      }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+    })
+    const events = await response.text()
+    expect(events).toContain(largeReply)
+    expect(events).toContain('event: message_stop')
+  })
+
   it('404s a non-POST route that is not /health', async () => {
     handle = await startShimServer({ backend: createScriptedBackend([]) })
     // Exercising the shim's bare HTTP route table; the assertion is on the
@@ -341,16 +1015,21 @@ describe('parseMessagesRequest', () => {
 
 describe('readBody', () => {
   it('concatenates request chunks into a string', async () => {
-    const request = Readable.from([
-      Buffer.from('{"a":'),
-      Buffer.from('1}'),
-    ]) as unknown as IncomingMessage
-    expect(await readBody(request)).toBe('{"a":1}')
+    const request = Readable.from([Buffer.from('{"a":'), Buffer.from('1}')])
+    const incoming = Object.assign(request, {
+      headers: {},
+    }) as unknown as IncomingMessage
+    expect(await readBody(incoming)).toBe('{"a":1}')
   })
 
   it('rejects a body that exceeds the size limit', async () => {
     const oversized = Buffer.alloc(33 * 1024 * 1024)
-    const request = Readable.from([oversized]) as unknown as IncomingMessage
-    await expect(readBody(request)).rejects.toBeInstanceOf(ShimRequestError)
+    const request = Readable.from([oversized])
+    const incoming = Object.assign(request, {
+      headers: {},
+    }) as unknown as IncomingMessage
+    await expect(readBody(incoming)).rejects.toBeInstanceOf(ShimRequestError)
+    expect(request.destroyed).toBe(false)
+    request.destroy()
   })
 })

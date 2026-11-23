@@ -68,6 +68,16 @@ export function formatReport(report: EvalReport): string {
       result.durationMs === undefined ? '' : ` (${result.durationMs}ms)`
     lines.push(`${icon} ${result.name}${timing}`)
     lines.push(`  assertion: ${result.assertion}`)
+    if (result.verification !== undefined) {
+      const first = result.verification.firstAttemptPassed ? 'pass' : 'fail'
+      const accepted =
+        result.verification.passedOnAttempt === undefined
+          ? 'none'
+          : String(result.verification.passedOnAttempt)
+      lines.push(
+        `  verification: first attempt ${first}; ${result.verification.attempts} attempt(s); accepted on ${accepted}`,
+      )
+    }
     lines.push(`  raw: ${truncate(result.raw, 200)}`)
     lines.push('')
   }
@@ -80,14 +90,7 @@ export async function runEval(options: EvalRunOptions): Promise<EvalReport> {
   const scenarios = opts.scenarios ?? allScenarios
   const results: ScenarioResult[] = []
   for (const scenario of scenarios) {
-    const startedAt = performance.now()
-    const model =
-      opts.modelForScenario === undefined
-        ? opts.model
-        : await opts.modelForScenario(scenario)
-    const partial = await scenario.run(model)
-    const durationMs = Math.round(performance.now() - startedAt)
-    results.push({ ...partial, durationMs, name: scenario.name })
+    results.push(await runScenario(scenario, opts))
   }
   const passed = results.reduce((acc, r) => acc + (r.ok ? 1 : 0), 0)
   const observations: IntentObservation[] = []
@@ -133,6 +136,51 @@ export async function runEval(options: EvalRunOptions): Promise<EvalReport> {
     score: results.length > 0 ? passed / results.length : 0,
     total: results.length,
   }
+}
+
+async function runScenario(
+  scenario: Scenario,
+  opts: EvalRunOptions,
+): Promise<ScenarioResult> {
+  const startedAt = performance.now()
+  let partial: ScenarioResult
+  try {
+    const model =
+      opts.modelForScenario === undefined
+        ? opts.model
+        : await opts.modelForScenario(scenario)
+    partial = await scenario.run(model)
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error
+    }
+    const detail = errorMessage(error)
+    partial = {
+      assertion: `scenario threw: ${detail}`,
+      name: scenario.name,
+      ok: false,
+      raw: error instanceof Error ? (error.stack ?? detail) : detail,
+      score: 0,
+    }
+  }
+  const durationMs = Math.round(performance.now() - startedAt)
+  return { ...partial, durationMs, name: scenario.name }
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    error.name === 'AbortError'
+  )
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return `${error.name}: ${error.message}`
+  }
+  return String(error)
 }
 
 export function truncate(value: string, max: number): string {

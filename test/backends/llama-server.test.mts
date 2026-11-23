@@ -10,6 +10,7 @@ import {
   normalizeUrl,
   AIAH_LLAMA_MODEL_ENV_VAR,
   AIAH_LLAMA_URL_ENV_VAR,
+  parseSseEvent,
   parseSseLine,
   streamChat,
 } from '../../src/backends/llama-server.mts'
@@ -27,17 +28,22 @@ interface CapturedRequest {
 interface MockServerHandle {
   captured: CapturedRequest[]
   close(): Promise<void>
+  streamClosed: Promise<void>
   url: string
 }
 
 interface MockServerOptions {
   chatBody?: string | undefined
   chatContent?: string | undefined
+  chatFinishReason?: string | null | undefined
   chatStatus?: number | undefined
   hang?: boolean | undefined
   healthStatus?: number | undefined
   sseDeltas?: string[] | undefined
   sseTrailing?: string | undefined
+  ssePremature?: string | undefined
+  sseRaw?: string | undefined
+  sseHold?: boolean | undefined
 }
 
 const summarySchema: SchemaLike<{ summary: string }> = {
@@ -55,6 +61,7 @@ async function startMockServer(
 ): Promise<MockServerHandle> {
   const opts = { __proto__: null, ...options } as MockServerOptions
   const captured: CapturedRequest[] = []
+  const streamClosed = Promise.withResolvers<void>()
   const server: Server = createServer((request, response) => {
     const chunks: Buffer[] = []
     request.on('data', chunk => chunks.push(chunk as Buffer))
@@ -85,12 +92,33 @@ async function startMockServer(
         response.end()
         return
       }
+      if (opts.sseRaw !== undefined) {
+        response.setHeader('content-type', 'text/event-stream')
+        response.end(opts.sseRaw)
+        return
+      }
+      if (opts.sseHold === true) {
+        response.setHeader('content-type', 'text/event-stream')
+        response.write(
+          `data: ${JSON.stringify({ choices: [{ delta: { content: 'partial' } }] })}\n\n`,
+        )
+        response.once('close', () => streamClosed.resolve())
+        return
+      }
+      if (opts.ssePremature !== undefined) {
+        response.setHeader('content-type', 'text/event-stream')
+        const chunk = { choices: [{ delta: { content: opts.ssePremature } }] }
+        response.end(`data: ${JSON.stringify(chunk)}\n\n`)
+        return
+      }
       if (opts.sseTrailing !== undefined) {
         // End the stream on a final line with no trailing newline and no
         // [DONE], so the reader must flush the buffered tail after the loop.
         response.setHeader('content-type', 'text/event-stream')
         const chunk = {
-          choices: [{ delta: { content: opts.sseTrailing } }],
+          choices: [
+            { delta: { content: opts.sseTrailing }, finish_reason: 'stop' },
+          ],
         }
         response.end(`data: ${JSON.stringify(chunk)}`)
         return
@@ -103,7 +131,12 @@ async function startMockServer(
       response.end(
         JSON.stringify({
           choices: [
-            { message: { content: opts.chatContent ?? '', role: 'assistant' } },
+            {
+              message: { content: opts.chatContent ?? '', role: 'assistant' },
+              ...(opts.chatFinishReason === undefined
+                ? {}
+                : { finish_reason: opts.chatFinishReason }),
+            },
           ],
         }),
       )
@@ -123,6 +156,7 @@ async function startMockServer(
         server.close(() => resolve())
       })
     },
+    streamClosed: streamClosed.promise,
     url: `http://127.0.0.1:${port}`,
   }
 }
@@ -157,6 +191,33 @@ describe('llama-server backend', () => {
         json_schema: { name: 'response', strict: true, schema },
       },
     })
+  })
+
+  it('exposes native chat completion over the already validated loopback URL', async () => {
+    handle = await startMockServer()
+    const backend = createLlamaServerBackend({ url: handle.url })
+    const request = {
+      messages: [{ content: 'use a tool', role: 'user' }],
+      model: 'gemma-local',
+      stream: false,
+      tools: [
+        {
+          function: {
+            name: 'read',
+            parameters: {
+              properties: { path: { type: 'string' } },
+              type: 'object',
+            },
+          },
+          type: 'function',
+        },
+      ],
+    }
+    const response = await backend.nativeChatCompletion?.(
+      JSON.stringify(request),
+    )
+    expect(response?.ok).toBe(true)
+    expect(handle.captured.at(-1)?.body).toEqual(request)
   })
 
   it('defaults to the llama-server bind address', () => {
@@ -336,6 +397,73 @@ describe('llama-server backend', () => {
     expect(result.raw).toBe('tail-delta')
   })
 
+  it('rejects a connection that ends before a completion marker', async () => {
+    handle = await startMockServer({ ssePremature: 'partial output' })
+    const factory = await createLlamaServerBackend({
+      url: handle.url,
+    }).languageModel()
+    const session = await factory.create()
+    await expect(
+      (async () => {
+        let text = ''
+        for await (const chunk of session.promptStreaming([
+          { content: 'hello', role: 'user' },
+        ])) {
+          text += chunk
+        }
+        return text
+      })(),
+    ).rejects.toThrow(/ended before a finish_reason or \[DONE\]/)
+  })
+
+  it('surfaces upstream SSE error events', async () => {
+    handle = await startMockServer({
+      sseRaw: 'data: {"error":{"message":"backend restarted"}}\n\n',
+    })
+    const factory = await createLlamaServerBackend({
+      url: handle.url,
+    }).languageModel()
+    const session = await factory.create()
+    const stream = session.promptStreaming([{ content: 'hello', role: 'user' }])
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(
+      /backend restarted/,
+    )
+  })
+
+  it('fails on corrupt completion data even when a DONE marker follows', async () => {
+    handle = await startMockServer({
+      sseRaw:
+        'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {broken\n\ndata: [DONE]\n\n',
+    })
+    const factory = await createLlamaServerBackend({
+      url: handle.url,
+    }).languageModel()
+    const session = await factory.create()
+    const stream = session.promptStreaming([{ content: 'hello', role: 'user' }])
+    const chunks = stream[Symbol.asyncIterator]()
+    await expect(chunks.next()).resolves.toEqual({
+      done: false,
+      value: 'partial',
+    })
+    await expect(chunks.next()).rejects.toThrow('malformed SSE JSON')
+  })
+
+  it('cancels the upstream response when a consumer stops reading early', async () => {
+    handle = await startMockServer({ sseHold: true })
+    const factory = await createLlamaServerBackend({
+      url: handle.url,
+    }).languageModel()
+    const session = await factory.create()
+    const stream = session.promptStreaming([{ content: 'hello', role: 'user' }])
+    const iterator = stream[Symbol.asyncIterator]()
+    await expect(iterator.next()).resolves.toEqual({
+      done: false,
+      value: 'partial',
+    })
+    await iterator.return?.()
+    await handle.streamClosed
+  })
+
   it('throws with status and body detail on a non-2xx completion', async () => {
     handle = await startMockServer({
       chatBody: '{"error":{"message":"model is loading"}}',
@@ -357,6 +485,46 @@ describe('llama-server backend', () => {
     await expect(
       session.prompt([{ content: 'hello', role: 'user' }]),
     ).rejects.toThrow(/OpenAI-compatible/)
+  })
+
+  it('rejects explicit non-stop finish reasons without returning partial content', async () => {
+    for (const finishReason of ['length', 'content_filter']) {
+      handle = await startMockServer({
+        chatContent: 'partial content',
+        chatFinishReason: finishReason,
+      })
+      const factory = await createLlamaServerBackend({
+        url: handle.url,
+      }).languageModel()
+      const session = await factory.create()
+      await expect(
+        session.prompt([{ content: 'hello', role: 'user' }]),
+      ).rejects.toMatchObject({
+        finishReason,
+        name: 'LlamaCompletionError',
+        partialContent: 'partial content',
+      })
+      await handle.close()
+      handle = undefined
+    }
+  })
+
+  it('keeps omitted finish_reason compatible and accepts stop', async () => {
+    for (const chatFinishReason of [undefined, 'stop']) {
+      handle = await startMockServer({
+        chatContent: 'complete answer',
+        ...(chatFinishReason === undefined ? {} : { chatFinishReason }),
+      })
+      const factory = await createLlamaServerBackend({
+        url: handle.url,
+      }).languageModel()
+      const session = await factory.create()
+      await expect(
+        session.prompt([{ content: 'hello', role: 'user' }]),
+      ).resolves.toBe('complete answer')
+      await handle.close()
+      handle = undefined
+    }
   })
 
   it('times out a hung completion with the configured budget', async () => {
@@ -472,8 +640,22 @@ describe('parseSseLine', () => {
     ).toEqual({ delta: 'hi', done: false })
   })
 
-  it('returns undefined for unparseable data payloads', () => {
-    expect(parseSseLine('data: {not json')).toBeUndefined()
+  it('ignores empty data events and fails on malformed completion data', () => {
+    expect(parseSseLine('data: ')).toBeUndefined()
+    expect(() => parseSseLine('data: {not json')).toThrow('malformed SSE JSON')
+  })
+
+  it('joins data fields within one SSE event and ignores comments', () => {
+    expect(parseSseEvent(': heartbeat')).toBeUndefined()
+    expect(
+      parseSseEvent(
+        'data: {"choices": [\r\ndata: {"delta":{"content":"hi"}}]}',
+      ),
+    ).toEqual({
+      delta: 'hi',
+      done: false,
+    })
+    expect(() => parseSseEvent('data: null')).toThrow('invalid SSE payload')
   })
 
   it('yields an undefined delta when content is absent', () => {
@@ -481,6 +663,50 @@ describe('parseSseLine', () => {
       delta: undefined,
       done: false,
     })
+  })
+
+  it('treats a finish_reason as terminal', () => {
+    expect(
+      parseSseLine('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}'),
+    ).toEqual({ delta: undefined, done: true })
+  })
+
+  it.each(['length', 'content_filter', 'tool_calls'])(
+    'rejects non-success finish_reason %s',
+    finishReason => {
+      expect(() =>
+        parseSseLine(
+          `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: finishReason }] })}`,
+        ),
+      ).toThrow(/finish_reason/)
+    },
+  )
+
+  it('retains text carried on the token-limit frame', () => {
+    expect(() =>
+      parseSseLine(
+        'data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"length"}]}',
+      ),
+    ).toThrow(
+      expect.objectContaining({
+        finishReason: 'length',
+        partialContent: 'tail',
+      }),
+    )
+  })
+
+  it('throws a useful error for upstream SSE error envelopes', () => {
+    expect(() =>
+      parseSseLine('data: {"error":{"message":"backend restarted"}}'),
+    ).toThrow(/backend restarted/)
+  })
+
+  it('ignores a null error field in an otherwise valid chunk', () => {
+    expect(
+      parseSseLine(
+        'data: {"error":null,"choices":[{"delta":{"content":"ok"}}]}',
+      ),
+    ).toEqual({ delta: 'ok', done: false })
   })
 })
 

@@ -71,7 +71,9 @@ On Linux x64, check out Aiah. For a private package, grant `packages: read` and 
     serve: 'true'
 ```
 
-The action pulls the server image while checking local disk for the verified GGUF. On a fresh runner it downloads three HTTP ranges concurrently into their final offsets. Each worker verifies its byte count and pinned SHA-256 while writing. The action publishes the file once all three pass. Existing local and restored files use the whole-file SHA-256. Use `cache: 'true'` to opt into remote Actions cache.
+The action checks local disk for the verified GGUF while preparing the server image. On a fresh runner it downloads the model in pinned 32 MiB ranges, with up to 16 requests active at once. Each range is checked against its expected `Content-Range`, byte count, and SHA-256 before the complete model is published. Existing local and restored files use the whole-file SHA-256. Use `cache: 'true'` to opt into remote Actions cache.
+
+Transient HTTP, connection, and truncated-response failures retry up to three attempts. The downloader honors a bounded `Retry-After` value when supplied; otherwise it uses short exponential backoff with jitter. Invalid ranges, digest mismatches, and local file errors stop the download without retrying. Network operations use a 20-second timeout. On failure, queued work is canceled, active workers are drained before returning, and the model-preparation subprocess group is terminated and reaped. A worker already blocked on network I/O can take up to one request timeout to drain.
 
 With `serve: 'true'`, the action starts one container, mounts the verified model read-only, and waits for readiness. Pass `${{ steps.gemma.outputs.endpoint }}` as the OpenAI-compatible base URL to subsequent steps. Multiple requests share the loaded model. The action removes the container at job teardown. For file-only preparation omit `serve` and use `${{ steps.gemma.outputs.model }}`.
 

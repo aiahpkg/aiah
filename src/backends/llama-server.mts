@@ -59,13 +59,20 @@ export interface LlamaServerBackendOptions {
 
 export interface ChatCompletionChunk {
   choices?:
-    | Array<{ delta?: { content?: unknown | undefined } | undefined }>
+    | Array<{
+        delta?: { content?: unknown | undefined } | undefined
+        finish_reason?: string | null | undefined
+      }>
     | undefined
+  error?: { message?: unknown | undefined } | string | null | undefined
 }
 
 export interface ChatCompletionResponse {
   choices?:
-    | Array<{ message?: { content?: unknown | undefined } | undefined }>
+    | Array<{
+        finish_reason?: string | null | undefined
+        message?: { content?: unknown | undefined } | undefined
+      }>
     | undefined
 }
 
@@ -78,6 +85,22 @@ export interface LlamaConfig {
 export interface SseEvent {
   delta: string | undefined
   done: boolean
+  error?: string | undefined
+}
+
+export class LlamaCompletionError extends Error {
+  readonly finishReason: string
+  readonly partialContent: string
+
+  constructor(finishReason: string, partialContent = '') {
+    super(
+      `llama-server stream completed with finish_reason "${finishReason}"; ` +
+        'Aiah requires a complete, unfiltered response.',
+    )
+    this.name = 'LlamaCompletionError'
+    this.finishReason = finishReason
+    this.partialContent = partialContent
+  }
 }
 
 /**
@@ -238,6 +261,12 @@ export function createLlamaServerBackend(
         },
       }
     },
+    async nativeChatCompletion(
+      body: string,
+      requestOptions?: { abortSignal?: AbortSignal | undefined } | undefined,
+    ): Promise<Response> {
+      return await postChat(config, body, requestOptions)
+    },
     name: 'llama-server',
   }
 }
@@ -271,7 +300,18 @@ export function createLlamaSession(
         },
       )
       const payload = (await response.json()) as ChatCompletionResponse
-      const content = payload.choices?.[0]?.message?.content
+      const choice = payload.choices?.[0]
+      if (
+        typeof choice?.finish_reason === 'string' &&
+        choice.finish_reason !== 'stop'
+      ) {
+        const content = choice.message?.content
+        throw new LlamaCompletionError(
+          choice.finish_reason,
+          typeof content === 'string' ? content : '',
+        )
+      }
+      const content = choice?.message?.content
       if (typeof content !== 'string') {
         throw new Error(
           `llama-server at ${config.url} returned no ` +
@@ -324,19 +364,61 @@ export function parseSseLine(line: string): SseEvent | undefined {
     return undefined
   }
   const payload = trimmed.slice(5).trim()
+  if (payload === '') {
+    return undefined
+  }
   if (payload === '[DONE]') {
     return { delta: undefined, done: true }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(payload)
-  } catch {
-    return undefined
+  } catch (error) {
+    throw new Error('llama-server stream returned malformed SSE JSON.', {
+      cause: error,
+    })
   }
-  const content = (parsed as ChatCompletionChunk).choices?.[0]?.delta?.content
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('llama-server stream returned an invalid SSE payload.')
+  }
+  return parseSsePayload(parsed)
+}
+
+export function parseSseEvent(event: string): SseEvent | undefined {
+  // SSE joins multiple data fields with newlines before dispatching an event.
+  const data = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
+  const payload = data.map(line => line.slice(5).replace(/^ /, '')).join('\n')
+  return parseSseLine(`data: ${payload}`)
+}
+
+function parseSsePayload(parsed: unknown): SseEvent {
+  const chunk = parsed as ChatCompletionChunk
+  if (chunk.error !== undefined && chunk.error !== null) {
+    const detail =
+      typeof chunk.error === 'string' ? chunk.error : chunk.error.message
+    throw new Error(
+      `llama-server stream returned an error: ${
+        typeof detail === 'string' ? detail : 'unspecified upstream error'
+      }`,
+    )
+  }
+  const choice = chunk.choices?.[0]
+  const content = choice?.delta?.content
+  if (
+    typeof choice?.finish_reason === 'string' &&
+    choice.finish_reason !== 'stop'
+  ) {
+    throw new LlamaCompletionError(
+      choice.finish_reason,
+      typeof content === 'string' ? content : '',
+    )
+  }
   return {
     delta: typeof content === 'string' ? content : undefined,
-    done: false,
+    // OpenAI-compatible servers may end on a finish_reason without sending
+    // the optional [DONE] sentinel. Treat the protocol's terminal choice as
+    // complete, while rejecting a connection that simply drops mid-response.
+    done: choice?.finish_reason === 'stop',
   }
 }
 
@@ -415,32 +497,41 @@ export async function* streamChat(
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let readerCompleted = false
   try {
     while (true) {
       const result = await reader.read()
       if (result.done) {
+        readerCompleted = true
         break
       }
       buffer += decoder.decode(result.value, { stream: true })
-      let newlineIndex = buffer.indexOf('\n')
-      while (newlineIndex !== -1) {
-        const line = buffer.slice(0, newlineIndex)
-        buffer = buffer.slice(newlineIndex + 1)
-        const event = parseSseLine(line)
-        if (event?.done) {
-          return
-        }
+      let separator = /\r?\n\r?\n/.exec(buffer)
+      while (separator !== null) {
+        const event = parseSseEvent(buffer.slice(0, separator.index))
+        buffer = buffer.slice(separator.index + separator[0].length)
         if (event?.delta !== undefined) {
           yield event.delta
         }
-        newlineIndex = buffer.indexOf('\n')
+        if (event?.done) {
+          return
+        }
+        separator = /\r?\n\r?\n/.exec(buffer)
       }
     }
-    const tail = parseSseLine(buffer)
-    if (tail !== undefined && !tail.done && tail.delta !== undefined) {
+    const tail = parseSseEvent(buffer + decoder.decode())
+    if (tail?.delta !== undefined) {
       yield tail.delta
     }
+    if (!tail?.done) {
+      throw new Error(
+        `llama-server stream from ${config.url} ended before a finish_reason or [DONE] marker.`,
+      )
+    }
   } finally {
+    if (!readerCompleted) {
+      void reader.cancel().catch(() => undefined)
+    }
     reader.releaseLock()
   }
 }

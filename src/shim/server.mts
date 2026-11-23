@@ -13,12 +13,16 @@
  */
 
 import { once } from 'node:events'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
 import { selectBackend } from '../backends/registry.mts'
+import { awaitCancellable } from '../cancellation.mts'
+import { readJsonResponse } from '../json-response.mts'
 import { createWithFallback } from '../session.mts'
+import { LlamaCompletionError } from '../backends/llama-server.mts'
 import {
   STREAM_ABORTED,
   awaitStreamValue,
@@ -27,6 +31,7 @@ import {
 } from '../stream.mts'
 import { destroySession } from '../model.mts'
 import { replyToMessage, toBackendMessages } from './anthropic.mts'
+import type { AnthropicMessageResult } from './anthropic.mts'
 import {
   buildChatCompletionChunks,
   chatChunkEnvelope,
@@ -38,14 +43,26 @@ import {
   toModelList,
 } from './openai.mts'
 import { estimateTokens, newId } from './protocol.mts'
-import { buildSseFrames } from './sse.mts'
+import {
+  anthropicMessageStartFrame,
+  anthropicTextDeltaFrame,
+  anthropicTextStartFrame,
+  buildSseFrames,
+  type SseFrame,
+} from './sse.mts'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import type { BackendName, AiahBackend } from '../backends/types.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { AnthropicMessagesRequest } from './anthropic.mts'
-import type { OpenAiChatCompletion, OpenAiChatRequest } from './openai.mts'
+import type {
+  OpenAiChatCompletion,
+  OpenAiChatRequest,
+  OpenAiToolChoice,
+} from './openai.mts'
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+export const AIAH_LLAMA_NATIVE_TOOLS_ENV_VAR = 'AIAH_LLAMA_NATIVE_TOOLS'
+export const AIAH_TOOL_TRACE_ENV_VAR = 'AIAH_TOOL_TRACE'
 
 const LOOPBACK_HOSTNAMES = new Set(['::1', '127.0.0.1', 'localhost'])
 
@@ -88,6 +105,10 @@ export interface ShimServerOptions {
    */
   log?: ((line: string) => void) | undefined
   /**
+   * Timeout for backend readiness probes.
+   */
+  readinessTimeoutMs?: number | undefined
+  /**
    * Bind port. 0 by default: the OS picks a free port.
    */
   port?: number | undefined
@@ -103,6 +124,12 @@ export interface ShimState {
    * model and ignores the field, and so does the shim.
    */
   modelId: string
+  nativeChatCompletion?: AiahBackend['nativeChatCompletion'] | undefined
+  nativeToolsEnabled?: boolean | undefined
+  toolTraceEnabled?: boolean | undefined
+  tracedToolCalls?: Set<string> | undefined
+  toolTraceSequence?: number | undefined
+  readiness: () => Promise<{ available: boolean; reason?: string | undefined }>
 }
 
 export interface ShimErrorReply {
@@ -140,26 +167,892 @@ export async function handleChatCompletions(
   body: string,
   response: ServerResponse,
 ): Promise<void> {
-  const parsed = parseChatCompletionsRequest(body, state.modelId)
+  const request = parseChatCompletionsRequest(body, state.modelId)
+  const useNativeTools = usesNativeChatTools(state, request)
+  const parsed =
+    request.tool_choice === 'none' && !useNativeTools
+      ? { ...request, tools: [] }
+      : request
+  if (state.toolTraceEnabled) {
+    logToolResults(state, parsed.messages)
+  }
   const messages = openAiToBackendMessages(parsed)
   const promptTokens = estimateTokens(joinContent(messages))
   state.log(
     `POST /v1/chat/completions model=${parsed.model} ` +
       `turns=${parsed.messages.length} tools=${parsed.tools?.length ?? 0} ` +
-      `stream=${parsed.stream === true} input~${promptTokens}tok`,
+      `stream=${parsed.stream === true} input~${promptTokens}tok` +
+      (useNativeTools ? ' transport=native' : ''),
   )
+  if (useNativeTools) {
+    // llama.cpp supports native function calling on its OpenAI-compatible
+    // endpoint; preserve tool schemas and tool_calls as wire data instead of
+    // flattening them into Aiah's text-only session protocol.
+    // @see https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md
+    await handleNativeChatCompletion(
+      state,
+      parsed,
+      JSON.stringify(parsed),
+      response,
+    )
+    return
+  }
   if (parsed.stream === true) {
     await streamChatResponse(state, parsed, messages, promptTokens, response)
     return
   }
-  const raw = await promptOnce(state, messages)
-  const completion = replyToChatCompletion(raw, parsed, {
-    createdAt: nowSeconds(),
-    fingerprint: `aiah-${state.modelId}`,
-    promptTokens,
-  })
+  const { raw, truncated } = await promptOnceWithLimit(
+    state,
+    messages,
+    response,
+  )
+  const completion = replyToChatCompletion(
+    raw,
+    truncated ? { ...parsed, tools: [] } : parsed,
+    {
+      createdAt: nowSeconds(),
+      fingerprint: `aiah-${state.modelId}`,
+      promptTokens,
+    },
+  )
+  if (truncated) {
+    completion.choices[0]!.finish_reason = 'length'
+  }
   logChatCompletion(state, completion)
   writeJson(response, 200, completion)
+}
+
+/**
+ * Log opt-in, content-free tool results for synthetic Pullfrog canaries.
+ */
+export function logToolResults(
+  state: ShimState,
+  messages: OpenAiChatRequest['messages'],
+): void {
+  const calls = new Map<string, { name: string; pathHash?: string }>()
+  for (const message of messages) {
+    for (const call of message.tool_calls ?? []) {
+      calls.set(call.id, {
+        name: call.function.name,
+        ...toolPathHash(call.function.arguments),
+      })
+    }
+    logToolResult(state, message, calls)
+  }
+}
+
+export function toolPathHash(argumentsText: string): { pathHash?: string } {
+  try {
+    const args: unknown = JSON.parse(argumentsText)
+    if (args && typeof args === 'object' && !Array.isArray(args)) {
+      const path = Reflect.get(args, 'path') ?? Reflect.get(args, 'filePath')
+      return typeof path === 'string'
+        ? { pathHash: hashToolTraceValue(path) }
+        : {}
+    }
+  } catch {
+    // The native call validator reports malformed arguments downstream.
+  }
+  return {}
+}
+
+export function logToolResult(
+  state: ShimState,
+  message: OpenAiChatRequest['messages'][number],
+  calls: Map<string, { name: string; pathHash?: string }>,
+): void {
+  if (message.role !== 'tool' || !message.tool_call_id) {
+    return
+  }
+  const call = calls.get(message.tool_call_id)
+  if (call?.name !== 'read' || !call.pathHash) {
+    return
+  }
+  const seen = state.tracedToolCalls ?? (state.tracedToolCalls = new Set())
+  if (seen.has(message.tool_call_id)) {
+    return
+  }
+  seen.add(message.tool_call_id)
+  const result =
+    typeof message.content === 'string'
+      ? message.content
+      : (JSON.stringify(message.content) ?? '')
+  const outcome = /ENOENT|no such file|not found|does not exist/i.test(result)
+    ? 'missing'
+    : 'success'
+  const sequence = (state.toolTraceSequence ?? 0) + 1
+  state.toolTraceSequence = sequence
+  state.log(
+    `  -> tool_trace seq=${sequence} call_sha256=${hashToolTraceValue(message.tool_call_id)} ` +
+      `tool=read path_sha256=${call.pathHash} outcome=${outcome}`,
+  )
+}
+
+export function hashToolTraceValue(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16)
+}
+
+export function usesNativeChatTools(
+  state: ShimState,
+  request: OpenAiChatRequest,
+): boolean {
+  return (
+    state.nativeToolsEnabled === true &&
+    (request.tools?.length ?? 0) > 0 &&
+    state.nativeChatCompletion !== undefined
+  )
+}
+
+export interface NativeCompletionMetadata {
+  finishReason: 'length' | 'stop' | 'tool_calls'
+  outputTokens: number
+  toolNames?: string[] | undefined
+}
+
+export interface NativeToolCallDeltaState {
+  arguments: string
+  id: string
+  name: string
+}
+
+export interface NativeStreamState {
+  toolPolicy: NativeToolPolicy
+  completionTokens?: number | undefined
+  firstOutput: boolean
+  finishReason?: NativeCompletionMetadata['finishReason'] | undefined
+  rawOutput: string
+  toolCalls: Map<number, NativeToolCallDeltaState>
+}
+
+export interface NativeToolPolicy {
+  names: ReadonlySet<string>
+  parallel: boolean
+  required: boolean
+}
+
+export function nativeToolPolicy(request: OpenAiChatRequest): NativeToolPolicy {
+  const declared = new Set(request.tools?.map(tool => tool.function.name))
+  const parallel = request.parallel_tool_calls !== false
+  const choice = request.tool_choice
+  // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+  if (choice === 'none') {
+    return { names: new Set(), parallel, required: false }
+  }
+  if (choice == null || choice === 'auto' || choice === 'required') {
+    return { names: declared, parallel, required: choice === 'required' }
+  }
+  if (typeof choice === 'object' && choice.type === 'function') {
+    const name = choice.function?.name
+    if (declared.has(name)) {
+      return { names: new Set([name]), parallel, required: true }
+    }
+  }
+  if (typeof choice === 'object' && choice.type === 'allowed_tools') {
+    return nativeAllowedToolPolicy(choice.allowed_tools, declared, parallel)
+  }
+  throw new ShimRequestError(
+    400,
+    'invalid_request_error',
+    'tool_choice must refer to declared functions.',
+  )
+}
+
+export function nativeAllowedToolPolicy(
+  allowed: Extract<
+    OpenAiToolChoice,
+    { type: 'allowed_tools' }
+  >['allowed_tools'],
+  declared: ReadonlySet<string>,
+  parallel: boolean,
+): NativeToolPolicy {
+  if (
+    !Array.isArray(allowed?.tools) ||
+    (allowed.mode !== 'auto' && allowed.mode !== 'required') ||
+    (allowed.mode === 'required' && allowed.tools.length === 0) ||
+    !allowed.tools.every(
+      tool => tool?.type === 'function' && declared.has(tool.function?.name),
+    )
+  ) {
+    throw new ShimRequestError(
+      400,
+      'invalid_request_error',
+      'allowed_tools must refer to declared functions.',
+    )
+  }
+  return {
+    names: new Set(allowed.tools.map(tool => tool.function.name)),
+    parallel,
+    required: allowed.mode === 'required',
+  }
+}
+
+export function assertNativeToolSelection(
+  finishReason: NativeCompletionMetadata['finishReason'],
+  names: string[],
+  policy: NativeToolPolicy,
+): void {
+  if (!policy.parallel && names.length > 1) {
+    throw new Error(
+      'llama-server returned parallel calls when the client disabled them.',
+    )
+  }
+  if (policy.required && finishReason === 'stop' && names.length === 0) {
+    throw new Error('llama-server completed without the required tool call.')
+  }
+}
+
+export async function handleNativeChatCompletion(
+  state: ShimState,
+  request: OpenAiChatRequest,
+  body: string,
+  response: ServerResponse,
+): Promise<void> {
+  const controller = new AbortController()
+  const { signal } = controller
+  const disconnect = (): void => {
+    if (!response.writableEnded) {
+      controller.abort(new DOMException('Client disconnected', 'AbortError'))
+    }
+  }
+  response.once('close', disconnect)
+  try {
+    const nativeRequest = state.nativeChatCompletion
+    if (nativeRequest === undefined) {
+      throw new Error('Native OpenAI tool forwarding is unavailable.')
+    }
+    const started = performance.now()
+    const policy = nativeToolPolicy(request)
+    const upstream = await awaitCancellable(
+      nativeRequest(body, { abortSignal: signal }),
+      signal,
+      late => void late.body?.cancel().catch(() => undefined),
+    )
+    if (request.stream === true) {
+      await streamNativeChatCompletion(
+        state,
+        upstream,
+        response,
+        signal,
+        started,
+        policy,
+      )
+      return
+    }
+    const completion = (await readJsonResponse(upstream, signal, {
+      bytes: DEFAULT_MAX_BODY_BYTES,
+      source: 'llama-server native completion',
+    })) as Record<string, unknown>
+    signal.throwIfAborted()
+    const metadata = validateNativeCompletion(completion, policy)
+    logNativeCompletion(state, metadata)
+    writeJson(response, 200, completion)
+  } finally {
+    response.off('close', disconnect)
+  }
+}
+
+export function validateNativeCompletion(
+  completion: Record<string, unknown>,
+  policy: NativeToolPolicy,
+): NativeCompletionMetadata {
+  assertNoNativeError(completion)
+  const choice = firstNativeChoice(completion)
+  const reason = nativeFinishReason(choice['finish_reason'])
+  const message = toNativeMessage(choice['message'])
+  const toolNames = validateNativeToolCalls(message['tool_calls'])
+  assertDeclaredNativeTools(toolNames, policy.names)
+  assertToolCallsForFinishReason(reason, toolNames)
+  assertNativeToolSelection(reason, toolNames, policy)
+  const usage = completion['usage'] as
+    | { completion_tokens?: unknown }
+    | undefined
+  const output =
+    typeof usage?.completion_tokens === 'number'
+      ? usage.completion_tokens
+      : estimateTokens(JSON.stringify(message))
+  return {
+    finishReason: reason,
+    outputTokens: output,
+    ...(toolNames.length === 0 ? {} : { toolNames }),
+  }
+}
+
+export function toNativeMessage(message: unknown): Record<string, unknown> {
+  if (
+    message === null ||
+    typeof message !== 'object' ||
+    Array.isArray(message)
+  ) {
+    throw new Error('llama-server returned no completion message.')
+  }
+  const record = message as Record<string, unknown>
+  const content = record['content']
+  if (
+    content !== undefined &&
+    content !== null &&
+    typeof content !== 'string'
+  ) {
+    throw new Error('llama-server returned malformed completion content.')
+  }
+  if (content === undefined && record['tool_calls'] === undefined) {
+    throw new Error(
+      'llama-server returned no completion content or tool calls.',
+    )
+  }
+  return record
+}
+
+export function assertNoNativeError(record: Record<string, unknown>): void {
+  const error = record['error']
+  if (error !== undefined && error !== null) {
+    throw new Error(
+      `llama-server returned an error: ${nativeErrorDetail(error)}`,
+    )
+  }
+}
+
+export function firstNativeChoice(
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const choices = record['choices']
+  if (!Array.isArray(choices) || choices.length === 0) {
+    throw new Error('llama-server returned no completion choices.')
+  }
+  const choice: unknown = choices[0]
+  if (choices.length !== 1) {
+    throw new Error('llama-server returned more than one completion choice.')
+  }
+  if (choice === null || typeof choice !== 'object' || Array.isArray(choice)) {
+    throw new Error('llama-server returned a malformed completion choice.')
+  }
+  const recordChoice = choice as Record<string, unknown>
+  if (recordChoice['index'] !== undefined && recordChoice['index'] !== 0) {
+    throw new Error('llama-server returned a nonzero completion choice index.')
+  }
+  return recordChoice
+}
+
+export function nativeFinishReason(
+  reason: unknown,
+): NativeCompletionMetadata['finishReason'] {
+  // https://developers.openai.com/api/reference/resources/chat
+  if (reason !== 'stop' && reason !== 'tool_calls' && reason !== 'length') {
+    throw new Error(
+      `llama-server completion ended with unsupported finish_reason ${String(reason)}.`,
+    )
+  }
+  return reason
+}
+
+export function validateNativeToolCalls(calls: unknown): string[] {
+  if (calls === undefined || calls === null) {
+    return []
+  }
+  if (!Array.isArray(calls)) {
+    throw new Error('llama-server returned malformed tool_calls.')
+  }
+  const names: string[] = []
+  const ids = new Set<string>()
+  for (const [index, value] of calls.entries()) {
+    if (value === null || typeof value !== 'object') {
+      throw new Error(`llama-server tool call ${index} is malformed.`)
+    }
+    const call = value as {
+      function?: { arguments?: unknown; name?: unknown }
+      id?: unknown
+      type?: unknown
+    }
+    assertNativeToolType(call.type)
+    if (typeof call.id !== 'string' || call.id === '') {
+      throw new Error(`llama-server tool call ${index} has no id.`)
+    }
+    recordNativeToolId(ids, call.id)
+    const name = call.function?.name
+    if (typeof name !== 'string' || name === '') {
+      throw new Error(`llama-server tool call ${index} has no function name.`)
+    }
+    const args = call.function?.arguments
+    if (typeof args !== 'string') {
+      throw new Error(`llama-server tool call ${index} has no JSON arguments.`)
+    }
+    assertToolArguments(index, args)
+    names.push(name)
+  }
+  return names
+}
+
+export function assertDeclaredNativeTools(
+  names: string[],
+  declaredTools: ReadonlySet<string>,
+): void {
+  if (names.some(name => !declaredTools.has(name))) {
+    throw new Error('llama-server returned a tool the client did not allow.')
+  }
+}
+
+export function recordNativeToolId(ids: Set<string>, id: string): void {
+  if (ids.has(id)) {
+    throw new Error('llama-server returned duplicate tool call IDs.')
+  }
+  ids.add(id)
+}
+
+export function assertNativeToolType(type: unknown): void {
+  if (type !== undefined && type !== 'function') {
+    throw new Error('llama-server returned an unsupported tool call type.')
+  }
+}
+
+export function assertToolArguments(
+  index: number,
+  argumentsText: string,
+): void {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(argumentsText)
+  } catch {
+    throw new Error(
+      `llama-server tool call ${index} has malformed JSON arguments.`,
+    )
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `llama-server tool call ${index} arguments must be a JSON object.`,
+    )
+  }
+}
+
+export function assertToolCallsForFinishReason(
+  reason: NativeCompletionMetadata['finishReason'],
+  toolNames: string[],
+): void {
+  if (reason === 'tool_calls' && toolNames.length === 0) {
+    throw new Error(
+      'llama-server reported tool_calls without a tool call in its completion.',
+    )
+  }
+  if (reason !== 'tool_calls' && toolNames.length > 0) {
+    throw new Error(
+      `llama-server reported ${reason} with a tool call in its completion.`,
+    )
+  }
+}
+
+export function nativeErrorDetail(error: unknown): string {
+  if (typeof error === 'string') {
+    return error
+  }
+  if (error !== null && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message
+    if (typeof message === 'string') {
+      return message
+    }
+  }
+  return 'unspecified upstream error'
+}
+
+export function logNativeCompletion(
+  state: ShimState,
+  metadata: NativeCompletionMetadata,
+): void {
+  state.log(
+    `  -> finish_reason=${metadata.finishReason} output~${metadata.outputTokens}tok transport=native` +
+      (metadata.toolNames === undefined
+        ? ''
+        : ` tools=${JSON.stringify(metadata.toolNames)}`),
+  )
+}
+
+export async function streamNativeChatCompletion(
+  state: ShimState,
+  upstream: Response,
+  response: ServerResponse,
+  signal: AbortSignal,
+  started: number,
+  toolPolicy: NativeToolPolicy,
+): Promise<void> {
+  const elapsed = (): number => Math.round(performance.now() - started)
+  const body = upstream.body
+  if (body === null) {
+    throw new Error('llama-server native streaming response had no body.')
+  }
+  const reader = body.getReader()
+  const streamState: NativeStreamState = {
+    toolPolicy,
+    firstOutput: false,
+    rawOutput: '',
+    toolCalls: new Map(),
+  }
+  response.writeHead(200, {
+    'cache-control': 'no-cache',
+    'content-type': 'text/event-stream',
+  })
+  let bodyEnded = false
+  try {
+    const streamResult = await forwardNativeSse(
+      reader,
+      response,
+      signal,
+      event => inspectNativeSseEvent(event, streamState, state, elapsed),
+    )
+    bodyEnded = streamResult.bodyEnded
+    if (streamState.finishReason === undefined || !streamResult.doneSeen) {
+      throw new Error(
+        `llama-server native stream ended before finish_reason and [DONE] (finish_reason=${streamState.finishReason ?? 'missing'}).`,
+      )
+    }
+    const toolNames = validateStreamToolCalls(streamState)
+    assertToolCallsForFinishReason(streamState.finishReason, toolNames)
+    const metadata: NativeCompletionMetadata = {
+      finishReason: streamState.finishReason,
+      outputTokens:
+        streamState.completionTokens ?? estimateTokens(streamState.rawOutput),
+      ...(toolNames.length === 0 ? {} : { toolNames }),
+    }
+    response.end()
+    state.log(`  -> stream_duration_ms=${elapsed()}`)
+    logNativeCompletion(state, metadata)
+  } catch (error) {
+    if (!signal.aborted && !response.destroyed) {
+      const message = errorMessage(error)
+      state.log(`shim native stream failed: ${message}`)
+      response.end(
+        `data: ${JSON.stringify({ error: { code: 500, message, type: 'api_error' } })}\n\n`,
+      )
+    }
+  } finally {
+    if (!bodyEnded) {
+      void reader.cancel().catch(() => undefined)
+    }
+    reader.releaseLock()
+  }
+}
+
+export function inspectNativeSseEvent(
+  event: string,
+  streamState: NativeStreamState,
+  state: ShimState,
+  elapsed: () => number,
+): 'delta' | 'terminal' | 'control' | 'done' {
+  const payload = event
+    .split(/\r?\n/)
+    .filter(line => line.startsWith('data:'))
+    .map(line => line.slice(5).replace(/^ /, ''))
+    .join('\n')
+  if (payload === '') {
+    return 'control'
+  }
+  if (payload === '[DONE]') {
+    if (streamState.finishReason === undefined) {
+      throw new Error(
+        'llama-server native stream sent [DONE] without a valid finish_reason.',
+      )
+    }
+    const toolNames = validateStreamToolCalls(streamState)
+    assertToolCallsForFinishReason(streamState.finishReason, toolNames)
+    assertNativeToolSelection(
+      streamState.finishReason,
+      toolNames,
+      streamState.toolPolicy,
+    )
+    if (!streamState.firstOutput && toolNames.length > 0) {
+      streamState.firstOutput = true
+      state.log(`  -> first_output_ms=${elapsed()}`)
+    }
+    return 'done'
+  }
+  const frame = parseNativeFrame(payload)
+  assertNoNativeStreamError(frame)
+  const usage = frame['usage'] as { completion_tokens?: unknown } | undefined
+  if (typeof usage?.completion_tokens === 'number') {
+    streamState.completionTokens = usage.completion_tokens
+  }
+  const choices = frame['choices']
+  if (
+    choices === undefined ||
+    (Array.isArray(choices) && choices.length === 0)
+  ) {
+    return usage === undefined ? 'control' : 'terminal'
+  }
+  const choice = firstNativeChoice(frame)
+  recordNativeStreamChoice(choice, streamState, state, elapsed)
+  // Clients must only receive tool data once [DONE] confirms the call.
+  if (
+    streamState.finishReason !== undefined ||
+    streamState.toolCalls.size > 0
+  ) {
+    return 'terminal'
+  }
+  return choiceHasOutput(choice) ? 'delta' : 'control'
+}
+
+export function choiceHasOutput(choice: Record<string, unknown>): boolean {
+  const delta = choice['delta'] as Record<string, unknown> | undefined
+  return (
+    (typeof delta?.['content'] === 'string' && delta['content'].length > 0) ||
+    (Array.isArray(delta?.['tool_calls']) && delta['tool_calls'].length > 0)
+  )
+}
+
+export function parseNativeFrame(payload: string): Record<string, unknown> {
+  try {
+    return JSON.parse(payload) as Record<string, unknown>
+  } catch {
+    throw new Error('llama-server emitted malformed native SSE JSON.')
+  }
+}
+
+export function assertNoNativeStreamError(
+  frame: Record<string, unknown>,
+): void {
+  const error = frame['error']
+  if (error !== undefined && error !== null) {
+    throw new Error(
+      `llama-server stream returned an error: ${nativeErrorDetail(error)}`,
+    )
+  }
+}
+
+export function recordNativeStreamChoice(
+  choice: Record<string, unknown>,
+  streamState: NativeStreamState,
+  state: ShimState,
+  elapsed: () => number,
+): void {
+  if (streamState.finishReason !== undefined) {
+    throw new Error(
+      'llama-server sent a native stream choice after finish_reason.',
+    )
+  }
+  const reason = choice['finish_reason']
+  if (reason !== undefined && reason !== null) {
+    streamState.finishReason = nativeFinishReason(reason)
+  }
+  const delta = choice['delta'] as Record<string, unknown> | undefined
+  const text = appendNativeContent(delta, streamState)
+  appendNativeToolDeltas(delta, streamState)
+  if (text && !streamState.firstOutput && streamState.toolCalls.size === 0) {
+    streamState.firstOutput = true
+    state.log(`  -> first_output_ms=${elapsed()}`)
+  }
+}
+
+export function appendNativeContent(
+  delta: Record<string, unknown> | undefined,
+  state: NativeStreamState,
+): boolean {
+  const content = delta?.['content']
+  if (typeof content !== 'string') {
+    return false
+  }
+  state.rawOutput += content
+  return content.length > 0
+}
+
+export function appendNativeToolDeltas(
+  delta: Record<string, unknown> | undefined,
+  state: NativeStreamState,
+): boolean {
+  const toolDeltas = delta?.['tool_calls']
+  if (toolDeltas === undefined || toolDeltas === null) {
+    return false
+  }
+  if (!Array.isArray(toolDeltas)) {
+    throw new Error('llama-server returned malformed tool_calls.')
+  }
+  let meaningful = false
+  for (const item of toolDeltas) {
+    meaningful = appendNativeToolDelta(item, state) || meaningful
+  }
+  return meaningful
+}
+
+export function appendNativeToolDelta(
+  item: unknown,
+  state: NativeStreamState,
+): boolean {
+  const tool = asNativeToolDelta(item)
+  const index = tool.index
+  const call = state.toolCalls.get(index) ?? {
+    arguments: '',
+    id: '',
+    name: '',
+  }
+  call.id += tool.id
+  call.name += tool.name
+  call.arguments += tool.arguments
+  state.rawOutput += tool.name + tool.arguments
+  state.toolCalls.set(index, call)
+  return tool.name.length > 0 || tool.arguments.length > 0
+}
+
+export function asNativeToolDelta(item: unknown): {
+  arguments: string
+  id: string
+  index: number
+  name: string
+} {
+  if (item === null || typeof item !== 'object') {
+    throw new Error('llama-server emitted a malformed tool call delta.')
+  }
+  const tool = item as {
+    function?: { arguments?: unknown; name?: unknown }
+    id?: unknown
+    index?: unknown
+    type?: unknown
+  }
+  assertNativeToolType(tool.type)
+  const index = nativeToolIndex(tool.index)
+  return {
+    arguments: nativeToolText(tool.function?.arguments, 'arguments', index),
+    id: nativeToolText(tool.id, 'id', index),
+    index,
+    name: nativeToolText(tool.function?.name, 'name', index),
+  }
+}
+
+export function nativeToolIndex(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) {
+    throw new Error('llama-server tool call delta has an invalid index.')
+  }
+  return value as number
+}
+
+export function nativeToolText(
+  value: unknown,
+  field: 'arguments' | 'id' | 'name',
+  index: number,
+): string {
+  if (value === undefined) {
+    return ''
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`llama-server tool call ${index} has a malformed ${field}.`)
+  }
+  return value
+}
+
+export function validateStreamToolCalls(state: NativeStreamState): string[] {
+  if (state.toolCalls.size === 0) {
+    return []
+  }
+  const indexes = [...state.toolCalls.keys()].toSorted(
+    (left, right) => left - right,
+  )
+  for (let position = 0; position < indexes.length; position += 1) {
+    const index = indexes[position]!
+    if (index !== position) {
+      throw new Error('llama-server native stream omitted a tool call index.')
+    }
+  }
+  const names: string[] = []
+  const ids = new Set<string>()
+  const sorted = [...state.toolCalls.entries()].toSorted(
+    ([left], [right]) => left - right,
+  )
+  for (const [index, call] of sorted) {
+    if (call.id === '') {
+      throw new Error(`llama-server tool call ${index} has no id.`)
+    }
+    recordNativeToolId(ids, call.id)
+    if (call.name === '') {
+      throw new Error(`llama-server tool call ${index} has no function name.`)
+    }
+    if (call.arguments === '') {
+      throw new Error(`llama-server tool call ${index} has no JSON arguments.`)
+    }
+    assertToolArguments(index, call.arguments)
+    names.push(call.name)
+  }
+  assertDeclaredNativeTools(names, state.toolPolicy.names)
+  return names
+}
+
+export async function forwardNativeSse(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  response: ServerResponse,
+  signal: AbortSignal,
+  inspectEvent: (event: string) => 'delta' | 'terminal' | 'control' | 'done',
+): Promise<{ bodyEnded: boolean; doneSeen: boolean }> {
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let terminalFrames = ''
+  let bodyEnded = false
+  let doneSeen = false
+  let bytes = 0
+  while (!doneSeen) {
+    const result = await awaitCancellable(reader.read(), signal)
+    if (result.done) {
+      bodyEnded = true
+      break
+    }
+    bytes += result.value.byteLength
+    if (bytes > DEFAULT_MAX_BODY_BYTES) {
+      throw new Error(
+        'llama-server native stream exceeded the response size limit.',
+      )
+    }
+    buffer += decoder.decode(result.value, { stream: true })
+    const parsed = await inspectNativeEvents(
+      buffer,
+      response,
+      signal,
+      inspectEvent,
+      terminalFrames,
+    )
+    buffer = parsed.buffer
+    terminalFrames = parsed.terminalFrames
+    doneSeen = parsed.doneSeen
+  }
+  buffer += decoder.decode()
+  return { bodyEnded, doneSeen }
+}
+
+export async function inspectNativeEvents(
+  buffer: string,
+  response: ServerResponse,
+  signal: AbortSignal,
+  inspectEvent: (event: string) => 'delta' | 'terminal' | 'control' | 'done',
+  initialTerminalFrames: string,
+): Promise<{
+  buffer: string
+  doneSeen: boolean
+  terminalFrames: string
+}> {
+  let terminalFrames = initialTerminalFrames
+  let separator = buffer.search(/\r?\n\r?\n/)
+  while (separator !== -1) {
+    const match = buffer.slice(separator).match(/^\r?\n\r?\n/)
+    if (match === null) {
+      break
+    }
+    const event = buffer.slice(0, separator)
+    const raw = event + match[0]
+    buffer = buffer.slice(separator + match[0].length)
+    const kind = inspectEvent(event)
+    if (kind === 'done') {
+      await writeNativeSseText(response, terminalFrames + raw, signal)
+      return { buffer, doneSeen: true, terminalFrames: '' }
+    }
+    if (kind === 'terminal' || terminalFrames !== '') {
+      terminalFrames += raw
+    } else {
+      await writeNativeSseText(response, raw, signal)
+    }
+    separator = buffer.search(/\r?\n\r?\n/)
+  }
+  return { buffer, doneSeen: false, terminalFrames }
+}
+
+export async function writeNativeSseText(
+  response: ServerResponse,
+  text: string,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted()
+  if (!response.write(text)) {
+    await once(response, 'drain', { signal })
+  }
 }
 
 export function logChatCompletion(
@@ -183,7 +1076,11 @@ export function logChatCompletion(
  * Keep possible stop sequences and a trailing high surrogate for the next
  * chunk.
  */
-function safeTextEnd(text: string, start: number, stops: string[]): number {
+export function safeTextEnd(
+  text: string,
+  start: number,
+  stops: string[],
+): number {
   let end = text.length
   for (const stop of stops) {
     const match = text.indexOf(stop, start)
@@ -205,7 +1102,7 @@ function safeTextEnd(text: string, start: number, stops: string[]): number {
   return last >= 0xd8_00 && last <= 0xdb_ff ? end - 1 : end
 }
 
-function mayStartToolCall(text: string): boolean {
+export function mayStartToolCall(text: string): boolean {
   const prefix = text.trimStart()
   if (prefix === '' || prefix.startsWith('{')) {
     return true
@@ -229,7 +1126,7 @@ function mayStartToolCall(text: string): boolean {
   return body === '' || body.startsWith('{')
 }
 
-async function streamChatResponse(
+export async function streamChatResponse(
   state: ShimState,
   request: OpenAiChatRequest,
   messages: Message[],
@@ -242,6 +1139,11 @@ async function streamChatResponse(
   const signal = controller.signal
   const disconnect = (): void => controller.abort()
   response.once('close', disconnect)
+  const generationController = new AbortController()
+  const generationSignal = AbortSignal.any([
+    signal,
+    generationController.signal,
+  ])
   const metadata = {
     createdAt: nowSeconds(),
     fingerprint: `aiah-${state.modelId}`,
@@ -302,6 +1204,11 @@ async function streamChatResponse(
       )
       emitted = end
     }
+    if (stops.some(stop => raw.includes(stop))) {
+      generationController.abort(
+        new DOMException('Stop sequence reached', 'AbortError'),
+      )
+    }
   }
 
   try {
@@ -309,6 +1216,7 @@ async function streamChatResponse(
       return
     }
     session = await createWithFallback(state.factory, {
+      abortSignal: signal,
       temperature: 0,
       topK: 1,
     })
@@ -318,26 +1226,23 @@ async function streamChatResponse(
       'content-type': 'text/event-stream',
     })
     await writeFrame(chatRoleFrame(envelope))
-    if (typeof session.promptStreaming === 'function') {
-      await consumeStream(
-        session.promptStreaming(messages, { abortSignal: signal }),
-        acceptChunk,
-        signal,
-      )
-    } else {
-      const result = await awaitStreamValue(
-        session.prompt(messages, { abortSignal: signal }),
-        signal,
-      )
-      if (result === STREAM_ABORTED) {
-        return
-      }
-      raw = result
-    }
+    const truncated = await streamPromptWithLimit(
+      session,
+      messages,
+      acceptChunk,
+      generationSignal,
+    )
     signal.throwIfAborted()
-    const completion = replyToChatCompletion(raw, request, metadata)
+    const completion = replyToChatCompletion(
+      raw,
+      truncated ? { ...request, tools: [] } : request,
+      metadata,
+    )
     completion.id = id
     const choice = completion.choices[0]!
+    if (truncated && !generationController.signal.aborted) {
+      choice.finish_reason = 'length'
+    }
     const content = choice.message.content
     if (choice.message.content !== null) {
       choice.message.content = choice.message.content.slice(emitted)
@@ -398,27 +1303,162 @@ export async function handleMessages(
       `tools=${parsed.tools?.length ?? 0} stream=${parsed.stream === true} ` +
       `input~${inputTokens}tok`,
   )
-  const raw = await promptOnce(state, messages)
-  const message = replyToMessage(raw, parsed, inputTokens)
+  if (parsed.stream === true) {
+    await streamAnthropicResponse(
+      state,
+      parsed,
+      messages,
+      inputTokens,
+      response,
+    )
+    return
+  }
+  const { raw, truncated } = await promptOnceWithLimit(
+    state,
+    messages,
+    response,
+  )
+  const message = replyToMessage(
+    raw,
+    truncated ? { ...parsed, tools: [] } : parsed,
+    inputTokens,
+  )
+  if (truncated) {
+    message.stop_reason = 'max_tokens'
+    message.stop_sequence = null
+  }
+  logAnthropicCompletion(state, message)
+  writeJson(response, 200, message)
+}
+
+export function logAnthropicCompletion(
+  state: ShimState,
+  message: AnthropicMessageResult,
+): void {
+  const block = message.content[0]
   state.log(
     `  -> stop_reason=${message.stop_reason} output~` +
       `${message.usage.output_tokens}tok ` +
-      (message.content[0]?.type === 'tool_use'
-        ? `tool=${(message.content[0] as { name: string }).name}`
-        : ''),
+      (block?.type === 'tool_use' ? `tool=${block.name}` : ''),
   )
-  if (parsed.stream !== true) {
-    writeJson(response, 200, message)
-    return
+}
+
+export async function streamAnthropicResponse(
+  state: ShimState,
+  request: AnthropicMessagesRequest,
+  messages: Message[],
+  inputTokens: number,
+  response: ServerResponse,
+): Promise<void> {
+  const controller = new AbortController()
+  const { signal } = controller
+  const disconnect = (): void => {
+    if (!response.writableEnded) {
+      controller.abort(new DOMException('Client disconnected', 'AbortError'))
+    }
   }
-  response.writeHead(200, {
-    'cache-control': 'no-cache',
-    'content-type': 'text/event-stream',
-  })
-  for (const frame of buildSseFrames(message)) {
-    response.write(`event: ${frame.event}\ndata: ${frame.data}\n\n`)
+  response.once('close', disconnect)
+  let session: SessionLike | undefined
+  let raw = ''
+  let emitted = 0
+  let pendingTool = Boolean(request.tools?.length)
+  const stops = request.stop_sequences ?? []
+  const generationController = new AbortController()
+  const generationSignal = AbortSignal.any([
+    signal,
+    generationController.signal,
+  ])
+  const id = newId('msg')
+  const writeFrame = async ({ event, data }: SseFrame): Promise<void> => {
+    signal.throwIfAborted()
+    const ready = response.write(`event: ${event}\ndata: ${data}\n\n`)
+    if (!ready) {
+      await once(response, 'drain', { signal })
+    }
   }
-  response.end()
+  try {
+    session = await createWithFallback(state.factory, {
+      abortSignal: signal,
+      temperature: 0,
+      topK: 1,
+    })
+    signal.throwIfAborted()
+    response.writeHead(200, {
+      'cache-control': 'no-cache',
+      'content-type': 'text/event-stream',
+    })
+    await writeFrame(
+      anthropicMessageStartFrame(id, request.model, {
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_tokens: inputTokens,
+      }),
+    )
+    const acceptChunk = async (chunk: string): Promise<void> => {
+      raw =
+        state.modelId === 'llama-server'
+          ? raw + chunk
+          : mergeStreamChunk(raw, chunk)
+      if (pendingTool) {
+        pendingTool = mayStartToolCall(raw)
+        if (pendingTool) {
+          return
+        }
+      }
+      const end = safeTextEnd(raw, emitted, stops)
+      if (end > emitted) {
+        if (emitted === 0) {
+          await writeFrame(anthropicTextStartFrame(0))
+        }
+        await writeFrame(anthropicTextDeltaFrame(0, raw.slice(emitted, end)))
+        emitted = end
+      }
+      if (stops.some(sequence => raw.includes(sequence))) {
+        generationController.abort(
+          new DOMException('Stop sequence reached', 'AbortError'),
+        )
+      }
+    }
+    const truncated = await streamPromptWithLimit(
+      session,
+      messages,
+      acceptChunk,
+      generationSignal,
+    )
+    signal.throwIfAborted()
+    const message = replyToMessage(
+      raw,
+      pendingTool && !truncated ? request : { ...request, tools: [] },
+      inputTokens,
+    )
+    if (truncated && !generationController.signal.aborted) {
+      message.stop_reason = 'max_tokens'
+      message.stop_sequence = null
+    }
+    for (const frame of buildSseFrames(message, { emittedText: emitted })) {
+      await writeFrame(frame)
+    }
+    response.end()
+    logAnthropicCompletion(state, message)
+  } catch (error) {
+    if (!signal.aborted && !response.destroyed) {
+      if (!response.headersSent) {
+        throw error
+      }
+      const message = errorMessage(error)
+      response.end(
+        `event: error\ndata: ${JSON.stringify({
+          error: { message, type: 'api_error' },
+          type: 'error',
+        })}\n\n`,
+      )
+    }
+  } finally {
+    response.off('close', disconnect)
+    if (session !== undefined) {
+      destroySession(session)
+    }
+  }
 }
 
 export async function handleRequest(
@@ -431,7 +1471,7 @@ export async function handleRequest(
   try {
     if (
       request.method === 'GET' &&
-      handleGetRequest(state, pathname, response)
+      (await handleGetRoute(state, pathname, response))
     ) {
       return
     }
@@ -445,45 +1485,15 @@ export async function handleRequest(
       return
     }
     const body = await readBody(request)
-    switch (pathname) {
-      // llama-server registers the OpenAI routes at both the bare and the
-      // `/v1` path, and its own test suite posts to the bare one.
-      case '/chat/completions':
-      case '/v1/chat/completions':
-        await handleChatCompletions(state, body, response)
-        return
-      case '/chat/completions/input_tokens':
-      case '/v1/chat/completions/input_tokens': {
-        const parsed = parseChatCompletionsRequest(body, state.modelId)
-        writeJson(response, 200, {
-          input_tokens: estimateTokens(
-            joinContent(openAiToBackendMessages(parsed)),
-          ),
-          object: 'response.input_tokens',
-        })
-        return
-      }
-      case '/v1/messages':
-        await handleMessages(state, body, response)
-        return
-      case '/v1/messages/count_tokens': {
-        const parsed = parseMessagesRequest(body)
-        writeJson(response, 200, {
-          input_tokens: estimateTokens(joinContent(toBackendMessages(parsed))),
-        })
-        return
-      }
-      default:
-        writeError(response, {
-          errorType: 'not_found_error',
-          format,
-          message: `No route for ${pathname}.`,
-          status: 404,
-        })
-        return
-    }
+    await handlePostRoute(state, pathname, format, body, response)
   } catch (error) {
+    if (response.destroyed || response.writableEnded) {
+      return
+    }
     if (error instanceof ShimRequestError) {
+      if (error.status === 413) {
+        response.setHeader('connection', 'close')
+      }
       writeError(response, {
         errorType: error.errorType,
         format,
@@ -500,6 +1510,88 @@ export async function handleRequest(
       status: 500,
     })
   }
+}
+
+async function handleGetRoute(
+  state: ShimState,
+  pathname: string,
+  response: ServerResponse,
+): Promise<boolean> {
+  if (pathname === '/ready' || pathname === '/v1/ready') {
+    await handleReadyRequest(state, response)
+    return true
+  }
+  return handleGetRequest(state, pathname, response)
+}
+
+async function handlePostRoute(
+  state: ShimState,
+  pathname: string,
+  format: ErrorFormat,
+  body: string,
+  response: ServerResponse,
+): Promise<void> {
+  switch (pathname) {
+    // llama-server registers the OpenAI routes at both the bare and the
+    // `/v1` path, and its own test suite posts to the bare one.
+    case '/chat/completions':
+    case '/v1/chat/completions':
+      await handleChatCompletions(state, body, response)
+      return
+    case '/chat/completions/input_tokens':
+    case '/v1/chat/completions/input_tokens': {
+      const parsed = parseChatCompletionsRequest(body, state.modelId)
+      writeJson(response, 200, {
+        input_tokens: estimateTokens(
+          joinContent(openAiToBackendMessages(parsed)),
+        ),
+        object: 'response.input_tokens',
+      })
+      return
+    }
+    case '/v1/messages':
+      await handleMessages(state, body, response)
+      return
+    case '/v1/messages/count_tokens': {
+      const parsed = parseMessagesRequest(body)
+      writeJson(response, 200, {
+        input_tokens: estimateTokens(joinContent(toBackendMessages(parsed))),
+      })
+      return
+    }
+    default:
+      writeError(response, {
+        errorType: 'not_found_error',
+        format,
+        message: `No route for ${pathname}.`,
+        status: 404,
+      })
+  }
+}
+
+async function handleReadyRequest(
+  state: ShimState,
+  response: ServerResponse,
+): Promise<void> {
+  let result: Awaited<ReturnType<ShimState['readiness']>>
+  try {
+    result = await state.readiness()
+  } catch (error) {
+    result = {
+      available: false,
+      reason: `Selected backend readiness probe failed: ${errorMessage(error)}`,
+    }
+  }
+  writeJson(
+    response,
+    result.available ? 200 : 503,
+    result.available
+      ? { status: 'ready' }
+      : {
+          reason: result.reason ?? 'Selected backend is unavailable.',
+          status: 'not_ready',
+        },
+  )
 }
 
 export function joinContent(messages: readonly Message[]): string {
@@ -525,6 +1617,16 @@ export function parseChatCompletionsRequest(
       400,
       'invalid_request_error',
       'messages must be a non-empty array.',
+    )
+  }
+  // OpenAI defaults to one choice. The shim supports this single-choice path.
+  // https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create
+  const choices = record['n']
+  if (choices !== undefined && choices !== null && choices !== 1) {
+    throw new ShimRequestError(
+      400,
+      'invalid_request_error',
+      'The shim supports one completion choice per request (n = 1).',
     )
   }
   const model = record['model']
@@ -582,30 +1684,131 @@ export function parseMessagesRequest(body: string): AnthropicMessagesRequest {
 export async function promptOnce(
   state: ShimState,
   messages: Message[],
+  abortSignal?: AbortSignal | undefined,
 ): Promise<string> {
   const session: SessionLike = await createWithFallback(state.factory, {
+    ...(abortSignal === undefined ? {} : { abortSignal }),
     temperature: 0,
     topK: 1,
   })
   try {
-    return await session.prompt(messages)
+    abortSignal?.throwIfAborted()
+    const pending = session.prompt(
+      messages,
+      abortSignal === undefined ? undefined : { abortSignal },
+    )
+    if (abortSignal === undefined) {
+      return await pending
+    }
+    const result = await awaitCancellable(pending, abortSignal)
+    abortSignal.throwIfAborted()
+    return result
   } finally {
     destroySession(session)
   }
 }
 
+export async function promptOnceWithLimit(
+  state: ShimState,
+  messages: Message[],
+  response: ServerResponse,
+): Promise<{ raw: string; truncated: boolean }> {
+  try {
+    return {
+      raw: await promptOnceForRequest(state, messages, response),
+      truncated: false,
+    }
+  } catch (error) {
+    if (
+      !(error instanceof LlamaCompletionError) ||
+      error.finishReason !== 'length'
+    ) {
+      throw error
+    }
+    return { raw: error.partialContent, truncated: true }
+  }
+}
+
+/**
+ * A token limit is a terminal state for text, while transport errors still
+ * propagate.
+ */
+export async function streamPromptWithLimit(
+  session: SessionLike,
+  messages: Message[],
+  acceptChunk: (chunk: string) => Promise<void>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  try {
+    if (typeof session.promptStreaming === 'function') {
+      await consumeStream(
+        session.promptStreaming(messages, { abortSignal: signal }),
+        acceptChunk,
+        signal,
+      )
+    } else {
+      const result = await awaitStreamValue(
+        session.prompt(messages, { abortSignal: signal }),
+        signal,
+      )
+      if (result !== STREAM_ABORTED) {
+        await acceptChunk(result)
+      }
+    }
+    return false
+  } catch (error) {
+    if (
+      !(error instanceof LlamaCompletionError) ||
+      error.finishReason !== 'length'
+    ) {
+      throw error
+    }
+    if (error.partialContent !== '') {
+      await acceptChunk(error.partialContent)
+    }
+    return true
+  }
+}
+
+export async function promptOnceForRequest(
+  state: ShimState,
+  messages: Message[],
+  response: ServerResponse,
+): Promise<string> {
+  const controller = new AbortController()
+  const disconnect = (): void => {
+    if (!response.writableEnded) {
+      controller.abort(new DOMException('Client disconnected', 'AbortError'))
+    }
+  }
+  response.once('close', disconnect)
+  try {
+    const result = await promptOnce(state, messages, controller.signal)
+    controller.signal.throwIfAborted()
+    return result
+  } finally {
+    response.off('close', disconnect)
+  }
+}
+
 export async function readBody(request: IncomingMessage): Promise<string> {
+  const sizeError = (): ShimRequestError =>
+    new ShimRequestError(
+      413,
+      'invalid_request_error',
+      'Request body exceeds the shim size limit.',
+    )
+  if (Number(request.headers['content-length']) > DEFAULT_MAX_BODY_BYTES) {
+    throw sizeError()
+  }
   const chunks: Buffer[] = []
   let total = 0
-  for await (const chunk of request) {
+  // Leave the socket writable so the client can receive the rejection.
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = chunk as Buffer
     total += buffer.length
     if (total > DEFAULT_MAX_BODY_BYTES) {
-      throw new ShimRequestError(
-        413,
-        'invalid_request_error',
-        'Request body exceeds the shim size limit.',
-      )
+      throw sizeError()
     }
     chunks.push(buffer)
   }
@@ -636,6 +1839,18 @@ export async function startShimServer(
     factory,
     log,
     modelId: backend.name,
+    nativeChatCompletion: backend.nativeChatCompletion?.bind(backend),
+    nativeToolsEnabled:
+      (opts.env ?? process.env)[AIAH_LLAMA_NATIVE_TOOLS_ENV_VAR] === 'true',
+    toolTraceEnabled:
+      (opts.env ?? process.env)[AIAH_TOOL_TRACE_ENV_VAR] === 'true',
+    readiness: async () => {
+      const abortSignal = AbortSignal.timeout(opts.readinessTimeoutMs ?? 2000)
+      return await awaitCancellable(
+        backend.availability({ abortSignal }),
+        abortSignal,
+      )
+    },
   }
   const server: Server = createServer((request, response) => {
     void handleRequest(state, request, response)
@@ -648,21 +1863,29 @@ export async function startShimServer(
   const port =
     address !== null && typeof address === 'object' ? address.port : 0
   const url = `http://${hostname}:${port}`
+  let closing: Promise<void> | undefined
   log(`shim listening at ${url} over backend "${backend.name}"`)
   return {
     backendName: backend.name,
-    async close(): Promise<void> {
-      await new Promise<void>((resolve, reject) => {
-        server.close(error => (error === undefined ? resolve() : reject(error)))
-      })
-      const closeable = backend as {
-        close?: (() => Promise<void>) | undefined
-      }
-      await closeable.close?.().catch(() => undefined)
+    close(): Promise<void> {
+      return (closing ??= closeShimServer(server, backend))
     },
     port,
     url,
   }
+}
+
+export async function closeShimServer(
+  server: Server,
+  backend: AiahBackend,
+): Promise<void> {
+  // https://nodejs.org/api/http.html#servercloseallconnections
+  await new Promise<void>((resolve, reject) => {
+    server.close(error => (error === undefined ? resolve() : reject(error)))
+    server.closeAllConnections()
+  })
+  const closeable = backend as { close?: (() => Promise<void>) | undefined }
+  await closeable.close?.().catch(() => undefined)
 }
 
 export function writeError(

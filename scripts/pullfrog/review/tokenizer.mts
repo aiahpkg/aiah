@@ -1,4 +1,7 @@
+import { readJsonResponse } from '../../../src/json-response.mts'
+
 const REQUEST_MS = 120_000
+const MAX_TOKENIZER_RESPONSE_BYTES = 16 * 1024
 
 export interface ReviewMessage {
   role: 'system' | 'user'
@@ -28,15 +31,16 @@ export async function countPromptTokens(
   signal?: AbortSignal,
 ): Promise<number> {
   const endpoint = reviewEndpoint(base, '/v1/chat/completions/input_tokens')
+  const requestSignal = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    AbortSignal.timeout(REQUEST_MS),
+  ])
   // The native server applies the chat template and counts special tokens
   // with the same settings it uses to generate a completion.
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.any([
-      ...(signal ? [signal] : []),
-      AbortSignal.timeout(REQUEST_MS),
-    ]),
+    signal: requestSignal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       messages,
@@ -44,13 +48,23 @@ export async function countPromptTokens(
     }),
   })
   if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined)
     throw new Error('Local tokenizer returned HTTP ' + response.status)
   }
-  const result = (await response.json()) as {
+  const result = (await readJsonResponse(response, requestSignal, {
+    bytes: MAX_TOKENIZER_RESPONSE_BYTES,
+    source: 'Local tokenizer',
+  })) as {
+    error?: unknown
     input_tokens?: unknown
   } | null
   const count = result?.input_tokens
-  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count <= 0) {
+  if (
+    result?.error != null ||
+    typeof count !== 'number' ||
+    !Number.isSafeInteger(count) ||
+    count <= 0
+  ) {
     throw new Error('Local tokenizer returned an invalid input token count.')
   }
   return count

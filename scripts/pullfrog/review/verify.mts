@@ -218,6 +218,75 @@ export function changedPair(patch: string, python: boolean) {
   return [before.source, after.source] as const
 }
 
+/**
+ * Apply one reviewed hunk to its exact base snapshot without executing it.
+ */
+export function applySnapshotHunk(
+  source: string,
+  patch: string,
+): string | undefined {
+  const lines = patch.split(/\r?\n/)
+  const header = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(
+    lines[0] ?? '',
+  )
+  if (!header || lines.slice(1).some(line => line.startsWith('@@'))) {
+    return undefined
+  }
+  const body = snapshotHunkLines(lines.slice(1))
+  if (body === undefined) {
+    return undefined
+  }
+  const { before, after } = body
+  const sourceLines = source.split(/\r?\n/)
+  const oldCount = Number(header[2] ?? '1')
+  const newCount = Number(header[3] ?? '1')
+  // A zero-length old range names the line before the insertion.
+  const start = Number(header[1]) - Number(oldCount !== 0)
+  const sourceCount =
+    source.endsWith('\n') || source === ''
+      ? sourceLines.length - 1
+      : sourceLines.length
+  if (
+    start < 0 ||
+    start + oldCount > sourceCount ||
+    before.length !== oldCount ||
+    after.length !== newCount ||
+    sourceLines.slice(start, start + before.length).join('\n') !==
+      before.join('\n')
+  ) {
+    return undefined
+  }
+  sourceLines.splice(start, before.length, ...after)
+  return sourceLines.join('\n')
+}
+
+export function snapshotHunkLines(
+  lines: string[],
+): { before: string[]; after: string[] } | undefined {
+  const before: string[] = []
+  const after: string[] = []
+  for (const line of lines) {
+    if (!line || line === '\\ No newline at end of file') {
+      continue
+    }
+    switch (line[0]) {
+      case ' ':
+        before.push(line.slice(1))
+        after.push(line.slice(1))
+        break
+      case '-':
+        before.push(line.slice(1))
+        break
+      case '+':
+        after.push(line.slice(1))
+        break
+      default:
+        return undefined
+    }
+  }
+  return { before, after }
+}
+
 export function verifyCounterexample(
   patch: string,
   path: string,

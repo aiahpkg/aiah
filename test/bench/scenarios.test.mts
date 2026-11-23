@@ -110,6 +110,26 @@ describe('scenario behavioral assertions on wrong answers', () => {
     expect(result.assertion).toContain('original join logic not preserved')
   })
 
+  it('rejects a lint-clean repair that changes a literal in the original logic', async () => {
+    const result = await codeRepairScenario.run(
+      fakeModel({
+        explanation: 'fixture',
+        fixed: `import { join } from 'node:path'
+export function resolveConfigPath(root, name) {
+  if (name === '') return join(root, 'wrong.json')
+  return join(root, name)
+}`,
+      }),
+    )
+    expect(result.ok).toBe(false)
+    expect(result.score).toBe(0)
+    expect(result.verification).toEqual({
+      attempts: 5,
+      firstAttemptPassed: false,
+      passedOnAttempt: undefined,
+    })
+  })
+
   it('fails dedupe when chalk is not suggested', async () => {
     const result = await dedupeCandidateScenario.run(
       fakeModel({ suggestions: [{ packages: ['other'] }] }),

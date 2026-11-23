@@ -137,7 +137,7 @@ export function createBenchResponseRules(): ResponseRule[] {
     {
       response: JSON.stringify({
         explanation: 'Replaced string concatenation with a template literal.',
-        patch: `--- a/greet.js\n+++ b/greet.js\n@@ -1,3 +1,3 @@\n function greet(name) {\n-  console.log("Hello " + name);\n+  console.log(\`Hello \${name}\`);\n }`,
+        patch: `--- a/greet.js\n+++ b/greet.js\n@@ -1,4 +1,4 @@\n function greet(name) {\n   const safeName = \`\${name}\`\n-  console.log("Hello " + safeName);\n+  console.log(\`Hello \${safeName}\`);\n }`,
       }),
       when: text =>
         text.includes(CODE_PATCH_INPUT.slice(0, 30)) &&

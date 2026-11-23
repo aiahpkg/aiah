@@ -65,7 +65,7 @@ export interface AnthropicMessageResult {
   id: string
   model: string
   role: 'assistant'
-  stop_reason: 'end_turn' | 'stop_sequence' | 'tool_use'
+  stop_reason: 'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use'
   stop_sequence: string | null
   type: 'message'
   usage: AnthropicUsage

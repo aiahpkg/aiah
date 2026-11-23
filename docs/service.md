@@ -16,20 +16,25 @@ The default bind address is `127.0.0.1`, and the default port is `8402`. Port `0
 
 | Method | Path                                | Purpose                                                                         |
 | ------ | ----------------------------------- | ------------------------------------------------------------------------------- |
-| `GET`  | `/health`                           | Report service health.                                                          |
+| `GET`  | `/health`                           | Confirm the HTTP service is running.                                            |
+| `GET`  | `/ready`                            | Confirm the configured backend can accept requests.                             |
 | `GET`  | `/v1/models`                        | List the model identity exposed by the OpenAI-compatible API.                   |
 | `POST` | `/v1/chat/completions`              | Accept OpenAI Chat Completions requests.                                        |
 | `POST` | `/v1/chat/completions/input_tokens` | Estimate input token information using the server's supported request handling. |
 | `POST` | `/v1/messages`                      | Accept Anthropic Messages requests.                                             |
 | `POST` | `/v1/messages/count_tokens`         | Count message input tokens using the server's supported request handling.       |
 
-The exact body fields, response shapes, and status codes are defined in the route handlers in `src/shim/server.mts`. Streaming responses adapt the backend stream to the protocol event format. Plain-text backends emulate tool calls through the control-token protocol described in the README.
+The exact response shapes and status codes are defined in [`src/shim/server.mts`](../src/shim/server.mts). Readiness returns HTTP 503 with a reason when the selected backend probe fails. Its default timeout is two seconds.
+
+Chat Completions and Messages streams forward ordinary text as it arrives, including on requests with tools. The shim holds a possible tool call until it can distinguish prose from tool JSON. It emits a Messages `tool_use` block only after generation completes and the arguments parse. Disconnecting cancels backend work for streaming requests. If a backend stream ends without a successful completion marker, the client receives a protocol error. Plain-text backends emulate tool calls through the control-token protocol described in the README.
 
 ## Authentication and limits
 
 The server accepts loopback clients without authentication. Point Anthropic clients at the printed base URL with `ANTHROPIC_BASE_URL` and a non-empty `ANTHROPIC_API_KEY`. Point OpenAI clients at the printed base URL followed by `/v1`; a non-empty API key value is accepted by compatible clients.
 
-The adapter ignores `max_tokens` because the model session interface has no output-token budget. It does not emit a `max_tokens` stop reason. Backend-level output limits may still end a reply.
+The generic adapter uses the backend's output limit for requests that specify `max_tokens`. Native OpenAI tool requests pass the requested output limit through to llama-server. Both paths preserve partial text when the backend reports a token limit. OpenAI reports `length` and Anthropic reports `max_tokens`. Native tool calls must use functions declared in the request, have unique call IDs within the completion, and supply arguments that parse as JSON objects. The shim withholds streamed calls until it receives the completion marker. Interrupted streams and tool calls cut short by a token limit surface as protocol errors. Native responses are limited to 32 MiB. The generic text streams release the generation session when they reach a requested stop sequence. Stopping the shim closes active connections and cancels their model requests.
+
+The native OpenAI path also checks the response against the requested `tool_choice` and `parallel_tool_calls`. A completion that violates those settings returns a protocol error. The generic OpenAI path honors `tool_choice: "none"` by treating the reply as text.
 
 ## Pullfrog on GitHub Actions
 
@@ -40,6 +45,13 @@ The workflow calls `scripts/pullfrog/adapter.mts` to configure OpenCode and
 `scripts/pullfrog/check/finish-reason.mts` to check Aiah’s completion log.
 The provider key is a local placeholder. GitHub Actions runner usage still
 applies.
+
+Pullfrog task runs enable llama.cpp's native function calling with
+`AIAH_LLAMA_NATIVE_TOOLS=true`. OpenCode sends its tool schemas and tool
+results to Aiah as OpenAI Chat Completions messages. Aiah forwards them to
+the local llama-server so Gemma can use its chat template and tool parser.
+The Gemma action starts llama-server with `--jinja` for this path.
+[llama.cpp function calling](https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md)
 
 Use **Actions → Pullfrog → Run workflow** for a short, read-only task. To
 review a small change, include the diff in the prompt. For example, from
@@ -59,9 +71,9 @@ deadline. The scoped OpenCode v1 run advertised two tools and used about
 advertised six tools and used about 5,233 input tokens. Select v1 with the
 workflow’s `opencode` input to compare the clients.
 
-On a streaming Chat Completions request, Aiah forwards ordinary text from
-a streaming backend as it arrives. It holds ambiguous prefixes and possible
-tool calls until it can safely choose between text and a structured tool call.
+On a streaming Chat Completions request, Aiah forwards ordinary text as it
+arrives. The generic tool adapter holds ambiguous prefixes until it can
+choose between text and a structured tool call.
 The pinned Pullfrog OpenCode v2 runner counts text deltas as progress and
 logs the answer when the text block ends. Prompt processing still happens
 before the first text arrives. [Pullfrog event handler](https://github.com/pullfrog/pullfrog/blob/1f9a2b759b9328677661afb465550adeff6e5b58/agents/opencode2.ts#L372-L391)
@@ -75,8 +87,27 @@ response. Pullfrog can make several requests per review.
 Check the answer in **Run Pullfrog against Aiah**. The **Verify Pullfrog
 reached Aiah** step confirms the local model received a request and
 finished a completion. Review the answer separately for accuracy.
-Dispatch with `smoke: true` to require Pullfrog to return the expected final
-text in the last completed response from Aiah.
+Dispatch with `smoke: true` to require the expected final text. Dispatch with
+`tool_smoke: true` to require a completed read-only task. The workflow generates
+a file with a fresh random value. It checks that Aiah used native function
+calling for the tool requests and that Pullfrog's schema-validated result
+contains the exact value from the file.
+
+The workflow also runs a weekly **Pullfrog canary** and accepts `canary: true`
+for a manual run. It uses OpenCode v2 and randomized files: an index points to
+a deliberately missing path and a fallback file with a fresh secret. Aiah's
+opt-in `AIAH_TOOL_TRACE` log records only ordered `read` outcomes, truncated
+SHA-256 hashes of tool-call IDs and paths, and success/missing status; it never
+logs the path, arguments, or file contents. The workflow requires the index
+read, expected missing-read error, fallback read, and exact schema-checked
+secret/source output. It also runs the real review CLI on synthetic clean,
+known-regression, and unsupported/abstention Git refs. The clean ref must have
+supported assertion coverage and no findings; the broken ref must produce the
+known verified finding; the unsupported case must be reported as uncertainty.
+The synthetic review cases still run if the ordered-read task fails after Gemma starts.
+When the model endpoint is available, the broken synthetic ref also records
+Gemma's diagnostic counts separately from independently verified findings.
+The canary runs no proposed code and does not post or push a review.
 
 The workflow disables Pullfrog’s automatic post-run reflection. Capture
 confirmed review feedback as a maintainer-reviewed test or documented contract
@@ -91,7 +122,12 @@ runtime-only image. Prebake and the downloader share `gemma.pin`. The runner
 reserves the baked ranges in that pin and pulls the image while it downloads
 the other ranges. It checks the image's pin label before using any baked data
 and fetches a baked range over
-HTTP only if a matching image is missing that range or it fails verification.
+HTTP if a matching image is missing that range or it fails verification.
+If the default preload image pull fails temporarily, the action pulls the
+pinned runtime image and verifies the missing ranges over HTTP. Explicit
+image overrides and registry authentication failures surface as setup errors.
+The action logs image and model preparation, container startup, and total
+setup time separately from Aiah's first-output and response timings.
 The baked-range cache key includes the pin and the scripts that generate and
 bake it. The budget is at most 256 MiB before image compression. Run
 **Smolmaxxing runtime prebake** on `main` after changing the model pin, then
@@ -141,7 +177,10 @@ took 7–8 seconds, 31,999 tokens took 16–17 minutes, 64,003 tokens took about
 through Aiah produced no text before its 120-second request deadline. The
 focused diagnostics share a three-minute deadline covering token counting and
 inference. The deadline starts inside the review script, after runner and model
-setup. These context stress measurements used synthetic prompts.
+setup. If it expires, the script prints the partial diagnostic counts and exits
+with an error. The same deadline covers reading response bodies. Diagnostic
+responses are capped at 256 KiB, and tokenizer responses at 16 KiB. These
+context stress measurements used synthetic prompts.
 
 Each request reserves 512 tokens for the answer
 and 256 for chat formatting, then budgets one token per UTF-8 byte of the
@@ -149,30 +188,39 @@ instructions and JSON-encoded path, contract, and patch. This conservative
 estimate handles Unicode and JSON escaping without an extra request. Before
 skipping a hunk that exceeds the estimate, Aiah asks the same Gemma server
 to count the formatted prompt. A hunk fits when that count plus the answer
-reserve fits the model window. The ten-hunk run cap is separate.
+reserve fits the model window. Gemma diagnostics are limited to ten hunks per
+run. Deterministic assertion verification has a separate, bounded 100-hunk
+budget, so it can still confirm a later finding after the model-request budget
+is full. Hunks beyond either limit are reported as coverage gaps.
 
-Aiah looks in the reviewed revision for one related test or caller and includes
-a short excerpt and its location when it finds a match. If the excerpt would
-displace the hunk, Aiah retries the budget check with the hunk alone. The
-workflow uses its native Gemma endpoint for focused diagnostics. To enable exact
-counting locally, set `AIAH_REVIEW_BASE_URL` to the native server’s loopback
-`/v1` URL. If a count is unavailable, the reviewer keeps the conservative
-limit and reports the reason for any skip.
+Aiah searches a bounded set of related tests and callers in the reviewed
+revision and tries unchanged test sites until it finds eligible evidence. It
+can check several literal tests in one file and one unchanged, side-effect-free
+caller that directly forwards its arguments to the changed function. Changed
+tests, indirect or effectful callers, unsupported assertions or expressions,
+and ambiguous control flow remain unsupported. If evidence would displace the
+hunk, Aiah retries the budget check with the hunk alone. The workflow uses its
+native Gemma endpoint for focused diagnostics. To enable exact counting locally,
+set `AIAH_REVIEW_BASE_URL` to the native server’s loopback `/v1` URL. If a count
+is unavailable, the reviewer keeps the conservative limit and reports the
+reason for any skip.
 
 Focused reviews prioritize avoiding false alarms. Aiah reports an assertion
 mismatch only when an unchanged test imports the changed function, the same
 literal input satisfied its assertion before the change, and replay shows it
-fails afterward. This applies to a narrow set of single-return JavaScript,
-TypeScript, and Python functions. The verifier reads committed source without
+fails afterward. This applies to a narrow set of pure JavaScript and TypeScript
+expressions and guard/return flows, plus the existing Python assertion subset.
+The verifier reads committed source without
 running code from the proposed change. A free-form review contract can
 supersede a test, so those runs produce model diagnostics only.
 
-The Actions summary contains the independently checked assertion and its
-location, input, expected value, and observed value. It also reports coverage
-gaps and how many eligible hunks received model requests. Committed assertion
-checks still cover selected hunks when Gemma skips them. Unverified model
-suggestions stay in the run log. The assertion verifier supports a limited set
-of functions and test expressions.
+The Actions summary shows the failed assertion's location, input, expected
+value, and observed value. It counts selected hunks where an unchanged committed
+assertion could be replayed on both versions, along with unsupported hunks and
+confirmed findings. Aiah reports each failing assertion once, even when multiple
+hunks independently reproduce the same failure. Other coverage gaps, such as capped or oversized hunks, are
+reported separately. Assertion checks can still run when Gemma skips a hunk.
+Unverified suggestions stay in the run log.
 
 ## Agent client compatibility
 

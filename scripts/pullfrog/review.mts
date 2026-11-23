@@ -3,14 +3,16 @@ import { execFileSync } from 'node:child_process'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 
 import { isMainModule } from '../../src/is-main-module.mts'
+import { readJsonResponse } from '../../src/json-response.mts'
 import { extractJsonFence } from '../../src/json.mts'
 import {
   FOCUSED_REVIEW_TARGET_MS,
   REVIEW_REQUEST_TIMEOUT_MS,
 } from '../repo/smolmaxxing/context.mts'
 import { focusedContextTokens, REVIEW_OUTPUT_TOKENS } from './context.mts'
-import { confirmedFinding } from './review/finding.mts'
-import { findEvidence } from './review/evidence.mts'
+import { checkCommittedAssertion } from './review/finding.mts'
+import { findEvidenceCandidates } from './review/evidence.mts'
+import type { findEvidence } from './review/evidence.mts'
 import {
   countPromptTokens,
   reviewEndpoint,
@@ -19,7 +21,10 @@ import {
 import { verifyCounterexample } from './review/verify.mts'
 
 const MAX_FILES = 100
-const MAX_HUNKS = 10
+const MAX_MODEL_REQUEST_HUNKS = 10
+const MAX_VERIFICATION_HUNKS = 100
+// A 32,768-character answer can expand to six bytes per character in JSON.
+const MAX_MODEL_RESPONSE_BYTES = 256 * 1024
 // Allow room for the model's chat template and special tokens.
 const CHAT_TEMPLATE_TOKENS = 256
 
@@ -29,6 +34,7 @@ export interface ReviewUnit {
   side: 'base' | 'head'
   patch: string
   evidence?: ReturnType<typeof findEvidence>
+  witnesses?: ReturnType<typeof findEvidenceCandidates>
   countedTokens?: number
 }
 
@@ -43,7 +49,7 @@ interface Range {
 }
 
 const gitOptions = [
-  '--literal-pathspecs',
+  '--no-literal-pathspecs',
   'diff',
   '--no-renames',
   '--no-ext-diff',
@@ -61,6 +67,13 @@ export function git(
     maxBuffer,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
+}
+
+export function exactFilePathspecs(path: string): [string, string] {
+  // Literal directory pathspecs still match descendants. Exclude those so a
+  // file replaced by a directory is reviewed separately from its children.
+  // https://git-scm.com/docs/gitglossary
+  return [`:(top,literal)${path}`, `:(top,literal,exclude)${path}/`]
 }
 
 export async function fitReview(
@@ -120,7 +133,7 @@ export async function addHunks(
     gaps.push(label + ' (no text hunks)')
   }
   for (const [index, patch] of patches.entries()) {
-    if (verificationUnits.length === MAX_HUNKS) {
+    if (verificationUnits.length >= MAX_VERIFICATION_HUNKS) {
       gaps.push(
         label +
           ' (' +
@@ -142,10 +155,21 @@ export async function addHunks(
     const line =
       Number(side === 'base' ? header[1] : header[2]) + Math.max(0, context)
     const unit: ReviewUnit = { path, line, side, patch }
-    unit.evidence = findEvidence(cwd, side === 'base' ? base : range.head, unit)
+    unit.witnesses = findEvidenceCandidates(
+      cwd,
+      side === 'base' ? base : range.head,
+      unit,
+    )
+    unit.evidence = unit.witnesses[0]
     verificationUnits.push({ ...unit })
     if (window === undefined) {
       units.push(unit)
+      continue
+    }
+    if (units.length >= MAX_MODEL_REQUEST_HUNKS) {
+      gaps.push(
+        `${label}:${line} (model request hunk limit of ${MAX_MODEL_REQUEST_HUNKS} reached)`,
+      )
       continue
     }
     let gap = await fitReview(
@@ -181,7 +205,7 @@ export async function readChanges(cwd: string, range: Range) {
     }
   }
   const base = git(cwd, ['merge-base', range.base, range.head]).trim()
-  const paths = range.path === undefined ? [] : [range.path]
+  const paths = range.path === undefined ? [] : exactFilePathspecs(range.path)
   const records = git(cwd, [
     ...gitOptions,
     '--numstat',
@@ -207,7 +231,7 @@ export async function readChanges(cwd: string, range: Range) {
       gaps.push(label + ' (binary change)')
       continue
     }
-    if (verificationUnits.length === MAX_HUNKS) {
+    if (verificationUnits.length >= MAX_VERIFICATION_HUNKS) {
       gaps.push(label + ' (hunk limit reached)')
       continue
     }
@@ -215,7 +239,14 @@ export async function readChanges(cwd: string, range: Range) {
     try {
       diff = git(
         cwd,
-        [...gitOptions, '--unified=4', base, range.head, '--', path],
+        [
+          ...gitOptions,
+          '--unified=4',
+          base,
+          range.head,
+          '--',
+          ...exactFilePathspecs(path),
+        ],
         256 * 1024,
       )
     } catch (err) {
@@ -287,13 +318,14 @@ export async function askReviewer(
   endpoint: URL,
   signal: AbortSignal,
 ): Promise<string> {
+  const requestSignal = AbortSignal.any([
+    signal,
+    AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
+  ])
   const response = await fetch(endpoint, {
     method: 'POST',
     redirect: 'error',
-    signal: AbortSignal.any([
-      signal,
-      AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
-    ]),
+    signal: requestSignal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       model: 'llama-server',
@@ -305,12 +337,21 @@ export async function askReviewer(
     }),
   })
   if (!response.ok) {
+    void response.body?.cancel().catch(() => undefined)
     throw new Error('Local model returned HTTP ' + response.status)
   }
-  const body = await response.json()
-  const choice = body?.choices?.[0]
+  const body = (await readJsonResponse(response, requestSignal, {
+    bytes: MAX_MODEL_RESPONSE_BYTES,
+    source: 'Local model',
+  })) as { choices?: unknown; error?: unknown } | null
+  const choices = body?.choices
+  if (body?.error != null || !Array.isArray(choices) || choices.length !== 1) {
+    throw new Error('Incomplete local model response')
+  }
+  const choice = choices[0]
   if (
     choice?.finish_reason !== 'stop' ||
+    (choice.index !== undefined && choice.index !== 0) ||
     typeof choice.message?.content !== 'string'
   ) {
     throw new Error('Incomplete local model response')
@@ -388,14 +429,34 @@ export function reportVerifiedFindings(
   cwd: string,
   changes: Awaited<ReturnType<typeof readChanges>>,
   contract: string,
-): void {
-  let findings = 0
+): { supported: number; unsupported: number; findings: number } {
+  const findings = new Set<string>()
+  let supported = 0
   // A free-form contract may intentionally supersede an existing test.
   if (!contract.trim()) {
     for (const unit of changes.verificationUnits) {
-      const finding = confirmedFinding(cwd, changes.base, changes.head, unit)
+      const result = checkCommittedAssertion(
+        cwd,
+        changes.base,
+        changes.head,
+        unit,
+      )
+      if (result.supported) {
+        supported++
+      }
+      const finding = result.finding
       if (finding) {
-        findings++
+        const key = JSON.stringify([
+          unit.path,
+          finding.test,
+          finding.line,
+          finding.function,
+          finding.input,
+        ])
+        if (findings.has(key)) {
+          continue
+        }
+        findings.add(key)
         console.log(
           `${JSON.stringify(unit.path)}:${unit.line} — ${finding.function} with ${JSON.stringify(finding.input)} now returns ${JSON.stringify(finding.actual)}. ` +
             `The unchanged assertion at ${JSON.stringify(finding.test)}:${finding.line} expects ${JSON.stringify(finding.expected)}, which the previous version returned.`,
@@ -403,8 +464,15 @@ export function reportVerifiedFindings(
       }
     }
   }
-  if (!findings) {
+  if (findings.size === 0) {
     console.log('No independently verified findings.')
+  }
+  return {
+    supported,
+    unsupported: contract.trim()
+      ? 0
+      : changes.verificationUnits.length - supported,
+    findings: findings.size,
   }
 }
 
@@ -458,6 +526,9 @@ export async function reportDiagnostics(
   if (failed) {
     throw new Error('Model diagnostic errors on ' + failed + ' hunk(s).')
   }
+  if (signal.aborted) {
+    throw new Error('Model diagnostics exceeded the shared deadline.')
+  }
 }
 
 export async function main(args: string[], cwd = process.cwd()): Promise<void> {
@@ -501,14 +572,14 @@ export async function main(args: string[], cwd = process.cwd()): Promise<void> {
     signal,
   })
   console.error('Focused review ' + changes.base + ' → ' + changes.head)
-  reportVerifiedFindings(cwd, changes, contract)
+  const assertionCoverage = reportVerifiedFindings(cwd, changes, contract)
   for (const gap of changes.gaps) {
     console.log('Coverage gap: ' + gap)
   }
   console.log(
     contract.trim()
       ? 'Committed assertion verification skipped for the supplied contract.'
-      : `Checked ${changes.verificationUnits.length} hunks for supported committed assertions.`,
+      : `Committed assertion coverage: ${assertionCoverage.supported} supported, ${assertionCoverage.unsupported} unsupported, ${assertionCoverage.findings} findings across ${changes.verificationUnits.length} hunks.`,
   )
   if (endpoint && signal) {
     await reportDiagnostics(changes.units, contract, endpoint, signal)

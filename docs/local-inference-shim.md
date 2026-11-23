@@ -56,6 +56,9 @@ and llama-server's multi-model `/models` family.
   with `stop_reason` plus usage, `message_stop`); OpenAI gets
   `chat.completion.chunk` frames ending in `data: [DONE]`, with a usage-only
   frame when `stream_options.include_usage` asks for one.
+- Incremental text on both APIs, including requests with tools. The shim holds
+  prefixes that could be tool calls and sends tool arguments once validated.
+  Disconnecting the client cancels the active request.
 - System prompts as a string or a block array, plus OpenAI's `developer` role;
   `cache_control` markers are accepted and ignored.
 - Tool use over a text-only backend interface: tool definitions become a
@@ -71,18 +74,18 @@ and llama-server's multi-model `/models` family.
   for OpenAI.
 - A model-less OpenAI request, the way llama-server tolerates it: a single
   model has nothing to route, so an absent `model` takes the shim's own id.
+- One OpenAI completion choice per request. Leave `n` unset or use `n: 1`.
+  Requests for multiple choices return HTTP 400. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+- A 32 MiB request body limit for both API formats. Oversized requests return
+  HTTP 413 in the format of the requested route.
 
 ## What real agent runs would still need
 
-- True incremental streaming. The backend reply is fully buffered before the
-  replay because tool detection needs the whole reply, so time to first token
-  equals full generation time.
 - Prompt caching. Every turn re-prefills the entire conversation; with Claude
   Code's default ~30k-token surface that is 60-70 s per call on a 7B.
 - Parallel tool calls: only the first JSON object in a reply is detected.
 - Enforced `max_tokens`, request-supplied `temperature` (decoding is pinned
-  greedy), real tokenizer counts, images, thinking blocks, `tool_choice`,
-  request cancellation.
+  greedy), real tokenizer counts, images, thinking blocks, and `tool_choice`.
 
 ## Measured verdict with Claude Code 2.1.219
 

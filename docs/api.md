@@ -45,7 +45,7 @@ The same `src/node.mts` declaration lists Node-only option and result types. The
 
 ## Benchmark API
 
-The `@jdalton/aiah/bench` subpath exports `allScenarios`, `runEval`, `formatReport`, and the `EvalRunOptions`, `EvalReport`, `Scenario`, and `ScenarioResult` types. See [`src/bench/index.mts`](../src/bench/index.mts) for the signatures. Evaluation can use the simulator or a supplied model; report evidence identifies whether results came from a real backend, simulator, or unverified source.
+The `@jdalton/aiah/bench` subpath exports `allScenarios`, `runEval`, `formatReport`, and the `EvalRunOptions`, `EvalReport`, `Scenario`, and `ScenarioResult` types. See [`src/bench/index.mts`](../src/bench/index.mts) for the signatures. Evaluation can use the simulator or a supplied model; report evidence identifies whether results came from a real backend, simulator, or unverified source. A scenario that throws is recorded as a failure and evaluation continues. Cancellation ends the run. For scenarios with verified retries, `verification` reports whether the first attempt passed and which attempt was accepted. The lint-repair benchmark compares syntax trees to preserve behavior outside the diagnosed fixes.
 
 ## Runtime behavior and related references
 

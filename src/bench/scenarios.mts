@@ -57,6 +57,7 @@ import {
   hasStrictEquality,
   importsSymbol,
   isTemplateLiteralPatch,
+  repairPreservesBehavior,
   repairResolvesLintErrors,
 } from './verify-oracles.mts'
 
@@ -82,6 +83,13 @@ export interface ScenarioResult {
    * by `runEval`; scenarios never set it themselves.
    */
   durationMs?: number | undefined
+  verification?:
+    | {
+        attempts: number
+        firstAttemptPassed: boolean
+        passedOnAttempt?: number | undefined
+      }
+    | undefined
   name: string
   ok: boolean
   raw: string
@@ -196,22 +204,37 @@ export const alertSummaryScenario: Scenario = {
 export const codePatchScenario: Scenario = {
   name: 'code-patch-template-literal',
   async run(model) {
+    let attempts = 0
+    let firstAttemptPassed = false
+    let passedOnAttempt: number | undefined
     const result = await generateVerified(
       () =>
         generateCodePatch(model, CODE_PATCH_INPUT, 'use a template literal'),
       value => isTemplateLiteralPatch(value, CODE_PATCH_INPUT),
       5,
+      observation => {
+        attempts = observation.attempt
+        if (observation.attempt === 1) {
+          firstAttemptPassed = observation.verified
+        }
+        if (observation.verified) {
+          passedOnAttempt = observation.attempt
+        }
+      },
     )
-    return scoreTaskResult(result, value => {
-      const hasTemplate = isTemplateLiteralPatch(value, CODE_PATCH_INPUT)
-      return {
-        __proto__: null,
-        ok: hasTemplate,
-        assertion: hasTemplate
-          ? 'produced template-literal patch'
-          : 'expected template-literal patch',
-      }
-    })
+    return {
+      ...scoreTaskResult(result, value => {
+        const hasTemplate = isTemplateLiteralPatch(value, CODE_PATCH_INPUT)
+        return {
+          __proto__: null,
+          ok: hasTemplate,
+          assertion: hasTemplate
+            ? 'produced template-literal patch'
+            : 'expected template-literal patch',
+        }
+      }),
+      verification: { attempts, firstAttemptPassed, passedOnAttempt },
+    }
   },
   task: 'patch',
 }
@@ -228,6 +251,10 @@ export const codeRepairScenario: Scenario = {
       'Lint errors:',
       CODE_REPAIR_LINT_ERRORS,
     ].join('\n')
+    let attempts = 0
+    let firstAttemptPassed = false
+    let passedOnAttempt: number | undefined
+    let lastCandidate: { fixed: string } | undefined
     const result = await generateVerified(
       () =>
         model.promptStructured(prompt, {
@@ -236,33 +263,59 @@ export const codeRepairScenario: Scenario = {
           systemPrompt:
             'You are a code-repair assistant. Output valid JSON only.',
         }),
-      value => repairResolvesLintErrors(value, CODE_REPAIR_LINT_ERRORS),
+      value =>
+        repairResolvesLintErrors(value, CODE_REPAIR_LINT_ERRORS) &&
+        repairPreservesBehavior(
+          value.fixed,
+          CODE_REPAIR_INPUT,
+          CODE_REPAIR_LINT_ERRORS,
+        ),
       5,
+      observation => {
+        attempts = observation.attempt
+        lastCandidate = observation.result.data
+        if (observation.attempt === 1) {
+          firstAttemptPassed = observation.verified
+        }
+        if (observation.verified) {
+          passedOnAttempt = observation.attempt
+        }
+      },
     )
-    return scoreTaskResult(result, value => {
-      const fixed = value.fixed
-      const usesStrictEquality = hasStrictEquality(fixed)
-      const removedUnusedImport = !importsSymbol(fixed, 'deepEqual')
-      const keptLogic = callsSymbol(fixed, 'join')
-      const failures: string[] = []
-      if (!usesStrictEquality) {
-        failures.push('eqeqeq not fixed')
-      }
-      if (!removedUnusedImport) {
-        failures.push('unused deepEqual import not removed')
-      }
-      if (!keptLogic) {
-        failures.push('original join logic not preserved')
-      }
+    const scored = scoreTaskResult(result, () => {
       return {
         __proto__: null,
-        ok: failures.length === 0,
-        assertion:
-          failures.length === 0
-            ? 'fixed file passes the lint re-check'
-            : `expected lint-clean repair: ${failures.join('; ')}`,
+        ok: true,
+        assertion: 'lint fixes preserve the original syntax tree',
       }
     })
+    if (!result.ok && lastCandidate !== undefined) {
+      const failures: string[] = []
+      if (!hasStrictEquality(lastCandidate.fixed)) {
+        failures.push('eqeqeq not fixed')
+      }
+      if (importsSymbol(lastCandidate.fixed, 'deepEqual')) {
+        failures.push('unused deepEqual import not removed')
+      }
+      if (!callsSymbol(lastCandidate.fixed, 'join')) {
+        failures.push('original join logic not preserved')
+      }
+      if (
+        repairResolvesLintErrors(lastCandidate, CODE_REPAIR_LINT_ERRORS) &&
+        !repairPreservesBehavior(
+          lastCandidate.fixed,
+          CODE_REPAIR_INPUT,
+          CODE_REPAIR_LINT_ERRORS,
+        )
+      ) {
+        failures.push('behavior changed beyond the requested lint fixes')
+      }
+      scored.assertion = `repair rejected: ${failures.join('; ')}`
+    }
+    return {
+      ...scored,
+      verification: { attempts, firstAttemptPassed, passedOnAttempt },
+    }
   },
   task: 'patch',
 }

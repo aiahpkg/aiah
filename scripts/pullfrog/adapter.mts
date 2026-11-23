@@ -12,11 +12,14 @@ export function configureAdapter(env = process.env, cwd = process.cwd()): void {
     AIAH_CONTEXT && /^\d+$/.test(AIAH_CONTEXT),
     'Set AIAH_CONTEXT to the model context size',
   )
-  const permission = {
+  const permission: Record<string, string> = {
     '*': 'deny',
     read: 'allow',
     pullfrog_report_progress: 'allow',
     pullfrog_select_mode: 'allow',
+  }
+  if (env.PULLFROG_TOOL_SMOKE === 'true') {
+    permission.pullfrog_set_output = 'allow'
   }
   mkdirSync(join(cwd, '.opencode'), { recursive: true })
   writeFileSync(

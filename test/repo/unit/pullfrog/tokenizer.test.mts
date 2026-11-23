@@ -51,6 +51,7 @@ it.each([
   { input_tokens: '37' },
   { input_tokens: -1 },
   { input_tokens: 1.5 },
+  { input_tokens: 37, error: { message: 'tokenization failed' } },
 ])('rejects an invalid token count response', async payload => {
   vi.stubGlobal(
     'fetch',
@@ -67,4 +68,32 @@ it('reports a tokenizer HTTP failure', async () => {
     vi.fn(async () => new Response(null, { status: 503 })),
   )
   await expect(countPromptTokens(base, messages)).rejects.toThrow('HTTP 503')
+})
+
+it('cancels a tokenizer response stuck after headers when the review deadline expires', async () => {
+  const started = Promise.withResolvers<void>()
+  const cancel = vi.fn()
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          new ReadableStream({
+            pull() {
+              started.resolve()
+              return new Promise<void>(() => undefined)
+            },
+            cancel,
+          }),
+        ),
+    ),
+  )
+  const controller = new AbortController()
+  const pending = expect(
+    countPromptTokens(base, messages, controller.signal),
+  ).rejects.toThrow('review deadline')
+  await started.promise
+  controller.abort(new Error('review deadline'))
+  await pending
+  expect(cancel).toHaveBeenCalledOnce()
 })

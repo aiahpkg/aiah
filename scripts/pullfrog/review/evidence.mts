@@ -2,7 +2,7 @@
 import { spawnSync } from 'node:child_process'
 import { posix } from 'node:path'
 
-interface Evidence {
+export interface Evidence {
   path: string
   line: number
   text: string
@@ -48,24 +48,24 @@ export function changedSymbol(cwd: string, revision: string, unit: Unit) {
     .find(Boolean)
 }
 
-export function findEvidence(
+export function findEvidenceCandidates(
   cwd: string,
   revision: string,
   unit: Unit,
-): Evidence | undefined {
+): Evidence[] {
   if (!/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(revision)) {
-    return undefined
+    return []
   }
   const module = unit.path.replace(extension, '')
   const stem = posix.basename(
     module.endsWith('/index') ? posix.dirname(module) : module,
   )
   if (!extension.test(unit.path) || !stem) {
-    return undefined
+    return []
   }
   const symbol = changedSymbol(cwd, revision, unit)
   if (!symbol) {
-    return undefined
+    return []
   }
   const listing = readGit(
     cwd,
@@ -93,7 +93,7 @@ export function findEvidence(
     512 * 1024,
   )
   if (!listing) {
-    return undefined
+    return []
   }
   const paths = listing
     .split('\0')
@@ -110,6 +110,7 @@ export function findEvidence(
   const call = new RegExp(
     '(?:^|[^\\w$])' + symbol.replaceAll('$', '\\$') + '\\s*\\(',
   )
+  const candidates: Evidence[] = []
   for (const path of paths.slice(0, 24)) {
     const source = readGit(
       cwd,
@@ -161,7 +162,7 @@ export function findEvidence(
     const first = /(?:expect|assert\.\w+)\(\s*$/.test(lines[used - 1] ?? '')
       ? used - 1
       : used
-    return {
+    candidates.push({
       path,
       line: first + 1,
       text: lines
@@ -170,7 +171,15 @@ export function findEvidence(
         .trim()
         .slice(0, 500),
       kind: testPath(path) ? 'test' : 'caller',
-    }
+    })
   }
-  return undefined
+  return candidates
+}
+
+export function findEvidence(
+  cwd: string,
+  revision: string,
+  unit: Unit,
+): Evidence | undefined {
+  return findEvidenceCandidates(cwd, revision, unit)[0]
 }

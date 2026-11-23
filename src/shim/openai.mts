@@ -46,6 +46,16 @@ export interface OpenAiToolCall {
   type: 'function'
 }
 
+export type OpenAiToolChoice =
+  | 'auto'
+  | 'none'
+  | 'required'
+  | { type: 'function'; function: { name: string } }
+  | {
+      type: 'allowed_tools'
+      allowed_tools: { mode: 'auto' | 'required'; tools: OpenAiTool[] }
+    }
+
 export interface OpenAiRequestMessage {
   content: unknown
   role: 'assistant' | 'developer' | 'system' | 'tool' | 'user'
@@ -58,10 +68,13 @@ export interface OpenAiChatRequest {
   max_tokens?: number | undefined
   messages: OpenAiRequestMessage[]
   model: string
+  n?: 1 | null | undefined
+  parallel_tool_calls?: boolean | undefined
   stop?: string | string[] | undefined
   stream?: boolean | undefined
   stream_options?: { include_usage?: boolean | undefined } | undefined
   temperature?: number | undefined
+  tool_choice?: OpenAiToolChoice | null | undefined
   tools?: OpenAiTool[] | undefined
   top_k?: number | undefined
 }
@@ -72,7 +85,7 @@ export interface OpenAiChoiceMessage {
   tool_calls?: OpenAiToolCall[] | undefined
 }
 
-export type OpenAiFinishReason = 'stop' | 'tool_calls'
+export type OpenAiFinishReason = 'length' | 'stop' | 'tool_calls'
 
 export interface OpenAiChoice {
   finish_reason: OpenAiFinishReason

@@ -28,6 +28,21 @@ describe('generateVerified', () => {
     expect(calls).toBe(2)
   })
 
+  it('records first-attempt and eventual acceptance separately', async () => {
+    const observed: Array<{ attempt: number; verified: boolean }> = []
+    const queue: Array<TaskResult<number>> = [ok(1), ok(2)]
+    await generateVerified(
+      async () => queue.shift()!,
+      data => data === 2,
+      5,
+      ({ attempt, verified }) => observed.push({ attempt, verified }),
+    )
+    expect(observed).toEqual([
+      { attempt: 1, verified: false },
+      { attempt: 2, verified: true },
+    ])
+  })
+
   it('rejects the last candidate when none verifies', async () => {
     const queue: Array<TaskResult<number>> = [ok(1), fail('boom'), ok(2)]
     const result = await generateVerified(
@@ -73,5 +88,22 @@ describe('generateVerified', () => {
     expect(result.ok).toBe(false)
     expect(result.data).toBeUndefined()
     expect(result.raw).toBe('7')
+  })
+
+  it('rejects an ok result with no data and reports that verification could not run', async () => {
+    const observed: Array<{ attempt: number; verified: boolean }> = []
+    const result = await generateVerified(
+      async () => ({ ok: true, raw: 'empty result' }),
+      () => true,
+      1,
+      ({ attempt, verified }) => observed.push({ attempt, verified }),
+    )
+    expect(result).toEqual({
+      error: 'model result has no data to verify',
+      model: undefined,
+      ok: false,
+      raw: 'empty result',
+    })
+    expect(observed).toEqual([{ attempt: 1, verified: false }])
   })
 })

@@ -26,7 +26,7 @@ export async function runBrowserSmoke(): Promise<boolean> {
         response: JSON.stringify({
           explanation: 'Use interpolation.',
           patch:
-            '--- a/greet.js\n+++ b/greet.js\n@@ -1,3 +1,3 @@\n function greet(name) {\n-  console.log("Hello " + name);\n+  console.log(`Hello ${name}`);\n }\n',
+            '--- a/greet.js\n+++ b/greet.js\n@@ -1,4 +1,4 @@\n function greet(name) {\n   const safeName = `${name}`\n-  console.log("Hello " + safeName);\n+  console.log(`Hello ${safeName}`);\n }\n',
         }),
       },
     ],

@@ -32,7 +32,8 @@ node_modules/chalk@4.1.2 (transitive via gradient-string)
 node_modules/ansi-styles@4.3.0 (transitive via chalk@4.1.2)`
 
 export const CODE_PATCH_INPUT = `function greet(name) {
-  console.log("Hello " + name);
+  const safeName = \`\${name}\`
+  console.log("Hello " + safeName);
 }`
 
 export const CODE_REPAIR_INPUT = `import { deepEqual } from 'node:assert'

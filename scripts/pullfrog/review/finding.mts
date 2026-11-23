@@ -4,8 +4,14 @@ import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 
 import type { ReviewUnit } from '../review.mts'
-import { assertionWitness } from './assertion.mts'
-import { verifyCounterexample } from './verify.mts'
+import {
+  callerPassthrough,
+  assertionWitness,
+  assertionWitnesses,
+  passthroughTestSource,
+} from './assertion.mts'
+import { applySnapshotHunk, verifyCounterexample } from './verify.mts'
+import { findEvidenceCandidates } from './evidence.mts'
 
 export function run(
   command: string,
@@ -58,6 +64,20 @@ export function witness(
     : undefined
 }
 
+export function witnesses(
+  cwd: string,
+  path: string,
+  testPath: string,
+  source: string,
+  test: string,
+) {
+  if (!path.endsWith('.py')) {
+    return assertionWitnesses(path, testPath, source, test)
+  }
+  const only = witness(cwd, path, testPath, source, test)
+  return only ? [only] : []
+}
+
 export function plainPythonModules(
   cwd: string,
   base: string,
@@ -91,6 +111,59 @@ export function plainPythonModules(
   return true
 }
 
+export function matchingCallPairs(
+  cwd: string,
+  base: string,
+  head: string,
+  path: string,
+  testPath: string,
+  test: string,
+): Array<
+  readonly [
+    NonNullable<ReturnType<typeof assertionWitness>>,
+    NonNullable<ReturnType<typeof assertionWitness>>,
+  ]
+> {
+  const oldSource = regularBlob(cwd, base, path)
+  const newSource = regularBlob(cwd, head, path)
+  if (!oldSource || !newSource) {
+    return []
+  }
+  const oldCalls = witnesses(cwd, path, testPath, oldSource, test)
+  const newCalls = witnesses(cwd, path, testPath, newSource, test)
+  return pairCalls(oldCalls, newCalls)
+}
+
+export function pairCalls(
+  oldCalls: ReturnType<typeof witnesses>,
+  newCalls: ReturnType<typeof witnesses>,
+): Array<
+  readonly [
+    NonNullable<ReturnType<typeof assertionWitness>>,
+    NonNullable<ReturnType<typeof assertionWitness>>,
+  ]
+> {
+  const pairs: Array<
+    readonly [
+      NonNullable<ReturnType<typeof assertionWitness>>,
+      NonNullable<ReturnType<typeof assertionWitness>>,
+    ]
+  > = []
+  for (const oldCall of oldCalls) {
+    const newCall = newCalls.find(
+      call =>
+        call.name === oldCall.name &&
+        isDeepStrictEqual(call.input, oldCall.input) &&
+        isDeepStrictEqual(call.expected, oldCall.expected) &&
+        call.line === oldCall.line,
+    )
+    if (newCall) {
+      pairs.push([oldCall, newCall])
+    }
+  }
+  return pairs
+}
+
 export function matchingCalls(
   cwd: string,
   base: string,
@@ -99,24 +172,7 @@ export function matchingCalls(
   testPath: string,
   test: string,
 ) {
-  const oldSource = regularBlob(cwd, base, path)
-  const newSource = regularBlob(cwd, head, path)
-  if (!oldSource || !newSource) {
-    return
-  }
-  const oldCall = witness(cwd, path, testPath, oldSource, test)
-  const newCall = witness(cwd, path, testPath, newSource, test)
-  if (
-    !oldCall ||
-    !newCall ||
-    oldCall.name !== newCall.name ||
-    !isDeepStrictEqual(oldCall.input, newCall.input) ||
-    !isDeepStrictEqual(oldCall.expected, newCall.expected) ||
-    oldCall.line !== newCall.line
-  ) {
-    return
-  }
-  return [oldCall, newCall] as const
+  return matchingCallPairs(cwd, base, head, path, testPath, test)[0]
 }
 
 export function breaksAssertion(
@@ -138,52 +194,179 @@ export function breaksAssertion(
   return matches(observed.before) && !matches(observed.after)
 }
 
+// oxlint-disable-next-line complexity -- combine bounded evidence, hunk isolation, and replay gates fail-closed.
+export function checkCommittedAssertion(
+  cwd: string,
+  base: string,
+  head: string,
+  unit: ReviewUnit,
+) {
+  if (unit.side !== 'head') {
+    return { supported: false as const, finding: undefined }
+  }
+  if (
+    unit.path.endsWith('.py') &&
+    !plainPythonModules(cwd, base, head, unit.path)
+  ) {
+    return { supported: false as const, finding: undefined }
+  }
+  const evidenceSites =
+    unit.evidence?.kind === 'caller'
+      ? [unit.evidence]
+      : unit.witnesses?.length
+        ? unit.witnesses
+        : unit.evidence
+          ? [unit.evidence]
+          : []
+  let supported = false
+  const targetBefore = regularBlob(cwd, base, unit.path)
+  const targetAfter = regularBlob(cwd, head, unit.path)
+  if (!targetBefore || !targetAfter) {
+    return { supported: false as const, finding: undefined }
+  }
+  for (const evidence of evidenceSites) {
+    const testSites: Array<{
+      path: string
+      source: string
+      calls: ReturnType<typeof pairCalls>
+    }> = []
+    if (evidence.kind === 'test') {
+      const test = regularBlob(cwd, head, evidence.path)
+      if (!test || test !== regularBlob(cwd, base, evidence.path)) {
+        continue
+      }
+      testSites.push({
+        path: evidence.path,
+        source: test,
+        calls: pairCalls(
+          witnesses(cwd, unit.path, evidence.path, targetBefore, test),
+          witnesses(cwd, unit.path, evidence.path, targetAfter, test),
+        ),
+      })
+    } else {
+      const callerBefore = regularBlob(cwd, base, evidence.path)
+      const callerAfter = regularBlob(cwd, head, evidence.path)
+      if (!callerBefore || callerBefore !== callerAfter) {
+        continue
+      }
+      const passthrough = callerPassthrough(
+        evidence.path,
+        unit.path,
+        callerAfter,
+      )
+      if (!passthrough) {
+        continue
+      }
+      const callerTests = findEvidenceCandidates(cwd, head, {
+        path: evidence.path,
+        line: evidence.line,
+        patch: unit.patch,
+      }).filter(site => site.kind === 'test')
+      for (const callerTest of callerTests) {
+        const test = regularBlob(cwd, head, callerTest.path)
+        if (!test || test !== regularBlob(cwd, base, callerTest.path)) {
+          continue
+        }
+        const targetTest = passthroughTestSource(
+          evidence.path,
+          unit.path,
+          passthrough.callerName,
+          passthrough.targetName,
+          callerTest.path,
+          test,
+        )
+        if (!targetTest) {
+          continue
+        }
+        testSites.push({
+          path: callerTest.path,
+          source: targetTest,
+          calls: pairCalls(
+            witnesses(
+              cwd,
+              unit.path,
+              callerTest.path,
+              targetBefore,
+              targetTest,
+            ),
+            witnesses(cwd, unit.path, callerTest.path, targetAfter, targetTest),
+          ),
+        })
+      }
+    }
+    for (const site of testSites) {
+      for (const [oldCall, newCall] of site.calls) {
+        const oldSource = regularBlob(cwd, base, unit.path)
+        if (!oldSource) {
+          continue
+        }
+        const isolatedSource = applySnapshotHunk(oldSource, unit.patch)
+        if (isolatedSource === undefined) {
+          continue
+        }
+        const isolatedCalls = witnesses(
+          cwd,
+          unit.path,
+          site.path,
+          isolatedSource,
+          site.source,
+        )
+        const isolatedCall = isolatedCalls.find(
+          call =>
+            call.name === oldCall.name &&
+            isDeepStrictEqual(call.input, oldCall.input) &&
+            isDeepStrictEqual(call.expected, oldCall.expected) &&
+            call.line === oldCall.line,
+        )
+        if (!isolatedCall) {
+          continue
+        }
+        const isolated = verifyCounterexample(
+          '-return ' +
+            oldCall.expression +
+            '\n+return ' +
+            isolatedCall.expression,
+          unit.path,
+          newCall.input,
+        )
+        const complete = verifyCounterexample(
+          '-return ' + oldCall.expression + '\n+return ' + newCall.expression,
+          unit.path,
+          newCall.input,
+        )
+        if (!isolated || !complete || !isDeepStrictEqual(isolated, complete)) {
+          continue
+        }
+        supported = true
+        const expected = newCall.expected
+        if (!breaksAssertion(unit.path.endsWith('.py'), expected, isolated)) {
+          continue
+        }
+        return {
+          supported: true as const,
+          finding: {
+            test: site.path,
+            line: newCall.line,
+            function: newCall.name,
+            input: newCall.input,
+            expected,
+            actual: isolated.after,
+          },
+        }
+      }
+    }
+  }
+  return {
+    supported,
+    finding: undefined,
+  }
+}
+
 export function confirmedFinding(
   cwd: string,
   base: string,
   head: string,
   unit: ReviewUnit,
 ) {
-  const evidence = unit.evidence
-  if (!evidence || evidence.kind !== 'test' || unit.side !== 'head') {
-    return
-  }
-  if (
-    unit.path.endsWith('.py') &&
-    !plainPythonModules(cwd, base, head, unit.path)
-  ) {
-    return
-  }
-  const test = regularBlob(cwd, head, evidence.path)
-  if (!test || test !== regularBlob(cwd, base, evidence.path)) {
-    return
-  }
-  const calls = matchingCalls(cwd, base, head, unit.path, evidence.path, test)
-  if (!calls) {
-    return
-  }
-  const [oldCall, newCall] = calls
-  // The accepted function consists solely of its return. Require this very
-  // hunk to change that expression and to yield the same replay.
-  const observed = verifyCounterexample(unit.patch, unit.path, newCall.input)
-  const complete = verifyCounterexample(
-    '-return ' + oldCall.expression + '\n+return ' + newCall.expression,
-    unit.path,
-    newCall.input,
-  )
-  if (!observed || !isDeepStrictEqual(complete, observed)) {
-    return
-  }
-  const expected = newCall.expected
-  if (!breaksAssertion(unit.path.endsWith('.py'), expected, observed)) {
-    return
-  }
-  return {
-    test: evidence.path,
-    line: newCall.line,
-    function: newCall.name,
-    input: newCall.input,
-    expected,
-    actual: observed.after,
-  }
+  return checkCommittedAssertion(cwd, base, head, unit).finding
 }

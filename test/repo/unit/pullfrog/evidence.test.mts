@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 
-import { findEvidence } from '../../../../scripts/pullfrog/review/evidence.mts'
+import {
+  findEvidence,
+  findEvidenceCandidates,
+} from '../../../../scripts/pullfrog/review/evidence.mts'
 
 it('quotes the related call from the frozen tree and skips same-name modules', () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-evidence-'))
@@ -47,6 +50,15 @@ it('quotes the related call from the frozen tree and skips same-name modules', (
       text: 'const result = delay()\nexpect(result).toBe(42)',
       kind: 'test',
     })
+    expect(
+      findEvidenceCandidates(cwd, revision, unit).map(site => [
+        site.path,
+        site.kind,
+      ]),
+    ).toEqual([
+      ['timing.test.ts', 'test'],
+      ['consumer.ts', 'caller'],
+    ])
     git('rm', '-qf', 'timing.test.ts')
     expect(findEvidence(cwd, git('write-tree'), unit)).toMatchObject({
       path: 'consumer.ts',

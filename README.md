@@ -1,6 +1,6 @@
 # 🐦‍🔥 aiah
 
-<picture><img src="assets/coverage.svg?v=1f83ce8004e5" height="20" alt="Source line coverage" /></picture>
+<picture><img src="assets/coverage.svg?v=c512e28cc58e" height="20" alt="Source line coverage" /></picture>
 
 Aiah runs local AI tasks with the models and
 tools available in your environment.
@@ -197,10 +197,9 @@ would at `llama-server`:
 OPENAI_BASE_URL=http://127.0.0.1:8402/v1 OPENAI_API_KEY=anything
 ```
 
-Known limitation: the shim ignores `max_tokens` in the request - aiah's
-session interface has no output-token budget - and never emits a `max_tokens`
-stop reason, so a reply cut short by the engine itself (for example
-llama-server's own `n_predict` default) arrives as `end_turn`.
+The generic shim uses the backend's output-token budget. If the backend
+reports that it reached the limit, the shim returns the partial text with
+OpenAI's `length` finish reason or Anthropic's `max_tokens` stop reason.
 
 </details>
 
