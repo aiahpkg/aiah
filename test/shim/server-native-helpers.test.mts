@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { expect, it, vi } from 'vitest'
 
+import { LlamaRequestError } from '../../src/backends/llama-server.mts'
 import {
   appendNativeContent,
   appendNativeToolDelta,
@@ -12,6 +13,7 @@ import {
   assertToolArguments,
   assertToolCallsForFinishReason,
   choiceHasOutput,
+  describeShimFailure,
   firstNativeChoice,
   hashToolTraceValue,
   handleNativeChatCompletion,
@@ -57,6 +59,27 @@ function nativeState(): NativeStreamState {
 function shimState(): ShimState {
   return { log: vi.fn(), modelId: 'llama-server' } as unknown as ShimState
 }
+
+it('distinguishes rate limits and response timeouts on both wire formats', () => {
+  for (const format of ['openai', 'anthropic'] as const) {
+    expect(
+      describeShimFailure(
+        new LlamaRequestError('retry soon', 429, '3'),
+        format,
+      ),
+    ).toMatchObject({
+      errorType: 'rate_limit_error',
+      retryAfter: '3',
+      status: 429,
+    })
+    expect(
+      describeShimFailure(
+        new DOMException('timed out', 'TimeoutError'),
+        format,
+      ),
+    ).toMatchObject({ errorType: 'timeout_error', status: 504 })
+  }
+})
 
 it('directly tests redacted tool path/result helpers and malformed inputs', () => {
   const path = '.pullfrog-smoke/fallback.json'

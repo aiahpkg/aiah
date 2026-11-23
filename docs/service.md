@@ -38,7 +38,9 @@ The generic adapter uses the backend's output limit for requests that specify `m
 
 Both OpenAI paths honor `tool_choice`, including required, named, and allowlisted functions. The generic path offers only the eligible functions in the prompt and emits at most one call. The native path also checks `parallel_tool_calls`. A completed response that violates the tool settings returns a protocol error.
 
-When llama-server returns an HTTP error, Aiah reads at most 1,200 bytes of optional detail for up to 500 ms and preserves the HTTP status if the body stalls.
+When llama-server returns an HTTP error, Aiah reads at most 1,200 bytes of optional detail for up to 500 ms and retains the upstream status in the diagnostic if the body stalls.
+
+Inference failures preserve rate limiting and distinguish unavailable or timed-out upstreams. Before response headers are sent, Aiah forwards valid `Retry-After` values. Unavailability returns HTTP 503 for OpenAI clients and HTTP 529 with `overloaded_error` for Anthropic clients. Once a stream has started, Aiah sends a protocol error event and omits the successful completion marker. Aiah leaves retry decisions to the client.
 
 The generic llama-server backend uses a single request deadline through the end of the response body and limits successful bodies to 32 MiB. It rejects contradictory error envelopes, unexpected choice indices, and malformed text or completion markers.
 

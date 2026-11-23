@@ -64,6 +64,54 @@ test('reports the upstream status and any received detail when the error body st
   expect(cancel).toHaveBeenCalledOnce()
 })
 
+test.each([
+  { upstream: 429, status: 429, retry: '10', expected: '10' },
+  {
+    upstream: 529,
+    status: 503,
+    retry: 'Wed, 21 Oct 2015 07:28:00 GMT',
+    expected: 'Wed, 21 Oct 2015 07:28:00 GMT',
+  },
+  { upstream: 504, status: 504, retry: 'Invalid Date', expected: undefined },
+  {
+    upstream: 503,
+    status: 503,
+    retry: 'Sun Nov  6 08:49:37 1994',
+    expected: 'Sun, 06 Nov 1994 08:49:37 GMT',
+  },
+  { upstream: 400, status: 502, retry: 'bad retry', expected: undefined },
+])(
+  'classifies HTTP $upstream before returning a llama error',
+  async ({ upstream, status, retry, expected }) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response('failed', {
+          headers: { 'retry-after': retry },
+          status: upstream,
+        }),
+      ),
+    )
+    await expect(postChat(config, '{}')).rejects.toMatchObject({
+      name: 'LlamaRequestError',
+      retryAfter: expected,
+      status,
+    })
+  },
+)
+
+test.each([
+  {
+    cause: new Error('connection refused', { cause: { code: 'ECONNREFUSED' } }),
+    status: 503,
+  },
+  { cause: new DOMException('timed out', 'TimeoutError'), status: 504 },
+  { cause: new Error('connection reset'), status: 502 },
+])('maps a failed fetch to $status', async ({ cause, status }) => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(cause))
+  await expect(postChat(config, '{}')).rejects.toMatchObject({ cause, status })
+})
+
 test('reads only a bounded prefix of an oversized error body', async () => {
   const cancel = vi.fn()
   const body = new ReadableStream<Uint8Array>({

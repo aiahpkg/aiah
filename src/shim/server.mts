@@ -25,6 +25,7 @@ import { createWithFallback } from '../session.mts'
 import {
   createLlamaServerBackend,
   LlamaCompletionError,
+  LlamaRequestError,
 } from '../backends/llama-server.mts'
 import {
   STREAM_ABORTED,
@@ -139,6 +140,7 @@ export interface ShimErrorReply {
   errorType: string
   format: ErrorFormat
   message: string
+  retryAfter?: string | undefined
   status: number
 }
 
@@ -739,10 +741,12 @@ export async function streamNativeChatCompletion(
     logNativeCompletion(state, metadata)
   } catch (error) {
     if (!signal.aborted && !response.destroyed) {
-      const message = errorMessage(error)
-      state.log(`shim native stream failed: ${message}`)
-      response.end(
-        `data: ${JSON.stringify({ error: { code: 500, message, type: 'api_error' } })}\n\n`,
+      finishFailedShimStream(
+        state,
+        response,
+        error,
+        'openai',
+        'shim native stream failed',
       )
     }
   } finally {
@@ -1289,10 +1293,12 @@ export async function streamChatResponse(
       if (!response.headersSent) {
         throw error
       }
-      const message = errorMessage(error)
-      state.log(`shim stream failed: ${message}`)
-      response.end(
-        `data: ${JSON.stringify({ error: { code: 500, message, type: 'api_error' } })}\n\n`,
+      finishFailedShimStream(
+        state,
+        response,
+        error,
+        'openai',
+        'shim stream failed',
       )
     }
   } finally {
@@ -1474,12 +1480,12 @@ export async function streamAnthropicResponse(
       if (!response.headersSent) {
         throw error
       }
-      const message = errorMessage(error)
-      response.end(
-        `event: error\ndata: ${JSON.stringify({
-          error: { message, type: 'api_error' },
-          type: 'error',
-        })}\n\n`,
+      finishFailedShimStream(
+        state,
+        response,
+        error,
+        'anthropic',
+        'shim stream failed',
       )
     }
   } finally {
@@ -1531,13 +1537,9 @@ export async function handleRequest(
       })
       return
     }
-    state.log(`shim request failed: ${errorMessage(error)}`)
-    writeError(response, {
-      errorType: 'api_error',
-      format,
-      message: errorMessage(error),
-      status: 500,
-    })
+    const failure = describeShimFailure(error, format)
+    state.log(`shim request failed: ${failure.message}`)
+    writeError(response, failure)
   }
 }
 
@@ -1945,17 +1947,65 @@ export function writeError(
   response: ServerResponse,
   reply: ShimErrorReply,
 ): void {
+  if (reply.retryAfter !== undefined) {
+    response.setHeader('retry-after', reply.retryAfter)
+  }
+  writeJson(response, reply.status, formatShimError(reply))
+}
+
+export function describeShimFailure(
+  error: unknown,
+  format: ErrorFormat,
+): ShimErrorReply {
+  const message = errorMessage(error)
+  const status =
+    error instanceof LlamaRequestError
+      ? error.status
+      : error instanceof Error && error.name === 'TimeoutError'
+        ? 504
+        : 500
+  const retryAfter =
+    error instanceof LlamaRequestError ? error.retryAfter : undefined
+  if (status === 503 && format === 'anthropic') {
+    // https://platform.claude.com/docs/en/api/errors
+    return {
+      errorType: 'overloaded_error',
+      format,
+      message,
+      retryAfter,
+      status: 529,
+    }
+  }
+  const errorType =
+    status === 429
+      ? 'rate_limit_error'
+      : status === 504
+        ? 'timeout_error'
+        : 'api_error'
+  return { errorType, format, message, retryAfter, status }
+}
+
+export function finishFailedShimStream(
+  state: ShimState,
+  response: ServerResponse,
+  error: unknown,
+  format: ErrorFormat,
+  logPrefix: string,
+): void {
+  const failure = describeShimFailure(error, format)
+  state.log(`${logPrefix}: ${failure.message}`)
+  const event = format === 'anthropic' ? 'event: error\n' : ''
+  response.end(`${event}data: ${JSON.stringify(formatShimError(failure))}\n\n`)
+}
+
+export function formatShimError(reply: ShimErrorReply): object {
   const { errorType, format, message, status } = {
     __proto__: null,
     ...reply,
   } as ShimErrorReply
-  writeJson(
-    response,
-    status,
-    format === 'openai'
-      ? { error: { code: status, message, type: errorType } }
-      : { error: { message, type: errorType }, type: 'error' },
-  )
+  return format === 'openai'
+    ? { error: { code: status, message, type: errorType } }
+    : { error: { message, type: errorType }, type: 'error' }
 }
 
 export function writeJson(

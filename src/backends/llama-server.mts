@@ -90,6 +90,23 @@ export class LlamaCompletionError extends Error {
   }
 }
 
+export class LlamaRequestError extends Error {
+  readonly status: number
+  readonly retryAfter: string | undefined
+
+  constructor(
+    message: string,
+    status: number,
+    retryAfter?: string,
+    options?: ErrorOptions,
+  ) {
+    super(message, options)
+    this.name = 'LlamaRequestError'
+    this.status = status
+    this.retryAfter = retryAfter
+  }
+}
+
 /**
  * Config-time loopback gate. The doctrine is enforced here, ahead of any
  * network call, so a remote URL can never be probed or prompted — not even
@@ -512,6 +529,38 @@ export function llamaRequestSignal(
   return caller === undefined ? timeout : AbortSignal.any([timeout, caller])
 }
 
+export function llamaFetchFailureStatus(error: unknown): number {
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError') {
+      return 504
+    }
+    if (isLlamaRecord(error.cause) && error.cause['code'] === 'ECONNREFUSED') {
+      return 503
+    }
+  }
+  return 502
+}
+
+export function llamaRetryAfter(response: Response): string | undefined {
+  // https://www.rfc-editor.org/rfc/rfc9110.html#name-retry-after
+  const value = response.headers.get('retry-after')
+  if (value === null || value.length > 64) {
+    return undefined
+  }
+  if (/^\d+$/.test(value)) {
+    return value
+  }
+  const hasZone = /^[a-z]{3,9}, [\da-z :-]+ GMT$/i.test(value)
+  const asctime = /^[a-z]{3} [a-z]{3} [ \d]\d \d\d:\d\d:\d\d \d{4}$/i.test(
+    value,
+  )
+  if (!hasZone && !asctime) {
+    return undefined
+  }
+  const date = Date.parse(hasZone ? value : value + ' GMT')
+  return Number.isFinite(date) ? new Date(date).toUTCString() : undefined
+}
+
 export async function postChat(
   config: LlamaConfig,
   body: string,
@@ -534,19 +583,29 @@ export async function postChat(
     })
   } catch (error) {
     options.abortSignal?.throwIfAborted()
-    throw new Error(
+    throw new LlamaRequestError(
       `llama-server request to ${endpoint} failed: ` +
         `${describeRequestError(error, config.requestTimeoutMs)}. ` +
         `Check the server and ${AIAH_LLAMA_URL_ENV_VAR}.`,
+      llamaFetchFailureStatus(error),
+      undefined,
       { cause: error },
     )
   }
   if (!response.ok) {
     const detail = await readErrorDetail(response, signal)
     options.abortSignal?.throwIfAborted()
-    throw new Error(
+    const status =
+      response.status === 529
+        ? 503
+        : [429, 503, 504].includes(response.status)
+          ? response.status
+          : 502
+    throw new LlamaRequestError(
       `llama-server request to ${endpoint} failed: ` +
         `HTTP ${response.status}${detail}`,
+      status,
+      llamaRetryAfter(response),
     )
   }
   return response

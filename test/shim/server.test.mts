@@ -12,7 +12,10 @@ import {
   ShimRequestError,
   startShimServer,
 } from '../../src/shim/server.mts'
-import { LlamaCompletionError } from '../../src/backends/llama-server.mts'
+import {
+  createLlamaServerBackend,
+  LlamaCompletionError,
+} from '../../src/backends/llama-server.mts'
 import { createScriptedBackend } from './_shared/scripted-backend.mts'
 import type { ShimServerHandle } from '../../src/shim/server.mts'
 import type { IncomingMessage } from 'node:http'
@@ -334,6 +337,122 @@ describe('startShimServer', () => {
     expect(ready.status).toBe(200)
     expect(ready.headers.get('cache-control')).toBe('no-store')
     await expect(ready.json()).resolves.toEqual({ status: 'ready' })
+  })
+
+  it('reports transient inference errors on both APIs and recovers on a later request', async () => {
+    let recovering = true
+    let requests = 0
+    const upstream = createServer((request, response) => {
+      request.resume()
+      request.once('end', () => {
+        requests++
+        if (recovering) {
+          response.writeHead(503, { 'retry-after': '2' })
+          response.end('model is loading')
+        } else {
+          response.end(
+            JSON.stringify({
+              choices: [
+                { finish_reason: 'stop', message: { content: 'recovered' } },
+              ],
+            }),
+          )
+        }
+      })
+    })
+    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve))
+    try {
+      const address = upstream.address()
+      if (address === null || typeof address === 'string') {
+        throw new Error('Expected a local upstream port.')
+      }
+      handle = await startShimServer({
+        backend: createLlamaServerBackend({
+          url: `http://127.0.0.1:${address.port}`,
+        }),
+        env: { AIAH_LLAMA_NATIVE_TOOLS: 'true' },
+      })
+      for (const scenario of [
+        {
+          path: '/v1/chat/completions',
+          stream: true,
+          native: true,
+          status: 503,
+          type: 'api_error',
+        },
+        {
+          path: '/v1/chat/completions',
+          stream: false,
+          native: false,
+          status: 503,
+          type: 'api_error',
+        },
+        {
+          path: '/v1/chat/completions',
+          stream: true,
+          native: false,
+          status: 200,
+          type: 'api_error',
+        },
+        {
+          path: '/v1/messages',
+          stream: false,
+          native: false,
+          status: 529,
+          type: 'overloaded_error',
+        },
+        {
+          path: '/v1/messages',
+          stream: true,
+          native: false,
+          status: 200,
+          type: 'overloaded_error',
+        },
+      ]) {
+        // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+        const reply = await fetch(handle.url + scenario.path, {
+          body: JSON.stringify({
+            model: 'llama-server',
+            messages: [{ role: 'user', content: 'hi' }],
+            stream: scenario.stream,
+            ...(scenario.native
+              ? { tools: [{ type: 'function', function: { name: 'read' } }] }
+              : {}),
+          }),
+          method: 'POST',
+        })
+        expect(reply.status).toBe(scenario.status)
+        const body = await reply.text()
+        expect(body).toContain('HTTP 503')
+        if (scenario.status === 200) {
+          expect(body).toContain(`"type":"${scenario.type}"`)
+          expect(body).not.toContain('data: [DONE]')
+          expect(body).not.toContain('event: message_stop')
+          if (scenario.path === '/v1/chat/completions') {
+            expect(body).toContain('"code":503')
+          }
+        } else {
+          expect(reply.headers.get('retry-after')).toBe('2')
+          expect(JSON.parse(body)).toMatchObject({
+            error: { type: scenario.type },
+          })
+        }
+      }
+      expect(requests).toBe(5)
+      recovering = false
+      // oxlint-disable-next-line socket/no-fetch-prefer-http-request -- raw HTTP
+      const recovered = await fetch(handle.url + '/v1/chat/completions', {
+        body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
+        method: 'POST',
+      })
+      expect(recovered.status).toBe(200)
+      await expect(recovered.json()).resolves.toMatchObject({
+        choices: [{ message: { content: 'recovered' } }],
+      })
+      expect(requests).toBe(6)
+    } finally {
+      await new Promise<void>(resolve => upstream.close(() => resolve()))
+    }
   })
 
   it('shares only the active readiness probe and checks again after a failure', async () => {
