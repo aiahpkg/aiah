@@ -973,6 +973,48 @@ describe('startShimServer OpenAI routes', () => {
   })
 
   it.each([false, true])(
+    'enforces a named function on the generic path with stream=%s',
+    async stream => {
+      const backend = createScriptedBackend([
+        '{"tool_call":{"name":"get_time","input":{}}}',
+        '{"tool_call":{"name":"fallback","input":{}}}',
+      ])
+      handle = await startShimServer({ backend })
+      const options = {
+        stream,
+        tools: [timeTool, fallbackTool],
+        tool_choice: {
+          type: 'function' as const,
+          function: { name: 'fallback' },
+        },
+      }
+      const wrong = await streamChat(handle, options)
+      expect(wrong.status).toBe(stream ? 200 : 500)
+      const wrongBody = await wrong.text()
+      expect(wrongBody).toContain('without the required tool call')
+      expect(wrongBody).not.toContain('data: [DONE]')
+      const prompt = backend.prompts[0]?.[0]?.content
+      expect(prompt).toContain('### fallback')
+      expect(prompt).not.toContain('### get_time')
+      expect(prompt).toContain('For this turn, call one of the listed tools.')
+      const correct = await streamChat(handle, options)
+      expect(correct.status).toBe(200)
+      const correctBody = await correct.text()
+      expect(correctBody).toContain('"name":"fallback"')
+      expect(correctBody).toContain('"finish_reason":"tool_calls"')
+    },
+  )
+
+  it('rejects required generic tool choice with no declared tools', async () => {
+    const backend = createScriptedBackend([])
+    handle = await startShimServer({ backend })
+    const response = await streamChat(handle, { tool_choice: 'required' })
+    expect(response.status).toBe(400)
+    await response.text()
+    expect(backend.prompts).toEqual([])
+  })
+
+  it.each([false, true])(
     'rejects a native response without a body with stream=%s',
     async stream => {
       handle = await startShimServer({
@@ -1641,6 +1683,8 @@ describe('startShimServer OpenAI routes', () => {
         body: JSON.stringify({
           messages: [{ content: 'x'.repeat(400), role: 'user' }],
           model: 'local-model',
+          tool_choice: 'none',
+          tools: [timeTool],
         }),
         headers: { 'content-type': 'application/json' },
         method: 'POST',

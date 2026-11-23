@@ -273,6 +273,9 @@ export function openAiSystemMessage(
   }
   if (request.tools !== undefined && request.tools.length > 0) {
     systemParts.push(buildToolProtocol(toProtocolTools(request.tools)))
+    if (request.tool_choice === 'required') {
+      systemParts.push('For this turn, call one of the listed tools.')
+    }
   }
   if (systemParts.length > 0) {
     return { content: systemParts.join('\n\n'), role: 'system' }

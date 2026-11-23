@@ -11,6 +11,7 @@
 
 import { errorMessage } from '@socketsecurity/lib/errors/message'
 
+import { awaitCancellable } from '../cancellation.mts'
 import type { CreateOptions } from '../session.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { BackendAvailability, AiahBackend } from './types.mts'
@@ -22,6 +23,8 @@ export const AIAH_LLAMA_URL_ENV_VAR = 'AIAH_LLAMA_URL'
 const DEFAULT_HEALTH_TIMEOUT_MS = 2000
 const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const ERROR_DETAIL_MAX_LENGTH = 300
+const ERROR_DETAIL_MAX_BYTES = 4 * ERROR_DETAIL_MAX_LENGTH
+const ERROR_DETAIL_TIMEOUT_MS = 500
 
 /**
  * The only hosts the adapter will speak to. URL hostname parsing lowercases
@@ -454,7 +457,8 @@ export async function postChat(
     )
   }
   if (!response.ok) {
-    const detail = await readErrorDetail(response)
+    const detail = await readErrorDetail(response, options.abortSignal)
+    options.abortSignal?.throwIfAborted()
     throw new Error(
       `llama-server request to ${endpoint} failed: ` +
         `HTTP ${response.status}${detail}`,
@@ -463,12 +467,38 @@ export async function postChat(
   return response
 }
 
-export async function readErrorDetail(response: Response): Promise<string> {
-  let text: string
-  try {
-    text = await response.text()
-  } catch {
+export async function readErrorDetail(
+  response: Response,
+  callerSignal?: AbortSignal,
+): Promise<string> {
+  const reader = response.body?.getReader()
+  if (reader === undefined) {
     return ''
+  }
+  const timeout = AbortSignal.timeout(ERROR_DETAIL_TIMEOUT_MS)
+  const signal =
+    callerSignal === undefined
+      ? timeout
+      : AbortSignal.any([timeout, callerSignal])
+  const decoder = new TextDecoder()
+  let text = ''
+  let remaining = ERROR_DETAIL_MAX_BYTES
+  try {
+    while (remaining > 0 && text.trimStart().length < ERROR_DETAIL_MAX_LENGTH) {
+      const chunk = await awaitCancellable(reader.read(), signal)
+      if (chunk.done) {
+        text += decoder.decode()
+        break
+      }
+      const prefix = chunk.value.subarray(0, remaining)
+      remaining -= prefix.byteLength
+      text += decoder.decode(prefix, { stream: true })
+    }
+  } catch {
+    // Keep any received prefix. The HTTP status still describes the failure.
+  } finally {
+    void reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
   const trimmed = text.trim()
   if (trimmed === '') {

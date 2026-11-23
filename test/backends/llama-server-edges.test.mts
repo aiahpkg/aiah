@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from 'vitest'
 import {
   assertLoopbackUrl,
   createLlamaServerBackend,
+  postChat,
   readErrorDetail,
   streamChat,
 } from '../../src/backends/llama-server.mts'
@@ -36,6 +37,39 @@ test('an unavailable error body yields no fabricated server detail', async () =>
   )
   expect(await readErrorDetail(response)).toBe('')
   expect(await readErrorDetail(new Response('  '))).toBe('')
+  expect(await readErrorDetail(new Response())).toBe('')
+})
+
+test('reports the upstream status and any received detail when the error body stalls', async () => {
+  const cancel = vi.fn()
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('model is loading'))
+    },
+    cancel,
+  })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(body, { status: 503 })),
+  )
+  await expect(postChat(config, '{}')).rejects.toThrow(
+    'HTTP 503 — model is loading',
+  )
+  expect(cancel).toHaveBeenCalledOnce()
+})
+
+test('reads only a bounded prefix of an oversized error body', async () => {
+  const cancel = vi.fn()
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('🐸'.repeat(800)))
+    },
+    cancel,
+  })
+  expect(await readErrorDetail(new Response(body))).toBe(
+    ' — ' + '🐸'.repeat(150),
+  )
+  expect(cancel).toHaveBeenCalledOnce()
 })
 
 test('streaming rejects an HTTP success without a response body', async () => {

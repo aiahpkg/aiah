@@ -169,10 +169,7 @@ export async function handleChatCompletions(
 ): Promise<void> {
   const request = parseChatCompletionsRequest(body, state.modelId)
   const useNativeTools = usesNativeChatTools(state, request)
-  const parsed =
-    request.tool_choice === 'none' && !useNativeTools
-      ? { ...request, tools: [] }
-      : request
+  const parsed = useNativeTools ? request : restrictGenericOpenAiTools(request)
   if (state.toolTraceEnabled) {
     logToolResults(state, parsed.messages)
   }
@@ -218,6 +215,10 @@ export async function handleChatCompletions(
   if (truncated) {
     completion.choices[0]!.finish_reason = 'length'
   }
+  assertRequiredToolChoice(
+    completion.choices[0]!.finish_reason,
+    parsed.tool_choice === 'required',
+  )
   logChatCompletion(state, completion)
   writeJson(response, 200, completion)
 }
@@ -316,7 +317,7 @@ export interface NativeToolCallDeltaState {
 }
 
 export interface NativeStreamState {
-  toolPolicy: NativeToolPolicy
+  toolPolicy: OpenAiToolPolicy
   completionTokens?: number | undefined
   firstOutput: boolean
   finishReason?: NativeCompletionMetadata['finishReason'] | undefined
@@ -324,13 +325,13 @@ export interface NativeStreamState {
   toolCalls: Map<number, NativeToolCallDeltaState>
 }
 
-export interface NativeToolPolicy {
+export interface OpenAiToolPolicy {
   names: ReadonlySet<string>
   parallel: boolean
   required: boolean
 }
 
-export function nativeToolPolicy(request: OpenAiChatRequest): NativeToolPolicy {
+export function openAiToolPolicy(request: OpenAiChatRequest): OpenAiToolPolicy {
   const declared = new Set(request.tools?.map(tool => tool.function.name))
   const parallel = request.parallel_tool_calls !== false
   const choice = request.tool_choice
@@ -338,8 +339,11 @@ export function nativeToolPolicy(request: OpenAiChatRequest): NativeToolPolicy {
   if (choice === 'none') {
     return { names: new Set(), parallel, required: false }
   }
-  if (choice == null || choice === 'auto' || choice === 'required') {
-    return { names: declared, parallel, required: choice === 'required' }
+  if (choice == null || choice === 'auto') {
+    return { names: declared, parallel, required: false }
+  }
+  if (choice === 'required' && declared.size > 0) {
+    return { names: declared, parallel, required: true }
   }
   if (typeof choice === 'object' && choice.type === 'function') {
     const name = choice.function?.name
@@ -348,7 +352,7 @@ export function nativeToolPolicy(request: OpenAiChatRequest): NativeToolPolicy {
     }
   }
   if (typeof choice === 'object' && choice.type === 'allowed_tools') {
-    return nativeAllowedToolPolicy(choice.allowed_tools, declared, parallel)
+    return openAiAllowedToolPolicy(choice.allowed_tools, declared, parallel)
   }
   throw new ShimRequestError(
     400,
@@ -357,14 +361,14 @@ export function nativeToolPolicy(request: OpenAiChatRequest): NativeToolPolicy {
   )
 }
 
-export function nativeAllowedToolPolicy(
+export function openAiAllowedToolPolicy(
   allowed: Extract<
     OpenAiToolChoice,
     { type: 'allowed_tools' }
   >['allowed_tools'],
   declared: ReadonlySet<string>,
   parallel: boolean,
-): NativeToolPolicy {
+): OpenAiToolPolicy {
   if (
     !Array.isArray(allowed?.tools) ||
     (allowed.mode !== 'auto' && allowed.mode !== 'required') ||
@@ -386,18 +390,36 @@ export function nativeAllowedToolPolicy(
   }
 }
 
+export function restrictGenericOpenAiTools(
+  request: OpenAiChatRequest,
+): OpenAiChatRequest {
+  const policy = openAiToolPolicy(request)
+  return {
+    ...request,
+    tool_choice: policy.required ? 'required' : 'auto',
+    tools: request.tools?.filter(tool => policy.names.has(tool.function.name)),
+  }
+}
+
 export function assertNativeToolSelection(
   finishReason: NativeCompletionMetadata['finishReason'],
   names: string[],
-  policy: NativeToolPolicy,
+  policy: OpenAiToolPolicy,
 ): void {
   if (!policy.parallel && names.length > 1) {
     throw new Error(
       'llama-server returned parallel calls when the client disabled them.',
     )
   }
-  if (policy.required && finishReason === 'stop' && names.length === 0) {
-    throw new Error('llama-server completed without the required tool call.')
+  assertRequiredToolChoice(finishReason, policy.required)
+}
+
+export function assertRequiredToolChoice(
+  finishReason: NativeCompletionMetadata['finishReason'],
+  required: boolean,
+): void {
+  if (required && finishReason === 'stop') {
+    throw new Error('Backend completed without the required tool call.')
   }
 }
 
@@ -421,7 +443,7 @@ export async function handleNativeChatCompletion(
       throw new Error('Native OpenAI tool forwarding is unavailable.')
     }
     const started = performance.now()
-    const policy = nativeToolPolicy(request)
+    const policy = openAiToolPolicy(request)
     const upstream = await awaitCancellable(
       nativeRequest(body, { abortSignal: signal }),
       signal,
@@ -453,7 +475,7 @@ export async function handleNativeChatCompletion(
 
 export function validateNativeCompletion(
   completion: Record<string, unknown>,
-  policy: NativeToolPolicy,
+  policy: OpenAiToolPolicy,
 ): NativeCompletionMetadata {
   assertNoNativeError(completion)
   const choice = firstNativeChoice(completion)
@@ -669,7 +691,7 @@ export async function streamNativeChatCompletion(
   response: ServerResponse,
   signal: AbortSignal,
   started: number,
-  toolPolicy: NativeToolPolicy,
+  toolPolicy: OpenAiToolPolicy,
 ): Promise<void> {
   const elapsed = (): number => Math.round(performance.now() - started)
   const body = upstream.body
@@ -1243,6 +1265,10 @@ export async function streamChatResponse(
     if (truncated && !generationController.signal.aborted) {
       choice.finish_reason = 'length'
     }
+    assertRequiredToolChoice(
+      choice.finish_reason,
+      request.tool_choice === 'required',
+    )
     const content = choice.message.content
     if (choice.message.content !== null) {
       choice.message.content = choice.message.content.slice(emitted)
@@ -1540,7 +1566,9 @@ async function handlePostRoute(
       return
     case '/chat/completions/input_tokens':
     case '/v1/chat/completions/input_tokens': {
-      const parsed = parseChatCompletionsRequest(body, state.modelId)
+      const parsed = restrictGenericOpenAiTools(
+        parseChatCompletionsRequest(body, state.modelId),
+      )
       writeJson(response, 200, {
         input_tokens: estimateTokens(
           joinContent(openAiToBackendMessages(parsed)),

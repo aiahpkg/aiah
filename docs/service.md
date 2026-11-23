@@ -34,7 +34,9 @@ The server accepts loopback clients without authentication. Point Anthropic clie
 
 The generic adapter uses the backend's output limit for requests that specify `max_tokens`. Native OpenAI tool requests pass the requested output limit through to llama-server. Both paths preserve partial text when the backend reports a token limit. OpenAI reports `length` and Anthropic reports `max_tokens`. Native tool calls must use functions declared in the request, have unique call IDs within the completion, and supply arguments that parse as JSON objects. The shim withholds streamed calls until it receives the completion marker. Interrupted streams and tool calls cut short by a token limit surface as protocol errors. Native responses are limited to 32 MiB. The generic text streams release the generation session when they reach a requested stop sequence. Stopping the shim closes active connections and cancels their model requests.
 
-The native OpenAI path also checks the response against the requested `tool_choice` and `parallel_tool_calls`. A completion that violates those settings returns a protocol error. The generic OpenAI path honors `tool_choice: "none"` by treating the reply as text.
+Both OpenAI paths honor `tool_choice`, including required, named, and allowlisted functions. The generic path offers only the eligible functions in the prompt and emits at most one call. The native path also checks `parallel_tool_calls`. A completed response that violates the tool settings returns a protocol error.
+
+When llama-server returns an HTTP error, Aiah reads at most 1,200 bytes of optional detail for up to 500 ms and preserves the HTTP status if the body stalls.
 
 ## Pullfrog on GitHub Actions
 
