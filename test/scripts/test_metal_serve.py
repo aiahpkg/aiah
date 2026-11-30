@@ -1,0 +1,2054 @@
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import pathlib
+import shutil
+import threading
+import tempfile
+from http.client import HTTPConnection
+import unittest
+from unittest import mock
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SPEC = importlib.util.spec_from_file_location(
+    "metal_serve", ROOT / "scripts/boot/metal/serve.py"
+)
+metal = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(metal)
+
+
+class FakeAdapter(metal.MetalAdapter):
+    def __init__(self, output, prompt_size=10):
+        super().__init__("unused", lambda op, payload: {})
+        self.output = output
+        self.prompt_size = prompt_size
+
+    def prompt_tokens(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True):
+        return list(range(self.prompt_size))
+
+    def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                 reuse_checkpoint=0, save_checkpoint=0):
+        self.requested_count = count
+        self.sampler = sampler
+        self.cache_plan = (reuse_checkpoint, save_checkpoint)
+        result = [7, 8, 9, 1]
+        generated = []
+        for token in result:
+            generated.append(token)
+            if on_token and on_token(generated):
+                break
+        return generated
+
+    def decode(self, tokens):
+        self.decode_calls = getattr(self, "decode_calls", 0) + 1
+        return self.output
+
+    def tokenizer_request(self, op, payload):
+        if op == "parse-chat":
+            return {"message": {"content": self.output, "tool_calls": getattr(self, "tool_calls", [])}}
+        return super().tokenizer_request(op, payload)
+
+
+class SplitStopAdapter(FakeAdapter):
+    def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                 reuse_checkpoint=0, save_checkpoint=0):
+        generated = []
+        for token in [7, 8, 9, 10]:
+            generated.append(token)
+            if on_token and on_token(generated):
+                break
+        return generated
+
+    def decode(self, tokens):
+        return {1: "answer<", 2: "answer<EN", 3: "answer<END>tail", 4: "answer<END>tail"}[len(tokens)]
+
+
+class SlowAdapter(FakeAdapter):
+    def __init__(self):
+        super().__init__("OK")
+        self.started = threading.Event()
+        self.cancelled = threading.Event()
+
+    def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                 reuse_checkpoint=0, save_checkpoint=0):
+        self.started.set()
+        if cancel_event is not None and cancel_event.wait(3):
+            self.cancelled.set()
+            raise metal.AdapterError("Client disconnected", 499, "client_cancelled")
+        raise AssertionError("Expected the HTTP disconnect monitor to cancel generation")
+
+
+class IncrementalToolAdapter(FakeAdapter):
+    def __init__(self, invalid_final=False):
+        super().__init__("")
+        self.started = threading.Event()
+        self.allow_finish = threading.Event()
+        self.guest_finished = threading.Event()
+        self.invalid_final = invalid_final
+
+    def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                 reuse_checkpoint=0, save_checkpoint=0):
+        generated = [7]
+        self.started.set()
+        if on_token:
+            on_token(generated)
+        if not self.allow_finish.wait(3):
+            raise AssertionError("The test must release the guest")
+        generated.append(8)
+        if on_token:
+            on_token(generated)
+        generated.append(1)
+        if on_token:
+            on_token(generated)
+        self.guest_finished.set()
+        return generated
+
+    def decode(self, tokens):
+        return '<|tool_call>call:read_file{path:"README.md"}<tool_call|>'
+
+    def tokenizer_request(self, op, payload):
+        if op == "parse-chat":
+            call_name = "unknown_tool" if self.invalid_final and not payload.get("partial") else "read_file"
+            arguments = '{"path":"REA' if payload.get("partial") and len(payload.get("tokens", [])) == 1 else '{"path":"README.md"}'
+            return {"message": {"content": "", "tool_calls": [{
+                "id": "native-id", "type": "function",
+                "function": {"name": call_name, "arguments": arguments},
+            }]}}
+        return super().tokenizer_request(op, payload)
+
+
+class IncrementalTextWithToolsAdapter(FakeAdapter):
+    def __init__(self):
+        super().__init__("Hello")
+        self.started = threading.Event()
+        self.allow_finish = threading.Event()
+        self.guest_finished = threading.Event()
+
+    def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                 reuse_checkpoint=0, save_checkpoint=0):
+        generated = [7]
+        self.started.set()
+        if on_token:
+            on_token(generated)
+        if not self.allow_finish.wait(3):
+            raise AssertionError("The test must release the guest")
+        generated.append(8)
+        if on_token:
+            on_token(generated)
+        generated.append(1)
+        if on_token:
+            on_token(generated)
+        self.guest_finished.set()
+        return generated
+
+    def tokenizer_request(self, op, payload):
+        if op == "parse-chat":
+            content = ""
+            if payload.get("partial"):
+                content = "Hel" if len(payload.get("tokens", [])) == 1 else "Hello"
+            else:
+                content = "Hello"
+            return {"message": {"content": content}}
+        return super().tokenizer_request(op, payload)
+
+
+class MetalAdapterTests(unittest.TestCase):
+    def test_max_context_prefix_checkpoint_fits_guest_high_ram_alias(self):
+        model_bytes = 2841481184
+        high_ram_bytes = metal.GUEST_RAM_BYTES - metal.MODEL_BASE_BYTES - (
+            model_bytes // metal.MODEL_MAPPING_ALIGNMENT * metal.MODEL_MAPPING_ALIGNMENT
+        )
+        required = (
+            metal.CONTEXT * 512 * 2 * 3 * 2
+            + metal.LOCAL_CHECKPOINT_BYTES
+        )
+        marker_offset = metal.checkpoint_marker_offset(model_bytes)
+        self.assertEqual(
+            metal.cache_capacity(model_bytes),
+            metal.CACHE_ALIAS_BYTES - metal.PAGE_BYTES,
+        )
+        self.assertLessEqual(required, metal.cache_capacity(model_bytes))
+        self.assertLess(marker_offset, high_ram_bytes)
+
+    def test_max_context_cache_is_disabled_when_aligned_model_end_does_not_fit(self):
+        self.assertEqual(metal.cache_capacity(metal.GUEST_RAM_BYTES), 0)
+        model_bytes = 2841481184
+        self.assertGreater(metal.cache_capacity(model_bytes), 0)
+
+    def test_prefix_cache_falls_back_when_checkpoint_will_not_fit(self):
+        adapter = FakeAdapter("OK")
+        adapter.high_ram_path = "/private/job-high-ram"
+        adapter.prefix_cache_enabled = False
+        adapter.prefix_cache = {"checkpoint": 128, "tokens": list(range(128))}
+        self.assertEqual(adapter._prefix_plan(list(range(256))), (0, 0))
+        self.assertIsNone(adapter.prefix_cache)
+
+    def test_prefix_checkpoint_reuses_only_matching_tokens_and_invalidates_failures(self):
+        class PrefixAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__("continued")
+                self.context = 1024
+                self.high_ram_path = "/private/job-high-ram"
+                self.prefix_cache_enabled = True
+                self.cache_tokens = []
+                self.tokens = list(range(256))
+                self.path = tempfile.NamedTemporaryFile(delete=False)
+                self.path.write(b"model")
+                self.path.close()
+                self.model_path = self.path.name
+                self.prefix_model_identity = self._model_identity(self.model_path)
+
+            def prompt_tokens(self, *args, **kwargs):
+                return self.tokens
+
+            def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                         reuse_checkpoint=0, save_checkpoint=0):
+                self.cache_tokens.append((reuse_checkpoint, save_checkpoint))
+                self.cache_plan = (reuse_checkpoint, save_checkpoint)
+                self.prefill_suffix_tokens = len(tokens) - reuse_checkpoint
+                if getattr(self, "fail_generation", False):
+                    raise metal.AdapterError("simulated guest failure", 502, "guest_error")
+                return [7, 8, 9, 1]
+
+        adapter = PrefixAdapter()
+        try:
+            body = {"messages": [{"role": "user", "content": "ignored"}], "max_tokens": 4}
+            cold = adapter.completion(body)
+            self.assertEqual(cold[0], "continued")
+            self.assertEqual(adapter.cache_plan, (0, 128))
+            self.assertEqual(adapter.prefix_cache["tokens"], list(range(128)))
+
+            adapter.tokens = list(range(128)) + list(range(1000, 1256))
+            continued = adapter.completion(body)
+            self.assertEqual((continued[0], continued[2:]), (cold[0], cold[2:]))
+            self.assertEqual(adapter.cache_plan, (128, 256))
+            self.assertEqual(adapter.prefill_suffix_tokens, 256)
+
+            adapter.tokens[17] = 9999
+            adapter.completion(body)
+            self.assertEqual(adapter.cache_plan, (0, 256))
+
+            adapter.fail_generation = True
+            with self.assertRaisesRegex(metal.AdapterError, "simulated guest failure"):
+                adapter.completion(body)
+            self.assertIsNone(adapter.prefix_cache)
+        finally:
+            import os
+            os.unlink(adapter.model_path)
+
+    def test_cancelled_prefill_reuses_only_the_acknowledged_complete_snapshot(self):
+        adapter = FakeAdapter("OK")
+        tokens = list(range(3201))
+        with tempfile.NamedTemporaryFile() as model, tempfile.TemporaryFile() as ram:
+            adapter.model_path = model.name
+            adapter.prefix_model_identity = adapter._model_identity(model.name)
+            adapter.high_ram_path = "job-private"
+            adapter.high_ram_fd = ram.fileno()
+            adapter.checkpoint_marker_offset = 16
+            adapter.prefix_cache_enabled = True
+
+            def cancel(*args, **kwargs):
+                reused, target = adapter._prefix_plan(tokens)
+                self.assertEqual(reused, 0)
+                adapter._confirm_cancelled_prefix(1024, target)
+                raise metal.AdapterError("Client disconnected", 499, "client_cancelled")
+
+            adapter._completion = cancel
+            for marker in (0, 2048, 1024):
+                ram.seek(adapter.checkpoint_marker_offset)
+                ram.write(marker.to_bytes(4, "little"))
+                ram.flush()
+                with self.assertRaisesRegex(metal.AdapterError, "Client disconnected"):
+                    adapter.completion({})
+                if marker == 1024:
+                    self.assertEqual(adapter.prefix_cache["tokens"], tokens[:1024])
+                    self.assertEqual(adapter._prefix_plan(tokens)[0], 1024)
+                    self.assertEqual(adapter._prefix_plan([99, *tokens[1:]])[0], 0)
+                else:
+                    self.assertIsNone(adapter.prefix_cache)
+            adapter.high_ram_fd = None
+
+    def test_aborted_request_invalidates_prefix_checkpoint(self):
+        adapter = FakeAdapter("OK")
+        adapter.prefix_cache = {"checkpoint": 128, "tokens": list(range(128))}
+        disconnected = threading.Event()
+        disconnected.set()
+        with self.assertRaisesRegex(metal.AdapterError, "Client disconnected"):
+            adapter.completion({"messages": [{"role": "user", "content": "x"}]}, cancel_event=disconnected)
+        self.assertIsNone(adapter.prefix_cache)
+
+    def test_count_and_generation_render_one_system_message_with_special_tokens(self):
+        messages = [{"role": "system", "content": "Review changes."}, {"role": "user", "content": "diff"}]
+        fmt = {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        calls = []
+        def tokenizer(op, payload):
+            calls.append((op, payload))
+            return {"prompt": "rendered"} if op == "apply-template" else {"tokens": [2, 3]}
+        adapter = metal.MetalAdapter("unused", tokenizer)
+        self.assertEqual(adapter.prompt_tokens(messages, fmt), [2, 3])
+        prepared = calls[0][1]["messages"]
+        self.assertEqual([m["role"] for m in prepared], ["system", "user"])
+        self.assertIn("JSON Schema:", prepared[0]["content"])
+        self.assertEqual(messages[0]["content"], "Review changes.")
+        self.assertEqual(calls[1], ("prompt-tokens", {}))
+
+    def test_stream_reports_unsupported_options_before_sending_success(self):
+        with metal.create_server(FakeAdapter("OK"), "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                base = {"messages": [{"role": "user", "content": "hello"}], "stream": True}
+                for extra, status in [({"best_of": 2}, 400), ({}, 200)]:
+                    client.request("POST", "/v1/chat/completions", json.dumps({**base, **extra}))
+                    response = client.getresponse()
+                    self.assertEqual(response.status, status)
+                    body = response.read()
+                    if status == 200:
+                        self.assertIn(b'"content":"OK"', body)
+                        self.assertIn(b'data: [DONE]', body)
+                    else:
+                        self.assertEqual(json.loads(body)["error"]["type"], "invalid_request_error")
+                client.close()
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_client_model_alias_is_echoed_for_single_loaded_model(self):
+        with metal.create_server(FakeAdapter("OK"), "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                client.request("POST", "/v1/chat/completions", json.dumps({
+                    "model": "openai/gpt-4.1", "messages": [{"role": "user", "content": "hello"}],
+                }))
+                payload = json.loads(client.getresponse().read())
+                self.assertEqual(payload["model"], "openai/gpt-4.1")
+                client.close()
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_json_schema_review_is_validated_before_success(self):
+        schema = {
+            "type": "json_schema",
+            "json_schema": {
+                "strict": True,
+                "schema": {
+                    "oneOf": [
+                        {"type": "object", "required": ["verdict", "explanation"],
+                         "properties": {"verdict": {"const": "regression"}, "explanation": {"type": "string", "maxLength": 12}},
+                         "additionalProperties": False},
+                        {"type": "object", "required": ["verdict"],
+                         "properties": {"verdict": {"enum": ["no finding", "unknown"]}, "ignored": {}},
+                         "additionalProperties": False},
+                    ]
+                },
+            },
+        }
+        adapter = FakeAdapter('{"verdict":"regression","explanation":"valid"}')
+        result = adapter.completion({"messages": [{"role": "user", "content": "review"}],
+                                     "max_tokens": 20, "top_k": 1, "response_format": schema})
+        self.assertEqual(result[3]["verdict"], "regression")
+        self.assertEqual(adapter.requested_count, 20)
+
+        chunks = []
+        streamed = FakeAdapter('{"verdict":"regression","explanation":"valid"}')
+        streamed.completion(
+            {"messages": [{"role": "user", "content": "review"}], "max_tokens": 20,
+             "response_format": schema}, chunks.append)
+        self.assertEqual(chunks, [])
+        self.assertEqual(streamed.decode_calls, 1)
+
+    def test_schema_mismatch_fails_closed(self):
+        adapter = FakeAdapter('{"verdict":"regression","extra":true}')
+        with self.assertRaisesRegex(metal.AdapterError, "does not match"):
+            adapter.completion({"messages": [{"role": "user", "content": "review"}],
+                                "max_tokens": 20,
+                                "response_format": {"type": "json_schema", "json_schema": {"schema": {
+                                    "type": "object", "required": ["verdict"],
+                                    "properties": {"verdict": {"const": "regression"}},
+                                    "additionalProperties": False,
+                                }}}})
+
+    def test_incomplete_utf8_output_fails_closed(self):
+        adapter = FakeAdapter('{"verdict":"unknown"}\ufffd')
+        with self.assertRaisesRegex(metal.AdapterError, "incomplete UTF-8"):
+            adapter.completion({"messages": [{"role": "user", "content": "review"}],
+                                "max_tokens": 20})
+
+    def test_rejects_output_window_overrun_and_unknown_decoding(self):
+        adapter = FakeAdapter("{}", prompt_size=120)
+        adapter.context = 128
+        args = {"messages": [{"role": "user", "content": "review"}], "max_tokens": 10}
+        with self.assertRaisesRegex(metal.AdapterError, "9 tokens remain"):
+            adapter.completion(args)
+        overlong = FakeAdapter("OK", prompt_size=130)
+        overlong.context = 128
+        with self.assertRaisesRegex(metal.AdapterError, "Prompt uses 130 tokens.*leaves 0 tokens") as error:
+            overlong.completion({"messages": [{"role": "user", "content": "long"}]})
+        self.assertEqual(error.exception.code, "context_length_exceeded")
+        with self.assertRaisesRegex(metal.AdapterError, "Unsupported option"):
+            adapter.completion({**args, "best_of": 2})
+
+    def test_schema_subset_fails_closed_on_unsupported_or_ambiguous_rules(self):
+        self.assertFalse(metal.schema_supported({"type": "object", "patternProperties": {}}))
+        self.assertFalse(metal.schema_supported({"oneOf": [{"type": "string"}], "type": "object"}))
+        self.assertFalse(metal.schema_supported({"type": "string", "maxLength": "short"}))
+        self.assertFalse(metal.schema_supported({"required": ["name"]}))
+        self.assertFalse(metal.schema_supported({"properties": {"name": {}}}))
+        self.assertFalse(metal.schema_supported({"maxLength": 5}))
+        self.assertFalse(metal.schema_supported({"items": {"type": "string"}}))
+        self.assertTrue(metal.schema_supported({"type": "object", "properties": {"path": {"type": "string", "format": "path", "pattern": "^src/"}}}))
+        self.assertFalse(metal.validate_schema({"path": "README.md"}, {"type": "object", "properties": {"path": {"type": "string", "pattern": "^src/"}}}))
+        self.assertTrue(metal.validate_schema({"path": "src/main.py"}, {"type": "object", "properties": {"path": {"type": "string", "pattern": "^src/"}}}))
+
+    def test_schema_validates_schema_valued_additional_properties_and_json_types(self):
+        schema = {"type": "object", "additionalProperties": {"type": "string", "maxLength": 2}}
+        self.assertTrue(metal.validate_schema({"x": "ok"}, schema))
+        self.assertFalse(metal.validate_schema({"x": "long"}, schema))
+        self.assertFalse(metal.validate_schema({"x": 2}, schema))
+        self.assertFalse(metal.validate_schema(True, {"const": 1}))
+        self.assertFalse(metal.validate_schema(True, {"enum": [1]}))
+
+    def test_opencode_tool_exclusive_numeric_bounds(self):
+        for kind in ("integer", "number"):
+            schema = {"type": "object", "properties": {
+                "limit": {"type": kind, "exclusiveMinimum": 0, "exclusiveMaximum": 2}}}
+            self.assertTrue(metal.schema_supported(schema))
+            for value in (0, 2, True, float("nan")):
+                self.assertFalse(metal.validate_schema({"limit": value}, schema))
+            self.assertTrue(metal.validate_schema({"limit": 1}, schema))
+            self.assertTrue(metal.validate_schema({"limit": 1.0}, schema))
+            self.assertEqual(metal.validate_schema({"limit": 0.5}, schema), kind == "number")
+        for bound in (True, "0", float("inf")):
+            self.assertFalse(metal.schema_supported({"type": "integer", "exclusiveMinimum": bound}))
+
+    def test_tokenizer_interface_is_persistent_operation_based(self):
+        calls = []
+        adapter = metal.MetalAdapter("unused", lambda op, payload: calls.append((op, payload)) or {"tokens": [1]})
+        adapter.tokenizer_request("tokenize", {"content": "x"})
+        self.assertEqual(calls, [("tokenize", {"content": "x"})])
+
+    def test_tool_call_returns_openai_tool_calls_and_stream_deltas(self):
+        tools = [{"type": "function", "function": {"name": "read_file", "description": "Read a file", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string", "description": "Path"}}, "required": ["path"], "additionalProperties": False,
+        }}}]
+        adapter = FakeAdapter("")
+        adapter.tool_calls = [{"id": "call-native-1", "type": "function", "function": {"name": "read_file", "arguments": {"path": "README.md"}}}]
+        body = {"messages": [{"role": "user", "content": "Read README.md"}], "tools": tools}
+        result = adapter.completion(body)
+        self.assertEqual(result[4], "tool_calls")
+        with metal.create_server(adapter, "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                client.request("POST", "/v1/chat/completions", json.dumps(body))
+                response = client.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(payload["choices"][0]["finish_reason"], "tool_calls")
+                self.assertEqual(payload["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "read_file")
+                client.request("POST", "/v1/chat/completions", json.dumps({**body, "stream": True}))
+                streamed = client.getresponse().read().decode()
+                self.assertIn('"finish_reason":"tool_calls"', streamed)
+                self.assertIn('"arguments":"{\\"path\\":\\"README.md\\"}"', streamed)
+                client.close()
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_non_strict_tool_schema_mismatch_is_returned_but_strict_mismatch_fails(self):
+        tools = [{"type": "function", "function": {"name": "read_file", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}},
+            "required": ["path"], "additionalProperties": False,
+        }}}]
+        for strict, expected_status in ((None, 200), (False, 200), (True, 502)):
+            adapter = FakeAdapter("")
+            adapter.tool_calls = [{"id": "call-native-1", "type": "function", "function": {
+                "name": "read_file", "arguments": "{}",
+            }}]
+            function = dict(tools[0]["function"])
+            if strict is not None:
+                function["strict"] = strict
+            body = {"messages": [{"role": "user", "content": "Read a file"}],
+                    "tools": [{"type": "function", "function": function}], "max_tokens": 20}
+            with metal.create_server(adapter, "127.0.0.1", 0) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                worker.start()
+                try:
+                    client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                    client.request("POST", "/v1/chat/completions", json.dumps(body))
+                    response = client.getresponse()
+                    payload = json.loads(response.read())
+                    self.assertEqual(response.status, expected_status)
+                    if expected_status == 200:
+                        self.assertEqual(payload["choices"][0]["finish_reason"], "tool_calls")
+                        self.assertEqual(payload["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"], "{}")
+                    else:
+                        self.assertEqual(payload["error"]["type"], "invalid_model_output")
+                    client.close()
+                finally:
+                    server.shutdown()
+                    worker.join()
+
+    def test_tool_strict_must_be_boolean(self):
+        with self.assertRaises(metal.AdapterError):
+            metal.MetalAdapter.normalize_tools([{"type": "function", "function": {
+                "name": "read_file", "strict": "true", "parameters": {"type": "object"},
+            }}])
+
+    def test_tool_name_streams_before_guest_finishes_and_invalid_final_has_no_success(self):
+        tools = [{"type": "function", "function": {"name": "read_file", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}},
+            "required": ["path"], "additionalProperties": False,
+        }}}]
+        for invalid in (False, True):
+            adapter = IncrementalToolAdapter(invalid_final=invalid)
+            with metal.create_server(adapter, "127.0.0.1", 0) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                worker.start()
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                try:
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "Read README.md"}],
+                        "tools": tools, "stream": True, "max_tokens": 20,
+                    }))
+                    response = client.getresponse()
+                    first_event = response.readline().decode().strip()
+                    while not first_event.startswith("data: {"):
+                        first_event = response.readline().decode().strip()
+                    role_chunk = json.loads(first_event[6:])
+                    self.assertEqual(role_chunk["choices"][0]["delta"]["role"], "assistant")
+                    response.readline()
+                    tool_event = response.readline().decode().strip()
+                    tool_chunk = json.loads(tool_event[6:])
+                    delta = tool_chunk["choices"][0]["delta"]["tool_calls"][0]
+                    self.assertEqual(delta["function"]["name"], "read_file")
+                    self.assertEqual(delta["function"]["arguments"], '{"path":"REA')
+                    self.assertTrue(adapter.started.is_set())
+                    self.assertFalse(adapter.guest_finished.is_set())
+                    adapter.allow_finish.set()
+                    rest = response.read().decode()
+                    self.assertNotIn("<|tool_call>", rest)
+                    if invalid:
+                        self.assertIn('"error"', rest)
+                        self.assertNotIn("[DONE]", rest)
+                    else:
+                        self.assertIn('"finish_reason":"tool_calls"', rest)
+                        self.assertIn("[DONE]", rest)
+                finally:
+                    client.close()
+                    adapter.allow_finish.set()
+                    server.shutdown()
+                    worker.join()
+
+    def test_plain_text_streams_before_guest_finishes_when_optional_tools_are_advertised(self):
+        tools = [{"type": "function", "function": {"name": "read_file", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}},
+        }}}]
+        adapter = IncrementalTextWithToolsAdapter()
+        with metal.create_server(adapter, "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                client.request("POST", "/v1/chat/completions", json.dumps({
+                    "messages": [{"role": "user", "content": "Say hello."}],
+                    "tools": tools, "stream": True, "max_tokens": 20,
+                }))
+                response = client.getresponse()
+                role_event = response.readline().decode().strip()
+                while not role_event.startswith("data: {"):
+                    role_event = response.readline().decode().strip()
+                self.assertEqual(json.loads(role_event[6:])["choices"][0]["delta"]["role"], "assistant")
+                response.readline()
+                text_event = response.readline().decode().strip()
+                text_chunk = json.loads(text_event[6:])
+                self.assertEqual(text_chunk["choices"][0]["delta"]["content"], "Hel")
+                self.assertTrue(adapter.started.is_set())
+                self.assertFalse(adapter.guest_finished.is_set())
+                adapter.allow_finish.set()
+                rest = response.read().decode()
+                chunks = [
+                    json.loads(line[6:])
+                    for line in (text_event + "\n" + rest).splitlines()
+                    if line.startswith("data: {")
+                ]
+                content = "".join(
+                    chunk["choices"][0]["delta"].get("content", "")
+                    for chunk in chunks
+                )
+                self.assertEqual(content, "Hello")
+                self.assertEqual(content.count("Hello"), 1)
+                self.assertIn('"finish_reason":"stop"', rest)
+                self.assertIn("[DONE]", rest)
+            finally:
+                client.close()
+                adapter.allow_finish.set()
+                server.shutdown()
+                worker.join()
+
+    def test_tool_history_is_preserved_for_native_template_and_named_tool_choice(self):
+        calls = []
+        def tokenizer(op, payload):
+            calls.append((op, payload))
+            return {"prompt": "rendered"} if op == "apply-template" else {"tokens": [1]}
+        adapter = metal.MetalAdapter("unused", tokenizer)
+        tools = [
+            {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object"}}},
+        ]
+        messages = [
+            {"role": "system", "content": "Use tools carefully."},
+            {"role": "user", "content": "Read the file."},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"README.md\"}"}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "file contents"},
+            {"role": "user", "content": "Summarize it."},
+        ]
+        adapter.prompt_tokens(messages, tools=tools, tool_choice="read_file", parallel_tool_calls=False)
+        request = calls[0][1]
+        self.assertEqual([message["role"] for message in request["messages"]], ["system", "user", "assistant", "tool", "user"])
+        self.assertEqual(request["messages"][3]["tool_call_id"], "call_1")
+        self.assertEqual([tool["function"]["name"] for tool in request["tools"]], ["read_file"])
+        self.assertEqual(request["tool_choice"], "required")
+        self.assertFalse(request["parallel_tool_calls"])
+
+    def test_non_greedy_sampler_options_are_forwarded(self):
+        adapter = FakeAdapter("OK")
+        adapter.completion({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 20,
+                            "temperature": 0.8, "top_p": 0.9, "seed": 17,
+                            "presence_penalty": 0.2, "frequency_penalty": 0.1})
+        self.assertEqual(adapter.sampler, {"temperature": 0.8, "top_p": 0.9, "top_k": 40,
+                                           "presence_penalty": 0.2, "frequency_penalty": 0.1, "seed": 17,
+                                           "prompt_tokens": list(range(10))})
+
+    def test_text_response_format_behaves_like_plain_text(self):
+        adapter = FakeAdapter("plain answer")
+        result = adapter.completion({"messages": [{"role": "user", "content": "hello"}],
+                                     "max_tokens": 20, "response_format": {"type": "text"}})
+        self.assertEqual(result[0], "plain answer")
+        self.assertEqual(adapter.sampler, None)
+
+    def test_stop_sequence_split_across_tokens_is_hidden_from_stream_and_usage(self):
+        adapter = SplitStopAdapter("")
+        chunks = []
+        result = adapter.completion({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 20,
+                                     "stop": "<END>"}, chunks.append)
+        self.assertEqual(result[0], "answer")
+        self.assertEqual(result[2], 3)
+        self.assertEqual("".join(chunks), "answer")
+        self.assertEqual(result[4], "stop")
+        with metal.create_server(SplitStopAdapter(""), "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                client.request("POST", "/v1/chat/completions", json.dumps({
+                    "messages": [{"role": "user", "content": "hello"}], "max_tokens": 20,
+                    "stream": True, "stop": "<END>", "stream_options": {"include_usage": True},
+                }))
+                streamed = client.getresponse().read().decode()
+                frames = [json.loads(line[6:]) for line in streamed.splitlines() if line.startswith("data: {")]
+                emitted = "".join(frame.get("choices", [{}])[0].get("delta", {}).get("content", "") for frame in frames if frame.get("choices"))
+                self.assertEqual(emitted, "answer")
+                self.assertNotIn("<END>", streamed)
+                self.assertEqual(
+                    frames[-1]["usage"],
+                    {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 3,
+                        "total_tokens": 13,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    },
+                )
+                client.close()
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_client_disconnect_cancels_buffered_json_and_tool_generations(self):
+        extras = [
+            {"response_format": {"type": "json_object"}},
+            {"tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]},
+        ]
+        for extra in extras:
+            adapter = SlowAdapter()
+            with metal.create_server(adapter, "127.0.0.1", 0) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                worker.start()
+                try:
+                    client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "do work"}],
+                        "max_tokens": 20, "stream": True, **extra,
+                    }))
+                    self.assertTrue(adapter.started.wait(1))
+                    client.close()
+                    self.assertTrue(adapter.cancelled.wait(2))
+                finally:
+                    server.shutdown()
+                    worker.join()
+
+    def test_llama_server_route_aliases(self):
+        with metal.create_server(FakeAdapter("OK"), "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            try:
+                for path in ("/v1/health", "/ready", "/v1/ready"):
+                    client.request("GET", path)
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read()), {"status": "ok"})
+
+                client.request("GET", "/v1/models")
+                v1_models_response = client.getresponse()
+                self.assertEqual(v1_models_response.status, 200)
+                v1_models_payload = json.loads(v1_models_response.read())
+                self.assertEqual(v1_models_payload["object"], "list")
+                self.assertIsInstance(v1_models_payload["data"], list)
+
+                client.request("GET", "/models")
+                models_response = client.getresponse()
+                self.assertEqual(models_response.status, 200)
+                self.assertEqual(json.loads(models_response.read()), v1_models_payload)
+
+                request_body = json.dumps({"messages": [{"role": "user", "content": "hello"}]})
+                client.request("POST", "/chat/completions/input_tokens", request_body)
+                input_tokens_response = client.getresponse()
+                self.assertEqual(input_tokens_response.status, 200)
+                self.assertEqual(json.loads(input_tokens_response.read()), {"input_tokens": 10})
+
+                client.request("POST", "/chat/completions", request_body)
+                chat_response = client.getresponse()
+                self.assertEqual(chat_response.status, 200)
+                chat_payload = json.loads(chat_response.read())
+                self.assertEqual(chat_payload["object"], "chat.completion")
+                self.assertEqual(chat_payload["choices"][0]["message"], {"role": "assistant", "content": "OK"})
+                self.assertEqual(chat_payload["choices"][0]["finish_reason"], "stop")
+            finally:
+                client.close()
+                server.shutdown()
+                worker.join()
+
+    def test_content_part_arrays_cache_prompt_harmless_fields_and_cached_tokens(self):
+        calls = []
+        def tokenizer(op, payload):
+            calls.append((op, payload))
+            return {"prompt": "rendered"} if op == "apply-template" else {"tokens": list(range(256))}
+
+        adapter = metal.MetalAdapter("unused", tokenizer)
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": "Be "}, {"type": "text", "text": "concise."}]},
+            {"role": "user", "content": [{"type": "text", "text": "Check "}, {"type": "text", "text": "status."}]},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_status", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "ok"}]},
+        ]
+        adapter.prompt_tokens(messages)
+        prepared = calls[0][1]["messages"]
+        self.assertEqual([m["content"] for m in prepared], ["Be concise.", "Check status.", None, "ok"])
+
+        for bad_content in (
+            [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}],
+            [{"type": "text", "text": 123}],
+            42,
+        ):
+            with self.assertRaisesRegex(metal.AdapterError, "message content must be text"):
+                adapter.prompt_tokens([{"role": "user", "content": bad_content}])
+
+        class CachedFakeAdapter(FakeAdapter):
+            def __init__(self):
+                super().__init__("OK")
+                self.context = 1024
+                self.high_ram_path = "/private/job-high-ram"
+                self.prefix_cache_enabled = True
+                self.tokens = list(range(256))
+                self.path = tempfile.NamedTemporaryFile(delete=False)
+                self.path.write(b"model")
+                self.path.close()
+                self.model_path = self.path.name
+                self.prefix_model_identity = self._model_identity(self.model_path)
+
+            def prompt_tokens(self, *args, **kwargs):
+                return self.tokens
+
+        cached_adapter = CachedFakeAdapter()
+        try:
+            with self.assertRaisesRegex(metal.AdapterError, "cache_prompt must be a boolean"):
+                cached_adapter.completion({"messages": [{"role": "user", "content": "hi"}], "cache_prompt": "false"})
+
+            with metal.create_server(cached_adapter, "127.0.0.1", 0) as server:
+                worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+                worker.start()
+                client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                try:
+                    harmless = {
+                        "slot_id": 0,
+                        "metadata": {"trace": "abc"},
+                        "store": False,
+                        "reasoning_effort": "low",
+                        "service_tier": "default",
+                    }
+                    # Prime prefix cache (cold run -> 0 cached tokens, saves checkpoint at 128).
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+                        "max_tokens": 8,
+                        **harmless,
+                    }))
+                    cold_res = client.getresponse()
+                    self.assertEqual(cold_res.status, 200)
+                    cold_payload = json.loads(cold_res.read())
+                    self.assertEqual(cold_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+                    self.assertEqual(cached_adapter.cache_plan, (0, 128))
+
+                    # Second run reuses 128 cached tokens in non-streaming usage.
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 8,
+                        **harmless,
+                    }))
+                    warm_res = client.getresponse()
+                    self.assertEqual(warm_res.status, 200)
+                    warm_payload = json.loads(warm_res.read())
+                    self.assertEqual(warm_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 128})
+                    self.assertEqual(cached_adapter.cache_plan, (128, 128))
+
+                    # Streaming with include_usage also reports cached_tokens.
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 8,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                        **harmless,
+                    }))
+                    stream_res = client.getresponse()
+                    self.assertEqual(stream_res.status, 200)
+                    stream_body = stream_res.read().decode()
+                    frames = [json.loads(line[6:]) for line in stream_body.splitlines() if line.startswith("data: {")]
+                    self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 128})
+
+                    # cache_prompt: False bypasses _prefix_plan and reports 0 cached tokens.
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "max_tokens": 8,
+                        "cache_prompt": False,
+                        **harmless,
+                    }))
+                    nocache_res = client.getresponse()
+                    self.assertEqual(nocache_res.status, 200)
+                    nocache_payload = json.loads(nocache_res.read())
+                    self.assertEqual(nocache_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+                    self.assertEqual(cached_adapter.cache_plan, (0, 0))
+                    self.assertIsNone(cached_adapter.prefix_pending)
+                finally:
+                    client.close()
+                    server.shutdown()
+                    worker.join()
+        finally:
+            import os
+            os.unlink(cached_adapter.model_path)
+
+    def test_bounded_lock_wait_succeeds_before_timeout_and_returns_503_after(self):
+        adapter = FakeAdapter("OK")
+        adapter.lock_timeout = 0.05
+        adapter.transaction_lock.acquire()
+        releaser = threading.Timer(0.01, adapter.transaction_lock.release)
+        releaser.start()
+        try:
+            result = adapter.completion({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+            self.assertEqual(result[0], "OK")
+        finally:
+            releaser.cancel()
+
+        adapter.transaction_lock.acquire()
+        try:
+            with self.assertRaises(metal.AdapterError) as err:
+                adapter.completion({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+            self.assertEqual(err.exception.status, 503)
+            self.assertEqual(err.exception.code, "server_busy")
+        finally:
+            adapter.transaction_lock.release()
+
+    def test_metal_generation_telemetry_records_vcpus_and_isa(self):
+        adapter = metal.MetalAdapter("unused", lambda op, payload: {})
+        for stdout_lines, expected_vcpus, expected_isa in (
+            (["Gemma weights ready\n", "SMP workers ready: 4\n", "ISA: avx512-vnni\n", "token 7\n"], 4, "avx512-vnni"),
+            (["Gemma weights ready\n", "SMP unavailable; using one CPU\n", "ISA: avx2-f16c\n", "token 7\n"], 1, "avx2-f16c"),
+        ):
+            fake_process = mock.MagicMock()
+            fake_process.pid = 99999
+            fake_process.stdin = io.StringIO()
+            fake_process.stdout = iter(stdout_lines)
+            fake_process.poll.return_value = 0
+            fake_process.wait.return_value = 0
+            captured = io.StringIO()
+            with mock.patch.object(metal.subprocess, "Popen", return_value=fake_process), \
+                 contextlib.redirect_stdout(captured):
+                result = adapter.generate([1, 2], 1)
+            self.assertEqual(result, [7])
+            telemetry_lines = [
+                line for line in captured.getvalue().splitlines()
+                if line.startswith("metal-generation ")
+            ]
+            self.assertEqual(len(telemetry_lines), 1)
+            payload = json.loads(telemetry_lines[0].removeprefix("metal-generation "))
+            self.assertEqual(payload["vcpus"], expected_vcpus)
+            self.assertEqual(payload["isa"], expected_isa)
+            self.assertNotIn("profile", payload)
+
+    def test_metal_generation_telemetry_parses_profile(self):
+        adapter = metal.MetalAdapter("unused", lambda op, payload: {})
+        fake_process = mock.MagicMock()
+        fake_process.pid = 99999
+        fake_process.stdin = io.StringIO()
+        fake_process.stdout = iter([
+            "Gemma weights ready\n",
+            "SMP workers ready: 4\n",
+            "ISA: avx512-vnni\n",
+            "PROFILE: matvec=521 global=284 local=92 prep=43 gelu=31 norm=18\n",
+            "token 7\n",
+        ])
+        fake_process.poll.return_value = 0
+        fake_process.wait.return_value = 0
+        captured = io.StringIO()
+        with mock.patch.object(metal.subprocess, "Popen", return_value=fake_process), \
+             contextlib.redirect_stdout(captured):
+            result = adapter.generate([1, 2], 1)
+        self.assertEqual(result, [7])
+        telemetry_lines = [
+            line for line in captured.getvalue().splitlines()
+            if line.startswith("metal-generation ")
+        ]
+        self.assertEqual(len(telemetry_lines), 1)
+        payload = json.loads(telemetry_lines[0].removeprefix("metal-generation "))
+        self.assertEqual(
+            payload["profile"],
+            {
+                "matvec": 52.1,
+                "global": 28.4,
+                "local": 9.2,
+                "prep": 4.3,
+                "gelu": 3.1,
+                "norm": 1.8,
+            },
+        )
+
+    def test_prefix_cache_state_machine_transitions_and_illegal_guards(self):
+        machine = metal.PrefixCacheMachine()
+        self.assertIs(machine.state, metal.PrefixCacheState.EMPTY)
+
+        # Illegal transitions from EMPTY
+        with self.assertRaises(metal.StateTransitionError):
+            machine.commit(4096, ("m",), "abi")
+        with self.assertRaises(metal.StateTransitionError):
+            machine.confirm_cancelled(128)
+        self.assertIs(machine.state, metal.PrefixCacheState.EMPTY)
+
+        # EMPTY -> EMPTY (invalidate)
+        machine.invalidate()
+        self.assertIs(machine.state, metal.PrefixCacheState.EMPTY)
+
+        # EMPTY -> IN_FLIGHT -> READY
+        machine.plan(list(range(256)), save=128, reuse=0)
+        self.assertIs(machine.state, metal.PrefixCacheState.IN_FLIGHT)
+        with self.assertRaises(metal.StateTransitionError):
+            machine.plan(list(range(256)), save=128, reuse=0)
+        machine.commit(4096, ("m",), "abi")
+        self.assertIs(machine.state, metal.PrefixCacheState.READY)
+        self.assertEqual(machine.cache["checkpoint"], 128)
+
+        # Illegal transitions from READY
+        with self.assertRaises(metal.StateTransitionError):
+            machine.commit(4096, ("m",), "abi")
+        with self.assertRaises(metal.StateTransitionError):
+            machine.confirm_cancelled(128)
+        self.assertIs(machine.state, metal.PrefixCacheState.READY)
+
+        # READY -> IN_FLIGHT -> EMPTY (commit with checkpoint == 0)
+        machine.plan(list(range(64)), save=0, reuse=0)
+        self.assertIs(machine.state, metal.PrefixCacheState.IN_FLIGHT)
+        machine.commit(4096, ("m",), "abi")
+        self.assertIs(machine.state, metal.PrefixCacheState.EMPTY)
+        self.assertIsNone(machine.cache)
+
+        # EMPTY -> IN_FLIGHT -> CANCELLED_CONFIRMED -> READY
+        machine.plan(list(range(300)), save=256, reuse=0)
+        machine.confirm_cancelled(128)
+        self.assertIs(machine.state, metal.PrefixCacheState.CANCELLED_CONFIRMED)
+        with self.assertRaises(metal.StateTransitionError):
+            machine.confirm_cancelled(128)
+        with self.assertRaises(metal.StateTransitionError):
+            machine.plan(list(range(300)), save=256, reuse=0)
+        machine.commit(4096, ("m",), "abi")
+        self.assertIs(machine.state, metal.PrefixCacheState.READY)
+        self.assertEqual(machine.cache["checkpoint"], 128)
+
+        # READY -> IN_FLIGHT -> CANCELLED_CONFIRMED -> EMPTY (invalidate)
+        machine.plan(list(range(300)), save=256, reuse=128)
+        machine.confirm_cancelled(128)
+        machine.invalidate()
+        self.assertIs(machine.state, metal.PrefixCacheState.EMPTY)
+        self.assertIsNone(machine.cache)
+        self.assertIsNone(machine.pending)
+
+    def test_guest_run_state_machine_terminal_stickiness_and_validation(self):
+        # Happy path: LAUNCHING -> RUNNING -> SAMPLING -> RUNNING -> COMPLETED
+        run = metal.GuestRunMachine()
+        self.assertIs(run.state, metal.GuestRunState.LAUNCHING)
+        self.assertTrue(run.transition(metal.GuestRunState.RUNNING))
+        self.assertTrue(run.transition(metal.GuestRunState.SAMPLING))
+        self.assertTrue(run.transition(metal.GuestRunState.RUNNING))
+        self.assertTrue(run.transition(metal.GuestRunState.COMPLETED))
+        self.assertTrue(run.is_terminal)
+
+        # Invalid non-terminal transitions raise StateTransitionError
+        launching = metal.GuestRunMachine()
+        with self.assertRaises(metal.StateTransitionError):
+            launching.transition(metal.GuestRunState.COMPLETED)
+        with self.assertRaises(metal.StateTransitionError):
+            launching.transition(metal.GuestRunState.SAMPLING)
+
+        # Terminal states are sticky and cannot be overwritten
+        for terminal in (
+            metal.GuestRunState.TIMED_OUT,
+            metal.GuestRunState.CANCELLED,
+            metal.GuestRunState.STOPPED_BY_CALLBACK,
+            metal.GuestRunState.COMPLETED,
+            metal.GuestRunState.FAILED,
+        ):
+            machine = metal.GuestRunMachine()
+            if terminal in (metal.GuestRunState.COMPLETED, metal.GuestRunState.STOPPED_BY_CALLBACK):
+                machine.transition(metal.GuestRunState.RUNNING)
+            self.assertTrue(machine.transition(terminal))
+            self.assertTrue(machine.is_terminal)
+            for other in metal.GuestRunState:
+                self.assertFalse(machine.transition(other))
+                self.assertIs(machine.state, terminal)
+
+        # STOPPED_BY_CALLBACK in generate() stays sticky even when wait() returns -15
+        adapter = metal.MetalAdapter("unused", lambda op, payload: {})
+        fake_process = mock.MagicMock()
+        fake_process.pid = 99999
+        fake_process.stdin = io.StringIO()
+        fake_process.stdout = iter(["token 7\n", "token 8\n"])
+        fake_process.poll.return_value = None
+        fake_process.wait.return_value = -15
+        with mock.patch.object(metal.subprocess, "Popen", return_value=fake_process), \
+             mock.patch.object(metal.os, "killpg"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            tokens = adapter.generate([1, 2], 2, on_token=lambda generated: len(generated) == 1)
+        self.assertEqual(tokens, [7])
+
+    def test_stream_state_machine_transitions(self):
+        stream = metal.StreamStateMachine()
+        self.assertIs(stream.state, metal.StreamState.IDLE)
+        self.assertFalse(stream.started)
+
+        stream.transition(metal.StreamState.TEXT_STREAMING)
+        self.assertTrue(stream.started)
+        stream.transition(metal.StreamState.TEXT_STREAMING)
+        stream.transition(metal.StreamState.TOOL_EMITTED)
+        stream.transition(metal.StreamState.TOOL_EMITTED)
+        with self.assertRaises(metal.StateTransitionError):
+            stream.transition(metal.StreamState.TEXT_STREAMING)
+        stream.transition(metal.StreamState.FINISHED)
+
+        for target in metal.StreamState:
+            with self.assertRaises(metal.StateTransitionError):
+                stream.transition(target)
+
+        empty_stream = metal.StreamStateMachine()
+        empty_stream.transition(metal.StreamState.FINISHED)
+        self.assertTrue(empty_stream.started)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _running_server(adapter):
+        with metal.create_server(adapter, "127.0.0.1", 0) as server:
+            worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            client = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            try:
+                yield client
+            finally:
+                client.close()
+                server.shutdown()
+                worker.join()
+
+    def test_content_part_arrays_across_all_roles_and_http_rejection(self):
+        calls = []
+        def tokenizer(op, payload):
+            calls.append((op, payload))
+            return {"prompt": "rendered"} if op == "apply-template" else {"tokens": [1, 2, 3]}
+
+        adapter = metal.MetalAdapter("unused", tokenizer)
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": "Sys "}, {"type": "text", "text": "one."}]},
+            {"role": "developer", "content": [{"type": "text", "text": "Dev "}, {"type": "text", "text": "two."}]},
+            {"role": "user", "content": [{"type": "text", "text": "User "}, {"type": "text", "text": "three."}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "Asst "}, {"type": "text", "text": "four."}]},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Calling "}],
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "text", "text": "Tool "}, {"type": "text", "text": "five."}]},
+        ]
+        adapter.prompt_tokens(messages)
+        prepared = calls[0][1]["messages"]
+        self.assertEqual([m["role"] for m in prepared], ["system", "developer", "user", "assistant", "assistant", "tool"])
+        self.assertEqual([m["content"] for m in prepared], ["Sys one.", "Dev two.", "User three.", "Asst four.", "Calling ", "Tool five."])
+
+        real_prompt_adapter = FakeAdapter("OK")
+        real_prompt_adapter.prompt_tokens = metal.MetalAdapter.prompt_tokens.__get__(real_prompt_adapter, FakeAdapter)
+        with self._running_server(real_prompt_adapter) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]}],
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 400)
+            self.assertEqual(json.loads(res.read())["error"]["type"], "invalid_request_error")
+
+    def test_harmless_fields_on_chat_completions_alias_and_invalid_stream_options(self):
+        with self._running_server(FakeAdapter("OK")) as client:
+            client.request("POST", "/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "slot_id": 2,
+                "metadata": {"request_id": "req-1"},
+                "store": True,
+                "reasoning_effort": "medium",
+                "service_tier": "auto",
+                "stream_options": {"include_usage": False},
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(json.loads(res.read())["choices"][0]["message"]["content"], "OK")
+
+            for bad_options in ({"unknown": True}, {"include_usage": "yes"}, "bad"):
+                client.request("POST", "/v1/chat/completions", json.dumps({
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "stream_options": bad_options,
+                }))
+                err_res = client.getresponse()
+                self.assertEqual(err_res.status, 400)
+                self.assertEqual(json.loads(err_res.read())["error"]["type"], "invalid_request_error")
+
+    def test_tool_choice_none_required_and_named_function_http_parity(self):
+        tools = [
+            {"type": "function", "function": {"name": "foo", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "bar", "parameters": {"type": "object"}}},
+        ]
+
+        class ToolParityAdapter(FakeAdapter):
+            def __init__(self, output="", tool_calls=None):
+                super().__init__(output)
+                self.template_calls = []
+                self.tool_calls = tool_calls or []
+
+            def prompt_tokens(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True):
+                return metal.MetalAdapter.prompt_tokens(self, messages, response_format, tools, tool_choice, parallel_tool_calls)
+
+            def tokenizer_request(self, op, payload):
+                if op == "apply-template":
+                    self.template_calls.append(payload)
+                    return {"prompt": "rendered"}
+                if op == "prompt-tokens":
+                    return {"tokens": [1, 2, 3]}
+                return super().tokenizer_request(op, payload)
+
+        # tool_choice: "none" strips tools, ignores parsed tool_calls, and permits response_format.
+        none_adapter = ToolParityAdapter(
+            '{"ok":true}',
+            tool_calls=[{"id": "c1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}],
+        )
+        with self._running_server(none_adapter) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": tools,
+                "tool_choice": "none",
+                "response_format": {"type": "json_object"},
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            payload = json.loads(res.read())
+            self.assertEqual(payload["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(payload["choices"][0]["message"], {"role": "assistant", "content": '{"ok":true}'})
+            self.assertEqual(none_adapter.template_calls[0]["tools"], [])
+            self.assertEqual(none_adapter.template_calls[0]["tool_choice"], "none")
+
+        # Named tool_choice filters tools to the selected function and sets required; unknown name -> 400.
+        foo_call = [{"id": "c1", "type": "function", "function": {"name": "foo", "arguments": "{}"}}]
+        named_adapter = ToolParityAdapter("", tool_calls=foo_call)
+        with self._running_server(named_adapter) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "call foo"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "foo"}},
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            payload = json.loads(res.read())
+            self.assertEqual(payload["choices"][0]["finish_reason"], "tool_calls")
+            self.assertEqual(payload["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "foo")
+            self.assertEqual([t["function"]["name"] for t in named_adapter.template_calls[0]["tools"]], ["foo"])
+            self.assertEqual(named_adapter.template_calls[0]["tool_choice"], "required")
+
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "call missing"}],
+                "tools": tools,
+                "tool_choice": {"type": "function", "function": {"name": "unknown_fn"}},
+            }))
+            bad_name = client.getresponse()
+            self.assertEqual(bad_name.status, 400)
+            self.assertEqual(json.loads(bad_name.read())["error"]["type"], "invalid_request_error")
+
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "both"}],
+                "tools": tools,
+                "tool_choice": "required",
+                "response_format": {"type": "json_object"},
+            }))
+            conflict = client.getresponse()
+            self.assertEqual(conflict.status, 400)
+
+        # tool_choice: "required" without tools -> 400; with tools but no emitted tool call -> 502.
+        req_adapter = ToolParityAdapter("plain text without tool call", tool_calls=[])
+        with self._running_server(req_adapter) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "need tool"}],
+                "tool_choice": "required",
+            }))
+            self.assertEqual(client.getresponse().status, 400)
+
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "need tool"}],
+                "tools": tools,
+                "tool_choice": "required",
+            }))
+            missed = client.getresponse()
+            self.assertEqual(missed.status, 502)
+            self.assertEqual(json.loads(missed.read())["error"]["type"], "invalid_model_output")
+
+    def test_response_format_http_parity(self):
+        # json_object accepts valid JSON object (including ```json fenced output).
+        with self._running_server(FakeAdapter('```json\n{"status":"ok"}\n```')) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "json"}],
+                "response_format": {"type": "json_object"},
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(json.loads(res.read())["choices"][0]["message"]["content"], '{"status":"ok"}')
+
+            # Unsupported response_format.type -> 400.
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "xml"}],
+                "response_format": {"type": "xml"},
+            }))
+            bad_fmt = client.getresponse()
+            self.assertEqual(bad_fmt.status, 400)
+            self.assertEqual(json.loads(bad_fmt.read())["error"]["type"], "invalid_request_error")
+
+        # json_object rejects non-object JSON and non-JSON with 502.
+        for bad_output in ("[1,2,3]", "not json"):
+            with self._running_server(FakeAdapter(bad_output)) as client:
+                client.request("POST", "/v1/chat/completions", json.dumps({
+                    "messages": [{"role": "user", "content": "json"}],
+                    "response_format": {"type": "json_object"},
+                }))
+                res = client.getresponse()
+                self.assertEqual(res.status, 502)
+                self.assertEqual(json.loads(res.read())["error"]["type"], "invalid_model_output")
+
+        # json_schema mismatch returns HTTP 502; unsupported schema returns 400.
+        schema_adapter = FakeAdapter('{"verdict":"other"}')
+        schema_adapter.prompt_tokens = metal.MetalAdapter.prompt_tokens.__get__(schema_adapter, FakeAdapter)
+        schema_adapter.tokenizer = lambda op, payload: {"prompt": "rendered"} if op == "apply-template" else {"tokens": [1, 2, 3]}
+        with self._running_server(schema_adapter) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "review"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"schema": {
+                        "type": "object", "required": ["verdict"],
+                        "properties": {"verdict": {"const": "ok"}}, "additionalProperties": False,
+                    }},
+                },
+            }))
+            mismatch = client.getresponse()
+            self.assertEqual(mismatch.status, 502)
+            self.assertEqual(json.loads(mismatch.read())["error"]["type"], "invalid_model_output")
+
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "review"}],
+                "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object", "patternProperties": {}}}},
+            }))
+            bad_schema = client.getresponse()
+            self.assertEqual(bad_schema.status, 400)
+            self.assertEqual(json.loads(bad_schema.read())["error"]["type"], "invalid_request_error")
+
+    def test_token_limit_fields_and_context_length_exceeded_http(self):
+        adapter = FakeAdapter("OK", prompt_size=100)
+        adapter.context = 128
+        with self._running_server(adapter) as client:
+            # max_completion_tokens overrides max_tokens.
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 12,
+                "max_completion_tokens": 5,
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(adapter.requested_count, 5)
+
+            # Invalid / non-positive token limits -> 400.
+            for field in ("max_tokens", "max_completion_tokens"):
+                for bad in (0, -3, True, "5"):
+                    client.request("POST", "/v1/chat/completions", json.dumps({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        field: bad,
+                    }))
+                    err = client.getresponse()
+                    self.assertEqual(err.status, 400)
+                    self.assertEqual(json.loads(err.read())["error"]["type"], "invalid_request_error")
+
+            # Requested completion exceeding remaining context -> 400 context_length_exceeded.
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 40,
+            }))
+            over_rem = client.getresponse()
+            self.assertEqual(over_rem.status, 400)
+            self.assertEqual(json.loads(over_rem.read())["error"]["type"], "context_length_exceeded")
+
+        # Prompt exceeding context -> 400 context_length_exceeded.
+        over_prompt = FakeAdapter("OK", prompt_size=130)
+        over_prompt.context = 128
+        with self._running_server(over_prompt) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "long"}],
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 400)
+            self.assertEqual(json.loads(res.read())["error"]["type"], "context_length_exceeded")
+
+    def test_streaming_sse_contract_and_finish_reasons(self):
+        class UnstoppedAdapter(FakeAdapter):
+            def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
+                         reuse_checkpoint=0, save_checkpoint=0):
+                generated = [7, 8]
+                if on_token:
+                    on_token(generated)
+                return generated
+
+        with self._running_server(FakeAdapter("Hello")) as client:
+            # Default stream (include_usage omitted): no usage key or empty-choices usage frame.
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            }))
+            res = client.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.getheader("Content-Type"), "text/event-stream")
+            self.assertEqual(res.getheader("Cache-Control"), "no-cache")
+            raw = res.read()
+            self.assertTrue(raw.endswith(b"data: [DONE]\n\n"))
+            frames = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: {")]
+            self.assertTrue(all(frame["object"] == "chat.completion.chunk" for frame in frames))
+            self.assertTrue(all("usage" not in frame for frame in frames))
+            self.assertEqual(frames[0]["choices"], [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None}])
+            self.assertEqual(frames[1]["choices"], [{"index": 0, "delta": {"content": "Hello"}, "finish_reason": None}])
+            self.assertEqual(frames[-1]["choices"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
+
+            # With stream_options.include_usage=True: earlier frames have usage=None, final frame has choices=[] and usage.
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            }))
+            inc_res = client.getresponse()
+            inc_raw = inc_res.read()
+            self.assertTrue(inc_raw.endswith(b"data: [DONE]\n\n"))
+            inc_frames = [json.loads(line[6:]) for line in inc_raw.decode().splitlines() if line.startswith("data: {")]
+            self.assertTrue(all(frame["usage"] is None for frame in inc_frames[:-1]))
+            self.assertEqual(inc_frames[-2]["choices"], [{"index": 0, "delta": {}, "finish_reason": "stop"}])
+            self.assertEqual(inc_frames[-1]["choices"], [])
+            self.assertEqual(inc_frames[-1]["usage"], {
+                "prompt_tokens": 10,
+                "completion_tokens": 4,
+                "total_tokens": 14,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            })
+
+        # Truncated output without stop token emits finish_reason="length".
+        with self._running_server(UnstoppedAdapter("Partial")) as client:
+            client.request("POST", "/v1/chat/completions", json.dumps({
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            }))
+            raw = client.getresponse().read().decode()
+            frames = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+            self.assertEqual(frames[-1]["choices"][0]["finish_reason"], "length")
+
+    def test_http_route_method_malformed_json_and_server_busy_parity(self):
+        adapter = FakeAdapter("OK")
+        adapter.lock_timeout = 0.02
+        with self._running_server(adapter) as client:
+            for path in ("/health", "/healthz"):
+                client.request("GET", path)
+                res = client.getresponse()
+                self.assertEqual(res.status, 200)
+                self.assertEqual(json.loads(res.read()), {"status": "ok"})
+
+            for method, path, body in (
+                ("GET", "/unknown", None),
+                ("GET", "/v1/chat/completions", None),
+                ("POST", "/v1/unknown", "{}"),
+                ("POST", "/v1/models", "{}"),
+            ):
+                client.request(method, path, body)
+                res = client.getresponse()
+                self.assertEqual(res.status, 404)
+                self.assertEqual(json.loads(res.read())["error"]["type"], "invalid_request_error")
+
+            client.request("PUT", "/v1/chat/completions", "{}")
+            put_res = client.getresponse()
+            put_res.read()
+            self.assertEqual(put_res.status, 501)
+
+            for bad_body in ("", "{not-json", "[1,2]"):
+                client.request("POST", "/v1/chat/completions", bad_body)
+                res = client.getresponse()
+                self.assertEqual(res.status, 400)
+                self.assertEqual(json.loads(res.read())["error"]["type"], "invalid_request_error")
+
+            client.request("POST", "/v1/chat/completions/input_tokens", json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+            tok_res = client.getresponse()
+            self.assertEqual(tok_res.status, 200)
+            self.assertEqual(json.loads(tok_res.read()), {"input_tokens": 10})
+
+            adapter.transaction_lock.acquire()
+            try:
+                for path in ("/v1/chat/completions", "/v1/chat/completions/input_tokens"):
+                    client.request("POST", path, json.dumps({"messages": [{"role": "user", "content": "hi"}]}))
+                    busy_res = client.getresponse()
+                    self.assertEqual(busy_res.status, 503)
+                    self.assertEqual(json.loads(busy_res.read())["error"]["type"], "server_busy")
+            finally:
+                adapter.transaction_lock.release()
+
+    def test_persistent_prefix_cache_round_trip_save_and_reload(self):
+        checkpoint = 256
+        tokens = list(range(300))
+        context = metal.DEFAULT_CONTEXT
+        array_stride = context * 512 * 2
+        global_cache_bytes = array_stride * 3 * 2
+        slice_bytes = checkpoint * 512 * 2
+        global_patterns = [
+            bytes([0x10 + idx]) * slice_bytes
+            for idx in range(6)
+        ]
+        local_pattern = (b"LOCAL-KV-FRAME--" * (metal.LOCAL_CHECKPOINT_BYTES // 16))
+
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        cache_dir = tempfile.mkdtemp(prefix="aiah-prefix-cache-test-")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertIs(adapter1.prefix_machine.state, metal.PrefixCacheState.EMPTY)
+                storage_base = adapter1.checkpoint_marker_offset + metal.PAGE_BYTES
+                for idx, pattern in enumerate(global_patterns):
+                    metal._pwrite_all(adapter1.high_ram_fd, pattern, storage_base + idx * array_stride)
+                    # Sentinel past 0..checkpoint-1 must not be included in prefix-cache.bin.
+                    metal._pwrite_all(
+                        adapter1.high_ram_fd,
+                        b"\xff" * 64,
+                        storage_base + idx * array_stride + slice_bytes,
+                    )
+                metal._pwrite_all(
+                    adapter1.high_ram_fd,
+                    local_pattern,
+                    storage_base + global_cache_bytes,
+                )
+
+                reuse, save = adapter1._prefix_plan(tokens)
+                self.assertEqual((reuse, save), (0, checkpoint))
+                adapter1.prefix_machine.mark_started()
+                adapter1.prefix_machine.mark_saved()
+                adapter1._commit_prefix_cache()
+            finally:
+                adapter1.close()
+
+            meta_path = pathlib.Path(cache_dir) / "prefix-cache.json"
+            bin_path = pathlib.Path(cache_dir) / "prefix-cache.bin"
+            self.assertTrue(meta_path.is_file())
+            self.assertTrue(bin_path.is_file())
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                meta,
+                {
+                    "abi": metal.PREFIX_CACHE_ABI,
+                    "context": context,
+                    "model_size": os.stat(model_path).st_size,
+                    "checkpoint": checkpoint,
+                    "tokens": tokens[:checkpoint],
+                    "last_tokens": tokens,
+                },
+            )
+            self.assertEqual(bin_path.stat().st_size, 6 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
+
+            with mock.patch.dict(os.environ, {"AIAH_METAL_PREFIX_CACHE_DIR": cache_dir}), \
+                 mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter2 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                )
+            try:
+                self.assertIs(adapter2.prefix_machine.state, metal.PrefixCacheState.READY)
+                self.assertEqual(adapter2.prefix_cache["checkpoint"], checkpoint)
+                self.assertEqual(adapter2.prefix_cache["tokens"], tokens[:checkpoint])
+
+                marker = os.pread(adapter2.high_ram_fd, 4, adapter2.checkpoint_marker_offset)
+                self.assertEqual(marker, checkpoint.to_bytes(4, "little"))
+
+                storage_base2 = adapter2.checkpoint_marker_offset + metal.PAGE_BYTES
+                for idx, pattern in enumerate(global_patterns):
+                    actual_global = metal._pread_exact(
+                        adapter2.high_ram_fd,
+                        slice_bytes,
+                        storage_base2 + idx * array_stride,
+                    )
+                    self.assertEqual(actual_global, pattern)
+                actual_local = metal._pread_exact(
+                    adapter2.high_ram_fd,
+                    metal.LOCAL_CHECKPOINT_BYTES,
+                    storage_base2 + global_cache_bytes,
+                )
+                self.assertEqual(actual_local, local_pattern)
+
+                reused_plan = adapter2._prefix_plan(tokens[:checkpoint] + [9001, 9002])
+                self.assertEqual(reused_plan, (checkpoint, checkpoint))
+                adapter2.invalidate_prefix_cache()
+                # Re-attach loaded state isn't needed; verify divergent prefix resets reuse to 0.
+                adapter2.prefix_machine.set_cache(meta | {"model": adapter2.prefix_model_identity})
+                diverged_plan = adapter2._prefix_plan([9999] + tokens[1:checkpoint + 5])
+                self.assertEqual(diverged_plan, (0, checkpoint))
+            finally:
+                adapter2.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_persistent_prefix_cache_rejects_mismatches_and_corrupt_files(self):
+        checkpoint = 128
+        tokens = list(range(160))
+        context = metal.DEFAULT_CONTEXT
+        slice_bytes = checkpoint * 512 * 2
+
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        model_size = os.stat(model_path).st_size
+        base_dir = tempfile.mkdtemp(prefix="aiah-prefix-cache-invalid-")
+        try:
+            valid_dir = pathlib.Path(base_dir) / "valid"
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                seed = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=valid_dir,
+                )
+            try:
+                seed._prefix_plan(tokens)
+                seed.prefix_machine.mark_started()
+                seed.prefix_machine.mark_saved()
+                seed._commit_prefix_cache()
+            finally:
+                seed.close()
+
+            valid_meta = json.loads((valid_dir / "prefix-cache.json").read_text(encoding="utf-8"))
+            valid_bin = (valid_dir / "prefix-cache.bin").read_bytes()
+            self.assertEqual(len(valid_bin), 6 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
+
+            scenarios = [
+                ("wrong-abi", {**valid_meta, "abi": "wrong-abi"}, valid_bin),
+                ("wrong-context", {**valid_meta, "context": context + 1024}, valid_bin),
+                ("bool-context", {**valid_meta, "context": True}, valid_bin),
+                ("wrong-model-size", {**valid_meta, "model_size": model_size + 1}, valid_bin),
+                ("zero-checkpoint", {**valid_meta, "checkpoint": 0, "tokens": []}, valid_bin),
+                ("unaligned-checkpoint", {**valid_meta, "checkpoint": 100, "tokens": tokens[:100]}, valid_bin),
+                ("token-len-mismatch", {**valid_meta, "tokens": tokens[:64]}, valid_bin),
+                ("bool-token", {**valid_meta, "tokens": [True] + tokens[1:checkpoint]}, valid_bin),
+                ("truncated-bin", valid_meta, valid_bin[:-1]),
+                ("oversized-bin", valid_meta, valid_bin + b"\x00"),
+                ("missing-bin", valid_meta, None),
+                ("corrupt-json", "{not-valid-json", valid_bin),
+            ]
+
+            for name, meta_value, bin_value in scenarios:
+                with self.subTest(case=name):
+                    case_dir = pathlib.Path(base_dir) / name
+                    case_dir.mkdir()
+                    if isinstance(meta_value, str):
+                        (case_dir / "prefix-cache.json").write_text(meta_value, encoding="utf-8")
+                    else:
+                        (case_dir / "prefix-cache.json").write_text(json.dumps(meta_value), encoding="utf-8")
+                    if bin_value is not None:
+                        (case_dir / "prefix-cache.bin").write_bytes(bin_value)
+
+                    with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                        adapter = metal.MetalAdapter(
+                            "unused",
+                            "unused-tokenizer",
+                            context=context,
+                            model=model_path,
+                            prefix_cache_dir=case_dir,
+                        )
+                    try:
+                        self.assertIs(adapter.prefix_machine.state, metal.PrefixCacheState.EMPTY)
+                        self.assertIsNone(adapter.prefix_cache)
+                        marker = os.pread(adapter.high_ram_fd, 4, adapter.checkpoint_marker_offset)
+                        self.assertEqual(marker, b"\x00\x00\x00\x00")
+                    finally:
+                        adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(base_dir, ignore_errors=True)
+
+    def test_persistent_prefix_cache_bounds_and_io_error_guards(self):
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        cache_dir = tempfile.mkdtemp(prefix="aiah-prefix-cache-bounds-")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                # Shrink high_ram_bytes below cache span -> save must skip without writing or raising.
+                original_high_ram_bytes = adapter.high_ram_bytes
+                adapter.high_ram_bytes = adapter.checkpoint_marker_offset + metal.PAGE_BYTES + 1024
+                adapter._prefix_plan(list(range(160)))
+                adapter.prefix_machine.mark_started()
+                adapter.prefix_machine.mark_saved()
+                adapter._commit_prefix_cache()
+                self.assertFalse((pathlib.Path(cache_dir) / "prefix-cache.json").exists())
+                self.assertFalse((pathlib.Path(cache_dir) / "prefix-cache.bin").exists())
+
+                # Restore high_ram_bytes, simulate os.replace failure -> save must not raise or leave temp files.
+                adapter.high_ram_bytes = original_high_ram_bytes
+                adapter._prefix_plan(list(range(160)))
+                adapter.prefix_machine.mark_started()
+                adapter.prefix_machine.mark_saved()
+                with mock.patch.object(metal.os, "replace", side_effect=OSError("disk full")), \
+                     contextlib.redirect_stderr(io.StringIO()):
+                    adapter._commit_prefix_cache()
+                self.assertEqual(list(pathlib.Path(cache_dir).iterdir()), [])
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_static_prefix_checkpoint_computes_aligned_lcp(self):
+        # static_tokens has 300 common tokens + 3 trailing turn-end tokens; full_tokens has 500.
+        static_prefix = list(range(300))
+        static_tokens = static_prefix + [9001, 9002, 9003]
+        full_tokens = static_prefix + list(range(5000, 5200))
+        seen = []
+
+        def tokenizer(op, payload):
+            if op == "apply-template":
+                seen.append(payload["messages"])
+                return {"prompt": "rendered"}
+            last = seen[-1]
+            if len(last) == 1 and (last[0]["role"] == "system" or last[0]["content"] == ""):
+                return {"tokens": static_tokens}
+            return {"tokens": full_tokens}
+
+        adapter = metal.MetalAdapter("unused", tokenizer)
+        messages = [
+            {"role": "system", "content": "static system instructions"},
+            {"role": "user", "content": "PR diff"},
+        ]
+        # 300 common tokens rounds down to 256 (2 * 128).
+        self.assertEqual(adapter.static_prefix_checkpoint(messages, full_tokens=full_tokens), 256)
+        self.assertEqual(seen[-1], [{"role": "system", "content": "static system instructions"}])
+
+        # Exact multiple of 128 across the entire prompt still leaves >= 1 suffix token.
+        exact_multiple = list(range(256))
+        self.assertEqual(
+            adapter.static_prefix_checkpoint(
+                [{"role": "system", "content": "only system"}],
+                full_tokens=exact_multiple,
+            ),
+            128,
+        )
+
+        # User-only prompt without tools has no static prefix.
+        self.assertEqual(
+            adapter.static_prefix_checkpoint(
+                [{"role": "user", "content": "hello"}],
+                full_tokens=full_tokens,
+            ),
+            0,
+        )
+
+        # User-only prompt WITH tools probes with a synthetic empty user turn.
+        tools = [{"type": "function", "function": {"name": "read_file", "description": "Read", "parameters": {}, "strict": False}}]
+        seen.clear()
+        self.assertEqual(
+            adapter.static_prefix_checkpoint(
+                [{"role": "user", "content": "hello"}],
+                tools=tools,
+                full_tokens=full_tokens,
+            ),
+            256,
+        )
+        self.assertEqual(seen[-1], [{"role": "user", "content": ""}])
+
+    def test_persistent_prefix_cache_saves_static_checkpoint_and_preserves_disk_on_hit(self):
+        static_checkpoint = 256
+        run1_tokens = list(range(500))
+        run2_tokens = list(range(static_checkpoint)) + list(range(7000, 7000 + (490 - static_checkpoint)))
+        context = metal.DEFAULT_CONTEXT
+
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        cache_dir = tempfile.mkdtemp(prefix="aiah-prefix-static-cache-")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                reuse1, save1 = adapter1._prefix_plan(run1_tokens, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse1, save1), (0, static_checkpoint))
+                self.assertIsNone(adapter1.last_prefix_mismatch_at)
+                adapter1.prefix_machine.mark_started()
+                adapter1.prefix_machine.mark_saved()
+                adapter1._commit_prefix_cache()
+            finally:
+                adapter1.close()
+
+            meta_path = pathlib.Path(cache_dir) / "prefix-cache.json"
+            bin_path = pathlib.Path(cache_dir) / "prefix-cache.bin"
+            saved_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved_meta["checkpoint"], static_checkpoint)
+            self.assertEqual(saved_meta["tokens"], run1_tokens[:static_checkpoint])
+            bin_mtime_before = bin_path.stat().st_mtime_ns
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter2 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                reuse2, save2 = adapter2._prefix_plan(run2_tokens, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse2, save2), (static_checkpoint, 384))
+                self.assertIsNone(adapter2.last_prefix_mismatch_at)
+                adapter2.prefix_machine.mark_started()
+                adapter2.prefix_machine.mark_saved()
+                with mock.patch.object(adapter2, "_save_persistent_prefix_cache") as save_disk:
+                    adapter2._commit_prefix_cache()
+                save_disk.assert_not_called()
+                self.assertEqual(adapter2.prefix_cache["checkpoint"], 384)
+                self.assertEqual(adapter2.prefix_cache["tokens"], run2_tokens[:384])
+                # Disk cache must still hold the 256-token reusable static prefix.
+                disk_meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk_meta_after["checkpoint"], static_checkpoint)
+                self.assertEqual(disk_meta_after["tokens"], run1_tokens[:static_checkpoint])
+                self.assertEqual(bin_path.stat().st_mtime_ns, bin_mtime_before)
+            finally:
+                adapter2.close()
+
+            # Also verify _completion threads static_checkpoint into _prefix_plan on cold miss.
+            cache_dir2 = tempfile.mkdtemp(prefix="aiah-prefix-static-completion-")
+            try:
+                with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                    adapter3 = metal.MetalAdapter(
+                        "unused",
+                        "unused-tokenizer",
+                        context=context,
+                        model=model_path,
+                        prefix_cache_dir=cache_dir2,
+                    )
+                try:
+                    adapter3.prompt_tokens = lambda msgs, *a, **kw: (
+                        list(range(300)) + [9999] if len(msgs) == 1 else run1_tokens
+                    )
+                    plans = []
+
+                    def fake_generate(tokens, count, on_token=None, sampler=None, cancel_event=None,
+                                      reuse_checkpoint=0, save_checkpoint=0):
+                        plans.append((reuse_checkpoint, save_checkpoint))
+                        return [7, 1]
+
+                    adapter3.generate = fake_generate
+                    adapter3.decode = lambda tokens: "ok"
+                    adapter3.completion({
+                        "messages": [
+                            {"role": "system", "content": "sys"},
+                            {"role": "user", "content": "diff 1"},
+                        ],
+                        "max_tokens": 4,
+                    })
+                    self.assertEqual(plans, [(0, 256)])
+                    meta2 = json.loads((pathlib.Path(cache_dir2) / "prefix-cache.json").read_text(encoding="utf-8"))
+                    self.assertEqual(meta2["checkpoint"], 256)
+                finally:
+                    adapter3.close()
+            finally:
+                shutil.rmtree(cache_dir2, ignore_errors=True)
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_prefix_mismatch_at_reports_exact_index_and_logs_telemetry(self):
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        cache_dir = tempfile.mkdtemp(prefix="aiah-prefix-mismatch-")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                seed = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                seed._prefix_plan(list(range(300)))
+                seed.prefix_machine.mark_started()
+                seed.prefix_machine.mark_saved()
+                seed._commit_prefix_cache()
+            finally:
+                seed.close()
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                # Cached checkpoint is 256 tokens [0..255]; diverge at index 173.
+                diverged = list(range(173)) + [8888] + list(range(174, 400))
+                reuse, save = adapter._prefix_plan(diverged, static_checkpoint=128)
+                self.assertEqual((reuse, save), (0, 128))
+                self.assertEqual(adapter.last_prefix_mismatch_at, 173)
+
+                fake_process = mock.MagicMock()
+                fake_process.pid = 99999
+                fake_process.stdin = io.StringIO()
+                fake_process.stdout = iter(["cache saved: 128\n", "token 7\n"])
+                fake_process.poll.return_value = 0
+                fake_process.wait.return_value = 0
+                captured = io.StringIO()
+                with mock.patch.object(metal.subprocess, "Popen", return_value=fake_process), \
+                     contextlib.redirect_stdout(captured):
+                    adapter.generate(diverged, 1, reuse_checkpoint=reuse, save_checkpoint=save)
+                telemetry_lines = [
+                    line for line in captured.getvalue().splitlines()
+                    if line.startswith("metal-generation ")
+                ]
+                self.assertEqual(len(telemetry_lines), 1)
+                payload = json.loads(telemetry_lines[0].removeprefix("metal-generation "))
+                self.assertEqual(payload["prefix_mismatch_at"], 173)
+
+                # Shorter matching prompt misses due to len(tokens) <= checkpoint -> mismatch_at == len(tokens).
+                adapter.prefix_machine.set_cache({
+                    "abi": metal.PREFIX_CACHE_ABI,
+                    "context": metal.DEFAULT_CONTEXT,
+                    "model": adapter.prefix_model_identity,
+                    "checkpoint": 256,
+                    "tokens": list(range(256)),
+                })
+                adapter._prefix_plan(list(range(200)))
+                self.assertEqual(adapter.last_prefix_mismatch_at, 200)
+
+                # Matching prefix clears last_prefix_mismatch_at and omits prefix_mismatch_at from telemetry.
+                adapter.prefix_machine.set_cache({
+                    "abi": metal.PREFIX_CACHE_ABI,
+                    "context": metal.DEFAULT_CONTEXT,
+                    "model": adapter.prefix_model_identity,
+                    "checkpoint": 256,
+                    "tokens": list(range(256)),
+                })
+                reuse_hit, save_hit = adapter._prefix_plan(list(range(300)))
+                self.assertEqual(reuse_hit, 256)
+                self.assertIsNone(adapter.last_prefix_mismatch_at)
+
+                fake_process2 = mock.MagicMock()
+                fake_process2.pid = 99999
+                fake_process2.stdin = io.StringIO()
+                fake_process2.stdout = iter(["cache restored: 256\n", "cache saved: 256\n", "token 7\n"])
+                fake_process2.poll.return_value = 0
+                fake_process2.wait.return_value = 0
+                captured2 = io.StringIO()
+                with mock.patch.object(metal.subprocess, "Popen", return_value=fake_process2), \
+                     contextlib.redirect_stdout(captured2):
+                    adapter.generate(list(range(300)), 1, reuse_checkpoint=reuse_hit, save_checkpoint=save_hit)
+                payload2 = json.loads([
+                    line for line in captured2.getvalue().splitlines()
+                    if line.startswith("metal-generation ")
+                ][0].removeprefix("metal-generation "))
+                self.assertNotIn("prefix_mismatch_at", payload2)
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_adaptive_empirical_lcp_promotes_persistent_checkpoint_across_runs(self):
+        static_checkpoint = 128
+        shared_prefix = list(range(520))
+        run1_tokens = shared_prefix + list(range(1000, 1080))  # 600 tokens
+        run2_tokens = shared_prefix + list(range(2000, 2075))  # 595 tokens (LCP = 520 -> 512)
+        run3_tokens = shared_prefix + list(range(3000, 3070))  # 590 tokens (LCP = 520 -> 512)
+        context = metal.DEFAULT_CONTEXT
+
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        cache_dir = tempfile.mkdtemp(prefix="aiah-prefix-adaptive-lcp-")
+        try:
+            # Run 1 (cold): saves static_checkpoint=128 + full last_tokens (600) to disk.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                reuse1, save1 = adapter1._prefix_plan(run1_tokens, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse1, save1), (0, 128))
+                adapter1.prefix_machine.mark_started()
+                adapter1.prefix_machine.mark_saved()
+                adapter1._commit_prefix_cache()
+
+                # Turn 2 in Run 1 must NOT promote Run 1's own session suffix to disk.
+                turn2_run1 = run1_tokens + list(range(5000, 5200))
+                reuse1_t2, save1_t2 = adapter1._prefix_plan(turn2_run1, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse1_t2, save1_t2), (128, 768))
+                adapter1.prefix_machine.mark_started()
+                adapter1.prefix_machine.mark_saved()
+                with mock.patch.object(adapter1, "_save_persistent_prefix_cache") as save_disk_r1_t2:
+                    adapter1._commit_prefix_cache()
+                save_disk_r1_t2.assert_not_called()
+            finally:
+                adapter1.close()
+
+            meta_path = pathlib.Path(cache_dir) / "prefix-cache.json"
+            bin_path = pathlib.Path(cache_dir) / "prefix-cache.bin"
+            meta1 = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta1["checkpoint"], 128)
+            self.assertEqual(meta1["tokens"], run1_tokens[:128])
+            self.assertEqual(meta1["last_tokens"], run1_tokens)
+
+            # Run 2 (fresh adapter): hits 128, empirically discovers LCP=520 -> emp_cp=512, promotes disk!
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter2 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertEqual(adapter2.persistent_checkpoint, 128)
+                self.assertEqual(adapter2.persistent_last_tokens, run1_tokens)
+                reuse2, save2 = adapter2._prefix_plan(run2_tokens, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse2, save2), (128, 512))
+                adapter2.prefix_machine.mark_started()
+                adapter2.prefix_machine.mark_saved()
+                adapter2._commit_prefix_cache()
+
+                # Turn 2+ in Run 2 must NOT overwrite disk cache with multi-turn suffixes.
+                turn2_run2 = run2_tokens + list(range(6000, 6200))
+                reuse2_t2, save2_t2 = adapter2._prefix_plan(turn2_run2, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse2_t2, save2_t2), (512, 768))
+                adapter2.prefix_machine.mark_started()
+                adapter2.prefix_machine.mark_saved()
+                with mock.patch.object(adapter2, "_save_persistent_prefix_cache") as save_disk_r2_t2:
+                    adapter2._commit_prefix_cache()
+                save_disk_r2_t2.assert_not_called()
+            finally:
+                adapter2.close()
+
+            meta2 = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertEqual(meta2["checkpoint"], 512)
+            self.assertEqual(meta2["tokens"], run2_tokens[:512])
+            self.assertEqual(meta2["last_tokens"], run2_tokens)
+            bin_mtime_after_run2 = bin_path.stat().st_mtime_ns
+
+            # Run 3 (fresh adapter): hits reuse == 512 and does NOT overwrite disk cache!
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter3 = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=context,
+                    model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertEqual(adapter3.persistent_checkpoint, 512)
+                self.assertEqual(adapter3.persistent_last_tokens, run2_tokens)
+                reuse3, save3 = adapter3._prefix_plan(run3_tokens, static_checkpoint=static_checkpoint)
+                self.assertEqual((reuse3, save3), (512, 512))
+                adapter3.prefix_machine.mark_started()
+                adapter3.prefix_machine.mark_saved()
+                with mock.patch.object(adapter3, "_save_persistent_prefix_cache") as save_disk_r3:
+                    adapter3._commit_prefix_cache()
+                save_disk_r3.assert_not_called()
+                self.assertEqual(bin_path.stat().st_mtime_ns, bin_mtime_after_run2)
+                self.assertEqual(json.loads(meta_path.read_text(encoding="utf-8"))["checkpoint"], 512)
+            finally:
+                adapter3.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

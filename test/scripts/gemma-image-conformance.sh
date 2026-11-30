@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# The prepare action already verified the mounted model and pulled the image.
+set -euo pipefail
+image=${1:?Supply the image digest}
+model=${2:?Supply the verified GGUF path}
+both_modes=${3:-false}
+root=$(cd "$(dirname "$0")" && pwd)
+container=''
+cleanup() {
+  if [[ -n $container ]]; then docker rm -f "$container" >/dev/null; fi
+}
+trap cleanup EXIT
+
+check_mode() {
+  local keep_cache=$1 endpoint
+  container=$(docker run -d -p 127.0.0.1::8080 \
+    -e "AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache" -v "$model:/model.gguf:ro" "$image" \
+    --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t 2 -c 4096 -np 1 \
+    --reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}')
+  endpoint="http://$(docker port "$container" 8080/tcp)"
+  for ((attempt=0; attempt<90; attempt++)); do
+    if curl -fsS --max-time 1 "$endpoint/health" >/dev/null 2>&1; then
+      echo "Checking Gemma response with AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache"
+      python3 "$root/gemma-response.py" "$endpoint/v1"
+      python3 "$root/gemma-response.py" "$endpoint/v1"
+      cleanup
+      container=''
+      return
+    fi
+    [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]] || break
+    sleep 1
+  done
+  docker logs --tail 20 "$container" >&2
+  return 1
+}
+check_mode 0
+if [[ $both_modes == true ]]; then
+  check_mode 1
+fi

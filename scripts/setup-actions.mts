@@ -1,0 +1,125 @@
+import { execFileSync } from 'node:child_process'
+import { createInterface } from 'node:readline/promises'
+import { parseArgs } from 'node:util'
+
+const { values } = parseArgs({
+  options: {
+    workflow: { type: 'string' },
+    bots: { type: 'boolean' },
+    browser: { type: 'string', default: 'system' },
+    preview: { type: 'boolean' },
+    help: { type: 'boolean' },
+  },
+})
+const usage =
+  'pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]'
+if (values.help) {
+  console.log(usage)
+  process.exit(0)
+}
+const workflow = values.workflow
+const repo = /^[a-z0-9][a-z0-9-]*\/[a-z0-9_-][a-z0-9_.-]*$/i
+if (
+  !workflow ||
+  !repo.test(workflow) ||
+  !['system', 'agent-browser'].includes(values.browser)
+) {
+  throw new Error(usage)
+}
+
+function metadata(name: string) {
+  const data = JSON.parse(
+    execFileSync('gh', ['api', 'repos/' + name], { encoding: 'utf8' }),
+  )
+  if (data.visibility !== 'private') {
+    throw new Error(name + ' must be private.')
+  }
+  return data
+}
+const target = metadata(workflow)
+const steps: Array<[string, string, boolean?]> = []
+const base = 'https://github.com/'
+const settings = '/settings/variables/actions'
+const apps =
+  target.owner.type === 'Organization'
+    ? base + 'organizations/' + target.owner.login + '/settings/apps'
+    : base + 'settings/apps'
+for (const role of ['PR', 'RELEASE']) {
+  const prefix = 'AIAH_' + role + '_BOT'
+  const permissions = role === 'PR' ? 'Contents and Pull requests' : 'Contents'
+  steps.push(
+    [
+      apps + '/new',
+      `Create @${target.owner.login}/${role.toLowerCase()}-bot. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository ` +
+        permissions +
+        ' read and write. Leave other optional permissions disabled.',
+    ],
+    [
+      apps,
+      'Install the ' +
+        role +
+        ' bot on Only select repositories: ' +
+        workflow +
+        '.',
+    ],
+    [
+      apps,
+      `Get the owner’s photo with gh api users/${target.owner.login} --jq .avatar_url. Under Display information, upload the photo with a large outlined 🤖 in the lower right. Match Badge background color to the image edge. Record the numeric App ID and generate a private key for this bot.`,
+      true,
+    ],
+    [
+      base + workflow + '/settings/secrets/actions',
+      'Set ' + prefix + '_PRIVATE_KEY to this bot’s PEM.',
+      true,
+    ],
+    [
+      base + workflow + settings,
+      'Set ' + prefix + '_APP_ID to this bot’s numeric App ID.',
+    ],
+  )
+}
+for (const [url, task] of steps) {
+  console.log(task + '\n' + url + '\n')
+}
+if (!values.preview) {
+  if (!process.stdin.isTTY) {
+    throw new Error('Use --preview outside an interactive terminal.')
+  }
+  const terminal = createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  })
+  try {
+    for (const [url, task, sensitive] of steps) {
+      console.log(task)
+      const answer = await terminal.question(
+        'Enter to open this page, or q to stop: ',
+      )
+      if (answer.trim().toLowerCase() === 'q') {
+        break
+      }
+      if (values.browser === 'agent-browser' && !sensitive) {
+        execFileSync('agent-browser', ['--headed', 'open', url], {
+          stdio: 'inherit',
+        })
+      } else {
+        const opener =
+          process.platform === 'darwin'
+            ? 'open'
+            : process.platform === 'win32'
+              ? 'rundll32.exe'
+              : 'xdg-open'
+        execFileSync(
+          opener,
+          process.platform === 'win32'
+            ? ['url.dll,FileProtocolHandler', url]
+            : [url],
+          { stdio: 'inherit' },
+        )
+      }
+      await terminal.question('Press Enter when this step is complete. ')
+    }
+  } finally {
+    terminal.close()
+  }
+}

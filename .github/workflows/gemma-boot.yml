@@ -1,0 +1,273 @@
+name: Boot Gemma on metal
+on:
+  workflow_dispatch:
+    inputs:
+      sweep:
+        description: Run the pinned guest, check review clients, or publish a verified rebuild
+        type: choice
+        default: metal
+        options: [metal, review, publish-metal]
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: inputs.sweep == 'review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+        with:
+          mode: runtime
+          pnpm: 'false'
+      - id: gemma
+        uses: ./.github/actions/prepare-gemma
+        with:
+          runtime: metal
+          serve: 'true'
+          token: ${{ github.token }}
+          warmup: 'false'
+      - name: Check Pullfrog reviews and Aiah streaming
+        env:
+          ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: |
+          node scripts/boot/metal/check/review.mts "$ENDPOINT"
+          node scripts/boot/metal/check/tools.mts "$ENDPOINT"
+
+  metal-check:
+    if: inputs.sweep == 'metal'
+    name: Check bare-metal Gemma
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Fetch scripts and expose cache runtime
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1 --wildcards '*/scripts' '*/.vowen' '*/.github/actions/vowen'
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
+        env:
+          AIAH_GHCR_TOKEN: ${{ github.token }}
+          AIAH_DOWNLOAD_WORKERS: '32'
+        shell: bash
+        run: |
+          metal_bin_dir="$RUNNER_TEMP/metal-bin"
+          bin_key="aiah-metal-bin-v1-$(sha256sum scripts/boot/metal/guest.pin scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/fuzz-kvm-elf.c | sha256sum | awk '{print $1}')"
+          bin_out=$(mktemp)
+          GITHUB_OUTPUT="$bin_out" node .vowen/scripts/cache/restore.mts --key "$bin_key" --path "$metal_bin_dir" || true
+          bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
+          rm -f "$bin_out"
+          mkdir -p "$metal_bin_dir"
+          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+          echo "WEIGHTS_DIR=$weights" >> "$GITHUB_ENV"
+          guest="$weights/metal"
+          (
+            if [[ -x "$metal_bin_dir/aiah-kvm" && -x "$metal_bin_dir/fuzz-kvm-elf" ]]; then
+              bash scripts/boot/metal/setup-kvm.sh --udev-only
+            else
+              nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$metal_bin_dir/aiah-kvm"
+              nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$metal_bin_dir/fuzz-kvm-elf"
+            fi
+            nice -n 19 "$metal_bin_dir/fuzz-kvm-elf"
+          ) &
+          kvm_pid=$!
+          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" node scripts/boot/metal/gemma.mts fetch "$guest"
+          wait "$kvm_pid"
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_bin_dir/aiah-kvm" "$(command -v node)" \
+            scripts/boot/metal/gemma.mts run "$guest" 2,236778,900,236743,236778,578 3 | tee "$RUNNER_TEMP/metal.log"
+          diff -u <(printf '%s\n' 'token 236743' 'token 236812' 'token 108') <(grep '^token ' "$RUNNER_TEMP/metal.log")
+          if [[ "${bin_hit:-false}" != "true" ]]; then
+            node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true
+          fi
+      - name: Release the job's weight mount
+        if: always() && env.WEIGHTS_DIR != ''
+        run: |
+          if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR" || true; fi
+          rm -rf -- "$WEIGHTS_DIR"
+
+  metal:
+    needs: tokenizer
+    if: ${{ !cancelled() && inputs.sweep == 'publish-metal' && needs.tokenizer.result == 'success' }}
+    name: Build and verify bare-metal Gemma
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Prepare hardware virtualization
+        if: inputs.sweep == 'publish-metal'
+        run: |
+          packages=()
+          command -v gcc >/dev/null || packages+=(gcc)
+          command -v clang >/dev/null || packages+=(clang)
+          command -v ld.lld >/dev/null || packages+=(lld)
+          command -v llvm-objcopy >/dev/null || packages+=(llvm)
+          if (( ${#packages[@]} )); then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          fi
+          bash scripts/boot/metal/setup-kvm.sh "$RUNNER_TEMP/aiah-kvm"
+          echo "AIAH_METAL_KVM_BIN=$RUNNER_TEMP/aiah-kvm" >> "$GITHUB_ENV"
+          gcc -O2 -g -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
+          "$RUNNER_TEMP/fuzz-kvm-elf"
+          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+          echo "WEIGHTS_DIR=$weights" >> "$GITHUB_ENV"
+          echo "GEMMA_GUEST=$weights/metal" >> "$GITHUB_ENV"
+      - name: Build the release guest and start its reference server
+        if: inputs.sweep == 'publish-metal'
+        env:
+          TOKEN: ${{ github.token }}
+          AIAH_DOWNLOAD_WORKERS: '24'
+        run: |
+          set -euo pipefail
+          model="$GEMMA_GUEST/model.gguf"
+          node scripts/boot/metal/build/release.mts "$GEMMA_GUEST" &
+          download=$!
+          runtime=$(awk '$1 == "runtime" {print $2}' scripts/smolmaxxing/images.pin)
+          root="$RUNNER_TEMP/runtime"
+          mkdir "$root"
+          source scripts/boot/ghcr.sh
+          ghcr_connect "$runtime"
+          cd "$root"
+          digest=${runtime##*@}
+          curl --retry 2 -fsS -H "Authorization: Bearer $auth" \
+            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "$registry/manifests/$digest" -o manifest.json
+          echo "${digest#sha256:}  manifest.json" | sha256sum -c -
+          # The scratch runtime's first layer is the complete rootfs. The second adds license notices.
+          layer=$(jq -er '.layers[0].digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)
+          ghcr_extract_layer "$layer"
+          unset TOKEN auth
+          wait "$download"
+          GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.hugetlb=1}" \
+          ./lib64/ld-linux-x86-64.so.2 --library-path ./lib/x86_64-linux-gnu ./usr/local/bin/llama-server \
+            -m "$model" --host 127.0.0.1 --port 8402 -c 4096 --ubatch-size 128 -t "$(nproc)" -np 1 --jinja \
+            --reasoning-budget 0 --no-warmup --chat-template-kwargs '{"enable_thinking":false}' \
+            >"$RUNNER_TEMP/direct.log" 2>&1 &
+      - name: Compare bare-metal tokens with the pinned server
+        if: inputs.sweep == 'publish-metal'
+        env:
+          AIAH_REQUIRE_KVM: 'true'
+        run: |
+          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:8402/health >/dev/null
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402
+      - if: failure() && inputs.sweep == 'publish-metal'
+        run: if [[ -f "$RUNNER_TEMP/direct.log" ]]; then tail -30 "$RUNNER_TEMP/direct.log"; fi
+
+      - if: inputs.sweep == 'publish-metal'
+        uses: ./.github/actions/setup-project
+      - if: inputs.sweep == 'publish-metal'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: metal-tokenizer
+          path: ${{ runner.temp }}/tokenizer
+      - name: Verify the standalone review and tool endpoints
+        if: inputs.sweep == 'publish-metal'
+        run: |
+          chmod +x "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer"
+          AIAH_METAL_TOKENIZER_BIN="$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" \
+          AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
+            pnpm exec vitest run test/integration/metal/tokenizer.test.mts
+          # The runner owns the log. Only the child needs the KVM group.
+          # shellcheck disable=SC2024
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" \
+            python3 scripts/boot/metal/serve.py --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
+            --tokenizer-bin "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" --port 8403 >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8403/health
+          node scripts/boot/metal/check/review.mts http://127.0.0.1:8403/v1
+          node scripts/boot/metal/check/tools.mts http://127.0.0.1:8403/v1
+      - if: failure() && inputs.sweep == 'publish-metal'
+        run: tail -30 "$RUNNER_TEMP/metal-serve.log" 2>/dev/null || true
+      - name: Stage the tested guest
+        if: inputs.sweep == 'publish-metal'
+        run: |
+          mkdir "$RUNNER_TEMP/guest-release"
+          cp "$GEMMA_GUEST/gemma.elf" LICENSE "$RUNNER_TEMP/guest-release/"
+          sed -n '4p' scripts/smolmaxxing/gemma.pin > "$RUNNER_TEMP/guest-release/model.sha256"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.sweep == 'publish-metal'
+        with:
+          name: tested-guest
+          path: ${{ runner.temp }}/guest-release/
+          retention-days: 1
+
+      - name: Release the job's weight mount
+        if: always() && env.WEIGHTS_DIR != ''
+        run: |
+          if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR"; fi
+
+  tokenizer:
+    if: inputs.sweep == 'publish-metal'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build vocabulary and chat helper from pinned sources
+        run: |
+          bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
+          node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer"
+          cp "$RUNNER_TEMP/llama/LICENSE" "$RUNNER_TEMP/tokenizer/LICENSE-llama"
+          cp patches/smolmaxxing/LICENSE-smolmaxxing "$RUNNER_TEMP/tokenizer/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: metal-tokenizer
+          path: ${{ runner.temp }}/tokenizer/
+          retention-days: 1
+
+  publish:
+    needs: [metal, tokenizer]
+    if: inputs.sweep == 'publish-metal'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    concurrency: gemma-metal-publication
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: tested-guest
+          path: guest
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: metal-tokenizer
+          path: guest
+      - name: Publish the verified guest and emit its pin
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/aiah-llama"
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --provenance=false --push \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$image:gemma-metal" --metadata-file "$RUNNER_TEMP/metadata.json" \
+            -f - guest <<'EOF'
+          FROM scratch
+          COPY gemma.elf LICENSE LICENSE-llama LICENSE-smolmaxxing model.sha256 /
+          COPY --chmod=0755 aiah-metal-tokenizer /usr/local/bin/aiah-metal-tokenizer
+          EOF
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/metadata.json")
+          pin="$image@$digest $(sha256sum guest/gemma.elf | cut -d' ' -f1) $(cat guest/model.sha256) $(sha256sum guest/aiah-metal-tokenizer | cut -d' ' -f1)"
+          echo "$pin" | tee -a "$GITHUB_STEP_SUMMARY"

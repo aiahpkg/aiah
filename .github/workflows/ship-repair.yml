@@ -1,0 +1,234 @@
+name: Aiah supervised repair
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open same-repository pull request number
+        required: true
+        type: string
+      head:
+        description: Exact 40-character PR head SHA
+        required: true
+        type: string
+      path:
+        description: Path of the source file with a verified regression
+        required: true
+        type: string
+      issue:
+        description: Approved maintenance issue number (optional for manual runs)
+        required: false
+        type: string
+      runtime:
+        description: Local inference runtime for the repair proposal
+        type: choice
+        options: ['llama-server', 'metal']
+        default: 'metal'
+      open-draft:
+        description: Open a draft follow-up after validation, if writes are enabled
+        type: boolean
+        default: false
+run-name: "${{ inputs.issue != '' && format('Repair issue #{0} {1}', inputs.issue, inputs.head) || format('Repair PR #{0} {1}', inputs.pr, inputs.head) }}"
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: aiah-repair-${{ inputs.pr }}
+  cancel-in-progress: false
+
+env:
+  SHIP_PR: ${{ inputs.pr }}
+  SHIP_HEAD: ${{ inputs.head }}
+  SHIP_PATH: ${{ inputs.path }}
+  SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+  SHIP_WEEKLY_MINUTES: ${{ vars.AIAH_SHIP_WEEKLY_MINUTES }}
+
+jobs:
+  propose:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      REPAIR_RUNTIME: ${{ inputs.runtime || 'metal' }}
+    outputs:
+      attempt: ${{ steps.artifact.outputs.attempt }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      packages: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Limit the repair to one verified regression
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_FILE: ${{ runner.temp }}/repair.prompt
+        run: node scripts/ship/repair/index.mts ${{ env.REPAIR_RUNTIME == 'metal' && 'prompt-change' || 'prompt' }}
+      - name: Calculate the local Gemma context
+        run: node scripts/pullfrog/context.mts >> "$GITHUB_ENV"
+      - uses: ./.github/actions/prepare-gemma
+        id: gemma
+        with:
+          token: ${{ github.token }}
+          context: ${{ env.AIAH_CONTEXT }}
+          runtime: ${{ env.REPAIR_RUNTIME }}
+          serve: 'true'
+          warmup: 'false'
+      - name: Serve local Aiah
+        env:
+          AIAH_LLAMA_NATIVE_TOOLS: 'true'
+          GEMMA_ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: |
+          export AIAH_LLAMA_URL="${GEMMA_ENDPOINT%/v1}"
+          node src/cli.mts serve --backend llama-server --port 8402 >"$RUNNER_TEMP/aiah-repair.log" 2>&1 &
+          echo "$!" >"$RUNNER_TEMP/aiah-repair.pid"
+          for ((i=0; i<150; i++)); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8402/ready >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8402/ready
+      - id: proposal
+        if: env.REPAIR_RUNTIME != 'metal'
+        uses: ./.github/actions/pullfrog
+        with:
+          endpoint: http://127.0.0.1:8402/v1
+          prompt_file: ${{ runner.temp }}/repair.prompt
+          output_schema: '{"type":"object","properties":{"patch":{"type":"string","maxLength":16384}},"required":["patch"],"additionalProperties":false}'
+          timeout: 3m
+      - name: Save the candidate as data
+        if: env.REPAIR_RUNTIME != 'metal'
+        env:
+          PROPOSAL: ${{ steps.proposal.outputs.result }}
+        run: printf '%s' "$PROPOSAL" > "$RUNNER_TEMP/repair.json"
+      - name: Install pinned OpenCode v2 client
+        if: env.REPAIR_RUNTIME == 'metal'
+        run: npm install --prefix "$RUNNER_TEMP/agent-clients" --ignore-scripts --no-audit --no-fund @opencode/cli-linux-x64@2.3.2
+      - name: Configure scoped repair agent
+        if: env.REPAIR_RUNTIME == 'metal'
+        env:
+          SHIP_FILE: ${{ runner.temp }}/repair.json
+        run: node scripts/ship/repair/agent.mts
+      - name: Submit one replacement
+        if: env.REPAIR_RUNTIME == 'metal'
+        env:
+          SHIP_FILE: ${{ runner.temp }}/repair.json
+        run: |
+          OPENCODE_CONFIG_CONTENT="$(cat "$RUNNER_TEMP/opencode-config.json")"
+          export OPENCODE_CONFIG_CONTENT
+          started=$(date +%s%3N)
+          setsid timeout 180s "$RUNNER_TEMP/agent-clients/node_modules/@opencode/cli-linux-x64/bin/opencode" run --standalone --title 'Aiah supervised repair' --agent build --model openai-compatible/llama-server --format json "$(cat "$RUNNER_TEMP/repair.prompt")" >"$RUNNER_TEMP/opencode.jsonl" &
+          client_pid=$!
+          trap 'kill -- "-$client_pid" 2>/dev/null || true' EXIT
+          while [[ ! -s "$SHIP_FILE.change" ]]; do
+            if ! kill -0 "$client_pid" 2>/dev/null; then
+              wait "$client_pid"
+              echo 'OpenCode finished without a replacement' >&2
+              exit 1
+            fi
+            now=$(date +%s%3N)
+            if (( now-started >= 180000 )); then
+              echo 'No replacement submitted within 180 seconds' >&2
+              exit 1
+            fi
+            sleep 0.2
+          done
+          submitted=$(date +%s%3N)
+          if (( submitted-started > 180000 )); then
+            echo 'Replacement arrived after the 180-second deadline' >&2
+            exit 1
+          fi
+          echo "repair_time_to_submission_ms=$((submitted-started))"
+          GH_TOKEN="${{ github.token }}" node scripts/ship/repair/index.mts materialize
+          kill -- "-$client_pid" 2>/dev/null || true
+          wait "$client_pid" 2>/dev/null || true
+          trap - EXIT
+      - uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: aiah-repair-proposal-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/repair.json
+      - name: Record the successful proposal attempt
+        id: artifact
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Stop Aiah
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/aiah-repair.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/aiah-repair.pid")" || true
+          fi
+
+  validate:
+    needs: propose
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      attempt: ${{ steps.artifact.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: aiah-repair-proposal-${{ needs.propose.outputs.attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Replay the assertion and test the candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_FILE: ${{ runner.temp }}/candidate/repair.json
+        run: node scripts/ship/repair/index.mts validate
+      - uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: aiah-repair-verified-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate/repair.json
+      - name: Record the successful validation attempt
+        id: artifact
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  open-draft:
+    if: inputs.open-draft && vars.AIAH_PR_BOT_APP_ID != ''
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: aiah-ship-writes
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - id: control
+        name: Verify live branch protections and the stop switch
+        env:
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+        run: node scripts/ship/control.mts
+      - if: steps.control.outputs.enabled == 'true'
+        uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: aiah-repair-verified-${{ needs.validate.outputs.attempt }}
+          path: ${{ runner.temp }}/verified
+      - id: app
+        if: steps.control.outputs.enabled == 'true'
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
+        with:
+          app-id: ${{ vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - if: steps.control.outputs.enabled == 'true'
+        name: Create the draft follow-up
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_PR_APP_TOKEN: ${{ steps.app.outputs.token }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_FILE: ${{ runner.temp }}/verified/repair.json
+          SHIP_VALIDATED_ATTEMPT: ${{ needs.validate.outputs.attempt }}
+        run: node scripts/ship/repair/index.mts publish

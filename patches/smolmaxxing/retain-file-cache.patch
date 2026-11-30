@@ -1,0 +1,20 @@
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 65d18e4..1bd61a2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1776,7 +1776,14 @@ bool llama_model_loader::load_all_data(
+                     if (end > beg) {
+                         uint8_t * base = (uint8_t *) mappings.at(weight->idx)->addr();
+                         madvise(base + beg, end - beg, MADV_DONTNEED);
+-                        posix_fadvise(files.at(weight->idx)->file_id(), (off_t) beg, (off_t) (end - beg), POSIX_FADV_DONTNEED);
++                        // A following process may reuse these clean file pages on restart.
++                        static const bool keep_cache = [] {
++                            const char * value = getenv("AIAH_KEEP_MODEL_FILE_CACHE");
++                            return value && value[0] == '1' && value[1] == '\0';
++                        }();
++                        if (!keep_cache) {
++                            posix_fadvise(files.at(weight->idx)->file_id(), (off_t) beg, (off_t) (end - beg), POSIX_FADV_DONTNEED);
++                        }
+                     }
+                 }
+ #endif

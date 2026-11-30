@@ -1,0 +1,29 @@
+diff --git a/ggml/src/ggml-cpu/moe-pager-tv.inc b/ggml/src/ggml-cpu/moe-pager-tv.inc
+index c1a0760..488afdf 100644
+--- a/ggml/src/ggml-cpu/moe-pager-tv.inc
++++ b/ggml/src/ggml-cpu/moe-pager-tv.inc
+@@ -34,7 +34,11 @@ struct mp_tensor {
+     char * base; size_t len; size_t stride; char * map0; std::string name; int fd = -1, bfd = -1, vfd = -1;
+     size_t npages = 0; std::unique_ptr<std::atomic<uint8_t>[]> pg;
+ };
+-struct mp_layer { std::vector<std::unique_ptr<mp_tensor>> t; std::vector<int> lru; std::vector<uint8_t> cached, verified, pf; const float * router = nullptr; const float * selbias = nullptr; std::vector<__fp16> router16; int64_t router_ne0 = 0, router_ne1 = 0; };
++struct mp_layer { std::vector<std::unique_ptr<mp_tensor>> t; std::vector<int> lru; std::vector<uint8_t> cached, verified, pf; const float * router = nullptr; const float * selbias = nullptr;
++#if defined(__ARM_NEON) && defined(__aarch64__)
++    std::vector<__fp16> router16;
++#endif
++    int64_t router_ne0 = 0, router_ne1 = 0; };
+ struct mp_job { mp_tensor * t; size_t p0, p1; bool direct; std::atomic<bool> started{false}; };
+ struct mp_state {
+     std::vector<mp_layer> layers = std::vector<mp_layer>(256);
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 37a8bef..a1c4c7e 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -1,5 +1,7 @@
+ #include "llama-graph.h"
+ 
++#include <algorithm>
++
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"

@@ -1,0 +1,37 @@
+name: Aiah ship observer
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open pull request number
+        required: true
+        type: string
+      head:
+        description: Full current pull request head commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+concurrency:
+  group: aiah-ship-observer-${{ inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  observe:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Observe the requested PR snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_PR: ${{ inputs.pr }}
+          SHIP_HEAD: ${{ inputs.head }}
+        run: node scripts/ship/observe.mts

@@ -1,0 +1,237 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 7 * * 0'
+  workflow_dispatch:
+    inputs:
+      fuzz:
+        type: boolean
+        description: Run the coverage-guided fuzzer
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  llama-cpp-conformance:
+    name: llama.cpp server conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: llama-pin
+        run: echo "key=aiah-llama-conformance-v4-$(git ls-tree HEAD upstream/llama.cpp | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+      - id: setup
+        uses: ./.github/actions/setup-project
+        with:
+          extra-cache-key: ${{ steps.llama-pin.outputs.key }}
+          extra-cache-paths: .cache/python,upstream/llama.cpp,${{ runner.temp }}/uv-bin
+      - name: Install pinned uv
+        if: steps.setup.outputs.extra-cache-hit != 'true'
+        uses: astral-sh/setup-uv@557e51de59eb14aaaba2ed9621916900a91d50c6 # v6.6.1
+        with:
+          version: 0.9.11
+          enable-cache: false
+      - name: Check out the pinned llama.cpp submodule and warm Python
+        if: steps.setup.outputs.extra-cache-hit != 'true'
+        env:
+          UV_LINK_MODE: copy
+        run: |
+          mkdir -p "$RUNNER_TEMP/uv-bin"
+          cp -L "$(command -v uv)" "$RUNNER_TEMP/uv-bin/uv"
+          chmod 0755 "$RUNNER_TEMP/uv-bin/uv"
+          pnpm run setup:e2e --conformance
+          rm -rf .cache/python/uv/environments-v2
+          python3 - <<'PY'
+          import os, pathlib
+          root = pathlib.Path('.cache/python').resolve()
+          for dirpath, dirnames, filenames in os.walk(root):
+              for name in [*dirnames, *filenames]:
+                  p = pathlib.Path(dirpath, name)
+                  if p.is_symlink():
+                      target = pathlib.Path(os.readlink(p))
+                      resolved = (p.parent / target).resolve() if not target.is_absolute() else target.resolve()
+                      if not resolved.is_relative_to(root):
+                          p.unlink()
+                      elif target.is_absolute():
+                          p.unlink()
+                          p.symlink_to(os.path.relpath(resolved, p.parent))
+          PY
+          node .vowen/scripts/cache/save.mts --key "${{ steps.llama-pin.outputs.key }}" --path .cache/python --path upstream/llama.cpp --path "$RUNNER_TEMP/uv-bin" || true
+      - name: Run llama.cpp server conformance
+        env:
+          UV_LINK_MODE: copy
+        run: |
+          trap 'rm -rf upstream/llama.cpp' EXIT
+          if [[ -x "$RUNNER_TEMP/uv-bin/uv" ]]; then export PATH="$RUNNER_TEMP/uv-bin:$PATH"; fi
+          pnpm run test:conformance
+
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run Vowen fuzz target
+        if: github.event_name == 'schedule' || inputs.fuzz
+        run: pnpm run fuzz
+      - name: Run static checks, shard 1/4 tests, and build
+        if: github.event_name != 'schedule' && !inputs.fuzz
+        run: |
+          pnpm run format:check
+          pnpm run lint
+          pnpm run typecheck
+          pnpm exec vitest run --shard=1/4
+          pnpm run build
+      - name: Check packed package
+        if: github.event_name != 'schedule' && !inputs.fuzz
+        run: pnpm run check:package
+
+  check-shard-2:
+    name: Check (shard 2/4)
+    if: github.event_name != 'schedule' && !inputs.fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run shard 2/4 tests
+        run: pnpm exec vitest run --shard=2/4
+
+  check-shard-3:
+    name: Check (shard 3/4)
+    if: github.event_name != 'schedule' && !inputs.fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run shard 3/4 tests
+        run: pnpm exec vitest run --shard=3/4
+
+  check-shard-4:
+    name: Check (shard 4/4)
+    if: github.event_name != 'schedule' && !inputs.fuzz
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run shard 4/4 tests
+        run: pnpm exec vitest run --shard=4/4
+
+  agent-clients:
+    name: Agent client compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup-project
+        with:
+          extra-cache-key: aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.330
+          extra-cache-paths: ${{ runner.temp }}/agent-clients-v1
+      - name: Install pinned OpenCode v1 and Claude Code binaries
+        if: steps.setup.outputs.extra-cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          stage=$(mktemp -d)
+          npm install --prefix "$stage" --ignore-scripts --no-audit --no-fund \
+            opencode-linux-x64@1.19.6 @anthropic-ai/claude-code-linux-x64@2.1.330
+          mkdir -p "$RUNNER_TEMP/agent-clients-v1"
+          cp -L "$stage/node_modules/opencode-linux-x64/bin/opencode" "$RUNNER_TEMP/agent-clients-v1/opencode-v1"
+          cp -L "$stage/node_modules/@anthropic-ai/claude-code-linux-x64/claude" "$RUNNER_TEMP/agent-clients-v1/claude"
+          chmod 0755 "$RUNNER_TEMP/agent-clients-v1/opencode-v1" "$RUNNER_TEMP/agent-clients-v1/claude"
+          rm -rf "$stage"
+          node "${{ github.workspace }}/.vowen/scripts/cache/save.mts" --key "aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.330" --path "$RUNNER_TEMP/agent-clients-v1" || true
+      - name: Test OpenCode v1 and Claude Code against Aiah
+        env:
+          AIAH_TEST_OPENCODE_V1: ${{ runner.temp }}/agent-clients-v1/opencode-v1
+          AIAH_TEST_CLAUDE: ${{ runner.temp }}/agent-clients-v1/claude
+        run: pnpm exec vitest run test/integration/agent-clients.test.mts -t 'OpenCode v1|Claude Code'
+
+  agent-clients-opencode-v2:
+    name: Agent client compatibility (OpenCode v2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: setup
+        uses: ./.github/actions/setup-project
+        with:
+          extra-cache-key: aiah-agent-opencode-v1-2.3.2
+          extra-cache-paths: ${{ runner.temp }}/agent-clients-v2
+      - name: Install pinned OpenCode v2 binary
+        if: steps.setup.outputs.extra-cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          stage=$(mktemp -d)
+          npm install --prefix "$stage" --ignore-scripts --no-audit --no-fund \
+            @opencode/cli-linux-x64@2.3.2
+          mkdir -p "$RUNNER_TEMP/agent-clients-v2"
+          cp -L "$stage/node_modules/@opencode/cli-linux-x64/bin/opencode" "$RUNNER_TEMP/agent-clients-v2/opencode-v2"
+          chmod 0755 "$RUNNER_TEMP/agent-clients-v2/opencode-v2"
+          rm -rf "$stage"
+          node "${{ github.workspace }}/.vowen/scripts/cache/save.mts" --key "aiah-agent-opencode-v1-2.3.2" --path "$RUNNER_TEMP/agent-clients-v2" || true
+      - name: Test OpenCode v2 against Aiah
+        env:
+          AIAH_TEST_OPENCODE_V2: ${{ runner.temp }}/agent-clients-v2/opencode-v2
+        run: pnpm exec vitest run test/integration/agent-clients.test.mts -t 'OpenCode v2'
+
+  official-sdk-conformance:
+    name: Official SDK conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Test official SDKs against Aiah
+        run: node test/scripts/official-client-conformance.mts
+
+  package-coverage:
+    name: Coverage (@aiah/${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [core, node, browser]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Enforce >=99% coverage for @aiah/${{ matrix.package }}
+        run: node scripts/check/package-coverage.mts --package=${{ matrix.package }}

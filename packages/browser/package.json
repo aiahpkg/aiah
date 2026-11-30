@@ -1,0 +1,37 @@
+{
+  "name": "@aiah/browser",
+  "version": "0.1.1",
+  "private": false,
+  "description": "Browser-safe local on-device AI library for Aiah",
+  "homepage": "https://github.com/aiahpkg/aiah",
+  "bugs": {
+    "url": "https://github.com/aiahpkg/aiah/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aiahpkg/aiah.git",
+    "directory": "packages/browser"
+  },
+  "files": [
+    "dist/**/*"
+  ],
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.mts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "dependencies": {
+    "@aiah/core": "0.1.1",
+    "@sinclair/typebox": "0.34.52"
+  }
+}

@@ -1,0 +1,141 @@
+name: Set up Aiah development tools
+description: Install the pinned Node and pnpm versions and frozen dependencies
+inputs:
+  mode:
+    description: "'full' installs pinned Node, pnpm, and all devDependencies; 'runtime' uses runner Node >= 24 + cached CLI runtime deps"
+    required: false
+    default: 'full'
+  pnpm:
+    description: Install pnpm globally even when node_modules is restored from cache
+    required: false
+    default: 'true'
+  extra-cache-key:
+    description: Optional extra Vowen cache key to restore in parallel with Node and node_modules
+    required: false
+    default: ''
+  extra-cache-paths:
+    description: Comma-separated paths for extra-cache-key
+    required: false
+    default: ''
+outputs:
+  extra-cache-hit:
+    description: "'true' when extra-cache-key was restored from cache"
+    value: ${{ steps.caches.outputs.extra-hit }}
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/vowen/expose-actions-runtime
+    - id: caches
+      shell: bash
+      run: |
+        node_ver=$(tr -d '[:space:]' < .node-version)
+        node_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$node_ver"
+        {
+          echo "pnpm_config_enable_global_virtual_store=false"
+          echo "pnpm_config_verify_deps_before_run=false"
+        } >> "$GITHUB_ENV"
+        bootstrap_node=$(command -v node)
+        bootstrap_dir=$(dirname "$bootstrap_node")
+        for d in /opt/hostedtoolcache/node/24.*/x64/bin /home/runner/runners/*/externals/node24/bin; do
+          if [[ -x "$d/node" ]]; then bootstrap_node="$d/node"; bootstrap_dir="$d"; break; fi
+        done
+        if [[ "${{ inputs.mode }}" == "runtime" ]]; then
+          rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
+          rt_out=$(mktemp)
+          GITHUB_OUTPUT="$rt_out" "$bootstrap_node" .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
+          rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
+          rm -f "$rt_out"
+          node_major=$("$bootstrap_node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+          if (( node_major >= 24 )); then
+            echo "$bootstrap_dir" >> "$GITHUB_PATH"
+            node_hit=true
+          else
+            node_hit=false
+          fi
+          {
+            echo "node-dir=$node_dir"
+            echo "nm-key=$rt_key"
+            echo "node-hit=$node_hit"
+            echo "nm-hit=${rt_hit:-false}"
+            echo "extra-hit=false"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        node_key="aiah-node-v3-${RUNNER_OS:-Linux}-${RUNNER_ARCH:-X64}-${node_ver}-pnpm-12.12.0"
+        nm_key="aiah-nm-v3-$(sha256sum pnpm-lock.yaml .node-version | sha256sum | awk '{print $1}')"
+        node_out=$(mktemp)
+        nm_out=$(mktemp)
+        (GITHUB_OUTPUT="$node_out" timeout 45 "$bootstrap_node" .vowen/scripts/cache/restore.mts --key "$node_key" --path "$node_dir" || true) &
+        p1=$!
+        (GITHUB_OUTPUT="$nm_out" timeout 45 "$bootstrap_node" .vowen/scripts/cache/restore.mts --key "$nm_key" --path node_modules || true) &
+        p2=$!
+        extra_key="${{ inputs.extra-cache-key }}"
+        extra_paths="${{ inputs.extra-cache-paths }}"
+        extra_out=''
+        p3=''
+        if [[ -n "$extra_key" && -n "$extra_paths" ]]; then
+          extra_out=$(mktemp)
+          extra_args=()
+          IFS=',' read -ra path_list <<< "$extra_paths"
+          for p in "${path_list[@]}"; do
+            extra_args+=(--path "$p")
+          done
+          (GITHUB_OUTPUT="$extra_out" timeout 45 "$bootstrap_node" .vowen/scripts/cache/restore.mts --key "$extra_key" "${extra_args[@]}" || true) &
+          p3=$!
+        fi
+        wait "$p1" "$p2" ${p3:+"$p3"}
+        node_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$node_out" | tail -n 1)
+        nm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$nm_out" | tail -n 1)
+        extra_hit=false
+        if [[ -n "$extra_out" ]]; then
+          extra_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$extra_out" | tail -n 1)
+          rm -f "$extra_out"
+        fi
+        rm -f "$node_out" "$nm_out"
+        if [[ "${node_hit:-false}" == "true" && -x "$node_dir/x64/bin/node" ]]; then
+          echo "$node_dir/x64/bin" >> "$GITHUB_PATH"
+        else
+          node_hit=false
+        fi
+        {
+          echo "node-dir=$node_dir"
+          echo "node-key=$node_key"
+          echo "node-hit=${node_hit:-false}"
+          echo "nm-key=$nm_key"
+          echo "nm-hit=${nm_hit:-false}"
+          echo "extra-hit=${extra_hit:-false}"
+        } >> "$GITHUB_OUTPUT"
+    - if: steps.caches.outputs.node-hit != 'true'
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version-file: .node-version
+        package-manager-cache: false
+    - if: inputs.mode != 'runtime' && steps.caches.outputs.node-hit != 'true'
+      shell: bash
+      working-directory: ${{ runner.temp }}
+      run: |
+        if ! command -v pnpm >/dev/null || [[ "$(pnpm --version 2>/dev/null || true)" != "12.12.0" ]]; then
+          npm install --global pnpm@12.12.0
+        fi
+        if [[ -d "${{ steps.caches.outputs.node-dir }}" ]]; then
+          rm -rf "${{ steps.caches.outputs.node-dir }}/x64/include" "${{ steps.caches.outputs.node-dir }}/x64/share"
+          node "${{ github.workspace }}/.vowen/scripts/cache/save.mts" --key "${{ steps.caches.outputs.node-key }}" --path "${{ steps.caches.outputs.node-dir }}" || true
+        fi
+    - if: steps.caches.outputs.nm-hit != 'true'
+      shell: bash
+      env:
+        pnpm_config_enable_global_virtual_store: 'false'
+      run: |
+        if ! command -v pnpm >/dev/null; then
+          npm install --global pnpm@12.12.0
+        fi
+        pnpm install --frozen-lockfile
+        if [[ "${{ inputs.mode }}" == "runtime" ]]; then
+          rt=$(mktemp -d)
+          mkdir -p "$rt/@sinclair" "$rt/@socketsecurity"
+          cp -RL node_modules/@sinclair/typebox "$rt/@sinclair/typebox"
+          cp -RL node_modules/@socketsecurity/lib "$rt/@socketsecurity/lib"
+          rm -rf node_modules
+          mv "$rt" node_modules
+        fi
+        node .vowen/scripts/cache/save.mts --key "${{ steps.caches.outputs.nm-key }}" --path node_modules || true

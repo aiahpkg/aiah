@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aiahpkg/aiah/blob/main/.config/repo/external-tools.schema.json",
+  "title": "Aiah external tool pins",
+  "type": "object",
+  "required": ["tools"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "description": { "type": "string" },
+    "tools": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version"],
+        "properties": {
+          "description": { "type": "string" },
+          "version": { "type": "string" },
+          "origin": { "type": "string" },
+          "platforms": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "asset": { "type": "string", "format": "uri" },
+                "integrity": {
+                  "oneOf": [
+                    { "type": "string", "pattern": "^sha(256|384|512)-" },
+                    {
+                      "type": "object",
+                      "required": ["value"],
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "pattern": "^sha(256|384|512)-"
+                        },
+                        "src": { "type": "string", "format": "uri" },
+                        "date": { "type": "string" }
+                      },
+                      "additionalProperties": false
+                    }
+                  ]
+                }
+              },
+              "additionalProperties": true
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": false
+}

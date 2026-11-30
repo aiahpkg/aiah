@@ -1,0 +1,65 @@
+# llama.cpp-b10488 (2026-08-18) sha256:8813df36be97588b527550151182526469eb551588d42a92dbc86a9cd039e2e5
+[submodule "upstream/llama.cpp"]
+	ignore = dirty
+	ref = 9d77fa17254e1dee4b9e92504c91611a60b1359f
+	path = upstream/llama.cpp
+	url = https://github.com/ggml-org/llama.cpp.git
+	branch = b10488
+	shallow = true
+	sparse-checkout = tools/server/
+	verify = pnpm run test:conformance
+[submodule "upstream/smolmaxxing"]
+	path = upstream/smolmaxxing
+	url = https://github.com/hyperionaidev/smolmaxxing.git
+	branch = main
+	shallow = true
+	sparse-checkout = patches/
+[submodule "upstream/openai-node"]
+	path = upstream/openai-node
+	url = https://github.com/openai/openai-node.git
+	shallow = true
+	sparse-checkout = package.json tests/api-resources/chat/completions/completions.test.ts src/resources/chat/completions/completions.ts src/lib/ChatCompletionStream.ts
+	ref = 02e2995540d35d92d7f6e814ee40009cc9c8c83d
+	tag = v7.62.0
+[submodule "upstream/anthropic-sdk-typescript"]
+	path = upstream/anthropic-sdk-typescript
+	url = https://github.com/anthropics/anthropic-sdk-typescript.git
+	shallow = true
+	sparse-checkout = package.json tests/api-resources/messages/messages.test.ts src/resources/messages/messages.ts src/lib/MessageStream.ts
+	ref = 3edf5ebe90b1b40a5ed3b065139b3c7727c88b01
+	tag = sdk-v1.12.0
+[submodule "upstream/opencode-v1"]
+	path = upstream/opencode-v1
+	url = https://github.com/anomalyco/opencode.git
+	shallow = true
+	sparse-checkout = packages/llm/test/provider/openai-compatible-chat.test.ts
+	ref = f4e363c8295fa90a03dddc451882fffe8fbce357
+	tag = v1.19.6
+[submodule "upstream/opencode-v2"]
+	path = upstream/opencode-v2
+	url = https://github.com/anomalyco/opencode.git
+	shallow = true
+	sparse-checkout = packages/ai/test/provider/openai-compatible-chat.test.ts
+	ref = c0ad18b402eb2827fc1ee71c171b1177b3fc02d1
+	tag = v2.3.2
+[submodule "upstream/claude-code"]
+	path = upstream/claude-code
+	url = https://github.com/anthropics/claude-code.git
+	shallow = true
+	sparse-checkout = CHANGELOG.md README.md
+	ref = e791a1c41eee7504672a109fd6eb66b11566b8a1
+	tag = v2.1.330
+[submodule "upstream/kev"]
+	path = upstream/kev
+	url = https://github.com/jaredpalmer/kev.git
+	shallow = true
+	sparse-checkout = LICENSE README.md pyproject.toml kev/api.py kev/anchors.py kev/model.py kev/train.py kev/calibrate.py kev/serve.py tests/test_api.py tests/test_model.py
+	ref = 6b719c3c3f367295f6ef336f4f751cf5ff970abc
+	tag = kev-1.0
+[submodule "upstream/pullfrog"]
+	path = upstream/pullfrog
+	url = https://github.com/pullfrog/pullfrog.git
+	shallow = true
+	sparse-checkout = LICENSE action.yml entry.ts entryPost.ts package.json
+	ref = 1f9a2b759b9328677661afb465550adeff6e5b58
+	tag = v0.1.139

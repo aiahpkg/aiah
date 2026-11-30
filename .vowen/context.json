@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 2,
+  "repository": {
+    "schemaVersion": 1,
+    "universal": "universal",
+    "snippets": [
+      "coverage/accumulate",
+      "coverage/badge",
+      "repository/commands",
+      "settings/quality"
+    ],
+    "contexts": []
+  },
+  "entries": [
+    {
+      "id": "coverage/accumulate",
+      "status": "active",
+      "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "coverage/badge",
+      "status": "active",
+      "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "repository/commands",
+      "status": "active",
+      "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "settings/quality",
+      "status": "active",
+      "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    }
+  ]
+}

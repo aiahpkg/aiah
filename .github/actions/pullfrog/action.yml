@@ -1,0 +1,40 @@
+name: 'Pullfrog Action (inlined)'
+description: >-
+  Run a Pullfrog task against an OpenAI-compatible local Aiah endpoint with
+  workspace-scoped file reads and optional structured output validation.
+
+inputs:
+  endpoint:
+    description: OpenAI-compatible base URL (defaults to OPENAI_COMPATIBLE_BASE_URL or http://127.0.0.1:8402/v1)
+    required: false
+  prompt:
+    description: Inline prompt text for the task
+    required: false
+  prompt_file:
+    description: Path to a file containing the task prompt
+    required: false
+  output_schema:
+    description: Optional JSON Schema draft-07 string for pullfrog_set_output
+    required: false
+  timeout:
+    description: Request and task timeout (e.g. 12m, 3m, 60s)
+    required: false
+    default: '12m'
+  model:
+    description: Model identifier (defaults to OPENAI_COMPATIBLE_MODEL or llama-server)
+    required: false
+  cwd:
+    description: Working directory for resolving files and prompt_file
+    required: false
+  debug:
+    description: Enable verbose diagnostic logging
+    required: false
+    default: 'false'
+
+outputs:
+  result:
+    description: Structured JSON output or final text reply
+
+runs:
+  using: node24
+  main: index.cjs

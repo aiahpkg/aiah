@@ -1,0 +1,661 @@
+#include "chat.h"
+#include "common.h"
+#include "json.h"
+#include "llama.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <fcntl.h>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+constexpr size_t kMaxLineBytes = 8 * 1024 * 1024;
+constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
+constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
+static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
+              "sampled-token offset must be naturally aligned");
+
+struct SamplerState {
+  llama_sampler *grammar = nullptr;
+  llama_sampler *chain = nullptr;
+  int logits_fd = -1;
+  void *sampled_token_mapping = nullptr;
+  uint32_t *sampled_token = nullptr;
+
+  ~SamplerState() { reset(); }
+
+  void reset() {
+    if (grammar != nullptr)
+      llama_sampler_free(grammar);
+    if (chain != nullptr)
+      llama_sampler_free(chain);
+    if (sampled_token_mapping != nullptr)
+      munmap(sampled_token_mapping, sizeof(uint32_t));
+    if (logits_fd >= 0)
+      close(logits_fd);
+    grammar = nullptr;
+    chain = nullptr;
+    logits_fd = -1;
+    sampled_token_mapping = nullptr;
+    sampled_token = nullptr;
+  }
+};
+
+void log_to_stderr(enum ggml_log_level, const char *text, void *) {
+  if (text != nullptr) {
+    std::cerr << text;
+  }
+}
+
+std::string string_field(const common_json &object, const char *key) {
+  if (!object.contains(key) || !object.at(key).is_string()) {
+    throw std::runtime_error(std::string("field '") + key +
+                             "' must be a string");
+  }
+  return object.at(key).get<std::string>();
+}
+
+std::vector<llama_token> tokenize(const llama_vocab *vocab,
+                                  const std::string &text, bool add_special,
+                                  bool parse_special) {
+  if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::runtime_error("content is too long");
+  }
+  std::vector<llama_token> tokens(std::max<size_t>(text.size() + 8, 32));
+  int32_t count = llama_tokenize(
+      vocab, text.data(), static_cast<int32_t>(text.size()), tokens.data(),
+      static_cast<int32_t>(tokens.size()), add_special, parse_special);
+  if (count < 0) {
+    tokens.resize(static_cast<size_t>(-count));
+    count = llama_tokenize(
+        vocab, text.data(), static_cast<int32_t>(text.size()), tokens.data(),
+        static_cast<int32_t>(tokens.size()), add_special, parse_special);
+  }
+  if (count < 0) {
+    throw std::runtime_error("tokenizer could not encode content");
+  }
+  tokens.resize(static_cast<size_t>(count));
+  return tokens;
+}
+
+common_json token_ids_json(const std::vector<llama_token> &tokens) {
+  common_json result = common_json::array();
+  for (const llama_token token : tokens) {
+    result.push_back(common_json(token));
+  }
+  return result;
+}
+
+std::string regex_escape(const std::string &value) {
+  std::string out;
+  for (const char c : value) {
+    if (std::string("\\.^$|()[]{}*+?").find(c) != std::string::npos)
+      out.push_back('\\');
+    out.push_back(c);
+  }
+  return out;
+}
+
+void read_exact_at(int fd, void *data, size_t length, off_t offset) {
+  auto *bytes = static_cast<unsigned char *>(data);
+  size_t done = 0;
+  while (done < length) {
+    const ssize_t n = pread(fd, bytes + done, length - done,
+                            offset + static_cast<off_t>(done));
+    if (n <= 0)
+      throw std::runtime_error("could not read shared logits file");
+    done += static_cast<size_t>(n);
+  }
+}
+
+common_json handle(const common_json &request, const llama_model *model,
+                   const llama_vocab *vocab,
+                   const common_chat_templates *templates,
+                   common_chat_parser_params &parser_state,
+                   common_chat_prompt &prompt_state, std::string &grammar_state,
+                   bool &grammar_lazy_state,
+                   std::vector<common_grammar_trigger> &grammar_triggers_state,
+                   std::string &generation_prompt_state,
+                   bool &grammar_prefill_state, bool &has_parser_state,
+                   SamplerState &sampler_state) {
+  if (!request.is_object()) {
+    throw std::runtime_error("request must be a JSON object");
+  }
+  const std::string op = string_field(request, "op");
+  if (op == "ready") {
+    return common_json::object({{"ready", true}});
+  }
+  if (op == "tokenize") {
+    const std::string content = string_field(request, "content");
+    const bool add_special = request.contains("add_special") &&
+                                     request.at("add_special").is_boolean()
+                                 ? request.at("add_special").get<bool>()
+                                 : false;
+    const bool parse_special = request.contains("parse_special") &&
+                                       request.at("parse_special").is_boolean()
+                                   ? request.at("parse_special").get<bool>()
+                                   : false;
+    return common_json::object(
+        {{"tokens", token_ids_json(tokenize(vocab, content, add_special,
+                                            parse_special))}});
+  }
+  if (op == "detokenize") {
+    if (!request.contains("tokens") || !request.at("tokens").is_array()) {
+      throw std::runtime_error("field 'tokens' must be an array of token IDs");
+    }
+    const auto &values = request.at("tokens");
+    if (values.size() >
+        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      throw std::runtime_error("too many token IDs");
+    }
+    std::vector<llama_token> tokens;
+    tokens.reserve(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+      const auto &value = values.at(i);
+      if (!value.is_number_integer()) {
+        throw std::runtime_error("token IDs must be integers");
+      }
+      const int64_t id = value.get<int64_t>();
+      if (id < 0 || id >= llama_vocab_n_tokens(vocab)) {
+        throw std::runtime_error("token ID is outside the model vocabulary");
+      }
+      tokens.push_back(static_cast<llama_token>(id));
+    }
+    std::vector<char> buffer(std::max<size_t>(tokens.size() * 16 + 64, 64));
+    int32_t size = llama_detokenize(
+        vocab, tokens.data(), static_cast<int32_t>(tokens.size()),
+        buffer.data(), static_cast<int32_t>(buffer.size()), false, true);
+    if (size < 0) {
+      buffer.resize(static_cast<size_t>(-size));
+      size = llama_detokenize(
+          vocab, tokens.data(), static_cast<int32_t>(tokens.size()),
+          buffer.data(), static_cast<int32_t>(buffer.size()), false, true);
+    }
+    if (size < 0) {
+      throw std::runtime_error("tokenizer could not decode token IDs");
+    }
+    return common_json::object(
+        {{"content", std::string(buffer.data(), static_cast<size_t>(size))}});
+  }
+  if (op == "apply-template") {
+    if (!request.contains("messages") || !request.at("messages").is_array()) {
+      throw std::runtime_error("field 'messages' must be an array");
+    }
+    common_chat_templates_inputs inputs;
+    inputs.messages = common_chat_msgs_parse_oaicompat(request.at("messages"));
+    inputs.enable_thinking = false;
+    inputs.chat_template_kwargs["enable_thinking"] = "false";
+    inputs.add_generation_prompt =
+        !request.contains("add_generation_prompt") ||
+        !request.at("add_generation_prompt").is_boolean() ||
+        request.at("add_generation_prompt").get<bool>();
+    if (request.contains("tools")) {
+      inputs.tools = common_chat_tools_parse_oaicompat(request.at("tools"));
+    }
+    const common_json caps = common_chat_templates_get_caps(templates);
+    inputs.parallel_tool_calls =
+        caps.contains("supports_parallel_tool_calls") &&
+        caps.at("supports_parallel_tool_calls").is_boolean() &&
+        caps.at("supports_parallel_tool_calls").get<bool>();
+    if (request.contains("parallel_tool_calls")) {
+      if (!request.at("parallel_tool_calls").is_boolean())
+        throw std::runtime_error("parallel_tool_calls must be boolean");
+      inputs.parallel_tool_calls =
+          request.at("parallel_tool_calls").get<bool>();
+    }
+    if (request.contains("tool_choice")) {
+      const auto &choice = request.at("tool_choice");
+      if (choice.is_string()) {
+        inputs.tool_choice =
+            common_chat_tool_choice_parse_oaicompat(choice.get<std::string>());
+      } else if (choice.is_object() && choice.contains("type") &&
+                 choice.at("type").is_string()) {
+        const std::string type = choice.at("type").get<std::string>();
+        if (type == "auto" || type == "none" || type == "required") {
+          inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(type);
+        } else {
+          throw std::runtime_error("named tool_choice is unsupported by the "
+                                   "pinned llama.cpp common-chat API");
+        }
+      } else {
+        throw std::runtime_error("tool_choice must be auto, none, required, or "
+                                 "an equivalent object");
+      }
+    }
+    if (request.contains("response_format")) {
+      const auto &format = request.at("response_format");
+      if (!format.is_object() || !format.contains("type") ||
+          !format.at("type").is_string()) {
+        throw std::runtime_error(
+            "response_format must be a JSON object with a type");
+      }
+      const std::string type = format.at("type").get<std::string>();
+      if (type == "json_object") {
+        common_json schema = format.contains("schema") ? format.at("schema")
+                                                       : common_json::object();
+        if (schema.is_object() && schema.empty())
+          schema["type"] = "object";
+        inputs.json_schema = schema.dump();
+      } else if (type == "json_schema") {
+        const common_json *schema = nullptr;
+        if (format.contains("json_schema") &&
+            format.at("json_schema").is_object() &&
+            format.at("json_schema").contains("schema")) {
+          schema = &format.at("json_schema").at("schema");
+        } else if (format.contains("schema")) {
+          schema = &format.at("schema");
+        }
+        if (schema == nullptr || !schema->is_object()) {
+          throw std::runtime_error(
+              "json_schema response_format requires a schema object");
+        }
+        inputs.json_schema = schema->dump();
+      } else {
+        throw std::runtime_error(
+            "response_format type must be json_object or json_schema");
+      }
+    }
+    common_chat_params rendered =
+        common_chat_templates_apply(templates, inputs);
+    parser_state.format = rendered.format;
+    parser_state.generation_prompt =
+        common_chat_input_tokenize(vocab, rendered.generation_prompt);
+    parser_state.parser = std::move(rendered.parser);
+    grammar_state = std::move(rendered.grammar);
+    grammar_lazy_state = rendered.grammar_lazy;
+    grammar_triggers_state = std::move(rendered.grammar_triggers);
+    generation_prompt_state = std::move(rendered.generation_prompt);
+    grammar_prefill_state =
+        !inputs.json_schema.empty() ||
+        (!inputs.tools.empty() &&
+         inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    prompt_state = std::move(rendered.prompt);
+    has_parser_state = true;
+    sampler_state.reset();
+    return common_json::object({{"prompt", prompt_state.str()}});
+  }
+  if (op == "prompt-tokens") {
+    if (!has_parser_state) {
+      throw std::runtime_error(
+          "apply-template must be called before prompt-tokens");
+    }
+    std::vector<llama_token> tokens;
+    bool first = true;
+    for (const auto &part : prompt_state.parts) {
+      auto part_tokens =
+          common_tokenize(vocab, part.text, first, !part.is_input);
+      first = false;
+      tokens.insert(tokens.end(), part_tokens.begin(), part_tokens.end());
+    }
+    return common_json::object({{"tokens", token_ids_json(tokens)}});
+  }
+  if (op == "parse-chat") {
+    if (!has_parser_state) {
+      throw std::runtime_error(
+          "apply-template must be called before parse-chat");
+    }
+    common_chat_input input;
+    if (request.contains("tokens")) {
+      if (!request.at("tokens").is_array())
+        throw std::runtime_error("tokens must be an array");
+      const auto &values = request.at("tokens");
+      if (values.size() >
+          static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+        throw std::runtime_error("too many token IDs");
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!values.at(i).is_number_integer())
+          throw std::runtime_error("token IDs must be integers");
+        const int64_t id = values.at(i).get<int64_t>();
+        if (id < 0 || id >= llama_vocab_n_tokens(vocab))
+          throw std::runtime_error("token ID is outside the model vocabulary");
+        const auto token = static_cast<llama_token>(id);
+        input.append(common_token_to_piece(vocab, token, true), token);
+      }
+    } else {
+      const std::string content = string_field(request, "content");
+      input = common_chat_input_tokenize(vocab, content);
+    }
+    if (request.contains("partial") && !request.at("partial").is_boolean())
+      throw std::runtime_error("partial must be a boolean");
+    const bool partial = request.contains("partial") &&
+                         request.at("partial").get<bool>();
+    const common_chat_msg parsed =
+        common_chat_parse(input, partial, parser_state);
+    return common_json::object({{"message", parsed.to_json_oaicompat()}});
+  }
+  if (op == "init-sampler") {
+    sampler_state.reset();
+    const std::string logits_path = string_field(request, "logits_path");
+    if (!request.contains("temperature") ||
+        !request.at("temperature").is_number()) {
+      throw std::runtime_error("temperature must be a number");
+    }
+    for (const char *key :
+         {"top_p", "top_k", "seed", "presence_penalty", "frequency_penalty"}) {
+      if (request.contains(key) && !request.at(key).is_number()) {
+        throw std::runtime_error(std::string(key) + " must be numeric");
+      }
+    }
+    if (request.contains("top_k") && !request.at("top_k").is_number_integer()) {
+      throw std::runtime_error("top_k must be an integer");
+    }
+    if (request.contains("seed") && !request.at("seed").is_number_integer()) {
+      throw std::runtime_error("seed must be an integer");
+    }
+    const float temperature =
+        static_cast<float>(request.at("temperature").get<double>());
+    const float top_p =
+        request.contains("top_p") && request.at("top_p").is_number()
+            ? static_cast<float>(request.at("top_p").get<double>())
+            : 1.0f;
+    const int32_t top_k =
+        request.contains("top_k") && request.at("top_k").is_number_integer()
+            ? static_cast<int32_t>(request.at("top_k").get<int64_t>())
+            : (temperature > 0.0f ? 40 : 1);
+    const float presence_penalty =
+        request.contains("presence_penalty") &&
+                request.at("presence_penalty").is_number()
+            ? static_cast<float>(request.at("presence_penalty").get<double>())
+            : 0.0f;
+    const float frequency_penalty =
+        request.contains("frequency_penalty") &&
+                request.at("frequency_penalty").is_number()
+            ? static_cast<float>(request.at("frequency_penalty").get<double>())
+            : 0.0f;
+    const int64_t seed_value = request.contains("seed")
+                                   ? request.at("seed").get<int64_t>()
+                                   : LLAMA_DEFAULT_SEED;
+    if (seed_value < 0 || static_cast<uint64_t>(seed_value) >
+                              std::numeric_limits<uint32_t>::max()) {
+      throw std::runtime_error("seed must be an unsigned 32-bit integer");
+    }
+    const uint32_t seed = static_cast<uint32_t>(seed_value);
+    if (!std::isfinite(temperature) || temperature < 0.0f ||
+        !std::isfinite(top_p) || top_p <= 0.0f || top_p > 1.0f ||
+        !std::isfinite(presence_penalty) || !std::isfinite(frequency_penalty) ||
+        top_k < 1 || top_k > llama_vocab_n_tokens(vocab)) {
+      throw std::runtime_error("sampler values are outside supported ranges");
+    }
+    for (const auto &item : request.items()) {
+      const auto &key = item.key();
+      if (key != "op" && key != "logits_path" && key != "temperature" &&
+          key != "top_p" && key != "top_k" && key != "seed" &&
+          key != "presence_penalty" && key != "frequency_penalty") {
+        if (key == "prompt_tokens")
+          continue;
+        throw std::runtime_error("unsupported sampler option: " + key);
+      }
+    }
+    if ((presence_penalty != 0.0f || frequency_penalty != 0.0f) &&
+        (!request.contains("prompt_tokens") ||
+         !request.at("prompt_tokens").is_array())) {
+      throw std::runtime_error(
+          "prompt_tokens array is required when penalties are enabled");
+    }
+    sampler_state.logits_fd =
+        open(logits_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+    if (sampler_state.logits_fd < 0)
+      throw std::runtime_error("cannot open shared logits file");
+    struct stat st {};
+    const size_t logits_bytes =
+        static_cast<size_t>(llama_vocab_n_tokens(vocab)) * sizeof(float);
+    if (fstat(sampler_state.logits_fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size <
+            kSampledTokenOffset + static_cast<off_t>(sizeof(uint32_t)) ||
+        st.st_size < kLogitsOffset + static_cast<off_t>(logits_bytes)) {
+      sampler_state.reset();
+      throw std::runtime_error(
+          "shared logits file has an invalid size or type");
+    }
+    if (!grammar_state.empty()) {
+      if (grammar_lazy_state) {
+        std::vector<std::string> patterns;
+        std::vector<llama_token> trigger_tokens;
+        for (const auto &trigger : grammar_triggers_state) {
+          if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD)
+            patterns.push_back(regex_escape(trigger.value));
+          else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN)
+            patterns.push_back(trigger.value);
+          else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) {
+            std::string pattern = trigger.value;
+            if (pattern.empty() || pattern.front() != '^')
+              pattern.insert(pattern.begin(), '^');
+            if (pattern.back() != '$')
+              pattern.push_back('$');
+            patterns.push_back(pattern);
+          } else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN)
+            trigger_tokens.push_back(trigger.token);
+          else
+            throw std::runtime_error("unsupported grammar trigger type");
+        }
+        std::vector<const char *> pattern_ptrs;
+        for (const auto &pattern : patterns)
+          pattern_ptrs.push_back(pattern.c_str());
+        sampler_state.grammar = llama_sampler_init_grammar_lazy_patterns(
+            vocab, grammar_state.c_str(), "root", pattern_ptrs.data(),
+            pattern_ptrs.size(), trigger_tokens.data(), trigger_tokens.size());
+      } else {
+        sampler_state.grammar =
+            llama_sampler_init_grammar(vocab, grammar_state.c_str(), "root");
+      }
+      if (sampler_state.grammar == nullptr) {
+        sampler_state.reset();
+        throw std::runtime_error("failed to initialize output grammar");
+      }
+      if (!grammar_lazy_state && grammar_prefill_state &&
+          !generation_prompt_state.empty()) {
+        const auto prefill =
+            common_tokenize(vocab, generation_prompt_state, false, true);
+        for (size_t i = 0; i < prefill.size(); ++i) {
+          const std::string piece =
+              common_token_to_piece(vocab, prefill[i], true);
+          if (i == 0 && !piece.empty() &&
+              std::isspace(static_cast<unsigned char>(piece[0])) &&
+              !std::isspace(
+                  static_cast<unsigned char>(generation_prompt_state[0])))
+            continue;
+          llama_sampler_accept(sampler_state.grammar, prefill[i]);
+        }
+      }
+    }
+    auto chain_params = llama_sampler_chain_default_params();
+    sampler_state.chain = llama_sampler_chain_init(chain_params);
+    if (presence_penalty != 0.0f || frequency_penalty != 0.0f) {
+      llama_sampler_chain_add(
+          sampler_state.chain,
+          llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), 64, 1.0f,
+                                       frequency_penalty, presence_penalty));
+    }
+    if (temperature == 0.0f || top_k == 1) {
+      llama_sampler_chain_add(sampler_state.chain, llama_sampler_init_greedy());
+    } else {
+      llama_sampler_chain_add(sampler_state.chain,
+                              llama_sampler_init_top_k(top_k));
+      if (top_p < 1.0f)
+        llama_sampler_chain_add(sampler_state.chain,
+                                llama_sampler_init_top_p(top_p, 1));
+      llama_sampler_chain_add(sampler_state.chain,
+                              llama_sampler_init_temp(temperature));
+      llama_sampler_chain_add(sampler_state.chain,
+                              llama_sampler_init_dist(seed));
+    }
+    if (presence_penalty != 0.0f || frequency_penalty != 0.0f) {
+      const auto &prompt_tokens = request.at("prompt_tokens");
+      for (size_t i = 0; i < prompt_tokens.size(); ++i) {
+        if (!prompt_tokens.at(i).is_number_integer()) {
+          sampler_state.reset();
+          throw std::runtime_error("prompt token IDs must be integers");
+        }
+        const int64_t id = prompt_tokens.at(i).get<int64_t>();
+        if (id < 0 || id >= llama_vocab_n_tokens(vocab)) {
+          sampler_state.reset();
+          throw std::runtime_error(
+              "prompt token ID is outside the model vocabulary");
+        }
+        llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
+      }
+    }
+    sampler_state.sampled_token_mapping = mmap(
+        nullptr, sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED,
+        sampler_state.logits_fd, kSampledTokenOffset);
+    if (sampler_state.sampled_token_mapping == MAP_FAILED) {
+      sampler_state.sampled_token_mapping = nullptr;
+      sampler_state.reset();
+      throw std::runtime_error("cannot map sampled-token rendezvous");
+    }
+    sampler_state.sampled_token = static_cast<uint32_t *>(
+        sampler_state.sampled_token_mapping);
+    if (reinterpret_cast<uintptr_t>(sampler_state.sampled_token) %
+            alignof(uint32_t) !=
+        0 ||
+        !__atomic_is_lock_free(sizeof(uint32_t), sampler_state.sampled_token)) {
+      sampler_state.reset();
+      throw std::runtime_error(
+          "sampled-token rendezvous does not support aligned atomic stores");
+    }
+    return common_json::object({{"ready", true}});
+  }
+  if (op == "sample") {
+    if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
+        sampler_state.sampled_token == nullptr) {
+      throw std::runtime_error("init-sampler must be called before sample");
+    }
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    std::vector<float> logits(static_cast<size_t>(n_vocab));
+    read_exact_at(sampler_state.logits_fd, logits.data(),
+                  logits.size() * sizeof(float), kLogitsOffset);
+    std::vector<llama_token_data> data(static_cast<size_t>(n_vocab));
+    for (int32_t i = 0; i < n_vocab; ++i) {
+      if (std::isnan(logits[static_cast<size_t>(i)]))
+        throw std::runtime_error("shared logits contain NaN");
+      data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)], 0.0f};
+    }
+    llama_token_data_array candidates = {data.data(), data.size(), -1, false};
+    llama_sampler_apply(sampler_state.chain, &candidates);
+    if (candidates.selected < 0 ||
+        static_cast<size_t>(candidates.selected) >= candidates.size) {
+      throw std::runtime_error("native sampler selected no token");
+    }
+    llama_token sampled = candidates.data[candidates.selected].id;
+    if (sampler_state.grammar != nullptr) {
+      llama_token_data single_data = {sampled, 1.0f, 0.0f};
+      llama_token_data_array single = {&single_data, 1, -1, false};
+      llama_sampler_apply(sampler_state.grammar, &single);
+      if (single.data[0].logit == -INFINITY) {
+        for (int32_t i = 0; i < n_vocab; ++i) {
+          data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)],
+                                          0.0f};
+        }
+        candidates = {data.data(), data.size(), -1, false};
+        llama_sampler_apply(sampler_state.grammar, &candidates);
+        llama_sampler_apply(sampler_state.chain, &candidates);
+        if (candidates.selected < 0 ||
+            static_cast<size_t>(candidates.selected) >= candidates.size) {
+          throw std::runtime_error("native grammar sampler selected no token");
+        }
+        sampled = candidates.data[candidates.selected].id;
+      }
+    }
+    const uint32_t token = static_cast<uint32_t>(sampled);
+    if (sampler_state.grammar != nullptr)
+      llama_sampler_accept(sampler_state.grammar,
+                           static_cast<llama_token>(token));
+    llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(token));
+    // The guest polls this shared word while it waits for the sampled token.
+    __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
+    return common_json::object({{"token", token}});
+  }
+  (void)model;
+  throw std::runtime_error("unsupported operation");
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+  std::string model_path;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg(argv[i]);
+    if (arg == "--model" && i + 1 < argc) {
+      model_path = argv[++i];
+    } else {
+      std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf\n";
+      return 2;
+    }
+  }
+  if (model_path.empty()) {
+    std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf\n";
+    return 2;
+  }
+
+  llama_log_set(log_to_stderr, nullptr);
+  llama_backend_init();
+  auto model_params = llama_model_default_params();
+  model_params.vocab_only = true;
+  model_params.check_tensors = false;
+  llama_model *model =
+      llama_model_load_from_file(model_path.c_str(), model_params);
+  if (model == nullptr) {
+    std::cerr << "failed to load GGUF vocabulary: " << model_path << '\n';
+    llama_backend_free();
+    return 1;
+  }
+  const llama_vocab *vocab = llama_model_get_vocab(model);
+  common_chat_templates_ptr templates;
+  try {
+    templates = common_chat_templates_init(model, "");
+  } catch (const std::exception &error) {
+    std::cerr << "failed to initialize GGUF chat template: " << error.what()
+              << '\n';
+    llama_model_free(model);
+    llama_backend_free();
+    return 1;
+  }
+
+  std::string line;
+  common_chat_parser_params parser_state;
+  common_chat_prompt prompt_state;
+  std::string grammar_state;
+  bool grammar_lazy_state = false;
+  std::vector<common_grammar_trigger> grammar_triggers_state;
+  std::string generation_prompt_state;
+  bool grammar_prefill_state = false;
+  SamplerState sampler_state;
+  bool has_parser_state = false;
+  while (std::getline(std::cin, line)) {
+    if (line.size() > kMaxLineBytes) {
+      std::cout << common_json::object(
+                       {{"error", "request exceeds maximum line size"}})
+                       .dump()
+                << '\n';
+      continue;
+    }
+    try {
+      const common_json request = common_json::parse(line);
+      std::cout << handle(request, model, vocab, templates.get(), parser_state,
+                          prompt_state, grammar_state, grammar_lazy_state,
+                          grammar_triggers_state, generation_prompt_state,
+                          grammar_prefill_state, has_parser_state,
+                          sampler_state)
+                       .dump()
+                << '\n';
+    } catch (const std::exception &error) {
+      std::cout << common_json::object({{"error", error.what()}}).dump()
+                << '\n';
+    }
+    std::cout.flush();
+  }
+  templates.reset();
+  llama_model_free(model);
+  llama_backend_free();
+  return 0;
+}

@@ -1,0 +1,152 @@
+import { spawnSync } from 'node:child_process'
+import { readdir, readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+const action = new URL(
+  '../../../../.github/actions/prepare-gemma/action.yml',
+  import.meta.url,
+)
+const prepare = new URL(
+  '../../../../.github/actions/prepare-gemma/prepare.sh',
+  import.meta.url,
+)
+const pullfrog = new URL(
+  '../../../../.github/workflows/pullfrog.yml',
+  import.meta.url,
+)
+const automation = new URL(
+  '../../../../.github/workflows/automation-review.yml',
+  import.meta.url,
+)
+
+describe('metal review runtime wiring', () => {
+  it('keeps the action default on llama-server and owns guest cleanup', async () => {
+    const [definition, script] = await Promise.all([
+      readFile(action, 'utf8'),
+      readFile(prepare, 'utf8'),
+    ])
+
+    expect(definition).toMatch(/runtime:[\s\S]*?default: 'llama-server'/)
+    expect(script).toContain('INPUT_RUNTIME:-llama-server')
+    expect(script).toContain('DOCKER_CONFIG="$metal_docker_config"')
+    expect(script).toContain('--tokenizer-bin "$metal_bin"')
+    expect(script).not.toContain('--helper-url')
+    expect(script).toContain('--port 0')
+    expect(script).toContain("grep -q '^metal-ready '")
+    expect(script).toContain('"$metal_endpoint/health"')
+    expect(script).toContain('kill -- -"$STATE_metal_pid"')
+    expect(script).toContain('STATE_metal_docker_config')
+    expect(script).toContain('STATE_metal_weights')
+    expect(script).toContain('metal_dir="$metal_weights/guest"')
+    expect(script).toContain('prepare "$metal_dir" "$cached"')
+    expect(script).toContain('fetch "$metal_dir"')
+    expect(script).toContain('AIAH_NODE="$AIAH_NODE"')
+  })
+
+  it('defaults repair proposals to metal while keeping Pullfrog selectable', async () => {
+    const repair = await readFile(
+      new URL('../../../../.github/workflows/ship-repair.yml', import.meta.url),
+      'utf8',
+    )
+    expect(repair).toContain('node scripts/pullfrog/context.mts >>')
+    expect(repair).toContain("AIAH_LLAMA_NATIVE_TOOLS: 'true'")
+    expect(repair).toMatch(/runtime:[\s\S]*?default: 'metal'/)
+    expect(repair).toContain("REPAIR_RUNTIME: ${{ inputs.runtime || 'metal' }}")
+    expect(repair).toContain('runtime: ${{ env.REPAIR_RUNTIME }}')
+    expect(repair).toContain("if: env.REPAIR_RUNTIME == 'metal'")
+    expect(repair).toContain("if: env.REPAIR_RUNTIME != 'metal'")
+    expect(repair).toContain('node scripts/ship/repair/agent.mts')
+    expect(repair).toContain('uses: ./.github/actions/pullfrog')
+    expect(repair).toContain('timeout: 3m')
+  })
+
+  it('defaults pullfrog and automation workflows to metal when no runtime image is set', async () => {
+    const [pullfrogWorkflow, automationWorkflow] = await Promise.all([
+      readFile(pullfrog, 'utf8'),
+      readFile(automation, 'utf8'),
+    ])
+
+    expect(pullfrogWorkflow).toMatch(/runtime:[\s\S]*?default: 'auto'/)
+    expect(pullfrogWorkflow).toContain(
+      "inputs.runtime != 'auto' && inputs.runtime",
+    )
+    expect(pullfrogWorkflow).toContain(
+      "vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal'",
+    )
+    expect(automationWorkflow).toMatch(/runtime:[\s\S]*?default: 'metal'/)
+    expect(automationWorkflow).toContain(
+      "inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal')",
+    )
+  })
+
+  it('rejects full-GGUF Actions caching on hosted runners, missing cache credentials, and repo workflows', async () => {
+    const repoRoot = fileURLToPath(new URL('../../../..', import.meta.url))
+    const preparePath = fileURLToPath(prepare)
+    const hosted = spawnSync('bash', [preparePath], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        AIAH_ROOT: repoRoot,
+        AIAH_NODE: process.execPath,
+        INPUT_CACHE: 'true',
+        INPUT_RUNTIME: 'metal',
+        RUNNER_ENVIRONMENT: 'github-hosted',
+        ACTIONS_RUNTIME_TOKEN: 'token',
+        ACTIONS_RESULTS_URL: 'https://example.invalid/',
+      },
+    })
+    expect(hosted.status).not.toBe(0)
+    expect(hosted.stderr).toContain('github-hosted')
+    expect(hosted.stderr).toContain('aiah-gguf-v1')
+
+    const depot = spawnSync('bash', [preparePath], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        AIAH_ROOT: repoRoot,
+        AIAH_NODE: process.execPath,
+        INPUT_CACHE: 'true',
+        INPUT_RUNTIME: 'metal',
+        RUNNER_ENVIRONMENT: 'self-hosted',
+        RUNNER_NAME: 'depot-ubuntu-24.04-abc123',
+        ACTIONS_RUNTIME_TOKEN: 'token',
+        ACTIONS_RESULTS_URL: 'https://cache.depot.dev/',
+      },
+    })
+    expect(depot.status).not.toBe(0)
+    expect(depot.stderr).toContain('depot.dev')
+    expect(depot.stderr).toContain('aiah-gguf-v1')
+
+    const missingCreds = spawnSync('bash', [preparePath], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        AIAH_ROOT: repoRoot,
+        AIAH_NODE: process.execPath,
+        INPUT_CACHE: 'true',
+        INPUT_RUNTIME: 'metal',
+        RUNNER_ENVIRONMENT: 'self-hosted',
+        ACTIONS_RUNTIME_TOKEN: '',
+        ACTIONS_RESULTS_URL: '',
+      },
+    })
+    expect(missingCreds.status).not.toBe(0)
+    expect(missingCreds.stderr).toContain('cache runtime credentials')
+
+    const workflowsDir = new URL(
+      '../../../../.github/workflows/',
+      import.meta.url,
+    )
+    const files = (await readdir(workflowsDir)).filter(f => f.endsWith('.yml'))
+    for (const file of files) {
+      const content = await readFile(new URL(file, workflowsDir), 'utf8')
+      if (content.includes('prepare-gemma')) {
+        expect(
+          content,
+          `${file} must not enable GGUF Actions cache`,
+        ).not.toMatch(/^\s*cache:\s*['"]?true['"]?\s*$/m)
+      }
+    }
+  })
+})

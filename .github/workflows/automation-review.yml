@@ -1,0 +1,225 @@
+name: Aiah automation review
+on:
+  pull_request:
+    paths: ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.rst']
+  schedule:
+    - cron: '17 8 * * 1'
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: Runtime for the semantic review
+        type: choice
+        options: ['metal', 'llama-server']
+        default: 'metal'
+run-name: Aiah automation review ${{ github.event_name }}
+permissions:
+  contents: read
+  packages: read
+  actions: read
+  pull-requests: read
+  issues: read
+jobs:
+  maintenance:
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.queue.outputs.kind }}
+      budget: ${{ steps.queue.outputs.budget }}
+      enabled: ${{ steps.control.outputs.enabled }}
+      issue: ${{ steps.queue.outputs.issue }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Read the maintenance queue and runner budget
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_WEEKLY_MINUTES: ${{ vars.AIAH_SHIP_WEEKLY_MINUTES }}
+        run: node scripts/ship/manager.mts
+      - name: Verify write controls
+        id: control
+        env:
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/ship/control.mts
+
+  dispatch-repair:
+    needs: maintenance
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'repair' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: aiah-ship-writes
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Claim and dispatch the approved repair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_WEEKLY_MINUTES: ${{ vars.AIAH_SHIP_WEEKLY_MINUTES }}
+          SHIP_RESERVED_MINUTES: '40'
+          SHIP_SCHEDULED_DRAFTS: ${{ vars.AIAH_SHIP_SCHEDULED_DRAFTS }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_ISSUE: ${{ needs.maintenance.outputs.issue }}
+        run: node scripts/ship/dispatch.mts
+
+  review:
+    needs: maintenance
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || (needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'idle' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true')) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      changes: ${{ steps.patch.outputs.changes }}
+    timeout-minutes: 30
+    env:
+      KIND: ${{ github.event_name == 'pull_request' && 'prose' || 'dependencies' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          fetch-depth: 0
+      - if: env.KIND == 'dependencies'
+        uses: ./.github/actions/setup-project
+      - id: discover
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ $KIND == prose ]]; then git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; fi
+          python3 scripts/automation/review.py discover "$KIND" "$RUNNER_TEMP/items.json" "$BASE" "$HEAD_SHA"
+      - id: prepare
+        if: steps.discover.outputs.work == 'true'
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+          warmup: 'false'
+          runtime: ${{ inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal') }}
+      - if: steps.discover.outputs.work == 'true'
+        env:
+          ENDPOINT: ${{ steps.prepare.outputs.endpoint }}
+        run: |
+          python3 scripts/automation/review.py review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
+      - name: Detect changes eligible for a dependency PR
+        id: patch
+        if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
+        run: |
+          if git diff --quiet -- package.json pnpm-workspace.yaml pnpm-lock.yaml; then
+            echo 'changes=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'changes=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install and check candidate updates
+        if: steps.patch.outputs.changes == 'true'
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm install --frozen-lockfile
+          pnpm run check
+          node scripts/check/snapshot-files.mts
+          pnpm run fuzz
+          git diff --binary -- package.json pnpm-workspace.yaml pnpm-lock.yaml > dependency-updates.patch
+          test -s dependency-updates.patch
+      - if: steps.patch.outputs.changes == 'true'
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: fuzz-tested-dependency-updates
+          path: dependency-updates.patch
+
+  open-pr:
+    needs: review
+    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.review.outputs.changes == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      issues: read
+      pull-requests: read
+    concurrency: aiah-ship-writes
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: fuzz-tested-dependency-updates
+          path: ${{ runner.temp }}/candidate
+      - name: Commit tested dependency changes
+        run: |
+          git switch -c "aiah/dependencies-${GITHUB_RUN_ID}"
+          git apply --index --include=package.json --include=pnpm-workspace.yaml --include=pnpm-lock.yaml "$RUNNER_TEMP/candidate/dependency-updates.patch"
+          git -c user.name='Aiah PR bot' -c user.email='noreply@github.com' commit -m 'chore: update dependencies'
+      - name: Recheck the queue and budget
+        id: queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_WEEKLY_MINUTES: ${{ vars.AIAH_SHIP_WEEKLY_MINUTES }}
+          SHIP_RESERVED_MINUTES: '5'
+        run: node scripts/ship/manager.mts
+      - name: Recheck live write controls
+        id: control
+        env:
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/ship/control.mts
+      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
+        if: steps.control.outputs.enabled == 'true' && steps.queue.outputs.kind == 'idle' && steps.queue.outputs.budget == 'true'
+        id: app
+        with:
+          app-id: ${{ vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Open dependency pull request
+        if: steps.app.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          verify_write() {
+            node --input-type=module -e 'import {controlFromEnv,writeEnabled} from "./scripts/ship/control.mts"; if (!writeEnabled(controlFromEnv())) process.exit(1)'
+          }
+          gh auth setup-git
+          branch=$(git branch --show-current)
+          ref="refs/heads/$branch"
+          if ! git ls-remote --exit-code --heads origin "$ref"; then
+            verify_write
+            current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$SHIP_DEFAULT_BRANCH" --jq .commit.sha)
+            test "$current" = "$GITHUB_SHA"
+            git push --force-with-lease="$ref:" origin "HEAD:$ref"
+          fi
+          prior=$(gh pr list --head "$branch" --base "$SHIP_DEFAULT_BRANCH" --state all --json number --jq '.[0].number // empty')
+          if [[ -z $prior ]]; then
+            verify_write
+            current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$SHIP_DEFAULT_BRANCH" --jq .commit.sha)
+            test "$current" = "$GITHUB_SHA"
+            gh pr create --draft --base "$SHIP_DEFAULT_BRANCH" --head "$branch" --title 'Weekly dependency updates' --body 'These patch updates passed the Aiah dependency review workflow and fuzz tests. To undo, close this draft and delete its branch.'
+          fi

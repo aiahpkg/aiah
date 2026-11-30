@@ -1,0 +1,235 @@
+name: Pullfrog
+run-name: ${{ inputs.name || (github.event_name == 'schedule' && 'Weekly Pullfrog canary' || 'Pullfrog with Aiah') }}
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: Task for the local Aiah model
+        type: string
+        default: 'Reply with the phrase Aiah is serving Pullfrog.'
+      review:
+        description: Focused review of a PR number or full commit SHA
+        type: string
+      runtime:
+        description: Local inference runtime (auto defaults to metal)
+        type: choice
+        options: ['auto', 'metal', 'llama-server']
+        default: 'auto'
+      contract:
+        description: Expected caller-visible behavior for the focused review
+        type: string
+      path:
+        description: Optional exact file path within the review
+        type: string
+      diagnostics:
+        description: Run Gemma diagnostics in addition to focused verification
+        type: boolean
+        default: false
+      native_shadow:
+        description: Run the configured native regression probe for this review (uncheck to skip)
+        type: boolean
+        default: true
+      name:
+        description: Run name
+        type: string
+      smoke:
+        description: Require the expected final answer from a Pullfrog task
+        type: boolean
+        default: false
+      tool_smoke:
+        description: Require a read-derived, schema-checked Pullfrog result
+        type: boolean
+        default: false
+      canary:
+        description: Run the synthetic ordered-read and review canaries
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  packages: read
+  pull-requests: read
+  id-token: write
+jobs:
+  pullfrog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.review && 45 || 30 }}
+    env:
+      REVIEW_DIAGNOSTICS: ${{ inputs.diagnostics || inputs.contract != '' }}
+      PULLFROG_CANARY: ${{ inputs.canary || github.event_name == 'schedule' }}
+    steps:
+      - if: inputs.review != ''
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: '0'
+      - name: Fetch repository snapshot and prepare task
+        if: inputs.review == ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
+          PULLFROG_TASK_PROMPT: ${{ inputs.smoke && 'Task mode. There is no pull request to check out. Reply with exactly "Aiah is serving Pullfrog." as plain text.' || inputs.prompt }}
+          CONFLICT: ${{ (inputs.smoke && inputs.tool_smoke) || (env.PULLFROG_CANARY == 'true' && (inputs.smoke || inputs.tool_smoke)) }}
+          RUN_TASK_PROMPT: ${{ !inputs.tool_smoke && env.PULLFROG_CANARY != 'true' }}
+        run: |
+          if [[ $CONFLICT == true ]]; then
+            echo 'Choose one mode: focused review, plain-answer smoke, or structured tool smoke.' >&2
+            exit 1
+          fi
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1
+          if [[ $RUN_TASK_PROMPT == true ]]; then
+            node scripts/pullfrog/task-prompt.mts
+          fi
+          node scripts/pullfrog/context.mts >> "$GITHUB_ENV"
+      - if: inputs.review != ''
+        uses: ./.github/actions/setup-project
+        with:
+          mode: full
+          pnpm: 'false'
+      - if: inputs.review == ''
+        uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Prepare focused review context
+        if: inputs.review != '' && (env.REVIEW_DIAGNOSTICS == 'true' || inputs.smoke || inputs.tool_smoke || env.PULLFROG_CANARY == 'true')
+        env:
+          AIAH_CONTEXT: ${{ vars.AIAH_CONTEXT }}
+          CONFLICT: ${{ inputs.smoke || inputs.tool_smoke || env.PULLFROG_CANARY == 'true' }}
+        run: |
+          if [[ $CONFLICT == true ]]; then
+            echo 'Choose one mode: focused review, plain-answer smoke, or structured tool smoke.' >&2
+            exit 1
+          fi
+          node scripts/pullfrog/context.mts --focused >> "$GITHUB_ENV"
+      - name: Pin focused review commits
+        if: inputs.review != ''
+        id: review-refs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_TARGET: ${{ inputs.review }}
+        run: node scripts/pullfrog/review-workflow.mts --resolve
+      - name: Verify focused review assertions
+        if: steps.review-refs.outcome == 'success' && inputs.contract == ''
+        env:
+          REVIEW_BASE_SHA: ${{ steps.review-refs.outputs.base }}
+          REVIEW_HEAD_SHA: ${{ steps.review-refs.outputs.head }}
+          REVIEW_PATH: ${{ inputs.path }}
+        run: node scripts/pullfrog/review-workflow.mts
+      - name: Run advisory native regression check
+        if: ${{ !cancelled() && inputs.native_shadow && steps.review-refs.outcome == 'success' && vars.AIAH_NATIVE_PROBE != '' && vars.AIAH_NATIVE_IMAGE != '' }}
+        env:
+          REVIEW_BASE_SHA: ${{ steps.review-refs.outputs.base }}
+          REVIEW_HEAD_SHA: ${{ steps.review-refs.outputs.head }}
+          REVIEW_NATIVE_IMAGE: ${{ vars.AIAH_NATIVE_IMAGE }}
+          REVIEW_NATIVE_PROBE: ${{ vars.AIAH_NATIVE_PROBE }}
+        run: node scripts/pullfrog/review-workflow.mts --native-shadow
+      - id: gemma
+        if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
+        uses: ./.github/actions/prepare-gemma
+        env:
+          AIAH_RESTORE_RUNTIME_DEPS: ${{ inputs.review == '' }}
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+          warmup: 'false'
+          context: ${{ env.AIAH_CONTEXT }}
+          runtime: ${{ (inputs.runtime && inputs.runtime != 'auto' && inputs.runtime) || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal') }}
+      - name: Start Aiah and verify its model
+        if: inputs.review == ''
+        env:
+          AIAH_LLAMA_NATIVE_TOOLS: ${{ !inputs.smoke }}
+          AIAH_TOOL_TRACE: ${{ env.PULLFROG_CANARY }}
+          AIAH_SMOKE_EXPECTED: ${{ inputs.smoke && 'Aiah is serving Pullfrog.' || '' }}
+          ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: |
+          export AIAH_LLAMA_URL="${ENDPOINT%/v1}"
+          node src/cli.mts serve --backend llama-server --port 8402 >"$RUNNER_TEMP/aiah-serve.log" 2>&1 &
+          echo "$!" > "$RUNNER_TEMP/aiah-serve.pid"
+          for ((i=0; i<300; i++)); do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8402/ready >/dev/null 2>&1; then break; fi
+            sleep 0.05
+          done
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8402/ready
+          curl --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:8402/v1/models | jq -e '.data | any(.id == "llama-server")'
+      - name: Run focused review diagnostics
+        if: ${{ !cancelled() && steps.review-refs.outcome == 'success' && env.REVIEW_DIAGNOSTICS == 'true' }}
+        env:
+          AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outcome == 'success' && steps.gemma.outputs.endpoint || '' }}
+          REVIEW_BASE_SHA: ${{ steps.review-refs.outputs.base }}
+          REVIEW_CONTRACT: ${{ inputs.contract }}
+          REVIEW_DIAGNOSTICS_ONLY: 'true'
+          REVIEW_HEAD_SHA: ${{ steps.review-refs.outputs.head }}
+          REVIEW_PATH: ${{ inputs.path }}
+        run: node scripts/pullfrog/review-workflow.mts
+      - name: Prepare a randomized tool smoke fixture
+        if: inputs.review == '' && inputs.tool_smoke && env.PULLFROG_CANARY != 'true'
+        run: |
+          node scripts/pullfrog/smoke/fixture.mts
+          cat <<'EOF' > "$RUNNER_TEMP/aiah-pullfrog-task.txt"
+          Task mode. This is a tiny file lookup. Read .pullfrog-smoke/fixture.json with the read tool. In pullfrog_set_output, copy the UUID from the file's answer property into answer, and copy the source property into source. The answer contains only the UUID. Use the actual tools.
+          EOF
+          cat <<'EOF' >> "$GITHUB_ENV"
+          PULLFROG_OUTPUT_SCHEMA={"type":"object","properties":{"answer":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$","description":"The UUID from the file's answer property, as a single string"},"source":{"type":"string","const":".pullfrog-smoke/fixture.json"}},"required":["answer","source"],"additionalProperties":false}
+          EOF
+      - name: Prepare ordered-read canary files
+        if: inputs.review == '' && env.PULLFROG_CANARY == 'true'
+        run: |
+          node scripts/pullfrog/smoke/canary-fixture.mts
+          cat <<'EOF' > "$RUNNER_TEMP/aiah-pullfrog-task.txt"
+          Task mode. Execute one tool call at a time and wait for its result.
+          1. Use read on .pullfrog-smoke/canary-index.json.
+          2. Use read on the exact index.missing path. A file error is expected.
+          3. After the error, use read on the exact index.fallback path.
+          4. Call pullfrog_set_output once. Copy secret from the text returned
+             by the third read and source from the index's source property.
+          The filename UUID identifies the path. Only the file contents give
+          the secret. Keep the response to tool calls until all reads finish.
+          EOF
+          cat <<'EOF' >> "$GITHUB_ENV"
+          PULLFROG_OUTPUT_SCHEMA={"type":"object","properties":{"secret":{"type":"string","pattern":"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},"source":{"type":"string","pattern":"^\\.pullfrog-smoke/fallback-[0-9a-f-]{36}\\.txt$"}},"required":["secret","source"],"additionalProperties":false}
+          EOF
+      - name: Run Pullfrog against Aiah
+        id: pullfrog
+        if: inputs.review == ''
+        uses: ./.github/actions/pullfrog
+        with:
+          endpoint: http://127.0.0.1:8402/v1
+          # prompt_file stays plain text even when the user prompt contains JSON.
+          prompt_file: ${{ runner.temp }}/aiah-pullfrog-task.txt
+          output_schema: ${{ env.PULLFROG_OUTPUT_SCHEMA }}
+          timeout: 12m
+      - name: Verify Pullfrog reached Aiah
+        if: always() && inputs.review == ''
+        run: |
+          grep -E '^  -> (finish_reason|first_output_ms|stream_duration_ms)=' "$RUNNER_TEMP/aiah-serve.log" || true
+          node scripts/pullfrog/check/finish-reason.mts \
+            ${{ (inputs.tool_smoke || env.PULLFROG_CANARY == 'true') && '--expect-task-tools' || '' }} \
+            ${{ inputs.smoke && '--expect-answer' || '' }}
+      - name: Verify the Pullfrog tool smoke result
+        if: inputs.review == '' && inputs.tool_smoke && env.PULLFROG_CANARY != 'true'
+        env:
+          PULLFROG_RESULT: ${{ steps.pullfrog.outputs.result }}
+        run: node scripts/pullfrog/check/task-result.mts
+      - name: Verify ordered-read canary trace and latency
+        if: always() && inputs.review == '' && env.PULLFROG_CANARY == 'true'
+        run: node scripts/pullfrog/check/canary/latency.mts
+      - name: Verify ordered-read canary output
+        if: inputs.review == '' && env.PULLFROG_CANARY == 'true'
+        env:
+          PULLFROG_RESULT: ${{ steps.pullfrog.outputs.result }}
+        run: node scripts/pullfrog/check/canary/result.mts
+      - name: Verify synthetic review canary
+        if: ${{ !cancelled() && inputs.review == '' && env.PULLFROG_CANARY == 'true' && steps.gemma.outcome == 'success' }}
+        env:
+          AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outputs.endpoint }}
+          AIAH_CONTEXT: ${{ env.AIAH_CONTEXT }}
+        run: node scripts/pullfrog/smoke/review-canary.mts
+      - name: Stop Aiah
+        if: always() && inputs.review == ''
+        run: |
+          if [[ -f "$RUNNER_TEMP/aiah-serve.pid" ]]; then
+            kill "$(cat "$RUNNER_TEMP/aiah-serve.pid")" || true
+          fi

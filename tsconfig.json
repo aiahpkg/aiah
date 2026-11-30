@@ -1,0 +1,21 @@
+{
+  "extends": "./.config/tsconfig.base.json",
+  "compilerOptions": {
+    "allowSyntheticDefaultImports": true,
+    "declaration": true,
+    "declarationMap": false,
+    "module": "esnext",
+    "rewriteRelativeImportExtensions": true,
+    "moduleResolution": "bundler",
+    "noEmit": false,
+    "noEmitOnError": false,
+    "outDir": "./dist",
+    "rootDir": "./src",
+    "skipLibCheck": true,
+    "sourceMap": false,
+    "types": ["node"],
+    "verbatimModuleSyntax": false
+  },
+  "include": ["src/**/*.mts"],
+  "exclude": [".cache", "coverage", "dist", "node_modules", "test"]
+}

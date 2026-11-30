@@ -1,0 +1,35 @@
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index ebafc03..08b55fe 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "arch-fallback.h"
+ 
++#include <charconv>
+ #include <cmath>
+ #include <cstring>
+ #include <cassert>
+@@ -4947,9 +4948,19 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+         // 4x chunks per thread (tvbox: GGML_CHUNK_MULT=n sets n chunks per thread; smaller chunks shrink the tail
+         // a slow / preempted thread leaves at the end of every matmul)
+         const int64_t nr0 = ggml_nrows(op->src[0]);
+-        static const int chunk_mult = getenv("GGML_CHUNK_MULT") ? atoi(getenv("GGML_CHUNK_MULT")) : 4;
+-
+-        int     nth_scaled  = nth * chunk_mult;
++        static const int chunk_mult = [] {
++            const char * value = getenv("GGML_CHUNK_MULT");
++            if (!value) { return 4; }
++            const char * end = value + strlen(value);
++            int result = 0;
++            auto parsed = std::from_chars(value, end, result);
++            if (parsed.ec != std::errc{} || parsed.ptr != end || result <= 0) {
++                GGML_LOG_WARN("invalid GGML_CHUNK_MULT; using 4\n");
++                return 4;
++            }
++            return result;
++        }();
++        const int64_t nth_scaled = (int64_t) nth * chunk_mult;
+         int64_t chunk_size0 = (nr0 + nth_scaled - 1) / nth_scaled;
+         int64_t nchunk0     = (nr0 + chunk_size0 - 1) / chunk_size0;
+ 

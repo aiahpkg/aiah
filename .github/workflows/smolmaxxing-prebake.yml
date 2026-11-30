@@ -1,0 +1,281 @@
+name: Smolmaxxing runtime prebake
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      # Inputs that change the published binary, image, or baked model bytes.
+      - 'LICENSE'
+      - 'upstream/smolmaxxing'
+      - 'patches/smolmaxxing/**'
+      - '!patches/smolmaxxing/**/*.md'
+      - 'scripts/prebake/runtime.Dockerfile'
+      - 'scripts/smolmaxxing/runtime.pin'
+      - 'scripts/smolmaxxing/gemma.pin'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smolmaxxing-runtime-prebake
+  cancel-in-progress: false
+
+jobs:
+  check-prebake-inputs:
+    name: Check whether prebake inputs changed
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      prebake: ${{ steps.inputs.outputs.prebake }}
+      runtime-key: ${{ steps.inputs.outputs.runtime-key }}
+      runtime: ${{ steps.reuse.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Compare the exact push tips
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREBAKE_BEFORE: ${{ github.event.before }}
+        run: node scripts/prebake/check/inputs.mts
+
+      - name: Verify the pinned runtime for a Gemma-only update
+        if: steps.inputs.outputs.gemma-only == 'true'
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_KEY: ${{ steps.inputs.outputs.runtime-key }}
+        run: node scripts/prebake/check/runtime-image.mts
+
+  prebake-aiah-llama:
+    needs: check-prebake-inputs
+    if: needs.check-prebake-inputs.outputs.prebake == 'true' && needs.check-prebake-inputs.outputs.runtime == ''
+    runs-on: ${{ vars.AIAH_RUNTIME_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      AIAH_TEST_BOTH_CACHE_MODES: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Reclaim disposable runner space
+        if: runner.environment == 'github-hosted' || vars.AIAH_PREBAKE_EPHEMERAL == 'true'
+        run: scripts/prebake/reclaim-linux.sh --disposable-runner
+      - name: Verify combined patch against its pinned inputs
+        run: scripts/smolmaxxing/runtime.sh check
+      - name: Compute runtime build key
+        id: build
+        env:
+          INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/smolmaxxing/runtime.pin', 'scripts/smolmaxxing/runtime.sh', 'scripts/smolmaxxing/extract-includes.py', 'scripts/prebake/smolmaxxing.sh') }}
+        run: |
+          # A runner without a versioned image gets a run-specific key.
+          image=${ImageVersion:-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
+          key=$(printf '%s\n' "$INPUTS" "$(git rev-parse :upstream/smolmaxxing)" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "$image" | sha256sum)
+          echo "key=${key%% *}" >> "$GITHUB_OUTPUT"
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Restore prior recovery package
+        id: recovery
+        env:
+          CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}-recovery-probe-${{ github.run_id }}-${{ github.run_attempt }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-runtime-v2-${{ steps.build.outputs.key }}-recovery-" --path prebake
+      - name: Verify prior recovery package
+        id: recovery-check
+        env:
+          MATCHED_KEY: ${{ steps.recovery.outputs.cache-matched-key }}
+        run: |
+          if [[ -n $MATCHED_KEY ]] && (cd prebake && test -x llama-server && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+            echo "key=$MATCHED_KEY" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf -- prebake
+            echo 'usable=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore canonical runtime package
+        if: steps.recovery-check.outputs.usable != 'true'
+        id: runtime
+        env:
+          CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path prebake
+      - name: Verify restored runtime before reuse
+        id: runtime-check
+        if: steps.recovery-check.outputs.usable != 'true'
+        env:
+          CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
+          CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}
+        run: |
+          if [[ $CACHE_HIT == true ]] && (cd prebake && test -x llama-server && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          elif [[ $CACHE_HIT != true ]]; then
+            rm -rf -- prebake
+            echo 'usable=false' >> "$GITHUB_OUTPUT"
+            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf -- prebake
+            echo 'usable=false' >> "$GITHUB_OUTPUT"
+            echo "key=${CACHE_KEY}-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and verify the complete Aiah runtime
+        if: steps.recovery-check.outputs.usable != 'true' && steps.runtime-check.outputs.usable != 'true'
+        run: scripts/prebake/smolmaxxing.sh prebake
+      - name: Verify package and identify the Gemma validation
+        id: validation
+        env:
+          INPUTS: ${{ hashFiles('scripts/smolmaxxing/gemma.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.py') }}
+          BUILD_KEY: ${{ steps.build.outputs.key }}
+        run: |
+          (cd prebake && sha256sum -c SHA256SUMS)
+          key=$(printf '%s\n' "$BUILD_KEY" "$(sha256sum < prebake/llama-server)" "$INPUTS" "$AIAH_TEST_BOTH_CACHE_MODES" | sha256sum)
+          echo "key=${key%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore prior validation recovery
+        id: verified-recovery
+        env:
+          CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}-recovery-probe-${{ github.run_id }}-${{ github.run_attempt }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-verified-v2-${{ steps.validation.outputs.key }}-recovery-" --path verified-prebake
+      - name: Verify prior validation recovery
+        id: verified-recovery-check
+        env:
+          MATCHED_KEY: ${{ steps.verified-recovery.outputs.cache-matched-key }}
+          VERIFIED_KEY: ${{ steps.validation.outputs.key }}
+        run: |
+          if [[ -n $MATCHED_KEY ]] && [[ -f verified-prebake ]] && [[ $(cat verified-prebake) == "$VERIFIED_KEY" ]]; then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+            echo "key=$MATCHED_KEY" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf -- verified-prebake
+            echo 'usable=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore successful validation
+        if: steps.verified-recovery-check.outputs.usable != 'true'
+        id: verified
+        env:
+          CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}
+        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path verified-prebake
+      - name: Verify cached validation record
+        id: verified-check
+        if: steps.verified-recovery-check.outputs.usable != 'true'
+        env:
+          CACHE_HIT: ${{ steps.verified.outputs.cache-hit }}
+          VERIFIED_KEY: ${{ steps.validation.outputs.key }}
+          CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}
+        run: |
+          if [[ $CACHE_HIT == true ]] && [[ -f verified-prebake ]] && [[ $(cat verified-prebake) == "$VERIFIED_KEY" ]]; then
+            echo 'usable=true' >> "$GITHUB_OUTPUT"
+            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+          else
+            rm -rf -- verified-prebake
+            echo 'usable=false' >> "$GITHUB_OUTPUT"
+            if [[ $CACHE_HIT == true ]]; then
+              echo "key=${CACHE_KEY}-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+            else
+              echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+      - name: Validate cached runtime against the pinned model
+        if: (steps.recovery-check.outputs.usable == 'true' || steps.runtime-check.outputs.usable == 'true') && steps.verified-recovery-check.outputs.usable != 'true' && steps.verified-check.outputs.usable != 'true'
+        run: test/scripts/smolmaxxing-conformance.sh prebake/llama-server
+      - name: Record verified inputs
+        env:
+          VERIFIED_KEY: ${{ steps.validation.outputs.key }}
+          BUILD_KEY: ${{ steps.build.outputs.key }}
+        run: |
+          printf '%s\n' "$VERIFIED_KEY" > verified-prebake
+          cp scripts/smolmaxxing/gemma.pin prebake/
+          printf 'build=%s\nverified=%s\n' "$BUILD_KEY" "$VERIFIED_KEY" > prebake/keys
+      - name: Save runtime package
+        if: steps.recovery-check.outputs.usable != 'true' && steps.runtime-check.outputs.usable != 'true'
+        env:
+          CACHE_KEY: ${{ steps.runtime-check.outputs.key }}
+        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path prebake
+      - name: Save successful validation
+        if: steps.verified-recovery-check.outputs.usable != 'true' && steps.verified-check.outputs.usable != 'true'
+        env:
+          CACHE_KEY: ${{ steps.verified-check.outputs.key }}
+        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path verified-prebake
+      - name: Upload the short-lived runtime handoff
+        run: node .vowen/scripts/artifact/upload.mts --name llama-server-smolmaxxing-linux-x64 --path prebake --retention-days 3
+
+  publish-aiah-llama:
+    needs: [check-prebake-inputs, prebake-aiah-llama]
+    if: ${{ !cancelled() && needs.check-prebake-inputs.result == 'success' && needs.check-prebake-inputs.outputs.prebake == 'true' && (needs.check-prebake-inputs.outputs.runtime != '' || needs.prebake-aiah-llama.result == 'success') }}
+    env:
+      REUSED_RUNTIME: ${{ needs.check-prebake-inputs.outputs.runtime }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    outputs:
+      runtime: ${{ steps.publish.outputs.runtime }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: ./.github/actions/vowen/download-artifact
+        if: env.REUSED_RUNTIME == ''
+        with:
+          name: llama-server-smolmaxxing-linux-x64
+          path: prebake
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_KEY: ${{ needs.check-prebake-inputs.outputs.runtime-key }}
+        run: |
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
+          runtime="$REUSED_RUNTIME"
+          if [[ -z $runtime ]]; then
+            (cd prebake && sha256sum -c SHA256SUMS)
+            chmod +x prebake/llama-server
+            tag="$image:$GITHUB_SHA"
+            docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --target runtime --label "io.aiah.runtime-inputs-sha256=$RUNTIME_KEY" -f scripts/prebake/runtime.Dockerfile -t "$tag" prebake
+            docker run --rm "$tag" --version
+            docker push "$tag"
+            runtime=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")
+          fi
+          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
+          echo "$runtime" >> "$GITHUB_STEP_SUMMARY"
+
+  smoke-image:
+    needs: [check-prebake-inputs, publish-aiah-llama]
+    if: ${{ !cancelled() && needs.publish-aiah-llama.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - id: prepare
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ needs.publish-aiah-llama.outputs.runtime }}
+          token: ${{ github.token }}
+      - name: Verify consecutive requests in each required cache mode
+        env:
+          BOTH_MODES: ${{ needs.check-prebake-inputs.outputs.runtime != '' }}
+          IMAGE: ${{ needs.publish-aiah-llama.outputs.runtime }}
+          MODEL: ${{ steps.prepare.outputs.model }}
+        run: bash test/scripts/gemma-image-conformance.sh "$IMAGE" "$MODEL" "$BOTH_MODES"
+
+  tag-verified-images:
+    needs: [check-prebake-inputs, publish-aiah-llama, smoke-image]
+    if: ${{ !cancelled() && needs.check-prebake-inputs.result == 'success' && needs.publish-aiah-llama.result == 'success' && needs.smoke-image.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Update the default tag after smoke tests pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_IMAGE: ${{ needs.publish-aiah-llama.outputs.runtime }}
+          REUSED_RUNTIME: ${{ needs.check-prebake-inputs.outputs.runtime }}
+        run: |
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
+          if [[ -z $REUSED_RUNTIME ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$RUNTIME_IMAGE"
+          fi

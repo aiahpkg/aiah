@@ -1,0 +1,87 @@
+// Exercise the Pullfrog review client and Aiah's native streaming backend
+// against a running loopback metal adapter.
+import assert from 'node:assert/strict'
+
+import { createLlamaServerBackend } from '../../../../src/backends/llama-server.mts'
+import {
+  askReviewer,
+  reviewMessages,
+  reviewResponseFormat,
+  type ReviewUnit,
+} from '../../../pullfrog/review.mts'
+import {
+  countPromptTokens,
+  reviewEndpoint,
+} from '../../../pullfrog/review/tokenizer.mts'
+
+const [base] = process.argv.slice(2)
+if (!base || process.argv.length !== 3) {
+  throw new Error('check-review.mts http://127.0.0.1:PORT/v1')
+}
+
+const deadline = AbortSignal.timeout(4 * 60 * 1000)
+const contract =
+  'For every finite, non-negative attempt value, retryDelay must return at most 1000 milliseconds.'
+const unit: ReviewUnit = {
+  path: 'src/retry.mts',
+  line: 2,
+  side: 'head',
+  patch: [
+    'diff --git a/src/retry.mts b/src/retry.mts',
+    '--- a/src/retry.mts',
+    '+++ b/src/retry.mts',
+    '@@ -1,4 +1,4 @@',
+    ' export function retryDelay(attempt: number): number {',
+    '-  // Delay is capped at one second.',
+    '+  // Delay is capped at 1000 milliseconds.',
+    '   return Math.min(Math.max(attempt, 0) * 100, 1000)',
+    ' }',
+  ].join('\n'),
+}
+const messages = reviewMessages(unit, contract)
+
+const promptTokens = await countPromptTokens(
+  base,
+  messages,
+  deadline,
+  reviewResponseFormat(contract),
+)
+assert.ok(promptTokens > 128, 'Review must exercise the expanded guest context')
+
+const review = await askReviewer(
+  unit,
+  contract,
+  reviewEndpoint(base, '/v1/chat/completions'),
+  deadline,
+)
+const verdict = JSON.parse(review)
+assert.deepEqual(verdict, { verdict: 'no finding' })
+
+const endpoint = new URL(base)
+const backend = createLlamaServerBackend({
+  env: {},
+  requestTimeoutMs: 4 * 60 * 1000,
+  url: endpoint.origin,
+})
+const languageModel = await backend.languageModel()
+const session = await languageModel.create({ temperature: 0, topK: 1 })
+let generated = ''
+try {
+  for await (const chunk of session.promptStreaming(
+    [{ role: 'user', content: 'Reply with only the word OK.' }],
+    { abortSignal: deadline },
+  )) {
+    generated += chunk
+  }
+} finally {
+  session.destroy()
+}
+assert.equal(generated.trim(), 'OK')
+
+console.log(
+  JSON.stringify({
+    promptTokens,
+    reviewVerdict: verdict.verdict,
+    nativeStreaming: generated.trim(),
+  }),
+)

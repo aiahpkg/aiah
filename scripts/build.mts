@@ -1,0 +1,109 @@
+/**
+ * @file Build runner. Bundles the browser and Node entries with rolldown and
+ *   emits TypeScript declarations with tsc.
+ */
+
+import { chmod, copyFile, cp, readFile, writeFile } from 'node:fs/promises'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
+import { getDefaultLogger } from '@socketsecurity/lib-stable/logger/default'
+import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+
+import { isMainModule, runMain } from './_shared/cli.mts'
+import { REPO_ROOT } from './paths/root.mts'
+
+const logger = getDefaultLogger()
+const distPath = path.join(REPO_ROOT, 'dist')
+const browserDistPath = path.join(REPO_ROOT, 'packages', 'browser', 'dist')
+const nodeDistPath = path.join(REPO_ROOT, 'packages', 'node', 'dist')
+
+async function run(command: string, args: string[]): Promise<number> {
+  try {
+    await spawn(command, args, { cwd: REPO_ROOT, stdio: 'inherit' })
+    return 0
+  } catch {
+    return 1
+  }
+}
+
+async function copyDeclarations(
+  targetDistPath: string,
+  entryDeclaration: string,
+): Promise<void> {
+  const rootIndexDecl = path.join(distPath, 'index.d.mts')
+  const rootEntryDecl = path.join(distPath, entryDeclaration)
+  const chunkDir = path.join(distPath, 'chunk')
+  await cp(distPath, targetDistPath, {
+    recursive: true,
+    filter: source =>
+      !source.endsWith('.js') &&
+      source !== chunkDir &&
+      source !== rootIndexDecl &&
+      source !== rootEntryDecl,
+  })
+  await copyFile(rootEntryDecl, path.join(targetDistPath, 'index.d.mts'))
+}
+
+async function main(): Promise<void> {
+  await Promise.all([
+    safeDelete(distPath),
+    safeDelete(browserDistPath),
+    safeDelete(nodeDistPath),
+  ])
+
+  let exitCode = await run(process.execPath, [
+    fileURLToPath(
+      new URL('./bin/cli.mjs', import.meta.resolve('rolldown/package.json')),
+    ),
+    '--config',
+    '.config/repo/rolldown.config.mts',
+  ])
+  if (exitCode !== 0) {
+    logger.error('Source bundle failed')
+    process.exitCode = exitCode
+    return
+  }
+
+  exitCode = await run(process.execPath, [
+    fileURLToPath(
+      new URL('./bin/tsc', import.meta.resolve('typescript/package.json')),
+    ),
+    '--project',
+    'tsconfig.dts.json',
+  ])
+  if (exitCode !== 0) {
+    logger.error('Type declarations failed')
+    process.exitCode = exitCode
+    return
+  }
+  await copyDeclarations(browserDistPath, 'browser.d.mts')
+  await copyFile(
+    path.join(distPath, 'index.d.mts'),
+    path.join(browserDistPath, 'core-entry.d.mts'),
+  )
+  const browserIndexDts = await readFile(
+    path.join(browserDistPath, 'index.d.mts'),
+    'utf8',
+  )
+  await writeFile(
+    path.join(browserDistPath, 'index.d.mts'),
+    browserIndexDts.replaceAll("'./index.mts'", "'./core-entry.mts'"),
+  )
+  await copyDeclarations(nodeDistPath, 'node.d.mts')
+  await Promise.all([
+    chmod(path.join(distPath, 'cli.js'), 0o755),
+    chmod(path.join(nodeDistPath, 'cli.js'), 0o755),
+  ])
+}
+
+const SCRIPT_META = {
+  describe: 'Build the runtime bundles and their declaration dependencies.',
+  help: 'Usage: pnpm run build',
+  json: 'result',
+} as const
+
+if (isMainModule(import.meta.url)) {
+  runMain(main, SCRIPT_META)
+}

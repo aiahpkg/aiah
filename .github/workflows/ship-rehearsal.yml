@@ -1,0 +1,27 @@
+name: Aiah ship rehearsal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  rehearse:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Check whether the repository is ready for a controlled ship test
+        env:
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN || github.token }}
+        run: node scripts/ship/rehearse.mts

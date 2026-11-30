@@ -1,0 +1,124 @@
+name: Publish to npm
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package(s) to publish in dependency order
+        type: choice
+        default: all
+        options:
+          - all
+          - '@aiah/core'
+          - '@aiah/node'
+          - '@aiah/browser'
+      dry_run:
+        description: Stage and validate without publishing to npm
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  stage:
+    name: Stage & verify packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Run Vowen checks
+        run: pnpm run check
+
+      - name: Check packed packages
+        run: pnpm run check:package
+
+      - name: Check publish configuration
+        run: pnpm run check:publish
+
+  publish-core:
+    name: Publish @aiah/core
+    needs: stage
+    if: inputs.package == 'all' || inputs.package == '@aiah/core'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: publish-npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-project
+
+      - name: Build packages
+        run: pnpm run build
+
+      - name: Publish @aiah/core
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          version=${version%%+*}
+          if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
+          flags=(--access public --provenance --tag "$tag")
+          if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
+          npm publish "${flags[@]}"
+
+  publish-variants:
+    name: Publish ${{ matrix.pkg }}
+    needs: [stage, publish-core]
+    if: always() && needs.stage.result == 'success' && (needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped') && (inputs.package == 'all' || inputs.package == '@aiah/node' || inputs.package == '@aiah/browser')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: publish-npm
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: '@aiah/node'
+            dir: packages/node
+          - pkg: '@aiah/browser'
+            dir: packages/browser
+    steps:
+      - name: Check out repository
+        if: inputs.package == 'all' || inputs.package == matrix.pkg
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-project
+        if: inputs.package == 'all' || inputs.package == matrix.pkg
+
+      - name: Build packages
+        if: inputs.package == 'all' || inputs.package == matrix.pkg
+        run: pnpm run build
+
+      - name: Publish ${{ matrix.pkg }}
+        if: inputs.package == 'all' || inputs.package == matrix.pkg
+        working-directory: ${{ matrix.dir }}
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          version=${version%%+*}
+          if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
+          flags=(--access public --provenance --tag "$tag")
+          if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
+          npm publish "${flags[@]}"

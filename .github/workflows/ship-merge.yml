@@ -1,0 +1,64 @@
+name: Aiah guarded native auto-merge
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Same-repository open pull request number
+        required: true
+        type: string
+      head:
+        description: Exact current pull request head commit SHA
+        required: true
+        type: string
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+concurrency:
+  group: aiah-ship-merge-${{ inputs.pr }}
+  cancel-in-progress: false
+jobs:
+  request:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: aiah-ship-writes
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-project
+      - name: Preflight exact PR and branch safeguards
+        id: preflight
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          SHIP_PR: ${{ inputs.pr }}
+          SHIP_HEAD: ${{ inputs.head }}
+        run: node scripts/ship/merge.mts preflight
+      - name: Mint repository-scoped PR App token
+        if: steps.preflight.outputs.already-enabled != 'true'
+        id: app-token
+        uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
+        with:
+          app-id: ${{ vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Recheck evidence and request native auto-merge
+        if: steps.preflight.outputs.already-enabled != 'true'
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
+          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          SHIP_PR: ${{ inputs.pr }}
+          SHIP_HEAD: ${{ inputs.head }}
+        run: node scripts/ship/merge.mts enable

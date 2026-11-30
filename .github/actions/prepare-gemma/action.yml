@@ -1,0 +1,33 @@
+name: Prepare Aiah Gemma runtime
+description: Pull a pinned server image while restoring the verified Gemma model.
+inputs:
+  image:
+    description: Override the GHCR image reference in images.pin
+    required: false
+  token:
+    description: Optional GHCR read token for a private image
+    required: false
+  cache:
+    description: Restore and save the model with the Actions cache service
+    default: 'false'
+  context:
+    description: Context window in tokens for the job-scoped server (defaults to 4096)
+  warmup:
+    description: Run llama-server's synthetic inference pass before serving
+    default: 'true'
+  serve:
+    description: Start a job-scoped server shared by subsequent steps
+    default: 'false'
+  runtime:
+    description: Local inference runtime for the job-scoped endpoint
+    default: 'llama-server'
+outputs:
+  endpoint:
+    description: Local OpenAI-compatible base URL when serve is enabled
+  model:
+    description: Absolute path to the verified GGUF on the runner
+runs:
+  using: node24
+  main: index.cjs
+  post: post.cjs
+  post-if: always()
