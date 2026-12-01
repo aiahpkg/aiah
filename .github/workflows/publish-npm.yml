@@ -74,9 +74,9 @@ jobs:
           version=$(node -p "require('./package.json').version")
           version=${version%%+*}
           if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
-          flags=(--access public --provenance --tag "$tag")
+          flags=(--access public --provenance --no-git-checks --tag "$tag")
           if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
-          npm publish "${flags[@]}"
+          pnpm stage publish "${flags[@]}"
 
   publish-variants:
     name: Publish ${{ matrix.pkg }}
@@ -119,6 +119,6 @@ jobs:
           version=$(node -p "require('./package.json').version")
           version=${version%%+*}
           if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
-          flags=(--access public --provenance --tag "$tag")
+          flags=(--access public --provenance --no-git-checks --tag "$tag")
           if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
-          npm publish "${flags[@]}"
+          pnpm stage publish "${flags[@]}"
