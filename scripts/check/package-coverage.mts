@@ -238,9 +238,10 @@ export async function runPackageCoverage(
   }
 }
 
-async function main(): Promise<void> {
+export async function runSelectedPackages(
+  options: { readonly writeBadge?: boolean | undefined } = {},
+): Promise<void> {
   const args = process.argv.slice(2)
-  const writeBadge = args.includes('--write-badge')
   const pkgArg = args.find(arg => arg.startsWith('--package='))
   const keys: PackageKey[] =
     pkgArg === undefined
@@ -252,14 +253,18 @@ async function main(): Promise<void> {
         `Unknown package "${String(key)}"; expected core, node, or browser.`,
       )
     }
-    await runPackageCoverage(key, { writeBadge })
+    await runPackageCoverage(key, { writeBadge: options.writeBadge })
   }
+}
+
+async function main(): Promise<void> {
+  await runSelectedPackages()
 }
 
 const SCRIPT_META = {
   describe:
-    'Verify >= 99% V8 coverage (lines, statements, branches, functions) per package and optionally update SVG badges.',
-  help: 'Usage: node scripts/check/package-coverage.mts [--package=core|node|browser] [--write-badge]',
+    'Verify >= 99% V8 coverage (lines, statements, branches, functions) per package.',
+  help: 'Usage: node scripts/check/package-coverage.mts [--package=core|node|browser]',
   json: 'result',
 } as const
 
