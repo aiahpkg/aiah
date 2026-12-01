@@ -43,7 +43,7 @@
       "spec_version": "b10488",
       "spec_path": "tools/server/tests",
       "conformance_test": "test/integration/llama-cpp-server-conformance.test.mts",
-      "notes": "The shim answers the same routes llama-server answers, so llama-server's own pytest suite is the spec. Drift here means an upstream test changed: re-run `pnpm run test:conformance` and either implement the new behavior or move the case into .config/repo/llama-cpp-server.allowlist with a reason. The runner already fails on an allowlisted case that starts passing and on an allowlist id the run never reports, so the two directions of drift are both covered."
+      "notes": "The shim answers the same routes llama-server answers, so llama-server's own pytest suite is the spec. Drift here means an upstream test changed: re-run `pnpm run test:conformance` and either implement the new behavior or move the case into .config/llama-cpp-server.allowlist with a reason. The runner already fails on an allowlisted case that starts passing and on an allowlist id the run never reports, so the two directions of drift are both covered."
     }
   ]
 }

@@ -38,7 +38,7 @@ On a **disposable Linux worker**, optionally run `scripts/prebake/reclaim-linux.
 
 ## Review an upstream update
 
-An ordinary checkout leaves `upstream/smolmaxxing` uninitialized. The helper initializes a shallow, blob-filtered checkout of `patches/` when needed. Git cone mode also includes root files. The sparse version-pin row is `smolmaxxing-runtime-pin` in [the lockstep manifest](../.config/repo/lockstep.json).
+An ordinary checkout leaves `upstream/smolmaxxing` uninitialized. The helper initializes a shallow, blob-filtered checkout of `patches/` when needed. Git cone mode also includes root files. The sparse version-pin row is `smolmaxxing-runtime-pin` in [the lockstep manifest](../.config/lockstep.json).
 
 ```sh
 scripts/smolmaxxing/runtime.sh status

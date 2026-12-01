@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm'
 
 import { describe, expect, it } from 'vitest'
 
-import { inlineAcornWasm } from '../../../.config/repo/rolldown-plugin/acorn.mts'
+import { inlineAcornWasm } from '../../../.config/rolldown-plugin/acorn.mts'
 
 describe('browser acorn WASM loader', () => {
   it('executes the installed parser without Node filesystem or module globals', () => {

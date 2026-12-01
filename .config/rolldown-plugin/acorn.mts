@@ -4,7 +4,7 @@ import path from 'node:path'
 
 import type { Plugin } from 'rolldown'
 
-import { parse } from '../../../src/external/acorn.js'
+import { parse } from '../../src/external/acorn.js'
 
 export interface LoaderDeclaration {
   type: string

@@ -11,7 +11,7 @@ import {
 const mocks = vi.hoisted(() => ({ rolldown: vi.fn() }))
 
 vi.mock(import('rolldown'), () => ({ rolldown: mocks.rolldown }))
-vi.mock(import('../../../.config/repo/rolldown.config.mts'), () => ({
+vi.mock(import('../../../.config/rolldown.config.mts'), () => ({
   default: [{ input: 'src/index.mts', output: { dir: 'dist' } }],
 }))
 

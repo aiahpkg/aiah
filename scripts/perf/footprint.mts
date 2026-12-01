@@ -8,7 +8,7 @@ import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
 import { rolldown } from 'rolldown'
 import type { OutputOptions } from 'rolldown'
 
-import configs from '../../.config/repo/rolldown.config.mts'
+import configs from '../../.config/rolldown.config.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 import { isMainModule, runMain } from '../_shared/cli.mts'
 import { createFootprintReport, emittedPath } from './footprint/report.mts'

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/aiahpkg/aiah/blob/main/.config/repo/external-tools.schema.json",
+  "$id": "https://github.com/aiahpkg/aiah/blob/main/.config/external-tools.schema.json",
   "title": "Aiah external tool pins",
   "type": "object",
   "required": ["tools"],

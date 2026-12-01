@@ -135,9 +135,9 @@ JSON with the reason for every unavailable engine.
 `aiah lockstep` analyzes one lockstep row with full or sparse materialization.
 It validates cited evidence and proposed patches before returning a result.
 Vowen checks changes with the repository's configured commands.
-See [lockstep assistance](docs/repo/lockstep/practices.md) for preparation, verification, and model evaluation.
+See [lockstep assistance](docs/lockstep/practices.md) for preparation, verification, and model evaluation.
 
-Use the [conversation API](docs/repo/conversation/practices.md) when requests need shared context.
+Use the [conversation API](docs/conversation/practices.md) when requests need shared context.
 It supports transcript restore, streaming, cancellation, and bounded history across native and replay providers.
 
 ### Serve
@@ -200,9 +200,9 @@ pnpm run bench --scenario=lockstep --backend=llama-server --json
 The default simulator checks the evaluation harness. Use an explicit backend to measure a real model.
 The lockstep cases check response contracts. Run `pnpm run test:conformance` to verify upstream behavior.
 
-See the [performance practices](docs/repo/perf/practices.md) for package measurements and local model evaluation.
-The [performance journal](docs/repo/perf/journal.md) records measured results, rejected changes, and model limitations.
-The [automation practices](docs/repo/automation/practices.md) define deterministic setup, validation, and model fallback boundaries.
+See the [performance practices](docs/perf/practices.md) for package measurements and local model evaluation.
+The [performance journal](docs/perf/journal.md) records measured results, rejected changes, and model limitations.
+The [automation practices](docs/automation/practices.md) define deterministic setup, validation, and model fallback boundaries.
 
 ### Documentation
 
