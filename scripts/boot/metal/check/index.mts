@@ -91,6 +91,7 @@ for (const { prompt, count, ignoreEos, long, positions } of [
   const result: number[] = []
   let ready: number | undefined, first: number | undefined
   let onlineCpus: number | undefined
+  let isa: string | undefined
   for await (const line of createInterface({ input: guest.stdout })) {
     if (line.startsWith('Aiah weights ready')) {
       ready = Math.round(performance.now() - start)
@@ -98,6 +99,10 @@ for (const { prompt, count, ignoreEos, long, positions } of [
     const smp = /^SMP workers ready: (\d+)$/.exec(line)
     if (smp) {
       onlineCpus = Number(smp[1])
+    }
+    const isaMatch = /^ISA: (.+)$/.exec(line)
+    if (isaMatch) {
+      isa = isaMatch[1]
     }
     const match = /^token (\d+)$/.exec(line)
     if (match) {
@@ -117,13 +122,14 @@ for (const { prompt, count, ignoreEos, long, positions } of [
   assert.deepEqual(
     result,
     reference.tokens,
-    JSON.stringify({ prompt, guest: result, reference: reference.tokens }),
+    JSON.stringify({ prompt, isa, guest: result, reference: reference.tokens }),
   )
   console.log(
     JSON.stringify({
       prompt: long ? '[long prompt]' : prompt,
       promptTokens: tokens.length,
       ignoreEos: Boolean(ignoreEos),
+      isa,
       tokens: result,
       readyMs: ready,
       firstTokenMs: first,
@@ -149,6 +155,7 @@ const highRamPath = join(cacheDir, 'high-ram.sparse')
 const highRam = await open(highRamPath, 'w', 0o600)
 await highRam.truncate(cacheMapBytes)
 await highRam.close()
+const prefixVcpus = Math.min(availableParallelism(), 4)
 async function runWithPrefixCache(
   tokens: number[],
   reuse: number,
@@ -164,7 +171,7 @@ async function runWithPrefixCache(
       stdio: ['pipe', 'pipe', 'inherit'],
       env: {
         ...process.env,
-        AIAH_METAL_VCPUS: '2',
+        AIAH_METAL_VCPUS: String(prefixVcpus),
         AIAH_REQUIRE_KVM: 'true',
         AIAH_METAL_HIGH_RAM_FILE: highRamPath,
         AIAH_METAL_REUSE_TOKENS: String(reuse),
@@ -213,7 +220,11 @@ async function runWithPrefixCache(
     }
   }
   assert.equal(status, 0)
-  assert.equal(onlineCpus, 2, 'The prefix-cache guest must use both vCPUs')
+  assert.equal(
+    onlineCpus,
+    prefixVcpus,
+    'The prefix-cache guest must use all configured vCPUs',
+  )
   if (reuse) {
     assert.ok(restored, 'Guest did not restore the requested checkpoint')
   }

@@ -63,15 +63,25 @@ static void dequant_row_q6_k(const uint8_t *p, float *out, unsigned width) {
   }
 }
 
+static inline int nearest_int_q8(float fval) {
+  // IEEE-754 round-to-nearest-even matching ggml's nearest_int().
+  float val = fval + 12582912.0f;
+  return (int)(as_u32(val) & 0x007fffffu) - 0x00400000;
+}
+
 static void prepare_q8_k(const float *in, unsigned width) {
+  // Exact match for ggml's quantize_row_q8_K_ref (signed max, nearest_int).
   unsigned nb = width / 256u;
   for (unsigned bi = 0; bi < nb; bi++) {
     const float *x = in + bi * 256u;
+    float max = 0.0f;
     float amax = 0.0f;
     for (unsigned i = 0; i < 256; i++) {
-      float v = x[i] < 0.0f ? -x[i] : x[i];
-      if (v > amax)
-        amax = v;
+      float ax = x[i] < 0.0f ? -x[i] : x[i];
+      if (ax > amax) {
+        amax = ax;
+        max = x[i];
+      }
     }
     BlockQ8K *dst = &act_q8_k[bi];
     if (amax == 0.0f) {
@@ -82,23 +92,21 @@ static void prepare_q8_k(const float *in, unsigned width) {
         dst->bsums[s] = 0;
       continue;
     }
-    float d = amax / 127.0f;
-    float inv = 127.0f / amax;
-    dst->d = d;
+    const float iscale = -127.0f / max;
     for (unsigned s = 0; s < 16; s++) {
       int sum = 0;
       for (unsigned j = 0; j < 16; j++) {
-        float v = x[s * 16 + j] * inv;
-        int q = (int)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+        int q = nearest_int_q8(iscale * x[s * 16 + j]);
         if (q > 127)
           q = 127;
-        else if (q < -127)
-          q = -127;
+        else if (q < -128)
+          q = -128;
         dst->qs[s * 16 + j] = (int8_t)q;
         sum += q;
       }
       dst->bsums[s] = (int16_t)sum;
     }
+    dst->d = 1.0f / iscale;
   }
 }
 
@@ -360,8 +368,8 @@ static void prepare_q8_0(const float *in, unsigned width) {
         amax = v;
     }
     float scale = amax / 127.0f;
-    float inv = scale > 0.0f ? 127.0f / amax : 0.0f;
-    act_q8_0_scale[i / 32u] = scale;
+    float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    act_q8_0_scale[i / 32u] = half_value[float_half(scale)];
 #if AIAH_ENABLE_Q4_0
     int32_t s8 = 0;
 #endif

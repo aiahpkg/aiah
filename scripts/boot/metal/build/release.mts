@@ -42,7 +42,8 @@ export async function buildGuest(
   const compile = [
     '--target=x86_64-none-elf',
     '-O3',
-    '-ffast-math',
+    '-fno-math-errno',
+    '-fno-trapping-math',
     '-ffp-contract=off',
     '-mssse3',
     '-mfpmath=sse',
