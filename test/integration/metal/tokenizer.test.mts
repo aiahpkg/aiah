@@ -188,18 +188,21 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           },
         ],
       })
-      const literalMarkerTokens = await request({
+      const plainTextTokens = await request({
         op: 'tokenize',
-        content:
-          '</think>\n\nliteral <tool_call>\n<function=lookup>\n<parameter=receipt>\nA',
-        parse_special: false,
+        content: '</think>\n\nliteral lookup(receipt="A")',
+        parse_special: true,
       })
-      const literalMarker = await request({
+      const plainText = await request({
         op: 'parse-chat',
-        tokens: literalMarkerTokens['tokens'],
+        tokens: plainTextTokens['tokens'],
         partial: true,
       })
-      expect(literalMarker['message']).not.toHaveProperty('tool_calls')
+      expect(plainText['message']).not.toHaveProperty('tool_calls')
+      expect(plainText['message']).toMatchObject({
+        role: 'assistant',
+        content: 'literal lookup(receipt="A")',
+      })
     } finally {
       closeSync(fd)
       rmSync(directory, { recursive: true, force: true })

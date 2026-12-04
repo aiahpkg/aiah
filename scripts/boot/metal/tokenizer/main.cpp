@@ -212,6 +212,7 @@ common_json handle(const common_json &request, const llama_model *model,
     }
     const bool enable_thinking = reasoning_budget > 0;
     inputs.enable_thinking = enable_thinking;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
     inputs.chat_template_kwargs["enable_thinking"] =
         enable_thinking ? "true" : "false";
     inputs.add_generation_prompt =
