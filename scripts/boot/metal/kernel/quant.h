@@ -28,6 +28,15 @@ static int32_t act_q4_sum8[QUANT_MAX_WIDTH / 32] __attribute__((aligned(64)));
 static float act_bf16_in[QUANT_MAX_WIDTH];
 #endif
 
+#if !defined(AIAH_HOST_TEST) && (AIAH_ENABLE_Q6_K || AIAH_ENABLE_Q8_0)
+__attribute__((target("avx2"))) static inline int32_t
+hsum4_lane_epi32_lo(__m128i v) {
+  v = _mm_add_epi32(v, _mm_srli_si128(v, 8));
+  v = _mm_add_epi32(v, _mm_srli_si128(v, 4));
+  return _mm_cvtsi128_si32(v);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // Q6_K (256-weight super-blocks, 210 bytes: ql[128], qh[64], scales[16], d)
 // ---------------------------------------------------------------------------
@@ -167,13 +176,6 @@ static float dot_q6_k_scalar(const uint8_t *p, unsigned width) {
 }
 
 #ifndef AIAH_HOST_TEST
-__attribute__((target("avx2"))) static inline int32_t
-hsum4_lane_epi32_lo(__m128i v) {
-  v = _mm_add_epi32(v, _mm_srli_si128(v, 8));
-  v = _mm_add_epi32(v, _mm_srli_si128(v, 4));
-  return _mm_cvtsi128_si32(v);
-}
-
 __attribute__((target("avx2"))) static float
 dot_q6_k_avx2(const uint8_t *p, unsigned width) {
   unsigned nb = width / 256u;
@@ -414,7 +416,7 @@ static float dot_q8_0_scalar(const uint8_t *p, unsigned width) {
 __attribute__((target("avx2"))) static float
 dot_q8_0_avx2(const uint8_t *p, unsigned width) {
   const __m256i ones = _mm256_set1_epi16(1);
-  __m256 total = _mm256_setzero_ps();
+  float total = 0.0f;
   for (unsigned i = 0; i < width; i += 32) {
     uint16_t d_bits;
     __builtin_memcpy(&d_bits, p, sizeof(d_bits));
@@ -423,14 +425,14 @@ dot_q8_0_avx2(const uint8_t *p, unsigned width) {
     __m256i x = _mm256_load_si256((const __m256i *)(act_q8_0 + i));
     __m256i pairs =
         _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w));
-    __m256 dots = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
-    total = _mm256_add_ps(total, _mm256_mul_ps(dots, _mm256_set1_ps(scale)));
+    __m256i sum8 = _mm256_madd_epi16(pairs, ones);
+    __m128i sum4 = _mm_add_epi32(_mm256_castsi256_si128(sum8),
+                                 _mm256_extracti128_si256(sum8, 1));
+    int32_t sum = hsum4_lane_epi32_lo(sum4);
+    total += scale * (float)sum;
     p += 34;
   }
-  __m128 sum = _mm_add_ps(_mm256_castps256_ps128(total),
-                          _mm256_extractf128_ps(total, 1));
-  sum = _mm_hadd_ps(sum, sum);
-  return _mm_cvtss_f32(_mm_hadd_ps(sum, sum));
+  return total;
 }
 #endif
 
