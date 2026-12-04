@@ -1,0 +1,296 @@
+// Shared bare-metal guest runtime for Aiah.
+// Selects exactly one model family at compile time (AIAH_MODEL_FAMILY) so the
+// compiled ELF contains zero dead code from unused architectures or quants.
+#include "config.h"
+#include "core.h"
+#include "quant.h"
+
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+#include "qwen35.c"
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
+#include "gemma4.c"
+#else
+#error "Unsupported AIAH_MODEL_FAMILY"
+#endif
+
+#define SAMPLER_LOGITS ((float *)(uintptr_t)SAMPLER_LOGITS_BASE)
+#define SAMPLER_SYNC ((volatile uint32_t *)(uintptr_t)SAMPLER_SYNC_BASE)
+
+static unsigned active_context;
+static unsigned sampler_enabled;
+static unsigned reuse_checkpoint, save_checkpoint;
+
+static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
+  unsigned n_vocab = model_vocab_size();
+  unsigned best = 0;
+  float best_v = -1e30f;
+  for (unsigned i = 0; i < n_vocab; i++) {
+    float v = vocab_logits[i];
+    if (use_sampler)
+      SAMPLER_LOGITS[i] = v;
+    if (ignore_eos && model_end_of_generation(i))
+      continue;
+    if (v > best_v) {
+      best_v = v;
+      best = i;
+    }
+  }
+  if (!use_sampler)
+    return best;
+  *SAMPLER_SYNC = 0xffffffffu;
+  __asm__ volatile("mfence" ::: "memory");
+  print("sample\n");
+  unsigned id;
+  do {
+    id = *SAMPLER_SYNC;
+    __asm__ volatile("pause" ::: "memory");
+  } while (id == 0xffffffffu);
+  if (id >= n_vocab || (ignore_eos && model_end_of_generation(id))) {
+    print(id >= n_vocab ? "guest invalid sampler token id\n"
+                        : "guest sampler returned forbidden end token\n");
+    fail();
+  }
+  return id;
+}
+
+static unsigned decimal(const char **str) {
+  const char *s = *str;
+  unsigned n = 0;
+  unsigned limit = model_vocab_size();
+  if (*s < '0' || *s > '9')
+    fail();
+  while (*s >= '0' && *s <= '9') {
+    if (n > limit)
+      fail();
+    n = n * 10u + (unsigned)(*s++ - '0');
+  }
+  *str = s;
+  return n;
+}
+
+typedef enum {
+  GUEST_PHASE_BOOT = 0,
+  GUEST_PHASE_PARSE_CMDLINE,
+  GUEST_PHASE_INIT_CACHE_AND_SMP,
+  GUEST_PHASE_RESTORE_CHECKPOINT,
+  GUEST_PHASE_PREFILL_PREFIX,
+  GUEST_PHASE_DECODE,
+  GUEST_PHASE_DONE,
+} GuestPhase;
+
+void aiah_main(unsigned magic, const unsigned *info) {
+  GuestPhase phase = GUEST_PHASE_BOOT;
+  const char *s = 0;
+  unsigned count = 0;
+  unsigned ignore_eos = 0;
+  unsigned requested_vcpus = 0;
+  unsigned prompt_count = 0;
+  int checkpoint_saved = 0;
+  unsigned pos = 0;
+  const unsigned checkpoint_stride = 1024;
+  unsigned next_checkpoint = 0;
+  unsigned n_vocab = model_vocab_size();
+
+  while (phase != GUEST_PHASE_DONE) {
+    switch (phase) {
+    case GUEST_PHASE_BOOT: {
+      if (magic != 0x2badb002u || !(info[0] & 4u))
+        fail();
+      unsigned leaf = 1, features;
+      __asm__("cpuid" : "+a"(leaf), "=c"(features) : : "ebx", "edx");
+      if (!(features & (1u << 9))) {
+        print("Aiah metal kernel needs SSSE3\n");
+        stop(1);
+      }
+      s = (const char *)(uintptr_t)info[4];
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      model_index();
+      use_avx2 = enable_simd();
+      init_half();
+      print("Aiah weights ready (" AIAH_MODEL_NAME ")\n");
+      phase = GUEST_PHASE_PARSE_CMDLINE;
+      break;
+    }
+    case GUEST_PHASE_PARSE_CMDLINE: {
+      if (!s || *s++ != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      count = decimal(&s);
+      if (*s++ != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      ignore_eos = decimal(&s);
+      if (*s != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      active_context = decimal(&s);
+      if (*s != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      sampler_enabled = decimal(&s);
+      if (*s != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      requested_vcpus = decimal(&s);
+      if (*s != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      reuse_checkpoint = decimal(&s);
+      if (*s != ' ')
+        fail();
+      while (*s && *s != '=')
+        s++;
+      if (*s++ != '=')
+        fail();
+      save_checkpoint = decimal(&s);
+      if (*s || sampler_enabled > 1u || ignore_eos > 1u || !count ||
+          count > MODEL_CONTEXT || !active_context ||
+          active_context > MODEL_CONTEXT)
+        fail();
+      phase = GUEST_PHASE_INIT_CACHE_AND_SMP;
+      break;
+    }
+    case GUEST_PHASE_INIT_CACHE_AND_SMP: {
+      size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
+      model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
+      start_aps(requested_vcpus);
+      model_fault_weights();
+      s = (const char *)(uintptr_t)TOKEN_BASE;
+      prompt_count = 0;
+      const char *scan = s;
+      for (;;) {
+        unsigned token = decimal(&scan);
+        if (token >= n_vocab)
+          fail();
+        prompt_count++;
+        if (*scan != ',')
+          break;
+        scan++;
+      }
+      if (*scan || prompt_count > active_context ||
+          count > active_context - prompt_count + 1u)
+        fail();
+      if ((reuse_checkpoint % 128u) || (save_checkpoint % 128u) ||
+          reuse_checkpoint > prompt_count - 1u ||
+          save_checkpoint > prompt_count - 1u ||
+          reuse_checkpoint > save_checkpoint)
+        fail();
+      checkpoint_saved =
+          reuse_checkpoint && reuse_checkpoint == save_checkpoint;
+      pos = 0;
+      next_checkpoint = reuse_checkpoint + checkpoint_stride;
+      if (next_checkpoint > save_checkpoint)
+        next_checkpoint = save_checkpoint;
+      if (reuse_checkpoint > 0) {
+        phase = GUEST_PHASE_RESTORE_CHECKPOINT;
+      } else {
+        __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_RELEASE);
+        phase = GUEST_PHASE_PREFILL_PREFIX;
+      }
+      break;
+    }
+    case GUEST_PHASE_RESTORE_CHECKPOINT: {
+      if (!reuse_checkpoint || reuse_checkpoint >= prompt_count ||
+          (reuse_checkpoint % 128u) || !s)
+        fail();
+      if (__atomic_load_n(CACHE_MARKER, __ATOMIC_ACQUIRE) != reuse_checkpoint)
+        fail();
+      model_checkpoint(1);
+      print("cache restored: ");
+      number(reuse_checkpoint);
+      put('\n');
+      if (reuse_checkpoint == save_checkpoint) {
+        print("cache saved: ");
+        number(save_checkpoint);
+        put('\n');
+      }
+      while (pos < reuse_checkpoint) {
+        (void)decimal(&s);
+        if (*s != ',')
+          fail();
+        s++;
+        pos++;
+      }
+      phase = GUEST_PHASE_PREFILL_PREFIX;
+      break;
+    }
+    case GUEST_PHASE_PREFILL_PREFIX: {
+      while (pos + 1u < prompt_count) {
+        unsigned tok = decimal(&s);
+        if (tok >= n_vocab || *s != ',')
+          fail();
+        s++;
+        model_forward(tok, pos++, 0);
+        if (pos == next_checkpoint && !checkpoint_saved) {
+          __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
+          model_checkpoint(0);
+          __atomic_store_n(CACHE_MARKER, pos, __ATOMIC_RELEASE);
+          checkpoint_saved = pos == save_checkpoint;
+          next_checkpoint = save_checkpoint - pos > checkpoint_stride
+                                ? pos + checkpoint_stride
+                                : save_checkpoint;
+          print("cache saved: ");
+          number(pos);
+          put('\n');
+        }
+      }
+      if (pos != prompt_count - 1u)
+        fail();
+      phase = GUEST_PHASE_DECODE;
+      break;
+    }
+    case GUEST_PHASE_DECODE: {
+      if (!s || pos != prompt_count - 1u || pos >= MODEL_CONTEXT)
+        fail();
+      if (save_checkpoint && !checkpoint_saved)
+        fail();
+      unsigned final_token = decimal(&s);
+      if (final_token >= n_vocab || *s)
+        fail();
+      model_forward(final_token, pos++, 1);
+      if (count > MODEL_CONTEXT - pos + 1u)
+        fail();
+      for (unsigned i = 0; i < count; i++) {
+        unsigned id = select_token(ignore_eos, sampler_enabled);
+        print("token ");
+        number(id);
+        put('\n');
+        if (model_end_of_generation(id))
+          break;
+        if (i + 1u < count) {
+          model_forward(id, pos++, 1);
+        }
+      }
+      phase = GUEST_PHASE_DONE;
+      break;
+    }
+    case GUEST_PHASE_DONE:
+    default:
+      fail();
+    }
+  }
+  stop_aps();
+  // QEMU / aiah-kvm returns (value << 1) | 1. Reserve 33 for completed run.
+  stop(16);
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Select a fresh directory for a single hosted boot. Leave room for the server or VM.
 set -euo pipefail
-size=$(sed -n '5p' scripts/smolmaxxing/gemma.pin)
+size=$(sed -n '5p' scripts/smolmaxxing/model.pin)
 base=$1
 reserve_mib=$2
 if (( $(df -B1 --output=avail /dev/shm | tail -1) >= size &&
@@ -14,7 +14,7 @@ if [[ ${3:-direct} == metal && $base == /dev/shm ]]; then
   # for the model tail, guest ELF and metadata on the same filesystem.
   options="huge=always,size=$((size + 64 * 1048576)),mode=0700,uid=$(id -u),gid=$(id -g),nodev,nosuid,noexec"
   if ! sudo -n mount -t tmpfs -o "$options" tmpfs "$dir"; then
-    echo 'Using ordinary shared memory for Gemma weights.' >&2
+    echo 'Using ordinary shared memory for model weights.' >&2
   fi
 fi
 printf '%s\n' "$dir"

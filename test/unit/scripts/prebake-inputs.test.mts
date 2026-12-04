@@ -61,7 +61,7 @@ function event(before: string, after: string): NodeJS.ProcessEnv {
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'aiah-prebake-guard-'))
   git('init', '-q')
-  write('scripts/smolmaxxing/gemma.pin', 'model-1\n')
+  write('scripts/smolmaxxing/model.pin', 'model-1\n')
   write('scripts/smolmaxxing/runtime.pin', 'runtime-1\n')
   write('scripts/prebake/runtime.Dockerfile', 'FROM example/base:1\n')
   write('patches/smolmaxxing/runtime.patch', 'patch-1\n')
@@ -71,10 +71,10 @@ beforeEach(() => {
 afterEach(() => rmSync(cwd, { recursive: true, force: true }))
 
 it('skips a rewritten tip where image inputs are identical', () => {
-  write('scripts/smolmaxxing/gemma.pin', 'model-2\n')
+  write('scripts/smolmaxxing/model.pin', 'model-2\n')
   const previous = commit()
   git('switch', '--detach', base)
-  write('scripts/smolmaxxing/gemma.pin', 'model-2\n')
+  write('scripts/smolmaxxing/model.pin', 'model-2\n')
   write('README.md', 'Unrelated edit in the squashed commit\n')
   const rewritten = commit()
 
@@ -85,7 +85,7 @@ it('skips a rewritten tip where image inputs are identical', () => {
 
 it.each([
   'LICENSE',
-  'scripts/smolmaxxing/gemma.pin',
+  'scripts/smolmaxxing/model.pin',
   'scripts/smolmaxxing/runtime.pin',
   'scripts/prebake/runtime.Dockerfile',
   'patches/smolmaxxing/runtime.patch',
@@ -107,10 +107,10 @@ it('ignores shared tooling, pinned consumer digests, and patch documentation', (
 })
 
 it('fetches the exact old commit when the checkout is shallow', () => {
-  write('scripts/smolmaxxing/gemma.pin', 'model-2\n')
+  write('scripts/smolmaxxing/model.pin', 'model-2\n')
   const previous = commit()
   git('switch', '--detach', base)
-  write('scripts/smolmaxxing/gemma.pin', 'model-2\n')
+  write('scripts/smolmaxxing/model.pin', 'model-2\n')
   write('README.md', 'Unrelated edit\n')
   const rewritten = commit()
   git('branch', 'rewrite', rewritten)
@@ -236,7 +236,7 @@ it('selects reuse only for a Gemma-only change to the exact tips', () => {
     gemmaOnly: false,
     runtimeKey: '',
   })
-  write('scripts/smolmaxxing/gemma.pin', 'model-2\n')
+  write('scripts/smolmaxxing/model.pin', 'model-2\n')
   const gemma = commit()
   const runtimeKey = runtimeFingerprint(cwd, base)
   expect(prebakePlan(event(base, gemma), cwd)).toEqual({

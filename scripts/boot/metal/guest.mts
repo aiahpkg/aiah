@@ -15,21 +15,23 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import {
+  cacheMapBytes,
   context as defaultContext,
   identity,
+  lowRamBytes,
   mappedBytes,
+  maxContext,
   modelBase,
   modelBytes,
   modelDigest,
-  maxContext,
   ramSize,
   stageGuest,
+  tailRamBytes,
   tokenBase,
   vocab,
 } from './stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('.', import.meta.url))
-const highRamBytes = ramSize - modelBase - mappedBytes
 const [mode, directory, input, count = '1', option, ...extra] =
   process.argv.slice(2)
 if (
@@ -38,7 +40,7 @@ if (
   (mode === 'fetch' ? input !== undefined : !input)
 ) {
   throw new Error(
-    'gemma.mts fetch NEW_DIRECTORY | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
+    'guest.mts fetch NEW_DIRECTORY | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
   )
 }
 const dir = resolve(directory)
@@ -54,10 +56,10 @@ async function pullGuest(output: string) {
     !/^[a-f0-9]{64}$/.test(tokenizer) ||
     model !== modelDigest
   ) {
-    throw new Error('Invalid guest pin or incompatible Gemma model')
+    throw new Error('Invalid guest pin or incompatible Qwen3.5 model')
   }
   const artifacts = [
-    ['/gemma.elf', 'gemma.elf', kernel],
+    ['/aiah-metal.elf', 'aiah-metal.elf', kernel],
     ['/usr/local/bin/aiah-metal-tokenizer', 'aiah-metal-tokenizer', tokenizer],
   ] as const
   const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
@@ -113,7 +115,7 @@ async function pullGuest(output: string) {
     '--platform',
     'linux/amd64',
     image,
-    '/gemma.elf',
+    '/aiah-metal.elf',
   ])
   const container = stdout.trim()
   try {
@@ -183,13 +185,13 @@ if (mode === 'fetch' || mode === 'prepare') {
     const stat = lstatSync(highRamPath, { bigint: true })
     if (
       !stat.isFile() ||
-      stat.size !== BigInt(highRamBytes) ||
+      stat.size !== BigInt(cacheMapBytes) ||
       (stat.mode & 0o777n) !== 0o600n ||
-      stat.blocks * 512n >= BigInt(highRamBytes) ||
+      stat.blocks * 512n >= BigInt(cacheMapBytes) ||
       highRamPath.includes(',')
     ) {
       throw new Error(
-        'AIAH_METAL_HIGH_RAM_FILE must be a private sparse high-RAM backing file',
+        'AIAH_METAL_HIGH_RAM_FILE must be a private sparse cache-RAM backing file',
       )
     }
     accessSync(highRamPath, constants.R_OK | constants.W_OK)
@@ -203,9 +205,9 @@ if (mode === 'fetch' || mode === 'prepare') {
     const stat = lstatSync(samplerPath, { bigint: true })
     if (
       !stat.isFile() ||
-      stat.size !== BigInt(modelBase) ||
+      stat.size !== BigInt(lowRamBytes) ||
       (stat.mode & 0o777n) !== 0o600n ||
-      stat.blocks * 512n >= BigInt(modelBase) ||
+      stat.blocks * 512n >= BigInt(lowRamBytes) ||
       samplerPath.includes(',')
     ) {
       throw new Error(
@@ -296,7 +298,7 @@ if (mode === 'fetch' || mode === 'prepare') {
       useNativeKvm
         ? [
             '--kernel',
-            'gemma.elf',
+            'aiah-metal.elf',
             '--tokens',
             tokensFile,
             '--token-base',
@@ -324,7 +326,7 @@ if (mode === 'fetch' || mode === 'prepare') {
         : [
             '-nodefaults',
             '-machine',
-            'pc,max-ram-below-4g=3G,accel=' + (kvm ? 'kvm' : 'tcg'),
+            'pc,max-ram-below-4g=2G,accel=' + (kvm ? 'kvm' : 'tcg'),
             '-cpu',
             kvm ? 'host' : 'max',
             '-smp',
@@ -333,24 +335,28 @@ if (mode === 'fetch' || mode === 'prepare') {
             `${ramSize / 1024 ** 2}M`,
             '-object',
             samplerPath === undefined
-              ? 'memory-backend-ram,id=low,size=' + modelBase
-              : `memory-backend-file,id=low,size=${modelBase},mem-path=${samplerPath},share=on`,
+              ? 'memory-backend-ram,id=low,size=' + lowRamBytes
+              : `memory-backend-file,id=low,size=${lowRamBytes},mem-path=${samplerPath},share=on`,
+            '-object',
+            highRamPath === undefined
+              ? 'memory-backend-ram,id=cache,size=' + cacheMapBytes
+              : `memory-backend-file,id=cache,size=${cacheMapBytes},mem-path=${highRamPath},share=on` +
+                (kvm ? ',align=2097152' : ''),
             '-object',
             'memory-backend-file,id=weights,size=' +
               mappedBytes +
               ',mem-path=/dev/fd/3,readonly=on,rom=off,share=off' +
               (kvm ? ',align=2097152' : ''),
-            '-object',
-            highRamPath === undefined
-              ? 'memory-backend-ram,id=high,size=' + highRamBytes
-              : `memory-backend-file,id=high,size=${highRamBytes},mem-path=${highRamPath},share=on` +
-                (kvm ? ',align=2097152' : ''),
+            ...(tailRamBytes > 0
+              ? ['-object', 'memory-backend-ram,id=tail,size=' + tailRamBytes]
+              : []),
             '-numa',
             `node,nodeid=0,memdev=low,cpus=0-${vcpus - 1}`,
             '-numa',
-            'node,nodeid=1,memdev=weights',
+            'node,nodeid=1,memdev=cache',
             '-numa',
-            'node,nodeid=2,memdev=high',
+            'node,nodeid=2,memdev=weights',
+            ...(tailRamBytes > 0 ? ['-numa', 'node,nodeid=3,memdev=tail'] : []),
             ...(modelBytes === mappedBytes
               ? []
               : [
@@ -366,7 +372,7 @@ if (mode === 'fetch' || mode === 'prepare') {
               tokenBase +
               ',force-raw=on',
             '-kernel',
-            'gemma.elf',
+            'aiah-metal.elf',
             '-append',
             cmdline,
             '-display',
@@ -396,7 +402,7 @@ if (mode === 'fetch' || mode === 'prepare') {
         )
       })
       if (code !== 33) {
-        throw new Error('Gemma guest failed: ' + (signal ?? code))
+        throw new Error('Aiah metal guest failed: ' + (signal ?? code))
       }
     } finally {
       process.removeListener('SIGINT', forwardSignal)

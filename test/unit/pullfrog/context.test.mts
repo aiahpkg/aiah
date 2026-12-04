@@ -16,7 +16,7 @@ import {
   REVIEW_REQUEST_TIMEOUT_MS,
 } from '../../../scripts/smolmaxxing/context.mts'
 
-it('applies the pinned Gemma ceiling in the action and focused review', () => {
+it('applies the pinned model ceiling in the action and focused review', () => {
   const actionContext = fileURLToPath(
     new URL('../../../scripts/smolmaxxing/context.mts', import.meta.url),
   )
@@ -27,8 +27,8 @@ it('applies the pinned Gemma ceiling in the action and focused review', () => {
     }).trim()
 
   expect(resolveActionContext('')).toBe('4096')
-  expect(resolveActionContext('131072')).toBe('131072')
-  expect(() => resolveActionContext('131073')).toThrow()
+  expect(resolveActionContext('262144')).toBe('262144')
+  expect(() => resolveActionContext('262145')).toThrow()
   expect(contextTokens('')).toBe(DEFAULT_CONTEXT_TOKENS)
   expect(DEFAULT_CONTEXT_TOKENS).toBe(32_768)
   expect(focusedContextTokens('')).toBe(2400)
@@ -39,11 +39,11 @@ it('applies the pinned Gemma ceiling in the action and focused review', () => {
     ),
   )
   expect(focusedContextTokens('513')).toBe(513)
-  expect(focusedContextTokens('131072')).toBe(131_072)
+  expect(focusedContextTokens('262144')).toBe(262_144)
   expect(() => focusedContextTokens('512')).toThrow(
     '512-token response reserve',
   )
-  expect(() => focusedContextTokens('131073')).toThrow('131072 tokens')
+  expect(() => focusedContextTokens('262145')).toThrow('262144 tokens')
 })
 
 it('prints the budget for regular and focused workflow requests', () => {

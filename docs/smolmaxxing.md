@@ -10,7 +10,7 @@ From a normal Git checkout with submodule metadata, run:
 scripts/prebake/smolmaxxing.sh prebake
 ```
 
-The output directory must be new. Install Bash, Git with partial-clone support, GCC/G++, CMake, Ninja, GNU binutils and coreutils, the development libraries required by llama.cpp, curl and Python 3. Use a worker with two cores, room for the compiler and model, and network access to the pinned sources. To reuse a downloaded test model, set `AIAH_TEST_GGUF` to the verified Gemma 4 E2B IT Q4_0 GGUF.
+The output directory must be new. Install Bash, Git with partial-clone support, GCC/G++, CMake, Ninja, GNU binutils and coreutils, the development libraries required by llama.cpp, curl and Python 3. Use a worker with two cores, room for the compiler and model, and network access to the pinned sources. To reuse a downloaded test model, set `AIAH_TEST_GGUF` to the verified Qwen3.5-4B `Q6_K` GGUF (`scripts/smolmaxxing/model.pin`).
 
 The recipe strips the server, removes its temporary build tree, runs a live JSON test and writes the binary, Aiah and upstream licenses, source revisions and SHA256 checksums to the output directory. The test GGUF is separate. Once an artifact has been downloaded, run `sha256sum -c SHA256SUMS` inside its directory and restore the executable bit with `chmod +x llama-server`.
 
@@ -21,8 +21,8 @@ The recipe strips the server, removes its temporary build tree, runs a live JSON
 | Other Linux CI              | Invoke the shell command above and publish the resulting directory with the provider’s artifact storage. The recipe runs without GitHub tokens or Actions environment variables.                                                                  |
 
 The GitHub workflow runs on `main` when published inputs change. This includes
-the pinned runtime, patches, licenses, container recipe, and Gemma model
-pin. Other pushes and pull requests use pinned artifacts and regular CI
+the pinned runtime, patches, licenses, container recipe, and model pin
+(`scripts/smolmaxxing/model.pin`). Other pushes and pull requests use pinned artifacts and regular CI
 checks. Before allocating the build runner, a small job compares the exact
 previous and new push tips. It skips unchanged inputs even after a squash or
 force-push. If it cannot recover the previous tip, the build remains off.
@@ -53,7 +53,7 @@ scripts/smolmaxxing/update.sh ../aiah-runtime-update
 
 The updater uses GitHub’s latest listed tag for each repository. If no tags are listed, it checks published releases, then falls back to the default branch’s exact commit. The runtime pin records both full commit SHAs and their UTC committer timestamps. Use `--smol-ref REF` to override Hyperion’s revision. It creates a detached candidate worktree, pins both commits, regenerates the combined patch and includes, checks reproducibility, and tests applying them to clean sources. If upstream changes conflict, inspect the reported hunks in the candidate, adjust the integration, then rerun `runtime.sh generate` and `runtime.sh check`. Run the prebake before committing the candidate on a branch. The separate llama-server API conformance pin follows its own upgrade cycle.
 
-Use `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY` to inspect the patched sources. Rebase or retire local overlay hunks as needed and commit the reviewed gitlink, overlays, generated patch and license notices together. Recheck Gemma accuracy and peak memory before promoting a new pin.
+Use `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY` to inspect the patched sources. Rebase or retire local overlay hunks as needed and commit the reviewed gitlink, overlays, generated patch and license notices together. Recheck model accuracy and peak memory before promoting a new pin.
 
 ## The aiah-llama container
 
@@ -76,7 +76,7 @@ On Linux x64, check out Aiah. For a private package, grant `packages: read` and 
     serve: 'true'
 ```
 
-The action checks local disk for the verified GGUF while preparing the server image. On a fresh runner it downloads the model in pinned 32 MiB ranges, with up to 16 requests active at once. Each range is checked against its expected `Content-Range`, byte count, and SHA-256 before the complete model is published. Existing local and restored files use the whole-file SHA-256. Remote Actions caching of the full 2.84 GB GGUF (`cache: 'true'`, key `aiah-gguf-v1-<digest>`) is rejected on `github-hosted` and `depot.dev` runners (to protect bounded hosted cache quotas; override with `AIAH_ALLOW_HOSTED_GGUF_CACHE=true`), when cache runtime credentials are unavailable, or when fewer than 6 GiB of free disk space remain; prefer `cache: 'false'` (default) or a persistent `AIAH_MODEL_CACHE_DIR` on self-hosted runners.
+The action checks local disk for the verified GGUF while preparing the server image. On a fresh runner it downloads the model in pinned 32 MiB ranges, with up to 16 requests active at once. Each range is checked against its expected `Content-Range`, byte count, and SHA-256 before the complete model is published. Existing local and restored files use the whole-file SHA-256. Remote Actions caching of the full 3.53 GB (`3.28 GiB`) GGUF (`cache: 'true'`, key `aiah-gguf-v1-<digest>`) is rejected on `github-hosted` and `depot.dev` runners (to protect bounded hosted cache quotas; override with `AIAH_ALLOW_HOSTED_GGUF_CACHE=true`), when cache runtime credentials are unavailable, or when fewer than 6 GiB of free disk space remain; prefer `cache: 'false'` (default) or a persistent `AIAH_MODEL_CACHE_DIR` on self-hosted runners.
 
 Transient HTTP, connection, and truncated-response failures retry up to three attempts. The downloader honors a bounded `Retry-After` value when supplied; otherwise it uses short exponential backoff with jitter. Invalid ranges, digest mismatches, and local file errors stop the download without retrying. Network operations use a 20-second timeout. On failure, queued work is canceled, active workers are drained before returning, and the model-preparation subprocess group is terminated and reaped. A worker already blocked on network I/O can take up to one request timeout to drain.
 

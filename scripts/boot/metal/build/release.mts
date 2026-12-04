@@ -1,4 +1,7 @@
 // Publisher entry point. Normal launches always consume the GHCR pin.
+// Builds the bare-metal guest kernel for the configured model family
+// (AIAH_MODEL_FAMILY=qwen35 by default; gemma4 optional) with section GC so
+// unused model families and quantizations emit zero bytes into the ELF.
 import { execFile } from 'node:child_process'
 import { join, resolve } from 'node:path'
 import { promisify } from 'node:util'
@@ -18,7 +21,24 @@ import {
 } from '../stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('..', import.meta.url))
-export async function buildGuest(dir: string) {
+
+export type MetalModelFamily = 'qwen35' | 'gemma4'
+
+const MODEL_FAMILY_IDS: Record<MetalModelFamily, number> = {
+  qwen35: 1,
+  gemma4: 2,
+}
+
+export async function buildGuest(
+  dir: string,
+  family: MetalModelFamily = (process.env.AIAH_METAL_MODEL_FAMILY as
+    | MetalModelFamily
+    | undefined) ?? 'qwen35',
+) {
+  const familyId = MODEL_FAMILY_IDS[family]
+  if (familyId === undefined) {
+    throw new Error(`Unsupported AIAH_METAL_MODEL_FAMILY: ${String(family)}`)
+  }
   const compile = [
     '--target=x86_64-none-elf',
     '-O3',
@@ -27,13 +47,14 @@ export async function buildGuest(dir: string) {
     '-mssse3',
     '-mfpmath=sse',
     '-ffreestanding',
-    '-DMODEL_BASE=' + modelBase + 'u',
-    '-DMODEL_BYTES=' + modelBytes + 'u',
+    '-ffunction-sections',
+    '-fdata-sections',
+    '-DAIAH_MODEL_FAMILY=' + familyId,
+    '-DMODEL_BASE=' + modelBase + 'ull',
+    '-DMODEL_BYTES=' + modelBytes + 'ull',
     '-DMODEL_CONTEXT=' + maxContext,
     '-DRAM_BYTES=' + ramSize + 'ull',
-    '-DCACHE_MAP_BYTES=' + cacheMapBytes,
-    '-DCACHE_LOW_START=' +
-      Math.ceil((modelBase + modelBytes) / (2 * 1024 ** 2)) * (2 * 1024 ** 2),
+    '-DCACHE_MAP_BYTES=' + cacheMapBytes + 'ull',
     '-DTOKEN_BASE=' + tokenBase + 'u',
     '-DSAMPLER_LOGITS_BASE=' + samplerLogitsBase + 'u',
     '-DSAMPLER_SYNC_BASE=' + samplerSyncBase + 'u',
@@ -41,10 +62,14 @@ export async function buildGuest(dir: string) {
     '-fno-pic',
     '-fno-stack-protector',
   ]
-  for (const file of ['entry.S', 'gemma.c']) {
+  const objects = [
+    ['entry.S', 'entry.S.o'],
+    ['kernel/main.c', 'main.c.o'],
+  ] as const
+  for (const [srcFile, objFile] of objects) {
     await execute(
       'clang',
-      [...compile, '-c', join(source, file), '-o', join(dir, file + '.o')],
+      [...compile, '-c', join(source, srcFile), '-o', join(dir, objFile)],
       {},
     )
   }
@@ -55,6 +80,7 @@ export async function buildGuest(dir: string) {
       'elf_x86_64',
       '-e',
       '_start',
+      '--gc-sections',
       '--defsym=model_base=' + modelBase,
       '--defsym=token_base=' + tokenBase,
       '--defsym=sampler_logits=' + samplerLogitsBase,
@@ -62,15 +88,15 @@ export async function buildGuest(dir: string) {
       '-T',
       join(source, 'guest.ld'),
       '-o',
-      'gemma64.elf',
+      'aiah64.elf',
       'entry.S.o',
-      'gemma.c.o',
+      'main.c.o',
     ],
     { cwd: dir },
   )
   await execute(
     'llvm-objcopy',
-    ['-O', 'elf32-i386', 'gemma64.elf', 'gemma.elf'],
+    ['-O', 'elf32-i386', 'aiah64.elf', 'aiah-metal.elf'],
     { cwd: dir },
   )
 }

@@ -1,17 +1,18 @@
 /**
- * @file WebGPU Gemma 4 E2B autoregressive prefill + decode loop. Pre-allocates
- *   static activation, KV-cache, and 4-byte argmax readback buffers once per
- *   session (zero per-step `createBuffer` churn), reads Per-Layer Embeddings
- *   (PLE) rows on demand from OPFS, dispatches compute passes per step, and
- *   streams decoded UTF-8 tokens back through Aiah's `SessionLike` interface.
+ * @file WebGPU autoregressive prefill + decode loop for Qwen3.5-4B (`Q6_K`)
+ *   and optional Gemma 4 models. Pre-allocates static activation, KV/DeltaNet
+ *   state, and 4-byte argmax readback buffers once per session (zero per-step
+ *   `createBuffer` churn), enforces bounded thinking (`<= 256` tokens by
+ *   default), and streams decoded UTF-8 tokens back through `SessionLike`.
  */
 
 import type { Message, SessionLike } from '../../types.mts'
 import type { WebGpuBufferLike, WebGpuLoadedModel } from './backend.mts'
-import { createGgufTokenizer, formatGemmaMessages } from './tokenizer.mts'
+import { createGgufTokenizer, formatChatMessages } from './tokenizer.mts'
 
 export const DEFAULT_WEBGPU_MAX_TOKENS = 256
 export const DEFAULT_WEBGPU_MAX_SEQ_LEN = 2048
+export const DEFAULT_WEBGPU_REASONING_BUDGET = 256
 
 // GPUBufferUsage flags
 const USAGE_STORAGE = 0x80
@@ -81,6 +82,11 @@ export interface WebGpuComputeDeviceLike {
 export interface WebGpuDecodeOptions {
   readonly maxSeqLen?: number | undefined
   readonly maxTokens?: number | undefined
+  /**
+   * Maximum thinking tokens before closing `</think>\n\n` (default 256; set 0
+   * to disable thinking).
+   */
+  readonly reasoningBudget?: number | undefined
   /**
    * Optional per-step token evaluator override (used for tests or custom
    * Worker-hosted GPU dispatchers). When omitted, executes the built-in
@@ -287,8 +293,8 @@ function createGpuStepRunner(
 }
 
 /**
- * Creates a `SessionLike` backed by a loaded WebGPU Gemma model and its
- * embedded GGUF SentencePiece tokenizer.
+ * Creates a `SessionLike` backed by a loaded WebGPU model and its embedded
+ * GGUF tokenizer.
  */
 export function createWebGpuSession(
   loaded: WebGpuLoadedModel,
@@ -297,6 +303,8 @@ export function createWebGpuSession(
   const tokenizer = createGgufTokenizer(loaded.header)
   const maxTokens = options.maxTokens ?? DEFAULT_WEBGPU_MAX_TOKENS
   const maxSeqLen = options.maxSeqLen ?? DEFAULT_WEBGPU_MAX_SEQ_LEN
+  const reasoningBudget =
+    options.reasoningBudget ?? DEFAULT_WEBGPU_REASONING_BUDGET
   const scratch = allocateSessionBuffers(loaded, maxSeqLen)
   const gpuStep =
     options.stepToken === undefined
@@ -326,7 +334,9 @@ export function createWebGpuSession(
     if (destroyed) {
       throw new Error('WebGPU session has been destroyed.')
     }
-    const promptText = formatGemmaMessages(messages)
+    const enableThinking =
+      reasoningBudget > 0 && tokenizer.endThinkTokenId !== undefined
+    const promptText = formatChatMessages(messages, { enableThinking })
     const promptIds = tokenizer.encode(promptText)
 
     let position = 0
@@ -336,13 +346,44 @@ export function createWebGpuSession(
       position += 1
     }
 
-    for (let step = 0; step < maxTokens && position < maxSeqLen; step += 1) {
+    let inThinking = enableThinking
+    let thinkingTokens = 0
+    const totalStepBudget =
+      maxTokens + (enableThinking ? reasoningBudget + 4 : 0)
+    let answerTokens = 0
+
+    for (
+      let step = 0;
+      step < totalStepBudget &&
+      answerTokens < maxTokens &&
+      position < maxSeqLen;
+      step += 1
+    ) {
       if (tokenizer.stopTokenIds.has(nextTokenId)) {
         break
       }
-      const piece = tokenizer.decodeToken(nextTokenId)
-      if (piece.length > 0) {
-        yield piece
+      if (inThinking) {
+        if (nextTokenId === tokenizer.endThinkTokenId) {
+          inThinking = false
+        } else {
+          thinkingTokens += 1
+          if (thinkingTokens >= reasoningBudget) {
+            inThinking = false
+            nextTokenId = await runStep(
+              tokenizer.endThinkTokenId!,
+              position,
+              abortSignal,
+            )
+            position += 1
+            continue
+          }
+        }
+      } else {
+        answerTokens += 1
+        const piece = tokenizer.decodeToken(nextTokenId)
+        if (piece.length > 0) {
+          yield piece
+        }
       }
       nextTokenId = await runStep(nextTokenId, position, abortSignal)
       position += 1

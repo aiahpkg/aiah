@@ -2,41 +2,41 @@
 
 <picture><img src="assets/coverage.svg?v=e24245d53143" height="20" alt="Source line coverage" /></picture>
 
-Aiah runs local AI tasks with Gemma across Node, browsers, and bare-metal Linux
+Aiah runs local AI tasks with Qwen3.5-4B (`Q6_K`, bounded thinking ≤256 tokens) across Node, browsers, and bare-metal Linux
 KVM. It validates structured output, exposes OpenAI/Anthropic loopback HTTP
 endpoints for agent clients, and provides a benchmark harness for testing local
 models on real tasks.
 
 ## Packages
 
-| Package                                       | Description                                                                                                                                  |
-| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@aiah/core`](README.md)                     | Runtime-agnostic core API (`createAiahModel`, structured tasks, conversation API, streaming, `./bench`) with zero `node:*` imports.          |
-| [`@aiah/node`](packages/node/README.md)       | Node.js runtime, `aiah` CLI (`serve`, `batch`, `lockstep`, etc.), Kev local decision client, and native macOS Apple Foundation Models shim.  |
-| [`@aiah/browser`](packages/browser/README.md) | Browser-safe bundle with a chunked WebGPU + OPFS Gemma streaming backend (`createWebGpuBackend`) and zero-WASM GGUF SentencePiece tokenizer. |
+| Package                                       | Description                                                                                                                                                           |
+| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@aiah/core`](README.md)                     | Runtime-agnostic core API (`createAiahModel`, structured tasks, conversation API, streaming, `./bench`) with zero `node:*` imports.                                   |
+| [`@aiah/node`](packages/node/README.md)       | Node.js runtime, `aiah` CLI (`serve`, `batch`, `lockstep`, etc.), Kev local decision client, and native macOS Apple Foundation Models shim.                           |
+| [`@aiah/browser`](packages/browser/README.md) | Browser-safe bundle with a chunked WebGPU + OPFS Qwen3.5 streaming backend (`createWebGpuBackend`), zero-WASM GGUF BPE tokenizer, and `Q6_K`/`Q8_0`/DeltaNet shaders. |
 
 ## Install
 
 ```sh
 pnpm install @aiah/core        # runtime-agnostic core
 pnpm install @aiah/node        # Node runtime + `aiah` CLI
-pnpm install @aiah/browser     # browser WebGPU Gemma streaming
+pnpm install @aiah/browser     # browser WebGPU Qwen3.5 streaming
 ```
 
-From the Aiah checkout, download the pinned Gemma GGUF and serve it with
+From the Aiah checkout, download the pinned Qwen3.5-4B `Q6_K` GGUF and serve it with
 `llama-server` on your machine:
 
 ```sh
-python3 scripts/smolmaxxing/download-model.py ./gemma.gguf
-llama-server --model ./gemma.gguf --host 127.0.0.1 --port 8080 --jinja
+python3 scripts/smolmaxxing/download-model.py ./model.gguf
+llama-server --model ./model.gguf --host 127.0.0.1 --port 8080 --jinja --reasoning-budget 256
 ```
 
-## Gemma builds & runtimes
+## Model builds & runtimes
 
-- **Smolmaxxing `llama-server`** — Linux x64 prebake with Hyperion's mapped-page reclamation (~24% lower cold peak RAM: `2.96 GiB`) and optional warm-start cache (`AIAH_KEEP_MODEL_FILE_CACHE=1`, `2.79s` warm startup). See [patch credits](patches/smolmaxxing/README.md) and [prebake guide](docs/smolmaxxing.md).
-- **Gemma boot (`metal` + `aiah-kvm`)** — 64-bit x86-64 unikernel booting Gemma 4 E2B directly on `/dev/kvm` (QEMU fallback) with 1–4 vCPUs, AVX-512 VNNI / AVX2, `prefill_batch = 64`, 2 MiB hugepages, `131,072` context, and persistent prefix checkpoints. See [Gemma boot](docs/gemma-boot.md).
-- **GitHub Action (`aiahpkg/setup-gemma`)** — Zero-key CI action for both `metal` and `llama-server` with parallel 32 MiB SHA-256-verified downloads. Pin by commit SHA from [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma/releases).
-- **Browser WebGPU (`@aiah/browser`)** — `32–256 MiB` chunked HTTP `Range`/shard streaming into OPFS, zero-WASM GGUF SentencePiece tokenizer, and WGSL `Q4_0` compute shaders. See [`@aiah/browser`](packages/browser/README.md).
+- **Smolmaxxing `llama-server`** — Linux x64 prebake with Hyperion's mapped-page reclamation and optional warm-start cache (`AIAH_KEEP_MODEL_FILE_CACHE=1`) serving the pinned Qwen3.5-4B `Q6_K` (`3.28 GiB`, `--reasoning-budget 256`). See [patch credits](patches/smolmaxxing/README.md) and [prebake guide](docs/smolmaxxing.md).
+- **Bare-metal boot (`metal` + `aiah-kvm`)** — Modular 64-bit x86-64 unikernel (`aiah-metal.elf`, compile-time model family selection `qwen35` default / `gemma4` optional with zero dead code via `--gc-sections`) booting Qwen3.5-4B `Q6_K` directly on `/dev/kvm` (QEMU fallback) with 1–4 vCPUs, AVX-512 VNNI / AVX2, `Q6_K`/`Q8_0` kernels, Gated DeltaNet + partial-RoPE GQA, 2 MiB hugepages, `32,768` context, and persistent prefix checkpoints. See [Bare-metal boot](docs/gemma-boot.md).
+- **GitHub Action (`aiahpkg/setup-gemma` / `prepare-gemma`)** — Zero-key CI action for both `metal` and `llama-server` with parallel 32 MiB SHA-256-verified downloads from `scripts/smolmaxxing/model.pin`. Pin by commit SHA from [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma/releases).
+- **Browser WebGPU (`@aiah/browser`)** — `32–256 MiB` chunked HTTP `Range`/shard streaming into OPFS, zero-WASM GGUF GPT-2 BPE (and SentencePiece) tokenizer, bounded thinking (`≤256` tokens), and WGSL `Q6_K`/`Q8_0`/DeltaNet/SwiGLU compute shaders (with tree-shakeable Gemma 4 `Q4_0`/GeGLU fundamentals). See [`@aiah/browser`](packages/browser/README.md).
 
 ## Usage
 

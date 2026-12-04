@@ -1,8 +1,9 @@
 /**
- * @file WGSL compute shaders for running Gemma 4 E2B (`Q4_0`) on WebGPU.
- *   Mirrors the verified math in `scripts/boot/metal/gemma.c` with feature
- *   gating for `shader-f16` and `subgroups` (falling back cleanly to `f32`
- *   workgroup reductions on adapters without optional extensions).
+ * @file WGSL compute shaders for running Aiah's pinned Qwen3.5-4B (`Q6_K` +
+ *   `Q8_0`, Gated DeltaNet + Gated GQA + SwiGLU + Partial RoPE) on WebGPU,
+ *   along with tree-shakeable Gemma 4 (`Q4_0`, GeGLU) fundamentals.
+ *   Mirrors the verified math in `scripts/boot/metal/kernel/` with feature
+ *   gating for `shader-f16` and `subgroups`.
  */
 
 export interface ShaderFeatureFlags {
@@ -10,14 +11,7 @@ export interface ShaderFeatureFlags {
   readonly useSubgroups?: boolean | undefined
 }
 
-/**
- * Generates the fused `Q4_0` dequantize + matrix-vector multiply WGSL shader.
- * Each `Q4_0` block packs 32 int4 weights into 18 bytes: 2-byte IEEE 754 f16
- * scale followed by 16 bytes of low/high nibbles (centered by subtracting 8).
- */
-export function buildQ4_0MatvecShader(
-  features: ShaderFeatureFlags = {},
-): string {
+function buildShaderHeader(features: ShaderFeatureFlags): string {
   const directives: string[] = []
   if (features.useF16) {
     directives.push('enable f16;')
@@ -25,8 +19,11 @@ export function buildQ4_0MatvecShader(
   if (features.useSubgroups) {
     directives.push('enable subgroups;')
   }
-  const header = directives.length > 0 ? `${directives.join('\n')}\n\n` : ''
-  const reduceBlock = features.useSubgroups
+  return directives.length > 0 ? `${directives.join('\n')}\n\n` : ''
+}
+
+function buildWorkgroupReduce(features: ShaderFeatureFlags): string {
+  return features.useSubgroups
     ? `  var sum = subgroupAdd(acc);
   if (lid == 0u) {
     output[row] = sum;
@@ -45,7 +42,36 @@ export function buildQ4_0MatvecShader(
   if (lid == 0u) {
     output[row] = shared_acc[0];
   }`
+}
 
+const BYTE_READ_HELPERS = `fn read_u8(byte_offset: u32) -> u32 {
+  let word = weights_u32[byte_offset >> 2u];
+  return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+fn read_i8(byte_offset: u32) -> i32 {
+  let v = i32(read_u8(byte_offset));
+  return select(v, v - 256, v >= 128);
+}
+
+fn read_f16(byte_offset: u32) -> f32 {
+  let lo = read_u8(byte_offset);
+  let hi = read_u8(byte_offset + 1u);
+  let bits = lo | (hi << 8u);
+  return unpack2x16float(bits).x;
+}`
+
+/**
+ * Generates the fused `Q6_K` dequantize + matrix-vector multiply WGSL shader.
+ * Each `Q6_K` super-block packs 256 6-bit weights into 210 bytes:
+ * `ql[128]` (low 4 bits), `qh[64]` (high 2 bits), `scales[16]` (int8),
+ * and `d` (IEEE 754 fp16 super-block scale).
+ */
+export function buildQ6_KMatvecShader(
+  features: ShaderFeatureFlags = {},
+): string {
+  const header = buildShaderHeader(features)
+  const reduceBlock = buildWorkgroupReduce(features)
   return `${header}struct Uniforms {
   rows: u32,
   cols: u32,
@@ -60,17 +86,143 @@ export function buildQ4_0MatvecShader(
 
 var<workgroup> shared_acc: array<f32, 256>;
 
-fn read_u8(byte_offset: u32) -> u32 {
-  let word = weights_u32[byte_offset >> 2u];
-  return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
+${BYTE_READ_HELPERS}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+  let row = wg_id.x;
+  if (row >= params.rows) { return; }
+  let lid = local_id.x;
+  let blocks_per_row = params.cols / 256u;
+  let row_base = row * blocks_per_row * 210u;
+
+  var acc: f32 = 0.0;
+  var b = lid;
+  loop {
+    if (b >= blocks_per_row) { break; }
+    let block_off = row_base + b * 210u;
+    let d = read_f16(block_off + 208u);
+    let col_base = b * 256u;
+    var block_sum: f32 = 0.0;
+    for (var half = 0u; half < 2u; half = half + 1u) {
+      let ql_base = block_off + half * 64u;
+      let qh_base = block_off + 128u + half * 32u;
+      let sc_base = block_off + 192u + half * 8u;
+      let x_base = col_base + half * 128u;
+      for (var l = 0u; l < 32u; l = l + 1u) {
+        let is_idx = l >> 4u;
+        let ql0 = read_u8(ql_base + l);
+        let ql1 = read_u8(ql_base + l + 32u);
+        let qh = read_u8(qh_base + l);
+        let q1 = f32(i32((ql0 & 0xfu) | (((qh >> 0u) & 3u) << 4u)) - 32);
+        let q2 = f32(i32((ql1 & 0xfu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+        let q3 = f32(i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+        let q4 = f32(i32((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+        let sc0 = f32(read_i8(sc_base + is_idx + 0u));
+        let sc2 = f32(read_i8(sc_base + is_idx + 2u));
+        let sc4 = f32(read_i8(sc_base + is_idx + 4u));
+        let sc6 = f32(read_i8(sc_base + is_idx + 6u));
+        block_sum = block_sum
+          + sc0 * q1 * input_vec[x_base + l + 0u]
+          + sc2 * q2 * input_vec[x_base + l + 32u]
+          + sc4 * q3 * input_vec[x_base + l + 64u]
+          + sc6 * q4 * input_vec[x_base + l + 96u];
+      }
+    }
+    acc = acc + d * block_sum;
+    b = b + 256u;
+  }
+
+${reduceBlock}
+}
+`
 }
 
-fn read_f16(byte_offset: u32) -> f32 {
-  let lo = read_u8(byte_offset);
-  let hi = read_u8(byte_offset + 1u);
-  let bits = lo | (hi << 8u);
-  return unpack2x16float(bits).x;
+/**
+ * Generates the fused `Q8_0` dequantize + matrix-vector multiply WGSL shader.
+ * Each `Q8_0` block packs 32 signed int8 weights into 34 bytes: 2-byte fp16
+ * scale followed by 32 int8 weights.
+ */
+export function buildQ8_0MatvecShader(
+  features: ShaderFeatureFlags = {},
+): string {
+  const header = buildShaderHeader(features)
+  const reduceBlock = buildWorkgroupReduce(features)
+  return `${header}struct Uniforms {
+  rows: u32,
+  cols: u32,
+  row_offset: u32,
+  _pad: u32,
 }
+
+@group(0) @binding(0) var<uniform> params: Uniforms;
+@group(0) @binding(1) var<storage, read> weights_u32: array<u32>;
+@group(0) @binding(2) var<storage, read> input_vec: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+
+var<workgroup> shared_acc: array<f32, 256>;
+
+${BYTE_READ_HELPERS}
+
+@compute @workgroup_size(256)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+) {
+  let row = wg_id.x;
+  if (row >= params.rows) { return; }
+  let lid = local_id.x;
+  let blocks_per_row = params.cols / 32u;
+  let row_base = row * blocks_per_row * 34u;
+
+  var acc: f32 = 0.0;
+  var b = lid;
+  loop {
+    if (b >= blocks_per_row) { break; }
+    let block_off = row_base + b * 34u;
+    let scale = read_f16(block_off);
+    let col_base = b * 32u;
+    var block_sum: f32 = 0.0;
+    for (var i = 0u; i < 32u; i = i + 1u) {
+      let q = f32(read_i8(block_off + 2u + i));
+      block_sum = block_sum + q * input_vec[col_base + i];
+    }
+    acc = acc + scale * block_sum;
+    b = b + 256u;
+  }
+
+${reduceBlock}
+}
+`
+}
+
+/**
+ * Generates the fused `Q4_0` dequantize + matrix-vector multiply WGSL shader
+ * (preserved for optional Gemma 4 models; tree-shaken when unused).
+ */
+export function buildQ4_0MatvecShader(
+  features: ShaderFeatureFlags = {},
+): string {
+  const header = buildShaderHeader(features)
+  const reduceBlock = buildWorkgroupReduce(features)
+  return `${header}struct Uniforms {
+  rows: u32,
+  cols: u32,
+  row_offset: u32,
+  _pad: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: Uniforms;
+@group(0) @binding(1) var<storage, read> weights_u32: array<u32>;
+@group(0) @binding(2) var<storage, read> input_vec: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+
+var<workgroup> shared_acc: array<f32, 256>;
+
+${BYTE_READ_HELPERS}
 
 @compute @workgroup_size(256)
 fn main(
@@ -107,8 +259,8 @@ ${reduceBlock}
 }
 
 /**
- * Generates the Gemma RMSNorm WGSL shader (`x * rsqrt(mean(x^2) + eps) * (1 +
- * w)`).
+ * Generates the RMSNorm WGSL shader (`x * rsqrt(mean(x^2) + eps) * (w +
+ * bias)`).
  */
 export function buildRmsNormShader(): string {
   return `struct NormUniforms {
@@ -160,7 +312,36 @@ fn main(@builtin(local_invocation_id) local_id: vec3<u32>) {
 }
 
 /**
- * Generates the fused GeGLU activation WGSL shader (`gelu_tanh(gate) * up`).
+ * Generates the fused SwiGLU activation WGSL shader (`silu(gate) * up`) used
+ * by Qwen3.5 feed-forward layers.
+ */
+export function buildSwiGluShader(): string {
+  return `struct ActUniforms {
+  len: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: ActUniforms;
+@group(0) @binding(1) var<storage, read> gate: array<f32>;
+@group(0) @binding(2) var<storage, read> up: array<f32>;
+@group(0) @binding(3) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x;
+  if (i >= params.len) { return; }
+  let x = gate[i];
+  let silu = x / (1.0 + exp(-x));
+  output[i] = silu * up[i];
+}
+`
+}
+
+/**
+ * Generates the fused GeGLU activation WGSL shader (`gelu_tanh(gate) * up`)
+ * preserved for optional Gemma 4 models.
  */
 export function buildGeGluShader(): string {
   return `struct ActUniforms {
@@ -188,15 +369,134 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /**
- * Generates the Rotary Position Embedding (RoPE) WGSL shader supporting both
- * sliding-window and global attention theta frequencies.
+ * Generates the causal depthwise conv1d (`k = 4`) + SiLU WGSL shader used by
+ * Qwen3.5 Gated DeltaNet linear-attention layers.
+ */
+export function buildConv1dSiluShader(): string {
+  return `struct ConvUniforms {
+  channels: u32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: ConvUniforms;
+@group(0) @binding(1) var<storage, read> cur_in: array<f32>;
+@group(0) @binding(2) var<storage, read> conv_w: array<f32>;
+@group(0) @binding(3) var<storage, read_write> conv_state: array<f32>;
+@group(0) @binding(4) var<storage, read_write> output: array<f32>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let ch = gid.x;
+  if (ch >= params.channels) { return; }
+  let s0 = conv_state[ch];
+  let s1 = conv_state[params.channels + ch];
+  let s2 = conv_state[2u * params.channels + ch];
+  let cur = cur_in[ch];
+  let w_off = ch * 4u;
+  let sum = s0 * conv_w[w_off] + s1 * conv_w[w_off + 1u] + s2 * conv_w[w_off + 2u] + cur * conv_w[w_off + 3u];
+  conv_state[ch] = s1;
+  conv_state[params.channels + ch] = s2;
+  conv_state[2u * params.channels + ch] = cur;
+  output[ch] = sum / (1.0 + exp(-sum));
+}
+`
+}
+
+/**
+ * Generates the Gated DeltaNet recurrent state update + gated RMSNorm WGSL
+ * shader (32 value heads, `kh = h % 16`, state matrix `128 x 128` per head).
+ */
+export function buildDeltaNetShader(): string {
+  return `struct DeltaNetUniforms {
+  n_k_heads: u32,
+  n_v_heads: u32,
+  state_dim: u32,
+  eps: f32,
+  scale: f32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: DeltaNetUniforms;
+@group(0) @binding(1) var<storage, read> qkv: array<f32>;
+@group(0) @binding(2) var<storage, read> z_gate: array<f32>;
+@group(0) @binding(3) var<storage, read> beta_gexp: array<f32>;
+@group(0) @binding(4) var<storage, read> norm_w: array<f32>;
+@group(0) @binding(5) var<storage, read_write> state_mat: array<f32>;
+@group(0) @binding(6) var<storage, read_write> output: array<f32>;
+
+var<workgroup> out_head: array<f32, 128>;
+var<workgroup> sq_scratch: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn main(
+  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+  let h = wg_id.x;
+  let j = lid.x;
+  if (h >= params.n_v_heads || j >= params.state_dim) { return; }
+  let kh = h % params.n_k_heads;
+  let key_dim = params.n_k_heads * params.state_dim;
+  let q_off = kh * params.state_dim;
+  let k_off = key_dim + kh * params.state_dim;
+  let v_off = 2u * key_dim + h * params.state_dim;
+  let beta = beta_gexp[h];
+  let g_exp = beta_gexp[params.n_v_heads + h];
+  let row_base = (h * params.state_dim + j) * params.state_dim;
+
+  var pred: f32 = 0.0;
+  for (var i = 0u; i < params.state_dim; i = i + 1u) {
+    let s = state_mat[row_base + i] * g_exp;
+    state_mat[row_base + i] = s;
+    pred = pred + s * qkv[k_off + i];
+  }
+  let delta_j = (qkv[v_off + j] - pred) * beta;
+  var out_j: f32 = 0.0;
+  for (var i = 0u; i < params.state_dim; i = i + 1u) {
+    let s = state_mat[row_base + i] + delta_j * qkv[k_off + i];
+    state_mat[row_base + i] = s;
+    out_j = out_j + s * qkv[q_off + i];
+  }
+  let v_scaled = out_j * params.scale;
+  out_head[j] = v_scaled;
+  sq_scratch[j] = v_scaled * v_scaled;
+  workgroupBarrier();
+  var stride = 64u;
+  loop {
+    if (stride == 0u) { break; }
+    if (j < stride) {
+      sq_scratch[j] = sq_scratch[j] + sq_scratch[j + stride];
+    }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv_rms = inverseSqrt(sq_scratch[0] / f32(params.state_dim) + params.eps);
+  let z = z_gate[h * params.state_dim + j];
+  let silu_z = z / (1.0 + exp(-z));
+  output[h * params.state_dim + j] = out_head[j] * inv_rms * norm_w[j] * silu_z;
+}
+`
+}
+
+/**
+ * Generates the Rotary Position Embedding (RoPE) WGSL shader supporting partial
+ * NeoX rotation (`rope_dim <= head_dim`, e.g. 64/256 for Qwen3.5) and full
+ * RoPE.
  */
 export function buildRopeShader(): string {
   return `struct RopeUniforms {
   head_dim: u32,
   num_heads: u32,
   position: u32,
+  rope_dim: u32,
   theta: f32,
+  _p0: u32,
+  _p1: u32,
+  _p2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: RopeUniforms;
@@ -204,13 +504,14 @@ export function buildRopeShader(): string {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let half_dim = params.head_dim / 2u;
+  let rot_dim = select(params.head_dim, params.rope_dim, params.rope_dim > 0u);
+  let half_dim = rot_dim / 2u;
   let total_pairs = params.num_heads * half_dim;
   let idx = gid.x;
   if (idx >= total_pairs) { return; }
   let head = idx / half_dim;
   let pair = idx % half_dim;
-  let freq = 1.0 / pow(params.theta, f32(2u * pair) / f32(params.head_dim));
+  let freq = 1.0 / pow(params.theta, f32(2u * pair) / f32(rot_dim));
   let angle = f32(params.position) * freq;
   let c = cos(angle);
   let s = sin(angle);
@@ -224,8 +525,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /**
- * Generates the causal Grouped-Query Attention (GQA) WGSL shader with
- * sliding-window masking over pre-allocated KV-cache storage buffers.
+ * Generates the causal Grouped-Query Attention (GQA) WGSL shader supporting
+ * optional output sigmoid gating (Qwen3.5) and sliding-window masking.
  */
 export function buildAttentionShader(): string {
   return `struct AttnUniforms {
@@ -235,7 +536,7 @@ export function buildAttentionShader(): string {
   seq_len: u32,
   window_size: u32,
   scale: f32,
-  _p0: u32,
+  use_gate: u32,
   _p1: u32,
 }
 
@@ -243,7 +544,8 @@ export function buildAttentionShader(): string {
 @group(0) @binding(1) var<storage, read> q_vec: array<f32>;
 @group(0) @binding(2) var<storage, read> k_cache: array<f32>;
 @group(0) @binding(3) var<storage, read> v_cache: array<f32>;
-@group(0) @binding(4) var<storage, read_write> output: array<f32>;
+@group(0) @binding(4) var<storage, read> gate_vec: array<f32>;
+@group(0) @binding(5) var<storage, read_write> output: array<f32>;
 
 @compute @workgroup_size(64)
 fn main(
@@ -282,7 +584,12 @@ fn main(
     sum_exp = sum_exp + w;
     acc = acc + w * v_cache[k_base + d];
   }
-  output[head * params.head_dim + d] = acc / max(sum_exp, 1e-12);
+  var val = acc / max(sum_exp, 1e-12);
+  if (params.use_gate != 0u) {
+    let g = gate_vec[head * params.head_dim + d];
+    val = val / (1.0 + exp(-g));
+  }
+  output[head * params.head_dim + d] = val;
 }
 `
 }

@@ -1,8 +1,9 @@
 /**
- * @file Browser WebGPU backend (`createWebGpuBackend`) that streams Gemma GGUF
- *   weights in bounded chunks (32 MiB–256 MiB) via HTTP Range or pre-split
- *   shards, caches them in OPFS, keeps Per-Layer Embeddings (PLE) off-GPU in
- *   OPFS, and uploads active tensors into sliced WebGPU storage buffers.
+ * @file Browser WebGPU backend (`createWebGpuBackend`) that streams Aiah's
+ *   pinned Qwen3.5-4B `Q6_K` GGUF weights (or optional Gemma 4 checkpoints) in
+ *   bounded chunks (32 MiB–256 MiB) via HTTP Range or pre-split shards, caches
+ *   them in OPFS, and uploads active tensors into sliced WebGPU storage
+ *   buffers.
  */
 
 import type { AiahBackend, BackendAvailability } from '../../backends/types.mts'
@@ -17,28 +18,33 @@ import {
 import {
   DEFAULT_CHUNK_BYTES,
   DEFAULT_MAX_BINDING_BYTES,
-  extractGemmaConfig,
+  extractModelConfig,
   parseGgufHeader,
   planTensorBuffers,
-  type GemmaModelConfig,
   type GgufHeader,
+  type GgufModelConfig,
   type TensorBufferPlan,
   type TensorBufferSlice,
 } from '../gguf.mts'
 import {
   buildArgmaxShader,
   buildAttentionShader,
+  buildConv1dSiluShader,
+  buildDeltaNetShader,
   buildGeGluShader,
   buildQ4_0MatvecShader,
+  buildQ6_KMatvecShader,
+  buildQ8_0MatvecShader,
   buildResidualAddShader,
   buildRmsNormShader,
   buildRopeShader,
+  buildSwiGluShader,
 } from './shaders.mts'
 import { createWebGpuSession, type WebGpuDecodeOptions } from './decode.mts'
 
-export const DEFAULT_GEMMA_WEBGPU_URL =
-  'https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF/resolve/2a8538c2e2d4687953a86c422c7c623cfd022880/gemma-4-E2B-it-Q4_0.gguf'
-export const DEFAULT_GEMMA_WEBGPU_BYTES = 2_841_481_184
+export const DEFAULT_WEBGPU_MODEL_URL =
+  'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q6_K.gguf'
+export const DEFAULT_WEBGPU_MODEL_BYTES = 3_525_956_768
 export const DEFAULT_HEADER_PROBE_BYTES = 16 * 1024 * 1024
 export const MIN_REQUIRED_BUFFER_BYTES = 64 * 1024 * 1024
 
@@ -101,7 +107,7 @@ export interface WebGpuUploadedTensor {
 }
 
 export interface WebGpuLoadedModel {
-  readonly config: GemmaModelConfig
+  readonly config: GgufModelConfig
   readonly device: WebGpuDeviceLike
   readonly features: {
     readonly useF16: boolean
@@ -113,11 +119,16 @@ export interface WebGpuLoadedModel {
   readonly shaders: {
     readonly argmax: string
     readonly attention: string
-    readonly geglu: string
-    readonly matvecQ4_0: string
+    readonly conv1dSilu?: string | undefined
+    readonly deltaNet?: string | undefined
+    readonly geglu?: string | undefined
+    readonly matvecQ4_0?: string | undefined
+    readonly matvecQ6_K?: string | undefined
+    readonly matvecQ8_0?: string | undefined
     readonly residualAdd: string
     readonly rmsNorm: string
     readonly rope: string
+    readonly swiglu?: string | undefined
   }
   readonly uploadedTensors: readonly WebGpuUploadedTensor[]
   destroy(): void
@@ -130,11 +141,12 @@ export interface WebGpuBackendOptions {
    */
   readonly chunkBytes?: number | undefined
   /**
-   * Decode-loop options (`maxTokens`, `maxSeqLen`, custom `stepToken`).
+   * Decode-loop options (`maxTokens`, `maxSeqLen`, `reasoningBudget`, custom
+   * `stepToken`).
    */
   readonly decode?: WebGpuDecodeOptions | undefined
   /**
-   * Optional per-chunk SHA-256 hex digests (matching `gemma.pin`).
+   * Optional per-chunk SHA-256 hex digests (matching `model.pin`).
    */
   readonly expectedSha256s?: readonly string[] | undefined
   readonly fetch?: typeof fetch | undefined
@@ -147,7 +159,8 @@ export interface WebGpuBackendOptions {
    */
   readonly headerBytes?: number | undefined
   /**
-   * Keep `per_layer_token_embd` in OPFS instead of GPU VRAM (default true).
+   * Keep `per_layer_token_embd` in OPFS instead of GPU VRAM when present
+   * (default true; Qwen3.5 has no PLE table).
    */
   readonly keepPleInOpfs?: boolean | undefined
   readonly modelBytes?: number | undefined
@@ -192,7 +205,7 @@ function alignUp4(bytes: number): number {
 
 /**
  * Probes WebGPU availability and checks whether the adapter's buffer limits
- * can host sliced Gemma tensors.
+ * can host sliced model tensors.
  */
 export async function probeWebGpuAvailability(
   gpu?: WebGpuNavigatorLike | undefined,
@@ -219,7 +232,7 @@ export async function probeWebGpuAvailability(
   ) {
     return {
       available: false,
-      reason: `WebGPU adapter buffer limits (${adapter.limits.maxStorageBufferBindingSize} bytes) are below the ${MIN_REQUIRED_BUFFER_BYTES}-byte minimum for sliced Gemma tensors.`,
+      reason: `WebGPU adapter buffer limits (${adapter.limits.maxStorageBufferBindingSize} bytes) are below the ${MIN_REQUIRED_BUFFER_BYTES}-byte minimum for sliced model tensors.`,
     }
   }
   return { available: true }
@@ -319,9 +332,9 @@ async function acquireWebGpuDevice(
 /**
  * Streams a GGUF checkpoint in bounded chunks (32 MiB–256 MiB), parses its
  * header, uploads GPU tensor slices `<= maxStorageBufferBindingSize`, and
- * leaves Per-Layer Embeddings (PLE) in OPFS for on-demand row reads.
+ * compiles only the WGSL shaders needed by the loaded architecture.
  */
-export async function loadWebGpuGemmaModel(
+export async function loadWebGpuModel(
   options: WebGpuBackendOptions = {},
   abortSignal?: AbortSignal | undefined,
 ): Promise<WebGpuLoadedModel> {
@@ -329,7 +342,7 @@ export async function loadWebGpuGemmaModel(
     options.gpu,
   )
 
-  const totalBytes = options.modelBytes ?? DEFAULT_GEMMA_WEBGPU_BYTES
+  const totalBytes = options.modelBytes ?? DEFAULT_WEBGPU_MODEL_BYTES
   const storage =
     options.storage ??
     (options.opfsDirectory !== undefined
@@ -344,7 +357,7 @@ export async function loadWebGpuGemmaModel(
     shardUrls: options.shardUrls,
     storage,
     totalBytes,
-    url: options.modelUrl ?? DEFAULT_GEMMA_WEBGPU_URL,
+    url: options.modelUrl ?? DEFAULT_WEBGPU_MODEL_URL,
   })
 
   const headerLength = Math.min(
@@ -354,7 +367,7 @@ export async function loadWebGpuGemmaModel(
   const header = parseGgufHeader(
     await reader.readRange(0, headerLength, abortSignal),
   )
-  const config = extractGemmaConfig(header)
+  const config = extractModelConfig(header)
 
   const maxBindingBytes = Math.min(
     device.limits.maxStorageBufferBindingSize || DEFAULT_MAX_BINDING_BYTES,
@@ -371,17 +384,33 @@ export async function loadWebGpuGemmaModel(
     abortSignal,
   )
 
-  const shaders = {
-    argmax: buildArgmaxShader(),
-    attention: buildAttentionShader(),
-    geglu: buildGeGluShader(),
-    matvecQ4_0: buildQ4_0MatvecShader({ useF16, useSubgroups }),
-    residualAdd: buildResidualAddShader(),
-    rmsNorm: buildRmsNormShader(),
-    rope: buildRopeShader(),
-  }
+  const isGemma = config.architecture.startsWith('gemma')
+  const shaders: WebGpuLoadedModel['shaders'] = isGemma
+    ? {
+        argmax: buildArgmaxShader(),
+        attention: buildAttentionShader(),
+        geglu: buildGeGluShader(),
+        matvecQ4_0: buildQ4_0MatvecShader({ useF16, useSubgroups }),
+        residualAdd: buildResidualAddShader(),
+        rmsNorm: buildRmsNormShader(),
+        rope: buildRopeShader(),
+      }
+    : {
+        argmax: buildArgmaxShader(),
+        attention: buildAttentionShader(),
+        conv1dSilu: buildConv1dSiluShader(),
+        deltaNet: buildDeltaNetShader(),
+        matvecQ6_K: buildQ6_KMatvecShader({ useF16, useSubgroups }),
+        matvecQ8_0: buildQ8_0MatvecShader({ useF16, useSubgroups }),
+        residualAdd: buildResidualAddShader(),
+        rmsNorm: buildRmsNormShader(),
+        rope: buildRopeShader(),
+        swiglu: buildSwiGluShader(),
+      }
   for (const code of Object.values(shaders)) {
-    device.createShaderModule?.({ code })
+    if (code !== undefined) {
+      device.createShaderModule?.({ code })
+    }
   }
 
   const pleSlice = plan.slices.find(slice => slice.storage === 'opfs')
@@ -406,7 +435,7 @@ export async function loadWebGpuGemmaModel(
 }
 
 /**
- * Creates an Aiah WebGPU browser backend (`AiahBackend`) that streams Gemma
+ * Creates an Aiah WebGPU browser backend (`AiahBackend`) that streams model
  * weights in bounded chunks (default 32 MiB, up to 256 MiB) into OPFS + sliced
  * WebGPU storage buffers.
  */
@@ -434,7 +463,7 @@ export function createWebGpuBackend(
             createOptions.signal instanceof AbortSignal
               ? createOptions.signal
               : undefined
-          const loaded = await loadWebGpuGemmaModel(options, signal)
+          const loaded = await loadWebGpuModel(options, signal)
           if (options.runSession !== undefined) {
             return options.runSession(loaded)
           }

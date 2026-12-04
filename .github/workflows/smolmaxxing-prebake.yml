@@ -12,7 +12,7 @@ on:
       - '!patches/smolmaxxing/**/*.md'
       - 'scripts/prebake/runtime.Dockerfile'
       - 'scripts/smolmaxxing/runtime.pin'
-      - 'scripts/smolmaxxing/gemma.pin'
+      - 'scripts/smolmaxxing/model.pin'
 
 permissions:
   contents: read
@@ -127,7 +127,7 @@ jobs:
       - name: Verify package and identify the Gemma validation
         id: validation
         env:
-          INPUTS: ${{ hashFiles('scripts/smolmaxxing/gemma.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.py') }}
+          INPUTS: ${{ hashFiles('scripts/smolmaxxing/model.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.py') }}
           BUILD_KEY: ${{ steps.build.outputs.key }}
         run: |
           (cd prebake && sha256sum -c SHA256SUMS)
@@ -186,7 +186,7 @@ jobs:
           BUILD_KEY: ${{ steps.build.outputs.key }}
         run: |
           printf '%s\n' "$VERIFIED_KEY" > verified-prebake
-          cp scripts/smolmaxxing/gemma.pin prebake/
+          cp scripts/smolmaxxing/model.pin prebake/
           printf 'build=%s\nverified=%s\n' "$BUILD_KEY" "$VERIFIED_KEY" > prebake/keys
       - name: Save runtime package
         if: steps.recovery-check.outputs.usable != 'true' && steps.runtime-check.outputs.usable != 'true'

@@ -85,11 +85,11 @@ jobs:
             nice -n 19 "$metal_bin_dir/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
-          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" node scripts/boot/metal/gemma.mts fetch "$guest"
+          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" node scripts/boot/metal/guest.mts fetch "$guest"
           wait "$kvm_pid"
           sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_bin_dir/aiah-kvm" "$(command -v node)" \
-            scripts/boot/metal/gemma.mts run "$guest" 2,236778,900,236743,236778,578 3 | tee "$RUNNER_TEMP/metal.log"
-          diff -u <(printf '%s\n' 'token 236743' 'token 236812' 'token 108') <(grep '^token ' "$RUNNER_TEMP/metal.log")
+            scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
+          diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
           if [[ "${bin_hit:-false}" != "true" ]]; then
             node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true
           fi
@@ -160,7 +160,7 @@ jobs:
           GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.hugetlb=1}" \
           ./lib64/ld-linux-x86-64.so.2 --library-path ./lib/x86_64-linux-gnu ./usr/local/bin/llama-server \
             -m "$model" --host 127.0.0.1 --port 8402 -c 4096 --ubatch-size 128 -t "$(nproc)" -np 1 --jinja \
-            --reasoning-budget 0 --no-warmup --chat-template-kwargs '{"enable_thinking":false}' \
+            --reasoning-budget 256 --no-warmup \
             >"$RUNNER_TEMP/direct.log" 2>&1 &
       - name: Compare bare-metal tokens with the pinned server
         if: inputs.sweep == 'publish-metal'
@@ -202,8 +202,8 @@ jobs:
         if: inputs.sweep == 'publish-metal'
         run: |
           mkdir "$RUNNER_TEMP/guest-release"
-          cp "$GEMMA_GUEST/gemma.elf" LICENSE "$RUNNER_TEMP/guest-release/"
-          sed -n '4p' scripts/smolmaxxing/gemma.pin > "$RUNNER_TEMP/guest-release/model.sha256"
+          cp "$GEMMA_GUEST/aiah-metal.elf" LICENSE "$RUNNER_TEMP/guest-release/"
+          sed -n '4p' scripts/smolmaxxing/model.pin > "$RUNNER_TEMP/guest-release/model.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.sweep == 'publish-metal'
         with:
@@ -265,9 +265,9 @@ jobs:
             -t "$image:gemma-metal" --metadata-file "$RUNNER_TEMP/metadata.json" \
             -f - guest <<'EOF'
           FROM scratch
-          COPY gemma.elf LICENSE LICENSE-llama LICENSE-smolmaxxing model.sha256 /
+          COPY aiah-metal.elf LICENSE LICENSE-llama LICENSE-smolmaxxing model.sha256 /
           COPY --chmod=0755 aiah-metal-tokenizer /usr/local/bin/aiah-metal-tokenizer
           EOF
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/metadata.json")
-          pin="$image@$digest $(sha256sum guest/gemma.elf | cut -d' ' -f1) $(cat guest/model.sha256) $(sha256sum guest/aiah-metal-tokenizer | cut -d' ' -f1)"
+          pin="$image@$digest $(sha256sum guest/aiah-metal.elf | cut -d' ' -f1) $(cat guest/model.sha256) $(sha256sum guest/aiah-metal-tokenizer | cut -d' ' -f1)"
           echo "$pin" | tee -a "$GITHUB_STEP_SUMMARY"

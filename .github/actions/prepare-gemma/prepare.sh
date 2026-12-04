@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pin="$AIAH_ROOT/scripts/smolmaxxing/gemma.pin"
+pin="$AIAH_ROOT/scripts/smolmaxxing/model.pin"
 { read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
 key="aiah-gguf-v1-$digest"
@@ -11,7 +11,7 @@ if [[ ${1:-} == save ]]; then
   if [[ -n ${STATE_metal_pid:-} ]]; then
     kill -- -"$STATE_metal_pid" >/dev/null 2>&1 || kill "$STATE_metal_pid" >/dev/null 2>&1 || true
     # Include timings and token counts for diagnosing client deadlines.
-    grep -E '^metal-generation |^Error: Gemma guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
+    grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
   fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -n ${STATE_metal_prefix_key:-} && -d ${STATE_metal_prefix_cache:-} ]]; then
     post_sig=$(find "$STATE_metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
@@ -169,7 +169,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
 fi
 if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
   # Fetch verifies the model ranges while downloading directly into the guest mount.
-  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/gemma.mts" fetch "$metal_dir"
+  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
   cached="$metal_dir/model.gguf"
 elif ! valid; then
   restored=false
@@ -205,8 +205,8 @@ if [[ -n $metal_dir ]]; then
     pre_sig=$(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
     echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
   fi
-  if [[ ! -f $metal_dir/gemma.elf ]]; then
-    DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/gemma.mts" prepare "$metal_dir" "$cached"
+  if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
+    DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi
   # The private weights filesystem is mounted noexec.
   metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")
@@ -236,8 +236,7 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
   if [[ ${INPUT_WARMUP:-true} == false ]]; then warmup_args+=(--no-warmup); fi
   start_ms=$(date +%s%3N)
   id=$(docker run -d -p 127.0.0.1::8080 -v "$cached:/model.gguf:ro" "$INPUT_IMAGE" \
-    --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t "$(nproc)" -c "$context" -np 1 --reasoning-budget 0 ${warmup_args[@]+"${warmup_args[@]}"} \
-    --chat-template-kwargs '{"enable_thinking":false}')
+    --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t "$(nproc)" -c "$context" -np 1 --reasoning-budget 256 ${warmup_args[@]+"${warmup_args[@]}"})
   echo "container=$id" >> "$GITHUB_STATE"
   port=$(docker port "$id" 8080/tcp)
   endpoint="http://$port"

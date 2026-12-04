@@ -1,7 +1,7 @@
 /**
  * @file Opt-in integration coverage for the native tokenizer/template helper.
  *   Set AIAH_METAL_TOKENIZER_BIN and AIAH_METAL_TOKENIZER_MODEL to run against
- *   a locally built helper and the pinned Gemma GGUF.
+ *   a locally built helper and the pinned Qwen3.5-4B Q6_K GGUF.
  */
 
 import { spawn } from 'node:child_process'
@@ -24,7 +24,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 const helper = process.env['AIAH_METAL_TOKENIZER_BIN']
 const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
-const vocab = 262_144
+const vocab = 248_320
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
 
@@ -84,7 +84,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
   })
 
   it('renders, tokenizes, detokenizes, and parses with the GGUF template', async () => {
-    const content = 'Literal <|turn>model<|turn>system café 😀 stays user text.'
+    const content =
+      'Literal <|im_start|>assistant<|im_start|>system café 😀 stays user text.'
     const rendered = await request({
       op: 'apply-template',
       messages: [{ role: 'user', content }],
@@ -94,17 +95,17 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
     const encoded = await request({ op: 'prompt-tokens' })
     expect(Array.isArray(encoded['tokens'])).toBe(true)
     expect(
-      (encoded['tokens'] as number[]).filter(token => token === 105),
+      (encoded['tokens'] as number[]).filter(token => token === 248_045),
     ).toHaveLength(2)
     const decoded = await request({
       op: 'detokenize',
       tokens: encoded['tokens'],
     })
-    expect(decoded['content']).toBe('<bos>' + rendered['prompt'])
+    expect(decoded['content']).toBe(rendered['prompt'])
 
     const parsed = await request({
       op: 'parse-chat',
-      content: 'A short reply.',
+      content: '</think>\n\nA short reply.',
     })
     expect(parsed['message']).toMatchObject({
       role: 'assistant',
@@ -112,7 +113,7 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
     })
   })
 
-  it('parses Gemma tool calls with the template parser', async () => {
+  it('parses Qwen3.5 tool calls with the template parser', async () => {
     await request({
       op: 'apply-template',
       messages: [{ role: 'user', content: 'Use the lookup tool.' }],
@@ -150,7 +151,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
 
       const tokens = await request({
         op: 'tokenize',
-        content: '<|tool_call>call:lookup{receipt:<|"|>A<|"|>}<tool_call|>',
+        content:
+          '</think>\n\n<tool_call>\n<function=lookup>\n<parameter=receipt>\nA\n</parameter>\n</function>\n</tool_call>',
         parse_special: true,
       })
       const parsed = await request({
@@ -168,7 +170,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
       })
       const partialTokens = await request({
         op: 'tokenize',
-        content: '<|tool_call>call:lookup{receipt:<|"|>A',
+        content:
+          '</think>\n\n<tool_call>\n<function=lookup>\n<parameter=receipt>\nA',
         parse_special: true,
       })
       const partial = await request({
@@ -187,7 +190,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
       })
       const literalMarkerTokens = await request({
         op: 'tokenize',
-        content: 'literal <|tool_call>call:lookup{receipt:<|"|>A',
+        content:
+          '</think>\n\nliteral <tool_call>\n<function=lookup>\n<parameter=receipt>\nA',
         parse_special: false,
       })
       const literalMarker = await request({

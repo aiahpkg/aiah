@@ -22,6 +22,7 @@ namespace {
 constexpr size_t kMaxLineBytes = 8 * 1024 * 1024;
 constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
 constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
+constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
 
@@ -31,6 +32,10 @@ struct SamplerState {
   int logits_fd = -1;
   void *sampled_token_mapping = nullptr;
   uint32_t *sampled_token = nullptr;
+  int32_t reasoning_budget = 0;
+  int32_t reasoning_tokens = 0;
+  bool in_thinking = false;
+  llama_token end_think_token = LLAMA_TOKEN_NULL;
 
   ~SamplerState() { reset(); }
 
@@ -48,6 +53,10 @@ struct SamplerState {
     logits_fd = -1;
     sampled_token_mapping = nullptr;
     sampled_token = nullptr;
+    reasoning_budget = 0;
+    reasoning_tokens = 0;
+    in_thinking = false;
+    end_think_token = LLAMA_TOKEN_NULL;
   }
 };
 
@@ -193,8 +202,18 @@ common_json handle(const common_json &request, const llama_model *model,
     }
     common_chat_templates_inputs inputs;
     inputs.messages = common_chat_msgs_parse_oaicompat(request.at("messages"));
-    inputs.enable_thinking = false;
-    inputs.chat_template_kwargs["enable_thinking"] = "false";
+    int32_t reasoning_budget = kDefaultReasoningBudget;
+    if (request.contains("reasoning_budget") &&
+        request.at("reasoning_budget").is_number_integer()) {
+      reasoning_budget =
+          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
+      if (reasoning_budget < 0)
+        throw std::runtime_error("reasoning_budget must be non-negative");
+    }
+    const bool enable_thinking = reasoning_budget > 0;
+    inputs.enable_thinking = enable_thinking;
+    inputs.chat_template_kwargs["enable_thinking"] =
+        enable_thinking ? "true" : "false";
     inputs.add_generation_prompt =
         !request.contains("add_generation_prompt") ||
         !request.at("add_generation_prompt").is_boolean() ||
@@ -390,7 +409,8 @@ common_json handle(const common_json &request, const llama_model *model,
       const auto &key = item.key();
       if (key != "op" && key != "logits_path" && key != "temperature" &&
           key != "top_p" && key != "top_k" && key != "seed" &&
-          key != "presence_penalty" && key != "frequency_penalty") {
+          key != "presence_penalty" && key != "frequency_penalty" &&
+          key != "reasoning_budget") {
         if (key == "prompt_tokens")
           continue;
         throw std::runtime_error("unsupported sampler option: " + key);
@@ -523,12 +543,52 @@ common_json handle(const common_json &request, const llama_model *model,
       throw std::runtime_error(
           "sampled-token rendezvous does not support aligned atomic stores");
     }
+    const auto end_think_seq = tokenize(vocab, "</think>", false, true);
+    const bool prompt_opens_think =
+        !generation_prompt_state.empty() &&
+        generation_prompt_state.find("<think>") != std::string::npos &&
+        generation_prompt_state.find("</think>") == std::string::npos;
+    if (request.contains("reasoning_budget") &&
+        request.at("reasoning_budget").is_number_integer()) {
+      sampler_state.reasoning_budget =
+          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
+    } else if (prompt_opens_think) {
+      sampler_state.reasoning_budget = kDefaultReasoningBudget;
+    }
+    if (prompt_opens_think && !end_think_seq.empty()) {
+      sampler_state.in_thinking = true;
+      sampler_state.end_think_token = end_think_seq.front();
+    }
     return common_json::object({{"ready", true}});
   }
   if (op == "sample") {
     if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
         sampler_state.sampled_token == nullptr) {
       throw std::runtime_error("init-sampler must be called before sample");
+    }
+    // Enforce bounded thinking (<= reasoning_budget tokens) by forcing the
+    // single </think> token once the budget is exhausted (keeping any active
+    // grammar synchronized so post-think JSON / tool calls stay valid).
+    if (sampler_state.in_thinking &&
+        sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+        sampler_state.end_think_token != LLAMA_TOKEN_NULL) {
+      bool grammar_allows = true;
+      if (sampler_state.grammar != nullptr) {
+        llama_token_data end_data = {sampler_state.end_think_token, 1.0f, 0.0f};
+        llama_token_data_array end_arr = {&end_data, 1, -1, false};
+        llama_sampler_apply(sampler_state.grammar, &end_arr);
+        grammar_allows = end_data.logit != -INFINITY;
+      }
+      if (grammar_allows) {
+        sampler_state.in_thinking = false;
+        const llama_token forced = sampler_state.end_think_token;
+        if (sampler_state.grammar != nullptr)
+          llama_sampler_accept(sampler_state.grammar, forced);
+        llama_sampler_accept(sampler_state.chain, forced);
+        const uint32_t token = static_cast<uint32_t>(forced);
+        __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
+        return common_json::object({{"token", token}});
+      }
     }
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
     std::vector<float> logits(static_cast<size_t>(n_vocab));
@@ -547,7 +607,8 @@ common_json handle(const common_json &request, const llama_model *model,
       throw std::runtime_error("native sampler selected no token");
     }
     llama_token sampled = candidates.data[candidates.selected].id;
-    if (sampler_state.grammar != nullptr) {
+    const bool apply_grammar = sampler_state.grammar != nullptr;
+    if (apply_grammar) {
       llama_token_data single_data = {sampled, 1.0f, 0.0f};
       llama_token_data_array single = {&single_data, 1, -1, false};
       llama_sampler_apply(sampler_state.grammar, &single);
@@ -566,8 +627,14 @@ common_json handle(const common_json &request, const llama_model *model,
         sampled = candidates.data[candidates.selected].id;
       }
     }
+    if (sampler_state.in_thinking) {
+      sampler_state.reasoning_tokens += 1;
+      if (sampled == sampler_state.end_think_token) {
+        sampler_state.in_thinking = false;
+      }
+    }
     const uint32_t token = static_cast<uint32_t>(sampled);
-    if (sampler_state.grammar != nullptr)
+    if (apply_grammar)
       llama_sampler_accept(sampler_state.grammar,
                            static_cast<llama_token>(token));
     llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(token));

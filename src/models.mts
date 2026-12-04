@@ -13,6 +13,8 @@ export const MODELS = {
   geminiNano: 'Gemini Nano',
   gemma: 'Gemma',
   gemma4: 'Gemma 4',
+  qwen: 'Qwen',
+  qwen35: 'Qwen 3.5',
 } as const
 
 /**

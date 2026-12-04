@@ -6,13 +6,13 @@ import { mkdtemp, open, rm } from 'node:fs/promises'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mappedBytes, modelBase, ramSize } from '../stage.mts'
+import { cacheMapBytes, vocab } from '../stage.mts'
 
 const [dir, endpoint] = process.argv.slice(2)
 if (!dir || !endpoint) {
   throw new Error('check.mts GUEST_DIRECTORY LLAMA_URL')
 }
-const launcher = fileURLToPath(new URL('../gemma.mts', import.meta.url))
+const launcher = fileURLToPath(new URL('../guest.mts', import.meta.url))
 async function post(path: string, body: object) {
   const response = await fetch(new URL(path, endpoint), {
     method: 'POST',
@@ -92,7 +92,7 @@ for (const { prompt, count, ignoreEos, long, positions } of [
   let ready: number | undefined, first: number | undefined
   let onlineCpus: number | undefined
   for await (const line of createInterface({ input: guest.stdout })) {
-    if (line === 'Gemma weights ready') {
+    if (line.startsWith('Aiah weights ready')) {
       ready = Math.round(performance.now() - start)
     }
     const smp = /^SMP workers ready: (\d+)$/.exec(line)
@@ -110,7 +110,7 @@ for (const { prompt, count, ignoreEos, long, positions } of [
     const configuredCpus = Number(process.env.AIAH_METAL_VCPUS ?? 1)
     assert.equal(
       onlineCpus,
-      Math.min(configuredCpus, availableParallelism(), 2),
+      Math.min(configuredCpus, availableParallelism(), 4),
       'The guest did not start its requested vCPUs',
     )
   }
@@ -142,12 +142,12 @@ const prefix = prefixSource.tokens.slice(0, 129)
 assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
 const checkpoint = 128
 const changed = [...prefix]
-changed[10] = (changed[10] + 1) % 262_144
+changed[10] = (changed[10] + 1) % vocab
 assert.notEqual(changed[10], prefix[10])
 const cacheDir = await mkdtemp(join(tmpdir(), 'aiah-metal-prefix-check-'))
 const highRamPath = join(cacheDir, 'high-ram.sparse')
 const highRam = await open(highRamPath, 'w', 0o600)
-await highRam.truncate(ramSize - modelBase - mappedBytes)
+await highRam.truncate(cacheMapBytes)
 await highRam.close()
 async function runWithPrefixCache(
   tokens: number[],

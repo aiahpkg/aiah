@@ -7,6 +7,12 @@ import {
 import { createMockSession } from '../../../../src/mock.mts'
 
 describe('matchModelName', () => {
+  it('prefers Qwen 3.5 over bare Qwen', () => {
+    expect(matchModelName('I am Qwen3.5-4B.')).toBe('Qwen 3.5')
+    expect(matchModelName('Qwen 3.5')).toBe('Qwen 3.5')
+    expect(matchModelName('I am Qwen.')).toBe('Qwen')
+  })
+
   it('prefers Gemma 4 over bare Gemma', () => {
     expect(matchModelName('I am Gemma 4, developed by Google DeepMind.')).toBe(
       'Gemma 4',

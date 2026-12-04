@@ -157,13 +157,11 @@ class IncrementalTextWithToolsAdapter(FakeAdapter):
 
 class MetalAdapterTests(unittest.TestCase):
     def test_max_context_prefix_checkpoint_fits_guest_high_ram_alias(self):
-        model_bytes = 2841481184
-        high_ram_bytes = metal.GUEST_RAM_BYTES - metal.MODEL_BASE_BYTES - (
-            model_bytes // metal.MODEL_MAPPING_ALIGNMENT * metal.MODEL_MAPPING_ALIGNMENT
-        )
+        model_bytes = 3525956768
+        high_ram_bytes = metal.CACHE_ALIAS_BYTES
         required = (
-            metal.CONTEXT * 512 * 2 * 3 * 2
-            + metal.LOCAL_CHECKPOINT_BYTES
+            metal.CONTEXT * 1024 * 2 * 8 * 2
+            + metal.LOCAL_CHECKPOINT_BYTES * 2
         )
         marker_offset = metal.checkpoint_marker_offset(model_bytes)
         self.assertEqual(
@@ -174,9 +172,9 @@ class MetalAdapterTests(unittest.TestCase):
         self.assertLess(marker_offset, high_ram_bytes)
 
     def test_max_context_cache_is_disabled_when_aligned_model_end_does_not_fit(self):
-        self.assertEqual(metal.cache_capacity(metal.GUEST_RAM_BYTES), 0)
-        model_bytes = 2841481184
+        model_bytes = 3525956768
         self.assertGreater(metal.cache_capacity(model_bytes), 0)
+        self.assertEqual(metal.cache_capacity(model_bytes), metal.CACHE_ALIAS_BYTES - metal.PAGE_BYTES)
 
     def test_prefix_cache_falls_back_when_checkpoint_will_not_fit(self):
         adapter = FakeAdapter("OK")
@@ -1450,12 +1448,12 @@ class MetalAdapterTests(unittest.TestCase):
         checkpoint = 256
         tokens = list(range(300))
         context = metal.DEFAULT_CONTEXT
-        array_stride = context * 512 * 2
-        global_cache_bytes = array_stride * 3 * 2
-        slice_bytes = checkpoint * 512 * 2
+        array_stride = context * 1024 * 2
+        global_cache_bytes = array_stride * 8 * 2
+        slice_bytes = checkpoint * 1024 * 2
         global_patterns = [
             bytes([0x10 + idx]) * slice_bytes
-            for idx in range(6)
+            for idx in range(16)
         ]
         local_pattern = (b"LOCAL-KV-FRAME--" * (metal.LOCAL_CHECKPOINT_BYTES // 16))
 
@@ -1513,7 +1511,7 @@ class MetalAdapterTests(unittest.TestCase):
                     "last_tokens": tokens,
                 },
             )
-            self.assertEqual(bin_path.stat().st_size, 6 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
+            self.assertEqual(bin_path.stat().st_size, 16 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
 
             with mock.patch.dict(os.environ, {"AIAH_METAL_PREFIX_CACHE_DIR": cache_dir}), \
                  mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
@@ -1563,7 +1561,7 @@ class MetalAdapterTests(unittest.TestCase):
         checkpoint = 128
         tokens = list(range(160))
         context = metal.DEFAULT_CONTEXT
-        slice_bytes = checkpoint * 512 * 2
+        slice_bytes = checkpoint * 1024 * 2
 
         with tempfile.NamedTemporaryFile(delete=False) as model_file:
             model_file.write(b"fake-gguf-model")
@@ -1590,7 +1588,7 @@ class MetalAdapterTests(unittest.TestCase):
 
             valid_meta = json.loads((valid_dir / "prefix-cache.json").read_text(encoding="utf-8"))
             valid_bin = (valid_dir / "prefix-cache.bin").read_bytes()
-            self.assertEqual(len(valid_bin), 6 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
+            self.assertEqual(len(valid_bin), 16 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
 
             scenarios = [
                 ("wrong-abi", {**valid_meta, "abi": "wrong-abi"}, valid_bin),

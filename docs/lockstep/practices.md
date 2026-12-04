@@ -70,7 +70,7 @@ Review the patch and use the row's existing conformance tests before applying it
 
 ## Select and evaluate a model
 
-Run the downloaded Gemma GGUF through a local `llama-server`. An explicit
+Run the downloaded Qwen3.5-4B `Q6_K` GGUF through a local `llama-server`. An explicit
 backend selection takes precedence over the default. Batch mode shares one
 backend across entries.
 

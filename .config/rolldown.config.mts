@@ -5,20 +5,39 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import type { RolldownOptions } from 'rolldown'
+import type { Plugin, RolldownOptions } from 'rolldown'
 import { acornWasmPlugin } from './rolldown-plugin/acorn.mts'
 
-const rootPath = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  '..',
-)
+const configPath = fileURLToPath(import.meta.url)
+const rootPath = path.resolve(path.dirname(configPath), '..')
 const srcPath = path.join(rootPath, 'src')
 const distPath = path.join(rootPath, 'dist')
 const browserDistPath = path.join(rootPath, 'packages', 'browser', 'dist')
 const nodeDistPath = path.join(rootPath, 'packages', 'node', 'dist')
+const cacheRootPath = path.join(rootPath, 'node_modules', '.cache', 'rolldown')
+const lockfilePath = path.join(rootPath, 'pnpm-lock.yaml')
+const acornPluginPath = path.join(
+  rootPath,
+  '.config',
+  'rolldown-plugin',
+  'acorn.mts',
+)
+
+function createExperimental(
+  cacheName: string,
+  extraBuildDependencies: readonly string[] = [],
+): NonNullable<RolldownOptions['experimental']> {
+  return {
+    attachDebugInfo: 'none',
+    cache: {
+      assumeUnchanged: ['**/node_modules/**'],
+      buildDependencies: [configPath, lockfilePath, ...extraBuildDependencies],
+      dir: path.join(cacheRootPath, cacheName),
+    },
+  }
+}
 
 const baseConfig: RolldownOptions = {
-  experimental: { attachDebugInfo: 'none' },
   external: ['@sinclair/typebox'],
   output: {
     chunkFileNames: 'chunk/[name]-[hash].js',
@@ -30,22 +49,28 @@ const baseConfig: RolldownOptions = {
   treeshake: true,
 }
 
-const browserBackendsPlugin = {
+const browserBackendsPlugin: Plugin = {
   name: 'browser-backends',
-  resolveId(source: string, importer: string | undefined) {
-    if (importer === undefined || !source.startsWith('.')) {
+  resolveId: {
+    cache: true,
+    handler(source: string, importer: string | undefined) {
+      if (importer === undefined || !source.startsWith('.')) {
+        return undefined
+      }
+      const resolved = path.resolve(path.dirname(importer), source)
+      if (
+        resolved === path.join(srcPath, 'backends', 'apple-fm', 'index.mts')
+      ) {
+        return path.join(srcPath, 'backends', 'apple-fm', 'browser.mts')
+      }
       return undefined
-    }
-    const resolved = path.resolve(path.dirname(importer), source)
-    if (resolved === path.join(srcPath, 'backends', 'apple-fm', 'index.mts')) {
-      return path.join(srcPath, 'backends', 'apple-fm', 'browser.mts')
-    }
-    return undefined
+    },
   },
 }
 
 const coreConfig: RolldownOptions = {
   ...baseConfig,
+  experimental: createExperimental('core'),
   input: path.join(srcPath, 'index.mts'),
   output: {
     ...baseConfig.output,
@@ -57,6 +82,7 @@ const coreConfig: RolldownOptions = {
 
 const browserConfig: RolldownOptions = {
   ...baseConfig,
+  experimental: createExperimental('browser'),
   input: path.join(srcPath, 'browser.mts'),
   output: {
     ...baseConfig.output,
@@ -69,6 +95,7 @@ const browserConfig: RolldownOptions = {
 
 const nodeConfig: RolldownOptions = {
   ...baseConfig,
+  experimental: createExperimental('node'),
   input: {
     cli: path.join(srcPath, 'cli.mts'),
     index: path.join(srcPath, 'node.mts'),
@@ -84,6 +111,7 @@ const nodeConfig: RolldownOptions = {
 
 const rootCliConfig: RolldownOptions = {
   ...baseConfig,
+  experimental: createExperimental('root-cli'),
   input: {
     cli: path.join(srcPath, 'cli.mts'),
   },
@@ -97,6 +125,7 @@ const rootCliConfig: RolldownOptions = {
 
 const benchConfig: RolldownOptions = {
   ...baseConfig,
+  experimental: createExperimental('bench', [acornPluginPath]),
   plugins: [acornWasmPlugin()],
   input: path.join(srcPath, 'bench/index.mts'),
   output: {

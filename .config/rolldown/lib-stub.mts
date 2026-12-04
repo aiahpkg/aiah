@@ -36,11 +36,14 @@ export function createLibStubPlugin(config: LibStubConfig): Plugin {
   } as LibStubConfig
   return {
     name: 'stub-unused-lib-internals',
-    load(id) {
-      if (stubPattern.test(id)) {
-        return { code: stubCode, moduleSideEffects: false }
-      }
-      return undefined
+    load: {
+      cache: true,
+      handler(id) {
+        if (stubPattern.test(id)) {
+          return { code: stubCode, moduleSideEffects: false }
+        }
+        return undefined
+      },
     },
   }
 }

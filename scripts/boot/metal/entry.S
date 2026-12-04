@@ -9,21 +9,33 @@ _start:
     mov $stack_top, %esp
     mov %eax, %esi
     mov %ebx, %ebp
-    # 4-level paging: identity map 0..3 GiB and alias virtual 3..3.78125 GiB
-    # to persistent RAM above 4 GiB and then to spare RAM after the model.
+
+    # 4-level paging with 2 MiB huge pages:
+    #   0..2 GiB (pdpt[0..1]): identity-mapped kernel, sampler, tokens, and cache RAM
+    #   3..4 GiB (pdpt[3]):    xAPIC MMIO window at 0xffe00000 -> phys 0xfee00000
+    #   4..8 GiB (pdpt[4..7]): identity-mapped read-only model weights (up to 4 GiB)
     movl $(pdpt + 3), pml4
     movl $0, pml4 + 4
-    movl $(page_directory0 + 3), pdpt
+
+    movl $(page_directory0 + 3), pdpt + 0
     movl $0, pdpt + 4
     movl $(page_directory1 + 3), pdpt + 8
     movl $0, pdpt + 12
-    movl $(page_directory2 + 3), pdpt + 16
-    movl $0, pdpt + 20
     movl $(page_directory3 + 3), pdpt + 24
     movl $0, pdpt + 28
+    movl $(page_directory4 + 3), pdpt + 32
+    movl $0, pdpt + 36
+    movl $(page_directory5 + 3), pdpt + 40
+    movl $0, pdpt + 44
+    movl $(page_directory6 + 3), pdpt + 48
+    movl $0, pdpt + 52
+    movl $(page_directory7 + 3), pdpt + 56
+    movl $0, pdpt + 60
+
+    # Identity map 0..2 GiB (1024 x 2 MiB huge pages across pd0..pd1).
     mov $page_directory0, %edi
     xor %ebx, %ebx
-    mov $1536, %ecx
+    mov $1024, %ecx
 1:
     mov %ebx, %eax
     or $0x83, %eax
@@ -32,12 +44,16 @@ _start:
     add $8, %edi
     add $0x200000, %ebx
     loop 1b
-    mov $page_directory3, %edi
+
+    # Reserve the final 2 MiB virtual page of 3..4 GiB for the xAPIC MMIO window.
+    movl $0xfee0009b, page_directory3 + 4088
+    movl $0, page_directory3 + 4092
+
+    # Identity map 4..8 GiB (2048 x 2 MiB huge pages across pd4..pd7).
+    mov $page_directory4, %edi
     xor %ebx, %ebx
     mov $1, %edx
-    # Alias enough RAM for the maximum global KV cache plus its local
-    # ring checkpoint. PDE 511 remains reserved for the xAPIC window.
-    mov $(CACHE_MAP_BYTES / 0x200000), %ecx
+    mov $2048, %ecx
 2:
     mov %ebx, %eax
     or $0x83, %eax
@@ -45,16 +61,11 @@ _start:
     mov %edx, 4(%edi)
     add $8, %edi
     add $0x200000, %ebx
-    # The 3.5 GiB machine has 512 MiB above the PCI hole.
-    cmp $(RAM_BYTES - 0xc0000000), %ebx
-    jne 3f
-    mov $CACHE_LOW_START, %ebx
-    xor %edx, %edx
-3:  loop 2b
-    # Reserve the final 2 MiB virtual page of the 4 GiB address space for
-    # the xAPIC MMIO window.
-    movl $0xfee0009b, page_directory3 + 4088
-    movl $0, page_directory3 + 4092
+    jnc 3f
+    inc %edx
+3:
+    loop 2b
+
     # Enable PAE, OSFXSR, OSXMMEXCPT
     mov %cr4, %eax
     or $0x620, %eax
@@ -88,7 +99,7 @@ long_mode_start:
     and $-16, %rsp
     mov %esi, %edi
     mov %ebp, %esi
-    call gemma_main
+    call aiah_main
 1:  hlt
     jmp 1b
 
@@ -115,9 +126,15 @@ page_directory0:
 .skip 4096
 page_directory1:
 .skip 4096
-page_directory2:
-.skip 4096
 page_directory3:
+.skip 4096
+page_directory4:
+.skip 4096
+page_directory5:
+.skip 4096
+page_directory6:
+.skip 4096
+page_directory7:
 .skip 4096
 .balign 16
 .skip 131072
@@ -156,7 +173,7 @@ ap_trampoline_pm:
     mov %cr4, %eax
     or $0x620, %eax
     mov %eax, %cr4
-    movl (0x7000 + ap_trampoline_pdpt - ap_trampoline_start), %eax
+    mov ap_trampoline_pdpt - ap_trampoline_start + 0x7000, %eax
     mov %eax, %cr3
     mov $0xc0000080, %ecx
     rdmsr
@@ -166,25 +183,27 @@ ap_trampoline_pm:
     or $0x80000003, %eax
     and $~12, %eax
     mov %eax, %cr0
-    ljmpl *(0x7000 + ap_trampoline_far64 - ap_trampoline_start)
+    ljmpl *ap_trampoline_far64 - ap_trampoline_start + 0x7000
 .code64
 ap_trampoline_lm:
     mov $0x10, %ax
     mov %ax, %ds
     mov %ax, %es
     mov %ax, %ss
+    xor %ax, %ax
+    mov %ax, %fs
+    mov %ax, %gs
     fninit
     mov $1, %eax
-    lock xadd %eax, (0x7000 + ap_trampoline_index - ap_trampoline_start)
+    lock xadd %eax, ap_trampoline_index - ap_trampoline_start + 0x7000
     inc %eax
     shl $17, %eax
-    add (0x7000 + ap_trampoline_stack - ap_trampoline_start), %eax
-    mov %eax, %esp
+    mov ap_trampoline_stack - ap_trampoline_start + 0x7000, %ebx
+    add %eax, %ebx
+    mov %ebx, %esp
     and $-16, %rsp
-    mov (0x7000 + ap_trampoline_worker - ap_trampoline_start), %eax
-    call *%rax
-1:  hlt
-    jmp 1b
+    mov ap_trampoline_worker - ap_trampoline_start + 0x7000, %eax
+    jmp *%rax
 .balign 8
 ap_trampoline_gdt:
     .quad 0
@@ -194,14 +213,14 @@ ap_trampoline_gdt:
 ap_trampoline_gdtr:
     .word 31
     .long 0
-ap_trampoline_pdpt:
-    .long 0
 ap_trampoline_far:
     .long 0
     .word 0x08
 ap_trampoline_far64:
     .long 0
     .word 0x18
+ap_trampoline_pdpt:
+    .long 0
 ap_trampoline_worker:
     .long 0
 ap_trampoline_stack:

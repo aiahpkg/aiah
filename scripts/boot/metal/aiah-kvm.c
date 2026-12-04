@@ -22,10 +22,12 @@
 #include "elf32-loader.h"
 
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
-#define DEFAULT_MODEL_BASE (64ULL * 1024ULL * 1024ULL)
-#define DEFAULT_RAM_SIZE (3584ULL * 1024ULL * 1024ULL)
-#define LOW_MEM_LIMIT (3ULL << 30)
+#define LOW_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
+#define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
+#define DEFAULT_MODEL_BASE HIGH_MEM_BASE
+#define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
+#define DEFAULT_RAM_SIZE (5416ULL * 1024ULL * 1024ULL)
 #define MULTIBOOT_INFO_ADDR 0x9000ULL
 #define MULTIBOOT_CMDLINE_ADDR 0x9100ULL
 #define MULTIBOOT_CMDLINE_MAX 1024U
@@ -415,23 +417,23 @@ int main(int argc, char **argv) {
     fprintf(stderr, "aiah-kvm: --kernel, --tokens, --model-fd, and --mapped-bytes are required\n");
     return 1;
   }
-  if (model_base == 0 || (model_base & 0xfffULL) != 0 || (mapped_bytes & 0xfffULL) != 0 ||
-      token_base >= model_base || ram_size <= LOW_MEM_LIMIT ||
-      model_base + mapped_bytes >= LOW_MEM_LIMIT) {
+  if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
+      (mapped_bytes & 0xfffULL) != 0 || token_base >= LOW_RAM_BYTES ||
+      ram_size < LOW_MEM_LIMIT + mapped_bytes) {
     fprintf(stderr, "aiah-kvm: invalid memory layout parameters\n");
     return 1;
   }
 
-  uint64_t low_high_bytes = LOW_MEM_LIMIT - (model_base + mapped_bytes);
-  uint64_t above_4g_bytes = ram_size - LOW_MEM_LIMIT;
-  if ((low_high_bytes & 0xfffULL) != 0 || (above_4g_bytes & 0xfffULL) != 0) {
-    fprintf(stderr, "aiah-kvm: high RAM regions must be page-aligned\n");
+  uint64_t cache_ram_bytes = LOW_MEM_LIMIT - LOW_RAM_BYTES;
+  uint64_t tail_ram_bytes = ram_size - LOW_MEM_LIMIT - mapped_bytes;
+  if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
+    fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
     return 1;
   }
 
   size_t cmdline_len = strlen(cmdline) + 1;
   if (cmdline_len > MULTIBOOT_CMDLINE_MAX ||
-      MULTIBOOT_CMDLINE_ADDR + cmdline_len > model_base) {
+      MULTIBOOT_CMDLINE_ADDR + cmdline_len > LOW_RAM_BYTES) {
     fprintf(stderr, "aiah-kvm: cmdline too long\n");
     return 1;
   }
@@ -480,25 +482,55 @@ int main(int argc, char **argv) {
       return 1;
     }
     struct stat st;
-    if (fstat(sfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < model_base) {
-      fprintf(stderr, "aiah-kvm: --sampler-file smaller than model_base\n");
+    if (fstat(sfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < LOW_RAM_BYTES) {
+      fprintf(stderr, "aiah-kvm: --sampler-file smaller than LOW_RAM_BYTES\n");
       close(sfd);
       return 1;
     }
-    low_ram = mmap(NULL, (size_t)model_base, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    low_ram = mmap(NULL, (size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     close(sfd);
   } else {
-    low_ram = mmap(NULL, (size_t)model_base, PROT_READ | PROT_WRITE,
+    low_ram = mmap(NULL, (size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
   if (low_ram == MAP_FAILED) {
     perror("mmap low_ram");
     return 1;
   }
-  if (madvise(low_ram, (size_t)model_base, MADV_HUGEPAGE) < 0) {
+  if (madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE) < 0) {
     /* Best-effort THP hint. */
   }
-  if (set_memory_region(vm_fd, 0, 0, model_base, low_ram, 0) < 0)
+  if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0)
+    return 1;
+
+  uint8_t *cache_ptr = NULL;
+  if (high_ram_file != NULL) {
+    int hfd = open(high_ram_file, O_RDWR | O_CLOEXEC);
+    if (hfd < 0) {
+      perror("open --high-ram-file");
+      return 1;
+    }
+    struct stat st;
+    if (fstat(hfd, &st) < 0 || st.st_size < 0 ||
+        (uint64_t)st.st_size < cache_ram_bytes) {
+      fprintf(stderr, "aiah-kvm: --high-ram-file smaller than cache RAM\n");
+      close(hfd);
+      return 1;
+    }
+    cache_ptr = mmap(NULL, (size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+    close(hfd);
+  } else {
+    cache_ptr = mmap(NULL, (size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  }
+  if (cache_ptr == MAP_FAILED) {
+    perror("mmap cache RAM");
+    return 1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(cache_ptr, (size_t)cache_ram_bytes, MADV_HUGEPAGE);
+#endif
+  if (set_memory_region(vm_fd, 1, LOW_RAM_BYTES, cache_ram_bytes, cache_ptr, 0) < 0)
     return 1;
 
   struct stat model_st;
@@ -515,53 +547,27 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
 #endif
-  if (set_memory_region(vm_fd, 1, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
+  if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
     return 1;
 
-  uint8_t *slot2_ptr = NULL;
-  void *slot3_ptr = NULL;
-  if (high_ram_file != NULL) {
-    int hfd = open(high_ram_file, O_RDWR | O_CLOEXEC);
-    if (hfd < 0) {
-      perror("open --high-ram-file");
+  uint8_t *tail_ptr = NULL;
+  if (tail_ram_bytes > 0) {
+    tail_ptr = mmap(NULL, (size_t)tail_ram_bytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tail_ptr == MAP_FAILED) {
+      perror("mmap tail RAM");
       return 1;
     }
-    struct stat st;
-    if (fstat(hfd, &st) < 0 || st.st_size < 0 ||
-        (uint64_t)st.st_size < low_high_bytes + above_4g_bytes) {
-      fprintf(stderr, "aiah-kvm: --high-ram-file smaller than high RAM\n");
-      close(hfd);
+    if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
       return 1;
-    }
-    slot2_ptr = mmap(NULL, (size_t)low_high_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
-    slot3_ptr = mmap(NULL, (size_t)above_4g_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd,
-                     (off_t)low_high_bytes);
-    close(hfd);
-  } else {
-    slot2_ptr = mmap(NULL, (size_t)low_high_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    slot3_ptr = mmap(NULL, (size_t)above_4g_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
-  if (slot2_ptr == MAP_FAILED || slot3_ptr == MAP_FAILED) {
-    perror("mmap high RAM");
-    return 1;
-  }
-#ifdef MADV_HUGEPAGE
-  (void)madvise(slot2_ptr, (size_t)low_high_bytes, MADV_HUGEPAGE);
-  (void)madvise(slot3_ptr, (size_t)above_4g_bytes, MADV_HUGEPAGE);
-#endif
-  if (set_memory_region(vm_fd, 2, model_base + mapped_bytes, low_high_bytes, slot2_ptr, 0) < 0)
-    return 1;
-  if (set_memory_region(vm_fd, 3, HIGH_MEM_BASE, above_4g_bytes, slot3_ptr, 0) < 0)
-    return 1;
 
   uint64_t entry = 0;
-  if (load_elf32(kernel_path, low_ram, model_base, &entry) < 0)
+  if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
     return 1;
-  if (load_blob(tokens_path, low_ram + token_base, model_base - token_base, 1) < 0)
+  if (load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
     return 1;
-  if (tail_path != NULL && load_blob(tail_path, slot2_ptr, low_high_bytes, 0) < 0)
+  if (tail_path != NULL && (tail_ptr == NULL || load_blob(tail_path, tail_ptr, tail_ram_bytes, 0) < 0))
     return 1;
 
   memset(low_ram + MULTIBOOT_INFO_ADDR, 0, 128);

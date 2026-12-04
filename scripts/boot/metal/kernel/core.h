@@ -1,0 +1,681 @@
+#ifndef AIAH_METAL_KERNEL_CORE_H
+#define AIAH_METAL_KERNEL_CORE_H
+
+#include "config.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef AIAH_HOST_TEST
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
+#include <immintrin.h>
+#include "../layout.h"
+#endif
+
+typedef struct {
+  uint64_t offset;
+  uint32_t width;
+  uint32_t rows;
+  uint32_t type;
+} Tensor;
+
+// Model buffer pointer and byte size. In bare-metal mode these map to the
+// pinned high-memory GPA; in host-test mode the harness initializes them.
+#ifdef AIAH_HOST_TEST
+static const uint8_t *model_mem;
+static uint64_t model_total_bytes;
+#else
+static const uint8_t *const model_mem = (const uint8_t *)(uintptr_t)MODEL_BASE;
+static const uint64_t model_total_bytes = (uint64_t)MODEL_BYTES;
+#endif
+
+static const uint8_t *weights_base;
+static float half_value[65536];
+static int use_avx2, use_fma, use_f16c, use_avx512_vnni;
+
+static inline float as_float(uint32_t bits) {
+  union {
+    uint32_t u;
+    float f;
+  } v = {.u = bits};
+  return v.f;
+}
+
+static inline uint32_t as_u32(float f) {
+  union {
+    float f;
+    uint32_t u;
+  } v = {.f = f};
+  return v.u;
+}
+
+static void init_half(void) {
+  for (unsigned i = 0; i < 65536; i++) {
+    unsigned e = (i >> 10) & 31, m = i & 1023;
+    float f = e == 0 ? m * 0x1p-24f
+                     : as_float(((e == 31 ? 255 : e + 112) << 23) | (m << 13));
+    half_value[i] = (i & 0x8000u) ? -f : f;
+  }
+}
+
+// Round float32 to IEEE 754 binary16 (ties to even, handles subnormals).
+static uint16_t float_half(float x) {
+  uint32_t u = as_u32(x);
+  unsigned sign = (u >> 16) & 0x8000u;
+  unsigned abs = u & 0x7fffffffu;
+  unsigned h;
+  if (abs >= 0x47800000u) {
+    h = 0x7c00u;
+  } else if (abs < 0x38800000u) {
+    unsigned exp = abs >> 23;
+    if (exp < 102u) {
+      h = 0u;
+    } else {
+      unsigned bits = (abs & 0x7fffffu) | 0x800000u;
+      unsigned shift = 126u - exp;
+      h = (bits + (1u << (shift - 1u)) - 1u + ((bits >> shift) & 1u)) >> shift;
+    }
+  } else {
+    h = (abs - 0x38000000u + 4095u + ((abs >> 13) & 1u)) >> 13;
+  }
+  return (uint16_t)(sign | h);
+}
+
+// Freestanding serial I/O and exit primitives.
+static void put(char c) {
+#ifdef AIAH_HOST_TEST
+  putchar((unsigned char)c);
+#else
+  unsigned char ready;
+  do {
+    __asm__ volatile("inb %w1,%0" : "=a"(ready) : "d"(0x3fd));
+  } while (!(ready & 32));
+  __asm__ volatile("outb %0,%w1" ::"a"(c), "d"(0x3f8));
+#endif
+}
+
+static void print(const char *s) {
+  while (*s)
+    put(*s++);
+}
+
+static void number(unsigned n) {
+  if (n >= 10)
+    number(n / 10);
+  put((char)('0' + n % 10));
+}
+
+static void stop(unsigned status) {
+#ifdef AIAH_HOST_TEST
+  fflush(stdout);
+  exit(status == 16 ? 0 : (int)status);
+#else
+  __asm__ volatile("outl %0,%w1" ::"a"(status), "d"(0xf4));
+  for (;;)
+    __asm__ volatile("hlt");
+#endif
+}
+
+static void fail(void) {
+  print("Invalid model or boot input\n");
+  stop(1);
+}
+
+static inline uint64_t rdtsc_now(void) {
+#ifdef AIAH_HOST_TEST
+  return 0;
+#else
+  unsigned lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  return ((uint64_t)hi << 32) | lo;
+#endif
+}
+
+// Freestanding elementary math (float32 accuracy without libm).
+static inline float root(float v) {
+#ifdef AIAH_HOST_TEST
+  return sqrtf(v);
+#else
+  return __builtin_sqrtf(v);
+#endif
+}
+
+static float exponential(float x) {
+  if (x < -87.0f)
+    return 0.0f;
+  if (x > 88.0f)
+    return 3.4028234e38f;
+  float scaled = x * 1.4426950408889634f;
+  int n = (int)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
+  float r = x - (float)n * 0.6931471805599453f;
+  float poly =
+      1.0f +
+      r * (1.0f +
+           r * (0.5f +
+                r * (0.16666667f +
+                     r * (0.041666668f +
+                          r * (0.008333334f + r * 0.0013888889f)))));
+  int exp_bits = 127 + n;
+  if (exp_bits <= 0) {
+    // Handle subnormal scaling cleanly via two halves.
+    float half1 = as_float((uint32_t)(127 + (n / 2)) << 23);
+    float half2 = as_float((uint32_t)(127 + (n - n / 2)) << 23);
+    return (half1 * half2) * poly;
+  }
+  return as_float((uint32_t)exp_bits << 23) * poly;
+}
+
+static float natural_log(float x) {
+  if (x <= 0.0f)
+    return -87.0f;
+  uint32_t u = as_u32(x);
+  int e = (int)((u >> 23) & 0xffu) - 127;
+  float m = as_float((u & 0x007fffffu) | 0x3f800000u);
+  if (m > 1.41421356237f) {
+    m *= 0.5f;
+    e += 1;
+  }
+  float t = (m - 1.0f) / (m + 1.0f);
+  float t2 = t * t;
+  float poly =
+      2.0f * t *
+      (1.0f + t2 * (0.33333334f +
+                    t2 * (0.2f + t2 * (0.14285715f + t2 * 0.11111111f))));
+  return poly + (float)e * 0.6931471805599453f;
+}
+
+static inline float sigmoid_f(float x) {
+  if (x >= 0.0f) {
+    return 1.0f / (1.0f + exponential(-x));
+  }
+  float e = exponential(x);
+  return e / (1.0f + e);
+}
+
+static inline float silu_f(float x) { return x * sigmoid_f(x); }
+
+static inline float softplus_f(float x) {
+  // Numerically stable log(1 + exp(x)) matching ggml_softplus.
+  if (x > 20.0f)
+    return x;
+  if (x < -20.0f)
+    return exponential(x);
+  return natural_log(1.0f + exponential(x));
+}
+
+// High-accuracy freestanding sin/cos for RoPE angle computation.
+static void sincos_f(double angle, float *s_out, float *c_out) {
+  const double two_pi = 6.283185307179586476925286766559;
+  const double pi = 3.1415926535897932384626433832795;
+  const double half_pi = 1.5707963267948966192313216916398;
+  long long k = (long long)(angle / two_pi);
+  double x = angle - (double)k * two_pi;
+  if (x > pi)
+    x -= two_pi;
+  else if (x < -pi)
+    x += two_pi;
+  int sign_c = 1;
+  if (x > half_pi) {
+    x = pi - x;
+    sign_c = -1;
+  } else if (x < -half_pi) {
+    x = -pi - x;
+    sign_c = -1;
+  }
+  double x2 = x * x;
+  double s =
+      x * (1.0 -
+           x2 * (1.0 / 6.0 -
+                 x2 * (1.0 / 120.0 -
+                       x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0)))));
+  double c =
+      1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 -
+                              x2 * (1.0 / 720.0 -
+                                    x2 * (1.0 / 40320.0 -
+                                          x2 * (1.0 / 3628800.0)))));
+  *s_out = (float)s;
+  *c_out = (float)(sign_c * c);
+}
+
+static inline float power_d(double base, double exp_val) {
+  // base^exp_val via exp(exp_val * ln(base)) in double precision for RoPE freq.
+  // Use simple double-precision ln/exp for exact RoPE inverse frequencies.
+  if (base <= 0.0)
+    return 0.0f;
+  union {
+    double d;
+    uint64_t u;
+  } v = {.d = base};
+  int e = (int)((v.u >> 52) & 0x7ffu) - 1023;
+  v.u = (v.u & 0x000fffffffffffffull) | 0x3ff0000000000000ull;
+  double m = v.d;
+  if (m > 1.4142135623730951) {
+    m *= 0.5;
+    e += 1;
+  }
+  double t = (m - 1.0) / (m + 1.0);
+  double t2 = t * t;
+  double lnm =
+      2.0 * t *
+      (1.0 +
+       t2 * (1.0 / 3.0 +
+             t2 * (1.0 / 5.0 +
+                   t2 * (1.0 / 7.0 +
+                         t2 * (1.0 / 9.0 + t2 * (1.0 / 11.0 + t2 / 13.0))))));
+  double ln_base = lnm + (double)e * 0.693147180559945309417;
+  double y = exp_val * ln_base;
+  double sc = y * 1.44269504088896340736;
+  int n = (int)(sc >= 0.0 ? sc + 0.5 : sc - 0.5);
+  double r = y - (double)n * 0.693147180559945309417;
+  double p =
+      1.0 +
+      r * (1.0 +
+           r * (0.5 +
+                r * (1.0 / 6.0 +
+                     r * (1.0 / 24.0 +
+                          r * (1.0 / 120.0 +
+                               r * (1.0 / 720.0 +
+                                    r * (1.0 / 5040.0 + r / 40320.0)))))));
+  union {
+    uint64_t u;
+    double d;
+  } pw = {.u = (uint64_t)(1023 + n) << 52};
+  return (float)(pw.d * p);
+}
+
+static inline void rms_norm(float *out, const float *in, const float *w,
+                            unsigned dim, float eps) {
+  float sum = 0.0f;
+  for (unsigned i = 0; i < dim; i++)
+    sum += in[i] * in[i];
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  for (unsigned i = 0; i < dim; i++)
+    out[i] = in[i] * inv * w[i];
+}
+
+static inline void l2_norm_inplace(float *v, unsigned dim, float eps) {
+  double sum = 0.0;
+  for (unsigned i = 0; i < dim; i++)
+    sum += (double)v[i] * (double)v[i];
+  float norm = root((float)sum);
+  float scale = 1.0f / (norm > eps ? norm : eps);
+  for (unsigned i = 0; i < dim; i++)
+    v[i] *= scale;
+}
+
+// GGUF v3 binary header cursor (64-bit offsets).
+static uint64_t gguf_cursor;
+
+static uint64_t gguf_take(uint64_t size) {
+  if (size > model_total_bytes - gguf_cursor)
+    fail();
+  uint64_t at = gguf_cursor;
+  gguf_cursor += size;
+  return at;
+}
+
+static uint32_t gguf_u32(void) {
+  uint32_t value;
+  __builtin_memcpy(&value, model_mem + gguf_take(sizeof(value)), sizeof(value));
+  return value;
+}
+
+static uint64_t gguf_u64(void) {
+  uint64_t value;
+  __builtin_memcpy(&value, model_mem + gguf_take(sizeof(value)), sizeof(value));
+  return value;
+}
+
+static uint64_t gguf_string_pos(uint32_t *len_out) {
+  uint64_t len = gguf_u64();
+  if (len > 0x1000000ull)
+    fail();
+  *len_out = (uint32_t)len;
+  return gguf_take(len);
+}
+
+static int str_equals(const char *a, const char *b) {
+  while (*b && *a == *b) {
+    a++;
+    b++;
+  }
+  return !*a && !*b;
+}
+
+static int model_string_is(uint64_t at, uint32_t length, const char *name) {
+  uint32_t i = 0;
+  while (i < length && name[i] && model_mem[at + i] == (uint8_t)name[i])
+    i++;
+  return i == length && !name[i];
+}
+
+static void gguf_skip(uint32_t type) {
+  static const uint32_t sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+  if (type == 8) {
+    uint32_t len;
+    (void)gguf_string_pos(&len);
+    return;
+  }
+  if (type == 9) {
+    uint32_t sub = gguf_u32();
+    uint64_t count = gguf_u64();
+    if (sub == 9)
+      fail();
+    if (sub < sizeof(sizes) / sizeof(*sizes) && sizes[sub] != 0) {
+      gguf_take(count * (uint64_t)sizes[sub]);
+      return;
+    }
+    for (uint64_t i = 0; i < count; i++)
+      gguf_skip(sub);
+    return;
+  }
+  if (type >= sizeof(sizes) / sizeof(*sizes))
+    fail();
+  gguf_take(sizes[type]);
+}
+
+static inline const float *tensor_f32(Tensor t) {
+  return (const float *)(weights_base + t.offset);
+}
+
+static inline size_t tensor_row_bytes(uint32_t width, uint32_t type) {
+  if (type == GGML_TYPE_Q6_K)
+    return ((size_t)width / 256u) * 210u;
+  if (type == GGML_TYPE_Q8_0)
+    return ((size_t)width / 32u) * 34u;
+  if (type == GGML_TYPE_Q4_0)
+    return ((size_t)width / 32u) * 18u;
+  if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F16)
+    return (size_t)width * 2u;
+  if (type == GGML_TYPE_F32)
+    return (size_t)width * 4u;
+  fail();
+  return 0;
+}
+
+static inline const uint8_t *tensor_row_addr(Tensor t, uint32_t row) {
+  return weights_base + t.offset +
+         (size_t)row * tensor_row_bytes(t.width, t.type);
+}
+
+static void fault_tensor(Tensor t) {
+  if (!t.width || !t.rows)
+    return;
+  size_t bytes = (size_t)t.rows * tensor_row_bytes(t.width, t.type);
+  const volatile uint8_t *p = weights_base + t.offset;
+  for (size_t i = 0; i < bytes; i += 4096)
+    (void)p[i];
+}
+
+// Fast SIMD checkpoint copy for bare-metal RAM snapshots.
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx512f"))) static void
+copy_checkpoint_bytes_avx512(void *dst, const void *src, size_t bytes) {
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  size_t i = 0;
+  for (; i + 64 <= bytes; i += 64) {
+    __m512i v = _mm512_loadu_si512((const void *)(s + i));
+    _mm512_storeu_si512((void *)(d + i), v);
+  }
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t v;
+    __builtin_memcpy(&v, s + i, sizeof(v));
+    __builtin_memcpy(d + i, &v, sizeof(v));
+  }
+  for (; i < bytes; i++)
+    d[i] = s[i];
+}
+
+__attribute__((target("avx2"))) static void
+copy_checkpoint_bytes_avx2(void *dst, const void *src, size_t bytes) {
+  uint8_t *d = (uint8_t *)dst;
+  const uint8_t *s = (const uint8_t *)src;
+  size_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+    _mm256_storeu_si256((__m256i *)(d + i), v);
+  }
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t v;
+    __builtin_memcpy(&v, s + i, sizeof(v));
+    __builtin_memcpy(d + i, &v, sizeof(v));
+  }
+  for (; i < bytes; i++)
+    d[i] = s[i];
+}
+#endif
+
+static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
+#ifdef AIAH_HOST_TEST
+  memcpy(dst, src, bytes);
+#else
+  __asm__ volatile("" ::: "memory");
+  if (use_avx512_vnni) {
+    copy_checkpoint_bytes_avx512(dst, src, bytes);
+  } else if (use_avx2) {
+    copy_checkpoint_bytes_avx2(dst, src, bytes);
+  } else {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+      uint64_t v;
+      __builtin_memcpy(&v, s + i, sizeof(v));
+      __builtin_memcpy(d + i, &v, sizeof(v));
+    }
+    for (; i < bytes; i++)
+      d[i] = s[i];
+  }
+  __asm__ volatile("" ::: "memory");
+#endif
+}
+
+// CPUID & SIMD enablement (bare-metal x86_64 only).
+static int enable_simd(void) {
+#ifdef AIAH_HOST_TEST
+  use_avx2 = 0;
+  use_fma = 0;
+  use_f16c = 0;
+  use_avx512_vnni = 0;
+  return 0;
+#else
+  unsigned a = 1, b, c, d;
+  __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+  if ((c & ((1u << 26) | (1u << 28))) != ((1u << 26) | (1u << 28)))
+    return 0;
+  unsigned leaf1_c = c;
+  a = 7;
+  c = 0;
+  __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+  if (!(b & (1u << 5)))
+    return 0;
+  int avx512f = (b & (1u << 16)) != 0;
+  int avx512bw = (b & (1u << 30)) != 0;
+  int avx512vl = (b & (1u << 31)) != 0;
+  int avx512_vnni = (c & (1u << 11)) != 0;
+  int f16c = (leaf1_c & (1u << 29)) != 0;
+  int fma = (leaf1_c & (1u << 12)) != 0;
+  uintptr_t cr4;
+  __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+  cr4 |= (uintptr_t)1 << 18;
+  __asm__ volatile("mov %0,%%cr4" ::"r"(cr4) : "memory");
+  __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+  if (avx512f && avx512bw && avx512vl && avx512_vnni && f16c) {
+    __asm__ volatile("xsetbv" ::"a"(a | 0xE7u), "d"(d), "c"(0) : "memory");
+    use_avx512_vnni = 1;
+  } else {
+    __asm__ volatile("xsetbv" ::"a"(a | 7u), "d"(d), "c"(0) : "memory");
+    use_avx512_vnni = 0;
+  }
+  use_fma = fma;
+  use_f16c = f16c;
+  return 1;
+#endif
+}
+
+// Generic 4-vCPU SMP work-queue dispatcher (shared across model families).
+enum {
+  APIC_BASE = 0xffe00000u,
+  TRAMPOLINE_BASE = 0x7000u,
+  MAX_WORKERS = 4
+};
+
+typedef void (*ApWorkFn)(void);
+
+typedef enum {
+  AP_LIFECYCLE_STOPPED = 0,
+  AP_LIFECYCLE_BOOTING,
+  AP_LIFECYCLE_RUNNING,
+  AP_LIFECYCLE_HALTING,
+} ApLifecycle;
+
+static volatile unsigned ap_ready, ap_epoch, ap_next, ap_done;
+static volatile ApLifecycle ap_lifecycle = AP_LIFECYCLE_STOPPED;
+static volatile ApWorkFn ap_work_fn;
+static unsigned ap_workers;
+
+#ifndef AIAH_HOST_TEST
+extern unsigned char ap_trampoline_start[], ap_trampoline_end[];
+extern unsigned char ap_trampoline_gdtr[], ap_trampoline_pdpt[];
+extern unsigned char ap_trampoline_far[], ap_trampoline_far64[],
+    ap_trampoline_worker[];
+extern unsigned char ap_trampoline_stack[], ap_trampoline_index[];
+extern unsigned char ap_trampoline_pm[], ap_trampoline_lm[];
+static unsigned char ap_stacks[MAX_WORKERS][131072]
+    __attribute__((aligned(16)));
+
+static volatile unsigned apic_reg(unsigned offset) {
+  return *(volatile unsigned *)(uintptr_t)(APIC_BASE + offset);
+}
+static void apic_write(unsigned offset, unsigned value) {
+  *(volatile unsigned *)(uintptr_t)(APIC_BASE + offset) = value;
+  (void)apic_reg(0x20);
+}
+static void wait_icr(void) {
+  unsigned n = 10000000;
+  while ((apic_reg(0x300) & (1u << 12)) && --n)
+    __asm__ volatile("pause");
+}
+
+static void ap_worker(void) {
+  (void)enable_simd();
+  unsigned seen = 0;
+  __atomic_add_fetch(&ap_ready, 1, __ATOMIC_RELEASE);
+  for (;;) {
+    unsigned current;
+    for (;;) {
+      if (__atomic_load_n(&ap_lifecycle, __ATOMIC_ACQUIRE) ==
+          AP_LIFECYCLE_HALTING) {
+        for (;;)
+          __asm__ volatile("hlt");
+      }
+      current = __atomic_load_n(&ap_epoch, __ATOMIC_ACQUIRE);
+      if (current != seen)
+        break;
+      __asm__ volatile("pause");
+    }
+    seen = current;
+    ApWorkFn fn = __atomic_load_n(&ap_work_fn, __ATOMIC_ACQUIRE);
+    if (fn)
+      fn();
+    __atomic_add_fetch(&ap_done, 1, __ATOMIC_RELEASE);
+  }
+}
+
+static void stop_aps(void) {
+  if (__atomic_load_n(&ap_lifecycle, __ATOMIC_ACQUIRE) == AP_LIFECYCLE_STOPPED)
+    return;
+  __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_HALTING, __ATOMIC_RELEASE);
+  ap_workers = 0;
+}
+
+static void start_aps(unsigned requested) {
+  if (requested < 2 || requested > MAX_WORKERS || !use_avx2)
+    return;
+  unsigned char *image = (unsigned char *)(uintptr_t)TRAMPOLINE_BASE;
+  unsigned size = (unsigned)(ap_trampoline_end - ap_trampoline_start);
+  for (unsigned i = 0; i < size; i++)
+    image[i] = ap_trampoline_start[i];
+  *(unsigned *)(image + (ap_trampoline_gdtr - ap_trampoline_start) + 2) =
+      TRAMPOLINE_BASE + (unsigned)(ap_trampoline_gdtr - ap_trampoline_start) -
+      32u;
+  extern unsigned char pml4[];
+  *(unsigned *)(image + (ap_trampoline_pdpt - ap_trampoline_start)) =
+      (unsigned)(uintptr_t)pml4;
+  *(unsigned *)(image + (ap_trampoline_far - ap_trampoline_start)) =
+      TRAMPOLINE_BASE + (unsigned)(ap_trampoline_pm - ap_trampoline_start);
+  *(unsigned *)(image + (ap_trampoline_far64 - ap_trampoline_start)) =
+      TRAMPOLINE_BASE + (unsigned)(ap_trampoline_lm - ap_trampoline_start);
+  *(unsigned *)(image + (ap_trampoline_worker - ap_trampoline_start)) =
+      (unsigned)(uintptr_t)ap_worker;
+  *(unsigned *)(image + (ap_trampoline_index - ap_trampoline_start)) = 0;
+  *(unsigned *)(image + (ap_trampoline_stack - ap_trampoline_start)) =
+      (unsigned)(uintptr_t)ap_stacks;
+  __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_BOOTING, __ATOMIC_RELEASE);
+  apic_write(0xf0, apic_reg(0xf0) | 0x100u | 0xffu);
+  apic_write(0x310, 0);
+  apic_write(0x300, 0x000c4500u);
+  wait_icr();
+  apic_write(0x300, 0x000c8500u);
+  wait_icr();
+  for (unsigned attempt = 0; attempt < 2; attempt++) {
+    apic_write(0x310, 0);
+    apic_write(0x300, 0x000c0607u);
+    wait_icr();
+    for (volatile unsigned d = 0; d < 1000000; d++)
+      __asm__ volatile("pause");
+  }
+  unsigned spins = 100000000;
+  while (ap_ready < requested - 1 && --spins)
+    __asm__ volatile("pause");
+  if (ap_ready == requested - 1) {
+    ap_workers = ap_ready;
+    __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_RUNNING, __ATOMIC_RELEASE);
+  } else {
+    stop_aps();
+  }
+  if (ap_workers) {
+    print("SMP workers ready: ");
+    number(ap_workers + 1);
+    put('\n');
+  } else {
+    print("SMP unavailable; using one CPU\n");
+  }
+  if (use_avx512_vnni)
+    print("ISA: avx512-vnni\n");
+  else if (use_avx2 && use_f16c)
+    print("ISA: avx2-f16c\n");
+  else if (use_avx2)
+    print("ISA: avx2\n");
+  else
+    print("ISA: ssse3\n");
+}
+#else
+static void stop_aps(void) {}
+static void start_aps(unsigned requested) { (void)requested; }
+#endif
+
+static void run_parallel(ApWorkFn fn) {
+  if (!ap_workers) {
+    ap_next = 0;
+    fn();
+    return;
+  }
+  __atomic_store_n(&ap_work_fn, fn, __ATOMIC_RELEASE);
+  __atomic_store_n(&ap_next, 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&ap_done, 0, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&ap_epoch, 1, __ATOMIC_RELEASE);
+  fn();
+  while (__atomic_load_n(&ap_done, __ATOMIC_ACQUIRE) < ap_workers) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+  __atomic_store_n(&ap_work_fn, (ApWorkFn)0, __ATOMIC_RELEASE);
+}
+
+#endif

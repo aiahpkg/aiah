@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible adapter for bare-metal Gemma generation."""
+"""OpenAI-compatible adapter for bare-metal Aiah model generation."""
 
 import argparse
 from enum import Enum
@@ -21,32 +21,31 @@ import re
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CONTEXT = 131072
+CONTEXT = 32768
 DEFAULT_CONTEXT = 4096
-VOCAB = 262144
+VOCAB = 248320
 SAMPLER_BYTES = 64 * 1024 * 1024
-MODEL_BASE_BYTES = 64 * 1024 * 1024
-GUEST_RAM_BYTES = 3584 * 1024 * 1024
+MODEL_BASE_BYTES = 0x100000000
+LOW_RAM_BYTES = 64 * 1024 * 1024
+LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
+GUEST_RAM_BYTES = 5416 * 1024 * 1024
 MODEL_MAPPING_ALIGNMENT = 8 * 1024 * 1024
 PAGE_BYTES = 4096
-LOW_RAM_BYTES = 3 * 1024 ** 3
-CACHE_ALIAS_BYTES = 400 * 2 * 1024 * 1024
-LOCAL_CHECKPOINT_BYTES = 12 * 1024 * 1024
-PREFIX_CACHE_ABI = "gemma-e2b-q4_0-prefix-v2"
+CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
+LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
+PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v1"
 PREFIX_CHECKPOINT_TOKENS = 128
 MODEL_ID = "llama-server"
 
 
 def checkpoint_marker_offset(model_size):
-    mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-    return LOW_RAM_BYTES - MODEL_BASE_BYTES - mapped_model_bytes
+    del model_size
+    return 0
 
 
 def cache_capacity(model_size):
-    huge_page = 2 * 1024 ** 2
-    low_start = (MODEL_BASE_BYTES + model_size + huge_page - 1) // huge_page * huge_page
-    available = GUEST_RAM_BYTES - LOW_RAM_BYTES + (LOW_RAM_BYTES - huge_page - low_start)
-    return max(0, min(CACHE_ALIAS_BYTES, available) - PAGE_BYTES)
+    del model_size
+    return max(0, CACHE_ALIAS_BYTES - PAGE_BYTES)
 
 
 def _pread_exact(fd, length, offset):
@@ -376,16 +375,11 @@ class MetalAdapter:
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
-            mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-            self.high_ram_bytes = GUEST_RAM_BYTES - MODEL_BASE_BYTES - mapped_model_bytes
-            if self.high_ram_bytes <= 0:
-                raise ValueError("The model leaves no high RAM for the metal guest")
+            self.high_ram_bytes = CACHE_ALIAS_BYTES
             self.checkpoint_marker_offset = checkpoint_marker_offset(model_size)
-            if not 0 <= self.checkpoint_marker_offset < self.high_ram_bytes:
-                raise ValueError("The cache marker is outside the high RAM mapping")
-            global_cache_bytes = self.context * 512 * 2 * 3 * 2
+            global_cache_bytes = self.context * 1024 * 2 * 8 * 2
             self.prefix_cache_enabled = (
-                global_cache_bytes + LOCAL_CHECKPOINT_BYTES
+                global_cache_bytes + LOCAL_CHECKPOINT_BYTES * 2
                 <= cache_capacity(model_size)
             )
             self.high_ram_fd, self.high_ram_path = tempfile.mkstemp(prefix="aiah-metal-high-")
@@ -588,31 +582,9 @@ class MetalAdapter:
         ):
             return None
         cache_offset = PAGE_BYTES + storage_offset
-        if cache_offset + size > CACHE_ALIAS_BYTES:
+        if cache_offset + size > self.high_ram_bytes:
             return None
-        above_4g_bytes = GUEST_RAM_BYTES - LOW_RAM_BYTES
-        segments = []
-        if cache_offset < above_4g_bytes:
-            chunk = min(size, above_4g_bytes - cache_offset)
-            fd_start = self.checkpoint_marker_offset + cache_offset
-            if fd_start < 0 or fd_start + chunk > self.high_ram_bytes:
-                return None
-            segments.append((fd_start, chunk))
-            cache_offset += chunk
-            size -= chunk
-        if size > 0:
-            # Mirrors entry.S: virtual addresses past CACHE_ALIAS_BASE + 512 MiB wrap to CACHE_LOW_START.
-            model_size = self.prefix_model_identity[2]
-            mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-            huge_page = 2 * 1024 ** 2
-            low_start = (MODEL_BASE_BYTES + model_size + huge_page - 1) // huge_page * huge_page
-            low_cache_base = low_start - MODEL_BASE_BYTES - mapped_model_bytes
-            low_limit = self.checkpoint_marker_offset - huge_page
-            fd_start = low_cache_base + (cache_offset - above_4g_bytes)
-            if low_cache_base < 0 or fd_start < low_cache_base or fd_start + size > low_limit:
-                return None
-            segments.append((fd_start, size))
-        return segments
+        return [(self.checkpoint_marker_offset + cache_offset, size)]
 
     def _prefix_cache_slices(self, checkpoint):
         if (
@@ -623,11 +595,11 @@ class MetalAdapter:
             or checkpoint % PREFIX_CHECKPOINT_TOKENS != 0
         ):
             return None
-        row_bytes = 512 * 2
+        row_bytes = 1024 * 2
         array_stride = self.context * row_bytes
-        global_cache_bytes = array_stride * 3 * 2
+        global_cache_bytes = array_stride * 8 * 2
         slice_bytes = checkpoint * row_bytes
-        specs = [(index * array_stride, slice_bytes) for index in range(6)]
+        specs = [(index * array_stride, slice_bytes) for index in range(16)]
         specs.append((global_cache_bytes, LOCAL_CHECKPOINT_BYTES))
         segments_per_slice = []
         for storage_offset, size in specs:
@@ -934,6 +906,9 @@ class MetalAdapter:
         prompt = template.get("prompt") if isinstance(template, dict) else None
         if not isinstance(prompt, str):
             raise AdapterError("Tokenizer helper did not return a rendered prompt", 502, "tokenizer_error")
+        last_think = prompt.rfind("<think>")
+        last_end_think = prompt.rfind("</think>")
+        self.last_prompt_opens_think = last_think >= 0 and last_end_think < last_think
         encoded = self.tokenizer_request("prompt-tokens", {})
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
@@ -1070,7 +1045,7 @@ class MetalAdapter:
                 os.close(sampler_fd)
                 child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
                 self.tokenizer_request("init-sampler", {"logits_path": sampler_path, **sampler})
-            launcher = Path(__file__).resolve().with_name("gemma.mts")
+            launcher = Path(__file__).resolve().with_name("guest.mts")
             process = subprocess.Popen(
                 [os.environ.get("AIAH_NODE", "node"), str(launcher),
                  "run", self.guest, "--tokens-stdin", str(count)],
@@ -1173,17 +1148,17 @@ class MetalAdapter:
             run.transition(GuestRunState.FAILED if status else GuestRunState.COMPLETED)
             terminal_state = run.state
             if terminal_state is GuestRunState.TIMED_OUT:
-                raise AdapterError("Gemma guest exceeded its 300 second deadline", 504, "guest_timeout")
+                raise AdapterError("Metal guest exceeded its 300 second deadline", 504, "guest_timeout")
             if terminal_state is GuestRunState.CANCELLED:
                 if not reuse_checkpoint or cache_restored:
                     self._confirm_cancelled_prefix(last_saved, save_checkpoint)
                 raise AdapterError("Client disconnected", 499, "client_cancelled")
             if terminal_state is GuestRunState.FAILED:
-                raise AdapterError("Gemma guest failed", 502, "guest_error")
+                raise AdapterError("Metal guest failed", 502, "guest_error")
             if terminal_state not in (GuestRunState.COMPLETED, GuestRunState.STOPPED_BY_CALLBACK):
                 raise StateTransitionError(f"Unexpected guest run state: {terminal_state.value}")
             if not generated:
-                raise AdapterError("Gemma guest returned no tokens", 502, "guest_error")
+                raise AdapterError("Metal guest returned no tokens", 502, "guest_error")
             if sampler is not None and sample_events != len(generated):
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")
             if reuse_checkpoint and not cache_restored:
@@ -1200,7 +1175,7 @@ class MetalAdapter:
             if run.state is GuestRunState.TIMED_OUT:
                 error_code = "guest_timeout"
                 cleanup_child()
-                raise AdapterError("Gemma guest exceeded its 300 second deadline", 504, "guest_timeout") from error
+                raise AdapterError("Metal guest exceeded its 300 second deadline", 504, "guest_timeout") from error
             if run.state is GuestRunState.CANCELLED:
                 error_code = "client_cancelled"
                 cleanup_child()
@@ -1211,7 +1186,7 @@ class MetalAdapter:
             error_code = "guest_error"
             cleanup_child()
             if isinstance(error, (BrokenPipeError, OSError)):
-                raise AdapterError("Could not run the Gemma guest", 502, "guest_error") from error
+                raise AdapterError("Could not run the metal guest", 502, "guest_error") from error
             raise
         finally:
             cancel_monitor_stop.set()
@@ -1409,10 +1384,22 @@ class MetalAdapter:
         stop_window = max((len(item) for item in stop_sequences), default=0)
         streamed_tools = {}
 
+        stop_ids = frozenset({1, 50, 106, 248044, 248046})
+        prompt_opens_think = bool(getattr(self, "last_prompt_opens_think", False))
+
+        def strip_thinking(raw_text):
+            if not prompt_opens_think:
+                return raw_text, True
+            marker = "</think>"
+            idx = raw_text.find(marker)
+            if idx < 0:
+                return "", False
+            return raw_text[idx + len(marker):].lstrip("\n"), True
+
         def emit_partial_tool_calls(current_tokens):
             if not tools or choice == "none":
                 return None
-            visible = current_tokens[:-1] if current_tokens and current_tokens[-1] in (1, 50, 106) else current_tokens
+            visible = current_tokens[:-1] if current_tokens and current_tokens[-1] in stop_ids else current_tokens
             if not visible:
                 return None
             partial = self.tokenizer_request("parse-chat", {"tokens": visible, "partial": True})
@@ -1496,9 +1483,12 @@ class MetalAdapter:
                 return False
             if stop_window == 0 and not can_stream_text:
                 return False
-            visible = current[:-1] if current and current[-1] in (1, 50, 106) else current
+            visible = current[:-1] if current and current[-1] in stop_ids else current
             decoded = self.decode(visible)
             decoded = decoded.rstrip("\ufffd")
+            decoded, think_done = strip_thinking(decoded)
+            if not think_done:
+                return False
             matches = [decoded.find(item) for item in stop_sequences if decoded.find(item) >= 0]
             if matches:
                 stopped_by_sequence = True
@@ -1519,8 +1509,10 @@ class MetalAdapter:
             return False
 
         constrained = bool(fmt is not None or (tools and choice != "none"))
-        use_sampler = constrained or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
+        use_sampler = constrained or prompt_opens_think or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
         sampler_params = {key: value for key, value in params.items() if value is not None}
+        if prompt_opens_think and count < 320:
+            sampler_params["reasoning_budget"] = min(256, max(0, count - 64))
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
@@ -1535,10 +1527,11 @@ class MetalAdapter:
             save_checkpoint=save_checkpoint,
         )
         self.prefix_machine.mark_saved()
-        stop_ids = {1, 50, 106}
         stopped = bool(output_tokens and output_tokens[-1] in stop_ids)
         visible_tokens = output_tokens[:-1] if stopped else output_tokens
         text = self.decode(visible_tokens)
+        if not tools:
+            text, _ = strip_thinking(text)
         stop_positions = [text.find(item) for item in stop_sequences if text.find(item) >= 0]
         if stop_positions:
             text = text[:min(stop_positions)]
@@ -1968,7 +1961,7 @@ def create_server(adapter, host, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared gemma.mts guest directory")
+    parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared guest.mts guest directory")
     parser.add_argument("--model", required=True, help="verified model GGUF used by the native tokenizer")
     parser.add_argument("--tokenizer-bin", required=True, help="native persistent tokenizer/template helper executable")
     parser.add_argument("--host", default="127.0.0.1")
