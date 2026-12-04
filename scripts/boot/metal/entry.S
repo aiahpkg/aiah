@@ -203,7 +203,9 @@ ap_trampoline_lm:
     mov %ebx, %esp
     and $-16, %rsp
     mov ap_trampoline_worker - ap_trampoline_start + 0x7000, %eax
-    jmp *%rax
+    call *%rax
+1:  hlt
+    jmp 1b
 .balign 8
 ap_trampoline_gdt:
     .quad 0
