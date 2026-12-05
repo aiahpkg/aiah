@@ -88,7 +88,6 @@ static union {
     float q[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM];
     float gate[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM];
   } full;
-  float ffn_up[AIAH_PREFILL_BATCH][QWEN_FFN];
 } qwen_scratch_b __attribute__((aligned(64)));
 
 static union {
@@ -121,7 +120,6 @@ static float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 #define dn_out_buf (qwen_scratch_b.lin.dn_out[0])
 #define q_buf (qwen_scratch_b.full.q[0])
 #define attn_gate_buf (qwen_scratch_b.full.gate[0])
-#define ffn_up_buf (qwen_scratch_b.ffn_up[0])
 #define qkv_conv_buf (qwen_scratch_c.qkv_conv[0])
 #define k_buf (qwen_scratch_c.full.k[0])
 #define v_buf (qwen_scratch_c.full.v[0])
@@ -655,8 +653,8 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
       matvec_prepared(l->attn_gate, z_buf);
 
       prepare_q8_0(normed_buf, QWEN_HIDDEN);
-      matvec_prepared(l->ssm_beta, beta_raw_buf);
-      matvec_prepared(l->ssm_alpha, alpha_raw_buf);
+      matvec_dual_q8_0_prepared(l->ssm_beta, beta_raw_buf, l->ssm_alpha,
+                                alpha_raw_buf);
 
       // Causal depthwise conv1d (k = 4) + SiLU.
       const float *cw = tensor_f32(l->ssm_conv1d);
@@ -747,14 +745,11 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
     for (unsigned i = 0; i < QWEN_HIDDEN; i++)
       x_buf[i] += tmp_buf[i];
 
-    // --- SwiGLU Feed-Forward Network ---
+    // --- SwiGLU Feed-Forward Network (fused gate + up + SiLU) ---
     rms_norm(normed_buf, x_buf, tensor_f32(l->post_attention_norm), QWEN_HIDDEN,
              QWEN_RMS_EPS);
     prepare_q8_k(normed_buf, QWEN_HIDDEN);
-    matvec_prepared(l->ffn_gate, ffn_gate_buf);
-    matvec_prepared(l->ffn_up, ffn_up_buf);
-    for (unsigned i = 0; i < QWEN_FFN; i++)
-      ffn_gate_buf[i] = silu_f(ffn_gate_buf[i]) * ffn_up_buf[i];
+    matvec_swiglu_prepared(l->ffn_gate, l->ffn_up, ffn_gate_buf);
     matvec(l->ffn_down, ffn_gate_buf, tmp_buf);
     for (unsigned i = 0; i < QWEN_HIDDEN; i++)
       x_buf[i] += tmp_buf[i];
@@ -768,6 +763,46 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
 }
 
 #if AIAH_ENABLE_BATCH_PREFILL
+static const float *rp_norm_w;
+static unsigned rp_batch_n;
+static int rp_also_q8_0;
+
+static void qwen_rms_prep_worker(void) {
+  const float *nw = rp_norm_w;
+  unsigned batch_n = rp_batch_n;
+  int also_q8_0 = rp_also_q8_0;
+  for (;;) {
+    unsigned b = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
+    if (b >= batch_n)
+      break;
+    rms_norm(normed_batch[b], x_batch[b], nw, QWEN_HIDDEN, QWEN_RMS_EPS);
+    prepare_q8_k_into(normed_batch[b], act_q8_k_batch[b], QWEN_HIDDEN);
+    if (also_q8_0) {
+      prepare_q8_0_into(normed_batch[b], act_q8_0_batch[b],
+                        act_q8_0_scale_batch[b], QWEN_HIDDEN);
+    }
+  }
+}
+
+static void qwen_rms_prep_batch(const float *nw, unsigned batch_n,
+                                int also_q8_0) {
+  if (batch_n < 4u || !ap_workers) {
+    for (unsigned b = 0; b < batch_n; b++) {
+      rms_norm(normed_batch[b], x_batch[b], nw, QWEN_HIDDEN, QWEN_RMS_EPS);
+      prepare_q8_k_into(normed_batch[b], act_q8_k_batch[b], QWEN_HIDDEN);
+      if (also_q8_0) {
+        prepare_q8_0_into(normed_batch[b], act_q8_0_batch[b],
+                          act_q8_0_scale_batch[b], QWEN_HIDDEN);
+      }
+    }
+    return;
+  }
+  rp_norm_w = nw;
+  rp_batch_n = batch_n;
+  rp_also_q8_0 = also_q8_0;
+  run_parallel(qwen_rms_prep_worker);
+}
+
 static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
                                 unsigned start_pos) {
   for (unsigned b = 0; b < batch_n; b++) {
@@ -780,25 +815,18 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
 
   for (unsigned il = 0; il < QWEN_LAYERS; il++) {
     const QwenLayer *l = &qwen_layers[il];
-    const float *an = tensor_f32(l->attn_norm);
-    for (unsigned b = 0; b < batch_n; b++)
-      rms_norm(normed_batch[b], x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
+    int is_full = qwen_is_full_layer(il);
+    qwen_rms_prep_batch(tensor_f32(l->attn_norm), batch_n, !is_full);
 
-    if (!qwen_is_full_layer(il)) {
+    if (!is_full) {
       // --- Batched Linear Attention (Gated DeltaNet) ---
-      prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
-                         QWEN_HIDDEN);
       matvec_batch_prepared(l->attn_qkv, &qwen_scratch_a.qkv[0][0],
                             QWEN_SSM_CONV_DIM, batch_n);
       matvec_batch_prepared(l->attn_gate, &qwen_scratch_b.lin.z[0][0],
                             QWEN_SSM_VAL_DIM, batch_n);
-
-      prepare_q8_0_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
-                         QWEN_HIDDEN);
-      matvec_batch_prepared(l->ssm_beta, &beta_raw_batch[0][0],
-                            QWEN_SSM_V_HEADS, batch_n);
-      matvec_batch_prepared(l->ssm_alpha, &alpha_raw_batch[0][0],
-                            QWEN_SSM_V_HEADS, batch_n);
+      matvec_batch_dual_q8_0_prepared(l->ssm_beta, &beta_raw_batch[0][0],
+                                      l->ssm_alpha, &alpha_raw_batch[0][0],
+                                      QWEN_SSM_V_HEADS, batch_n);
 
       const float *cw = tensor_f32(l->ssm_conv1d);
       const float *dt_bias = tensor_f32(l->ssm_dt);
@@ -848,8 +876,6 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
       lin_idx++;
     } else {
       // --- Batched Full Gated Grouped-Query Attention ---
-      prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
-                         QWEN_HIDDEN);
       matvec_batch_prepared(l->attn_q, &qwen_scratch_a.q_full[0][0],
                             QWEN_HEADS * QWEN_HEAD_DIM * 2u, batch_n);
       matvec_batch_prepared(l->attn_k, &qwen_scratch_c.full.k[0][0],
@@ -904,22 +930,11 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
         x_batch[b][i] += tmp_batch[b][i];
     }
 
-    // --- Batched SwiGLU Feed-Forward Network ---
-    const float *pn = tensor_f32(l->post_attention_norm);
-    for (unsigned b = 0; b < batch_n; b++)
-      rms_norm(normed_batch[b], x_batch[b], pn, QWEN_HIDDEN, QWEN_RMS_EPS);
-
-    prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n, QWEN_HIDDEN);
-    matvec_batch_prepared(l->ffn_gate, &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
-                          batch_n);
-    matvec_batch_prepared(l->ffn_up, &qwen_scratch_b.ffn_up[0][0], QWEN_FFN,
-                          batch_n);
-    for (unsigned b = 0; b < batch_n; b++) {
-      float *g = qwen_scratch_a.ffn_gate[b];
-      const float *u = qwen_scratch_b.ffn_up[b];
-      for (unsigned i = 0; i < QWEN_FFN; i++)
-        g[i] = silu_f(g[i]) * u[i];
-    }
+    // --- Batched SwiGLU Feed-Forward Network (fused gate + up + SiLU) ---
+    qwen_rms_prep_batch(tensor_f32(l->post_attention_norm), batch_n, 0);
+    matvec_batch_swiglu_prepared(l->ffn_gate, l->ffn_up,
+                                 &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
+                                 batch_n);
     matvec_batch(l->ffn_down, &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
                  &tmp_batch[0][0], QWEN_HIDDEN, batch_n);
     for (unsigned b = 0; b < batch_n; b++) {
