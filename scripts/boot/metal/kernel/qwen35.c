@@ -64,31 +64,72 @@ static QwenLayer qwen_layers[QWEN_LAYERS];
 static Tensor qwen_embeddings;
 static Tensor qwen_output_norm;
 
-// Compact BSS activation scratch (~2.2 MiB total — well under 56 MiB limit).
-static float x_buf[QWEN_HIDDEN] __attribute__((aligned(64)));
-static float normed_buf[QWEN_HIDDEN] __attribute__((aligned(64)));
-static float tmp_buf[QWEN_HIDDEN] __attribute__((aligned(64)));
-static float q_full_buf[QWEN_HEADS * QWEN_HEAD_DIM * 2]
+// Compact BSS activation scratch (~6.8 MiB total — well under 56 MiB limit).
+// Single-token decode aliases batch slot [0] so zero duplicate memory is used.
+static float x_batch[AIAH_PREFILL_BATCH][QWEN_HIDDEN]
     __attribute__((aligned(64)));
-static float q_buf[QWEN_HEADS * QWEN_HEAD_DIM] __attribute__((aligned(64)));
-static float k_buf[QWEN_KV_DIM] __attribute__((aligned(64)));
-static float v_buf[QWEN_KV_DIM] __attribute__((aligned(64)));
-static float attn_gate_buf[QWEN_HEADS * QWEN_HEAD_DIM]
+static float normed_batch[AIAH_PREFILL_BATCH][QWEN_HIDDEN]
     __attribute__((aligned(64)));
-static float attended_buf[QWEN_HEADS * QWEN_HEAD_DIM]
+static float tmp_batch[AIAH_PREFILL_BATCH][QWEN_HIDDEN]
     __attribute__((aligned(64)));
-static float qkv_buf[QWEN_SSM_CONV_DIM] __attribute__((aligned(64)));
-static float qkv_conv_buf[QWEN_SSM_CONV_DIM] __attribute__((aligned(64)));
-static float z_buf[QWEN_SSM_VAL_DIM] __attribute__((aligned(64)));
-static float dn_out_buf[QWEN_SSM_VAL_DIM] __attribute__((aligned(64)));
-static float beta_raw_buf[QWEN_SSM_V_HEADS] __attribute__((aligned(64)));
-static float alpha_raw_buf[QWEN_SSM_V_HEADS] __attribute__((aligned(64)));
-static float dn_beta_buf[QWEN_SSM_V_HEADS] __attribute__((aligned(64)));
-static float dn_gexp_buf[QWEN_SSM_V_HEADS] __attribute__((aligned(64)));
-static float ffn_gate_buf[QWEN_FFN] __attribute__((aligned(64)));
-static float ffn_up_buf[QWEN_FFN] __attribute__((aligned(64)));
+
+static union {
+  float qkv[AIAH_PREFILL_BATCH][QWEN_SSM_CONV_DIM];
+  float q_full[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM * 2];
+  float ffn_gate[AIAH_PREFILL_BATCH][QWEN_FFN];
+} qwen_scratch_a __attribute__((aligned(64)));
+
+static union {
+  struct {
+    float z[AIAH_PREFILL_BATCH][QWEN_SSM_VAL_DIM];
+    float dn_out[AIAH_PREFILL_BATCH][QWEN_SSM_VAL_DIM];
+  } lin;
+  struct {
+    float q[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM];
+    float gate[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM];
+  } full;
+  float ffn_up[AIAH_PREFILL_BATCH][QWEN_FFN];
+} qwen_scratch_b __attribute__((aligned(64)));
+
+static union {
+  float qkv_conv[AIAH_PREFILL_BATCH][QWEN_SSM_CONV_DIM];
+  struct {
+    float k[AIAH_PREFILL_BATCH][QWEN_KV_DIM];
+    float v[AIAH_PREFILL_BATCH][QWEN_KV_DIM];
+    float attended[AIAH_PREFILL_BATCH][QWEN_HEADS * QWEN_HEAD_DIM];
+  } full;
+} qwen_scratch_c __attribute__((aligned(64)));
+
+static float beta_raw_batch[AIAH_PREFILL_BATCH][QWEN_SSM_V_HEADS]
+    __attribute__((aligned(64)));
+static float alpha_raw_batch[AIAH_PREFILL_BATCH][QWEN_SSM_V_HEADS]
+    __attribute__((aligned(64)));
+static float dn_beta_batch[AIAH_PREFILL_BATCH][QWEN_SSM_V_HEADS]
+    __attribute__((aligned(64)));
+static float dn_gexp_batch[AIAH_PREFILL_BATCH][QWEN_SSM_V_HEADS]
+    __attribute__((aligned(64)));
 static float rope_inv_freq[QWEN_ROPE_HALF];
 static float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
+
+#define x_buf (x_batch[0])
+#define normed_buf (normed_batch[0])
+#define tmp_buf (tmp_batch[0])
+#define qkv_buf (qwen_scratch_a.qkv[0])
+#define q_full_buf (qwen_scratch_a.q_full[0])
+#define ffn_gate_buf (qwen_scratch_a.ffn_gate[0])
+#define z_buf (qwen_scratch_b.lin.z[0])
+#define dn_out_buf (qwen_scratch_b.lin.dn_out[0])
+#define q_buf (qwen_scratch_b.full.q[0])
+#define attn_gate_buf (qwen_scratch_b.full.gate[0])
+#define ffn_up_buf (qwen_scratch_b.ffn_up[0])
+#define qkv_conv_buf (qwen_scratch_c.qkv_conv[0])
+#define k_buf (qwen_scratch_c.full.k[0])
+#define v_buf (qwen_scratch_c.full.v[0])
+#define attended_buf (qwen_scratch_c.full.attended[0])
+#define beta_raw_buf (beta_raw_batch[0])
+#define alpha_raw_buf (alpha_raw_batch[0])
+#define dn_beta_buf (dn_beta_batch[0])
+#define dn_gexp_buf (dn_gexp_batch[0])
 
 // Dynamic pointers into the high-capacity cache RAM region (>= 64 MiB):
 //   [0 .. kv_bytes)                        : 8 full-attn fp16 K/V caches
@@ -291,70 +332,232 @@ static void model_checkpoint(int restore) {
 }
 
 // ---------------------------------------------------------------------------
-// Gated DeltaNet parallel head kernel (32 value heads, kh = h % 16)
+// Gated DeltaNet single-head recurrence (register-resident 128x128 state step)
+// ---------------------------------------------------------------------------
+static void deltanet_step_head_scalar(float *M, const float *qh,
+                                      const float *kh_p, const float *vh,
+                                      float g_exp, float beta, float *out_h) {
+  for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
+    float *row = M + j * QWEN_SSM_STATE;
+    float pred = 0.0f;
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i++) {
+      float s = row[i] * g_exp;
+      row[i] = s;
+      pred += s * kh_p[i];
+    }
+    float delta_j = (vh[j] - pred) * beta;
+    float out_j = 0.0f;
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i++) {
+      float s = row[i] + delta_j * kh_p[i];
+      row[i] = s;
+      out_j += s * qh[i];
+    }
+    out_h[j] = out_j * QWEN_DN_SCALE;
+  }
+}
+
+#ifndef AIAH_HOST_TEST
+__attribute__((always_inline, target("avx2"))) static inline float
+hsum8_ps(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+__attribute__((target("avx2"))) static void
+deltanet_step_head_avx2(float *M, const float *qh, const float *kh_p,
+                        const float *vh, float g_exp, float beta,
+                        float *out_h) {
+  const __m256 vg = _mm256_set1_ps(g_exp);
+  for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
+    float *row = M + j * QWEN_SSM_STATE;
+    __m256 pred_v = _mm256_setzero_ps();
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 8) {
+      __m256 s = _mm256_mul_ps(_mm256_loadu_ps(row + i), vg);
+      _mm256_storeu_ps(row + i, s);
+      pred_v = _mm256_add_ps(
+          pred_v, _mm256_mul_ps(s, _mm256_loadu_ps(kh_p + i)));
+    }
+    float delta_j = (vh[j] - hsum8_ps(pred_v)) * beta;
+    __m256 vd = _mm256_set1_ps(delta_j);
+    __m256 out_v = _mm256_setzero_ps();
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 8) {
+      __m256 s = _mm256_add_ps(
+          _mm256_loadu_ps(row + i),
+          _mm256_mul_ps(vd, _mm256_loadu_ps(kh_p + i)));
+      _mm256_storeu_ps(row + i, s);
+      out_v =
+          _mm256_add_ps(out_v, _mm256_mul_ps(s, _mm256_loadu_ps(qh + i)));
+    }
+    out_h[j] = hsum8_ps(out_v) * QWEN_DN_SCALE;
+  }
+}
+
+__attribute__((target("avx512f"))) static void
+deltanet_step_head_avx512(float *M, const float *qh, const float *kh_p,
+                          const float *vh, float g_exp, float beta,
+                          float *out_h) {
+  // Keep full 128-float K and Q vectors in 16 ZMM registers across all 128
+  // rows, and each 128-float state row in 8 ZMM registers (1 load + 1 store).
+  const __m512 vg = _mm512_set1_ps(g_exp);
+  const __m512 k0 = _mm512_loadu_ps(kh_p + 0);
+  const __m512 k1 = _mm512_loadu_ps(kh_p + 16);
+  const __m512 k2 = _mm512_loadu_ps(kh_p + 32);
+  const __m512 k3 = _mm512_loadu_ps(kh_p + 48);
+  const __m512 k4 = _mm512_loadu_ps(kh_p + 64);
+  const __m512 k5 = _mm512_loadu_ps(kh_p + 80);
+  const __m512 k6 = _mm512_loadu_ps(kh_p + 96);
+  const __m512 k7 = _mm512_loadu_ps(kh_p + 112);
+
+  const __m512 q0 = _mm512_loadu_ps(qh + 0);
+  const __m512 q1 = _mm512_loadu_ps(qh + 16);
+  const __m512 q2 = _mm512_loadu_ps(qh + 32);
+  const __m512 q3 = _mm512_loadu_ps(qh + 48);
+  const __m512 q4 = _mm512_loadu_ps(qh + 64);
+  const __m512 q5 = _mm512_loadu_ps(qh + 80);
+  const __m512 q6 = _mm512_loadu_ps(qh + 96);
+  const __m512 q7 = _mm512_loadu_ps(qh + 112);
+
+  for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
+    float *row = M + j * QWEN_SSM_STATE;
+    __m512 r0 = _mm512_mul_ps(_mm512_loadu_ps(row + 0), vg);
+    __m512 r1 = _mm512_mul_ps(_mm512_loadu_ps(row + 16), vg);
+    __m512 r2 = _mm512_mul_ps(_mm512_loadu_ps(row + 32), vg);
+    __m512 r3 = _mm512_mul_ps(_mm512_loadu_ps(row + 48), vg);
+    __m512 r4 = _mm512_mul_ps(_mm512_loadu_ps(row + 64), vg);
+    __m512 r5 = _mm512_mul_ps(_mm512_loadu_ps(row + 80), vg);
+    __m512 r6 = _mm512_mul_ps(_mm512_loadu_ps(row + 96), vg);
+    __m512 r7 = _mm512_mul_ps(_mm512_loadu_ps(row + 112), vg);
+
+    __m512 p0 = _mm512_add_ps(_mm512_mul_ps(r0, k0), _mm512_mul_ps(r1, k1));
+    __m512 p1 = _mm512_add_ps(_mm512_mul_ps(r2, k2), _mm512_mul_ps(r3, k3));
+    __m512 p2 = _mm512_add_ps(_mm512_mul_ps(r4, k4), _mm512_mul_ps(r5, k5));
+    __m512 p3 = _mm512_add_ps(_mm512_mul_ps(r6, k6), _mm512_mul_ps(r7, k7));
+    float pred = _mm512_reduce_add_ps(
+        _mm512_add_ps(_mm512_add_ps(p0, p1), _mm512_add_ps(p2, p3)));
+
+    __m512 vd = _mm512_set1_ps((vh[j] - pred) * beta);
+    r0 = _mm512_add_ps(r0, _mm512_mul_ps(vd, k0));
+    r1 = _mm512_add_ps(r1, _mm512_mul_ps(vd, k1));
+    r2 = _mm512_add_ps(r2, _mm512_mul_ps(vd, k2));
+    r3 = _mm512_add_ps(r3, _mm512_mul_ps(vd, k3));
+    r4 = _mm512_add_ps(r4, _mm512_mul_ps(vd, k4));
+    r5 = _mm512_add_ps(r5, _mm512_mul_ps(vd, k5));
+    r6 = _mm512_add_ps(r6, _mm512_mul_ps(vd, k6));
+    r7 = _mm512_add_ps(r7, _mm512_mul_ps(vd, k7));
+
+    _mm512_storeu_ps(row + 0, r0);
+    _mm512_storeu_ps(row + 16, r1);
+    _mm512_storeu_ps(row + 32, r2);
+    _mm512_storeu_ps(row + 48, r3);
+    _mm512_storeu_ps(row + 64, r4);
+    _mm512_storeu_ps(row + 80, r5);
+    _mm512_storeu_ps(row + 96, r6);
+    _mm512_storeu_ps(row + 112, r7);
+
+    __m512 o0 = _mm512_add_ps(_mm512_mul_ps(r0, q0), _mm512_mul_ps(r1, q1));
+    __m512 o1 = _mm512_add_ps(_mm512_mul_ps(r2, q2), _mm512_mul_ps(r3, q3));
+    __m512 o2 = _mm512_add_ps(_mm512_mul_ps(r4, q4), _mm512_mul_ps(r5, q5));
+    __m512 o3 = _mm512_add_ps(_mm512_mul_ps(r6, q6), _mm512_mul_ps(r7, q7));
+    float out_j = _mm512_reduce_add_ps(
+        _mm512_add_ps(_mm512_add_ps(o0, o1), _mm512_add_ps(o2, o3)));
+    out_h[j] = out_j * QWEN_DN_SCALE;
+  }
+}
+#endif
+
+static inline void deltanet_step_head(float *M, const float *qh,
+                                      const float *kh_p, const float *vh,
+                                      float g_exp, float beta, float *out_h) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni) {
+    deltanet_step_head_avx512(M, qh, kh_p, vh, g_exp, beta, out_h);
+    return;
+  }
+  if (use_avx2) {
+    deltanet_step_head_avx2(M, qh, kh_p, vh, g_exp, beta, out_h);
+    return;
+  }
+#endif
+  deltanet_step_head_scalar(M, qh, kh_p, vh, g_exp, beta, out_h);
+}
+
+// ---------------------------------------------------------------------------
+// Gated DeltaNet parallel head workers (32 value heads, kh = h % 16)
 // ---------------------------------------------------------------------------
 static unsigned dn_cur_lin_idx;
+static unsigned dn_cur_batch_n;
 static const float *dn_cur_ssm_norm;
 
 static void deltanet_heads_worker(void) {
   unsigned lin = dn_cur_lin_idx;
+  unsigned batch_n = dn_cur_batch_n;
   const float *ssm_norm_w = dn_cur_ssm_norm;
-  const float *q_all = qkv_conv_buf;
-  const float *k_all = qkv_conv_buf + QWEN_SSM_KEY_DIM;
-  const float *v_all = qkv_conv_buf + QWEN_SSM_KEY_DIM * 2u;
-  float *layer_state =
-      dn_state_live + (size_t)lin * QWEN_SSM_V_HEADS * QWEN_SSM_STATE * QWEN_SSM_STATE;
+  float *layer_state = dn_state_live + (size_t)lin * QWEN_SSM_V_HEADS *
+                                           QWEN_SSM_STATE * QWEN_SSM_STATE;
 
   for (;;) {
     unsigned h = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
     if (h >= QWEN_SSM_V_HEADS)
       break;
     unsigned kh = h & (QWEN_SSM_K_HEADS - 1u);
-    const float *qh = q_all + kh * QWEN_SSM_STATE;
-    const float *kh_p = k_all + kh * QWEN_SSM_STATE;
-    const float *vh = v_all + h * QWEN_SSM_STATE;
+    // Keeping the outer loop over heads and inner loop over batch tokens
+    // keeps this head's 64 KiB state matrix M hot in L1d/L2 across all B tokens.
     float *M = layer_state + (size_t)h * QWEN_SSM_STATE * QWEN_SSM_STATE;
-    float g_exp = dn_gexp_buf[h];
-    float beta = dn_beta_buf[h];
     float out_h[QWEN_SSM_STATE];
-
-    for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
-      float *row = M + j * QWEN_SSM_STATE;
-      float pred = 0.0f;
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i++) {
-        float s = row[i] * g_exp;
-        row[i] = s;
-        pred += s * kh_p[i];
-      }
-      float delta_j = (vh[j] - pred) * beta;
-      float out_j = 0.0f;
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i++) {
-        float s = row[i] + delta_j * kh_p[i];
-        row[i] = s;
-        out_j += s * qh[i];
-      }
-      out_h[j] = out_j * QWEN_DN_SCALE;
-    }
-
-    // Gated RMSNorm: rms_norm(out_h, ssm_norm_w, eps) * silu(z_h)
-    rms_norm(out_h, out_h, ssm_norm_w, QWEN_SSM_STATE, QWEN_RMS_EPS);
-    const float *zh = z_buf + h * QWEN_SSM_STATE;
-    float *dst = dn_out_buf + h * QWEN_SSM_STATE;
-    for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
-      dst[j] = out_h[j] * silu_f(zh[j]);
+    for (unsigned b = 0; b < batch_n; b++) {
+      const float *q_all = qwen_scratch_c.qkv_conv[b];
+      const float *k_all = q_all + QWEN_SSM_KEY_DIM;
+      const float *v_all = q_all + QWEN_SSM_KEY_DIM * 2u;
+      deltanet_step_head(M, q_all + kh * QWEN_SSM_STATE,
+                         k_all + kh * QWEN_SSM_STATE,
+                         v_all + h * QWEN_SSM_STATE, dn_gexp_batch[b][h],
+                         dn_beta_batch[b][h], out_h);
+      rms_norm(out_h, out_h, ssm_norm_w, QWEN_SSM_STATE, QWEN_RMS_EPS);
+      const float *zh = qwen_scratch_b.lin.z[b] + h * QWEN_SSM_STATE;
+      float *dst = qwen_scratch_b.lin.dn_out[b] + h * QWEN_SSM_STATE;
+      for (unsigned j = 0; j < QWEN_SSM_STATE; j++)
+        dst[j] = out_h[j] * silu_f(zh[j]);
     }
   }
 }
 
 // ---------------------------------------------------------------------------
-// Full Gated Grouped-Query Attention parallel head kernel (16 Q / 4 KV heads)
+// Full Gated Grouped-Query Attention parallel head workers (16 Q / 4 KV heads)
 // ---------------------------------------------------------------------------
 static unsigned fa_cur_idx;
 static unsigned fa_cur_pos;
+static unsigned fa_cur_batch_n;
+
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx2,f16c"))) static float
+dot_f32_f16_avx2(const float *q, const uint16_t *k) {
+  __m256 acc = _mm256_setzero_ps();
+  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8) {
+    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
+    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(q + d), kv));
+  }
+  return hsum8_ps(acc);
+}
+
+__attribute__((target("avx2,f16c"))) static void
+axpy_f16_avx2(float *out, const uint16_t *v, float w) {
+  __m256 vw = _mm256_set1_ps(w);
+  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8) {
+    __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d)));
+    __m256 cur = _mm256_loadu_ps(out + d);
+    _mm256_storeu_ps(out + d, _mm256_add_ps(cur, _mm256_mul_ps(vw, vv)));
+  }
+}
+#endif
 
 static void full_attn_heads_worker(void) {
   unsigned fi = fa_cur_idx;
-  unsigned len = fa_cur_pos + 1u;
+  unsigned start_pos = fa_cur_pos;
+  unsigned batch_n = fa_cur_batch_n;
   const uint16_t *k_cache = kv_keys[fi];
   const uint16_t *v_cache = kv_vals[fi];
   for (;;) {
@@ -362,38 +565,58 @@ static void full_attn_heads_worker(void) {
     if (h >= QWEN_HEADS)
       break;
     unsigned kvh = h >> 2; // 16 Q heads / 4 KV heads = 4
-    const float *qh = q_buf + h * QWEN_HEAD_DIM;
     float *sc = attn_scores_scratch + (size_t)h * qwen_active_context;
-    float max_s = -1e30f;
-    for (unsigned t = 0; t < len; t++) {
-      const uint16_t *kt = k_cache + (size_t)t * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
-      float dot = 0.0f;
+    for (unsigned b = 0; b < batch_n; b++) {
+      unsigned len = start_pos + b + 1u;
+      const float *qh = qwen_scratch_b.full.q[b] + h * QWEN_HEAD_DIM;
+      float max_s = -1e30f;
+      for (unsigned t = 0; t < len; t++) {
+        const uint16_t *kt =
+            k_cache + (size_t)t * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+        float dot;
+#ifndef AIAH_HOST_TEST
+        if (use_avx2 && use_f16c) {
+          dot = dot_f32_f16_avx2(qh, kt);
+        } else
+#endif
+        {
+          dot = 0.0f;
+          for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
+            dot += qh[d] * half_value[kt[d]];
+        }
+        float s = dot * QWEN_ATTN_SCALE;
+        sc[t] = s;
+        if (s > max_s)
+          max_s = s;
+      }
+      float sum_exp = 0.0f;
+      for (unsigned t = 0; t < len; t++) {
+        float w = exponential(sc[t] - max_s);
+        sc[t] = w;
+        sum_exp += w;
+      }
+      float inv_sum = 1.0f / sum_exp;
+      float *out_h = qwen_scratch_c.full.attended[b] + h * QWEN_HEAD_DIM;
       for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
-        dot += qh[d] * half_value[kt[d]];
-      float s = dot * QWEN_ATTN_SCALE;
-      sc[t] = s;
-      if (s > max_s)
-        max_s = s;
-    }
-    float sum_exp = 0.0f;
-    for (unsigned t = 0; t < len; t++) {
-      float w = exponential(sc[t] - max_s);
-      sc[t] = w;
-      sum_exp += w;
-    }
-    float inv_sum = 1.0f / sum_exp;
-    float *out_h = attended_buf + h * QWEN_HEAD_DIM;
-    for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
-      out_h[d] = 0.0f;
-    for (unsigned t = 0; t < len; t++) {
-      float w = sc[t] * inv_sum;
-      const uint16_t *vt = v_cache + (size_t)t * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+        out_h[d] = 0.0f;
+      for (unsigned t = 0; t < len; t++) {
+        float w = sc[t] * inv_sum;
+        const uint16_t *vt =
+            v_cache + (size_t)t * QWEN_KV_DIM + kvh * QWEN_HEAD_DIM;
+#ifndef AIAH_HOST_TEST
+        if (use_avx2 && use_f16c) {
+          axpy_f16_avx2(out_h, vt, w);
+        } else
+#endif
+        {
+          for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
+            out_h[d] += w * half_value[vt[d]];
+        }
+      }
+      const float *gh = qwen_scratch_b.full.gate[b] + h * QWEN_HEAD_DIM;
       for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
-        out_h[d] += w * half_value[vt[d]];
+        out_h[d] *= sigmoid_f(gh[d]);
     }
-    const float *gh = attn_gate_buf + h * QWEN_HEAD_DIM;
-    for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
-      out_h[d] *= sigmoid_f(gh[d]);
   }
 }
 
@@ -472,6 +695,7 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
       }
 
       dn_cur_lin_idx = lin_idx;
+      dn_cur_batch_n = 1;
       dn_cur_ssm_norm = tensor_f32(l->ssm_norm);
       run_parallel(deltanet_heads_worker);
 
@@ -513,6 +737,7 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
 
       fa_cur_idx = full_idx;
       fa_cur_pos = pos;
+      fa_cur_batch_n = 1;
       run_parallel(full_attn_heads_worker);
 
       matvec(l->attn_output, attended_buf, tmp_buf);
@@ -541,6 +766,169 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
     matvec(qwen_embeddings, normed_buf, vocab_logits);
   }
 }
+
+#if AIAH_ENABLE_BATCH_PREFILL
+static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
+                                unsigned start_pos) {
+  for (unsigned b = 0; b < batch_n; b++) {
+    dequant_row_q6_k(tensor_row_addr(qwen_embeddings, tokens[b]), x_batch[b],
+                     QWEN_HIDDEN);
+  }
+
+  unsigned lin_idx = 0;
+  unsigned full_idx = 0;
+
+  for (unsigned il = 0; il < QWEN_LAYERS; il++) {
+    const QwenLayer *l = &qwen_layers[il];
+    const float *an = tensor_f32(l->attn_norm);
+    for (unsigned b = 0; b < batch_n; b++)
+      rms_norm(normed_batch[b], x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
+
+    if (!qwen_is_full_layer(il)) {
+      // --- Batched Linear Attention (Gated DeltaNet) ---
+      prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
+                         QWEN_HIDDEN);
+      matvec_batch_prepared(l->attn_qkv, &qwen_scratch_a.qkv[0][0],
+                            QWEN_SSM_CONV_DIM, batch_n);
+      matvec_batch_prepared(l->attn_gate, &qwen_scratch_b.lin.z[0][0],
+                            QWEN_SSM_VAL_DIM, batch_n);
+
+      prepare_q8_0_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
+                         QWEN_HIDDEN);
+      matvec_batch_prepared(l->ssm_beta, &beta_raw_batch[0][0],
+                            QWEN_SSM_V_HEADS, batch_n);
+      matvec_batch_prepared(l->ssm_alpha, &alpha_raw_batch[0][0],
+                            QWEN_SSM_V_HEADS, batch_n);
+
+      const float *cw = tensor_f32(l->ssm_conv1d);
+      const float *dt_bias = tensor_f32(l->ssm_dt);
+      const float *ssm_a = tensor_f32(l->ssm_a);
+      float *cs = dn_conv_live +
+                  (size_t)lin_idx * (QWEN_SSM_CONV_K - 1u) * QWEN_SSM_CONV_DIM;
+      float *cs0 = cs;
+      float *cs1 = cs + QWEN_SSM_CONV_DIM;
+      float *cs2 = cs + QWEN_SSM_CONV_DIM * 2u;
+
+      for (unsigned b = 0; b < batch_n; b++) {
+        const float *qkv_b = qwen_scratch_a.qkv[b];
+        float *conv_b = qwen_scratch_c.qkv_conv[b];
+        for (unsigned ch = 0; ch < QWEN_SSM_CONV_DIM; ch++) {
+          float c0 = cw[ch * 4u + 0u];
+          float c1 = cw[ch * 4u + 1u];
+          float c2 = cw[ch * 4u + 2u];
+          float c3 = cw[ch * 4u + 3u];
+          float s0 = cs0[ch], s1 = cs1[ch], s2 = cs2[ch], cur = qkv_b[ch];
+          float sum = s0 * c0 + s1 * c1 + s2 * c2 + cur * c3;
+          cs0[ch] = s1;
+          cs1[ch] = s2;
+          cs2[ch] = cur;
+          conv_b[ch] = silu_f(sum);
+        }
+        for (unsigned kh = 0; kh < QWEN_SSM_K_HEADS; kh++) {
+          l2_norm_inplace(conv_b + kh * QWEN_SSM_STATE, QWEN_SSM_STATE,
+                          QWEN_RMS_EPS);
+          l2_norm_inplace(conv_b + QWEN_SSM_KEY_DIM + kh * QWEN_SSM_STATE,
+                          QWEN_SSM_STATE, QWEN_RMS_EPS);
+        }
+        for (unsigned h = 0; h < QWEN_SSM_V_HEADS; h++) {
+          dn_beta_batch[b][h] = sigmoid_f(beta_raw_batch[b][h]);
+          float gate_val =
+              softplus_f(alpha_raw_batch[b][h] + dt_bias[h]) * ssm_a[h];
+          dn_gexp_batch[b][h] = exponential(gate_val);
+        }
+      }
+
+      dn_cur_lin_idx = lin_idx;
+      dn_cur_batch_n = batch_n;
+      dn_cur_ssm_norm = tensor_f32(l->ssm_norm);
+      run_parallel(deltanet_heads_worker);
+
+      matvec_batch(l->ssm_out, &qwen_scratch_b.lin.dn_out[0][0],
+                   QWEN_SSM_VAL_DIM, &tmp_batch[0][0], QWEN_HIDDEN, batch_n);
+      lin_idx++;
+    } else {
+      // --- Batched Full Gated Grouped-Query Attention ---
+      prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n,
+                         QWEN_HIDDEN);
+      matvec_batch_prepared(l->attn_q, &qwen_scratch_a.q_full[0][0],
+                            QWEN_HEADS * QWEN_HEAD_DIM * 2u, batch_n);
+      matvec_batch_prepared(l->attn_k, &qwen_scratch_c.full.k[0][0],
+                            QWEN_KV_DIM, batch_n);
+      matvec_batch_prepared(l->attn_v, &qwen_scratch_c.full.v[0][0],
+                            QWEN_KV_DIM, batch_n);
+
+      const float *qn = tensor_f32(l->attn_q_norm);
+      const float *kn = tensor_f32(l->attn_k_norm);
+      for (unsigned b = 0; b < batch_n; b++) {
+        for (unsigned h = 0; h < QWEN_HEADS; h++) {
+          const float *src_q =
+              qwen_scratch_a.q_full[b] + h * (QWEN_HEAD_DIM * 2u);
+          const float *src_g = src_q + QWEN_HEAD_DIM;
+          rms_norm(qwen_scratch_b.full.q[b] + h * QWEN_HEAD_DIM, src_q, qn,
+                   QWEN_HEAD_DIM, QWEN_RMS_EPS);
+          float *dst_g = qwen_scratch_b.full.gate[b] + h * QWEN_HEAD_DIM;
+          for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
+            dst_g[d] = src_g[d];
+        }
+        for (unsigned h = 0; h < QWEN_KV_HEADS; h++) {
+          float *kh_p = qwen_scratch_c.full.k[b] + h * QWEN_HEAD_DIM;
+          rms_norm(kh_p, kh_p, kn, QWEN_HEAD_DIM, QWEN_RMS_EPS);
+        }
+        apply_partial_rope(qwen_scratch_b.full.q[b], QWEN_HEADS, start_pos + b);
+        apply_partial_rope(qwen_scratch_c.full.k[b], QWEN_KV_HEADS,
+                           start_pos + b);
+
+        uint16_t *k_dst =
+            kv_keys[full_idx] + (size_t)(start_pos + b) * QWEN_KV_DIM;
+        uint16_t *v_dst =
+            kv_vals[full_idx] + (size_t)(start_pos + b) * QWEN_KV_DIM;
+        for (unsigned i = 0; i < QWEN_KV_DIM; i++) {
+          k_dst[i] = float_half(qwen_scratch_c.full.k[b][i]);
+          v_dst[i] = float_half(qwen_scratch_c.full.v[b][i]);
+        }
+      }
+
+      fa_cur_idx = full_idx;
+      fa_cur_pos = start_pos;
+      fa_cur_batch_n = batch_n;
+      run_parallel(full_attn_heads_worker);
+
+      matvec_batch(l->attn_output, &qwen_scratch_c.full.attended[0][0],
+                   QWEN_HEADS * QWEN_HEAD_DIM, &tmp_batch[0][0], QWEN_HIDDEN,
+                   batch_n);
+      full_idx++;
+    }
+
+    for (unsigned b = 0; b < batch_n; b++) {
+      for (unsigned i = 0; i < QWEN_HIDDEN; i++)
+        x_batch[b][i] += tmp_batch[b][i];
+    }
+
+    // --- Batched SwiGLU Feed-Forward Network ---
+    const float *pn = tensor_f32(l->post_attention_norm);
+    for (unsigned b = 0; b < batch_n; b++)
+      rms_norm(normed_batch[b], x_batch[b], pn, QWEN_HIDDEN, QWEN_RMS_EPS);
+
+    prepare_q8_k_batch(&normed_batch[0][0], QWEN_HIDDEN, batch_n, QWEN_HIDDEN);
+    matvec_batch_prepared(l->ffn_gate, &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
+                          batch_n);
+    matvec_batch_prepared(l->ffn_up, &qwen_scratch_b.ffn_up[0][0], QWEN_FFN,
+                          batch_n);
+    for (unsigned b = 0; b < batch_n; b++) {
+      float *g = qwen_scratch_a.ffn_gate[b];
+      const float *u = qwen_scratch_b.ffn_up[b];
+      for (unsigned i = 0; i < QWEN_FFN; i++)
+        g[i] = silu_f(g[i]) * u[i];
+    }
+    matvec_batch(l->ffn_down, &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
+                 &tmp_batch[0][0], QWEN_HIDDEN, batch_n);
+    for (unsigned b = 0; b < batch_n; b++) {
+      for (unsigned i = 0; i < QWEN_HIDDEN; i++)
+        x_batch[b][i] += tmp_batch[b][i];
+    }
+  }
+}
+#endif // AIAH_ENABLE_BATCH_PREFILL
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
 #endif

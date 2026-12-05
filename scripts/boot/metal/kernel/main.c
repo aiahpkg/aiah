@@ -237,11 +237,36 @@ void aiah_main(unsigned magic, const unsigned *info) {
     }
     case GUEST_PHASE_PREFILL_PREFIX: {
       while (pos + 1u < prompt_count) {
+#if AIAH_ENABLE_BATCH_PREFILL
+        unsigned remain = (prompt_count - 1u) - pos;
+        if (!checkpoint_saved && next_checkpoint > pos) {
+          unsigned to_cp = next_checkpoint - pos;
+          if (to_cp < remain)
+            remain = to_cp;
+        }
+        if (remain > AIAH_PREFILL_BATCH)
+          remain = AIAH_PREFILL_BATCH;
+        unsigned batch_tokens[AIAH_PREFILL_BATCH];
+        for (unsigned bi = 0; bi < remain; bi++) {
+          unsigned tok = decimal(&s);
+          if (tok >= n_vocab || *s != ',')
+            fail();
+          s++;
+          batch_tokens[bi] = tok;
+        }
+        if (remain == 1u) {
+          model_forward(batch_tokens[0], pos++, 0);
+        } else {
+          model_forward_batch(batch_tokens, remain, pos);
+          pos += remain;
+        }
+#else
         unsigned tok = decimal(&s);
         if (tok >= n_vocab || *s != ',')
           fail();
         s++;
         model_forward(tok, pos++, 0);
+#endif
         if (pos == next_checkpoint && !checkpoint_saved) {
           __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
           model_checkpoint(0);
