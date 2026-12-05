@@ -12,6 +12,7 @@ import signal
 import select
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -25,6 +26,9 @@ CONTEXT = 32768
 DEFAULT_CONTEXT = 4096
 VOCAB = 248320
 SAMPLER_BYTES = 64 * 1024 * 1024
+SAMPLER_SYNC_BYTES = 57 * 1024 * 1024
+PERSISTENT_REQ_BYTES = SAMPLER_SYNC_BYTES + 64
+TOKEN_BASE_BYTES = 62 * 1024 * 1024
 MODEL_BASE_BYTES = 0x100000000
 LOW_RAM_BYTES = 64 * 1024 * 1024
 LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
@@ -372,6 +376,11 @@ class MetalAdapter:
         self._last_full_tokens = None
         self._allow_persistent_promotion = False
         self.lock_timeout = 2.0
+        self._warm_proc = None
+        self._warm_sampler_fd = None
+        self._warm_sampler_path = None
+        self._warm_vcpus = None
+        self._warm_isa = None
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
@@ -806,7 +815,128 @@ class MetalAdapter:
                 self._persist_next_commit = False
         self._pending_full_tokens = None
 
+    def _can_use_warm_guest(self):
+        if os.environ.get("AIAH_METAL_WARM_GUEST", "1") == "0":
+            return False
+        if os.environ.get("AIAH_METAL_VMM", "") == "qemu":
+            return False
+        if self.model_path is None or self.high_ram_path is None:
+            return False
+        kvm_bin = os.environ.get("AIAH_METAL_KVM_BIN")
+        if not kvm_bin or not os.access(kvm_bin, os.X_OK) or not os.path.exists("/dev/kvm"):
+            return False
+        return os.path.isfile(os.path.join(self.guest, "aiah-metal.elf"))
+
+    def _close_warm_guest(self):
+        proc = self._warm_proc
+        self._warm_proc = None
+        self._warm_vcpus = None
+        self._warm_isa = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write("quit\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        if self._warm_sampler_fd is not None:
+            try:
+                os.close(self._warm_sampler_fd)
+            except OSError:
+                pass
+            self._warm_sampler_fd = None
+        if self._warm_sampler_path is not None:
+            try:
+                os.unlink(self._warm_sampler_path)
+            except FileNotFoundError:
+                pass
+            self._warm_sampler_path = None
+
+    def _ensure_warm_guest(self):
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            return self._warm_proc
+        self._close_warm_guest()
+        kvm_bin = os.environ["AIAH_METAL_KVM_BIN"]
+        model_fd = os.open(self.model_path, os.O_RDONLY)
+        try:
+            model_size = os.fstat(model_fd).st_size
+            mapped_bytes = (model_size // MODEL_MAPPING_ALIGNMENT) * MODEL_MAPPING_ALIGNMENT
+            tail_ram_bytes = 0 if model_size == mapped_bytes else MODEL_MAPPING_ALIGNMENT
+            ram_size = LOW_RAM_BELOW_4G + mapped_bytes + tail_ram_bytes
+            sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-warm-")
+            os.fchmod(sampler_fd, 0o600)
+            os.ftruncate(sampler_fd, SAMPLER_BYTES)
+            self._warm_sampler_fd = sampler_fd
+            self._warm_sampler_path = sampler_path
+            raw_vcpus = os.environ.get("AIAH_METAL_VCPUS")
+            vcpus = int(raw_vcpus) if (raw_vcpus and raw_vcpus.isdecimal()) else min(4, os.cpu_count() or 1)
+            vcpus = max(1, min(4, vcpus))
+            cmdline = (
+                f"tokens= count=1 ignore_eos=0 context={self.context} "
+                f"sampler=0 vcpus={vcpus} reuse=0 save=0 persistent=1"
+            )
+            args = [
+                kvm_bin,
+                "--persistent",
+                "--kernel", os.path.join(self.guest, "aiah-metal.elf"),
+                "--token-base", str(TOKEN_BASE_BYTES),
+                "--model-fd", str(model_fd),
+                "--model-base", str(MODEL_BASE_BYTES),
+                "--mapped-bytes", str(mapped_bytes),
+            ]
+            if tail_ram_bytes > 0:
+                args.extend(["--tail", os.path.join(self.guest, "tail.bin")])
+            args.extend([
+                "--ram-size", str(ram_size),
+                "--sampler-file", sampler_path,
+                "--high-ram-file", self.high_ram_path,
+                "--vcpus", str(vcpus),
+                "--cmdline", cmdline,
+            ])
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                text=True,
+                pass_fds=(model_fd,),
+                start_new_session=True,
+            )
+        finally:
+            os.close(model_fd)
+        self._warm_proc = proc
+        for line in proc.stdout:
+            if line.startswith("SMP workers ready: "):
+                val = line.removeprefix("SMP workers ready: ").strip()
+                if val.isdecimal():
+                    self._warm_vcpus = int(val)
+            elif line.startswith("SMP unavailable"):
+                self._warm_vcpus = 1
+            elif line.startswith("ISA: "):
+                self._warm_isa = line.removeprefix("ISA: ").strip()
+            elif line.strip() == "guest-ready":
+                return proc
+        self._close_warm_guest()
+        raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
+
     def close(self):
+        self._close_warm_guest()
         child = self.child
         if child is not None and child.poll() is None:
             try:
@@ -999,6 +1129,8 @@ class MetalAdapter:
         sampler_path = None
         cache_restored = False
         last_saved = 0
+        use_warm = False
+        warm_completed = False
         run = GuestRunMachine()
 
         def stop_child():
@@ -1020,6 +1152,9 @@ class MetalAdapter:
         cancel_monitor = None
 
         def cleanup_child():
+            if use_warm:
+                self._close_warm_guest()
+                return
             stop_child()
             if process and process.poll() is None:
                 try:
@@ -1032,27 +1167,52 @@ class MetalAdapter:
                     process.wait()
 
         try:
-            child_env = {**os.environ, "AIAH_CONTEXT": str(self.context)}
-            if self.high_ram_path is not None:
-                child_env["AIAH_METAL_HIGH_RAM_FILE"] = self.high_ram_path
-                child_env["AIAH_METAL_REUSE_TOKENS"] = str(reuse_checkpoint)
-                child_env["AIAH_METAL_SAVE_TOKENS"] = str(save_checkpoint)
-            elif reuse_checkpoint or save_checkpoint:
-                raise AdapterError("Prefix cache backing is unavailable", 500, "cache_error")
-            if sampler is not None:
-                sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-sampler-")
-                os.ftruncate(sampler_fd, SAMPLER_BYTES)
-                os.close(sampler_fd)
-                child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
-                self.tokenizer_request("init-sampler", {"logits_path": sampler_path, **sampler})
-            launcher = Path(__file__).resolve().with_name("guest.mts")
-            process = subprocess.Popen(
-                [os.environ.get("AIAH_NODE", "node"), str(launcher),
-                 "run", self.guest, "--tokens-stdin", str(count)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
-                start_new_session=True,
-                env=child_env,
-            )
+            use_warm = self._can_use_warm_guest()
+            if use_warm:
+                token_csv = (",".join(map(str, tokens)) + "\0").encode("ascii")
+                if len(token_csv) > SAMPLER_BYTES - TOKEN_BASE_BYTES:
+                    raise AdapterError("Prompt exceeds guest token buffer", 400, "context_length_exceeded")
+                process = self._ensure_warm_guest()
+                vcpus = self._warm_vcpus
+                isa = self._warm_isa
+                if sampler is not None:
+                    self.tokenizer_request("init-sampler", {"logits_path": self._warm_sampler_path, **sampler})
+                _pwrite_all(self._warm_sampler_fd, token_csv, TOKEN_BASE_BYTES)
+                _pwrite_all(
+                    self._warm_sampler_fd,
+                    struct.pack(
+                        "<6I",
+                        count,
+                        0,
+                        1 if sampler is not None else 0,
+                        reuse_checkpoint,
+                        save_checkpoint,
+                        0,
+                    ),
+                    PERSISTENT_REQ_BYTES,
+                )
+            else:
+                child_env = {**os.environ, "AIAH_CONTEXT": str(self.context)}
+                if self.high_ram_path is not None:
+                    child_env["AIAH_METAL_HIGH_RAM_FILE"] = self.high_ram_path
+                    child_env["AIAH_METAL_REUSE_TOKENS"] = str(reuse_checkpoint)
+                    child_env["AIAH_METAL_SAVE_TOKENS"] = str(save_checkpoint)
+                elif reuse_checkpoint or save_checkpoint:
+                    raise AdapterError("Prefix cache backing is unavailable", 500, "cache_error")
+                if sampler is not None:
+                    sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-sampler-")
+                    os.ftruncate(sampler_fd, SAMPLER_BYTES)
+                    os.close(sampler_fd)
+                    child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
+                    self.tokenizer_request("init-sampler", {"logits_path": sampler_path, **sampler})
+                launcher = Path(__file__).resolve().with_name("guest.mts")
+                process = subprocess.Popen(
+                    [os.environ.get("AIAH_NODE", "node"), str(launcher),
+                     "run", self.guest, "--tokens-stdin", str(count)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
+                    start_new_session=True,
+                    env=child_env,
+                )
             self.child = process
             if cancel_event is not None:
                 cancel_monitor = threading.Thread(target=kill_on_cancel, daemon=True)
@@ -1069,13 +1229,20 @@ class MetalAdapter:
             timer = threading.Timer(300, deadline)
             timer.daemon = True
             timer.start()
-            process.stdin.write(",".join(map(str, tokens)) + "\n")
-            process.stdin.close()
+            if use_warm:
+                process.stdin.write("go\n")
+                process.stdin.flush()
+            else:
+                process.stdin.write(",".join(map(str, tokens)) + "\n")
+                process.stdin.close()
             if run.transition(GuestRunState.RUNNING):
                 for line in process.stdout:
                     if run.is_terminal:
                         break
                     diagnostic = line.strip()
+                    if use_warm and diagnostic == "request-done":
+                        warm_completed = True
+                        break
                     if diagnostic in {
                         "Invalid model or boot input",
                         "guest invalid sampler token id",
@@ -1139,10 +1306,35 @@ class MetalAdapter:
                             first_token_ms = round((time.monotonic() - started_at) * 1000, 1)
                         if on_token and on_token(generated):
                             if run.transition(GuestRunState.STOPPED_BY_CALLBACK):
-                                stop_child()
+                                if use_warm:
+                                    _pwrite_all(
+                                        self._warm_sampler_fd,
+                                        struct.pack("<I", 1),
+                                        PERSISTENT_REQ_BYTES + 20,
+                                    )
+                                    for drain_line in process.stdout:
+                                        ds = drain_line.strip()
+                                        if ds == "request-done":
+                                            warm_completed = True
+                                            break
+                                        if ds == "sample":
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                b"\x00\x00\x00\x00",
+                                                SAMPLER_SYNC_BYTES,
+                                            )
+                                else:
+                                    stop_child()
                             break
 
-            status = process.wait()
+            if use_warm:
+                if warm_completed:
+                    status = 0
+                else:
+                    self._close_warm_guest()
+                    status = 1
+            else:
+                status = process.wait()
             if timer:
                 timer.cancel()
             run.transition(GuestRunState.FAILED if status else GuestRunState.COMPLETED)
@@ -1205,6 +1397,7 @@ class MetalAdapter:
                 "total_ms": round((time.monotonic() - started_at) * 1000, 1),
                 "vcpus": vcpus,
                 "isa": isa,
+                "warm_guest": use_warm,
                 "error": error_code,
             }
             if profile is not None:

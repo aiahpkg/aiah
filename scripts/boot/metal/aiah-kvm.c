@@ -97,12 +97,21 @@ static void append_stdout_bytes(const uint8_t *data, size_t count) {
   pthread_mutex_unlock(&g_stdout_lock);
 }
 
+static pthread_mutex_t g_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
+static int g_idle_active = 0;
+static int g_persistent = 0;
+
 static void request_stop(const VcpuCtx *self, int code) {
   int expected = 0;
   if (atomic_compare_exchange_strong_explicit(
           &g_stop_flag, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
     atomic_store_explicit(&g_exit_code, code, memory_order_release);
   }
+  pthread_mutex_lock(&g_idle_lock);
+  g_idle_active = 0;
+  pthread_cond_broadcast(&g_idle_cond);
+  pthread_mutex_unlock(&g_idle_lock);
   flush_stdout();
   for (int i = 0; i < g_num_vcpus; i++) {
     if (i == self->id)
@@ -317,6 +326,36 @@ static void *vcpu_loop(void *arg) {
         int code = (int)(((status & 0x7fu) << 1) | 1u);
         request_stop(ctx, code);
         return NULL;
+      } else if (run->io.port == 0xf5 && run->io.direction == KVM_EXIT_IO_OUT) {
+        uint32_t op = 0;
+        size_t copy_bytes = run->io.size < sizeof(op) ? run->io.size : sizeof(op);
+        if (copy_bytes > 0) {
+          memcpy(&op, io_data, copy_bytes);
+        }
+        if (op == 2u) {
+          pthread_mutex_lock(&g_idle_lock);
+          g_idle_active = 1;
+          pthread_mutex_unlock(&g_idle_lock);
+        } else if (op == 1u) {
+          pthread_mutex_lock(&g_idle_lock);
+          while (g_idle_active && !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
+            pthread_cond_wait(&g_idle_cond, &g_idle_lock);
+          }
+          pthread_mutex_unlock(&g_idle_lock);
+        } else {
+          flush_stdout();
+          char line[64];
+          int cont = g_persistent && fgets(line, sizeof(line), stdin) != NULL &&
+                     strncmp(line, "go", 2) == 0;
+          pthread_mutex_lock(&g_idle_lock);
+          g_idle_active = 0;
+          pthread_cond_broadcast(&g_idle_cond);
+          pthread_mutex_unlock(&g_idle_lock);
+          if (!cont) {
+            request_stop(ctx, 33);
+            return NULL;
+          }
+        }
       } else if (run->io.direction == KVM_EXIT_IO_IN && io_bytes > 0) {
         memset(io_data, 0, io_bytes);
       }
@@ -360,6 +399,10 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
+    if (strcmp(arg, "--persistent") == 0) {
+      g_persistent = 1;
+      continue;
+    }
     if (i + 1 >= argc) {
       fprintf(stderr, "aiah-kvm: missing value for %s\n", arg);
       return 1;
@@ -413,8 +456,9 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (kernel_path == NULL || tokens_path == NULL || model_fd < 0 || mapped_bytes == 0) {
-    fprintf(stderr, "aiah-kvm: --kernel, --tokens, --model-fd, and --mapped-bytes are required\n");
+  if (kernel_path == NULL || (!g_persistent && tokens_path == NULL) ||
+      model_fd < 0 || mapped_bytes == 0) {
+    fprintf(stderr, "aiah-kvm: --kernel, --tokens (unless --persistent), --model-fd, and --mapped-bytes are required\n");
     return 1;
   }
   if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
@@ -565,7 +609,8 @@ int main(int argc, char **argv) {
   uint64_t entry = 0;
   if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
     return 1;
-  if (load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
+  if (tokens_path != NULL &&
+      load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
     return 1;
   if (tail_path != NULL && (tail_ptr == NULL || load_blob(tail_path, tail_ptr, tail_ram_bytes, 0) < 0))
     return 1;

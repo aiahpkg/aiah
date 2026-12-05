@@ -15,10 +15,21 @@
 
 #define SAMPLER_LOGITS ((float *)(uintptr_t)SAMPLER_LOGITS_BASE)
 #define SAMPLER_SYNC ((volatile uint32_t *)(uintptr_t)SAMPLER_SYNC_BASE)
+#define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
+
+typedef struct {
+  uint32_t count;
+  uint32_t ignore_eos;
+  uint32_t sampler_enabled;
+  uint32_t reuse_checkpoint;
+  uint32_t save_checkpoint;
+  uint32_t stop_early;
+} PersistentRequest;
 
 static unsigned active_context;
 static unsigned sampler_enabled;
 static unsigned reuse_checkpoint, save_checkpoint;
+static unsigned persistent_mode;
 
 static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   unsigned n_vocab = model_vocab_size();
@@ -72,6 +83,8 @@ typedef enum {
   GUEST_PHASE_BOOT = 0,
   GUEST_PHASE_PARSE_CMDLINE,
   GUEST_PHASE_INIT_CACHE_AND_SMP,
+  GUEST_PHASE_WAIT_REQUEST,
+  GUEST_PHASE_PREPARE_REQUEST,
   GUEST_PHASE_RESTORE_CHECKPOINT,
   GUEST_PHASE_PREFILL_PREFIX,
   GUEST_PHASE_DECODE,
@@ -164,9 +177,19 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (*s++ != '=')
         fail();
       save_checkpoint = decimal(&s);
-      if (*s || sampler_enabled > 1u || ignore_eos > 1u || !count ||
-          count > MODEL_CONTEXT || !active_context ||
-          active_context > MODEL_CONTEXT)
+      persistent_mode = 0;
+      if (*s == ' ') {
+        s++;
+        while (*s && *s != '=')
+          s++;
+        if (*s++ != '=')
+          fail();
+        persistent_mode = decimal(&s);
+      }
+      if (*s || sampler_enabled > 1u || ignore_eos > 1u ||
+          persistent_mode > 1u || !active_context ||
+          active_context > MODEL_CONTEXT ||
+          (!persistent_mode && (!count || count > MODEL_CONTEXT)))
         fail();
       phase = GUEST_PHASE_INIT_CACHE_AND_SMP;
       break;
@@ -176,6 +199,43 @@ void aiah_main(unsigned magic, const unsigned *info) {
       model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
       start_aps(requested_vcpus);
       model_fault_weights();
+      if (persistent_mode) {
+        print("guest-ready\n");
+        phase = GUEST_PHASE_WAIT_REQUEST;
+      } else {
+        phase = GUEST_PHASE_PREPARE_REQUEST;
+      }
+      break;
+    }
+    case GUEST_PHASE_WAIT_REQUEST: {
+#ifndef AIAH_HOST_TEST
+      if (ap_workers) {
+        __asm__ volatile("outl %0,%w1" ::"a"(2u), "d"(0xf5) : "memory");
+        __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_IDLE, __ATOMIC_RELEASE);
+      }
+      __asm__ volatile("outl %0,%w1" ::"a"(0u), "d"(0xf5) : "memory");
+      if (ap_workers)
+        __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_RUNNING, __ATOMIC_RELEASE);
+#endif
+      count = __atomic_load_n(&PERSISTENT_REQ->count, __ATOMIC_ACQUIRE);
+      ignore_eos = __atomic_load_n(&PERSISTENT_REQ->ignore_eos, __ATOMIC_ACQUIRE);
+      sampler_enabled =
+          __atomic_load_n(&PERSISTENT_REQ->sampler_enabled, __ATOMIC_ACQUIRE);
+      reuse_checkpoint =
+          __atomic_load_n(&PERSISTENT_REQ->reuse_checkpoint, __ATOMIC_ACQUIRE);
+      save_checkpoint =
+          __atomic_load_n(&PERSISTENT_REQ->save_checkpoint, __ATOMIC_ACQUIRE);
+      if (sampler_enabled > 1u || ignore_eos > 1u || !count ||
+          count > active_context)
+        fail();
+      if (reuse_checkpoint == 0) {
+        size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
+        model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
+      }
+      phase = GUEST_PHASE_PREPARE_REQUEST;
+      break;
+    }
+    case GUEST_PHASE_PREPARE_REQUEST: {
       s = (const char *)(uintptr_t)TOKEN_BASE;
       prompt_count = 0;
       const char *scan = s;
@@ -303,11 +363,19 @@ void aiah_main(unsigned magic, const unsigned *info) {
         put('\n');
         if (model_end_of_generation(id))
           break;
+        if (persistent_mode &&
+            __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE))
+          break;
         if (i + 1u < count) {
           model_forward(id, pos++, 1);
         }
       }
-      phase = GUEST_PHASE_DONE;
+      if (persistent_mode) {
+        print("request-done\n");
+        phase = GUEST_PHASE_WAIT_REQUEST;
+      } else {
+        phase = GUEST_PHASE_DONE;
+      }
       break;
     }
     case GUEST_PHASE_DONE:

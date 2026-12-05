@@ -2047,6 +2047,80 @@ class MetalAdapterTests(unittest.TestCase):
             os.unlink(model_path)
             shutil.rmtree(cache_dir, ignore_errors=True)
 
+    def test_persistent_warm_guest_reuses_vm_and_handles_early_stop(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-warm-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-warm-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                fake_stdout_lines = io.StringIO(
+                    "SMP workers ready: 4\n"
+                    "ISA: avx512-vnni\n"
+                    "guest-ready\n"
+                    "token 11\n"
+                    "token 22\n"
+                    "request-done\n"
+                    "token 33\n"
+                    "token 44\n"
+                    "request-done\n"
+                )
+                writes = []
+
+                class FakeStdin:
+                    def write(self, data):
+                        writes.append(data)
+                        return len(data)
+                    def flush(self):
+                        pass
+                    def close(self):
+                        pass
+
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 77777
+                fake_proc.poll.return_value = None
+                fake_proc.wait.return_value = 0
+                fake_proc.stdin = FakeStdin()
+                fake_proc.stdout = fake_stdout_lines
+
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc) as popen_mock:
+                    out1 = adapter.generate([1, 2, 3], 2)
+                    self.assertEqual(out1, [11, 22])
+                    # Verify tokens & PersistentRequest were written into warm_sampler_fd
+                    raw_toks = metal._pread_exact(adapter._warm_sampler_fd, 6, metal.TOKEN_BASE_BYTES)
+                    self.assertEqual(raw_toks, b"1,2,3\x00")
+                    req1 = metal.struct.unpack(
+                        "<6I",
+                        metal._pread_exact(adapter._warm_sampler_fd, 24, metal.PERSISTENT_REQ_BYTES),
+                    )
+                    self.assertEqual(req1, (2, 0, 0, 0, 0, 0))
+
+                    # Second request triggers early stop after token 33 and keeps the warm VM alive!
+                    out2 = adapter.generate([4, 5], 5, on_token=lambda toks: len(toks) >= 1)
+                    self.assertEqual(out2, [33])
+                    self.assertEqual(popen_mock.call_count, 1)
+                    self.assertEqual(writes, ["go\n", "go\n"])
+                    stop_flag = metal.struct.unpack(
+                        "<I",
+                        metal._pread_exact(adapter._warm_sampler_fd, 4, metal.PERSISTENT_REQ_BYTES + 20),
+                    )[0]
+                    self.assertEqual(stop_flag, 1)
+                    self.assertIs(adapter._warm_proc, fake_proc)
+            finally:
+                adapter.close()
+            self.assertIn("quit\n", writes)
+            self.assertIsNone(adapter._warm_proc)
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -384,6 +384,8 @@ static inline const float *tensor_f32(Tensor t) {
 static inline size_t tensor_row_bytes(uint32_t width, uint32_t type) {
   if (type == GGML_TYPE_Q6_K)
     return ((size_t)width / 256u) * 210u;
+  if (type == GGML_TYPE_Q4_K)
+    return ((size_t)width / 256u) * 144u;
   if (type == GGML_TYPE_Q8_0)
     return ((size_t)width / 32u) * 34u;
   if (type == GGML_TYPE_Q4_0)
@@ -530,6 +532,7 @@ typedef enum {
   AP_LIFECYCLE_STOPPED = 0,
   AP_LIFECYCLE_BOOTING,
   AP_LIFECYCLE_RUNNING,
+  AP_LIFECYCLE_IDLE,
   AP_LIFECYCLE_HALTING,
 } ApLifecycle;
 
@@ -568,10 +571,14 @@ static void ap_worker(void) {
   for (;;) {
     unsigned current;
     for (;;) {
-      if (__atomic_load_n(&ap_lifecycle, __ATOMIC_ACQUIRE) ==
-          AP_LIFECYCLE_HALTING) {
+      ApLifecycle state = __atomic_load_n(&ap_lifecycle, __ATOMIC_ACQUIRE);
+      if (state == AP_LIFECYCLE_HALTING) {
         for (;;)
           __asm__ volatile("hlt");
+      }
+      if (state == AP_LIFECYCLE_IDLE) {
+        __asm__ volatile("outl %0,%w1" ::"a"(1u), "d"(0xf5));
+        continue;
       }
       current = __atomic_load_n(&ap_epoch, __ATOMIC_ACQUIRE);
       if (current != seen)
