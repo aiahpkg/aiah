@@ -334,6 +334,37 @@ class TokenizerProcess:
             except (OSError, ValueError, json.JSONDecodeError) as error:
                 raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
 
+    def sample_fast(self):
+        with self.lock:
+            if self.child.poll() is not None:
+                raise AdapterError("Tokenizer process exited", 502, "tokenizer_error")
+            try:
+                self.child.stdin.write("S\n")
+                self.child.stdin.flush()
+                line = self.child.stdout.readline().strip()
+                if not line.isdecimal():
+                    raise ValueError("invalid fast sample response")
+                return int(line)
+            except (OSError, ValueError) as error:
+                raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
+
+    def sample_spec_fast(self):
+        with self.lock:
+            if self.child.poll() is not None:
+                raise AdapterError("Tokenizer process exited", 502, "tokenizer_error")
+            try:
+                self.child.stdin.write("P\n")
+                self.child.stdin.flush()
+                line = self.child.stdout.readline().strip()
+                if not line:
+                    raise ValueError("empty fast sample-spec response")
+                parts = line.split(",")
+                if any(not p.isdecimal() for p in parts):
+                    raise ValueError("invalid fast sample-spec response")
+                return [int(p) for p in parts]
+            except (OSError, ValueError) as error:
+                raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
+
     def close(self):
         child = getattr(self, "child", None)
         if child:
@@ -1657,9 +1688,12 @@ class MetalAdapter:
                         sample_started = time.monotonic()
                         if first_sample_ms is None:
                             first_sample_ms = round((sample_started - started_at) * 1000, 1)
-                        sampled = self.tokenizer_request("sample", {})
+                        if isinstance(self.tokenizer, TokenizerProcess):
+                            token = self.tokenizer.sample_fast()
+                        else:
+                            sampled = self.tokenizer_request("sample", {})
+                            token = sampled.get("token") if isinstance(sampled, dict) else None
                         sample_total_ms += (time.monotonic() - sample_started) * 1000
-                        token = sampled.get("token") if isinstance(sampled, dict) else None
                         if type(token) is not int or not 0 <= token < VOCAB:
                             raise AdapterError("Native sampler returned an invalid token", 502, "tokenizer_error")
                         sample_events += 1
@@ -1674,9 +1708,12 @@ class MetalAdapter:
                         sample_started = time.monotonic()
                         if first_sample_ms is None:
                             first_sample_ms = round((sample_started - started_at) * 1000, 1)
-                        sampled = self.tokenizer_request("sample-spec", {})
+                        if isinstance(self.tokenizer, TokenizerProcess):
+                            spec_tokens = self.tokenizer.sample_spec_fast()
+                        else:
+                            sampled = self.tokenizer_request("sample-spec", {})
+                            spec_tokens = sampled.get("tokens") if isinstance(sampled, dict) else None
                         sample_total_ms += (time.monotonic() - sample_started) * 1000
-                        spec_tokens = sampled.get("tokens") if isinstance(sampled, dict) else None
                         if (
                             not isinstance(spec_tokens, list)
                             or not spec_tokens
@@ -1996,6 +2033,8 @@ class MetalAdapter:
         can_stream_text = on_text is not None and fmt is None and (not tools or choice == "none")
         can_stream_parsed_text = on_text is not None and fmt is None and bool(tools) and choice != "none"
         last_text = ""
+        decoded_raw_cache = ""
+        decoded_raw_len = 0
         stopped_by_sequence = False
         stop_window = max((len(item) for item in stop_sequences), default=0)
         streamed_tools = {}
@@ -2073,7 +2112,7 @@ class MetalAdapter:
             return message
 
         def emit_progress(current):
-            nonlocal last_text, stopped_by_sequence
+            nonlocal last_text, decoded_raw_cache, decoded_raw_len, stopped_by_sequence
             partial_message = emit_partial_tool_calls(current)
             if can_stream_parsed_text:
                 content = partial_message.get("content", "") if partial_message is not None else ""
@@ -2100,7 +2139,29 @@ class MetalAdapter:
             if stop_window == 0 and not can_stream_text:
                 return False
             visible = current[:-1] if current and current[-1] in stop_ids else current
-            decoded = self.decode(visible)
+            if len(visible) < decoded_raw_len:
+                decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
+            elif len(visible) == decoded_raw_len:
+                decoded = decoded_raw_cache
+            elif decoded_raw_len >= 8 and len(visible) - decoded_raw_len <= 16:
+                ctx_start = decoded_raw_len - 4
+                ctx_base = self.decode(visible[ctx_start:decoded_raw_len])
+                if ctx_base and decoded_raw_cache.endswith(ctx_base):
+                    ctx_full = self.decode(visible[ctx_start:])
+                    if ctx_full.startswith(ctx_base):
+                        decoded = decoded_raw_cache + ctx_full[len(ctx_base):]
+                    else:
+                        decoded = self.decode(visible)
+                else:
+                    decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
+            else:
+                decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
             decoded = decoded.rstrip("\ufffd")
             decoded, think_done = strip_thinking(decoded)
             if not think_done:

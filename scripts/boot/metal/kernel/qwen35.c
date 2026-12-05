@@ -1191,9 +1191,11 @@ accum2_v_gated_f16_avx2(float *o0, float *o1, const uint16_t *v_head,
     _mm256_storeu_ps(o1 + blk + 24, a13);
   }
   __m256 vi0 = _mm256_set1_ps(inv0);
-  __m256 vi1 = _mm256_set1_ps(inv1);
   for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
     _mm256_storeu_ps(o0 + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(o0 + d), vi0), sigmoid_avx2(_mm256_loadu_ps(g0 + d))));
+  }
+  __m256 vi1 = _mm256_set1_ps(inv1);
+  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
     _mm256_storeu_ps(o1 + d, _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(o1 + d), vi1), sigmoid_avx2(_mm256_loadu_ps(g1 + d))));
   }
 }
@@ -1271,7 +1273,7 @@ static inline void apply_partial_rope_heads(float *vec, unsigned n_heads,
 // vCPU): uses head-major FP16 KV caches ([kvh][t][256], 512 B stride, zero
 // 2 KiB set aliasing), hoisted RoPE tables, zero-copy gate reads, 4-head fused
 // K & V streaming, and L1d-hot Q8_K quantization.
-static void full_attn_heads_worker(unsigned tid) {
+__attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
   unsigned fi = fa_cur_idx;
   unsigned start_pos = fa_cur_pos;
   unsigned batch_n = fa_cur_batch_n;
@@ -1583,7 +1585,7 @@ static inline void conv1d_silu_128_local(const float *cw, float *cs0,
 // Eliminates 24 SMP barriers/tok, 1.5 MiB/tok qkv_conv_buf traffic, all BSP
 // serial l2_norm/beta/gexp stalls, and 50% of Q/K ZMM loads by statically
 // assigning K-head pairs (kh, kh+16) across vCPUs in L1d.
-static void deltanet_1tok_fused_worker(unsigned tid) {
+__attribute__((noinline)) static void deltanet_1tok_fused_worker(unsigned tid) {
   unsigned lin = dn_cur_lin_idx;
   unsigned nw = ap_workers + 1u;
   const float *cw = conv1_cw;
@@ -2019,7 +2021,7 @@ static inline void conv1d_silu_batch_slice(const float *cw, const float *s0_in,
 static const float *lp_dt_bias;
 static const float *lp_ssm_a;
 
-static void deltanet_batch_fused_worker(unsigned tid) {
+__attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) {
   unsigned lin = dn_cur_lin_idx;
   unsigned batch_n = dn_cur_batch_n;
   const float *cw = conv_cw;
@@ -2361,27 +2363,71 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
 // ---------------------------------------------------------------------------
 // Lossless speculative verify + zero-copy pointer-swap DeltaNet commit/rollback
 // ---------------------------------------------------------------------------
-static unsigned dn_replay_lin_idx;
 static unsigned dn_replay_steps;
 
-static void deltanet_replay_worker(void) {
-  unsigned lin = dn_replay_lin_idx;
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx2,fma"))) static void
+deltanet_replay_head_batch_avx2(float *M, const float *layer_conv, unsigned lin,
+                                unsigned h, unsigned kh, unsigned steps) {
+  for (unsigned j = 0; j < QWEN_SSM_STATE; j++) {
+    float *row = M + j * QWEN_SSM_STATE;
+    float rbuf[QWEN_SSM_STATE] __attribute__((aligned(32)));
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 8u)
+      _mm256_store_ps(rbuf + i, _mm256_loadu_ps(row + i));
+    for (unsigned b = 0; b < steps; b++) {
+      const float *q_all = layer_conv + (size_t)b * QWEN_SSM_CONV_DIM;
+      const float *kh_p = q_all + QWEN_SSM_KEY_DIM + kh * QWEN_SSM_STATE;
+      float v_j = (q_all + QWEN_SSM_KEY_DIM * 2u)[h * QWEN_SSM_STATE + j];
+      __m256 vg = _mm256_set1_ps(spec_gexp_save[lin][b][h]);
+      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
+      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 16u) {
+        __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf + i + 0u), vg);
+        __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf + i + 8u), vg);
+        _mm256_store_ps(rbuf + i + 0u, s0);
+        _mm256_store_ps(rbuf + i + 8u, s1);
+        p0 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(kh_p + i + 0u), p0);
+        p1 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(kh_p + i + 8u), p1);
+      }
+      float delta_j =
+          (v_j - hsum8_ps(_mm256_add_ps(p0, p1))) * spec_beta_save[lin][b][h];
+      __m256 vd = _mm256_set1_ps(delta_j);
+      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 16u) {
+        _mm256_store_ps(rbuf + i + 0u,
+                        _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 0u),
+                                        _mm256_load_ps(rbuf + i + 0u)));
+        _mm256_store_ps(rbuf + i + 8u,
+                        _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 8u),
+                                        _mm256_load_ps(rbuf + i + 8u)));
+      }
+    }
+    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 8u)
+      _mm256_storeu_ps(row + i, _mm256_load_ps(rbuf + i));
+  }
+}
+#endif
+
+static void deltanet_replay_all_worker(unsigned tid) {
   unsigned steps = dn_replay_steps;
-  float *layer_state = dn_state_live + (size_t)lin * QWEN_SSM_V_HEADS *
-                                           QWEN_SSM_STATE * QWEN_SSM_STATE;
-  const float *layer_conv =
-      spec_qkv_conv +
-      (size_t)lin * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM;
+  unsigned nw = ap_workers + 1u;
+  unsigned total = QWEN_LIN_LAYERS * QWEN_SSM_V_HEADS;
   float dummy_out[QWEN_SSM_STATE] __attribute__((aligned(64)));
-  for (;;) {
-    unsigned h = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
-    if (h >= QWEN_SSM_V_HEADS)
-      break;
+  for (unsigned idx = tid; idx < total; idx += nw) {
+    unsigned lin = idx >> 5;
+    unsigned h = idx & (QWEN_SSM_V_HEADS - 1u);
     unsigned kh = h & (QWEN_SSM_K_HEADS - 1u);
+    float *layer_state = dn_state_live + (size_t)lin * QWEN_SSM_V_HEADS *
+                                             QWEN_SSM_STATE * QWEN_SSM_STATE;
+    const float *layer_conv =
+        spec_qkv_conv +
+        (size_t)lin * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM;
     float *M = layer_state + (size_t)h * QWEN_SSM_STATE * QWEN_SSM_STATE;
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       deltanet_replay_head_batch_avx512(M, layer_conv, lin, h, kh, steps);
+      continue;
+    }
+    if (use_avx2 && use_fma) {
+      deltanet_replay_head_batch_avx2(M, layer_conv, lin, h, kh, steps);
       continue;
     }
 #endif
@@ -2446,11 +2492,11 @@ static void model_spec_rollback(unsigned accept_steps) {
           cs2, raw_base + (size_t)(accept_steps - 1u) * QWEN_SSM_CONV_DIM,
           row_bytes);
     }
-    // Replay DeltaNet recurrence only (zero matmuls, zero q*M) for accept_steps.
-    dn_replay_lin_idx = lin;
-    dn_replay_steps = accept_steps;
-    run_parallel(deltanet_replay_worker);
   }
+  // Replay DeltaNet recurrence across all 24 layers x 32 heads in ONE static
+  // SMP epoch (zero atomics, zero matmuls, zero q*M) for accept_steps.
+  dn_replay_steps = accept_steps;
+  run_parallel_tid(deltanet_replay_all_worker);
 }
 
 static void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,

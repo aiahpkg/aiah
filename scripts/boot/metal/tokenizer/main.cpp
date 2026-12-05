@@ -834,11 +834,34 @@ common_json handle(const common_json &request, const llama_model *model,
               if (!grammar_allows_token(static_cast<llama_token>(seq[start])))
                 continue;
               uint32_t k = 0;
-              while (k < kMaxGrammarDraft && start + k < seq.size()) {
-                const uint32_t dt = seq[start + k];
-                k++;
-                if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
-                  break;
+              if (apply_grammar) {
+                llama_sampler *gclone =
+                    llama_sampler_clone(sampler_state.grammar);
+                if (gclone != nullptr) {
+                  llama_token_data td = {0, 0.0f, 0.0f};
+                  llama_token_data_array tda = {&td, 1, -1, false};
+                  while (k < kMaxGrammarDraft && start + k < seq.size()) {
+                    const llama_token cand =
+                        static_cast<llama_token>(seq[start + k]);
+                    td = {cand, 0.0f, 0.0f};
+                    tda.selected = -1;
+                    llama_sampler_apply(gclone, &tda);
+                    if (tda.data[0].logit <= -1e30f)
+                      break;
+                    llama_sampler_accept(gclone, cand);
+                    k++;
+                    if (llama_vocab_is_eog(vocab, cand))
+                      break;
+                  }
+                  llama_sampler_free(gclone);
+                }
+              } else {
+                while (k < kMaxGrammarDraft && start + k < seq.size()) {
+                  const uint32_t dt = seq[start + k];
+                  k++;
+                  if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+                    break;
+                }
               }
               if (k >= 2u && k > best_k) {
                 best_k = k;
@@ -1010,6 +1033,33 @@ int main(int argc, char **argv) {
       continue;
     }
     try {
+      if (line == "S") {
+        const auto res = handle(common_json::object({{"op", "sample"}}), model,
+                                vocab, templates.get(), parser_state,
+                                prompt_state, grammar_state, grammar_lazy_state,
+                                grammar_triggers_state, generation_prompt_state,
+                                grammar_prefill_state, has_parser_state,
+                                sampler_state);
+        std::cout << res.at("token").get<uint32_t>() << '\n';
+        std::cout.flush();
+        continue;
+      }
+      if (line == "P") {
+        const auto res = handle(
+            common_json::object({{"op", "sample-spec"}}), model, vocab,
+            templates.get(), parser_state, prompt_state, grammar_state,
+            grammar_lazy_state, grammar_triggers_state, generation_prompt_state,
+            grammar_prefill_state, has_parser_state, sampler_state);
+        const auto &toks = res.at("tokens");
+        for (size_t i = 0; i < toks.size(); ++i) {
+          if (i > 0)
+            std::cout << ',';
+          std::cout << toks[i].get<uint32_t>();
+        }
+        std::cout << '\n';
+        std::cout.flush();
+        continue;
+      }
       const common_json request = common_json::parse(line);
       std::cout << handle(request, model, vocab, templates.get(), parser_state,
                           prompt_state, grammar_state, grammar_lazy_state,

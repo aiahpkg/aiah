@@ -2434,5 +2434,54 @@ class MetalAdapterTests(unittest.TestCase):
             os.unlink(model_path)
 
 
+    def test_tokenizer_fast_path_sample_and_incremental_stream_decode(self):
+        proc = object.__new__(metal.TokenizerProcess)
+        proc.lock = metal.threading.Lock()
+
+        class FakeChild:
+            def __init__(self, out_text):
+                self.stdin = io.StringIO()
+                self.stdout = io.StringIO(out_text)
+
+            def poll(self):
+                return None
+
+        proc.child = FakeChild("42\n10,20,30\n")
+        self.assertEqual(proc.sample_fast(), 42)
+        self.assertEqual(proc.sample_spec_fast(), [10, 20, 30])
+        self.assertEqual(proc.child.stdin.getvalue(), "S\nP\n")
+
+        # Verify incremental streaming detokenize produces exact full-decode text
+        # without O(N^2) full-prefix detokenize calls.
+        vocab_map = {i: f"w{i} " for i in range(1, 30)}
+        decode_lens = []
+
+        def fake_tokenizer(op, payload):
+            if op == "apply-template":
+                return {"prompt": "user"}
+            if op == "prompt-tokens":
+                return {"tokens": [1, 2, 3]}
+            if op == "detokenize":
+                toks = payload["tokens"]
+                decode_lens.append(len(toks))
+                return {"content": "".join(vocab_map[t] for t in toks)}
+            raise AssertionError(f"unexpected op {op}")
+
+        adapter = metal.MetalAdapter("/tmp/guest", fake_tokenizer)
+        out_toks = list(range(10, 26))
+        adapter.generate = lambda tokens, count, on_token=None, **kw: [
+            on_token(out_toks[: i + 1]) for i in range(len(out_toks))
+        ] and out_toks
+        chunks = []
+        res = adapter._completion(
+            {"messages": [{"role": "user", "content": "hi"}], "stream": True},
+            on_text=chunks.append,
+        )
+        expected = "".join(vocab_map[t] for t in out_toks)
+        self.assertEqual("".join(chunks), expected)
+        self.assertEqual(res[0], expected)
+        self.assertTrue(any(l <= 5 for l in decode_lens))
+
+
 if __name__ == "__main__":
     unittest.main()
