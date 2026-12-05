@@ -13,6 +13,21 @@
 #else
 #include <immintrin.h>
 #include "../layout.h"
+
+void *memcpy(void *dst, const void *src, size_t n) {
+  void *ret = dst;
+  __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
+  return ret;
+}
+
+void *memset(void *dst, int c, size_t n) {
+  void *ret = dst;
+  __asm__ volatile("rep stosb"
+                   : "+D"(dst), "+c"(n)
+                   : "a"((unsigned char)c)
+                   : "memory");
+  return ret;
+}
 #endif
 
 typedef struct {

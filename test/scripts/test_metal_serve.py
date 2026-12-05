@@ -1448,12 +1448,12 @@ class MetalAdapterTests(unittest.TestCase):
         checkpoint = 288
         tokens = list(range(300))
         context = metal.DEFAULT_CONTEXT
-        array_stride = context * 1024 * 2
-        global_cache_bytes = array_stride * 8 * 2
-        slice_bytes = checkpoint * 1024 * 2
+        array_stride = context * 256 * 2
+        global_cache_bytes = array_stride * 4 * 8 * 2
+        slice_bytes = checkpoint * 256 * 2
         global_patterns = [
             bytes([0x10 + idx]) * slice_bytes
-            for idx in range(16)
+            for idx in range(64)
         ]
         local_pattern = (b"LOCAL-KV-FRAME--" * (metal.LOCAL_CHECKPOINT_BYTES // 16))
 
@@ -1511,7 +1511,7 @@ class MetalAdapterTests(unittest.TestCase):
                     "last_tokens": tokens,
                 },
             )
-            self.assertEqual(bin_path.stat().st_size, 16 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
+            self.assertEqual(bin_path.stat().st_size, 64 * slice_bytes + metal.LOCAL_CHECKPOINT_BYTES)
 
             with mock.patch.dict(os.environ, {"AIAH_METAL_PREFIX_CACHE_DIR": cache_dir}), \
                  mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
@@ -2292,6 +2292,40 @@ class MetalAdapterTests(unittest.TestCase):
         self.assertTrue(any('"no finding"' in f for f in frags))
         self.assertTrue(any("<function=lookup_receipt>" in f and "<parameter=id>" in f for f in frags))
 
+        enum_fmt = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "focused_review",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "verdict": {"type": "string", "enum": ["no finding", "unknown", "finding"]},
+                        "findings": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+            },
+        }
+        enum_tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                        },
+                    },
+                },
+            }
+        ]
+        enum_frags = metal.MetalAdapter._build_draft_hint_fragments(enum_fmt, enum_tools, "auto")
+        self.assertTrue(any('"no finding"' in f for f in enum_frags))
+        self.assertTrue(any('"unknown"' in f for f in enum_frags))
+        self.assertTrue(any('"finding"' in f for f in enum_frags))
+        self.assertTrue(any('"findings":[]' in f for f in enum_frags))
+        self.assertTrue(any("<parameter=unit>\ncelsius\n</parameter>" in f for f in enum_frags))
+
         init_payloads = []
 
         def fake_tokenizer(op, payload):
@@ -2354,6 +2388,50 @@ class MetalAdapterTests(unittest.TestCase):
         finally:
             if os.path.exists(sampler_path):
                 os.unlink(sampler_path)
+
+
+    def test_dual_save_static_and_full_prefix_in_warm_ram_slots(self):
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                )
+            try:
+                static_prefix = [100 + i for i in range(192)]
+                req1 = static_prefix + [5000 + i for i in range(160)]
+                req2_same_static = static_prefix + [9000 + i for i in range(120)]
+                req3_same_full = req1[:336] + [7777, 7778]
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True):
+                    # Cold request saves BOTH full (336 -> slot 1) AND static (192 -> slot 2).
+                    self.assertEqual(adapter._prefix_plan(req1, static_checkpoint=192), (0, 336))
+                    self.assertEqual(adapter._pending_save_ram_slot, 1)
+                    self.assertEqual(adapter._pending_save_checkpoint_2, 192)
+                    self.assertEqual(adapter._pending_save_ram_slot_2, 2)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # New request sharing only the static prefix gets an instant warm RAM hit at 192!
+                    self.assertEqual(adapter._prefix_plan(req2_same_static, static_checkpoint=192), (192, 304))
+                    self.assertEqual(adapter._pending_reuse_slot, 2)
+                    self.assertEqual(adapter._pending_save_checkpoint_2, 0)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Follow-up on req1 still hits the full 336 checkpoint in RAM slot 1!
+                    self.assertEqual(adapter._prefix_plan(req3_same_full, static_checkpoint=192), (336, 336))
+                    self.assertEqual(adapter._pending_reuse_slot, 1)
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
 
 
 if __name__ == "__main__":

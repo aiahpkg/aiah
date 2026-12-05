@@ -40,12 +40,15 @@ typedef struct {
   uint32_t stop_early;
   uint32_t reuse_slot;
   uint32_t save_ram_slot;
+  uint32_t save_checkpoint_2;
+  uint32_t save_ram_slot_2;
 } PersistentRequest;
 
 static unsigned active_context;
 static unsigned sampler_enabled;
 static unsigned reuse_checkpoint, save_checkpoint;
 static unsigned reuse_slot, save_ram_slot;
+static unsigned save_checkpoint_2, save_ram_slot_2;
 static unsigned persistent_mode;
 
 static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
@@ -269,6 +272,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
   unsigned requested_vcpus = 0;
   unsigned prompt_count = 0;
   int checkpoint_saved = 0;
+  int checkpoint2_saved = 1;
   unsigned pos = 0;
   const unsigned checkpoint_stride = 1024;
   unsigned next_checkpoint = 0;
@@ -402,12 +406,19 @@ void aiah_main(unsigned magic, const unsigned *info) {
           __atomic_load_n(&PERSISTENT_REQ->reuse_slot, __ATOMIC_ACQUIRE);
       save_ram_slot =
           __atomic_load_n(&PERSISTENT_REQ->save_ram_slot, __ATOMIC_ACQUIRE);
+      save_checkpoint_2 =
+          __atomic_load_n(&PERSISTENT_REQ->save_checkpoint_2, __ATOMIC_ACQUIRE);
+      save_ram_slot_2 =
+          __atomic_load_n(&PERSISTENT_REQ->save_ram_slot_2, __ATOMIC_ACQUIRE);
       if (sampler_enabled > 1u || ignore_eos > 1u || !count ||
           count > active_context)
         fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
       if (reuse_slot > QWEN_RAM_CACHE_SLOTS ||
-          save_ram_slot > QWEN_RAM_CACHE_SLOTS)
+          save_ram_slot > QWEN_RAM_CACHE_SLOTS ||
+          save_ram_slot_2 > QWEN_RAM_CACHE_SLOTS)
+        fail();
+      if (save_checkpoint_2 && !save_ram_slot_2)
         fail();
 #if AIAH_ENABLE_BATCH_PREFILL
       {
@@ -427,7 +438,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       }
 #endif
 #else
-      if (reuse_slot || save_ram_slot)
+      if (reuse_slot || save_ram_slot || save_checkpoint_2 || save_ram_slot_2)
         fail();
 #endif
       if (reuse_checkpoint == 0) {
@@ -458,8 +469,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
           save_checkpoint > prompt_count - 1u ||
           reuse_checkpoint > save_checkpoint)
         fail();
+      if (save_checkpoint_2 &&
+          ((save_checkpoint_2 % 16u) || save_checkpoint_2 <= reuse_checkpoint ||
+           save_checkpoint_2 >= save_checkpoint || !save_ram_slot_2))
+        fail();
       checkpoint_saved =
           reuse_checkpoint && reuse_checkpoint == save_checkpoint;
+      checkpoint2_saved = save_checkpoint_2 == 0u;
       pos = 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       hist_len = 0;
@@ -533,6 +549,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
           if (to_cp < remain)
             remain = to_cp;
         }
+        if (!checkpoint2_saved && save_checkpoint_2 > pos) {
+          unsigned to_cp2 = save_checkpoint_2 - pos;
+          if (to_cp2 < remain)
+            remain = to_cp2;
+        }
         if (remain > AIAH_PREFILL_BATCH)
           remain = AIAH_PREFILL_BATCH;
         unsigned batch_tokens[AIAH_PREFILL_BATCH];
@@ -560,6 +581,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
         s++;
         model_forward(tok, pos++, 0);
 #endif
+        if (!checkpoint2_saved && pos == save_checkpoint_2) {
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+          model_checkpoint_slot(0, save_ram_slot_2, pos);
+#endif
+          checkpoint2_saved = 1;
+        }
         if (pos == next_checkpoint && !checkpoint_saved) {
           __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
           model_checkpoint(0);
@@ -586,6 +613,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (!s || pos != prompt_count - 1u || pos >= MODEL_CONTEXT)
         fail();
       if (save_checkpoint && !checkpoint_saved)
+        fail();
+      if (save_checkpoint_2 && !checkpoint2_saved)
         fail();
       unsigned final_token = decimal(&s);
       if (final_token >= n_vocab || *s)

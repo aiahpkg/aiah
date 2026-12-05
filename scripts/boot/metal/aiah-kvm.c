@@ -24,6 +24,7 @@
 
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
 #define LOW_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
+#define LOW_ANON_BYTES (56ULL * 1024ULL * 1024ULL)
 #define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
 #define DEFAULT_MODEL_BASE HIGH_MEM_BASE
@@ -522,11 +523,38 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  int cpu_ids[MAX_VCPUS];
+  int avail_cpus = 0;
+  {
+    cpu_set_t base_set;
+    CPU_ZERO(&base_set);
+    if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
+      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
+        if (CPU_ISSET(c, &base_set)) {
+          cpu_ids[avail_cpus++] = c;
+        }
+      }
+    }
+  }
+
   int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
   if (vm_fd < 0) {
     perror("KVM_CREATE_VM");
     return 1;
   }
+
+#if defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
+  if (vcpus > 1 && avail_cpus >= vcpus) {
+    int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
+    if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
+      struct kvm_enable_cap cap;
+      memset(&cap, 0, sizeof(cap));
+      cap.cap = KVM_CAP_X86_DISABLE_EXITS;
+      cap.args[0] = KVM_X86_DISABLE_EXITS_PAUSE;
+      (void)ioctl(vm_fd, KVM_ENABLE_CAP, &cap);
+    }
+  }
+#endif
 
   if (ioctl(vm_fd, KVM_SET_TSS_ADDR, TSS_ADDR) < 0) {
     perror("KVM_SET_TSS_ADDR");
@@ -542,7 +570,19 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  uint8_t *low_ram = NULL;
+  // Always back guest low RAM [0..shared_base) with anonymous 2 MiB THP so the
+  // kernel ELF, 25 MiB BSS scratch, and stacks never suffer 4 KiB ext4 EPT
+  // walks or dirty page writeback; only overmap [shared_base..64 MiB) from
+  // --sampler-file for host/guest logits, sync, and token-CSV rendezvous.
+  uint8_t *low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (low_ram == MAP_FAILED) {
+    perror("mmap low_ram");
+    return 1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE);
+#endif
   if (sampler_file != NULL) {
     int sfd = open(sampler_file, O_RDWR | O_CLOEXEC);
     if (sfd < 0) {
@@ -555,18 +595,21 @@ int main(int argc, char **argv) {
       close(sfd);
       return 1;
     }
-    low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    uint64_t shared_base = LOW_ANON_BYTES;
+    if (token_base < shared_base) {
+      shared_base = token_base & ~((2ULL << 20) - 1ULL);
+    }
+    size_t shared_len = (size_t)(LOW_RAM_BYTES - shared_base);
+    void *shared = mmap(low_ram + shared_base, shared_len, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED, sfd, (off_t)shared_base);
     close(sfd);
-  } else {
-    low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  }
-  if (low_ram == MAP_FAILED) {
-    perror("mmap low_ram");
-    return 1;
-  }
-  if (madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE) < 0) {
-    /* Best-effort THP hint. */
+    if (shared == MAP_FAILED) {
+      perror("mmap --sampler-file");
+      return 1;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(shared, shared_len, MADV_HUGEPAGE);
+#endif
   }
   if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0)
     return 1;
@@ -810,20 +853,6 @@ int main(int argc, char **argv) {
   if (pthread_sigmask(SIG_BLOCK, &usr1_set, NULL) != 0) {
     perror("pthread_sigmask");
     return 1;
-  }
-
-  int cpu_ids[MAX_VCPUS];
-  int avail_cpus = 0;
-  {
-    cpu_set_t base_set;
-    CPU_ZERO(&base_set);
-    if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
-      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
-        if (CPU_ISSET(c, &base_set)) {
-          cpu_ids[avail_cpus++] = c;
-        }
-      }
-    }
   }
 
   g_vcpus[0].thread = pthread_self();

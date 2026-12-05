@@ -40,7 +40,7 @@ MODEL_MAPPING_ALIGNMENT = 8 * 1024 * 1024
 PAGE_BYTES = 4096
 CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
 LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
-PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v1"
+PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v2"
 PREFIX_CHECKPOINT_TOKENS = 16
 MODEL_ID = "llama-server"
 
@@ -389,6 +389,8 @@ class MetalAdapter:
         self._ram_prefix_max_tokens = 1024
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
         self._pending_hint_tokens = []
         self._pending_hint_key = None
         self._seeded_hint_keys = set()
@@ -454,6 +456,8 @@ class MetalAdapter:
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
 
     def _best_ram_slot_hit(self, tokens):
         if not self._ram_prefix_slots or not self.prefix_cache_enabled or self.high_ram_path is None:
@@ -477,7 +481,7 @@ class MetalAdapter:
                 best_cp = cp
         return best_slot, best_cp
 
-    def _choose_ram_save_slot(self, tokens, save, reuse_slot):
+    def _choose_ram_save_slot(self, tokens, save, reuse_slot, exclude_slot=0):
         if not (0 < save <= self._ram_prefix_max_tokens and self._can_use_warm_guest()):
             return 0
         prefix = tokens[:save]
@@ -487,9 +491,13 @@ class MetalAdapter:
                 entry["last_used"] = self._ram_prefix_clock
                 return 0
         for slot_id in (1, 2, 3):
-            if slot_id not in self._ram_prefix_slots:
+            if slot_id != exclude_slot and slot_id not in self._ram_prefix_slots:
                 return slot_id
-        candidates = [s for s in (1, 2, 3) if s != reuse_slot] or [1, 2, 3]
+        candidates = [
+            s for s in (1, 2, 3) if s != reuse_slot and s != exclude_slot
+        ]
+        if not candidates:
+            candidates = [s for s in (1, 2, 3) if s != exclude_slot] or [1, 2, 3]
         return min(candidates, key=lambda s: self._ram_prefix_slots[s].get("last_used", 0))
 
     def _prefix_cache_hits(self, tokens):
@@ -528,7 +536,7 @@ class MetalAdapter:
             if not isinstance(message, dict) or message.get("role") not in ("system", "developer"):
                 break
             leading_messages.append(message)
-        if not leading_messages and not tools:
+        if not leading_messages and not tools and response_format is None:
             return 0
         # Chat templates such as Qwen3.5 require at least one user turn, so
         # always append an empty user message when probing the leading static prefix.
@@ -631,6 +639,22 @@ class MetalAdapter:
 
         self._pending_reuse_slot = reuse_slot
         self._pending_save_ram_slot = self._choose_ram_save_slot(tokens, save, reuse_slot)
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
+        if (
+            self._can_use_warm_guest()
+            and reuse < aligned_static < save
+            and aligned_static <= self._ram_prefix_max_tokens
+        ):
+            slot2 = self._choose_ram_save_slot(
+                tokens,
+                aligned_static,
+                reuse_slot,
+                exclude_slot=self._pending_save_ram_slot,
+            )
+            if slot2 > 0:
+                self._pending_save_checkpoint_2 = aligned_static
+                self._pending_save_ram_slot_2 = slot2
         self.prefix_machine.plan(tokens, save, reuse)
         return reuse, save
 
@@ -673,11 +697,13 @@ class MetalAdapter:
             or checkpoint % PREFIX_CHECKPOINT_TOKENS != 0
         ):
             return None
-        row_bytes = 1024 * 2
-        array_stride = self.context * row_bytes
-        global_cache_bytes = array_stride * 8 * 2
-        slice_bytes = checkpoint * row_bytes
-        specs = [(index * array_stride, slice_bytes) for index in range(16)]
+        # Head-major FP16 KV layout: 8 full-attn layers x 2 (K, V) x 4 KV heads
+        # = 64 contiguous head sub-arrays of stride (context * 256 * 2).
+        head_row_bytes = 256 * 2
+        head_stride = self.context * head_row_bytes
+        global_cache_bytes = head_stride * 4 * 8 * 2
+        slice_bytes = checkpoint * head_row_bytes
+        specs = [(index * head_stride, slice_bytes) for index in range(64)]
         specs.append((global_cache_bytes, LOCAL_CHECKPOINT_BYTES))
         segments_per_slice = []
         for storage_offset, size in specs:
@@ -884,8 +910,23 @@ class MetalAdapter:
                 "tokens": list(cache["tokens"]),
                 "last_used": self._ram_prefix_clock,
             }
+        full_tokens = getattr(self, "_pending_full_tokens", None)
+        if (
+            self._pending_save_ram_slot_2 > 0
+            and 0 < self._pending_save_checkpoint_2 <= self._ram_prefix_max_tokens
+            and isinstance(full_tokens, list)
+            and len(full_tokens) > self._pending_save_checkpoint_2
+        ):
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_save_ram_slot_2] = {
+                "checkpoint": self._pending_save_checkpoint_2,
+                "tokens": list(full_tokens[:self._pending_save_checkpoint_2]),
+                "last_used": self._ram_prefix_clock,
+            }
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
         if (
             self.prefix_cache_dir is not None
             and cache is not None
@@ -912,6 +953,17 @@ class MetalAdapter:
             return False
         return os.path.isfile(os.path.join(self.guest, "aiah-metal.elf"))
 
+    @staticmethod
+    def _sampler_temp_dir():
+        if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK):
+            try:
+                st = os.statvfs("/dev/shm")
+                if st.f_bavail * st.f_frsize >= 128 * 1024 * 1024:
+                    return "/dev/shm"
+            except OSError:
+                pass
+        return None
+
     def _close_warm_guest(self):
         proc = self._warm_proc
         self._warm_proc = None
@@ -920,10 +972,14 @@ class MetalAdapter:
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
         self._pending_hint_tokens = []
         self._pending_hint_key = None
         self._seeded_hint_keys.clear()
         self._active_draft_hints = []
+        if proc is not None and self.prefix_cache_dir is None:
+            self.prefix_machine.invalidate()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -971,7 +1027,9 @@ class MetalAdapter:
             mapped_bytes = (model_size // MODEL_MAPPING_ALIGNMENT) * MODEL_MAPPING_ALIGNMENT
             tail_ram_bytes = 0 if model_size == mapped_bytes else MODEL_MAPPING_ALIGNMENT
             ram_size = LOW_RAM_BELOW_4G + mapped_bytes + tail_ram_bytes
-            sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-warm-")
+            sampler_fd, sampler_path = tempfile.mkstemp(
+                prefix="aiah-metal-warm-", dir=self._sampler_temp_dir()
+            )
             os.fchmod(sampler_fd, 0o600)
             os.ftruncate(sampler_fd, SAMPLER_BYTES)
             self._warm_sampler_fd = sampler_fd
@@ -997,7 +1055,13 @@ class MetalAdapter:
             args.extend([
                 "--ram-size", str(ram_size),
                 "--sampler-file", sampler_path,
-                "--high-ram-file", self.high_ram_path,
+            ])
+            # Only file-back high RAM when disk prefix persistence is enabled;
+            # otherwise let aiah-kvm map 1.98 GiB anonymous 2 MiB THP (zero ext4
+            # writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
+            if self.prefix_cache_dir is not None and self.high_ram_path is not None:
+                args.extend(["--high-ram-file", self.high_ram_path])
+            args.extend([
                 "--vcpus", str(vcpus),
                 "--cmdline", cmdline,
             ])
@@ -1227,8 +1291,46 @@ class MetalAdapter:
         return ""
 
     @classmethod
+    def _schema_sample_variants(cls, schema, max_variants=4):
+        base = cls._schema_sample_value(schema)
+        if not isinstance(base, dict) or not base:
+            return []
+        variants = [base]
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(props, dict):
+            # Vary enum values (up to 3 alternatives) and empty-array forms so
+            # constrained JSON decoding hits multi-token grammar drafts across
+            # all common schema branches (e.g. "no finding", "unknown", "finding").
+            for k, prop in list(props.items())[:12]:
+                if not isinstance(prop, dict):
+                    continue
+                enum_vals = prop.get("enum")
+                if isinstance(enum_vals, list) and len(enum_vals) > 1:
+                    for alt in enum_vals[1:4]:
+                        if len(variants) >= max_variants:
+                            break
+                        v = dict(base)
+                        v[k] = alt
+                        variants.append(v)
+                elif prop.get("type") == "array" and base.get(k):
+                    if len(variants) < max_variants:
+                        v = dict(base)
+                        v[k] = []
+                        variants.append(v)
+                if len(variants) >= max_variants:
+                    break
+        return variants
+
+    @classmethod
     def _build_draft_hint_fragments(cls, fmt, tools, choice):
         fragments = []
+        seen = set()
+
+        def add_frag(text):
+            if text not in seen:
+                seen.add(text)
+                fragments.append(text)
+
         if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
             schema = (fmt.get("json_schema") or {}).get("schema")
             if isinstance(schema, dict):
@@ -1239,13 +1341,18 @@ class MetalAdapter:
                 if not branches:
                     branches = [schema]
                 for branch in branches[:4]:
-                    sample = cls._schema_sample_value(branch)
-                    if isinstance(sample, dict) and sample:
+                    variants = cls._schema_sample_variants(branch, max_variants=4)
+                    for idx, sample in enumerate(variants):
                         compact = json.dumps(sample, separators=(",", ":"))
-                        spaced = json.dumps(sample, separators=(", ", ": "))
-                        fragments.append("</think>\n\n" + compact)
-                        if spaced != compact:
-                            fragments.append("</think>\n\n" + spaced)
+                        add_frag("</think>\n\n" + compact)
+                        if idx < 2:
+                            spaced = json.dumps(sample, separators=(", ", ": "))
+                            if spaced != compact:
+                                add_frag("</think>\n\n" + spaced)
+                        if len(fragments) >= 8:
+                            break
+                    if len(fragments) >= 8:
+                        break
         if tools and choice != "none":
             selected = (
                 [t for t in tools if t["function"]["name"] == choice]
@@ -1259,14 +1366,26 @@ class MetalAdapter:
                     continue
                 params = (fn.get("parameters") or {}).get("properties") or {}
                 if not params:
-                    fragments.append(
+                    add_frag(
                         f"</think>\n\n<tool_call>\n<function={name}>\n</function>\n</tool_call>"
                     )
                 else:
-                    body = "".join(f"<parameter={p}>\n</parameter>\n" for p in list(params)[:8])
-                    fragments.append(
+                    param_items = list(params.items())[:8]
+                    body = "".join(f"<parameter={p}>\n</parameter>\n" for p, _ in param_items)
+                    add_frag(
                         f"</think>\n\n<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
                     )
+                    # Seed enum parameter values when declared so grammar drafts
+                    # can speculate straight through constrained argument values.
+                    enum_parts = []
+                    for p, pschema in param_items:
+                        if isinstance(pschema, dict) and isinstance(pschema.get("enum"), list):
+                            for ev in pschema["enum"][:3]:
+                                enum_parts.append(f"<parameter={p}>\n{ev}\n</parameter>\n")
+                    if enum_parts:
+                        add_frag(
+                            f"<tool_call>\n<function={name}>\n{''.join(enum_parts)}</function>\n</tool_call>"
+                        )
         return fragments
 
     def _prepare_draft_hints(self, fmt, tools, choice):
@@ -1313,11 +1432,16 @@ class MetalAdapter:
             self._pending_hint_key = key
 
     def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
-                 reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None):
+                 reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None,
+                 save_checkpoint_2=None, save_ram_slot_2=None):
         if reuse_slot is None:
             reuse_slot = getattr(self, "_pending_reuse_slot", 0)
         if save_ram_slot is None:
             save_ram_slot = getattr(self, "_pending_save_ram_slot", 0)
+        if save_checkpoint_2 is None:
+            save_checkpoint_2 = getattr(self, "_pending_save_checkpoint_2", 0)
+        if save_ram_slot_2 is None:
+            save_ram_slot_2 = getattr(self, "_pending_save_ram_slot_2", 0)
         if len(tokens) + count - 1 > self.context:
             raise AdapterError(f"Request exceeds the {self.context}-token guest context", 400, "context_length_exceeded")
         if not self.lock.acquire(blocking=False):
@@ -1398,6 +1522,8 @@ class MetalAdapter:
                     self.tokenizer_request("init-sampler", init_payload)
                 if save_ram_slot > 0:
                     self._ram_prefix_slots.pop(save_ram_slot, None)
+                if save_ram_slot_2 > 0:
+                    self._ram_prefix_slots.pop(save_ram_slot_2, None)
                 if hint_tokens:
                     _pwrite_all(
                         self._warm_sampler_fd,
@@ -1415,7 +1541,7 @@ class MetalAdapter:
                 _pwrite_all(
                     self._warm_sampler_fd,
                     struct.pack(
-                        "<8I",
+                        "<10I",
                         count,
                         0,
                         1 if sampler is not None else 0,
@@ -1424,6 +1550,8 @@ class MetalAdapter:
                         0,
                         reuse_slot,
                         save_ram_slot,
+                        save_checkpoint_2,
+                        save_ram_slot_2,
                     ),
                     PERSISTENT_REQ_BYTES,
                 )
@@ -1436,7 +1564,9 @@ class MetalAdapter:
                 elif reuse_checkpoint or save_checkpoint:
                     raise AdapterError("Prefix cache backing is unavailable", 500, "cache_error")
                 if sampler is not None:
-                    sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-sampler-")
+                    sampler_fd, sampler_path = tempfile.mkstemp(
+                        prefix="aiah-metal-sampler-", dir=self._sampler_temp_dir()
+                    )
                     os.ftruncate(sampler_fd, SAMPLER_BYTES)
                     os.close(sampler_fd)
                     child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
@@ -1832,10 +1962,20 @@ class MetalAdapter:
             reuse_checkpoint, save_checkpoint = 0, 0
         else:
             static_checkpoint = 0
+            has_static_header = bool(
+                tools
+                or fmt is not None
+                or (
+                    messages
+                    and isinstance(messages[0], dict)
+                    and messages[0].get("role") in ("system", "developer")
+                )
+            )
             if (
-                self.prefix_cache_dir is not None
+                (self.prefix_cache_dir is not None or self._can_use_warm_guest())
                 and self.prefix_cache_enabled
                 and self.high_ram_path is not None
+                and has_static_header
                 and not self._prefix_cache_hits(tokens)
                 and self._best_ram_slot_hit(tokens)[1] == 0
             ):
@@ -1849,9 +1989,7 @@ class MetalAdapter:
                 )
                 # static_prefix_checkpoint invokes apply-template on the leading prefix;
                 # re-apply the full prompt when using TokenizerProcess so parser/grammar state matches.
-                if isinstance(self.tokenizer, TokenizerProcess) and (
-                    tools or (messages and messages[0].get("role") in ("system", "developer"))
-                ):
+                if isinstance(self.tokenizer, TokenizerProcess):
                     self.prompt_tokens(messages, fmt, tools, choice, parallel)
             reuse_checkpoint, save_checkpoint = self._prefix_plan(tokens, static_checkpoint=static_checkpoint)
         self.last_cached_tokens = reuse_checkpoint
