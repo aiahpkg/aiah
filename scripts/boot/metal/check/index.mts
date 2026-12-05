@@ -25,6 +25,13 @@ async function post(path: string, body: object) {
   }
   return response.json()
 }
+const prefixSource = await post('/tokenize', {
+  content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
+  add_special: true,
+})
+const interruptedPrompt = prefixSource.tokens.slice(0, 1153)
+assert.equal(interruptedPrompt.length, 1153)
+let uninterrupted: { tokens: number[] } | undefined
 for (const { prompt, count, ignoreEos, long, positions } of [
   ...[517, 907].map(length => ({
     prompt: 'A quick brown fox jumps over the lazy dog. '.repeat(120),
@@ -43,6 +50,16 @@ for (const { prompt, count, ignoreEos, long, positions } of [
   { prompt: 'The capital of France is', count: 5 },
   { prompt: 'The capital of France is', count: 3, ignoreEos: true },
 ]) {
+  // Fetch the 1153-token fox reference while llama-server still holds the
+  // 900-token fox prefix in its KV cache (before the short prompts evict it).
+  if (!long && !uninterrupted) {
+    uninterrupted = await post('/completion', {
+      prompt: interruptedPrompt,
+      temperature: 0,
+      n_predict: 1,
+      return_tokens: true,
+    })
+  }
   const tokenized = await post('/tokenize', {
     content: prompt,
     add_special: true,
@@ -140,10 +157,6 @@ for (const { prompt, count, ignoreEos, long, positions } of [
 // Exercise the shared high-RAM checkpoint with real guest inference. The file
 // is private to this check process and remains sparse except for touched KV
 // and local-ring pages.
-const prefixSource = await post('/tokenize', {
-  content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
-  add_special: true,
-})
 const prefix = prefixSource.tokens.slice(0, 129)
 assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
 const checkpoint = 128
@@ -247,16 +260,9 @@ try {
     'Reusing the 128-token prefix did not reduce inference time',
   )
 
-  const interruptedPrompt = prefixSource.tokens.slice(0, 1153)
-  assert.equal(interruptedPrompt.length, 1153)
   await runWithPrefixCache(interruptedPrompt, 0, 1152, 1024)
   const resumed = await runWithPrefixCache(interruptedPrompt, 1024, 1152)
-  const uninterrupted = await post('/completion', {
-    prompt: interruptedPrompt,
-    temperature: 0,
-    n_predict: 1,
-    return_tokens: true,
-  })
+  assert.ok(uninterrupted)
   assert.deepEqual(resumed.tokens, uninterrupted.tokens)
 
   const changedCold = await runWithPrefixCache(changed, 0, checkpoint)
