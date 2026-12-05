@@ -1125,7 +1125,7 @@ q6k_vpdpbusd_2rows_direct(const uint8_t *p0, const uint8_t *p1,
     __m128 cur = _mm_setzero_ps();
     cur = _mm_loadl_pi(cur, (const __m64 *)(out0 + b));
     cur = _mm_loadh_pi(cur, (const __m64 *)(out1 + b));
-    __m128 res = _mm_fmadd_ps(_mm_mul_ps(dw4, d2), fs4, cur);
+    __m128 res = _mm_add_ps(cur, _mm_mul_ps(_mm_mul_ps(dw4, d2), fs4));
     _mm_storel_pi((__m64 *)(out0 + b), res);
     _mm_storeh_pi((__m64 *)(out1 + b), res);
   }
