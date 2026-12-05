@@ -1048,6 +1048,9 @@ q6k_vpdpbusd_2rows_direct(const uint8_t *p0, const uint8_t *p1,
   __m256i scm0, scm1;
   q6k_vnni_expand_scales((const int8_t *)(p0 + 192), &sq01_0, &sq23_0, &scm0);
   q6k_vnni_expand_scales((const int8_t *)(p1 + 192), &sq01_1, &sq23_1, &scm1);
+  const __m256i neg32 = _mm256_set1_epi16(-32);
+  scm0 = _mm256_mullo_epi16(scm0, neg32);
+  scm1 = _mm256_mullo_epi16(scm1, neg32);
 
   uint16_t d0_bits, d1_bits;
   __builtin_memcpy(&d0_bits, p0 + 208, sizeof(d0_bits));
@@ -1125,7 +1128,7 @@ q6k_vpdpbusd_2rows_direct(const uint8_t *p0, const uint8_t *p1,
     __m128 cur = _mm_setzero_ps();
     cur = _mm_loadl_pi(cur, (const __m64 *)(out0 + b));
     cur = _mm_loadh_pi(cur, (const __m64 *)(out1 + b));
-    __m128 res = _mm_add_ps(cur, _mm_mul_ps(_mm_mul_ps(dw4, d2), fs4));
+    __m128 res = _mm_fmadd_ps(_mm_mul_ps(dw4, d2), fs4, cur);
     _mm_storel_pi((__m64 *)(out0 + b), res);
     _mm_storeh_pi((__m64 *)(out1 + b), res);
   }
