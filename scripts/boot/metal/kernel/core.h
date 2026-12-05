@@ -391,6 +391,167 @@ l2_norm_inplace_avx512(float *v, unsigned dim, float eps) {
   for (; i < dim; i++)
     v[i] *= scale;
 }
+
+// 8-wide AVX2+FMA exp/sigmoid/SiLU & norm primitives (mirrors AVX-512 path for
+// non-AVX-512 Zen3/Haswell/Skylake CPUs).
+__attribute__((always_inline, target("avx2"))) static inline float
+hsum8_ps_core(__m256 v) {
+  __m128 lo = _mm256_castps256_ps128(v);
+  __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256
+exp_avx2(__m256 x) {
+  const __m256 lo = _mm256_set1_ps(-87.0f);
+  const __m256 hi = _mm256_set1_ps(88.0f);
+  __m256 is_zero = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+  __m256 is_max = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
+  __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+  __m256 scaled = _mm256_mul_ps(xc, _mm256_set1_ps(1.4426950408889634f));
+  __m256i ni = _mm256_cvtps_epi32(scaled);
+  __m256 nf = _mm256_cvtepi32_ps(ni);
+  __m256 r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(0.6931471805599453f), xc);
+  __m256 poly = _mm256_set1_ps(0.0013888889f);
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(0.008333334f));
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(0.041666668f));
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(0.16666667f));
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(0.5f));
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(1.0f));
+  poly = _mm256_fmadd_ps(poly, r, _mm256_set1_ps(1.0f));
+  __m256i exp_bits = _mm256_add_epi32(ni, _mm256_set1_epi32(127));
+  __m256i sub_mask = _mm256_cmpgt_epi32(_mm256_set1_epi32(1), exp_bits);
+  __m256i clamped_exp = _mm256_max_epi32(exp_bits, _mm256_set1_epi32(1));
+  __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(clamped_exp, 23));
+  __m256 res = _mm256_mul_ps(pow2, poly);
+  if (__builtin_expect(_mm256_movemask_epi8(sub_mask) != 0, 0)) {
+    __m256i n_half = _mm256_srai_epi32(ni, 1);
+    __m256i n_rem = _mm256_sub_epi32(ni, n_half);
+    __m256 h1 = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(n_half, _mm256_set1_epi32(127)), 23));
+    __m256 h2 = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(n_rem, _mm256_set1_epi32(127)), 23));
+    res = _mm256_blendv_ps(res, _mm256_mul_ps(_mm256_mul_ps(h1, h2), poly),
+                           _mm256_castsi256_ps(sub_mask));
+  }
+  res = _mm256_blendv_ps(res, _mm256_setzero_ps(), is_zero);
+  res = _mm256_blendv_ps(res, _mm256_set1_ps(3.4028234e38f), is_max);
+  return res;
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256
+sigmoid_avx2(__m256 x) {
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  __m256 pos = _mm256_cmp_ps(x, zero, _CMP_GE_OQ);
+  __m256 neg_abs = _mm256_blendv_ps(x, _mm256_sub_ps(zero, x), pos);
+  __m256 e = exp_avx2(neg_abs);
+  __m256 denom = _mm256_add_ps(one, e);
+  __m256 num = _mm256_blendv_ps(e, one, pos);
+  return _mm256_div_ps(num, denom);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256
+silu_avx2(__m256 x) {
+  return _mm256_mul_ps(x, sigmoid_avx2(x));
+}
+
+__attribute__((target("avx2,fma"))) static void
+rms_norm_avx2(float *out, const float *in, const float *w, unsigned dim,
+              float eps) {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  unsigned i = 0;
+  for (; i + 16u <= dim; i += 16u) {
+    __m256 v0 = _mm256_loadu_ps(in + i);
+    __m256 v1 = _mm256_loadu_ps(in + i + 8u);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+  }
+  for (; i + 8u <= dim; i += 8u) {
+    __m256 v0 = _mm256_loadu_ps(in + i);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+  }
+  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  for (; i < dim; i++)
+    sum += in[i] * in[i];
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  __m256 vinv = _mm256_set1_ps(inv);
+  i = 0;
+  for (; i + 8u <= dim; i += 8u) {
+    __m256 v = _mm256_mul_ps(_mm256_loadu_ps(in + i), vinv);
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(v, _mm256_loadu_ps(w + i)));
+  }
+  for (; i < dim; i++)
+    out[i] = in[i] * inv * w[i];
+}
+
+__attribute__((target("avx2,fma"))) static void
+add_rms_norm_avx2(float *x, const float *delta, float *out, const float *w,
+                  unsigned dim, float eps) {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  unsigned i = 0;
+  for (; i + 16u <= dim; i += 16u) {
+    __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(delta + i));
+    __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(x + i + 8u),
+                              _mm256_loadu_ps(delta + i + 8u));
+    _mm256_storeu_ps(x + i, v0);
+    _mm256_storeu_ps(x + i + 8u, v1);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+  }
+  for (; i + 8u <= dim; i += 8u) {
+    __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(delta + i));
+    _mm256_storeu_ps(x + i, v0);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+  }
+  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  for (; i < dim; i++) {
+    float v = x[i] + delta[i];
+    x[i] = v;
+    sum += v * v;
+  }
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  __m256 vinv = _mm256_set1_ps(inv);
+  i = 0;
+  for (; i + 8u <= dim; i += 8u) {
+    __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x + i), vinv);
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(v, _mm256_loadu_ps(w + i)));
+  }
+  for (; i < dim; i++)
+    out[i] = x[i] * inv * w[i];
+}
+
+__attribute__((target("avx2,fma"))) static void
+l2_norm_inplace_avx2(float *v, unsigned dim, float eps) {
+  __m256d s0 = _mm256_setzero_pd();
+  __m256d s1 = _mm256_setzero_pd();
+  unsigned i = 0;
+  for (; i + 8u <= dim; i += 8u) {
+    __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(v + i));
+    __m256d d1 = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 4u));
+    s0 = _mm256_fmadd_pd(d0, d0, s0);
+    s1 = _mm256_fmadd_pd(d1, d1, s1);
+  }
+  __m256d st = _mm256_add_pd(s0, s1);
+  __m128d sl = _mm_add_pd(_mm256_castpd256_pd128(st),
+                          _mm256_extractf128_pd(st, 1));
+  double sum = _mm_cvtsd_f64(_mm_add_sd(sl, _mm_unpackhi_pd(sl, sl)));
+  for (; i < dim; i++)
+    sum += (double)v[i] * (double)v[i];
+  float norm = root((float)sum);
+  float scale = 1.0f / (norm > eps ? norm : eps);
+  __m256 vsc = _mm256_set1_ps(scale);
+  i = 0;
+  for (; i + 8u <= dim; i += 8u)
+    _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vsc));
+  for (; i < dim; i++)
+    v[i] *= scale;
+}
 #endif
 
 static inline float softplus_f(float x) {
@@ -489,6 +650,10 @@ static inline void rms_norm(float *out, const float *in, const float *w,
     rms_norm_avx512(out, in, w, dim, eps);
     return;
   }
+  if (use_avx2 && use_fma && dim >= 16u) {
+    rms_norm_avx2(out, in, w, dim, eps);
+    return;
+  }
 #endif
   float sum = 0.0f;
   for (unsigned i = 0; i < dim; i++)
@@ -503,6 +668,10 @@ static inline void add_rms_norm(float *x, const float *delta, float *out,
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 32u) {
     add_rms_norm_avx512(x, delta, out, w, dim, eps);
+    return;
+  }
+  if (use_avx2 && use_fma && dim >= 16u) {
+    add_rms_norm_avx2(x, delta, out, w, dim, eps);
     return;
   }
 #endif
@@ -521,6 +690,10 @@ static inline void l2_norm_inplace(float *v, unsigned dim, float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 16u) {
     l2_norm_inplace_avx512(v, dim, eps);
+    return;
+  }
+  if (use_avx2 && use_fma && dim >= 8u) {
+    l2_norm_inplace_avx2(v, dim, eps);
     return;
   }
 #endif
@@ -839,6 +1012,8 @@ typedef enum {
 static volatile unsigned ap_next __attribute__((aligned(64)));
 static volatile unsigned ap_done __attribute__((aligned(64)));
 static volatile unsigned ap_epoch __attribute__((aligned(64)));
+static volatile unsigned ap_bar_count __attribute__((aligned(64)));
+static volatile unsigned ap_bar_sense __attribute__((aligned(64)));
 static volatile unsigned ap_ready;
 static volatile ApLifecycle ap_lifecycle = AP_LIFECYCLE_STOPPED;
 static volatile ApWorkFn ap_work_fn;
@@ -1013,6 +1188,30 @@ static void run_parallel_tid(ApTidWorkFn fn) {
 #endif
   }
   __atomic_store_n(&ap_tid_work_fn, (ApTidWorkFn)0, __ATOMIC_RELEASE);
+}
+
+// Sense-reversing cache-line barrier for persistent single-epoch workers:
+// resets ap_next on the last arriving thread right before releasing all vCPUs.
+static inline int smp_barrier_reset(unsigned *local_sense) {
+  if (!ap_workers) {
+    ap_next = 0u;
+    return 1;
+  }
+  unsigned target = ap_workers + 1u;
+  unsigned next_sense = *local_sense ^ 1u;
+  *local_sense = next_sense;
+  if (__atomic_add_fetch(&ap_bar_count, 1u, __ATOMIC_ACQ_REL) == target) {
+    __atomic_store_n(&ap_next, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ap_bar_count, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ap_bar_sense, next_sense, __ATOMIC_RELEASE);
+    return 1;
+  }
+  while (__atomic_load_n(&ap_bar_sense, __ATOMIC_ACQUIRE) != next_sense) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+  return 0;
 }
 
 static uint8_t *par_mem_dst;

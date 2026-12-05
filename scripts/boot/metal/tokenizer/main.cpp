@@ -26,6 +26,7 @@ constexpr size_t kSamplerMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
 constexpr uint32_t kMaxSpecBatch = 13;
+constexpr uint32_t kMaxGrammarDraft = 12;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
@@ -44,7 +45,11 @@ struct SamplerState {
   uint32_t *spec_argmax = nullptr;
   const uint32_t *spec_draft = nullptr;
   const uint32_t *spec_nan_mask = nullptr;
+  uint32_t *grammar_draft_count = nullptr;
+  uint32_t *grammar_draft = nullptr;
   std::vector<llama_token_data> candidates;
+  std::vector<std::vector<uint32_t>> grammar_hints;
+  std::vector<uint32_t> emitted_tail;
   bool is_pure_greedy = false;
   int32_t reasoning_budget = 0;
   int32_t reasoning_tokens = 0;
@@ -75,7 +80,11 @@ struct SamplerState {
     spec_argmax = nullptr;
     spec_draft = nullptr;
     spec_nan_mask = nullptr;
+    grammar_draft_count = nullptr;
+    grammar_draft = nullptr;
     candidates.clear();
+    grammar_hints.clear();
+    emitted_tail.clear();
     is_pure_greedy = false;
     reasoning_budget = 0;
     reasoning_tokens = 0;
@@ -569,11 +578,33 @@ common_json handle(const common_json &request, const llama_model *model,
     sampler_state.spec_nan_mask = sampler_state.sampled_token + 5;
     sampler_state.spec_argmax = sampler_state.sampled_token + 32;
     sampler_state.spec_draft = sampler_state.sampled_token + 48;
+    sampler_state.grammar_draft_count = sampler_state.sampled_token + 64;
+    sampler_state.grammar_draft = sampler_state.sampled_token + 65;
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;
     __atomic_store_n(sampler_state.spec_cap,
                      sampler_state.is_pure_greedy ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(sampler_state.grammar_draft_count, 0u, __ATOMIC_RELEASE);
+    if (request.contains("draft_hints") &&
+        request.at("draft_hints").is_array()) {
+      const int32_t nv = llama_vocab_n_tokens(vocab);
+      for (const auto &seq_json : request.at("draft_hints")) {
+        if (!seq_json.is_array())
+          continue;
+        std::vector<uint32_t> seq;
+        seq.reserve(seq_json.size());
+        for (const auto &item : seq_json) {
+          if (!item.is_number_integer())
+            continue;
+          const int64_t tid = item.get<int64_t>();
+          if (tid >= 0 && tid < nv)
+            seq.push_back(static_cast<uint32_t>(tid));
+        }
+        if (seq.size() >= 3u)
+          sampler_state.grammar_hints.push_back(std::move(seq));
+      }
+    }
     if (!sampler_state.is_pure_greedy || sampler_state.grammar != nullptr) {
       sampler_state.candidates.resize(
           static_cast<size_t>(llama_vocab_n_tokens(vocab)));
@@ -762,8 +793,69 @@ common_json handle(const common_json &request, const llama_model *model,
       return token;
     };
 
+    auto record_tail_and_publish_draft = [&](const uint32_t *toks,
+                                             size_t n_toks) {
+      for (size_t i = 0; i < n_toks; ++i) {
+        sampler_state.emitted_tail.push_back(toks[i]);
+      }
+      if (sampler_state.emitted_tail.size() > 8u) {
+        sampler_state.emitted_tail.erase(
+            sampler_state.emitted_tail.begin(),
+            sampler_state.emitted_tail.end() - 8);
+      }
+      uint32_t best_k = 0;
+      uint32_t best_draft[kMaxGrammarDraft];
+      if (sampler_state.is_pure_greedy && apply_grammar &&
+          !sampler_state.in_thinking && !sampler_state.grammar_hints.empty() &&
+          !sampler_state.emitted_tail.empty() &&
+          !llama_vocab_is_eog(
+              vocab, static_cast<llama_token>(sampler_state.emitted_tail.back()))) {
+        const auto &tail = sampler_state.emitted_tail;
+        const size_t max_m = std::min<size_t>(4u, tail.size());
+        for (size_t m = max_m; m >= 1u && best_k == 0u; --m) {
+          for (const auto &seq : sampler_state.grammar_hints) {
+            if (seq.size() < m + 2u)
+              continue;
+            for (size_t pos = 0; pos + m + 2u <= seq.size(); ++pos) {
+              bool eq = true;
+              for (size_t i = 0; i < m; ++i) {
+                if (seq[pos + i] != tail[tail.size() - m + i]) {
+                  eq = false;
+                  break;
+                }
+              }
+              if (!eq)
+                continue;
+              const size_t start = pos + m;
+              if (!grammar_allows_token(static_cast<llama_token>(seq[start])))
+                continue;
+              uint32_t k = 0;
+              while (k < kMaxGrammarDraft && start + k < seq.size()) {
+                const uint32_t dt = seq[start + k];
+                k++;
+                if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+                  break;
+              }
+              if (k >= 2u && k > best_k) {
+                best_k = k;
+                for (uint32_t i = 0; i < k; ++i)
+                  best_draft[i] = seq[start + i];
+              }
+            }
+          }
+        }
+      }
+      for (uint32_t i = 0; i < best_k; ++i) {
+        __atomic_store_n(sampler_state.grammar_draft + i, best_draft[i],
+                         __ATOMIC_RELAXED);
+      }
+      __atomic_store_n(sampler_state.grammar_draft_count, best_k,
+                       __ATOMIC_RELEASE);
+    };
+
     if (op == "sample") {
       const uint32_t token = sample_slot0();
+      record_tail_and_publish_draft(&token, 1u);
       // The guest polls this shared word while it waits for the sampled token.
       __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
       return common_json::object({{"token", token}});
@@ -845,6 +937,7 @@ common_json handle(const common_json &request, const llama_model *model,
                        __ATOMIC_RELAXED);
       tokens_json.push_back(common_json(accepted[m]));
     }
+    record_tail_and_publish_draft(accepted.data(), k);
     __atomic_store_n(sampler_state.sampled_token, k, __ATOMIC_RELEASE);
     return common_json::object({{"tokens", tokens_json}});
   }

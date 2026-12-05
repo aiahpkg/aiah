@@ -391,6 +391,8 @@ class MetalAdapter:
         self._pending_save_ram_slot = 0
         self._pending_hint_tokens = []
         self._seeded_hint_keys = set()
+        self._active_draft_hints = []
+        self._hint_sequences_cache = {}
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
@@ -919,6 +921,7 @@ class MetalAdapter:
         self._pending_save_ram_slot = 0
         self._pending_hint_tokens = []
         self._seeded_hint_keys.clear()
+        self._active_draft_hints = []
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -1266,29 +1269,36 @@ class MetalAdapter:
 
     def _prepare_draft_hints(self, fmt, tools, choice):
         self._pending_hint_tokens = []
-        if not self._can_use_warm_guest():
-            return
+        self._active_draft_hints = []
         fragments = self._build_draft_hint_fragments(fmt, tools, choice)
         if not fragments:
             return
         key = "\0".join(fragments)
-        if key in self._seeded_hint_keys:
+        cached_seqs = self._hint_sequences_cache.get(key)
+        if cached_seqs is None:
+            cached_seqs = []
+            for frag in fragments:
+                try:
+                    encoded = self.tokenizer_request(
+                        "tokenize",
+                        {"content": frag, "add_special": False, "parse_special": True},
+                    )
+                except Exception:
+                    return
+                toks = encoded.get("tokens") if isinstance(encoded, dict) else None
+                if not isinstance(toks, list):
+                    continue
+                valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
+                if len(valid) >= 3:
+                    cached_seqs.append(valid)
+            self._hint_sequences_cache[key] = cached_seqs
+        if not cached_seqs:
+            return
+        self._active_draft_hints = cached_seqs
+        if not self._can_use_warm_guest() or key in self._seeded_hint_keys:
             return
         hint_tokens = []
-        for frag in fragments:
-            try:
-                encoded = self.tokenizer_request(
-                    "tokenize",
-                    {"content": frag, "add_special": False, "parse_special": True},
-                )
-            except Exception:
-                return
-            toks = encoded.get("tokens") if isinstance(encoded, dict) else None
-            if not isinstance(toks, list):
-                continue
-            valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
-            if not valid:
-                continue
+        for valid in cached_seqs:
             if hint_tokens:
                 hint_tokens.append(0xFFFFFFFF)
             hint_tokens.extend(valid)
@@ -1373,7 +1383,14 @@ class MetalAdapter:
                 vcpus = self._warm_vcpus
                 isa = self._warm_isa
                 if sampler is not None:
-                    self.tokenizer_request("init-sampler", {"logits_path": self._warm_sampler_path, **sampler})
+                    active_hints = self._active_draft_hints
+                    self._active_draft_hints = []
+                    init_payload = {"logits_path": self._warm_sampler_path, **sampler}
+                    if active_hints:
+                        init_payload["draft_hints"] = active_hints
+                    self.tokenizer_request("init-sampler", init_payload)
+                else:
+                    self._active_draft_hints = []
                 if save_ram_slot > 0:
                     self._ram_prefix_slots.pop(save_ram_slot, None)
                 hint_tokens = self._pending_hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
@@ -1418,7 +1435,14 @@ class MetalAdapter:
                     os.ftruncate(sampler_fd, SAMPLER_BYTES)
                     os.close(sampler_fd)
                     child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
-                    self.tokenizer_request("init-sampler", {"logits_path": sampler_path, **sampler})
+                    active_hints = self._active_draft_hints
+                    self._active_draft_hints = []
+                    init_payload = {"logits_path": sampler_path, **sampler}
+                    if active_hints:
+                        init_payload["draft_hints"] = active_hints
+                    self.tokenizer_request("init-sampler", init_payload)
+                else:
+                    self._active_draft_hints = []
                 launcher = Path(__file__).resolve().with_name("guest.mts")
                 process = subprocess.Popen(
                     [os.environ.get("AIAH_NODE", "node"), str(launcher),

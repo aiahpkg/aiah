@@ -22,6 +22,9 @@
 #define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
 #define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
 #define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 192u))
+#define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 256u))
+#define SAMPLER_GRAMMAR_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 260u))
+#define SAMPLER_GRAMMAR_DRAFT_MAX 12u
 #define SAMPLER_HINT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 508u))
 #define SAMPLER_HINT_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 512u))
 #define SAMPLER_HINT_MAX 512u
@@ -606,6 +609,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           token_hist[hist_len++] = cur_token;
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0;
+        int last_grammar_miss = 0;
         unsigned spec_max_k = 7u;
         while (emitted < count && !model_end_of_generation(cur_token)) {
           if (persistent_mode &&
@@ -614,11 +618,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned remain = count - emitted;
           unsigned draft[QWEN_SPEC_ROLLBACK_SLOTS];
           unsigned draft_k = 0;
-          if (spec_cooldown == 0u && remain >= 3u &&
-              pos + 3u <= active_context &&
-              (!sampler_enabled ||
-               (!ignore_eos &&
-                __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) == 1u))) {
+          int from_grammar_draft = 0;
+          int can_spec = remain >= 3u && pos + 3u <= active_context &&
+                         (!sampler_enabled ||
+                          (!ignore_eos &&
+                           __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) ==
+                               1u));
+          if (can_spec) {
             unsigned max_k = spec_max_k;
             if (max_k > QWEN_SPEC_ROLLBACK_SLOTS)
               max_k = QWEN_SPEC_ROLLBACK_SLOTS;
@@ -626,7 +632,30 @@ void aiah_main(unsigned magic, const unsigned *info) {
               max_k = remain - 1u;
             if (active_context - pos - 1u < max_k)
               max_k = active_context - pos - 1u;
-            draft_k = lookup_ngram_draft(token_hist, hist_len, max_k, draft);
+            if (spec_cooldown == 0u) {
+              draft_k = lookup_ngram_draft(token_hist, hist_len, max_k, draft);
+            }
+            if (draft_k < 2u && sampler_enabled && !last_grammar_miss) {
+              unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
+                                            __ATOMIC_ACQUIRE);
+              if (gk >= 2u) {
+                unsigned g_cap = QWEN_SPEC_ROLLBACK_SLOTS;
+                if (remain - 1u < g_cap)
+                  g_cap = remain - 1u;
+                if (active_context - pos - 1u < g_cap)
+                  g_cap = active_context - pos - 1u;
+                if (gk > g_cap)
+                  gk = g_cap;
+                if (gk > SAMPLER_GRAMMAR_DRAFT_MAX)
+                  gk = SAMPLER_GRAMMAR_DRAFT_MAX;
+                for (unsigned di = 0; di < gk; di++)
+                  draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
+                draft_k = gk;
+                from_grammar_draft = 1;
+              }
+              __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+            }
           }
           if (draft_k >= 2u) {
             unsigned batch_n = 1u + draft_k;
@@ -656,6 +685,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                       ignore_eos, accepted);
             }
             spec_cooldown = (k == 1u) ? 2u : 0u;
+            last_grammar_miss = (from_grammar_draft && k == 1u) ? 1 : 0;
             if (k >= 6u)
               spec_max_k = QWEN_SPEC_ROLLBACK_SLOTS;
             else if (k < 4u)
@@ -686,6 +716,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           } else {
             if (spec_cooldown > 0u)
               spec_cooldown--;
+            last_grammar_miss = 0;
             model_argmax_valid = 0;
             model_forward(cur_token, pos++, 1);
             cur_token = select_token(ignore_eos, sampler_enabled);
