@@ -24,9 +24,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-project
-        with:
-          mode: runtime
-          pnpm: 'false'
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
