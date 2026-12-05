@@ -110,9 +110,11 @@ enum {
 static uint32_t token_hist[MODEL_CONTEXT];
 static uint32_t persist_hist[PERSIST_HIST_CAP];
 static unsigned persist_len;
-static uint32_t ngram_hist_next[NGRAM_HASH_SIZE];
+static uint32_t ngram_hist_next0[NGRAM_HASH_SIZE];
+static uint32_t ngram_hist_next1[NGRAM_HASH_SIZE];
 static uint32_t ngram_hist_gen[NGRAM_HASH_SIZE];
-static uint32_t ngram_persist_next[NGRAM_HASH_SIZE];
+static uint32_t ngram_persist_next0[NGRAM_HASH_SIZE];
+static uint32_t ngram_persist_next1[NGRAM_HASH_SIZE];
 static uint32_t ngram_cur_gen = 1u;
 
 static inline uint32_t ngram_hash2(uint32_t a, uint32_t b) {
@@ -139,7 +141,9 @@ static inline void token_hist_push(unsigned *hist_len_ptr, uint32_t tok) {
   token_hist[len] = tok;
   if (len >= 1u) {
     uint32_t h = ngram_hash2(token_hist[len - 1u], tok);
-    ngram_hist_next[h] = len + 1u;
+    ngram_hist_next1[h] =
+        (ngram_hist_gen[h] == ngram_cur_gen) ? ngram_hist_next0[h] : 0u;
+    ngram_hist_next0[h] = len + 1u;
     ngram_hist_gen[h] = ngram_cur_gen;
   }
   *hist_len_ptr = len + 1u;
@@ -151,18 +155,22 @@ static inline void persist_hist_push(uint32_t tok) {
     for (unsigned i = 0; i < keep; i++)
       persist_hist[i] = persist_hist[i + PERSIST_HIST_TRIM];
     persist_len = keep;
-    memset(ngram_persist_next, 0, sizeof(ngram_persist_next));
+    memset(ngram_persist_next0, 0, sizeof(ngram_persist_next0));
+    memset(ngram_persist_next1, 0, sizeof(ngram_persist_next1));
     for (unsigned i = 1u; i < persist_len; i++) {
-      if (persist_hist[i - 1u] != 0xffffffffu && persist_hist[i] != 0xffffffffu)
-        ngram_persist_next[ngram_hash2(persist_hist[i - 1u], persist_hist[i])] =
-            i + 1u;
+      if (persist_hist[i - 1u] != 0xffffffffu && persist_hist[i] != 0xffffffffu) {
+        uint32_t h = ngram_hash2(persist_hist[i - 1u], persist_hist[i]);
+        ngram_persist_next1[h] = ngram_persist_next0[h];
+        ngram_persist_next0[h] = i + 1u;
+      }
     }
   }
   persist_hist[persist_len] = tok;
   if (persist_len >= 1u && persist_hist[persist_len - 1u] != 0xffffffffu &&
       tok != 0xffffffffu) {
-    ngram_persist_next[ngram_hash2(persist_hist[persist_len - 1u], tok)] =
-        persist_len + 1u;
+    uint32_t h = ngram_hash2(persist_hist[persist_len - 1u], tok);
+    ngram_persist_next1[h] = ngram_persist_next0[h];
+    ngram_persist_next0[h] = persist_len + 1u;
   }
   persist_len++;
 }
@@ -250,46 +258,56 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
       return k;
   }
   // O(1) 2-gram hash fallback (active history first, then persistent pool).
+  // Check next0 first, then next1 (since next0 may be the just-pushed current
+  // token position where start + 1 >= len).
   uint32_t a = hist[len - 2u];
   uint32_t b = hist[len - 1u];
   uint32_t h = ngram_hash2(a, b);
   unsigned n_vocab = model_vocab_size();
   if (ngram_hist_gen[h] == ngram_cur_gen) {
-    uint32_t start = ngram_hist_next[h];
-    if (start >= 2u && start + 1u < len && hist[start - 2u] == a &&
-        hist[start - 1u] == b) {
-      unsigned cap = max_k > 4u ? 4u : max_k;
-      unsigned dk = 0u;
-      while (dk < cap && start + dk < len) {
-        uint32_t tok = hist[start + dk];
-        if (tok >= n_vocab)
-          break;
-        draft_out[dk++] = tok;
-        if (model_end_of_generation(tok))
-          break;
-      }
-      if (dk >= 2u) {
-        *from_2gram_out = 1;
-        return dk;
+    const uint32_t cands[2] = {ngram_hist_next0[h], ngram_hist_next1[h]};
+    for (unsigned ci = 0; ci < 2u; ci++) {
+      uint32_t start = cands[ci];
+      if (start >= 2u && start + 1u < len && hist[start - 2u] == a &&
+          hist[start - 1u] == b) {
+        unsigned cap = max_k > 4u ? 4u : max_k;
+        unsigned dk = 0u;
+        while (dk < cap && start + dk < len) {
+          uint32_t tok = hist[start + dk];
+          if (tok >= n_vocab)
+            break;
+          draft_out[dk++] = tok;
+          if (model_end_of_generation(tok))
+            break;
+        }
+        if (dk >= 2u) {
+          *from_2gram_out = 1;
+          return dk;
+        }
       }
     }
   }
-  uint32_t pstart = ngram_persist_next[h];
-  if (pstart >= 2u && pstart + 1u < p_len && persist_hist[pstart - 2u] == a &&
-      persist_hist[pstart - 1u] == b) {
-    unsigned cap = max_k > 4u ? 4u : max_k;
-    unsigned dk = 0u;
-    while (dk < cap && pstart + dk < p_len) {
-      uint32_t tok = persist_hist[pstart + dk];
-      if (tok >= n_vocab)
-        break;
-      draft_out[dk++] = tok;
-      if (model_end_of_generation(tok))
-        break;
-    }
-    if (dk >= 2u) {
-      *from_2gram_out = 1;
-      return dk;
+  {
+    const uint32_t pcands[2] = {ngram_persist_next0[h], ngram_persist_next1[h]};
+    for (unsigned ci = 0; ci < 2u; ci++) {
+      uint32_t pstart = pcands[ci];
+      if (pstart >= 2u && pstart + 1u < p_len &&
+          persist_hist[pstart - 2u] == a && persist_hist[pstart - 1u] == b) {
+        unsigned cap = max_k > 4u ? 4u : max_k;
+        unsigned dk = 0u;
+        while (dk < cap && pstart + dk < p_len) {
+          uint32_t tok = persist_hist[pstart + dk];
+          if (tok >= n_vocab)
+            break;
+          draft_out[dk++] = tok;
+          if (model_end_of_generation(tok))
+            break;
+        }
+        if (dk >= 2u) {
+          *from_2gram_out = 1;
+          return dk;
+        }
+      }
     }
   }
   return 0;

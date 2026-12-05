@@ -466,7 +466,7 @@ hsum8_ps(__m256 v) {
   return _mm_cvtss_f32(s);
 }
 
-__attribute__((target("avx2"))) static void
+__attribute__((noinline, target("avx2"))) static void
 deltanet_step_head_avx2(float *M, const float *qh, const float *kh_p,
                         const float *vh, float g_exp, float beta,
                         float *out_h) {
@@ -495,7 +495,7 @@ deltanet_step_head_avx2(float *M, const float *qh, const float *kh_p,
   }
 }
 
-__attribute__((target("avx512f,fma"))) static void
+__attribute__((noinline, target("avx512f,fma"))) static void
 deltanet_step_head_avx512(float *M, const float *qh, const float *kh_p,
                           const float *vh, float g_exp, float beta,
                           float *out_h) {
