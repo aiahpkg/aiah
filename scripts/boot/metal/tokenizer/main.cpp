@@ -931,6 +931,35 @@ common_json handle(const common_json &request, const llama_model *model,
               if (llama_vocab_is_eog(vocab, only_tok))
                 break;
             }
+            if (forced_k == 1u && !sampler_state.grammar_hints.empty()) {
+              uint32_t ft = forced_draft[0];
+              for (const auto &seq : sampler_state.grammar_hints) {
+                for (size_t i = 0; i + 1 < seq.size(); ++i) {
+                  if (seq[i] != ft)
+                    continue;
+                  uint32_t k = 1u;
+                  for (size_t j = i + 1;
+                       j < seq.size() && k < 4u && k < kMaxGrammarDraft; ++j) {
+                    llama_token nt = static_cast<llama_token>(seq[j]);
+                    td = {nt, 0.0f, 0.0f};
+                    tda.selected = -1;
+                    llama_sampler_apply(gclone, &tda);
+                    if (tda.data[0].logit <= -1e30f)
+                      break;
+                    forced_draft[k++] = seq[j];
+                    llama_sampler_accept(gclone, nt);
+                    if (llama_vocab_is_eog(vocab, nt))
+                      break;
+                  }
+                  if (k >= 2u) {
+                    forced_k = k;
+                    break;
+                  }
+                }
+                if (forced_k >= 2u)
+                  break;
+              }
+            }
             llama_sampler_free(gclone);
             if (forced_k >= 2u) {
               best_k = forced_k;

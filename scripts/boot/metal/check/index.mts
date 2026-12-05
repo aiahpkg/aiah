@@ -33,15 +33,15 @@ for (const { prompt, count, ignoreEos, long, positions } of [
     count: 1,
     long: true,
   })),
-  { prompt: '2 + 2 =', count: 3 },
-  { prompt: 'function add(a, b) { return', count: 3 },
-  { prompt: 'The capital of France is', count: 5 },
-  { prompt: 'The capital of France is', count: 3, ignoreEos: true },
   {
     prompt: `${'A quick brown fox jumps over the lazy dog. '.repeat(90)}2 + 2 =`,
     count: 1,
     long: true,
   },
+  { prompt: '2 + 2 =', count: 3 },
+  { prompt: 'function add(a, b) { return', count: 3 },
+  { prompt: 'The capital of France is', count: 5 },
+  { prompt: 'The capital of France is', count: 3, ignoreEos: true },
 ]) {
   const tokenized = await post('/tokenize', {
     content: prompt,

@@ -2198,16 +2198,17 @@ static void model_forward_batch_worker(unsigned tid) {
     const QwenLayer *l = &qwen_layers[il];
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
+    float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
     for (unsigned b = tid; b < batch_n; b += nw) {
       if (il > 0u) {
-        add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], an, QWEN_HIDDEN,
+        add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, an, QWEN_HIDDEN,
                      QWEN_RMS_EPS);
       } else {
-        rms_norm(normed_batch[b], x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
+        rms_norm(norm_tmp, x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
       }
-      prepare_q8_k_batch_slot(normed_batch[b], b, QWEN_HIDDEN);
+      prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
       if (!is_full) {
-        prepare_q8_0_batch_slot(normed_batch[b], b, QWEN_HIDDEN);
+        prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
       }
     }
     if (tid == 0u) {
@@ -2308,9 +2309,9 @@ static void model_forward_batch_worker(unsigned tid) {
 
     const float *pn = tensor_f32(l->post_attention_norm);
     for (unsigned b = tid; b < batch_n; b += nw) {
-      add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], pn, QWEN_HIDDEN,
+      add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, pn, QWEN_HIDDEN,
                    QWEN_RMS_EPS);
-      prepare_q8_k_batch_slot(normed_batch[b], b, QWEN_HIDDEN);
+      prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
     }
     smp_barrier_reset(&sense);
 
@@ -2339,10 +2340,11 @@ static void model_forward_batch_worker(unsigned tid) {
 
   if (compute_lm) {
     const float *on = tensor_f32(qwen_output_norm);
+    float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
     for (unsigned b = tid; b < batch_n; b += nw) {
-      add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], on, QWEN_HIDDEN,
+      add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, on, QWEN_HIDDEN,
                    QWEN_RMS_EPS);
-      prepare_q8_k_batch_slot(normed_batch[b], b, QWEN_HIDDEN);
+      prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
     }
     smp_barrier_reset(&sense);
     matvec_batch_lm_head_worker(tid);
