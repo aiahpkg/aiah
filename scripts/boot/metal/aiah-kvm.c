@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <linux/kvm.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -591,6 +592,9 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
 #endif
+#ifdef MADV_POPULATE_READ
+  (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_POPULATE_READ);
+#endif
   if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
     return 1;
 
@@ -785,7 +789,27 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  int cpu_ids[MAX_VCPUS];
+  int avail_cpus = 0;
+  {
+    cpu_set_t base_set;
+    CPU_ZERO(&base_set);
+    if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
+      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
+        if (CPU_ISSET(c, &base_set)) {
+          cpu_ids[avail_cpus++] = c;
+        }
+      }
+    }
+  }
+
   g_vcpus[0].thread = pthread_self();
+  if (avail_cpus >= vcpus) {
+    cpu_set_t set0;
+    CPU_ZERO(&set0);
+    CPU_SET(cpu_ids[0], &set0);
+    (void)pthread_setaffinity_np(g_vcpus[0].thread, sizeof(set0), &set0);
+  }
   int started_aps = 0;
   for (int i = 1; i < vcpus; i++) {
     int rc = pthread_create(&g_vcpus[i].thread, NULL, vcpu_loop, &g_vcpus[i]);
@@ -801,6 +825,12 @@ int main(int argc, char **argv) {
         pthread_join(g_vcpus[j].thread, NULL);
       }
       return 1;
+    }
+    if (avail_cpus >= vcpus) {
+      cpu_set_t seti;
+      CPU_ZERO(&seti);
+      CPU_SET(cpu_ids[i], &seti);
+      (void)pthread_setaffinity_np(g_vcpus[i].thread, sizeof(seti), &seti);
     }
     started_aps++;
   }

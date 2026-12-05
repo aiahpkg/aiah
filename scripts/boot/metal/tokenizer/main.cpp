@@ -22,6 +22,9 @@ namespace {
 constexpr size_t kMaxLineBytes = 8 * 1024 * 1024;
 constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
 constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
+constexpr size_t kSamplerMapBytes =
+    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
+constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
@@ -30,8 +33,13 @@ struct SamplerState {
   llama_sampler *grammar = nullptr;
   llama_sampler *chain = nullptr;
   int logits_fd = -1;
-  void *sampled_token_mapping = nullptr;
+  void *sampler_mapping = nullptr;
+  const float *logits_map = nullptr;
   uint32_t *sampled_token = nullptr;
+  const uint32_t *guest_argmax = nullptr;
+  const uint32_t *guest_argmax_magic = nullptr;
+  std::vector<llama_token_data> candidates;
+  bool is_pure_greedy = false;
   int32_t reasoning_budget = 0;
   int32_t reasoning_tokens = 0;
   bool in_thinking = false;
@@ -44,15 +52,20 @@ struct SamplerState {
       llama_sampler_free(grammar);
     if (chain != nullptr)
       llama_sampler_free(chain);
-    if (sampled_token_mapping != nullptr)
-      munmap(sampled_token_mapping, sizeof(uint32_t));
+    if (sampler_mapping != nullptr)
+      munmap(sampler_mapping, kSamplerMapBytes);
     if (logits_fd >= 0)
       close(logits_fd);
     grammar = nullptr;
     chain = nullptr;
     logits_fd = -1;
-    sampled_token_mapping = nullptr;
+    sampler_mapping = nullptr;
+    logits_map = nullptr;
     sampled_token = nullptr;
+    guest_argmax = nullptr;
+    guest_argmax_magic = nullptr;
+    candidates.clear();
+    is_pure_greedy = false;
     reasoning_budget = 0;
     reasoning_tokens = 0;
     in_thinking = false;
@@ -526,16 +539,27 @@ common_json handle(const common_json &request, const llama_model *model,
         llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
       }
     }
-    sampler_state.sampled_token_mapping = mmap(
-        nullptr, sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED,
-        sampler_state.logits_fd, kSampledTokenOffset);
-    if (sampler_state.sampled_token_mapping == MAP_FAILED) {
-      sampler_state.sampled_token_mapping = nullptr;
+    sampler_state.sampler_mapping = mmap(
+        nullptr, kSamplerMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+        sampler_state.logits_fd, kLogitsOffset);
+    if (sampler_state.sampler_mapping == MAP_FAILED) {
+      sampler_state.sampler_mapping = nullptr;
       sampler_state.reset();
-      throw std::runtime_error("cannot map sampled-token rendezvous");
+      throw std::runtime_error("cannot map shared sampler region");
     }
-    sampler_state.sampled_token = static_cast<uint32_t *>(
-        sampler_state.sampled_token_mapping);
+    auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
+    sampler_state.logits_map = reinterpret_cast<const float *>(map_bytes);
+    sampler_state.sampled_token = reinterpret_cast<uint32_t *>(
+        map_bytes + (kSampledTokenOffset - kLogitsOffset));
+    sampler_state.guest_argmax = sampler_state.sampled_token + 1;
+    sampler_state.guest_argmax_magic = sampler_state.sampled_token + 2;
+    sampler_state.is_pure_greedy =
+        (temperature == 0.0f || top_k == 1) &&
+        presence_penalty == 0.0f && frequency_penalty == 0.0f;
+    if (!sampler_state.is_pure_greedy || sampler_state.grammar != nullptr) {
+      sampler_state.candidates.resize(
+          static_cast<size_t>(llama_vocab_n_tokens(vocab)));
+    }
     if (reinterpret_cast<uintptr_t>(sampler_state.sampled_token) %
             alignof(uint32_t) !=
         0 ||
@@ -592,40 +616,64 @@ common_json handle(const common_json &request, const llama_model *model,
       }
     }
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-    std::vector<float> logits(static_cast<size_t>(n_vocab));
-    read_exact_at(sampler_state.logits_fd, logits.data(),
-                  logits.size() * sizeof(float), kLogitsOffset);
-    std::vector<llama_token_data> data(static_cast<size_t>(n_vocab));
-    for (int32_t i = 0; i < n_vocab; ++i) {
-      if (std::isnan(logits[static_cast<size_t>(i)]))
-        throw std::runtime_error("shared logits contain NaN");
-      data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)], 0.0f};
-    }
-    llama_token_data_array candidates = {data.data(), data.size(), -1, false};
-    llama_sampler_apply(sampler_state.chain, &candidates);
-    if (candidates.selected < 0 ||
-        static_cast<size_t>(candidates.selected) >= candidates.size) {
-      throw std::runtime_error("native sampler selected no token");
-    }
-    llama_token sampled = candidates.data[candidates.selected].id;
+    const float *logits = sampler_state.logits_map;
     const bool apply_grammar = sampler_state.grammar != nullptr;
-    if (apply_grammar) {
-      llama_token_data single_data = {sampled, 1.0f, 0.0f};
-      llama_token_data_array single = {&single_data, 1, -1, false};
-      llama_sampler_apply(sampler_state.grammar, &single);
-      if (single.data[0].logit == -INFINITY) {
-        for (int32_t i = 0; i < n_vocab; ++i) {
-          data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)],
-                                          0.0f};
+    llama_token sampled = LLAMA_TOKEN_NULL;
+    bool need_full_scan = true;
+    if (sampler_state.is_pure_greedy &&
+        __atomic_load_n(sampler_state.guest_argmax_magic, __ATOMIC_ACQUIRE) ==
+            kGuestArgmaxSentinel) {
+      const uint32_t gid =
+          __atomic_load_n(sampler_state.guest_argmax, __ATOMIC_ACQUIRE);
+      if (gid < static_cast<uint32_t>(n_vocab) && !std::isnan(logits[gid])) {
+        sampled = static_cast<llama_token>(gid);
+        if (!apply_grammar) {
+          need_full_scan = false;
+        } else {
+          llama_token_data single_data = {sampled, 1.0f, 0.0f};
+          llama_token_data_array single = {&single_data, 1, -1, false};
+          llama_sampler_apply(sampler_state.grammar, &single);
+          if (single.data[0].logit != -INFINITY) {
+            need_full_scan = false;
+          }
         }
-        candidates = {data.data(), data.size(), -1, false};
-        llama_sampler_apply(sampler_state.grammar, &candidates);
-        llama_sampler_apply(sampler_state.chain, &candidates);
-        if (candidates.selected < 0 ||
-            static_cast<size_t>(candidates.selected) >= candidates.size) {
-          throw std::runtime_error("native grammar sampler selected no token");
+      }
+    }
+    if (need_full_scan) {
+      auto &data = sampler_state.candidates;
+      if (data.size() != static_cast<size_t>(n_vocab)) {
+        data.resize(static_cast<size_t>(n_vocab));
+      }
+      for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (std::isnan(v))
+          throw std::runtime_error("shared logits contain NaN");
+        data[static_cast<size_t>(i)] = {i, v, 0.0f};
+      }
+      llama_token_data_array candidates = {data.data(), data.size(), -1, false};
+      llama_sampler_apply(sampler_state.chain, &candidates);
+      if (candidates.selected < 0 ||
+          static_cast<size_t>(candidates.selected) >= candidates.size) {
+        throw std::runtime_error("native sampler selected no token");
+      }
+      sampled = candidates.data[candidates.selected].id;
+      if (apply_grammar) {
+        llama_token_data single_data = {sampled, 1.0f, 0.0f};
+        llama_token_data_array single = {&single_data, 1, -1, false};
+        llama_sampler_apply(sampler_state.grammar, &single);
+        if (single.data[0].logit == -INFINITY) {
+          for (int32_t i = 0; i < n_vocab; ++i) {
+            data[static_cast<size_t>(i)] = {i, logits[i], 0.0f};
+          }
+          candidates = {data.data(), data.size(), -1, false};
+          llama_sampler_apply(sampler_state.grammar, &candidates);
+          llama_sampler_apply(sampler_state.chain, &candidates);
+          if (candidates.selected < 0 ||
+              static_cast<size_t>(candidates.selected) >= candidates.size) {
+            throw std::runtime_error("native grammar sampler selected no token");
+          }
+          sampled = candidates.data[candidates.selected].id;
         }
-        sampled = candidates.data[candidates.selected].id;
       }
     }
     if (sampler_state.in_thinking) {

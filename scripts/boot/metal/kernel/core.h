@@ -197,6 +197,130 @@ static inline float sigmoid_f(float x) {
 
 static inline float silu_f(float x) { return x * sigmoid_f(x); }
 
+#ifndef AIAH_HOST_TEST
+// 16-wide AVX-512 exp/sigmoid/SiLU matching core.h exponential() polynomial.
+__attribute__((always_inline, target("avx512f"))) static inline __m512
+exp_avx512(__m512 x) {
+  const __m512 lo = _mm512_set1_ps(-87.0f);
+  const __m512 hi = _mm512_set1_ps(88.0f);
+  __mmask16 is_zero = _mm512_cmp_ps_mask(x, lo, _CMP_LT_OQ);
+  __mmask16 is_max = _mm512_cmp_ps_mask(x, hi, _CMP_GT_OQ);
+  __m512 xc = _mm512_min_ps(_mm512_max_ps(x, lo), hi);
+  __m512 scaled = _mm512_mul_ps(xc, _mm512_set1_ps(1.4426950408889634f));
+  __m512i ni = _mm512_cvtps_epi32(scaled);
+  __m512 nf = _mm512_cvtepi32_ps(ni);
+  __m512 r = _mm512_sub_ps(xc, _mm512_mul_ps(nf, _mm512_set1_ps(0.6931471805599453f)));
+  __m512 poly = _mm512_set1_ps(0.0013888889f);
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(0.008333334f));
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(0.041666668f));
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(0.16666667f));
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(0.5f));
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(1.0f));
+  poly = _mm512_add_ps(_mm512_mul_ps(poly, r), _mm512_set1_ps(1.0f));
+  __m512i exp_bits = _mm512_add_epi32(ni, _mm512_set1_epi32(127));
+  __mmask16 sub = _mm512_cmp_epi32_mask(exp_bits, _mm512_setzero_si512(), _MM_CMPINT_LE);
+  __m512i clamped_exp = _mm512_max_epi32(exp_bits, _mm512_set1_epi32(1));
+  __m512 pow2 = _mm512_castsi512_ps(_mm512_slli_epi32(clamped_exp, 23));
+  __m512 res = _mm512_mul_ps(pow2, poly);
+  if (__builtin_expect(sub != 0, 0)) {
+    __m512i n_half = _mm512_srai_epi32(ni, 1);
+    __m512i n_rem = _mm512_sub_epi32(ni, n_half);
+    __m512 h1 = _mm512_castsi512_ps(
+        _mm512_slli_epi32(_mm512_add_epi32(n_half, _mm512_set1_epi32(127)), 23));
+    __m512 h2 = _mm512_castsi512_ps(
+        _mm512_slli_epi32(_mm512_add_epi32(n_rem, _mm512_set1_epi32(127)), 23));
+    res = _mm512_mask_mov_ps(res, sub, _mm512_mul_ps(_mm512_mul_ps(h1, h2), poly));
+  }
+  res = _mm512_mask_mov_ps(res, is_zero, _mm512_setzero_ps());
+  res = _mm512_mask_mov_ps(res, is_max, _mm512_set1_ps(3.4028234e38f));
+  return res;
+}
+
+__attribute__((always_inline, target("avx512f"))) static inline __m512
+sigmoid_avx512(__m512 x) {
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  __mmask16 pos = _mm512_cmp_ps_mask(x, zero, _CMP_GE_OQ);
+  __m512 neg_abs = _mm512_mask_sub_ps(x, pos, zero, x);
+  __m512 e = exp_avx512(neg_abs);
+  __m512 denom = _mm512_add_ps(one, e);
+  __m512 num = _mm512_mask_mov_ps(e, pos, one);
+  return _mm512_div_ps(num, denom);
+}
+
+__attribute__((always_inline, target("avx512f"))) static inline __m512
+silu_avx512(__m512 x) {
+  return _mm512_mul_ps(x, sigmoid_avx512(x));
+}
+
+__attribute__((target("avx512f"))) static void
+rms_norm_avx512(float *out, const float *in, const float *w, unsigned dim,
+                float eps) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  unsigned i = 0;
+  for (; i + 32u <= dim; i += 32u) {
+    __m512 v0 = _mm512_loadu_ps(in + i);
+    __m512 v1 = _mm512_loadu_ps(in + i + 16u);
+    acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(v0, v0));
+    acc1 = _mm512_add_ps(acc1, _mm512_mul_ps(v1, v1));
+  }
+  for (; i + 16u <= dim; i += 16u) {
+    __m512 v0 = _mm512_loadu_ps(in + i);
+    acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(v0, v0));
+  }
+  float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+  for (; i < dim; i++)
+    sum += in[i] * in[i];
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  __m512 vinv = _mm512_set1_ps(inv);
+  i = 0;
+  for (; i + 16u <= dim; i += 16u) {
+    __m512 v = _mm512_mul_ps(_mm512_loadu_ps(in + i), vinv);
+    _mm512_storeu_ps(out + i, _mm512_mul_ps(v, _mm512_loadu_ps(w + i)));
+  }
+  for (; i < dim; i++)
+    out[i] = in[i] * inv * w[i];
+}
+
+__attribute__((target("avx512f"))) static void
+add_rms_norm_avx512(float *x, const float *delta, float *out, const float *w,
+                    unsigned dim, float eps) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  unsigned i = 0;
+  for (; i + 32u <= dim; i += 32u) {
+    __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(delta + i));
+    __m512 v1 = _mm512_add_ps(_mm512_loadu_ps(x + i + 16u),
+                              _mm512_loadu_ps(delta + i + 16u));
+    _mm512_storeu_ps(x + i, v0);
+    _mm512_storeu_ps(x + i + 16u, v1);
+    acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(v0, v0));
+    acc1 = _mm512_add_ps(acc1, _mm512_mul_ps(v1, v1));
+  }
+  for (; i + 16u <= dim; i += 16u) {
+    __m512 v0 = _mm512_add_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(delta + i));
+    _mm512_storeu_ps(x + i, v0);
+    acc0 = _mm512_add_ps(acc0, _mm512_mul_ps(v0, v0));
+  }
+  float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+  for (; i < dim; i++) {
+    float v = x[i] + delta[i];
+    x[i] = v;
+    sum += v * v;
+  }
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  __m512 vinv = _mm512_set1_ps(inv);
+  i = 0;
+  for (; i + 16u <= dim; i += 16u) {
+    __m512 v = _mm512_mul_ps(_mm512_loadu_ps(x + i), vinv);
+    _mm512_storeu_ps(out + i, _mm512_mul_ps(v, _mm512_loadu_ps(w + i)));
+  }
+  for (; i < dim; i++)
+    out[i] = x[i] * inv * w[i];
+}
+#endif
+
 static inline float softplus_f(float x) {
   // Numerically stable log(1 + exp(x)) matching ggml_softplus.
   if (x > 20.0f)
@@ -288,12 +412,37 @@ static inline float power_d(double base, double exp_val) {
 
 static inline void rms_norm(float *out, const float *in, const float *w,
                             unsigned dim, float eps) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && dim >= 32u) {
+    rms_norm_avx512(out, in, w, dim, eps);
+    return;
+  }
+#endif
   float sum = 0.0f;
   for (unsigned i = 0; i < dim; i++)
     sum += in[i] * in[i];
   float inv = 1.0f / root(sum / (float)dim + eps);
   for (unsigned i = 0; i < dim; i++)
     out[i] = in[i] * inv * w[i];
+}
+
+static inline void add_rms_norm(float *x, const float *delta, float *out,
+                                const float *w, unsigned dim, float eps) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && dim >= 32u) {
+    add_rms_norm_avx512(x, delta, out, w, dim, eps);
+    return;
+  }
+#endif
+  float sum = 0.0f;
+  for (unsigned i = 0; i < dim; i++) {
+    float v = x[i] + delta[i];
+    x[i] = v;
+    sum += v * v;
+  }
+  float inv = 1.0f / root(sum / (float)dim + eps);
+  for (unsigned i = 0; i < dim; i++)
+    out[i] = x[i] * inv * w[i];
 }
 
 static inline void l2_norm_inplace(float *v, unsigned dim, float eps) {
@@ -536,7 +685,13 @@ typedef enum {
   AP_LIFECYCLE_HALTING,
 } ApLifecycle;
 
-static volatile unsigned ap_ready, ap_epoch, ap_next, ap_done;
+// Isolate hot SMP atomics onto separate 64-byte cache lines to eliminate
+// false sharing during work-stealing (__atomic_fetch_add on ap_next) and
+// completion barriers (ap_done).
+static volatile unsigned ap_next __attribute__((aligned(64)));
+static volatile unsigned ap_done __attribute__((aligned(64)));
+static volatile unsigned ap_epoch __attribute__((aligned(64)));
+static volatile unsigned ap_ready;
 static volatile ApLifecycle ap_lifecycle = AP_LIFECYCLE_STOPPED;
 static volatile ApWorkFn ap_work_fn;
 static unsigned ap_workers;

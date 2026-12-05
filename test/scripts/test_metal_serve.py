@@ -216,18 +216,18 @@ class MetalAdapterTests(unittest.TestCase):
             body = {"messages": [{"role": "user", "content": "ignored"}], "max_tokens": 4}
             cold = adapter.completion(body)
             self.assertEqual(cold[0], "continued")
-            self.assertEqual(adapter.cache_plan, (0, 128))
-            self.assertEqual(adapter.prefix_cache["tokens"], list(range(128)))
+            self.assertEqual(adapter.cache_plan, (0, 192))
+            self.assertEqual(adapter.prefix_cache["tokens"], list(range(192)))
 
-            adapter.tokens = list(range(128)) + list(range(1000, 1256))
+            adapter.tokens = list(range(192)) + list(range(1000, 1192))
             continued = adapter.completion(body)
             self.assertEqual((continued[0], continued[2:]), (cold[0], cold[2:]))
-            self.assertEqual(adapter.cache_plan, (128, 256))
-            self.assertEqual(adapter.prefill_suffix_tokens, 256)
+            self.assertEqual(adapter.cache_plan, (192, 320))
+            self.assertEqual(adapter.prefill_suffix_tokens, 192)
 
             adapter.tokens[17] = 9999
             adapter.completion(body)
-            self.assertEqual(adapter.cache_plan, (0, 256))
+            self.assertEqual(adapter.cache_plan, (0, 320))
 
             adapter.fail_generation = True
             with self.assertRaisesRegex(metal.AdapterError, "simulated guest failure"):
@@ -796,7 +796,7 @@ class MetalAdapterTests(unittest.TestCase):
                         "reasoning_effort": "low",
                         "service_tier": "default",
                     }
-                    # Prime prefix cache (cold run -> 0 cached tokens, saves checkpoint at 128).
+                    # Prime prefix cache (cold run -> 0 cached tokens, saves checkpoint at 192).
                     client.request("POST", "/v1/chat/completions", json.dumps({
                         "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
                         "max_tokens": 8,
@@ -806,9 +806,9 @@ class MetalAdapterTests(unittest.TestCase):
                     self.assertEqual(cold_res.status, 200)
                     cold_payload = json.loads(cold_res.read())
                     self.assertEqual(cold_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
-                    self.assertEqual(cached_adapter.cache_plan, (0, 128))
+                    self.assertEqual(cached_adapter.cache_plan, (0, 192))
 
-                    # Second run reuses 128 cached tokens in non-streaming usage.
+                    # Second run reuses 192 cached tokens in non-streaming usage.
                     client.request("POST", "/v1/chat/completions", json.dumps({
                         "messages": [{"role": "user", "content": "hello"}],
                         "max_tokens": 8,
@@ -817,8 +817,8 @@ class MetalAdapterTests(unittest.TestCase):
                     warm_res = client.getresponse()
                     self.assertEqual(warm_res.status, 200)
                     warm_payload = json.loads(warm_res.read())
-                    self.assertEqual(warm_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 128})
-                    self.assertEqual(cached_adapter.cache_plan, (128, 128))
+                    self.assertEqual(warm_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 192})
+                    self.assertEqual(cached_adapter.cache_plan, (192, 192))
 
                     # Streaming with include_usage also reports cached_tokens.
                     client.request("POST", "/v1/chat/completions", json.dumps({
@@ -832,7 +832,7 @@ class MetalAdapterTests(unittest.TestCase):
                     self.assertEqual(stream_res.status, 200)
                     stream_body = stream_res.read().decode()
                     frames = [json.loads(line[6:]) for line in stream_body.splitlines() if line.startswith("data: {")]
-                    self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 128})
+                    self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 192})
 
                     # cache_prompt: False bypasses _prefix_plan and reports 0 cached tokens.
                     client.request("POST", "/v1/chat/completions", json.dumps({
@@ -1710,14 +1710,14 @@ class MetalAdapterTests(unittest.TestCase):
             ],
         )
 
-        # Exact multiple of 128 across the entire prompt still leaves >= 1 suffix token.
+        # Exact multiple of 64 across the entire prompt still leaves >= 1 suffix token.
         exact_multiple = list(range(256))
         self.assertEqual(
             adapter.static_prefix_checkpoint(
                 [{"role": "system", "content": "only system"}],
                 full_tokens=exact_multiple,
             ),
-            128,
+            192,
         )
 
         # User-only prompt without tools has no static prefix.
@@ -1788,15 +1788,15 @@ class MetalAdapterTests(unittest.TestCase):
                 )
             try:
                 reuse2, save2 = adapter2._prefix_plan(run2_tokens, static_checkpoint=static_checkpoint)
-                self.assertEqual((reuse2, save2), (static_checkpoint, 384))
+                self.assertEqual((reuse2, save2), (static_checkpoint, 448))
                 self.assertIsNone(adapter2.last_prefix_mismatch_at)
                 adapter2.prefix_machine.mark_started()
                 adapter2.prefix_machine.mark_saved()
                 with mock.patch.object(adapter2, "_save_persistent_prefix_cache") as save_disk:
                     adapter2._commit_prefix_cache()
                 save_disk.assert_not_called()
-                self.assertEqual(adapter2.prefix_cache["checkpoint"], 384)
-                self.assertEqual(adapter2.prefix_cache["tokens"], run2_tokens[:384])
+                self.assertEqual(adapter2.prefix_cache["checkpoint"], 448)
+                self.assertEqual(adapter2.prefix_cache["tokens"], run2_tokens[:448])
                 # Disk cache must still hold the 256-token reusable static prefix.
                 disk_meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
                 self.assertEqual(disk_meta_after["checkpoint"], static_checkpoint)
@@ -2045,7 +2045,7 @@ class MetalAdapterTests(unittest.TestCase):
                 self.assertEqual(adapter3.persistent_checkpoint, 512)
                 self.assertEqual(adapter3.persistent_last_tokens, run2_tokens)
                 reuse3, save3 = adapter3._prefix_plan(run3_tokens, static_checkpoint=static_checkpoint)
-                self.assertEqual((reuse3, save3), (512, 512))
+                self.assertEqual((reuse3, save3), (512, 576))
                 adapter3.prefix_machine.mark_started()
                 adapter3.prefix_machine.mark_saved()
                 with mock.patch.object(adapter3, "_save_persistent_prefix_cache") as save_disk_r3:

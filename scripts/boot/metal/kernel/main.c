@@ -15,6 +15,9 @@
 
 #define SAMPLER_LOGITS ((float *)(uintptr_t)SAMPLER_LOGITS_BASE)
 #define SAMPLER_SYNC ((volatile uint32_t *)(uintptr_t)SAMPLER_SYNC_BASE)
+#define SAMPLER_ARGMAX_ID ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 4u))
+#define SAMPLER_ARGMAX_MAGIC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 8u))
+#define SAMPLER_ARGMAX_SENTINEL 0x4152474du
 #define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
 
 typedef struct {
@@ -34,20 +37,35 @@ static unsigned persistent_mode;
 static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   unsigned n_vocab = model_vocab_size();
   unsigned best = 0;
-  float best_v = -1e30f;
-  for (unsigned i = 0; i < n_vocab; i++) {
-    float v = vocab_logits[i];
-    if (use_sampler)
-      SAMPLER_LOGITS[i] = v;
-    if (ignore_eos && model_end_of_generation(i))
-      continue;
-    if (v > best_v) {
-      best_v = v;
-      best = i;
+  int has_nan = 0;
+  if (model_argmax_valid) {
+    // LM head wrote logits directly into SAMPLER_LOGITS (when use_sampler)
+    // and computed argmax + NaN detection in parallel across all vCPUs.
+    best = model_argmax_id;
+    has_nan = model_argmax_has_nan;
+  } else {
+    float best_v = -1e30f;
+    for (unsigned i = 0; i < n_vocab; i++) {
+      float v = vocab_logits[i];
+      if (use_sampler)
+        SAMPLER_LOGITS[i] = v;
+      if (v != v) {
+        has_nan = 1;
+        continue;
+      }
+      if (ignore_eos && model_end_of_generation(i))
+        continue;
+      if (v > best_v) {
+        best_v = v;
+        best = i;
+      }
     }
   }
   if (!use_sampler)
     return best;
+  *SAMPLER_ARGMAX_ID = best;
+  *SAMPLER_ARGMAX_MAGIC =
+      (!has_nan && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
   *SAMPLER_SYNC = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
   print("sample\n");
@@ -251,7 +269,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (*scan || prompt_count > active_context ||
           count > active_context - prompt_count + 1u)
         fail();
-      if ((reuse_checkpoint % 128u) || (save_checkpoint % 128u) ||
+      if ((reuse_checkpoint % 64u) || (save_checkpoint % 64u) ||
           reuse_checkpoint > prompt_count - 1u ||
           save_checkpoint > prompt_count - 1u ||
           reuse_checkpoint > save_checkpoint)
@@ -272,7 +290,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
     }
     case GUEST_PHASE_RESTORE_CHECKPOINT: {
       if (!reuse_checkpoint || reuse_checkpoint >= prompt_count ||
-          (reuse_checkpoint % 128u) || !s)
+          (reuse_checkpoint % 64u) || !s)
         fail();
       if (__atomic_load_n(CACHE_MARKER, __ATOMIC_ACQUIRE) != reuse_checkpoint)
         fail();
@@ -353,6 +371,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
       unsigned final_token = decimal(&s);
       if (final_token >= n_vocab || *s)
         fail();
+      model_logits_dst = sampler_enabled ? SAMPLER_LOGITS : vocab_logits;
+      model_argmax_ignore_eos = (int)ignore_eos;
+      model_argmax_valid = 0;
       model_forward(final_token, pos++, 1);
       if (count > MODEL_CONTEXT - pos + 1u)
         fail();
@@ -367,6 +388,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE))
           break;
         if (i + 1u < count) {
+          model_argmax_valid = 0;
           model_forward(id, pos++, 1);
         }
       }

@@ -168,14 +168,14 @@ if (mode === 'fetch' || mode === 'prepare') {
     !Number.isInteger(saveTokens) ||
     reuseTokens < 0 ||
     saveTokens < 0 ||
-    reuseTokens % 128 !== 0 ||
-    saveTokens % 128 !== 0 ||
+    reuseTokens % 64 !== 0 ||
+    saveTokens % 64 !== 0 ||
     reuseTokens > context ||
     saveTokens > context ||
     reuseTokens > saveTokens
   ) {
     throw new Error(
-      'Metal cache checkpoints must be ordered multiples of 128 within AIAH_CONTEXT',
+      'Metal cache checkpoints must be ordered multiples of 64 within AIAH_CONTEXT',
     )
   }
   if ((reuseTokens || saveTokens) && highRamPath === undefined) {
