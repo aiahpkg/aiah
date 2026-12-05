@@ -444,11 +444,15 @@ common_json handle(const common_json &request, const llama_model *model,
       if (key != "op" && key != "logits_path" && key != "temperature" &&
           key != "top_p" && key != "top_k" && key != "seed" &&
           key != "presence_penalty" && key != "frequency_penalty" &&
-          key != "reasoning_budget") {
+          key != "reasoning_budget" && key != "draft_hints") {
         if (key == "prompt_tokens")
           continue;
         throw std::runtime_error("unsupported sampler option: " + key);
       }
+    }
+    if (request.contains("draft_hints") &&
+        !request.at("draft_hints").is_array()) {
+      throw std::runtime_error("draft_hints must be an array");
     }
     if ((presence_penalty != 0.0f || frequency_penalty != 0.0f) &&
         (!request.contains("prompt_tokens") ||

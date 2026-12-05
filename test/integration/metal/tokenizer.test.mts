@@ -310,6 +310,13 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           },
         },
       })
+      const hintRes = await request({
+        op: 'tokenize',
+        content: '{"ok":false}',
+        add_special: false,
+        parse_special: true,
+      })
+      const hintTokens = hintRes['tokens'] as number[]
       expect(
         await request({
           op: 'init-sampler',
@@ -317,6 +324,7 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           temperature: 0,
           top_k: 1,
           seed: 7,
+          draft_hints: [hintTokens],
         }),
       ).toEqual({ ready: true })
       expect(typeof (await request({ op: 'sample' }))['token']).toBe('number')

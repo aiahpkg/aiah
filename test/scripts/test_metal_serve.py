@@ -2292,6 +2292,69 @@ class MetalAdapterTests(unittest.TestCase):
         self.assertTrue(any('"no finding"' in f for f in frags))
         self.assertTrue(any("<function=lookup_receipt>" in f and "<parameter=id>" in f for f in frags))
 
+        init_payloads = []
+
+        def fake_tokenizer(op, payload):
+            if op == "tokenize":
+                return {"tokens": [10, 20, 30, 40]}
+            if op == "init-sampler":
+                init_payloads.append(payload)
+                return {"ready": True}
+            if op == "sample":
+                return {"token": 248046}
+            raise AssertionError(f"unexpected op {op}")
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            sampler_path = tf.name
+            tf.truncate(metal.SAMPLER_BYTES)
+        try:
+            adapter = metal.MetalAdapter("/tmp/guest", fake_tokenizer)
+            adapter._can_use_warm_guest = lambda: True
+
+            class FakeWarmProc:
+                def __init__(self):
+                    self.stdin = io.StringIO()
+                    self.stdout = io.StringIO("sample\ntoken 248046\nrequest-done\n")
+                    self.pid = 99999
+
+                def poll(self):
+                    return None
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def fake_ensure_warm():
+                # Simulate cold warm-guest startup calling _close_warm_guest() before launching.
+                adapter._close_warm_guest()
+                adapter._warm_sampler_path = sampler_path
+                adapter._warm_sampler_fd = os.open(sampler_path, os.O_RDWR)
+                adapter._warm_vcpus = 4
+                adapter._warm_isa = "avx512-vnni"
+                adapter._warm_proc = FakeWarmProc()
+                return adapter._warm_proc
+
+            adapter._ensure_warm_guest = fake_ensure_warm
+            adapter._prepare_draft_hints(fmt, tools, "required")
+            out = adapter.generate(
+                [1, 2, 3],
+                4,
+                sampler={"temperature": 0, "top_p": 1, "top_k": 1, "presence_penalty": 0, "frequency_penalty": 0},
+            )
+            self.assertEqual(out, [248046])
+            self.assertEqual(len(init_payloads), 1)
+            self.assertIn("draft_hints", init_payloads[0])
+            self.assertGreater(len(init_payloads[0]["draft_hints"]), 0)
+            with open(sampler_path, "rb") as sf:
+                sf.seek(metal.SAMPLER_HINT_COUNT_BYTES)
+                hint_count = metal.struct.unpack("<I", sf.read(4))[0]
+            self.assertGreater(hint_count, 0)
+            if adapter._warm_sampler_fd is not None:
+                os.close(adapter._warm_sampler_fd)
+                adapter._warm_sampler_fd = None
+        finally:
+            if os.path.exists(sampler_path):
+                os.unlink(sampler_path)
+
 
 if __name__ == "__main__":
     unittest.main()

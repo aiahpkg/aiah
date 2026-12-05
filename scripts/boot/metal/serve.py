@@ -390,6 +390,7 @@ class MetalAdapter:
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_hint_tokens = []
+        self._pending_hint_key = None
         self._seeded_hint_keys = set()
         self._active_draft_hints = []
         self._hint_sequences_cache = {}
@@ -920,6 +921,7 @@ class MetalAdapter:
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_hint_tokens = []
+        self._pending_hint_key = None
         self._seeded_hint_keys.clear()
         self._active_draft_hints = []
         if proc is not None:
@@ -1269,6 +1271,7 @@ class MetalAdapter:
 
     def _prepare_draft_hints(self, fmt, tools, choice):
         self._pending_hint_tokens = []
+        self._pending_hint_key = None
         self._active_draft_hints = []
         fragments = self._build_draft_hint_fragments(fmt, tools, choice)
         if not fragments:
@@ -1307,7 +1310,7 @@ class MetalAdapter:
                 break
         if hint_tokens:
             self._pending_hint_tokens = hint_tokens
-            self._seeded_hint_keys.add(key)
+            self._pending_hint_key = key
 
     def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
                  reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None):
@@ -1374,6 +1377,12 @@ class MetalAdapter:
                     process.wait()
 
         try:
+            active_hints = self._active_draft_hints
+            self._active_draft_hints = []
+            hint_tokens = self._pending_hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
+            self._pending_hint_tokens = []
+            hint_key = self._pending_hint_key
+            self._pending_hint_key = None
             use_warm = self._can_use_warm_guest()
             if use_warm:
                 token_csv = (",".join(map(str, tokens)) + "\0").encode("ascii")
@@ -1383,24 +1392,20 @@ class MetalAdapter:
                 vcpus = self._warm_vcpus
                 isa = self._warm_isa
                 if sampler is not None:
-                    active_hints = self._active_draft_hints
-                    self._active_draft_hints = []
                     init_payload = {"logits_path": self._warm_sampler_path, **sampler}
                     if active_hints:
                         init_payload["draft_hints"] = active_hints
                     self.tokenizer_request("init-sampler", init_payload)
-                else:
-                    self._active_draft_hints = []
                 if save_ram_slot > 0:
                     self._ram_prefix_slots.pop(save_ram_slot, None)
-                hint_tokens = self._pending_hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
-                self._pending_hint_tokens = []
                 if hint_tokens:
                     _pwrite_all(
                         self._warm_sampler_fd,
                         struct.pack(f"<{len(hint_tokens)}I", *hint_tokens),
                         SAMPLER_HINT_TOKENS_BYTES,
                     )
+                    if hint_key is not None:
+                        self._seeded_hint_keys.add(hint_key)
                 _pwrite_all(
                     self._warm_sampler_fd,
                     struct.pack("<I", len(hint_tokens)),
@@ -1435,14 +1440,10 @@ class MetalAdapter:
                     os.ftruncate(sampler_fd, SAMPLER_BYTES)
                     os.close(sampler_fd)
                     child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
-                    active_hints = self._active_draft_hints
-                    self._active_draft_hints = []
                     init_payload = {"logits_path": sampler_path, **sampler}
                     if active_hints:
                         init_payload["draft_hints"] = active_hints
                     self.tokenizer_request("init-sampler", init_payload)
-                else:
-                    self._active_draft_hints = []
                 launcher = Path(__file__).resolve().with_name("guest.mts")
                 process = subprocess.Popen(
                     [os.environ.get("AIAH_NODE", "node"), str(launcher),
