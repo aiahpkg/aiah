@@ -163,9 +163,8 @@ static unsigned search_ngram_len(const uint32_t *pool, unsigned pool_len,
 }
 
 // Lossless n-gram prompt-lookup drafter: prefers higher-order matches across
-// active history + schema-seeded persistent output pool (4-gram -> 3-gram ->
-// short 2-gram fallback), selecting the longest continuation among up to 4
-// recent matches.
+// active history + schema-seeded persistent output pool (4-gram -> 3-gram),
+// selecting the longest continuation among up to 4 recent matches.
 static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
                                    unsigned max_k, unsigned *draft_out) {
   if (len < 3u || max_k < 2u)
@@ -184,16 +183,8 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
   k = search_ngram_len(hist, len, hist, len, 3u, 2052u, max_k, draft_out);
   if (k >= 2u)
     return k;
-  k = search_ngram_len(persist_hist, p_len, hist, len, 3u, PERSIST_HIST_CAP,
-                       max_k, draft_out);
-  if (k >= 2u)
-    return k;
-  unsigned k2_max = max_k < 4u ? max_k : 4u;
-  k = search_ngram_len(hist, len, hist, len, 2u, 1024u, k2_max, draft_out);
-  if (k >= 2u)
-    return k;
-  return search_ngram_len(persist_hist, p_len, hist, len, 2u, PERSIST_HIST_CAP,
-                          k2_max, draft_out);
+  return search_ngram_len(persist_hist, p_len, hist, len, 3u, PERSIST_HIST_CAP,
+                          max_k, draft_out);
 }
 
 static unsigned verify_spec_sampler(unsigned batch_n,
@@ -615,7 +606,6 @@ void aiah_main(unsigned magic, const unsigned *info) {
           token_hist[hist_len++] = cur_token;
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0;
-        unsigned spec_consec_misses = 0;
         unsigned spec_max_k = 7u;
         while (emitted < count && !model_end_of_generation(cur_token)) {
           if (persistent_mode &&
@@ -665,13 +655,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
-            if (k == 1u) {
-              spec_consec_misses++;
-              spec_cooldown = (spec_consec_misses >= 2u) ? 2u : 0u;
-            } else {
-              spec_consec_misses = 0u;
-              spec_cooldown = 0u;
-            }
+            spec_cooldown = (k == 1u) ? 2u : 0u;
             if (k >= 6u)
               spec_max_k = QWEN_SPEC_ROLLBACK_SLOTS;
             else if (k < 4u)

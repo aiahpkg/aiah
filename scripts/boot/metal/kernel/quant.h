@@ -1134,11 +1134,11 @@ q6k_unpack_row_to_w16_buf(const uint8_t *p, __m512i m4, __m512i m30,
   _mm512_store_si512((void *)(dst_w + 224), w7);
 }
 
-// K-outer (bi-outer) + 64-token L1d-strip + 4x4 pure-vpdpwssd Q6_K GEMM:
-// Unpacks 16 weight rows ONCE per block bi into an 8 KiB L1d buffer W[16][256],
-// then sweeps 64-token activation strips (32 KiB + 8 KiB = 40 KiB < 48 KiB L1d)
-// across all 16 rows in 4-row x 4-token blocks (zero L1d capacity evictions,
-// 2x fewer activation loads, bit-exact bi=0..nb-1 sum order).
+// K-outer (bi-outer) + 16-token SMT-safe L1d-strip + 4x4 pure-vpdpwssd Q6_K GEMM:
+// Unpacks weight rows ONCE per block bi into an 8 KiB L1d buffer W[16][256],
+// then sweeps 16-token activation strips (8 KiB act + 8 KiB weights + 1 KiB out
+// = 17 KiB/thread -> 34 KiB across 2 SMT siblings < 48 KiB L1d) across all rows
+// in 4-row x 4-token blocks (zero SMT L1d evictions, bit-exact bi=0..nb-1 sum).
 __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
                                 unsigned n_rows, unsigned width,
@@ -1167,8 +1167,8 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
                               210u);
       q6k_unpack_row_to_w16_buf(p, m4, m30, c32, wbuf[rr], &dw_arr[rr]);
     }
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 64u) {
-      unsigned b_end = b0 + 64u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += 16u) {
+      unsigned b_end = b0 + 16u;
       if (b_end > batch_n)
         b_end = batch_n;
       for (unsigned rr = 0; rr + 3u < n_rows; rr += 4u) {
@@ -1220,8 +1220,8 @@ dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *bg, size_t rbg,
       q6k_unpack_row_to_w16_buf(pg, m4, m30, c32, wg_buf[rr], &dwg[rr]);
       q6k_unpack_row_to_w16_buf(pu, m4, m30, c32, wu_buf[rr], &dwu[rr]);
     }
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 64u) {
-      unsigned b_end = b0 + 64u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += 16u) {
+      unsigned b_end = b0 + 16u;
       if (b_end > batch_n)
         b_end = batch_n;
       for (unsigned rr = 0; rr + 3u < n_rows; rr += 4u) {
