@@ -19,9 +19,9 @@
 #define SAMPLER_ARGMAX_MAGIC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 8u))
 #define SAMPLER_SPEC_CAP ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 12u))
 #define SAMPLER_SPEC_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 16u))
-#define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
-#define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 40u))
-#define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 56u))
+#define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
+#define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
+#define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 160u))
 #define SAMPLER_ARGMAX_SENTINEL 0x4152474du
 #define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
 

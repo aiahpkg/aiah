@@ -25,7 +25,7 @@ constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
 constexpr size_t kSamplerMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
-constexpr uint32_t kMaxSpecBatch = 5;
+constexpr uint32_t kMaxSpecBatch = 8;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
@@ -566,9 +566,9 @@ common_json handle(const common_json &request, const llama_model *model,
     sampler_state.guest_argmax_magic = sampler_state.sampled_token + 2;
     sampler_state.spec_cap = sampler_state.sampled_token + 3;
     sampler_state.spec_count = sampler_state.sampled_token + 4;
-    sampler_state.spec_argmax = sampler_state.sampled_token + 5;
-    sampler_state.spec_draft = sampler_state.sampled_token + 10;
-    sampler_state.spec_nan_mask = sampler_state.sampled_token + 14;
+    sampler_state.spec_nan_mask = sampler_state.sampled_token + 5;
+    sampler_state.spec_argmax = sampler_state.sampled_token + 32;
+    sampler_state.spec_draft = sampler_state.sampled_token + 40;
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;

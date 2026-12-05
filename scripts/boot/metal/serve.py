@@ -1357,7 +1357,7 @@ class MetalAdapter:
                                             _pwrite_all(
                                                 self._warm_sampler_fd,
                                                 b"\x00\x00\x00\x00",
-                                                SAMPLER_SYNC_BYTES + 20,
+                                                SAMPLER_SYNC_BYTES + 128,
                                             )
                                             _pwrite_all(
                                                 self._warm_sampler_fd,
@@ -1396,7 +1396,7 @@ class MetalAdapter:
                 (terminal_state is GuestRunState.COMPLETED and sample_events != len(generated))
                 or (
                     terminal_state is GuestRunState.STOPPED_BY_CALLBACK
-                    and not (len(generated) <= sample_events <= len(generated) + 4)
+                    and not (len(generated) <= sample_events <= len(generated) + 7)
                 )
             ):
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")

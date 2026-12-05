@@ -135,7 +135,7 @@ static float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 //   [kv_bytes + state_bytes .. +2*state)   : live DeltaNet S + conv1d states
 //   [.. + attn_scores_bytes)               : attention softmax scores scratch
 //   [.. + spec_bytes)                      : speculative verify DeltaNet rollback
-enum { QWEN_SPEC_MAX_BATCH = 5, QWEN_SPEC_ROLLBACK_SLOTS = 4 };
+enum { QWEN_SPEC_MAX_BATCH = 8, QWEN_SPEC_ROLLBACK_SLOTS = 7 };
 static uint16_t *kv_keys[QWEN_FULL_LAYERS];
 static uint16_t *kv_vals[QWEN_FULL_LAYERS];
 static float *dn_state_live;  // [24][32][128][128] = 48 MiB
