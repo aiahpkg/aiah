@@ -961,7 +961,7 @@ common_json handle(const common_json &request, const llama_model *model,
               }
             }
             llama_sampler_free(gclone);
-            if (forced_k >= 2u) {
+            if (forced_k >= 1u) {
               best_k = forced_k;
               for (uint32_t i = 0; i < forced_k; ++i)
                 best_draft[i] = forced_draft[i];

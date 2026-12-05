@@ -779,7 +779,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft_k = 0;
           int from_grammar_draft = 0;
           int from_2gram = 0;
-          int can_spec = remain >= 3u && pos + 3u <= active_context &&
+          int can_spec = remain >= 2u && pos + 2u <= active_context &&
                          (!sampler_enabled ||
                           (!ignore_eos &&
                            __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) ==
@@ -799,7 +799,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             if (draft_k < 2u && sampler_enabled && !last_grammar_miss) {
               unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
                                             __ATOMIC_ACQUIRE);
-              if (gk >= 2u) {
+              if (gk >= 1u) {
                 unsigned g_cap = QWEN_SPEC_ROLLBACK_SLOTS;
                 if (remain - 1u < g_cap)
                   g_cap = remain - 1u;
@@ -818,7 +818,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                __ATOMIC_RELEASE);
             }
           }
-          if (draft_k >= 2u) {
+          if (draft_k >= 2u || (from_grammar_draft && draft_k >= 1u)) {
             unsigned batch_n = 1u + draft_k;
             unsigned verify_toks[QWEN_SPEC_MAX_BATCH];
             verify_toks[0] = cur_token;

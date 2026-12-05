@@ -701,7 +701,8 @@ static inline void add_rms_norm(float *x, const float *delta, float *out,
     out[i] = x[i] * inv * w[i];
 }
 
-static inline void l2_norm_inplace(float *v, unsigned dim, float eps) {
+__attribute__((noinline)) static void l2_norm_inplace(float *v, unsigned dim,
+                                                      float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 16u) {
     l2_norm_inplace_avx512(v, dim, eps);
