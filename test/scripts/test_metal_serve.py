@@ -2205,6 +2205,67 @@ class MetalAdapterTests(unittest.TestCase):
             os.unlink(model_path)
             shutil.rmtree(guest_dir, ignore_errors=True)
 
+    def test_multi_slot_ram_prefix_cache_lru_hits_across_alternating_templates(self):
+        with tempfile.NamedTemporaryFile(delete=False) as model_file:
+            model_file.write(b"fake-gguf-model")
+            model_path = model_file.name
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                )
+            try:
+                toks_a = [100 + i for i in range(300)]
+                toks_b = [2000 + i for i in range(300)]
+                toks_c = [4000 + i for i in range(300)]
+                toks_d = [6000 + i for i in range(300)]
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True):
+                    # Template A -> cold miss, saves slot 0 + RAM slot 1.
+                    self.assertEqual(adapter._prefix_plan(toks_a), (0, 256))
+                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 1))
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Template B -> misses slot 0 (A), saves slot 0 + RAM slot 2.
+                    self.assertEqual(adapter._prefix_plan(toks_b), (0, 256))
+                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Template A again -> slot 0 holds B, but RAM slot 1 hits A at 256!
+                    self.assertEqual(adapter._prefix_plan(toks_a[:256] + [999, 998]), (256, 256))
+                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (1, 0))
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Template C -> saves into empty RAM slot 3.
+                    self.assertEqual(adapter._prefix_plan(toks_c), (0, 256))
+                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 3))
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Template D -> evicts LRU RAM slot 2 (B was oldest; A was touched more recently!).
+                    self.assertEqual(adapter._prefix_plan(toks_d), (0, 256))
+                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # A (slot 1) and C (slot 3) still hit!
+                    self.assertEqual(adapter._prefix_plan(toks_a[:256] + [777]), (256, 256))
+                    self.assertEqual(adapter._pending_reuse_slot, 1)
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -687,7 +687,7 @@ dot_q6_k_avx512_vnni_bx(const uint8_t *p, const BlockQ8K *bx_arr,
   return total;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                            const uint8_t *p2, const uint8_t *p3, unsigned width,
                            float *o0, float *o1, float *o2, float *o3) {
@@ -736,8 +736,7 @@ dot_q6_k_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 #undef Q6K_VNNI_ROW_X4
 
     __m128i sums4 = hsum4x4_epi32(x0, x1, x2, x3);
-    totals = _mm_add_ps(
-        totals, _mm_mul_ps(_mm_mul_ps(dw4, bxd4), _mm_cvtepi32_ps(sums4)));
+    totals = _mm_fmadd_ps(_mm_mul_ps(dw4, bxd4), _mm_cvtepi32_ps(sums4), totals);
 
     p0 += 210;
     p1 += 210;
@@ -755,8 +754,9 @@ dot_q6_k_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 #if AIAH_ENABLE_BATCH_PREFILL
 // Unpacks a 256-weight Q6_K super-block into 8 x __m512i pre-scaled signed
 // int16 weights w16 = (u6 - 32) * sc in [-4096, +4096] (zero overflow in int16,
-// zero saturation in vpdpwssd). Eliminates vpackssdw, vpmaddwd, vpermw, and
-// bsums subtraction from the inner prefill token loop completely.
+// zero saturation in vpdpwssd). Loads all 16 int8 scales once via vpmovsxbw
+// and broadcasts scale pairs via vpermw (eliminating 16 scalar movsbl + 16
+// vpbroadcastw + 8 vinserti64x4 per block).
 __attribute__((always_inline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
 q6k_vnni_unpack_w16(const uint8_t *p, __m512i m4, __m512i m30, __m512i c32,
@@ -765,20 +765,29 @@ q6k_vnni_unpack_w16(const uint8_t *p, __m512i m4, __m512i m30, __m512i c32,
   __m512i u12_0, u34_0, u12_1, u34_1;
   q6k_vnni_unpack_half(p + 0, p + 128, m4, m30, &u12_0, &u34_0);
   q6k_vnni_unpack_half(p + 64, p + 160, m4, m30, &u12_1, &u34_1);
-  const int8_t *sc = (const int8_t *)(p + 192);
-#define Q6K_SCALE_PAIR(u256, s_lo, s_hi)                                       \
-  _mm512_mullo_epi16(                                                          \
-      _mm512_sub_epi16(_mm512_cvtepu8_epi16(u256), c32),                       \
-      _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(s_lo)),      \
-                         _mm256_set1_epi16(s_hi), 1))
-  *w0 = Q6K_SCALE_PAIR(_mm512_castsi512_si256(u12_0), sc[0], sc[1]);
-  *w1 = Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u12_0, 1), sc[2], sc[3]);
-  *w2 = Q6K_SCALE_PAIR(_mm512_castsi512_si256(u34_0), sc[4], sc[5]);
-  *w3 = Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u34_0, 1), sc[6], sc[7]);
-  *w4 = Q6K_SCALE_PAIR(_mm512_castsi512_si256(u12_1), sc[8], sc[9]);
-  *w5 = Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u12_1, 1), sc[10], sc[11]);
-  *w6 = Q6K_SCALE_PAIR(_mm512_castsi512_si256(u34_1), sc[12], sc[13]);
-  *w7 = Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u34_1, 1), sc[14], sc[15]);
+  __m512i s16z = _mm512_castsi256_si512(
+      _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(p + 192))));
+  __m512i idx = _mm512_inserti64x4(_mm512_setzero_si512(),
+                                   _mm256_set1_epi16(1), 1);
+  const __m512i c2 = _mm512_set1_epi16(2);
+#define Q6K_SCALE_PAIR(u256, out_w)                                            \
+  do {                                                                         \
+    *(out_w) = _mm512_mullo_epi16(                                             \
+        _mm512_sub_epi16(_mm512_cvtepu8_epi16(u256), c32),                     \
+        _mm512_permutexvar_epi16(idx, s16z));                                  \
+    idx = _mm512_add_epi16(idx, c2);                                           \
+  } while (0)
+  Q6K_SCALE_PAIR(_mm512_castsi512_si256(u12_0), w0);
+  Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u12_0, 1), w1);
+  Q6K_SCALE_PAIR(_mm512_castsi512_si256(u34_0), w2);
+  Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u34_0, 1), w3);
+  Q6K_SCALE_PAIR(_mm512_castsi512_si256(u12_1), w4);
+  Q6K_SCALE_PAIR(_mm512_extracti64x4_epi64(u12_1, 1), w5);
+  Q6K_SCALE_PAIR(_mm512_castsi512_si256(u34_1), w6);
+  *w7 = _mm512_mullo_epi16(
+      _mm512_sub_epi16(_mm512_cvtepu8_epi16(_mm512_extracti64x4_epi64(u34_1, 1)),
+                       c32),
+      _mm512_permutexvar_epi16(idx, s16z));
 #undef Q6K_SCALE_PAIR
 }
 
@@ -790,8 +799,24 @@ fold512_to_128_epi32(__m512i a) {
                        _mm256_extracti128_si256(y, 1));
 }
 
+// 512-bit pre-extract 4-accumulator horizontal reduction: transposes & sums all
+// four 128-bit lanes in parallel before a single fold512_to_128_epi32 (13 insns
+// / 8 Port-5 uops instead of 25 insns / 14 Port-5 uops).
+__attribute__((always_inline, target("avx512f,avx512vl"))) static inline __m128i
+hsum4x16_512_epi32(__m512i a0, __m512i a1, __m512i a2, __m512i a3) {
+  __m512i t0 = _mm512_unpacklo_epi32(a0, a1);
+  __m512i t1 = _mm512_unpackhi_epi32(a0, a1);
+  __m512i t2 = _mm512_unpacklo_epi32(a2, a3);
+  __m512i t3 = _mm512_unpackhi_epi32(a2, a3);
+  __m512i s01 = _mm512_add_epi32(t0, t1);
+  __m512i s23 = _mm512_add_epi32(t2, t3);
+  __m512i lo = _mm512_unpacklo_epi64(s01, s23);
+  __m512i hi = _mm512_unpackhi_epi64(s01, s23);
+  return fold512_to_128_epi32(_mm512_add_epi32(lo, hi));
+}
+
 // Single-row pure-vpdpwssd Q6_K batch kernel (used for odd-row tails).
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
                            float *out_vals) {
   unsigned nb = width / 256u;
@@ -837,12 +862,10 @@ dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
       STEP_1ROW(w6, 192);
       STEP_1ROW(w7, 224);
 #undef STEP_1ROW
-      __m128i sums4 = hsum4x4_epi32(
-          fold512_to_128_epi32(a0), fold512_to_128_epi32(a1),
-          fold512_to_128_epi32(a2), fold512_to_128_epi32(a3));
+      __m128i sums4 = hsum4x16_512_epi32(a0, a1, a2, a3);
       __m128 d4 = _mm_mul_ps(dw4, _mm_load_ps(d_row + b));
       __m128 t4 = _mm_loadu_ps(out_vals + b);
-      t4 = _mm_add_ps(t4, _mm_mul_ps(d4, _mm_cvtepi32_ps(sums4)));
+      t4 = _mm_fmadd_ps(d4, _mm_cvtepi32_ps(sums4), t4);
       _mm_storeu_ps(out_vals + b, t4);
     }
     for (; b < batch_n; b++) {
@@ -867,7 +890,7 @@ dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
 // 16 pre-scaled int16 weight ZMMs + 8 int32 accumulator ZMMs + 1 x ZMM = 25/32
 // ZMMs -> zero inner-loop spills, zero vpackssdw/vpmaddwd/vpermw/bsums/vphaddd.
 // Achieves 64 vpdpwssd (2048 MACs) per 32 L1d loads with 8 independent chains.
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                                  unsigned width, unsigned batch_n,
                                  float *out0, float *out1) {
@@ -938,19 +961,13 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
       STEP_2ROWS(6, 192);
       STEP_2ROWS(7, 224);
 #undef STEP_2ROWS
-      __m128i s0 = hsum4x4_epi32(
-          fold512_to_128_epi32(a00), fold512_to_128_epi32(a01),
-          fold512_to_128_epi32(a02), fold512_to_128_epi32(a03));
-      __m128i s1 = hsum4x4_epi32(
-          fold512_to_128_epi32(a10), fold512_to_128_epi32(a11),
-          fold512_to_128_epi32(a12), fold512_to_128_epi32(a13));
+      __m128i s0 = hsum4x16_512_epi32(a00, a01, a02, a03);
+      __m128i s1 = hsum4x16_512_epi32(a10, a11, a12, a13);
       __m128 bxd4 = _mm_load_ps(d_row + b);
       __m128 t0 = _mm_loadu_ps(out0 + b);
       __m128 t1 = _mm_loadu_ps(out1 + b);
-      t0 = _mm_add_ps(t0,
-                      _mm_mul_ps(_mm_mul_ps(dw0_4, bxd4), _mm_cvtepi32_ps(s0)));
-      t1 = _mm_add_ps(t1,
-                      _mm_mul_ps(_mm_mul_ps(dw1_4, bxd4), _mm_cvtepi32_ps(s1)));
+      t0 = _mm_fmadd_ps(_mm_mul_ps(dw0_4, bxd4), _mm_cvtepi32_ps(s0), t0);
+      t1 = _mm_fmadd_ps(_mm_mul_ps(dw1_4, bxd4), _mm_cvtepi32_ps(s1), t1);
       _mm_storeu_ps(out0 + b, t0);
       _mm_storeu_ps(out1 + b, t1);
     }
@@ -986,11 +1003,11 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 
 // K-outer (bi-outer) row-tiled pure-vpdpwssd Q6_K GEMM:
 // Processes one 256-weight block bi across all n_rows (up to 16) weight rows
-// before advancing to bi+1, keeping the 32 KiB act_q8_k_batch_qs16[bi] slice
-// resident in L1d/L2 and cutting L2/L3 activation traffic by 8x on wide rows
-// (e.g. ffn_down width=9216) while preserving bit-exact bi=0..nb-1 sum order.
+// before advancing to bi+1, keeping the act_q8_k_batch_qs16[bi] slice resident
+// in L1d/L2 and cutting L2/L3 activation traffic by 8x on wide rows (e.g.
+// ffn_down width=9216) while preserving exact bi=0..nb-1 sum order.
 __attribute__((always_inline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static inline void
 q6k_vpdpwssd_2rows_block(const uint8_t *p0, const uint8_t *p1, __m512i m4,
                          __m512i m30, __m512i c32,
                          const int16_t (*x_row)[256], const float *d_row,
@@ -1049,19 +1066,13 @@ q6k_vpdpwssd_2rows_block(const uint8_t *p0, const uint8_t *p1, __m512i m4,
     STEP_TILE(6, 192);
     STEP_TILE(7, 224);
 #undef STEP_TILE
-    __m128i s0 = hsum4x4_epi32(
-        fold512_to_128_epi32(a00), fold512_to_128_epi32(a01),
-        fold512_to_128_epi32(a02), fold512_to_128_epi32(a03));
-    __m128i s1 = hsum4x4_epi32(
-        fold512_to_128_epi32(a10), fold512_to_128_epi32(a11),
-        fold512_to_128_epi32(a12), fold512_to_128_epi32(a13));
+    __m128i s0 = hsum4x16_512_epi32(a00, a01, a02, a03);
+    __m128i s1 = hsum4x16_512_epi32(a10, a11, a12, a13);
     __m128 bxd4 = _mm_load_ps(d_row + b);
     __m128 t0 = _mm_load_ps(out0 + b);
     __m128 t1 = _mm_load_ps(out1 + b);
-    t0 = _mm_add_ps(t0,
-                    _mm_mul_ps(_mm_mul_ps(dw0_4, bxd4), _mm_cvtepi32_ps(s0)));
-    t1 = _mm_add_ps(t1,
-                    _mm_mul_ps(_mm_mul_ps(dw1_4, bxd4), _mm_cvtepi32_ps(s1)));
+    t0 = _mm_fmadd_ps(_mm_mul_ps(dw0_4, bxd4), _mm_cvtepi32_ps(s0), t0);
+    t1 = _mm_fmadd_ps(_mm_mul_ps(dw1_4, bxd4), _mm_cvtepi32_ps(s1), t1);
     _mm_store_ps(out0 + b, t0);
     _mm_store_ps(out1 + b, t1);
   }
@@ -1092,7 +1103,7 @@ q6k_vpdpwssd_2rows_block(const uint8_t *p0, const uint8_t *p1, __m512i m4,
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
                                 unsigned n_rows, unsigned width,
                                 unsigned batch_n,
@@ -1125,7 +1136,7 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *bg, size_t rbg,
                                        const uint8_t *bu, size_t rbu,
                                        unsigned n_rows, unsigned width,
@@ -2070,7 +2081,7 @@ dot_q8_0_2rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1, unsigned width,
   *out1 = t1;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q8_0_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                            const uint8_t *p2, const uint8_t *p3, unsigned width,
                            float *o0, float *o1, float *o2, float *o3) {
@@ -2108,10 +2119,8 @@ dot_q8_0_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
     __m128i s1_4 = hsum4x4_epi32(r0_1, r1_1, r2_1, r3_1);
     __m128 dw0_4 = f16x4_to_ps_f16c(a0, a1, a2, a3);
     __m128 dw1_4 = f16x4_to_ps_f16c(b0, b1, b2, b3);
-    totals = _mm_add_ps(
-        totals, _mm_mul_ps(_mm_mul_ps(dw0_4, sx0), _mm_cvtepi32_ps(s0_4)));
-    totals = _mm_add_ps(
-        totals, _mm_mul_ps(_mm_mul_ps(dw1_4, sx1), _mm_cvtepi32_ps(s1_4)));
+    totals = _mm_fmadd_ps(_mm_mul_ps(dw0_4, sx0), _mm_cvtepi32_ps(s0_4), totals);
+    totals = _mm_fmadd_ps(_mm_mul_ps(dw1_4, sx1), _mm_cvtepi32_ps(s1_4), totals);
 
     p0 += 68;
     p1 += 68;
@@ -2134,10 +2143,10 @@ dot_q8_0_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 }
 
 #if AIAH_ENABLE_BATCH_PREFILL
-// Block-outer 2-row x 64-token transposed VNNI Q8_0 GEMM: unpacks each
-// 64-weight pair ONCE across all batch_n <= 64 tokens (16x fewer weight loads
-// and unpacks vs 4-token inner loop), reading 4 KiB L1d-resident act_q8_0_t_qs.
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+// Block-outer 2-row x 128-token transposed VNNI Q8_0 GEMM: unpacks each
+// 64-weight pair ONCE across all batch_n <= 128 tokens, reading L1d/L2-resident
+// act_q8_0_t_qs.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
 dot_q8_0_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                                  unsigned width, unsigned batch_n,
                                  float *out0, float *out1) {
@@ -2189,17 +2198,13 @@ dot_q8_0_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
       __m128 sx0 = _mm_load_ps(s0_row + b);
       __m128 sx1 = _mm_load_ps(s1_row + b);
       __m128 t0 = _mm_loadu_ps(out0 + b);
-      t0 = _mm_add_ps(t0, _mm_mul_ps(_mm_mul_ps(dw0_0, sx0),
-                                     _mm_cvtepi32_ps(sum00)));
-      t0 = _mm_add_ps(t0, _mm_mul_ps(_mm_mul_ps(dw0_1, sx1),
-                                     _mm_cvtepi32_ps(sum01)));
+      t0 = _mm_fmadd_ps(_mm_mul_ps(dw0_0, sx0), _mm_cvtepi32_ps(sum00), t0);
+      t0 = _mm_fmadd_ps(_mm_mul_ps(dw0_1, sx1), _mm_cvtepi32_ps(sum01), t0);
       _mm_storeu_ps(out0 + b, t0);
 
       __m128 t1 = _mm_loadu_ps(out1 + b);
-      t1 = _mm_add_ps(t1, _mm_mul_ps(_mm_mul_ps(dw1_0, sx0),
-                                     _mm_cvtepi32_ps(sum10)));
-      t1 = _mm_add_ps(t1, _mm_mul_ps(_mm_mul_ps(dw1_1, sx1),
-                                     _mm_cvtepi32_ps(sum11)));
+      t1 = _mm_fmadd_ps(_mm_mul_ps(dw1_0, sx0), _mm_cvtepi32_ps(sum10), t1);
+      t1 = _mm_fmadd_ps(_mm_mul_ps(dw1_1, sx1), _mm_cvtepi32_ps(sum11), t1);
       _mm_storeu_ps(out1 + b, t1);
     }
     float dwa[4];
@@ -2471,7 +2476,46 @@ static float matvec_row_dot(Tensor t, unsigned row) {
   return 0.0f;
 }
 
-static void matvec_worker(void) {
+// Hybrid 80% static + 20% dynamic work-stealing range partitioner:
+// Gives each vCPU a contiguous static weight stream (~80% of rows, zero atomic
+// contention, optimal HW L2/L3 stream prefetcher linearity) while reserving the
+// final ~20% for fine-grained stealing so KVM host preemption cannot stall a
+// barrier.
+static inline int smp_next_range(unsigned tid, unsigned total, unsigned align,
+                                 unsigned chunk, int *did_static,
+                                 unsigned *out_start, unsigned *out_end) {
+  unsigned nw = ap_workers + 1u;
+  if (nw == 1u) {
+    if (*did_static)
+      return 0;
+    *did_static = 1;
+    *out_start = 0u;
+    *out_end = total;
+    return total > 0u;
+  }
+  unsigned static_per = ((total * 4u) / (5u * nw)) & ~(align - 1u);
+  if (!*did_static) {
+    *did_static = 1;
+    if (static_per > 0u) {
+      *out_start = tid * static_per;
+      *out_end = *out_start + static_per;
+      return 1;
+    }
+  }
+  unsigned dyn_base = nw * static_per;
+  unsigned off = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
+  unsigned start = dyn_base + off;
+  if (start >= total)
+    return 0;
+  unsigned end = start + chunk;
+  if (end > total)
+    end = total;
+  *out_start = start;
+  *out_end = end;
+  return 1;
+}
+
+static void matvec_worker(unsigned tid) {
   Tensor t = mv_tensor;
   float *out = mv_output;
   int track = mv_track_argmax;
@@ -2484,13 +2528,9 @@ static void matvec_worker(void) {
   float local_best_val = -1e30f;
   int local_found = 0;
   int local_nan = 0;
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= rows)
-      break;
-    unsigned end = start + chunk;
-    if (end > rows)
-      end = rows;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 4u, chunk, &did_static, &start, &end)) {
     unsigned r = start;
 #if AIAH_ENABLE_Q6_K
     if (t.type == GGML_TYPE_Q6_K) {
@@ -2601,7 +2641,7 @@ static void prepare_input_for_type(uint32_t type, const float *in,
 static void matvec_prepared(Tensor t, float *out) {
   mv_tensor = t;
   mv_output = out;
-  run_parallel(matvec_worker);
+  run_parallel_tid(matvec_worker);
 }
 
 static void matvec(Tensor t, const float *in, float *out) {
@@ -2619,7 +2659,7 @@ static void matvec_lm_head(Tensor t, const float *in, float *out) {
   model_argmax_has_nan = 0;
   mv_argmax_lock = 0;
   mv_track_argmax = 1;
-  run_parallel(matvec_worker);
+  run_parallel_tid(matvec_worker);
   mv_track_argmax = 0;
 }
 
@@ -2627,7 +2667,7 @@ static void matvec_lm_head(Tensor t, const float *in, float *out) {
 static int mv_swiglu_prep_q8k;
 
 #ifndef AIAH_HOST_TEST
-__attribute__((target("avx512f"))) static void
+__attribute__((target("avx512f,fma"))) static void
 silu_mul_avx512(float *dst, const float *g, const float *u, unsigned n) {
   unsigned i = 0;
   for (; i + 16u <= n; i += 16u) {
@@ -2640,7 +2680,7 @@ silu_mul_avx512(float *dst, const float *g, const float *u, unsigned n) {
 }
 #endif
 
-static void matvec_swiglu_worker(void) {
+static void matvec_swiglu_worker(unsigned tid) {
   Tensor tg = mv_tensor;
   Tensor tu = mv_tensor2;
   float *out = mv_output;
@@ -2653,59 +2693,61 @@ static void matvec_swiglu_worker(void) {
   const unsigned chunk = 256u;
   float gbuf[256] __attribute__((aligned(64)));
   float ubuf[256] __attribute__((aligned(64)));
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= rows)
-      break;
-    unsigned end = start + chunk;
-    if (end > rows)
-      end = rows;
-    unsigned n = end - start;
-    unsigned r = 0;
-    for (; r + 3u < n; r += 4u) {
-      const uint8_t *pg = bg + (size_t)(start + r) * rbg;
+  int did_static = 0;
+  unsigned range_start, range_end;
+  while (smp_next_range(tid, rows, 256u, chunk, &did_static, &range_start,
+                        &range_end)) {
+    for (unsigned start = range_start; start < range_end; start += chunk) {
+      unsigned end = start + chunk;
+      if (end > range_end)
+        end = range_end;
+      unsigned n = end - start;
+      unsigned r = 0;
+      for (; r + 3u < n; r += 4u) {
+        const uint8_t *pg = bg + (size_t)(start + r) * rbg;
 #if AIAH_ENABLE_Q4_K
-      if (tg.type == GGML_TYPE_Q4_K) {
-        dot_q4_k_4rows(pg, pg + rbg, pg + rbg * 2u, pg + rbg * 3u, tg.width,
-                       &gbuf[r], &gbuf[r + 1u], &gbuf[r + 2u], &gbuf[r + 3u]);
-      } else
+        if (tg.type == GGML_TYPE_Q4_K) {
+          dot_q4_k_4rows(pg, pg + rbg, pg + rbg * 2u, pg + rbg * 3u, tg.width,
+                         &gbuf[r], &gbuf[r + 1u], &gbuf[r + 2u], &gbuf[r + 3u]);
+        } else
 #endif
-      {
-        dot_q6_k_4rows(pg, pg + rbg, pg + rbg * 2u, pg + rbg * 3u, tg.width,
-                       &gbuf[r], &gbuf[r + 1u], &gbuf[r + 2u], &gbuf[r + 3u]);
+        {
+          dot_q6_k_4rows(pg, pg + rbg, pg + rbg * 2u, pg + rbg * 3u, tg.width,
+                         &gbuf[r], &gbuf[r + 1u], &gbuf[r + 2u], &gbuf[r + 3u]);
+        }
       }
-    }
-    for (; r < n; r++)
-      gbuf[r] = matvec_row_dot(tg, start + r);
+      for (; r < n; r++)
+        gbuf[r] = matvec_row_dot(tg, start + r);
 
-    r = 0;
-    for (; r + 3u < n; r += 4u) {
-      const uint8_t *pu = bu + (size_t)(start + r) * rbu;
+      r = 0;
+      for (; r + 3u < n; r += 4u) {
+        const uint8_t *pu = bu + (size_t)(start + r) * rbu;
 #if AIAH_ENABLE_Q4_K
-      if (tu.type == GGML_TYPE_Q4_K) {
-        dot_q4_k_4rows(pu, pu + rbu, pu + rbu * 2u, pu + rbu * 3u, tu.width,
-                       &ubuf[r], &ubuf[r + 1u], &ubuf[r + 2u], &ubuf[r + 3u]);
-      } else
+        if (tu.type == GGML_TYPE_Q4_K) {
+          dot_q4_k_4rows(pu, pu + rbu, pu + rbu * 2u, pu + rbu * 3u, tu.width,
+                         &ubuf[r], &ubuf[r + 1u], &ubuf[r + 2u], &ubuf[r + 3u]);
+        } else
 #endif
-      {
-        dot_q6_k_4rows(pu, pu + rbu, pu + rbu * 2u, pu + rbu * 3u, tu.width,
-                       &ubuf[r], &ubuf[r + 1u], &ubuf[r + 2u], &ubuf[r + 3u]);
+        {
+          dot_q6_k_4rows(pu, pu + rbu, pu + rbu * 2u, pu + rbu * 3u, tu.width,
+                         &ubuf[r], &ubuf[r + 1u], &ubuf[r + 2u], &ubuf[r + 3u]);
+        }
       }
-    }
-    for (; r < n; r++)
-      ubuf[r] = matvec_row_dot(tu, start + r);
+      for (; r < n; r++)
+        ubuf[r] = matvec_row_dot(tu, start + r);
 
 #ifndef AIAH_HOST_TEST
-    if (use_avx512_vnni) {
-      silu_mul_avx512(out + start, gbuf, ubuf, n);
-    } else
+      if (use_avx512_vnni) {
+        silu_mul_avx512(out + start, gbuf, ubuf, n);
+      } else
 #endif
-    {
-      for (unsigned i = 0; i < n; i++)
-        out[start + i] = silu_f(gbuf[i]) * ubuf[i];
-    }
-    if (prep_q8k && n == 256u) {
-      prepare_q8_k_block(out + start, &act_q8_k_alt[start >> 8]);
+      {
+        for (unsigned i = 0; i < n; i++)
+          out[start + i] = silu_f(gbuf[i]) * ubuf[i];
+      }
+      if (prep_q8k && n == 256u) {
+        prepare_q8_k_block(out + start, &act_q8_k_alt[start >> 8]);
+      }
     }
   }
 }
@@ -2716,7 +2758,7 @@ static void matvec_swiglu_prepared(Tensor gate_t, Tensor up_t, float *out,
   mv_tensor2 = up_t;
   mv_output = out;
   mv_swiglu_prep_q8k = prep_q8k && ((gate_t.rows & 255u) == 0u);
-  run_parallel(matvec_swiglu_worker);
+  run_parallel_tid(matvec_swiglu_worker);
   if (mv_swiglu_prep_q8k) {
     BlockQ8K *tmp = act_q8_k;
     act_q8_k = act_q8_k_alt;
@@ -2774,17 +2816,13 @@ static float *mv_multi_out[4];
 static unsigned mv_multi_count;
 static unsigned mv_multi_offsets[5];
 
-static void matvec_multi_worker(void) {
+static void matvec_multi_worker(unsigned tid) {
   unsigned n = mv_multi_count;
   unsigned total = mv_multi_offsets[n];
   const unsigned chunk = 32u;
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= total)
-      break;
-    unsigned end = start + chunk;
-    if (end > total)
-      end = total;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, total, 4u, chunk, &did_static, &start, &end)) {
     unsigned idx = start;
     while (idx < end) {
       unsigned ti = 0;
@@ -2862,7 +2900,7 @@ static void matvec_multi_prepared(unsigned count, const Tensor *ts,
     off += ts[i].rows;
   }
   mv_multi_offsets[count] = off;
-  run_parallel(matvec_multi_worker);
+  run_parallel_tid(matvec_multi_worker);
 }
 
 #if AIAH_ENABLE_BATCH_PREFILL
@@ -2870,7 +2908,7 @@ static unsigned mv_batch_n;
 static unsigned mv_batch_stride;
 static unsigned mv_multi_strides[4];
 
-static void matvec_batch_worker(void) {
+static void matvec_batch_worker(unsigned tid) {
   Tensor t = mv_tensor;
   float *out = mv_output;
   unsigned batch_n = mv_batch_n;
@@ -2881,13 +2919,9 @@ static void matvec_batch_worker(void) {
   unsigned chunk = rows > 4096u ? 64u : (rows <= 64u ? 8u : 32u);
   float vals0[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
   float vals1[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= rows)
-      break;
-    unsigned end = start + chunk;
-    if (end > rows)
-      end = rows;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 16u, chunk, &did_static, &start, &end)) {
     unsigned r = start;
 #if AIAH_ENABLE_Q6_K
     if (t.type == GGML_TYPE_Q6_K) {
@@ -2978,23 +3012,19 @@ static void matvec_batch_prepared(Tensor t, float *out_base,
   mv_output = out_base;
   mv_batch_n = batch_n;
   mv_batch_stride = out_stride;
-  run_parallel(matvec_batch_worker);
+  run_parallel_tid(matvec_batch_worker);
 }
 
-static void matvec_batch_multi_worker(void) {
+static void matvec_batch_multi_worker(unsigned tid) {
   unsigned n = mv_multi_count;
   unsigned total = mv_multi_offsets[n];
   unsigned batch_n = mv_batch_n;
   const unsigned chunk = 32u;
   float vals0[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
   float vals1[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= total)
-      break;
-    unsigned end = start + chunk;
-    if (end > total)
-      end = total;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, total, 16u, chunk, &did_static, &start, &end)) {
     unsigned idx = start;
     while (idx < end) {
       unsigned ti = 0;
@@ -3111,7 +3141,7 @@ static void matvec_batch_multi_prepared(unsigned count, const Tensor *ts,
     off += ts[i].rows;
   }
   mv_multi_offsets[count] = off;
-  run_parallel(matvec_batch_multi_worker);
+  run_parallel_tid(matvec_batch_multi_worker);
 }
 
 static void matvec_batch(Tensor t, const float *in_base, unsigned in_stride,
@@ -3135,7 +3165,7 @@ static void matvec_batch(Tensor t, const float *in_base, unsigned in_stride,
 }
 
 #if (AIAH_ENABLE_Q6_K || AIAH_ENABLE_Q4_K) && AIAH_ENABLE_SWIGLU
-static void matvec_batch_swiglu_worker(void) {
+static void matvec_batch_swiglu_worker(unsigned tid) {
   Tensor tg = mv_tensor;
   Tensor tu = mv_tensor2;
   float *out = mv_output;
@@ -3149,13 +3179,9 @@ static void matvec_batch_swiglu_worker(void) {
   const unsigned chunk = 32u;
   float gvals0[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
   float uvals0[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= rows)
-      break;
-    unsigned end = start + chunk;
-    if (end > rows)
-      end = rows;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 8u, chunk, &did_static, &start, &end)) {
     unsigned r = start;
 #if AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
     if (use_avx512_vnni && batch_n >= 8u && tg.type == GGML_TYPE_Q6_K &&
@@ -3220,15 +3246,15 @@ static void matvec_batch_swiglu_prepared(Tensor gate_t, Tensor up_t,
   mv_output = out_base;
   mv_batch_n = batch_n;
   mv_batch_stride = out_stride;
-  run_parallel(matvec_batch_swiglu_worker);
+  run_parallel_tid(matvec_batch_swiglu_worker);
 }
 #endif
 
-// Batched LM head for lossless speculative verification (batch_n <= 8):
+// Batched LM head for lossless speculative verification (batch_n <= 16):
 // streams the 521 MiB token_embd matrix ONCE across all batch_n tokens,
 // computing exact parallel argmax + NaN detection per slot and optionally
 // writing slot 0's full logits into slot0_logits (for grammar/budget fallback).
-enum { QUANT_SPEC_MAX_BATCH = 8 };
+enum { QUANT_SPEC_MAX_BATCH = 16 };
 static unsigned mv_lm_batch_n;
 static int mv_lm_ignore_eos;
 static float *mv_lm_slot0_logits;
@@ -3237,7 +3263,7 @@ static float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
 static int mv_lm_found[QUANT_SPEC_MAX_BATCH];
 static int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
 
-static void matvec_batch_lm_head_worker(void) {
+static void matvec_batch_lm_head_worker(unsigned tid) {
   Tensor t = mv_tensor;
   unsigned batch_n = mv_lm_batch_n;
   int ignore_eos = mv_lm_ignore_eos;
@@ -3258,13 +3284,9 @@ static void matvec_batch_lm_head_worker(void) {
     local_found[b] = 0;
     local_nan[b] = 0;
   }
-  for (;;) {
-    unsigned start = __atomic_fetch_add(&ap_next, chunk, __ATOMIC_RELAXED);
-    if (start >= rows)
-      break;
-    unsigned end = start + chunk;
-    if (end > rows)
-      end = rows;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 2u, chunk, &did_static, &start, &end)) {
     unsigned r = start;
 #define LM_UPDATE_ROW(row_idx, vals)                                           \
   do {                                                                         \
@@ -3353,7 +3375,7 @@ static void matvec_batch_lm_head_prepared(Tensor t, unsigned batch_n,
     mv_lm_found[b] = 0;
     mv_lm_nan[b] = 0;
   }
-  run_parallel(matvec_batch_lm_head_worker);
+  run_parallel_tid(matvec_batch_lm_head_worker);
   for (unsigned b = 0; b < batch_n; b++) {
     argmax_out[b] = mv_lm_best_id[b];
     nan_out[b] = mv_lm_nan[b];

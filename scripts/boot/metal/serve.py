@@ -381,6 +381,11 @@ class MetalAdapter:
         self._warm_sampler_path = None
         self._warm_vcpus = None
         self._warm_isa = None
+        self._ram_prefix_slots = {}
+        self._ram_prefix_clock = 0
+        self._ram_prefix_max_tokens = 1024
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
@@ -438,6 +443,46 @@ class MetalAdapter:
         self.last_prefix_mismatch_at = None
         self._persist_next_commit = True
         self._pending_full_tokens = None
+        self._ram_prefix_slots.clear()
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
+
+    def _best_ram_slot_hit(self, tokens):
+        if not self._ram_prefix_slots or not self.prefix_cache_enabled or self.high_ram_path is None:
+            return 0, 0
+        try:
+            if self._model_identity(self.model_path) != self.prefix_model_identity:
+                return 0, 0
+        except (AttributeError, OSError):
+            return 0, 0
+        best_slot = 0
+        best_cp = 0
+        for slot_id, entry in self._ram_prefix_slots.items():
+            cp = entry.get("checkpoint", 0)
+            if (
+                type(cp) is int
+                and cp > best_cp
+                and len(tokens) > cp
+                and tokens[:cp] == entry.get("tokens")
+            ):
+                best_slot = slot_id
+                best_cp = cp
+        return best_slot, best_cp
+
+    def _choose_ram_save_slot(self, tokens, save, reuse_slot):
+        if not (0 < save <= self._ram_prefix_max_tokens and self._can_use_warm_guest()):
+            return 0
+        prefix = tokens[:save]
+        for slot_id, entry in self._ram_prefix_slots.items():
+            if entry.get("checkpoint") == save and entry.get("tokens") == prefix:
+                self._ram_prefix_clock += 1
+                entry["last_used"] = self._ram_prefix_clock
+                return 0
+        for slot_id in (1, 2, 3):
+            if slot_id not in self._ram_prefix_slots:
+                return slot_id
+        candidates = [s for s in (1, 2, 3) if s != reuse_slot] or [1, 2, 3]
+        return min(candidates, key=lambda s: self._ram_prefix_slots[s].get("last_used", 0))
 
     def _prefix_cache_hits(self, tokens):
         cache = self.prefix_machine.cache
@@ -517,11 +562,19 @@ class MetalAdapter:
         self._pending_full_tokens = list(tokens)
         full_save = max(0, ((len(tokens) - 1) // PREFIX_CHECKPOINT_TOKENS) * PREFIX_CHECKPOINT_TOKENS)
         cache = self.prefix_machine.cache
-        if self._prefix_cache_hits(tokens):
-            reuse = cache["checkpoint"]
+        slot0_cp = cache["checkpoint"] if self._prefix_cache_hits(tokens) else 0
+        ram_slot, ram_cp = self._best_ram_slot_hit(tokens)
+        if ram_cp > slot0_cp:
+            reuse = ram_cp
+            reuse_slot = ram_slot
+            self.last_prefix_mismatch_at = None
+        elif slot0_cp > 0:
+            reuse = slot0_cp
+            reuse_slot = 0
             self.last_prefix_mismatch_at = None
         else:
             reuse = 0
+            reuse_slot = 0
             if cache is not None and type(cache.get("checkpoint")) is int and cache["checkpoint"] > 0:
                 cached_tokens = cache.get("tokens") or []
                 self.last_prefix_mismatch_at = _token_lcp(tokens, cached_tokens)
@@ -535,7 +588,8 @@ class MetalAdapter:
         )
         if reuse > 0:
             if (
-                self.prefix_cache_dir is not None
+                reuse_slot == 0
+                and self.prefix_cache_dir is not None
                 and self._allow_persistent_promotion
                 and self.persistent_last_tokens is not None
                 and self.persistent_checkpoint == reuse
@@ -567,6 +621,8 @@ class MetalAdapter:
             save = full_save
             self._persist_next_commit = True
 
+        self._pending_reuse_slot = reuse_slot
+        self._pending_save_ram_slot = self._choose_ram_save_slot(tokens, save, reuse_slot)
         self.prefix_machine.plan(tokens, save, reuse)
         return reuse, save
 
@@ -806,6 +862,22 @@ class MetalAdapter:
     def _commit_prefix_cache(self):
         self.prefix_machine.commit(self.context, self.prefix_model_identity, PREFIX_CACHE_ABI)
         cache = self.prefix_machine.cache
+        if self._pending_reuse_slot in self._ram_prefix_slots:
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_reuse_slot]["last_used"] = self._ram_prefix_clock
+        if (
+            self._pending_save_ram_slot > 0
+            and cache is not None
+            and 0 < cache["checkpoint"] <= self._ram_prefix_max_tokens
+        ):
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_save_ram_slot] = {
+                "checkpoint": cache["checkpoint"],
+                "tokens": list(cache["tokens"]),
+                "last_used": self._ram_prefix_clock,
+            }
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
         if (
             self.prefix_cache_dir is not None
             and cache is not None
@@ -837,6 +909,9 @@ class MetalAdapter:
         self._warm_proc = None
         self._warm_vcpus = None
         self._warm_isa = None
+        self._ram_prefix_slots.clear()
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -1114,7 +1189,11 @@ class MetalAdapter:
         return content
 
     def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
-                 reuse_checkpoint=0, save_checkpoint=0):
+                 reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None):
+        if reuse_slot is None:
+            reuse_slot = getattr(self, "_pending_reuse_slot", 0)
+        if save_ram_slot is None:
+            save_ram_slot = getattr(self, "_pending_save_ram_slot", 0)
         if len(tokens) + count - 1 > self.context:
             raise AdapterError(f"Request exceeds the {self.context}-token guest context", 400, "context_length_exceeded")
         if not self.lock.acquire(blocking=False):
@@ -1184,17 +1263,21 @@ class MetalAdapter:
                 isa = self._warm_isa
                 if sampler is not None:
                     self.tokenizer_request("init-sampler", {"logits_path": self._warm_sampler_path, **sampler})
+                if save_ram_slot > 0:
+                    self._ram_prefix_slots.pop(save_ram_slot, None)
                 _pwrite_all(self._warm_sampler_fd, token_csv, TOKEN_BASE_BYTES)
                 _pwrite_all(
                     self._warm_sampler_fd,
                     struct.pack(
-                        "<6I",
+                        "<8I",
                         count,
                         0,
                         1 if sampler is not None else 0,
                         reuse_checkpoint,
                         save_checkpoint,
                         0,
+                        reuse_slot,
+                        save_ram_slot,
                     ),
                     PERSISTENT_REQ_BYTES,
                 )
@@ -1396,7 +1479,7 @@ class MetalAdapter:
                 (terminal_state is GuestRunState.COMPLETED and sample_events != len(generated))
                 or (
                     terminal_state is GuestRunState.STOPPED_BY_CALLBACK
-                    and not (len(generated) <= sample_events <= len(generated) + 7)
+                    and not (len(generated) <= sample_events <= len(generated) + 12)
                 )
             ):
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")
@@ -1452,6 +1535,8 @@ class MetalAdapter:
             if spec_events > 0:
                 telemetry["spec_events"] = spec_events
                 telemetry["spec_accepted_drafts"] = spec_accepted_drafts
+            if reuse_slot > 0:
+                telemetry["reuse_slot"] = reuse_slot
             if getattr(self, "last_prefix_mismatch_at", None) is not None:
                 telemetry["prefix_mismatch_at"] = self.last_prefix_mismatch_at
             print(
@@ -1603,6 +1688,7 @@ class MetalAdapter:
                 and self.prefix_cache_enabled
                 and self.high_ram_path is not None
                 and not self._prefix_cache_hits(tokens)
+                and self._best_ram_slot_hit(tokens)[1] == 0
             ):
                 static_checkpoint = self.static_prefix_checkpoint(
                     messages,

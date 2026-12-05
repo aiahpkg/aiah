@@ -10,19 +10,51 @@ _start:
     mov %eax, %esi
     mov %ebx, %ebp
 
-    # 4-level paging with 2 MiB huge pages:
+    # 4-level paging: prefer 1 GiB huge pages (CPUID 0x80000001 EDX[26] pdpe1gb)
+    # so the entire 4 GiB model fits in 4 TLB entries (zero guest page walks);
+    # fall back cleanly to 2 MiB huge pages on CPUs without pdpe1gb.
     #   0..2 GiB (pdpt[0..1]): identity-mapped kernel, sampler, tokens, and cache RAM
     #   3..4 GiB (pdpt[3]):    xAPIC MMIO window at 0xffe00000 -> phys 0xfee00000
     #   4..8 GiB (pdpt[4..7]): identity-mapped read-only model weights (up to 4 GiB)
     movl $(pdpt + 3), pml4
     movl $0, pml4 + 4
 
+    # Reserve the final 2 MiB virtual page of 3..4 GiB for the xAPIC MMIO window.
+    movl $(page_directory3 + 3), pdpt + 24
+    movl $0, pdpt + 28
+    movl $0xfee0009b, page_directory3 + 4088
+    movl $0, page_directory3 + 4092
+
+    # Check extended CPUID for 1 GiB page support (pdpe1gb).
+    movl $0x80000000, %eax
+    cpuid
+    cmpl $0x80000001, %eax
+    jb .Luse_2m_pages
+    movl $0x80000001, %eax
+    cpuid
+    testl $(1 << 26), %edx
+    jz .Luse_2m_pages
+
+    # Map 0..2 GiB and 4..8 GiB with 1 GiB huge pages (PS=1, RW=1, P=1 -> 0x83).
+    movl $0x00000083, pdpt + 0
+    movl $0, pdpt + 4
+    movl $0x40000083, pdpt + 8
+    movl $0, pdpt + 12
+    movl $0x00000083, pdpt + 32
+    movl $1, pdpt + 36
+    movl $0x40000083, pdpt + 40
+    movl $1, pdpt + 44
+    movl $0x80000083, pdpt + 48
+    movl $1, pdpt + 52
+    movl $0xc0000083, pdpt + 56
+    movl $1, pdpt + 60
+    jmp .Lpaging_ready
+
+.Luse_2m_pages:
     movl $(page_directory0 + 3), pdpt + 0
     movl $0, pdpt + 4
     movl $(page_directory1 + 3), pdpt + 8
     movl $0, pdpt + 12
-    movl $(page_directory3 + 3), pdpt + 24
-    movl $0, pdpt + 28
     movl $(page_directory4 + 3), pdpt + 32
     movl $0, pdpt + 36
     movl $(page_directory5 + 3), pdpt + 40
@@ -45,10 +77,6 @@ _start:
     add $0x200000, %ebx
     loop 1b
 
-    # Reserve the final 2 MiB virtual page of 3..4 GiB for the xAPIC MMIO window.
-    movl $0xfee0009b, page_directory3 + 4088
-    movl $0, page_directory3 + 4092
-
     # Identity map 4..8 GiB (2048 x 2 MiB huge pages across pd4..pd7).
     mov $page_directory4, %edi
     xor %ebx, %ebx
@@ -65,6 +93,8 @@ _start:
     inc %edx
 3:
     loop 2b
+
+.Lpaging_ready:
 
     # Enable PAE, OSFXSR, OSXMMEXCPT
     mov %cr4, %eax
@@ -197,6 +227,7 @@ ap_trampoline_lm:
     mov $1, %eax
     lock xadd %eax, ap_trampoline_index - ap_trampoline_start + 0x7000
     inc %eax
+    mov %eax, %edi
     shl $17, %eax
     mov ap_trampoline_stack - ap_trampoline_start + 0x7000, %ebx
     add %eax, %ebx

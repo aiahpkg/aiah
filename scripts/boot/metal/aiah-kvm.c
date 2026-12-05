@@ -167,6 +167,29 @@ static int parse_int(const char *s, int *out) {
   return 0;
 }
 
+// Reserve a 2 MiB-aligned host virtual address so KVM EPT can back guest
+// memory regions with 2 MiB superpages instead of falling back to 4 KiB EPTs.
+static void *mmap_aligned_2m(size_t size, int prot, int flags, int fd, off_t off) {
+  const size_t align = 2ULL * 1024ULL * 1024ULL;
+  void *res = mmap(NULL, size + align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (res != MAP_FAILED) {
+    uintptr_t raw = (uintptr_t)res;
+    uintptr_t aligned = (raw + align - 1u) & ~(align - 1u);
+    void *mapped = mmap((void *)aligned, size, prot, flags | MAP_FIXED, fd, off);
+    if (mapped != MAP_FAILED) {
+      if (aligned > raw)
+        (void)munmap((void *)raw, aligned - raw);
+      uintptr_t tail = aligned + size;
+      uintptr_t raw_end = raw + size + align;
+      if (raw_end > tail)
+        (void)munmap((void *)tail, raw_end - tail);
+      return mapped;
+    }
+    (void)munmap(res, size + align);
+  }
+  return mmap(NULL, size, prot, flags, fd, off);
+}
+
 static int set_memory_region(int vm_fd, uint32_t slot, uint64_t gpa, uint64_t size,
                              void *hva, uint32_t flags) {
   struct kvm_userspace_memory_region region = {
@@ -532,11 +555,11 @@ int main(int argc, char **argv) {
       close(sfd);
       return 1;
     }
-    low_ram = mmap(NULL, (size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
     close(sfd);
   } else {
-    low_ram = mmap(NULL, (size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
   if (low_ram == MAP_FAILED) {
     perror("mmap low_ram");
@@ -562,11 +585,11 @@ int main(int argc, char **argv) {
       close(hfd);
       return 1;
     }
-    cache_ptr = mmap(NULL, (size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+    cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
     close(hfd);
   } else {
-    cache_ptr = mmap(NULL, (size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
   if (cache_ptr == MAP_FAILED) {
     perror("mmap cache RAM");
@@ -584,7 +607,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "aiah-kvm: model fd smaller than --mapped-bytes\n");
     return 1;
   }
-  void *model_ptr = mmap(NULL, (size_t)mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
+  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
   if (model_ptr == MAP_FAILED) {
     perror("mmap model");
     return 1;

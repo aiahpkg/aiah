@@ -258,14 +258,14 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
       specMeta.writeUInt32LE(4, 12) // spec_count (+16)
       specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
       writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
-      const specSlots = Buffer.alloc(60)
+      const specSlots = Buffer.alloc(128)
       specSlots.writeUInt32LE(42, 0) // spec_argmax[0] (+128)
       specSlots.writeUInt32LE(43, 4) // spec_argmax[1] (+132)
       specSlots.writeUInt32LE(44, 8) // spec_argmax[2] (+136)
       specSlots.writeUInt32LE(45, 12) // spec_argmax[3] (+140)
-      specSlots.writeUInt32LE(42, 32) // spec_draft[0] (+160)
-      specSlots.writeUInt32LE(43, 36) // spec_draft[1] (+164)
-      specSlots.writeUInt32LE(99, 40) // spec_draft[2] (+168)
+      specSlots.writeUInt32LE(42, 64) // spec_draft[0] (+192)
+      specSlots.writeUInt32LE(43, 68) // spec_draft[1] (+196)
+      specSlots.writeUInt32LE(99, 72) // spec_draft[2] (+200)
       writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
       expect(await request({ op: 'sample-spec' })).toEqual({
         tokens: [42, 43, 44],
