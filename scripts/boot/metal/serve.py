@@ -28,6 +28,9 @@ VOCAB = 248320
 SAMPLER_BYTES = 64 * 1024 * 1024
 SAMPLER_SYNC_BYTES = 57 * 1024 * 1024
 PERSISTENT_REQ_BYTES = SAMPLER_SYNC_BYTES + 64
+SAMPLER_HINT_COUNT_BYTES = SAMPLER_SYNC_BYTES + 508
+SAMPLER_HINT_TOKENS_BYTES = SAMPLER_SYNC_BYTES + 512
+SAMPLER_HINT_MAX_TOKENS = 512
 TOKEN_BASE_BYTES = 62 * 1024 * 1024
 MODEL_BASE_BYTES = 0x100000000
 LOW_RAM_BYTES = 64 * 1024 * 1024
@@ -38,7 +41,7 @@ PAGE_BYTES = 4096
 CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
 LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
 PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v1"
-PREFIX_CHECKPOINT_TOKENS = 64
+PREFIX_CHECKPOINT_TOKENS = 16
 MODEL_ID = "llama-server"
 
 
@@ -386,6 +389,8 @@ class MetalAdapter:
         self._ram_prefix_max_tokens = 1024
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_hint_tokens = []
+        self._seeded_hint_keys = set()
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
@@ -912,6 +917,8 @@ class MetalAdapter:
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
+        self._pending_hint_tokens = []
+        self._seeded_hint_keys.clear()
         if proc is not None:
             if proc.poll() is None:
                 try:
@@ -1188,6 +1195,110 @@ class MetalAdapter:
             raise AdapterError("Tokenizer helper did not return decoded text", 502, "tokenizer_error")
         return content
 
+    @staticmethod
+    def _schema_sample_value(schema, depth=0):
+        if not isinstance(schema, dict) or depth > 3:
+            return ""
+        if "const" in schema:
+            return schema["const"]
+        if isinstance(schema.get("enum"), list) and schema["enum"]:
+            return schema["enum"][0]
+        kind = schema.get("type")
+        if kind == "object" or "properties" in schema:
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                return {
+                    k: MetalAdapter._schema_sample_value(v, depth + 1)
+                    for k, v in list(props.items())[:12]
+                }
+            return {}
+        if kind == "array":
+            item = schema.get("items")
+            return [MetalAdapter._schema_sample_value(item, depth + 1)] if isinstance(item, dict) else []
+        if kind == "boolean":
+            return False
+        if kind in ("integer", "number"):
+            return 0
+        return ""
+
+    @classmethod
+    def _build_draft_hint_fragments(cls, fmt, tools, choice):
+        fragments = []
+        if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
+            schema = (fmt.get("json_schema") or {}).get("schema")
+            if isinstance(schema, dict):
+                branches = []
+                for key in ("oneOf", "anyOf"):
+                    if isinstance(schema.get(key), list):
+                        branches.extend(b for b in schema[key] if isinstance(b, dict))
+                if not branches:
+                    branches = [schema]
+                for branch in branches[:4]:
+                    sample = cls._schema_sample_value(branch)
+                    if isinstance(sample, dict) and sample:
+                        compact = json.dumps(sample, separators=(",", ":"))
+                        spaced = json.dumps(sample, separators=(", ", ": "))
+                        fragments.append("</think>\n\n" + compact)
+                        if spaced != compact:
+                            fragments.append("</think>\n\n" + spaced)
+        if tools and choice != "none":
+            selected = (
+                [t for t in tools if t["function"]["name"] == choice]
+                if choice not in ("auto", "required")
+                else tools[:6]
+            )
+            for tool in selected:
+                fn = tool.get("function") or {}
+                name = fn.get("name", "")
+                if not name:
+                    continue
+                params = (fn.get("parameters") or {}).get("properties") or {}
+                if not params:
+                    fragments.append(
+                        f"</think>\n\n<tool_call>\n<function={name}>\n</function>\n</tool_call>"
+                    )
+                else:
+                    body = "".join(f"<parameter={p}>\n</parameter>\n" for p in list(params)[:8])
+                    fragments.append(
+                        f"</think>\n\n<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+                    )
+        return fragments
+
+    def _prepare_draft_hints(self, fmt, tools, choice):
+        self._pending_hint_tokens = []
+        if not self._can_use_warm_guest():
+            return
+        fragments = self._build_draft_hint_fragments(fmt, tools, choice)
+        if not fragments:
+            return
+        key = "\0".join(fragments)
+        if key in self._seeded_hint_keys:
+            return
+        hint_tokens = []
+        for frag in fragments:
+            try:
+                encoded = self.tokenizer_request(
+                    "tokenize",
+                    {"content": frag, "add_special": False, "parse_special": True},
+                )
+            except Exception:
+                return
+            toks = encoded.get("tokens") if isinstance(encoded, dict) else None
+            if not isinstance(toks, list):
+                continue
+            valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
+            if not valid:
+                continue
+            if hint_tokens:
+                hint_tokens.append(0xFFFFFFFF)
+            hint_tokens.extend(valid)
+            if len(hint_tokens) >= SAMPLER_HINT_MAX_TOKENS:
+                hint_tokens = hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
+                break
+        if hint_tokens:
+            self._pending_hint_tokens = hint_tokens
+            self._seeded_hint_keys.add(key)
+
     def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
                  reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None):
         if reuse_slot is None:
@@ -1265,6 +1376,19 @@ class MetalAdapter:
                     self.tokenizer_request("init-sampler", {"logits_path": self._warm_sampler_path, **sampler})
                 if save_ram_slot > 0:
                     self._ram_prefix_slots.pop(save_ram_slot, None)
+                hint_tokens = self._pending_hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
+                self._pending_hint_tokens = []
+                if hint_tokens:
+                    _pwrite_all(
+                        self._warm_sampler_fd,
+                        struct.pack(f"<{len(hint_tokens)}I", *hint_tokens),
+                        SAMPLER_HINT_TOKENS_BYTES,
+                    )
+                _pwrite_all(
+                    self._warm_sampler_fd,
+                    struct.pack("<I", len(hint_tokens)),
+                    SAMPLER_HINT_COUNT_BYTES,
+                )
                 _pwrite_all(self._warm_sampler_fd, token_csv, TOKEN_BASE_BYTES)
                 _pwrite_all(
                     self._warm_sampler_fd,
@@ -1845,6 +1969,7 @@ class MetalAdapter:
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
+        self._prepare_draft_hints(fmt, tools, choice)
         self.prefix_machine.mark_started()
         output_tokens = self.generate(
             tokens,

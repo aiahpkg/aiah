@@ -651,54 +651,56 @@ common_json handle(const common_json &request, const llama_model *model,
           }
         }
       }
-      // Top-64 greedy grammar fast-path: when greedy argmax is rejected by a
-      // grammar, a single linear scan finds the exact top-64 (logit desc, id asc)
-      // candidates (~0.15 ms) and tests grammar_allows_token on each in order.
-      // The first allowed candidate is mathematically guaranteed to equal the
-      // full-vocab grammar-constrained greedy argmax, avoiding the ~55 ms full
-      // 248,320-token grammar pass on >99% of rejections.
+      // Top-512 greedy grammar fast-path: when greedy argmax is rejected by a
+      // grammar, a single linear scan with a 512-element binary min-heap finds
+      // the exact top-512 (logit desc, id asc) candidates (~0.2 ms) and tests
+      // grammar_allows_token on each in order. The first allowed candidate is
+      // mathematically guaranteed to equal the full-vocab grammar-constrained
+      // greedy argmax, avoiding the ~55 ms full 248,320-token grammar pass.
       if (need_full_scan && sampler_state.is_pure_greedy && apply_grammar &&
           n_vocab > 0) {
-        constexpr int32_t kTopCap = 64;
+        constexpr int32_t kTopCap = 512;
         struct TopCand {
           float logit;
           int32_t id;
         };
         TopCand top[kTopCap];
         const int32_t kTopN = std::min<int32_t>(kTopCap, n_vocab);
-        int32_t min_idx = 0;
-        float min_val = std::numeric_limits<float>::infinity();
-        int32_t min_id = -1;
+        auto is_worse = [](const TopCand &a, const TopCand &b) -> bool {
+          return a.logit < b.logit || (a.logit == b.logit && a.id > b.id);
+        };
+        auto sift_down = [&](int32_t idx) {
+          for (;;) {
+            int32_t l = idx * 2 + 1;
+            if (l >= kTopN)
+              break;
+            int32_t worst = l;
+            int32_t r = l + 1;
+            if (r < kTopN && is_worse(top[r], top[l]))
+              worst = r;
+            if (!is_worse(top[worst], top[idx]))
+              break;
+            std::swap(top[idx], top[worst]);
+            idx = worst;
+          }
+        };
         for (int32_t i = 0; i < kTopN; ++i) {
           const float v = logits[i];
           if (std::isnan(v))
             throw std::runtime_error("shared logits contain NaN");
           top[i] = {v, i};
-          if (i == 0 || v < min_val || (v == min_val && i > min_id)) {
-            min_idx = i;
-            min_val = v;
-            min_id = i;
-          }
         }
+        for (int32_t p = kTopN / 2 - 1; p >= 0; --p)
+          sift_down(p);
         for (int32_t i = kTopN; i < n_vocab; ++i) {
           const float v = logits[i];
           if (std::isnan(v))
             throw std::runtime_error("shared logits contain NaN");
-          // Because i > every id currently in top[], a tie (v == min_val)
-          // always loses to the earlier id. Strict v > min_val is exact.
-          if (v > min_val) {
-            top[min_idx] = {v, i};
-            min_idx = 0;
-            min_val = top[0].logit;
-            min_id = top[0].id;
-            for (int32_t j = 1; j < kTopN; ++j) {
-              if (top[j].logit < min_val ||
-                  (top[j].logit == min_val && top[j].id > min_id)) {
-                min_idx = j;
-                min_val = top[j].logit;
-                min_id = top[j].id;
-              }
-            }
+          // Because i > every id currently in top[], a tie (v == top[0].logit)
+          // always loses to the earlier id. Strict v > top[0].logit is exact.
+          if (v > top[0].logit) {
+            top[0] = {v, i};
+            sift_down(0);
           }
         }
         std::sort(top, top + kTopN, [](const TopCand &a, const TopCand &b) {

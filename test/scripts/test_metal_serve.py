@@ -216,18 +216,18 @@ class MetalAdapterTests(unittest.TestCase):
             body = {"messages": [{"role": "user", "content": "ignored"}], "max_tokens": 4}
             cold = adapter.completion(body)
             self.assertEqual(cold[0], "continued")
-            self.assertEqual(adapter.cache_plan, (0, 192))
-            self.assertEqual(adapter.prefix_cache["tokens"], list(range(192)))
+            self.assertEqual(adapter.cache_plan, (0, 240))
+            self.assertEqual(adapter.prefix_cache["tokens"], list(range(240)))
 
-            adapter.tokens = list(range(192)) + list(range(1000, 1192))
+            adapter.tokens = list(range(240)) + list(range(1000, 1144))
             continued = adapter.completion(body)
             self.assertEqual((continued[0], continued[2:]), (cold[0], cold[2:]))
-            self.assertEqual(adapter.cache_plan, (192, 320))
-            self.assertEqual(adapter.prefill_suffix_tokens, 192)
+            self.assertEqual(adapter.cache_plan, (240, 368))
+            self.assertEqual(adapter.prefill_suffix_tokens, 144)
 
             adapter.tokens[17] = 9999
             adapter.completion(body)
-            self.assertEqual(adapter.cache_plan, (0, 320))
+            self.assertEqual(adapter.cache_plan, (0, 368))
 
             adapter.fail_generation = True
             with self.assertRaisesRegex(metal.AdapterError, "simulated guest failure"):
@@ -796,7 +796,7 @@ class MetalAdapterTests(unittest.TestCase):
                         "reasoning_effort": "low",
                         "service_tier": "default",
                     }
-                    # Prime prefix cache (cold run -> 0 cached tokens, saves checkpoint at 192).
+                    # Prime prefix cache (cold run -> 0 cached tokens, saves checkpoint at 240).
                     client.request("POST", "/v1/chat/completions", json.dumps({
                         "messages": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
                         "max_tokens": 8,
@@ -806,9 +806,9 @@ class MetalAdapterTests(unittest.TestCase):
                     self.assertEqual(cold_res.status, 200)
                     cold_payload = json.loads(cold_res.read())
                     self.assertEqual(cold_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
-                    self.assertEqual(cached_adapter.cache_plan, (0, 192))
+                    self.assertEqual(cached_adapter.cache_plan, (0, 240))
 
-                    # Second run reuses 192 cached tokens in non-streaming usage.
+                    # Second run reuses 240 cached tokens in non-streaming usage.
                     client.request("POST", "/v1/chat/completions", json.dumps({
                         "messages": [{"role": "user", "content": "hello"}],
                         "max_tokens": 8,
@@ -817,8 +817,8 @@ class MetalAdapterTests(unittest.TestCase):
                     warm_res = client.getresponse()
                     self.assertEqual(warm_res.status, 200)
                     warm_payload = json.loads(warm_res.read())
-                    self.assertEqual(warm_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 192})
-                    self.assertEqual(cached_adapter.cache_plan, (192, 192))
+                    self.assertEqual(warm_payload["usage"]["prompt_tokens_details"], {"cached_tokens": 240})
+                    self.assertEqual(cached_adapter.cache_plan, (240, 240))
 
                     # Streaming with include_usage also reports cached_tokens.
                     client.request("POST", "/v1/chat/completions", json.dumps({
@@ -832,7 +832,7 @@ class MetalAdapterTests(unittest.TestCase):
                     self.assertEqual(stream_res.status, 200)
                     stream_body = stream_res.read().decode()
                     frames = [json.loads(line[6:]) for line in stream_body.splitlines() if line.startswith("data: {")]
-                    self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 192})
+                    self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 240})
 
                     # cache_prompt: False bypasses _prefix_plan and reports 0 cached tokens.
                     client.request("POST", "/v1/chat/completions", json.dumps({
@@ -1445,7 +1445,7 @@ class MetalAdapterTests(unittest.TestCase):
                 adapter.transaction_lock.release()
 
     def test_persistent_prefix_cache_round_trip_save_and_reload(self):
-        checkpoint = 256
+        checkpoint = 288
         tokens = list(range(300))
         context = metal.DEFAULT_CONTEXT
         array_stride = context * 1024 * 2
@@ -1558,7 +1558,7 @@ class MetalAdapterTests(unittest.TestCase):
             shutil.rmtree(cache_dir, ignore_errors=True)
 
     def test_persistent_prefix_cache_rejects_mismatches_and_corrupt_files(self):
-        checkpoint = 128
+        checkpoint = 144
         tokens = list(range(160))
         context = metal.DEFAULT_CONTEXT
         slice_bytes = checkpoint * 1024 * 2
@@ -1700,8 +1700,8 @@ class MetalAdapterTests(unittest.TestCase):
             {"role": "system", "content": "static system instructions"},
             {"role": "user", "content": "PR diff"},
         ]
-        # 300 common tokens rounds down to 256 (2 * 128).
-        self.assertEqual(adapter.static_prefix_checkpoint(messages, full_tokens=full_tokens), 256)
+        # 300 common tokens rounds down to 288 (18 * 16).
+        self.assertEqual(adapter.static_prefix_checkpoint(messages, full_tokens=full_tokens), 288)
         self.assertEqual(
             seen[-1],
             [
@@ -1710,14 +1710,14 @@ class MetalAdapterTests(unittest.TestCase):
             ],
         )
 
-        # Exact multiple of 64 across the entire prompt still leaves >= 1 suffix token.
+        # Exact multiple of 16 across the entire prompt still leaves >= 1 suffix token.
         exact_multiple = list(range(256))
         self.assertEqual(
             adapter.static_prefix_checkpoint(
                 [{"role": "system", "content": "only system"}],
                 full_tokens=exact_multiple,
             ),
-            192,
+            240,
         )
 
         # User-only prompt without tools has no static prefix.
@@ -1738,7 +1738,7 @@ class MetalAdapterTests(unittest.TestCase):
                 tools=tools,
                 full_tokens=full_tokens,
             ),
-            256,
+            288,
         )
         self.assertEqual(seen[-1], [{"role": "user", "content": ""}])
 
@@ -1788,15 +1788,15 @@ class MetalAdapterTests(unittest.TestCase):
                 )
             try:
                 reuse2, save2 = adapter2._prefix_plan(run2_tokens, static_checkpoint=static_checkpoint)
-                self.assertEqual((reuse2, save2), (static_checkpoint, 448))
+                self.assertEqual((reuse2, save2), (static_checkpoint, 480))
                 self.assertIsNone(adapter2.last_prefix_mismatch_at)
                 adapter2.prefix_machine.mark_started()
                 adapter2.prefix_machine.mark_saved()
                 with mock.patch.object(adapter2, "_save_persistent_prefix_cache") as save_disk:
                     adapter2._commit_prefix_cache()
                 save_disk.assert_not_called()
-                self.assertEqual(adapter2.prefix_cache["checkpoint"], 448)
-                self.assertEqual(adapter2.prefix_cache["tokens"], run2_tokens[:448])
+                self.assertEqual(adapter2.prefix_cache["checkpoint"], 480)
+                self.assertEqual(adapter2.prefix_cache["tokens"], run2_tokens[:480])
                 # Disk cache must still hold the 256-token reusable static prefix.
                 disk_meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
                 self.assertEqual(disk_meta_after["checkpoint"], static_checkpoint)
@@ -1838,9 +1838,9 @@ class MetalAdapterTests(unittest.TestCase):
                         ],
                         "max_tokens": 4,
                     })
-                    self.assertEqual(plans, [(0, 256)])
+                    self.assertEqual(plans, [(0, 288)])
                     meta2 = json.loads((pathlib.Path(cache_dir2) / "prefix-cache.json").read_text(encoding="utf-8"))
-                    self.assertEqual(meta2["checkpoint"], 256)
+                    self.assertEqual(meta2["checkpoint"], 288)
                 finally:
                     adapter3.close()
             finally:
@@ -1880,16 +1880,16 @@ class MetalAdapterTests(unittest.TestCase):
                     prefix_cache_dir=cache_dir,
                 )
             try:
-                # Cached checkpoint is 256 tokens [0..255]; diverge at index 173.
+                # Cached checkpoint is 288 tokens [0..287]; diverge at index 173 -> 160 (10 * 16).
                 diverged = list(range(173)) + [8888] + list(range(174, 400))
                 reuse, save = adapter._prefix_plan(diverged, static_checkpoint=128)
-                self.assertEqual((reuse, save), (0, 128))
+                self.assertEqual((reuse, save), (0, 160))
                 self.assertEqual(adapter.last_prefix_mismatch_at, 173)
 
                 fake_process = mock.MagicMock()
                 fake_process.pid = 99999
                 fake_process.stdin = io.StringIO()
-                fake_process.stdout = iter(["cache saved: 128\n", "token 7\n"])
+                fake_process.stdout = iter(["cache saved: 160\n", "token 7\n"])
                 fake_process.poll.return_value = 0
                 fake_process.wait.return_value = 0
                 captured = io.StringIO()
@@ -1930,7 +1930,7 @@ class MetalAdapterTests(unittest.TestCase):
                 fake_process2 = mock.MagicMock()
                 fake_process2.pid = 99999
                 fake_process2.stdin = io.StringIO()
-                fake_process2.stdout = iter(["cache restored: 256\n", "cache saved: 256\n", "token 7\n"])
+                fake_process2.stdout = iter(["cache restored: 256\n", "cache saved: 288\n", "token 7\n"])
                 fake_process2.poll.return_value = 0
                 fake_process2.wait.return_value = 0
                 captured2 = io.StringIO()
@@ -1980,7 +1980,7 @@ class MetalAdapterTests(unittest.TestCase):
                 # Turn 2 in Run 1 must NOT promote Run 1's own session suffix to disk.
                 turn2_run1 = run1_tokens + list(range(5000, 5200))
                 reuse1_t2, save1_t2 = adapter1._prefix_plan(turn2_run1, static_checkpoint=static_checkpoint)
-                self.assertEqual((reuse1_t2, save1_t2), (128, 768))
+                self.assertEqual((reuse1_t2, save1_t2), (128, 784))
                 adapter1.prefix_machine.mark_started()
                 adapter1.prefix_machine.mark_saved()
                 with mock.patch.object(adapter1, "_save_persistent_prefix_cache") as save_disk_r1_t2:
@@ -2017,7 +2017,7 @@ class MetalAdapterTests(unittest.TestCase):
                 # Turn 2+ in Run 2 must NOT overwrite disk cache with multi-turn suffixes.
                 turn2_run2 = run2_tokens + list(range(6000, 6200))
                 reuse2_t2, save2_t2 = adapter2._prefix_plan(turn2_run2, static_checkpoint=static_checkpoint)
-                self.assertEqual((reuse2_t2, save2_t2), (512, 768))
+                self.assertEqual((reuse2_t2, save2_t2), (512, 784))
                 adapter2.prefix_machine.mark_started()
                 adapter2.prefix_machine.mark_saved()
                 with mock.patch.object(adapter2, "_save_persistent_prefix_cache") as save_disk_r2_t2:
@@ -2224,47 +2224,73 @@ class MetalAdapterTests(unittest.TestCase):
                 toks_d = [6000 + i for i in range(300)]
                 with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True):
                     # Template A -> cold miss, saves slot 0 + RAM slot 1.
-                    self.assertEqual(adapter._prefix_plan(toks_a), (0, 256))
+                    self.assertEqual(adapter._prefix_plan(toks_a), (0, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 1))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
                     # Template B -> misses slot 0 (A), saves slot 0 + RAM slot 2.
-                    self.assertEqual(adapter._prefix_plan(toks_b), (0, 256))
+                    self.assertEqual(adapter._prefix_plan(toks_b), (0, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
-                    # Template A again -> slot 0 holds B, but RAM slot 1 hits A at 256!
-                    self.assertEqual(adapter._prefix_plan(toks_a[:256] + [999, 998]), (256, 256))
+                    # Template A again -> slot 0 holds B, but RAM slot 1 hits A at 288!
+                    self.assertEqual(adapter._prefix_plan(toks_a[:288] + [999, 998]), (288, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (1, 0))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
                     # Template C -> saves into empty RAM slot 3.
-                    self.assertEqual(adapter._prefix_plan(toks_c), (0, 256))
+                    self.assertEqual(adapter._prefix_plan(toks_c), (0, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 3))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
                     # Template D -> evicts LRU RAM slot 2 (B was oldest; A was touched more recently!).
-                    self.assertEqual(adapter._prefix_plan(toks_d), (0, 256))
+                    self.assertEqual(adapter._prefix_plan(toks_d), (0, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
                     # A (slot 1) and C (slot 3) still hit!
-                    self.assertEqual(adapter._prefix_plan(toks_a[:256] + [777]), (256, 256))
+                    self.assertEqual(adapter._prefix_plan(toks_a[:288] + [777]), (288, 288))
                     self.assertEqual(adapter._pending_reuse_slot, 1)
             finally:
                 adapter.close()
         finally:
             os.unlink(model_path)
+
+    def test_schema_and_tool_draft_hints_seed_warm_guest_buffer(self):
+        fmt = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "review",
+                "schema": {
+                    "oneOf": [
+                        {"type": "object", "properties": {"verdict": {"const": "no finding"}}},
+                        {"type": "object", "properties": {"verdict": {"const": "finding"}, "line": {"type": "integer"}}},
+                    ]
+                },
+            },
+        }
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup_receipt",
+                    "parameters": {"type": "object", "properties": {"id": {"type": "string"}}},
+                },
+            }
+        ]
+        frags = metal.MetalAdapter._build_draft_hint_fragments(fmt, tools, "required")
+        self.assertTrue(any('"no finding"' in f for f in frags))
+        self.assertTrue(any("<function=lookup_receipt>" in f and "<parameter=id>" in f for f in frags))
 
 
 if __name__ == "__main__":

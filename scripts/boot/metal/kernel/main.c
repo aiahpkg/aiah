@@ -22,6 +22,9 @@
 #define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
 #define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
 #define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 192u))
+#define SAMPLER_HINT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 508u))
+#define SAMPLER_HINT_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 512u))
+#define SAMPLER_HINT_MAX 512u
 #define SAMPLER_ARGMAX_SENTINEL 0x4152474du
 #define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
 
@@ -106,78 +109,91 @@ static inline void persist_hist_push(uint32_t tok) {
   persist_hist[persist_len++] = tok;
 }
 
-static unsigned search_ngram_pool(const uint32_t *pool, unsigned pool_len,
-                                  const uint32_t *query, unsigned query_len,
-                                  unsigned window, unsigned max_k,
-                                  unsigned *draft_out) {
-  if (query_len < 3u || pool_len < 5u || max_k < 2u)
+static unsigned search_ngram_len(const uint32_t *pool, unsigned pool_len,
+                                 const uint32_t *query, unsigned query_len,
+                                 unsigned n, unsigned window, unsigned max_k,
+                                 unsigned *draft_out) {
+  if (query_len < n || pool_len < n + 2u || max_k < 2u)
     return 0;
   unsigned min_j = pool_len > window ? pool_len - window : 0u;
-  unsigned match_start = 0;
-  unsigned match_n = 0;
-  if (query_len >= 4u && pool_len >= 6u) {
-    uint32_t t0 = query[query_len - 4u], t1 = query[query_len - 3u],
-             t2 = query[query_len - 2u], t3 = query[query_len - 1u];
-    unsigned last_j = pool_len - 6u;
-    if (last_j >= min_j) {
-      for (unsigned j = last_j;; j--) {
-        if (pool[j] == t0 && pool[j + 1u] == t1 && pool[j + 2u] == t2 &&
-            pool[j + 3u] == t3) {
-          match_start = j + 4u;
-          match_n = 4u;
-          break;
-        }
-        if (j == min_j)
-          break;
-      }
-    }
-  }
-  if (!match_n && pool_len >= 5u) {
-    uint32_t t0 = query[query_len - 3u], t1 = query[query_len - 2u],
-             t2 = query[query_len - 1u];
-    unsigned last_j = pool_len - 5u;
-    if (last_j >= min_j) {
-      for (unsigned j = last_j;; j--) {
-        if (pool[j] == t0 && pool[j + 1u] == t1 && pool[j + 2u] == t2) {
-          match_start = j + 3u;
-          match_n = 3u;
-          break;
-        }
-        if (j == min_j)
-          break;
-      }
-    }
-  }
-  if (!match_n)
+  unsigned last_j = pool_len - (n + 2u);
+  if (last_j < min_j)
     return 0;
-  unsigned k = 0;
-  while (k < max_k && match_start + k < pool_len) {
-    uint32_t tok = pool[match_start + k];
-    draft_out[k++] = tok;
-    if (model_end_of_generation(tok))
+  unsigned n_vocab = model_vocab_size();
+  const uint32_t *pat = query + (query_len - n);
+  unsigned best_start = 0;
+  unsigned best_k = 0;
+  unsigned checked = 0;
+  for (unsigned j = last_j;; j--) {
+    int match = 1;
+    for (unsigned i = 0; i < n; i++) {
+      if (pool[j + i] != pat[i]) {
+        match = 0;
+        break;
+      }
+    }
+    if (match) {
+      unsigned start = j + n;
+      unsigned k = 0;
+      while (k < max_k && start + k < pool_len) {
+        uint32_t tok = pool[start + k];
+        if (tok >= n_vocab)
+          break;
+        k++;
+        if (model_end_of_generation(tok))
+          break;
+      }
+      if (k > best_k) {
+        best_k = k;
+        best_start = start;
+        if (best_k >= max_k)
+          break;
+      }
+      if (++checked >= 4u)
+        break;
+    }
+    if (j == min_j)
       break;
   }
-  return k >= 2u ? k : 0u;
+  if (best_k < 2u)
+    return 0;
+  for (unsigned i = 0; i < best_k; i++)
+    draft_out[i] = pool[best_start + i];
+  return best_k;
 }
 
-// Lossless n-gram prompt-lookup drafter: prefers the most recent 4-gram match
-// (falling back to 3-gram) within the last 2048 tokens of the active request,
-// then falls back to the cross-request persistent output pool (JSON/tool schema
-// boilerplate learned from earlier requests in the same warm guest).
+// Lossless n-gram prompt-lookup drafter: prefers higher-order matches across
+// active history + schema-seeded persistent output pool (4-gram -> 3-gram ->
+// short 2-gram fallback), selecting the longest continuation among up to 4
+// recent matches.
 static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
                                    unsigned max_k, unsigned *draft_out) {
-  if (len < 4u || max_k < 2u)
+  if (len < 3u || max_k < 2u)
     return 0;
-  unsigned k = search_ngram_pool(hist, len, hist, len, 2052u, max_k, draft_out);
+  unsigned p_len = persist_len > 2u ? persist_len - 2u : 0u;
+  unsigned k;
+  if (len >= 4u) {
+    k = search_ngram_len(hist, len, hist, len, 4u, 2052u, max_k, draft_out);
+    if (k >= 2u)
+      return k;
+    k = search_ngram_len(persist_hist, p_len, hist, len, 4u, PERSIST_HIST_CAP,
+                         max_k, draft_out);
+    if (k >= 2u)
+      return k;
+  }
+  k = search_ngram_len(hist, len, hist, len, 3u, 2052u, max_k, draft_out);
   if (k >= 2u)
     return k;
-  if (persist_len >= 6u) {
-    // Exclude the trailing tokens just pushed from this request's own tail.
-    unsigned search_len = persist_len > 2u ? persist_len - 2u : 0u;
-    return search_ngram_pool(persist_hist, search_len, hist, len,
-                             PERSIST_HIST_CAP, max_k, draft_out);
-  }
-  return 0;
+  k = search_ngram_len(persist_hist, p_len, hist, len, 3u, PERSIST_HIST_CAP,
+                       max_k, draft_out);
+  if (k >= 2u)
+    return k;
+  unsigned k2_max = max_k < 4u ? max_k : 4u;
+  k = search_ngram_len(hist, len, hist, len, 2u, 1024u, k2_max, draft_out);
+  if (k >= 2u)
+    return k;
+  return search_ngram_len(persist_hist, p_len, hist, len, 2u, PERSIST_HIST_CAP,
+                          k2_max, draft_out);
 }
 
 static unsigned verify_spec_sampler(unsigned batch_n,
@@ -399,6 +415,23 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (reuse_slot > QWEN_RAM_CACHE_SLOTS ||
           save_ram_slot > QWEN_RAM_CACHE_SLOTS)
         fail();
+#if AIAH_ENABLE_BATCH_PREFILL
+      {
+        unsigned hint_n = __atomic_load_n(SAMPLER_HINT_COUNT, __ATOMIC_ACQUIRE);
+        if (hint_n > 0u) {
+          if (hint_n > SAMPLER_HINT_MAX)
+            hint_n = SAMPLER_HINT_MAX;
+          persist_hist_push(0xffffffffu);
+          for (unsigned hi = 0; hi < hint_n; hi++) {
+            uint32_t htok = SAMPLER_HINT_TOKENS[hi];
+            if (htok < n_vocab || htok == 0xffffffffu)
+              persist_hist_push(htok);
+          }
+          persist_hist_push(0xffffffffu);
+          __atomic_store_n(SAMPLER_HINT_COUNT, 0u, __ATOMIC_RELEASE);
+        }
+      }
+#endif
 #else
       if (reuse_slot || save_ram_slot)
         fail();
@@ -426,7 +459,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (*scan || prompt_count > active_context ||
           count > active_context - prompt_count + 1u)
         fail();
-      if ((reuse_checkpoint % 64u) || (save_checkpoint % 64u) ||
+      if ((reuse_checkpoint % 16u) || (save_checkpoint % 16u) ||
           reuse_checkpoint > prompt_count - 1u ||
           save_checkpoint > prompt_count - 1u ||
           reuse_checkpoint > save_checkpoint)
@@ -450,7 +483,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
     }
     case GUEST_PHASE_RESTORE_CHECKPOINT: {
       if (!reuse_checkpoint || reuse_checkpoint >= prompt_count ||
-          (reuse_checkpoint % 64u) || !s)
+          (reuse_checkpoint % 16u) || !s)
         fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
       if (reuse_slot > 0u) {
@@ -582,6 +615,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           token_hist[hist_len++] = cur_token;
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0;
+        unsigned spec_consec_misses = 0;
         unsigned spec_max_k = 7u;
         while (emitted < count && !model_end_of_generation(cur_token)) {
           if (persistent_mode &&
@@ -631,7 +665,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
-            spec_cooldown = (k == 1u) ? 2u : 0u;
+            if (k == 1u) {
+              spec_consec_misses++;
+              spec_cooldown = (spec_consec_misses >= 2u) ? 2u : 0u;
+            } else {
+              spec_consec_misses = 0u;
+              spec_cooldown = 0u;
+            }
             if (k >= 6u)
               spec_max_k = QWEN_SPEC_ROLLBACK_SLOTS;
             else if (k < 4u)
