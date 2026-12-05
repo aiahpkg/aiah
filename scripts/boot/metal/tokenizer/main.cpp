@@ -25,6 +25,7 @@ constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
 constexpr size_t kSamplerMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
+constexpr uint32_t kMaxSpecBatch = 5;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
@@ -38,6 +39,11 @@ struct SamplerState {
   uint32_t *sampled_token = nullptr;
   const uint32_t *guest_argmax = nullptr;
   const uint32_t *guest_argmax_magic = nullptr;
+  uint32_t *spec_cap = nullptr;
+  const uint32_t *spec_count = nullptr;
+  uint32_t *spec_argmax = nullptr;
+  const uint32_t *spec_draft = nullptr;
+  const uint32_t *spec_nan_mask = nullptr;
   std::vector<llama_token_data> candidates;
   bool is_pure_greedy = false;
   int32_t reasoning_budget = 0;
@@ -64,6 +70,11 @@ struct SamplerState {
     sampled_token = nullptr;
     guest_argmax = nullptr;
     guest_argmax_magic = nullptr;
+    spec_cap = nullptr;
+    spec_count = nullptr;
+    spec_argmax = nullptr;
+    spec_draft = nullptr;
+    spec_nan_mask = nullptr;
     candidates.clear();
     is_pure_greedy = false;
     reasoning_budget = 0;
@@ -553,9 +564,16 @@ common_json handle(const common_json &request, const llama_model *model,
         map_bytes + (kSampledTokenOffset - kLogitsOffset));
     sampler_state.guest_argmax = sampler_state.sampled_token + 1;
     sampler_state.guest_argmax_magic = sampler_state.sampled_token + 2;
+    sampler_state.spec_cap = sampler_state.sampled_token + 3;
+    sampler_state.spec_count = sampler_state.sampled_token + 4;
+    sampler_state.spec_argmax = sampler_state.sampled_token + 5;
+    sampler_state.spec_draft = sampler_state.sampled_token + 10;
+    sampler_state.spec_nan_mask = sampler_state.sampled_token + 14;
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;
+    __atomic_store_n(sampler_state.spec_cap,
+                     sampler_state.is_pure_greedy ? 1u : 0u, __ATOMIC_RELEASE);
     if (!sampler_state.is_pure_greedy || sampler_state.grammar != nullptr) {
       sampler_state.candidates.resize(
           static_cast<size_t>(llama_vocab_n_tokens(vocab)));
@@ -586,82 +604,73 @@ common_json handle(const common_json &request, const llama_model *model,
     }
     return common_json::object({{"ready", true}});
   }
-  if (op == "sample") {
+  if (op == "sample" || op == "sample-spec") {
     if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
         sampler_state.sampled_token == nullptr) {
       throw std::runtime_error("init-sampler must be called before sample");
     }
-    // Enforce bounded thinking (<= reasoning_budget tokens) by forcing the
-    // single </think> token once the budget is exhausted (keeping any active
-    // grammar synchronized so post-think JSON / tool calls stay valid).
-    if (sampler_state.in_thinking &&
-        sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
-        sampler_state.end_think_token != LLAMA_TOKEN_NULL) {
-      bool grammar_allows = true;
-      if (sampler_state.grammar != nullptr) {
-        llama_token_data end_data = {sampler_state.end_think_token, 1.0f, 0.0f};
-        llama_token_data_array end_arr = {&end_data, 1, -1, false};
-        llama_sampler_apply(sampler_state.grammar, &end_arr);
-        grammar_allows = end_data.logit != -INFINITY;
-      }
-      if (grammar_allows) {
+    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+    const bool apply_grammar = sampler_state.grammar != nullptr;
+
+    auto grammar_allows_token = [&](llama_token tok) -> bool {
+      if (!apply_grammar)
+        return true;
+      llama_token_data single_data = {tok, 1.0f, 0.0f};
+      llama_token_data_array single = {&single_data, 1, -1, false};
+      llama_sampler_apply(sampler_state.grammar, &single);
+      return single.data[0].logit != -INFINITY;
+    };
+
+    auto sample_slot0 = [&]() -> uint32_t {
+      // Enforce bounded thinking (<= reasoning_budget tokens) by forcing the
+      // single </think> token once the budget is exhausted (keeping any active
+      // grammar synchronized so post-think JSON / tool calls stay valid).
+      if (sampler_state.in_thinking &&
+          sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+          sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+          grammar_allows_token(sampler_state.end_think_token)) {
         sampler_state.in_thinking = false;
         const llama_token forced = sampler_state.end_think_token;
-        if (sampler_state.grammar != nullptr)
+        if (apply_grammar)
           llama_sampler_accept(sampler_state.grammar, forced);
         llama_sampler_accept(sampler_state.chain, forced);
-        const uint32_t token = static_cast<uint32_t>(forced);
-        __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
-        return common_json::object({{"token", token}});
+        return static_cast<uint32_t>(forced);
       }
-    }
-    const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-    const float *logits = sampler_state.logits_map;
-    const bool apply_grammar = sampler_state.grammar != nullptr;
-    llama_token sampled = LLAMA_TOKEN_NULL;
-    bool need_full_scan = true;
-    if (sampler_state.is_pure_greedy &&
-        __atomic_load_n(sampler_state.guest_argmax_magic, __ATOMIC_ACQUIRE) ==
-            kGuestArgmaxSentinel) {
-      const uint32_t gid =
-          __atomic_load_n(sampler_state.guest_argmax, __ATOMIC_ACQUIRE);
-      if (gid < static_cast<uint32_t>(n_vocab) && !std::isnan(logits[gid])) {
-        sampled = static_cast<llama_token>(gid);
-        if (!apply_grammar) {
-          need_full_scan = false;
-        } else {
-          llama_token_data single_data = {sampled, 1.0f, 0.0f};
-          llama_token_data_array single = {&single_data, 1, -1, false};
-          llama_sampler_apply(sampler_state.grammar, &single);
-          if (single.data[0].logit != -INFINITY) {
+      const float *logits = sampler_state.logits_map;
+      llama_token sampled = LLAMA_TOKEN_NULL;
+      bool need_full_scan = true;
+      if (sampler_state.is_pure_greedy &&
+          __atomic_load_n(sampler_state.guest_argmax_magic, __ATOMIC_ACQUIRE) ==
+              kGuestArgmaxSentinel) {
+        const uint32_t gid =
+            __atomic_load_n(sampler_state.guest_argmax, __ATOMIC_ACQUIRE);
+        if (gid < static_cast<uint32_t>(n_vocab) && !std::isnan(logits[gid])) {
+          sampled = static_cast<llama_token>(gid);
+          if (grammar_allows_token(sampled)) {
             need_full_scan = false;
           }
         }
       }
-    }
-    if (need_full_scan) {
-      auto &data = sampler_state.candidates;
-      if (data.size() != static_cast<size_t>(n_vocab)) {
-        data.resize(static_cast<size_t>(n_vocab));
-      }
-      for (int32_t i = 0; i < n_vocab; ++i) {
-        const float v = logits[i];
-        if (std::isnan(v))
-          throw std::runtime_error("shared logits contain NaN");
-        data[static_cast<size_t>(i)] = {i, v, 0.0f};
-      }
-      llama_token_data_array candidates = {data.data(), data.size(), -1, false};
-      llama_sampler_apply(sampler_state.chain, &candidates);
-      if (candidates.selected < 0 ||
-          static_cast<size_t>(candidates.selected) >= candidates.size) {
-        throw std::runtime_error("native sampler selected no token");
-      }
-      sampled = candidates.data[candidates.selected].id;
-      if (apply_grammar) {
-        llama_token_data single_data = {sampled, 1.0f, 0.0f};
-        llama_token_data_array single = {&single_data, 1, -1, false};
-        llama_sampler_apply(sampler_state.grammar, &single);
-        if (single.data[0].logit == -INFINITY) {
+      if (need_full_scan) {
+        auto &data = sampler_state.candidates;
+        if (data.size() != static_cast<size_t>(n_vocab)) {
+          data.resize(static_cast<size_t>(n_vocab));
+        }
+        for (int32_t i = 0; i < n_vocab; ++i) {
+          const float v = logits[i];
+          if (std::isnan(v))
+            throw std::runtime_error("shared logits contain NaN");
+          data[static_cast<size_t>(i)] = {i, v, 0.0f};
+        }
+        llama_token_data_array candidates = {data.data(), data.size(), -1,
+                                             false};
+        llama_sampler_apply(sampler_state.chain, &candidates);
+        if (candidates.selected < 0 ||
+            static_cast<size_t>(candidates.selected) >= candidates.size) {
+          throw std::runtime_error("native sampler selected no token");
+        }
+        sampled = candidates.data[candidates.selected].id;
+        if (apply_grammar && !grammar_allows_token(sampled)) {
           for (int32_t i = 0; i < n_vocab; ++i) {
             data[static_cast<size_t>(i)] = {i, logits[i], 0.0f};
           }
@@ -670,26 +679,110 @@ common_json handle(const common_json &request, const llama_model *model,
           llama_sampler_apply(sampler_state.chain, &candidates);
           if (candidates.selected < 0 ||
               static_cast<size_t>(candidates.selected) >= candidates.size) {
-            throw std::runtime_error("native grammar sampler selected no token");
+            throw std::runtime_error(
+                "native grammar sampler selected no token");
           }
           sampled = candidates.data[candidates.selected].id;
         }
       }
+      if (sampler_state.in_thinking) {
+        sampler_state.reasoning_tokens += 1;
+        if (sampled == sampler_state.end_think_token) {
+          sampler_state.in_thinking = false;
+        }
+      }
+      const uint32_t token = static_cast<uint32_t>(sampled);
+      if (apply_grammar)
+        llama_sampler_accept(sampler_state.grammar, sampled);
+      llama_sampler_accept(sampler_state.chain, sampled);
+      return token;
+    };
+
+    if (op == "sample") {
+      const uint32_t token = sample_slot0();
+      // The guest polls this shared word while it waits for the sampled token.
+      __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
+      return common_json::object({{"token", token}});
     }
-    if (sampler_state.in_thinking) {
-      sampler_state.reasoning_tokens += 1;
-      if (sampled == sampler_state.end_think_token) {
-        sampler_state.in_thinking = false;
+
+    if (!sampler_state.is_pure_greedy) {
+      throw std::runtime_error("sample-spec requires pure greedy sampling");
+    }
+    const uint32_t batch_n =
+        __atomic_load_n(sampler_state.spec_count, __ATOMIC_ACQUIRE);
+    if (batch_n < 2u || batch_n > kMaxSpecBatch) {
+      throw std::runtime_error("invalid speculative verification batch size");
+    }
+    uint32_t argmax[kMaxSpecBatch];
+    uint32_t draft[kMaxSpecBatch];
+    for (uint32_t m = 0; m < batch_n; ++m)
+      argmax[m] = __atomic_load_n(sampler_state.spec_argmax + m,
+                                  __ATOMIC_ACQUIRE);
+    for (uint32_t m = 0; m + 1u < batch_n; ++m)
+      draft[m] =
+          __atomic_load_n(sampler_state.spec_draft + m, __ATOMIC_ACQUIRE);
+    const uint32_t nan_mask =
+        __atomic_load_n(sampler_state.spec_nan_mask, __ATOMIC_ACQUIRE);
+
+    std::vector<uint32_t> accepted;
+    accepted.reserve(batch_n);
+    const uint32_t tok0 = sample_slot0();
+    accepted.push_back(tok0);
+    if (tok0 == draft[0] &&
+        !llama_vocab_is_eog(vocab, static_cast<llama_token>(tok0))) {
+      for (uint32_t m = 1u; m < batch_n; ++m) {
+        if (sampler_state.in_thinking &&
+            sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+            sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+            grammar_allows_token(sampler_state.end_think_token)) {
+          sampler_state.in_thinking = false;
+          const llama_token forced = sampler_state.end_think_token;
+          if (apply_grammar)
+            llama_sampler_accept(sampler_state.grammar, forced);
+          llama_sampler_accept(sampler_state.chain, forced);
+          const uint32_t ftok = static_cast<uint32_t>(forced);
+          accepted.push_back(ftok);
+          if (llama_vocab_is_eog(vocab, forced) || m + 1u >= batch_n ||
+              ftok != draft[m]) {
+            break;
+          }
+          continue;
+        }
+        if ((nan_mask & (1u << m)) != 0u ||
+            argmax[m] >= static_cast<uint32_t>(n_vocab)) {
+          break;
+        }
+        const llama_token cand = static_cast<llama_token>(argmax[m]);
+        if (!grammar_allows_token(cand)) {
+          // Stop before slot m so the guest falls back to single-token full
+          // logits sampling for slot m.
+          break;
+        }
+        if (sampler_state.in_thinking) {
+          sampler_state.reasoning_tokens += 1;
+          if (cand == sampler_state.end_think_token) {
+            sampler_state.in_thinking = false;
+          }
+        }
+        if (apply_grammar)
+          llama_sampler_accept(sampler_state.grammar, cand);
+        llama_sampler_accept(sampler_state.chain, cand);
+        accepted.push_back(argmax[m]);
+        if (llama_vocab_is_eog(vocab, cand) || m + 1u >= batch_n ||
+            argmax[m] != draft[m]) {
+          break;
+        }
       }
     }
-    const uint32_t token = static_cast<uint32_t>(sampled);
-    if (apply_grammar)
-      llama_sampler_accept(sampler_state.grammar,
-                           static_cast<llama_token>(token));
-    llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(token));
-    // The guest polls this shared word while it waits for the sampled token.
-    __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
-    return common_json::object({{"token", token}});
+    const uint32_t k = static_cast<uint32_t>(accepted.size());
+    common_json tokens_json = common_json::array();
+    for (uint32_t m = 0; m < k; ++m) {
+      __atomic_store_n(sampler_state.spec_argmax + m, accepted[m],
+                       __ATOMIC_RELAXED);
+      tokens_json.push_back(common_json(accepted[m]));
+    }
+    __atomic_store_n(sampler_state.sampled_token, k, __ATOMIC_RELEASE);
+    return common_json::object({{"tokens", tokens_json}});
   }
   (void)model;
   throw std::runtime_error("unsupported operation");

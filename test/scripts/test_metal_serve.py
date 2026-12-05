@@ -2133,6 +2133,78 @@ class MetalAdapterTests(unittest.TestCase):
             os.unlink(model_path)
             shutil.rmtree(guest_dir, ignore_errors=True)
 
+    def test_sample_spec_batch_accept_and_mid_batch_early_stop(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-spec-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-spec-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            tok_calls = []
+
+            class FakeTokenizer:
+                def __call__(self, op, payload):
+                    tok_calls.append(op)
+                    if op == "init-sampler":
+                        return {"ready": True}
+                    if op == "sample":
+                        return {"token": 10}
+                    if op == "sample-spec":
+                        return {"tokens": [20, 30, 40]}
+                    raise AssertionError(f"unexpected op {op}")
+
+                def close(self):
+                    pass
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=FakeTokenizer()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                fake_stdout = io.StringIO(
+                    "SMP workers ready: 4\n"
+                    "ISA: avx512-vnni\n"
+                    "guest-ready\n"
+                    "sample\n"
+                    "token 10\n"
+                    "sample-spec\n"
+                    "token 20\n"
+                    "token 30\n"
+                    "token 40\n"
+                    "request-done\n"
+                    "sample-spec\n"
+                    "token 20\n"
+                    "token 30\n"
+                    "sample-spec\n"
+                    "request-done\n"
+                )
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 88888
+                fake_proc.poll.return_value = None
+                fake_proc.wait.return_value = 0
+                fake_proc.stdin = mock.MagicMock()
+                fake_proc.stdout = fake_stdout
+
+                sampler = {"temperature": 0.0, "top_p": 1.0, "top_k": 1, "seed": 0, "prompt_tokens": [1, 2]}
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc):
+                    out1 = adapter.generate([1, 2, 3], 4, sampler=sampler)
+                    self.assertEqual(out1, [10, 20, 30, 40])
+                    # Second request stops mid-spec-batch after token 20 and drains a follow-up sample-spec cleanly.
+                    out2 = adapter.generate([1, 2, 3], 4, sampler=sampler, on_token=lambda toks: len(toks) >= 1)
+                    self.assertEqual(out2, [20])
+                    sync_val = metal.struct.unpack(
+                        "<I",
+                        metal._pread_exact(adapter._warm_sampler_fd, 4, metal.SAMPLER_SYNC_BYTES),
+                    )[0]
+                    self.assertEqual(sync_val, 1)
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

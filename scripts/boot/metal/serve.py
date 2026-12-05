@@ -1125,6 +1125,8 @@ class MetalAdapter:
         sample_total_ms = 0.0
         generated = []
         sample_events = 0
+        spec_events = 0
+        spec_accepted_drafts = 0
         vcpus = None
         isa = None
         profile = None
@@ -1302,6 +1304,29 @@ class MetalAdapter:
                         if not run.transition(GuestRunState.RUNNING):
                             break
                         continue
+                    if line.strip() == "sample-spec":
+                        if sampler is None:
+                            raise AdapterError("Guest requested an unavailable sampler", 502, "guest_error")
+                        if not run.transition(GuestRunState.SAMPLING):
+                            break
+                        sample_started = time.monotonic()
+                        if first_sample_ms is None:
+                            first_sample_ms = round((sample_started - started_at) * 1000, 1)
+                        sampled = self.tokenizer_request("sample-spec", {})
+                        sample_total_ms += (time.monotonic() - sample_started) * 1000
+                        spec_tokens = sampled.get("tokens") if isinstance(sampled, dict) else None
+                        if (
+                            not isinstance(spec_tokens, list)
+                            or not spec_tokens
+                            or any(type(t) is not int or not 0 <= t < VOCAB for t in spec_tokens)
+                        ):
+                            raise AdapterError("Native sampler returned invalid speculative tokens", 502, "tokenizer_error")
+                        sample_events += len(spec_tokens)
+                        spec_events += 1
+                        spec_accepted_drafts += len(spec_tokens) - 1
+                        if not run.transition(GuestRunState.RUNNING):
+                            break
+                        continue
                     if line.startswith("token "):
                         value = line[6:].strip()
                         if not value.isdecimal():
@@ -1326,6 +1351,17 @@ class MetalAdapter:
                                             _pwrite_all(
                                                 self._warm_sampler_fd,
                                                 b"\x00\x00\x00\x00",
+                                                SAMPLER_SYNC_BYTES,
+                                            )
+                                        elif ds == "sample-spec":
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                b"\x00\x00\x00\x00",
+                                                SAMPLER_SYNC_BYTES + 20,
+                                            )
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                struct.pack("<I", 1),
                                                 SAMPLER_SYNC_BYTES,
                                             )
                                 else:
@@ -1356,7 +1392,13 @@ class MetalAdapter:
                 raise StateTransitionError(f"Unexpected guest run state: {terminal_state.value}")
             if not generated:
                 raise AdapterError("Metal guest returned no tokens", 502, "guest_error")
-            if sampler is not None and sample_events != len(generated):
+            if sampler is not None and (
+                (terminal_state is GuestRunState.COMPLETED and sample_events != len(generated))
+                or (
+                    terminal_state is GuestRunState.STOPPED_BY_CALLBACK
+                    and not (len(generated) <= sample_events <= len(generated) + 4)
+                )
+            ):
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")
             if reuse_checkpoint and not cache_restored:
                 raise AdapterError("Guest did not restore the requested prefix checkpoint", 502, "guest_error")
@@ -1407,6 +1449,9 @@ class MetalAdapter:
             }
             if profile is not None:
                 telemetry["profile"] = profile
+            if spec_events > 0:
+                telemetry["spec_events"] = spec_events
+                telemetry["spec_accepted_drafts"] = spec_accepted_drafts
             if getattr(self, "last_prefix_mismatch_at", None) is not None:
                 telemetry["prefix_mismatch_at"] = self.last_prefix_mismatch_at
             print(

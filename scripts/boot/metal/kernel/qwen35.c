@@ -134,12 +134,23 @@ static float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 //   [kv_bytes .. kv_bytes + state_bytes)   : saved DeltaNet checkpoint
 //   [kv_bytes + state_bytes .. +2*state)   : live DeltaNet S + conv1d states
 //   [.. + attn_scores_bytes)               : attention softmax scores scratch
+//   [.. + spec_bytes)                      : speculative verify DeltaNet rollback
+enum { QWEN_SPEC_MAX_BATCH = 5, QWEN_SPEC_ROLLBACK_SLOTS = 4 };
 static uint16_t *kv_keys[QWEN_FULL_LAYERS];
 static uint16_t *kv_vals[QWEN_FULL_LAYERS];
 static float *dn_state_live;  // [24][32][128][128] = 48 MiB
 static float *dn_conv_live;   // [24][3][8192]      = 2.25 MiB
 static uint8_t *dn_checkpoint_ptr;
 static float *attn_scores_scratch; // [QWEN_HEADS][active_context]
+static float *dn_spec_state;       // [24][32][128][128] = 48 MiB
+static float *dn_spec_conv;        // [24][3][8192]      = 2.25 MiB
+static float *spec_qkv_raw;        // [24][4][8192]      = 3.0 MiB
+static float *spec_qkv_conv;       // [24][4][8192]      = 3.0 MiB
+static float spec_beta_save[QWEN_LIN_LAYERS][QWEN_SPEC_ROLLBACK_SLOTS]
+                           [QWEN_SSM_V_HEADS];
+static float spec_gexp_save[QWEN_LIN_LAYERS][QWEN_SPEC_ROLLBACK_SLOTS]
+                           [QWEN_SSM_V_HEADS];
+static int qwen_spec_record;
 static unsigned qwen_active_context;
 
 #define QWEN_DN_STATE_ELEMS                                                    \
@@ -149,6 +160,9 @@ static unsigned qwen_active_context;
 #define QWEN_DN_STATE_BYTES (QWEN_DN_STATE_ELEMS * sizeof(float))
 #define QWEN_DN_CONV_BYTES (QWEN_DN_CONV_ELEMS * sizeof(float))
 #define QWEN_CHECKPOINT_BYTES (QWEN_DN_STATE_BYTES + QWEN_DN_CONV_BYTES)
+#define QWEN_SPEC_QKV_BYTES                                                    \
+  ((size_t)QWEN_LIN_LAYERS * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM *    \
+   sizeof(float))
 
 static inline size_t qwen_kv_cache_bytes(unsigned ctx) {
   return (size_t)QWEN_FULL_LAYERS * 2u * (size_t)ctx * QWEN_KV_DIM *
@@ -156,8 +170,9 @@ static inline size_t qwen_kv_cache_bytes(unsigned ctx) {
 }
 
 static inline size_t qwen_total_cache_bytes(unsigned ctx) {
-  return qwen_kv_cache_bytes(ctx) + QWEN_CHECKPOINT_BYTES * 2u +
-         (size_t)QWEN_HEADS * (size_t)ctx * sizeof(float);
+  return qwen_kv_cache_bytes(ctx) + QWEN_CHECKPOINT_BYTES * 3u +
+         (size_t)QWEN_HEADS * (size_t)ctx * sizeof(float) +
+         QWEN_SPEC_QKV_BYTES * 2u;
 }
 
 static inline int qwen_is_full_layer(unsigned l) {
@@ -307,12 +322,18 @@ static void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   dn_conv_live = (float *)ptr;
   ptr += QWEN_DN_CONV_BYTES;
   attn_scores_scratch = (float *)ptr;
+  ptr += (size_t)QWEN_HEADS * (size_t)ctx * sizeof(float);
+  dn_spec_state = (float *)ptr;
+  ptr += QWEN_DN_STATE_BYTES;
+  dn_spec_conv = (float *)ptr;
+  ptr += QWEN_DN_CONV_BYTES;
+  spec_qkv_raw = (float *)ptr;
+  ptr += QWEN_SPEC_QKV_BYTES;
+  spec_qkv_conv = (float *)ptr;
 
-  // Zero live DeltaNet recurrent state and conv1d history buffer.
-  for (size_t i = 0; i < QWEN_DN_STATE_ELEMS; i++)
-    dn_state_live[i] = 0.0f;
-  for (size_t i = 0; i < QWEN_DN_CONV_ELEMS; i++)
-    dn_conv_live[i] = 0.0f;
+  // Zero live DeltaNet recurrent state and conv1d history buffer (parallel AVX-512).
+  zero_checkpoint_bytes(dn_state_live, QWEN_DN_STATE_BYTES);
+  zero_checkpoint_bytes(dn_conv_live, QWEN_DN_CONV_BYTES);
 }
 
 static void model_checkpoint(int restore) {
@@ -1310,6 +1331,28 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
       lp_batch_n = batch_n;
       run_parallel(qwen_lin_prep_worker);
 
+      if (qwen_spec_record && batch_n > 1u) {
+        unsigned save_n = batch_n - 1u;
+        if (save_n > QWEN_SPEC_ROLLBACK_SLOTS)
+          save_n = QWEN_SPEC_ROLLBACK_SLOTS;
+        size_t layer_off =
+            (size_t)lin_idx * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM;
+        for (unsigned b = 0; b < save_n; b++) {
+          copy_bytes_single(spec_qkv_raw + layer_off +
+                                (size_t)b * QWEN_SSM_CONV_DIM,
+                            qwen_scratch_a.qkv[b],
+                            QWEN_SSM_CONV_DIM * sizeof(float));
+          copy_bytes_single(spec_qkv_conv + layer_off +
+                                (size_t)b * QWEN_SSM_CONV_DIM,
+                            qwen_scratch_c.qkv_conv[b],
+                            QWEN_SSM_CONV_DIM * sizeof(float));
+          for (unsigned h = 0; h < QWEN_SSM_V_HEADS; h++) {
+            spec_beta_save[lin_idx][b][h] = dn_beta_batch[b][h];
+            spec_gexp_save[lin_idx][b][h] = dn_gexp_batch[b][h];
+          }
+        }
+      }
+
       dn_cur_lin_idx = lin_idx;
       dn_cur_batch_n = batch_n;
       dn_cur_ssm_norm = tensor_f32(l->ssm_norm);
@@ -1357,6 +1400,84 @@ static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
     matvec_batch(l->ffn_down, &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
                  &tmp_batch[0][0], QWEN_HIDDEN, batch_n);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Lossless speculative verify + zero-matmul DeltaNet state rollback
+// ---------------------------------------------------------------------------
+static unsigned dn_replay_lin_idx;
+static unsigned dn_replay_steps;
+
+static void deltanet_replay_worker(void) {
+  unsigned lin = dn_replay_lin_idx;
+  unsigned steps = dn_replay_steps;
+  float *layer_state = dn_state_live + (size_t)lin * QWEN_SSM_V_HEADS *
+                                           QWEN_SSM_STATE * QWEN_SSM_STATE;
+  const float *layer_conv =
+      spec_qkv_conv +
+      (size_t)lin * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM;
+  float dummy_out[QWEN_SSM_STATE] __attribute__((aligned(64)));
+  for (;;) {
+    unsigned h = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
+    if (h >= QWEN_SSM_V_HEADS)
+      break;
+    unsigned kh = h & (QWEN_SSM_K_HEADS - 1u);
+    float *M = layer_state + (size_t)h * QWEN_SSM_STATE * QWEN_SSM_STATE;
+    for (unsigned b = 0; b < steps; b++) {
+      const float *q_all = layer_conv + (size_t)b * QWEN_SSM_CONV_DIM;
+      const float *k_all = q_all + QWEN_SSM_KEY_DIM;
+      const float *v_all = q_all + QWEN_SSM_KEY_DIM * 2u;
+      deltanet_step_head(M, q_all + kh * QWEN_SSM_STATE,
+                         k_all + kh * QWEN_SSM_STATE,
+                         v_all + h * QWEN_SSM_STATE, spec_gexp_save[lin][b][h],
+                         spec_beta_save[lin][b][h], dummy_out);
+    }
+  }
+}
+
+static void model_spec_rollback(unsigned accept_steps) {
+  if (!accept_steps || accept_steps > QWEN_SPEC_ROLLBACK_SLOTS)
+    fail();
+  copy_checkpoint_bytes(dn_state_live, dn_spec_state, QWEN_DN_STATE_BYTES);
+  copy_checkpoint_bytes(dn_conv_live, dn_spec_conv, QWEN_DN_CONV_BYTES);
+  for (unsigned lin = 0; lin < QWEN_LIN_LAYERS; lin++) {
+    // Advance 3-slot depthwise conv1d ring buffer by accept_steps tokens.
+    float *cs =
+        dn_conv_live + (size_t)lin * (QWEN_SSM_CONV_K - 1u) * QWEN_SSM_CONV_DIM;
+    float *cs0 = cs;
+    float *cs1 = cs + QWEN_SSM_CONV_DIM;
+    float *cs2 = cs + QWEN_SSM_CONV_DIM * 2u;
+    const float *raw_base =
+        spec_qkv_raw +
+        (size_t)lin * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM;
+    const size_t row_bytes = QWEN_SSM_CONV_DIM * sizeof(float);
+    for (unsigned b = 0; b < accept_steps; b++) {
+      copy_bytes_single(cs0, cs1, row_bytes);
+      copy_bytes_single(cs1, cs2, row_bytes);
+      copy_bytes_single(cs2, raw_base + (size_t)b * QWEN_SSM_CONV_DIM,
+                        row_bytes);
+    }
+    // Replay DeltaNet recurrence only (zero matmuls) for accept_steps tokens.
+    dn_replay_lin_idx = lin;
+    dn_replay_steps = accept_steps;
+    run_parallel(deltanet_replay_worker);
+  }
+}
+
+static void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
+                                     unsigned start_pos, unsigned *argmax_out,
+                                     int *nan_out, float *slot0_logits,
+                                     int ignore_eos) {
+  if (batch_n < 2u || batch_n > QWEN_SPEC_MAX_BATCH)
+    fail();
+  copy_checkpoint_bytes(dn_spec_state, dn_state_live, QWEN_DN_STATE_BYTES);
+  copy_checkpoint_bytes(dn_spec_conv, dn_conv_live, QWEN_DN_CONV_BYTES);
+  qwen_spec_record = 1;
+  model_forward_batch(tokens, batch_n, start_pos);
+  qwen_spec_record = 0;
+  qwen_rms_prep_batch(tensor_f32(qwen_output_norm), batch_n, 0, 1);
+  matvec_batch_lm_head_prepared(qwen_embeddings, batch_n, argmax_out, nan_out,
+                                slot0_logits, ignore_eos);
 }
 #endif // AIAH_ENABLE_BATCH_PREFILL
 

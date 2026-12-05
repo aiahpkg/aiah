@@ -561,13 +561,23 @@ static void fault_tensor(Tensor t) {
     (void)p[i];
 }
 
-// Fast SIMD checkpoint copy for bare-metal RAM snapshots.
+// Fast SIMD checkpoint copy & zero for bare-metal RAM snapshots.
 #ifndef AIAH_HOST_TEST
 __attribute__((target("avx512f"))) static void
 copy_checkpoint_bytes_avx512(void *dst, const void *src, size_t bytes) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
   size_t i = 0;
+  for (; i + 256 <= bytes; i += 256) {
+    __m512i v0 = _mm512_loadu_si512((const void *)(s + i + 0));
+    __m512i v1 = _mm512_loadu_si512((const void *)(s + i + 64));
+    __m512i v2 = _mm512_loadu_si512((const void *)(s + i + 128));
+    __m512i v3 = _mm512_loadu_si512((const void *)(s + i + 192));
+    _mm512_storeu_si512((void *)(d + i + 0), v0);
+    _mm512_storeu_si512((void *)(d + i + 64), v1);
+    _mm512_storeu_si512((void *)(d + i + 128), v2);
+    _mm512_storeu_si512((void *)(d + i + 192), v3);
+  }
   for (; i + 64 <= bytes; i += 64) {
     __m512i v = _mm512_loadu_si512((const void *)(s + i));
     _mm512_storeu_si512((void *)(d + i), v);
@@ -579,6 +589,27 @@ copy_checkpoint_bytes_avx512(void *dst, const void *src, size_t bytes) {
   }
   for (; i < bytes; i++)
     d[i] = s[i];
+}
+
+__attribute__((target("avx512f"))) static void
+zero_bytes_avx512(void *dst, size_t bytes) {
+  uint8_t *d = (uint8_t *)dst;
+  __m512i z = _mm512_setzero_si512();
+  size_t i = 0;
+  for (; i + 256 <= bytes; i += 256) {
+    _mm512_storeu_si512((void *)(d + i + 0), z);
+    _mm512_storeu_si512((void *)(d + i + 64), z);
+    _mm512_storeu_si512((void *)(d + i + 128), z);
+    _mm512_storeu_si512((void *)(d + i + 192), z);
+  }
+  for (; i + 64 <= bytes; i += 64)
+    _mm512_storeu_si512((void *)(d + i), z);
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t zv = 0;
+    __builtin_memcpy(d + i, &zv, sizeof(zv));
+  }
+  for (; i < bytes; i++)
+    d[i] = 0;
 }
 
 __attribute__((target("avx2"))) static void
@@ -598,9 +629,24 @@ copy_checkpoint_bytes_avx2(void *dst, const void *src, size_t bytes) {
   for (; i < bytes; i++)
     d[i] = s[i];
 }
+
+__attribute__((target("avx2"))) static void
+zero_bytes_avx2(void *dst, size_t bytes) {
+  uint8_t *d = (uint8_t *)dst;
+  __m256i z = _mm256_setzero_si256();
+  size_t i = 0;
+  for (; i + 32 <= bytes; i += 32)
+    _mm256_storeu_si256((__m256i *)(d + i), z);
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t zv = 0;
+    __builtin_memcpy(d + i, &zv, sizeof(zv));
+  }
+  for (; i < bytes; i++)
+    d[i] = 0;
+}
 #endif
 
-static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
+static void copy_bytes_single(void *dst, const void *src, size_t bytes) {
 #ifdef AIAH_HOST_TEST
   memcpy(dst, src, bytes);
 #else
@@ -620,6 +666,29 @@ static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
     }
     for (; i < bytes; i++)
       d[i] = s[i];
+  }
+  __asm__ volatile("" ::: "memory");
+#endif
+}
+
+static void zero_bytes_single(void *dst, size_t bytes) {
+#ifdef AIAH_HOST_TEST
+  memset(dst, 0, bytes);
+#else
+  __asm__ volatile("" ::: "memory");
+  if (use_avx512_vnni) {
+    zero_bytes_avx512(dst, bytes);
+  } else if (use_avx2) {
+    zero_bytes_avx2(dst, bytes);
+  } else {
+    uint8_t *d = (uint8_t *)dst;
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+      uint64_t zv = 0;
+      __builtin_memcpy(d + i, &zv, sizeof(zv));
+    }
+    for (; i < bytes; i++)
+      d[i] = 0;
   }
   __asm__ volatile("" ::: "memory");
 #endif
@@ -838,6 +907,64 @@ static void run_parallel(ApWorkFn fn) {
 #endif
   }
   __atomic_store_n(&ap_work_fn, (ApWorkFn)0, __ATOMIC_RELEASE);
+}
+
+static uint8_t *par_mem_dst;
+static const uint8_t *par_mem_src;
+static size_t par_mem_bytes;
+
+static void par_copy_worker(void) {
+  const size_t chunk = 262144u; // 256 KiB stripes across all vCPUs
+  size_t total = par_mem_bytes;
+  uint8_t *dst = par_mem_dst;
+  const uint8_t *src = par_mem_src;
+  for (;;) {
+    unsigned idx = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
+    size_t off = (size_t)idx * chunk;
+    if (off >= total)
+      break;
+    size_t n = total - off;
+    if (n > chunk)
+      n = chunk;
+    copy_bytes_single(dst + off, src + off, n);
+  }
+}
+
+static void par_zero_worker(void) {
+  const size_t chunk = 262144u;
+  size_t total = par_mem_bytes;
+  uint8_t *dst = par_mem_dst;
+  for (;;) {
+    unsigned idx = __atomic_fetch_add(&ap_next, 1, __ATOMIC_RELAXED);
+    size_t off = (size_t)idx * chunk;
+    if (off >= total)
+      break;
+    size_t n = total - off;
+    if (n > chunk)
+      n = chunk;
+    zero_bytes_single(dst + off, n);
+  }
+}
+
+static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
+  if (!ap_workers || bytes < 524288u) {
+    copy_bytes_single(dst, src, bytes);
+    return;
+  }
+  par_mem_dst = (uint8_t *)dst;
+  par_mem_src = (const uint8_t *)src;
+  par_mem_bytes = bytes;
+  run_parallel(par_copy_worker);
+}
+
+static void zero_checkpoint_bytes(void *dst, size_t bytes) {
+  if (!ap_workers || bytes < 524288u) {
+    zero_bytes_single(dst, bytes);
+    return;
+  }
+  par_mem_dst = (uint8_t *)dst;
+  par_mem_bytes = bytes;
+  run_parallel(par_zero_worker);
 }
 
 #endif

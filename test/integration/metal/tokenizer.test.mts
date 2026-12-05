@@ -239,11 +239,38 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
         top_k: 1,
         seed: 7,
       })
+      const specCap = Buffer.alloc(4)
+      readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
+      expect(specCap.readUInt32LE(0)).toBe(1)
+
       expect(await request({ op: 'sample' })).toEqual({ token: 42 })
 
       const token = Buffer.alloc(4)
       readSync(fd, token, 0, token.length, tokenOffset)
       expect(token.readUInt32LE(0)).toBe(42)
+
+      // Verify lossless speculative batch acceptance: argmax=[42, 43, 44, 45],
+      // draft=[42, 43, 99] -> accepts [42, 43, 44] (3 tokens, stops at mismatch).
+      const specHeader = Buffer.alloc(56)
+      specHeader.writeUInt32LE(42, 0) // guest_argmax (+4)
+      specHeader.writeUInt32LE(0x4152474d, 4) // guest_argmax_magic (+8)
+      specHeader.writeUInt32LE(1, 8) // spec_cap (+12)
+      specHeader.writeUInt32LE(4, 12) // spec_count (+16)
+      specHeader.writeUInt32LE(42, 16) // spec_argmax[0] (+20)
+      specHeader.writeUInt32LE(43, 20) // spec_argmax[1] (+24)
+      specHeader.writeUInt32LE(44, 24) // spec_argmax[2] (+28)
+      specHeader.writeUInt32LE(45, 28) // spec_argmax[3] (+32)
+      specHeader.writeUInt32LE(42, 36) // spec_draft[0] (+40)
+      specHeader.writeUInt32LE(43, 40) // spec_draft[1] (+44)
+      specHeader.writeUInt32LE(99, 44) // spec_draft[2] (+48)
+      specHeader.writeUInt32LE(0, 52) // spec_nan_mask (+56)
+      writeSync(fd, specHeader, 0, specHeader.length, tokenOffset + 4)
+      expect(await request({ op: 'sample-spec' })).toEqual({
+        tokens: [42, 43, 44],
+      })
+      const specCountOut = Buffer.alloc(4)
+      readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+      expect(specCountOut.readUInt32LE(0)).toBe(3)
 
       await request({
         op: 'apply-template',
@@ -257,6 +284,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
         presence_penalty: 10,
         prompt_tokens: [42],
       })
+      readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
+      expect(specCap.readUInt32LE(0)).toBe(0)
       expect(await request({ op: 'sample' })).toEqual({ token: 43 })
       const updatedToken = Buffer.alloc(4)
       readSync(fd, updatedToken, 0, updatedToken.length, tokenOffset)
