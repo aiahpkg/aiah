@@ -13,6 +13,10 @@ if [[ ${1:-} == save ]]; then
     # Include timings and token counts for diagnosing client deadlines.
     grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
   fi
+  if [[ -n ${STATE_metal_bin_save_dir:-} && -n ${STATE_metal_bin_key:-} && -d ${STATE_metal_bin_save_dir:-} ]]; then
+    "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_bin_key" --path "$STATE_metal_bin_save_dir" || true
+    rm -rf -- "$STATE_metal_bin_save_dir"
+  fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -n ${STATE_metal_prefix_key:-} && -d ${STATE_metal_prefix_cache:-} ]]; then
     post_sig=$(find "$STATE_metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
     if [[ -n $post_sig && $post_sig != "${STATE_metal_prefix_sig:-}" ]]; then
@@ -142,8 +146,17 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   echo "metal_docker_config=$metal_docker_config" >> "$GITHUB_STATE"
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   bin_key="aiah-metal-bin-v1-$(sha256sum "$AIAH_ROOT/scripts/boot/metal/guest.pin" "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/fuzz-kvm-elf.c" | sha256sum | awk '{print $1}')"
-  "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
+  bin_out=$(mktemp)
+  GITHUB_OUTPUT="$bin_out" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
+  bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
+  rm -f "$bin_out"
   mkdir -p "$metal_bin_dir"
+  if [[ "${bin_hit:-false}" != "true" ]]; then
+    {
+      echo "metal_bin_save_dir=$metal_bin_dir"
+      echo "metal_bin_key=$bin_key"
+    } >> "$GITHUB_STATE"
+  fi
   if [[ -x $metal_bin_dir/aiah-kvm ]]; then
     metal_kvm="$metal_bin_dir/aiah-kvm"
   elif command -v gcc >/dev/null && [[ -f $AIAH_ROOT/scripts/boot/metal/aiah-kvm.c ]]; then
@@ -207,6 +220,10 @@ if [[ -n $metal_dir ]]; then
   fi
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
     DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+  fi
+  if [[ "${bin_hit:-false}" != "true" ]]; then
+    [[ -f $metal_dir/aiah-metal.elf ]] && cp -f "$metal_dir/aiah-metal.elf" "$metal_bin_dir/aiah-metal.elf" || true
+    [[ -f $metal_dir/aiah-metal-tokenizer ]] && cp -f "$metal_dir/aiah-metal-tokenizer" "$metal_bin_dir/aiah-metal-tokenizer" || true
   fi
   # The private weights filesystem is mounted noexec.
   metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")

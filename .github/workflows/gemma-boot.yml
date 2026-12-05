@@ -221,12 +221,23 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Build vocabulary and chat helper from pinned sources
         run: |
-          bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
-          node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer"
-          cp "$RUNNER_TEMP/llama/LICENSE" "$RUNNER_TEMP/tokenizer/LICENSE-llama"
-          cp patches/smolmaxxing/LICENSE-smolmaxxing "$RUNNER_TEMP/tokenizer/"
+          tok_dir="$RUNNER_TEMP/tokenizer"
+          tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
+          tok_out=$(mktemp)
+          GITHUB_OUTPUT="$tok_out" node .vowen/scripts/cache/restore.mts --key "$tok_key" --path "$tok_dir" || true
+          tok_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$tok_out" | tail -n 1)
+          rm -f "$tok_out"
+          if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" ]]; then
+            mkdir -p "$tok_dir"
+            bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
+            node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$tok_dir/aiah-metal-tokenizer"
+            cp "$RUNNER_TEMP/llama/LICENSE" "$tok_dir/LICENSE-llama"
+            cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
+            node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: metal-tokenizer

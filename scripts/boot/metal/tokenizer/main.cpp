@@ -823,7 +823,57 @@ common_json handle(const common_json &request, const llama_model *model,
       }
       uint32_t best_k = 0;
       uint32_t best_draft[kMaxGrammarDraft];
-      if (sampler_state.is_pure_greedy && apply_grammar &&
+      // Speculate straight across a forced </think> reasoning-budget boundary
+      // into the opening schema/tool-call skeleton when grammar hints exist.
+      if (sampler_state.is_pure_greedy && sampler_state.in_thinking &&
+          sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+          sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+          !sampler_state.grammar_hints.empty() &&
+          grammar_allows_token(sampler_state.end_think_token)) {
+        const uint32_t et = static_cast<uint32_t>(sampler_state.end_think_token);
+        best_draft[0] = et;
+        best_k = 1u;
+        for (const auto &seq : sampler_state.grammar_hints) {
+          if (seq.size() < 2u || seq[0] != et)
+            continue;
+          uint32_t k = 1u;
+          if (apply_grammar) {
+            llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+            if (gclone != nullptr) {
+              llama_sampler_accept(gclone, sampler_state.end_think_token);
+              llama_token_data td = {0, 0.0f, 0.0f};
+              llama_token_data_array tda = {&td, 1, -1, false};
+              while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+                const llama_token cand = static_cast<llama_token>(seq[k]);
+                td = {cand, 0.0f, 0.0f};
+                tda.selected = -1;
+                llama_sampler_apply(gclone, &tda);
+                if (tda.data[0].logit <= -1e30f)
+                  break;
+                llama_sampler_accept(gclone, cand);
+                best_draft[k] = seq[k];
+                k++;
+                if (llama_vocab_is_eog(vocab, cand))
+                  break;
+              }
+              llama_sampler_free(gclone);
+            }
+          } else {
+            while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+              const uint32_t dt = seq[k];
+              best_draft[k] = dt;
+              k++;
+              if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+                break;
+            }
+          }
+          if (k > best_k) {
+            best_k = k;
+            break;
+          }
+        }
+      }
+      if (best_k == 0u && sampler_state.is_pure_greedy && apply_grammar &&
           !sampler_state.in_thinking && !sampler_state.grammar_hints.empty() &&
           !sampler_state.emitted_tail.empty() &&
           !llama_vocab_is_eog(
@@ -931,33 +981,44 @@ common_json handle(const common_json &request, const llama_model *model,
               if (llama_vocab_is_eog(vocab, only_tok))
                 break;
             }
-            if (forced_k == 1u && !sampler_state.grammar_hints.empty()) {
-              uint32_t ft = forced_draft[0];
-              for (const auto &seq : sampler_state.grammar_hints) {
-                for (size_t i = 0; i + 1 < seq.size(); ++i) {
-                  if (seq[i] != ft)
-                    continue;
-                  uint32_t k = 1u;
-                  for (size_t j = i + 1;
-                       j < seq.size() && k < 4u && k < kMaxGrammarDraft; ++j) {
-                    llama_token nt = static_cast<llama_token>(seq[j]);
-                    td = {nt, 0.0f, 0.0f};
-                    tda.selected = -1;
-                    llama_sampler_apply(gclone, &tda);
-                    if (tda.data[0].logit <= -1e30f)
+            if (forced_k >= 1u && forced_k < 8u &&
+                !sampler_state.grammar_hints.empty()) {
+              const uint32_t ft = forced_draft[forced_k - 1u];
+              const uint32_t ft_prev =
+                  forced_k >= 2u ? forced_draft[forced_k - 2u] : 0xffffffffu;
+              const uint32_t base_k = forced_k;
+              for (int require_pair = (forced_k >= 2u ? 1 : 0);
+                   require_pair >= 0 && forced_k == base_k; --require_pair) {
+                for (const auto &seq : sampler_state.grammar_hints) {
+                  for (size_t i = (require_pair ? 1u : 0u); i + 1 < seq.size();
+                       ++i) {
+                    if (seq[i] != ft)
+                      continue;
+                    if (require_pair && seq[i - 1u] != ft_prev)
+                      continue;
+                    uint32_t k = base_k;
+                    for (size_t j = i + 1;
+                         j < seq.size() && k < 8u && k < kMaxGrammarDraft;
+                         ++j) {
+                      llama_token nt = static_cast<llama_token>(seq[j]);
+                      td = {nt, 0.0f, 0.0f};
+                      tda.selected = -1;
+                      llama_sampler_apply(gclone, &tda);
+                      if (tda.data[0].logit <= -1e30f)
+                        break;
+                      forced_draft[k++] = seq[j];
+                      llama_sampler_accept(gclone, nt);
+                      if (llama_vocab_is_eog(vocab, nt))
+                        break;
+                    }
+                    if (k > base_k) {
+                      forced_k = k;
                       break;
-                    forced_draft[k++] = seq[j];
-                    llama_sampler_accept(gclone, nt);
-                    if (llama_vocab_is_eog(vocab, nt))
-                      break;
+                    }
                   }
-                  if (k >= 2u) {
-                    forced_k = k;
+                  if (forced_k > base_k)
                     break;
-                  }
                 }
-                if (forced_k >= 2u)
-                  break;
               }
             }
             llama_sampler_free(gclone);
