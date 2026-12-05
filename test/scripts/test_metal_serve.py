@@ -1684,10 +1684,14 @@ class MetalAdapterTests(unittest.TestCase):
 
         def tokenizer(op, payload):
             if op == "apply-template":
-                seen.append(payload["messages"])
+                msgs = payload["messages"]
+                # Mirror Qwen3.5's Jinja template which requires at least one user turn.
+                if not any(m.get("role") == "user" for m in msgs):
+                    raise metal.AdapterError("No user query found in messages.", 502, "tokenizer_error")
+                seen.append(msgs)
                 return {"prompt": "rendered"}
             last = seen[-1]
-            if len(last) == 1 and (last[0]["role"] == "system" or last[0]["content"] == ""):
+            if last[-1]["role"] == "user" and last[-1]["content"] == "":
                 return {"tokens": static_tokens}
             return {"tokens": full_tokens}
 
@@ -1698,7 +1702,13 @@ class MetalAdapterTests(unittest.TestCase):
         ]
         # 300 common tokens rounds down to 256 (2 * 128).
         self.assertEqual(adapter.static_prefix_checkpoint(messages, full_tokens=full_tokens), 256)
-        self.assertEqual(seen[-1], [{"role": "system", "content": "static system instructions"}])
+        self.assertEqual(
+            seen[-1],
+            [
+                {"role": "system", "content": "static system instructions"},
+                {"role": "user", "content": ""},
+            ],
+        )
 
         # Exact multiple of 128 across the entire prompt still leaves >= 1 suffix token.
         exact_multiple = list(range(256))
@@ -1808,7 +1818,9 @@ class MetalAdapterTests(unittest.TestCase):
                     )
                 try:
                     adapter3.prompt_tokens = lambda msgs, *a, **kw: (
-                        list(range(300)) + [9999] if len(msgs) == 1 else run1_tokens
+                        list(range(300)) + [9999]
+                        if msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == ""
+                        else run1_tokens
                     )
                     plans = []
 

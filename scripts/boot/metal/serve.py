@@ -477,14 +477,19 @@ class MetalAdapter:
             leading_messages.append(message)
         if not leading_messages and not tools:
             return 0
-        probe_messages = leading_messages if leading_messages else [{"role": "user", "content": ""}]
-        static_tokens = self.prompt_tokens(
-            probe_messages,
-            response_format=response_format,
-            tools=tools,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
-        )
+        # Chat templates such as Qwen3.5 require at least one user turn, so
+        # always append an empty user message when probing the leading static prefix.
+        probe_messages = [*leading_messages, {"role": "user", "content": ""}]
+        try:
+            static_tokens = self.prompt_tokens(
+                probe_messages,
+                response_format=response_format,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+        except AdapterError:
+            return 0
         if full_tokens is None:
             full_tokens = self.prompt_tokens(
                 messages,
