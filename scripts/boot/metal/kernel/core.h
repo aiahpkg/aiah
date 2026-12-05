@@ -658,8 +658,9 @@ static inline float power_d(double base, double exp_val) {
   return (float)(pw.d * p);
 }
 
-static inline void rms_norm(float *out, const float *in, const float *w,
-                            unsigned dim, float eps) {
+__attribute__((noinline)) static void rms_norm(float *out, const float *in,
+                                               const float *w, unsigned dim,
+                                               float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 32u) {
     rms_norm_avx512(out, in, w, dim, eps);
@@ -678,8 +679,9 @@ static inline void rms_norm(float *out, const float *in, const float *w,
     out[i] = in[i] * inv * w[i];
 }
 
-static inline void add_rms_norm(float *x, const float *delta, float *out,
-                                const float *w, unsigned dim, float eps) {
+__attribute__((noinline)) static void
+add_rms_norm(float *x, const float *delta, float *out, const float *w,
+             unsigned dim, float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 32u) {
     add_rms_norm_avx512(x, delta, out, w, dim, eps);
