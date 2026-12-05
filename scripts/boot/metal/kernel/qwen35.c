@@ -576,7 +576,7 @@ deltanet_step_head_avx512(float *M, const float *qh, const float *kh_p,
 
 // Paired single-token DeltaNet step: loads shared Q[kh] and K[kh] ONCE into 16
 // ZMMs and steps both value heads h0=kh and h1=kh+16 (2x fewer Q/K loads).
-__attribute__((target("avx512f,fma"))) static void
+__attribute__((noinline, target("avx512f,fma"))) static void
 deltanet_step_head_pair_avx512(float *M0, float *M1, const float *qh,
                                const float *kh_p, const float *vh0,
                                const float *vh1, float g0, float b0, float g1,
@@ -1555,7 +1555,7 @@ conv1d_silu_128_avx2(const float *cw, float *cs0, float *cs1, float *cs2,
 }
 #endif
 
-static inline void conv1d_silu_128_local(const float *cw, float *cs0,
+__attribute__((noinline)) static void conv1d_silu_128_local(const float *cw, float *cs0,
                                          float *cs1, float *cs2,
                                          const float *qkv, unsigned ch_start,
                                          float *dst_local) {

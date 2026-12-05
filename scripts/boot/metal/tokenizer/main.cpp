@@ -888,37 +888,55 @@ common_json handle(const common_json &request, const llama_model *model,
       }
       if (best_k < 2u && apply_grammar &&
           !sampler_state.structural_vocab.empty()) {
-        llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
-        if (gclone != nullptr) {
-          llama_token_data td = {0, 0.0f, 0.0f};
-          llama_token_data_array tda = {&td, 1, -1, false};
-          uint32_t forced_k = 0;
-          uint32_t forced_draft[kMaxGrammarDraft];
-          while (forced_k < 8u && forced_k < kMaxGrammarDraft) {
-            llama_token only_tok = LLAMA_TOKEN_NULL;
-            int matches = 0;
-            for (llama_token cand : sampler_state.structural_vocab) {
-              td = {cand, 0.0f, 0.0f};
-              tda.selected = -1;
-              llama_sampler_apply(gclone, &tda);
-              if (tda.data[0].logit > -1e30f) {
-                only_tok = cand;
-                if (++matches > 1)
-                  break;
-              }
-            }
-            if (matches != 1)
-              break;
-            forced_draft[forced_k++] = static_cast<uint32_t>(only_tok);
-            llama_sampler_accept(gclone, only_tok);
-            if (llama_vocab_is_eog(vocab, only_tok))
+        // Step 1 is read-only (llama_sampler_apply without accept), so avoid
+        // cloning sampler_state.grammar unless step 1 finds a unique forced token.
+        llama_token_data td = {0, 0.0f, 0.0f};
+        llama_token_data_array tda = {&td, 1, -1, false};
+        llama_token first_tok = LLAMA_TOKEN_NULL;
+        int matches = 0;
+        for (llama_token cand : sampler_state.structural_vocab) {
+          td = {cand, 0.0f, 0.0f};
+          tda.selected = -1;
+          llama_sampler_apply(sampler_state.grammar, &tda);
+          if (tda.data[0].logit > -1e30f) {
+            first_tok = cand;
+            if (++matches > 1)
               break;
           }
-          llama_sampler_free(gclone);
-          if (forced_k >= 2u) {
-            best_k = forced_k;
-            for (uint32_t i = 0; i < forced_k; ++i)
-              best_draft[i] = forced_draft[i];
+        }
+        if (matches == 1 && !llama_vocab_is_eog(vocab, first_tok)) {
+          llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+          if (gclone != nullptr) {
+            uint32_t forced_k = 0;
+            uint32_t forced_draft[kMaxGrammarDraft];
+            forced_draft[forced_k++] = static_cast<uint32_t>(first_tok);
+            llama_sampler_accept(gclone, first_tok);
+            while (forced_k < 8u && forced_k < kMaxGrammarDraft) {
+              llama_token only_tok = LLAMA_TOKEN_NULL;
+              int m2 = 0;
+              for (llama_token cand : sampler_state.structural_vocab) {
+                td = {cand, 0.0f, 0.0f};
+                tda.selected = -1;
+                llama_sampler_apply(gclone, &tda);
+                if (tda.data[0].logit > -1e30f) {
+                  only_tok = cand;
+                  if (++m2 > 1)
+                    break;
+                }
+              }
+              if (m2 != 1)
+                break;
+              forced_draft[forced_k++] = static_cast<uint32_t>(only_tok);
+              llama_sampler_accept(gclone, only_tok);
+              if (llama_vocab_is_eog(vocab, only_tok))
+                break;
+            }
+            llama_sampler_free(gclone);
+            if (forced_k >= 2u) {
+              best_k = forced_k;
+              for (uint32_t i = 0; i < forced_k; ++i)
+                best_draft[i] = forced_draft[i];
+            }
           }
         }
       }

@@ -266,11 +266,17 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
   unsigned n_vocab = model_vocab_size();
   if (ngram_hist_gen[h] == ngram_cur_gen) {
     const uint32_t cands[2] = {ngram_hist_next0[h], ngram_hist_next1[h]};
+    int repeated = (cands[0] >= 2u && cands[0] + 1u < len &&
+                    cands[1] >= 2u && cands[1] + 1u < len &&
+                    hist[cands[0] - 2u] == a && hist[cands[0] - 1u] == b &&
+                    hist[cands[1] - 2u] == a && hist[cands[1] - 1u] == b &&
+                    hist[cands[0]] == hist[cands[1]]);
+    unsigned cap_2g = repeated ? 4u : 2u;
     for (unsigned ci = 0; ci < 2u; ci++) {
       uint32_t start = cands[ci];
       if (start >= 2u && start + 1u < len && hist[start - 2u] == a &&
           hist[start - 1u] == b) {
-        unsigned cap = max_k > 4u ? 4u : max_k;
+        unsigned cap = max_k > cap_2g ? cap_2g : max_k;
         unsigned dk = 0u;
         while (dk < cap && start + dk < len) {
           uint32_t tok = hist[start + dk];
@@ -289,11 +295,19 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
   }
   {
     const uint32_t pcands[2] = {ngram_persist_next0[h], ngram_persist_next1[h]};
+    int repeated = (pcands[0] >= 2u && pcands[0] + 1u < p_len &&
+                    pcands[1] >= 2u && pcands[1] + 1u < p_len &&
+                    persist_hist[pcands[0] - 2u] == a &&
+                    persist_hist[pcands[0] - 1u] == b &&
+                    persist_hist[pcands[1] - 2u] == a &&
+                    persist_hist[pcands[1] - 1u] == b &&
+                    persist_hist[pcands[0]] == persist_hist[pcands[1]]);
+    unsigned cap_2g = repeated ? 4u : 2u;
     for (unsigned ci = 0; ci < 2u; ci++) {
       uint32_t pstart = pcands[ci];
       if (pstart >= 2u && pstart + 1u < p_len &&
           persist_hist[pstart - 2u] == a && persist_hist[pstart - 1u] == b) {
-        unsigned cap = max_k > 4u ? 4u : max_k;
+        unsigned cap = max_k > cap_2g ? cap_2g : max_k;
         unsigned dk = 0u;
         while (dk < cap && pstart + dk < p_len) {
           uint32_t tok = persist_hist[pstart + dk];
@@ -831,7 +845,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
-            spec_cooldown = (from_2gram && k == 1u) ? 2u : 0u;
+            spec_cooldown = (from_2gram && k == 1u) ? 4u : 0u;
             last_grammar_miss = (from_grammar_draft && k == 1u) ? 1 : 0;
             if (k >= 6u)
               spec_max_k = QWEN_SPEC_ROLLBACK_SLOTS;
