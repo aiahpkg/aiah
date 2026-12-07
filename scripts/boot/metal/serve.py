@@ -708,6 +708,15 @@ class MetalAdapter:
                                 f"Timed out waiting for stage file: {wait_for_stage_file}"
                             )
                         time.sleep(0.01)
+                    # Refresh model stat identity AFTER staging/download finishes, since
+                    # download-model.py updates model.gguf mtime while writing ranges 1..N.
+                    self.prefix_model_identity = self._model_identity(model)
+                    model_size = self.prefix_model_identity[2]
+                    self.checkpoint_marker_offset = checkpoint_marker_offset(model_size)
+                    self.prefix_cache_enabled = (
+                        global_cache_bytes + LOCAL_CHECKPOINT_BYTES * 2
+                        <= cache_capacity(model_size)
+                    )
                     self.draft_model_path = self._resolve_draft_model_path(
                         guest, self._explicit_draft_model
                     )
