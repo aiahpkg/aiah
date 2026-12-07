@@ -3935,22 +3935,17 @@ q8_0_vpdpbusd_2rows_strip_impl(const uint8_t *p0, const uint8_t *p1,
                                    _mm512_unpackhi_epi32(q12, q13));
     __m512i r1 = _mm512_add_epi32(_mm512_unpacklo_epi64(r1a, r1b),
                                   _mm512_unpackhi_epi64(r1a, r1b));
-    __m512i r0_shuf = _mm512_shuffle_i64x2(r0, r0, 0x4e);
-    __m512i r1_shuf = _mm512_shuffle_i64x2(r1, r1, 0x4e);
-    __m512i sum0_512 = _mm512_sub_epi32(
-        _mm512_add_epi32(r0, r0_shuf),
-        _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set_m128i(xs1, xs0)),
-                           _mm256_set_m128i(xs1, xs0), 1));
-    __m512i sum1_512 = _mm512_sub_epi32(
-        _mm512_add_epi32(r1, r1_shuf),
-        _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set_m128i(xs1, xs0)),
-                           _mm256_set_m128i(xs1, xs0), 1));
-    __m256i sum0_256 = _mm512_castsi512_si256(sum0_512);
-    __m256i sum1_256 = _mm512_castsi512_si256(sum1_512);
-    __m128i sum00 = _mm256_castsi256_si128(sum0_256);
-    __m128i sum01 = _mm256_extracti128_si256(sum0_256, 1);
-    __m128i sum10 = _mm256_castsi256_si128(sum1_256);
-    __m128i sum11 = _mm256_extracti128_si256(sum1_256, 1);
+    __m512i r0_shuf = _mm512_shuffle_i64x2(r0, r0, 0xb1);
+    __m512i r1_shuf = _mm512_shuffle_i64x2(r1, r1, 0xb1);
+    __m512i xs01 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_castsi128_si256(xs0)),
+        _mm256_castsi128_si256(xs1), 1);
+    __m512i sum0_512 = _mm512_sub_epi32(_mm512_add_epi32(r0, r0_shuf), xs01);
+    __m512i sum1_512 = _mm512_sub_epi32(_mm512_add_epi32(r1, r1_shuf), xs01);
+    __m128i sum00 = _mm512_castsi512_si128(sum0_512);
+    __m128i sum01 = _mm512_extracti32x4_epi32(sum0_512, 2);
+    __m128i sum10 = _mm512_castsi512_si128(sum1_512);
+    __m128i sum11 = _mm512_extracti32x4_epi32(sum1_512, 2);
 
     __m128 sx0 = _mm_load_ps(s0_row + b);
     __m128 sx1 = _mm_load_ps(s1_row + b);
