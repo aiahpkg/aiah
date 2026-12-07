@@ -23,10 +23,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - uses: ./.github/actions/setup-project
+        with:
+          mode: runtime
       - id: gemma
         uses: ./.github/actions/prepare-gemma
-        env:
-          AIAH_RESTORE_RUNTIME_DEPS: 'true'
         with:
           runtime: metal
           serve: 'true'
