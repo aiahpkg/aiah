@@ -1,0 +1,1810 @@
+import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  ftruncateSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { writePidfile } from '../../../../../scripts/boot/metal/serve.mts'
+import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
+import type { SpawnLike } from '../../../../../scripts/boot/metal/serve/adapter.mts'
+import {
+  DEFAULT_CONTEXT,
+  ENDOFTEXT_TOKEN_ID,
+  PERSISTENT_REQ_BYTES,
+  preadExactSync,
+  SAMPLER_HINT_COUNT_BYTES,
+  SAMPLER_HINT_TOKENS_BYTES,
+  SAMPLER_SYNC_BYTES,
+  TOKEN_BASE_BYTES,
+} from '../../../../../scripts/boot/metal/serve/constants.mts'
+import { AdapterError } from '../../../../../scripts/boot/metal/serve/state.mts'
+import {
+  LineReader,
+  TokenizerProcess,
+} from '../../../../../scripts/boot/metal/serve/tokenizer.mts'
+import type {
+  TokenizerChildProcess,
+  TokenizerClient,
+} from '../../../../../scripts/boot/metal/serve/tokenizer.mts'
+
+function makeRange(length: number, start = 0): number[] {
+  return Array.from({ length }, (_, index) => start + index)
+}
+
+function makeNoopTokenizer(): TokenizerClient {
+  return {
+    request: async payload =>
+      payload['op'] === 'apply-template'
+        ? { prompt: 'rendered' }
+        : { ready: true },
+    sampleFast: async () => 1,
+    sampleSpecFast: async () => [1],
+    close: async () => {},
+  }
+}
+
+interface FakeProcessOptions {
+  readonly initialStdout?: string
+  readonly onWrite?: (data: string, proc: FakeChildProcess) => void
+  readonly onStdinEnd?: (proc: FakeChildProcess) => void
+  readonly exitOnKill?: boolean
+  readonly exitCodeOnEnd?: number
+}
+
+class FakeChildProcess extends EventEmitter implements TokenizerChildProcess {
+  readonly stdin: Writable
+  readonly stdout: PassThrough
+  readonly writes: string[] = []
+  readonly killSignals: Array<NodeJS.Signals | number | undefined> = []
+  exitCode: number | null = null
+  signalCode: NodeJS.Signals | null = null
+  killed = false
+  // Intentionally undefined so killChildGroup() calls child.kill() instead of process.kill(-pid).
+  readonly pid: number | undefined = undefined
+
+  private readonly _exitOnKill: boolean
+
+  constructor(options: FakeProcessOptions = {}) {
+    super()
+    this._exitOnKill = options.exitOnKill ?? true
+    this.stdout = new PassThrough()
+    this.stdin = new Writable({
+      write: (chunk, _encoding, callback) => {
+        const text = Buffer.isBuffer(chunk)
+          ? chunk.toString('utf8')
+          : String(chunk)
+        this.writes.push(text)
+        try {
+          options.onWrite?.(text, this)
+        } catch (error) {
+          callback(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+        callback()
+      },
+      final: callback => {
+        options.onStdinEnd?.(this)
+        callback()
+      },
+    })
+    if (
+      options.initialStdout !== undefined &&
+      options.initialStdout.length > 0
+    ) {
+      this.stdout.write(options.initialStdout)
+    }
+  }
+
+  pushStdout(text: string): void {
+    if (!this.stdout.destroyed && !this.stdout.writableEnded) {
+      this.stdout.write(text)
+    }
+  }
+
+  finish(code: number | null = 0, signal: NodeJS.Signals | null = null): void {
+    if (this.exitCode !== null || this.signalCode !== null) {
+      return
+    }
+    this.exitCode = code
+    this.signalCode = signal
+    if (!this.stdout.destroyed && !this.stdout.writableEnded) {
+      this.stdout.end()
+    }
+    this.emit('exit', code, signal)
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killed = true
+    this.killSignals.push(signal)
+    if (this._exitOnKill) {
+      const sig: NodeJS.Signals =
+        typeof signal === 'string' ? signal : 'SIGTERM'
+      this.finish(null, sig)
+    }
+    return true
+  }
+}
+
+function asChildProcess(fake: FakeChildProcess): ChildProcess {
+  return fake as unknown as ChildProcess
+}
+
+function readSamplerU32Array(
+  samplerPath: string,
+  offset: number,
+  count: number,
+): number[] {
+  const fd = openSync(samplerPath, 'r')
+  try {
+    const buf = preadExactSync(fd, count * 4, offset)
+    const out: number[] = []
+    for (let i = 0; i < count; i++) {
+      out.push(buf.readUInt32LE(i * 4))
+    }
+    return out
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function readSamplerBytes(
+  samplerPath: string,
+  offset: number,
+  length: number,
+): Buffer {
+  const fd = openSync(samplerPath, 'r')
+  try {
+    return preadExactSync(fd, length, offset)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function parseTelemetryLines(
+  stdoutChunks: readonly string[],
+): Array<Record<string, unknown>> {
+  return stdoutChunks
+    .join('')
+    .split('\n')
+    .filter(line => line.startsWith('metal-generation '))
+    .map(
+      line =>
+        JSON.parse(line.slice('metal-generation '.length)) as Record<
+          string,
+          unknown
+        >,
+    )
+}
+
+interface GuestFixture {
+  readonly guestDir: string
+  readonly modelPath: string
+  readonly cacheDir: string
+}
+
+const cleanupPaths: string[] = []
+const cleanupAdapters: MetalAdapter[] = []
+
+function createGuestFixture(
+  prefix: string,
+  modelBytes = 8 * 1024 * 1024,
+): GuestFixture {
+  const root = mkdtempSync(join(tmpdir(), `aiah-${prefix}-`))
+  cleanupPaths.push(root)
+  const guestDir = join(root, 'guest')
+  const cacheDir = join(root, 'cache')
+  const modelPath = join(root, 'model.gguf')
+  writeFileSync(modelPath, '')
+  const fd = openSync(modelPath, 'r+')
+  try {
+    ftruncateSync(fd, modelBytes)
+  } finally {
+    closeSync(fd)
+  }
+  const elfDir = guestDir
+  rmSync(elfDir, { recursive: true, force: true })
+  const createdGuestDir = mkdtempSync(join(root, 'guest-'))
+  writeFileSync(join(createdGuestDir, 'aiah-metal.elf'), Buffer.from('\x7fELF'))
+  return { guestDir: createdGuestDir, modelPath, cacheDir }
+}
+
+function registerAdapter(adapter: MetalAdapter): MetalAdapter {
+  cleanupAdapters.push(adapter)
+  return adapter
+}
+
+describe('Metal serve warm guest, telemetry, and tokenizer', () => {
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    while (cleanupAdapters.length > 0) {
+      const adapter = cleanupAdapters.pop()
+      if (adapter !== undefined) {
+        try {
+          await adapter.close()
+        } catch {}
+      }
+    }
+    while (cleanupPaths.length > 0) {
+      const target = cleanupPaths.pop()
+      if (target !== undefined) {
+        rmSync(target, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('forwards persistent operation-based tokenizer requests and merges single system message', async () => {
+    const calls: Array<readonly [string, Record<string, unknown>]> = []
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: (op, payload) => {
+          calls.push([op, payload])
+          return op === 'apply-template'
+            ? { prompt: 'rendered' }
+            : { tokens: [2, 3] }
+        },
+      }),
+    )
+
+    const tokResp = await adapter.tokenizerRequest('tokenize', { content: 'x' })
+    expect(tokResp).toEqual({ tokens: [2, 3] })
+    expect(calls).toEqual([['tokenize', { content: 'x' }]])
+
+    calls.length = 0
+    const messages = [
+      { role: 'system', content: 'Review changes.' },
+      { role: 'user', content: 'diff' },
+    ]
+    const fmt = {
+      type: 'json_schema',
+      json_schema: { schema: { type: 'object' } },
+    }
+    const tokens = await adapter.tokenizePrompt(messages, fmt)
+    expect(tokens).toEqual([2, 3])
+    const prepared = calls[0]![1]['messages'] as Array<Record<string, unknown>>
+    expect(prepared.map(m => m['role'])).toEqual(['system', 'user'])
+    expect(String(prepared[0]!['content'])).toContain('JSON Schema:')
+    expect(messages[0]!['content']).toBe('Review changes.')
+    expect(calls[1]).toEqual(['prompt-tokens', {}])
+  })
+
+  it('supports LineReader chunking, limits, abort, and TokenizerProcess fast paths + O(1) incremental decode', async () => {
+    // 1. LineReader chunked reads, CRLF handling, trailing EOF line, maxBytes, abort, and close.
+    const stream = new PassThrough()
+    const reader = new LineReader(stream)
+    stream.write('first\r\nseg')
+    expect(await reader.readLine()).toBe('first')
+
+    const secondPromise = reader.readLine()
+    stream.write('ment\nlast-without-nl')
+    expect(await secondPromise).toBe('segment')
+    stream.end()
+    expect(await reader.readLine()).toBe('last-without-nl')
+    expect(await reader.readLine()).toBeNull()
+    reader.close()
+
+    const limitStream = new PassThrough()
+    const limitReader = new LineReader(limitStream)
+    limitStream.write('0123456789\n')
+    await expect(limitReader.readLine(5)).rejects.toThrow(/maximum length/)
+    limitReader.close()
+
+    const abortStream = new PassThrough()
+    const abortReader = new LineReader(abortStream)
+    const ac = new AbortController()
+    const abortedRead = abortReader.readLine(undefined, ac.signal)
+    ac.abort(new Error('reader cancelled'))
+    await expect(abortedRead).rejects.toThrow('reader cancelled')
+
+    const closePending = abortReader.readLine()
+    abortReader.close()
+    expect(await closePending).toBeNull()
+
+    // 2. TokenizerProcess spawn, JSON RPC, sampleFast (S\n), and sampleSpecFast (P\n).
+    const fakeTokChild = new FakeChildProcess({
+      onWrite: (data, proc) => {
+        for (const rawLine of data.split('\n')) {
+          if (rawLine.length === 0) {
+            continue
+          }
+          if (rawLine === 'S') {
+            proc.pushStdout('42\n')
+          } else if (rawLine === 'P') {
+            proc.pushStdout('10,20,30\n')
+          } else {
+            const req = JSON.parse(rawLine) as Record<string, unknown>
+            if (req['op'] === 'ready') {
+              proc.pushStdout('{"ready":true}\n')
+            } else if (req['op'] === 'echo') {
+              proc.pushStdout(
+                `${JSON.stringify({ ok: true, got: req['v'] })}\n`,
+              )
+            } else if (req['op'] === 'bad') {
+              proc.pushStdout('{"error":"boom"}\n')
+            }
+          }
+        }
+      },
+    })
+    const tokProc = await TokenizerProcess.spawn('/bin/tok', '/model.gguf', {
+      spawnImpl: () => fakeTokChild,
+    })
+    try {
+      expect(await tokProc.request({ op: 'echo', v: 7 })).toEqual({
+        ok: true,
+        got: 7,
+      })
+      await expect(tokProc.request({ op: 'bad' })).rejects.toThrow(AdapterError)
+      expect(await tokProc.sampleFast()).toBe(42)
+      expect(await tokProc.sampleSpecFast()).toEqual([10, 20, 30])
+      expect(fakeTokChild.writes.join('')).toContain('S\nP\n')
+    } finally {
+      await tokProc.close()
+    }
+    expect(fakeTokChild.killed).toBe(true)
+
+    // 3. O(1) incremental streaming detokenize produces exact full-decode text without O(N^2) calls.
+    const vocabMap = new Map<number, string>()
+    for (let i = 1; i < 30; i++) {
+      vocabMap.set(i, `w${i} `)
+    }
+    const decodeLens: number[] = []
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: '/tmp/guest',
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            return { prompt: 'user' }
+          }
+          if (op === 'prompt-tokens') {
+            return { tokens: [1, 2, 3] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as number[]
+            decodeLens.push(toks.length)
+            return { content: toks.map(t => vocabMap.get(t) ?? '').join('') }
+          }
+          throw new Error(`unexpected op ${op}`)
+        },
+      }),
+    )
+
+    const outToks = makeRange(16, 10)
+    vi.spyOn(adapter, 'generate').mockImplementation(
+      async (_tokens, _count, options) => {
+        for (let i = 0; i < outToks.length; i++) {
+          await options?.onToken?.(outToks.slice(0, i + 1))
+        }
+        return outToks
+      },
+    )
+
+    const chunks: string[] = []
+    const res = await adapter.completion(
+      { messages: [{ role: 'user', content: 'hi' }], stream: true },
+      {
+        onText: delta => {
+          chunks.push(delta)
+        },
+      },
+    )
+    const expected = outToks.map(t => vocabMap.get(t) ?? '').join('')
+    expect(chunks.join('')).toBe(expected)
+    expect(res.text).toBe(expected)
+    expect(decodeLens.some(len => len <= 5)).toBe(true)
+  })
+
+  it('dedupes repeat templates, caches static probes, and batches draft hint tokenization via <|endoftext|>', async () => {
+    const ops: string[] = []
+    const initPayloads: Array<Record<string, unknown>> = []
+
+    const fakeTokClient: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        ops.push(op)
+        if (op === 'apply-template') {
+          return { prompt: '<|im_start|>assistant\n<think>\n' }
+        }
+        if (op === 'prompt-tokens') {
+          return { tokens: [10, 20, 30, 40, 50] }
+        }
+        if (op === 'tokenize') {
+          const parts = String(payload['content']).split('<|endoftext|>')
+          const out: number[] = []
+          parts.forEach((_part, idx) => {
+            if (idx > 0) {
+              out.push(ENDOFTEXT_TOKEN_ID)
+            }
+            out.push(100 + idx, 200 + idx, 300 + idx)
+          })
+          return { tokens: out }
+        }
+        if (op === 'init-sampler') {
+          initPayloads.push(payload)
+          return { ready: true }
+        }
+        if (op === 'detokenize') {
+          return { content: '</think>\n{"v":"a"}' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    const fakeColdSpawn: SpawnLike = () =>
+      asChildProcess(
+        new FakeChildProcess({
+          onStdinEnd: proc => {
+            proc.pushStdout('sample\ntoken 248046\n')
+            proc.finish(0)
+          },
+        }),
+      )
+
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: '/tmp/guest',
+        tokenizer: fakeTokClient,
+        spawnImpl: fakeColdSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const msgs = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: 'hi' },
+    ]
+    // First tokenizePrompt issues apply-template + prompt-tokens (2 IPCs).
+    expect(await adapter.tokenizePrompt(msgs)).toEqual([10, 20, 30, 40, 50])
+    expect(adapter.lastPromptOpensThink).toBe(true)
+    expect(ops).toEqual(['apply-template', 'prompt-tokens'])
+
+    // Exact repeat runs 0 IPCs!
+    expect(await adapter.tokenizePrompt(msgs)).toEqual([10, 20, 30, 40, 50])
+    expect(adapter.lastPromptOpensThink).toBe(true)
+    expect(ops).toEqual(['apply-template', 'prompt-tokens'])
+
+    // Static probe caches probe tokens so second call uses 0 IPCs.
+    ops.length = 0
+    await adapter.staticPrefixCheckpoint(
+      msgs,
+      null,
+      null,
+      null,
+      true,
+      makeRange(40),
+    )
+    expect(ops).toEqual(['apply-template', 'prompt-tokens'])
+    ops.length = 0
+    await adapter.staticPrefixCheckpoint(
+      msgs,
+      null,
+      null,
+      null,
+      true,
+      makeRange(40),
+    )
+    expect(ops).toEqual([])
+
+    // Batch hint tokenization runs 1 tokenize IPC for multiple fragments and passes >= 2 hints!
+    ops.length = 0
+    const fmt = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'r',
+        schema: {
+          type: 'object',
+          properties: { v: { enum: ['a', 'b'] } },
+        },
+      },
+    }
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'pick one' }],
+      response_format: fmt,
+      max_tokens: 4,
+    })
+    expect(ops.filter(op => op === 'tokenize')).toEqual(['tokenize'])
+    expect(initPayloads).toHaveLength(1)
+    const hints = initPayloads[0]!['draft_hints'] as number[][]
+    expect(Array.isArray(hints)).toBe(true)
+    expect(hints.length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('records vcpus, isa, PROFILE metrics, and STOPPED_BY_CALLBACK stickiness in telemetry', async () => {
+    const cases: Array<{
+      stdoutLines: string[]
+      expectedVcpus: number
+      expectedIsa: string
+    }> = [
+      {
+        stdoutLines: [
+          'Gemma weights ready\n',
+          'SMP workers ready: 4\n',
+          'ISA: avx512-vnni\n',
+          'token 7\n',
+        ],
+        expectedVcpus: 4,
+        expectedIsa: 'avx512-vnni',
+      },
+      {
+        stdoutLines: [
+          'Gemma weights ready\n',
+          'SMP unavailable; using one CPU\n',
+          'ISA: avx2-f16c\n',
+          'token 7\n',
+        ],
+        expectedVcpus: 1,
+        expectedIsa: 'avx2-f16c',
+      },
+    ]
+
+    for (const testCase of cases) {
+      const stdoutChunks: string[] = []
+      const adapter = registerAdapter(
+        new MetalAdapter({
+          guestDir: 'unused',
+          tokenizer: () => ({}),
+          stdoutWrite: s => {
+            stdoutChunks.push(s)
+          },
+          spawnImpl: () =>
+            asChildProcess(
+              new FakeChildProcess({
+                onStdinEnd: proc => {
+                  proc.pushStdout(testCase.stdoutLines.join(''))
+                  proc.finish(0)
+                },
+              }),
+            ),
+        }),
+      )
+
+      const result = await adapter.generate([1, 2], 1)
+      expect(result).toEqual([7])
+      const telemetry = parseTelemetryLines(stdoutChunks)
+      expect(telemetry).toHaveLength(1)
+      expect(telemetry[0]!['vcpus']).toBe(testCase.expectedVcpus)
+      expect(telemetry[0]!['isa']).toBe(testCase.expectedIsa)
+      expect(telemetry[0]).not.toHaveProperty('profile')
+    }
+
+    // PROFILE: parsing converts tenths-of-ms integers to 1-decimal numbers.
+    const profileOut: string[] = []
+    const profileAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: () => ({}),
+        stdoutWrite: s => {
+          profileOut.push(s)
+        },
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout(
+                  'Gemma weights ready\n' +
+                    'SMP workers ready: 4\n' +
+                    'ISA: avx512-vnni\n' +
+                    'PROFILE: matvec=521 global=284 local=92 prep=43 gelu=31 norm=18\n' +
+                    'token 7\n',
+                )
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+    expect(await profileAdapter.generate([1, 2], 1)).toEqual([7])
+    const profileTelemetry = parseTelemetryLines(profileOut)
+    expect(profileTelemetry).toHaveLength(1)
+    expect(profileTelemetry[0]!['profile']).toEqual({
+      matvec: 52.1,
+      global: 28.4,
+      local: 9.2,
+      prep: 4.3,
+      gelu: 3.1,
+      norm: 1.8,
+    })
+
+    // STOPPED_BY_CALLBACK stays sticky even when cold child exits via SIGTERM.
+    const stopAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: () => ({}),
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout('token 7\ntoken 8\n')
+              },
+            }),
+          ),
+      }),
+    )
+    const stoppedTokens = await stopAdapter.generate([1, 2], 2, {
+      onToken: generated => generated.length === 1,
+    })
+    expect(stoppedTokens).toEqual([7])
+
+    // prefix_mismatch_at is logged in metal-generation telemetry on miss and omitted on hit.
+    const mismatchOut: string[] = []
+    const mismatchFixture = createGuestFixture('telemetry-mismatch', 4096)
+    const mismatchAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: mismatchFixture.guestDir,
+        model: mismatchFixture.modelPath,
+        prefixCacheDir: mismatchFixture.cacheDir,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        stdoutWrite: s => {
+          mismatchOut.push(s)
+        },
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout('cache saved: 160\ntoken 7\n')
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+    mismatchAdapter.prefixCache.machine.setCache({
+      abi: 'qwen35-4b-q6_k-prefix-v4',
+      context: DEFAULT_CONTEXT,
+      model: mismatchAdapter.prefixCache.prefixModelIdentity,
+      checkpoint: 288,
+      tokens: makeRange(288),
+    })
+    const diverged = [...makeRange(173), 8888, ...makeRange(226, 174)]
+    const missPlan = mismatchAdapter.prefixCache.plan(diverged, 128)
+    expect(missPlan.reuseCheckpoint).toBe(0)
+    expect(missPlan.saveCheckpoint).toBe(160)
+    await mismatchAdapter.generate(diverged, 1, {
+      reuseCheckpoint: missPlan.reuseCheckpoint,
+      saveCheckpoint: missPlan.saveCheckpoint,
+    })
+    const missTelemetry = parseTelemetryLines(mismatchOut)
+    expect(missTelemetry).toHaveLength(1)
+    expect(missTelemetry[0]!['prefix_mismatch_at']).toBe(173)
+  })
+
+  it('reuses persistent warm guest VM, writes TOKEN_BASE/PERSISTENT_REQ layout, and drains early stop', async () => {
+    const fixture = createGuestFixture('warm-reuse')
+    const writes: string[] = []
+    let samplerPath = ''
+    let spawnCount = 0
+    let reqNum = 0
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      spawnCount += 1
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            writes.push(data)
+            if (data === 'go\n') {
+              reqNum += 1
+              if (reqNum === 1) {
+                proc.pushStdout('token 11\ntoken 22\nrequest-done\n')
+              } else {
+                proc.pushStdout('token 33\ntoken 44\nrequest-done\n')
+              }
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const out1 = await adapter.generate([1, 2, 3], 2)
+    expect(out1).toEqual([11, 22])
+    expect(readSamplerBytes(samplerPath, TOKEN_BASE_BYTES, 6)).toEqual(
+      Buffer.from('1,2,3\0', 'ascii'),
+    )
+    expect(readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 6)).toEqual([
+      2, 0, 0, 0, 0, 0,
+    ])
+
+    // Second request triggers early stop after token 33 and keeps the warm VM alive.
+    const out2 = await adapter.generate([4, 5], 5, {
+      onToken: toks => toks.length >= 1,
+    })
+    expect(out2).toEqual([33])
+    expect(spawnCount).toBe(1)
+    expect(writes).toEqual(['go\n', 'go\n'])
+    expect(
+      readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES + 20, 1)[0],
+    ).toBe(1)
+    expect(adapter.warmGuestAlive).toBe(true)
+
+    await adapter.close()
+    expect(writes).toContain('quit\n')
+    expect(adapter.warmGuestAlive).toBe(false)
+  })
+
+  it('handles sample-spec batch accept and mid-batch early stop drain with SAMPLER_SYNC_BYTES', async () => {
+    const fixture = createGuestFixture('spec-batch')
+    const tokCalls: string[] = []
+    let samplerPath = ''
+    let reqNum = 0
+
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        tokCalls.push(op)
+        if (op === 'init-sampler') {
+          return { ready: true }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => {
+        tokCalls.push('sample')
+        return 10
+      },
+      sampleSpecFast: async () => {
+        tokCalls.push('sample-spec')
+        return [20, 30, 40]
+      },
+      close: async () => {},
+    }
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              reqNum += 1
+              if (reqNum === 1) {
+                proc.pushStdout(
+                  'sample\ntoken 10\nsample-spec\ntoken 20\ntoken 30\ntoken 40\nrequest-done\n',
+                )
+              } else {
+                proc.pushStdout(
+                  'sample-spec\ntoken 20\ntoken 30\nsample-spec\nrequest-done\n',
+                )
+              }
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: fakeTok,
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const sampler = {
+      temperature: 0,
+      top_p: 1,
+      top_k: 1,
+      seed: 0,
+      prompt_tokens: [1, 2],
+    }
+    const out1 = await adapter.generate([1, 2, 3], 4, { sampler })
+    expect(out1).toEqual([10, 20, 30, 40])
+    expect(tokCalls).toEqual(['init-sampler', 'sample', 'sample-spec'])
+
+    // Second request stops mid-spec-batch after token 20 and drains a follow-up sample-spec cleanly.
+    const out2 = await adapter.generate([1, 2, 3], 4, {
+      sampler,
+      onToken: toks => toks.length >= 1,
+    })
+    expect(out2).toEqual([20])
+    expect(readSamplerU32Array(samplerPath, SAMPLER_SYNC_BYTES, 1)[0]).toBe(1)
+    expect(
+      readSamplerU32Array(samplerPath, SAMPLER_SYNC_BYTES + 128, 1)[0],
+    ).toBe(0)
+    expect(adapter.warmGuestAlive).toBe(true)
+  })
+
+  it('seeds warm guest SAMPLER_HINT_COUNT_BYTES and passes draft_hints to init-sampler on cold warm start', async () => {
+    const fixture = createGuestFixture('warm-hints')
+    const initPayloads: Array<Record<string, unknown>> = []
+    let samplerPath = ''
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout('sample\ntoken 248046\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            return { prompt: 'user' }
+          }
+          if (op === 'prompt-tokens') {
+            return { tokens: [1, 2, 3] }
+          }
+          if (op === 'tokenize') {
+            return { tokens: [10, 20, 30, 40] }
+          }
+          if (op === 'init-sampler') {
+            initPayloads.push(payload)
+            return { ready: true }
+          }
+          if (op === 'sample') {
+            return { token: 248_046 }
+          }
+          if (op === 'detokenize') {
+            return { content: '{"verdict":"no finding"}' }
+          }
+          throw new Error(`unexpected op ${op}`)
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const fmt = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'review',
+        schema: {
+          oneOf: [
+            {
+              type: 'object',
+              properties: { verdict: { const: 'no finding' } },
+            },
+            {
+              type: 'object',
+              properties: {
+                verdict: { const: 'finding' },
+                line: { type: 'integer' },
+              },
+            },
+          ],
+        },
+      },
+    }
+
+    const result = await adapter.completion({
+      messages: [{ role: 'user', content: 'review' }],
+      response_format: fmt,
+      max_tokens: 4,
+    })
+    expect(result.parsed).toEqual({ verdict: 'no finding' })
+    expect(initPayloads).toHaveLength(1)
+    expect(initPayloads[0]).toHaveProperty('draft_hints')
+    expect(
+      (initPayloads[0]!['draft_hints'] as number[][]).length,
+    ).toBeGreaterThan(0)
+
+    const hintCount = readSamplerU32Array(
+      samplerPath,
+      SAMPLER_HINT_COUNT_BYTES,
+      1,
+    )[0]!
+    expect(hintCount).toBeGreaterThan(0)
+    const firstHintTokens = readSamplerU32Array(
+      samplerPath,
+      SAMPLER_HINT_TOKENS_BYTES,
+      4,
+    )
+    expect(firstHintTokens).toEqual([10, 20, 30, 40])
+  })
+
+  it('skips Slot 0 checkpoint on RAM slot hit (guestSaveCheckpoint=0) and parses spec-stats', async () => {
+    const fixture = createGuestFixture('skip-slot0')
+    const stdoutChunks: string[] = []
+    let samplerPath = ''
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout(
+                'cache restored: 288\nspec-stats 4 9\ntoken 11\ntoken 22\nrequest-done\n',
+              )
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: s => {
+          stdoutChunks.push(s)
+        },
+      }),
+    )
+
+    const toksA = makeRange(300, 100)
+    const toksB = makeRange(300, 2000)
+
+    // Populate RAM slot 1 with A, and Slot 0 + RAM slot 2 with B.
+    adapter.prefixCache.plan(toksA)
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+
+    adapter.prefixCache.plan(toksB)
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+
+    // Hit RAM slot 1 with exact aligned length (288) -> must pass guestSaveCheckpoint=0 to guest!
+    const queryA = [...toksA.slice(0, 288), 999, 998]
+    const plan = adapter.prefixCache.plan(queryA)
+    expect(plan.reuseCheckpoint).toBe(288)
+    expect(plan.saveCheckpoint).toBe(288)
+    expect(plan.reuseSlot).toBe(1)
+    expect(plan.skipSlot0Save).toBe(true)
+
+    const out = await adapter.generate(queryA, 2, {
+      reuseCheckpoint: plan.reuseCheckpoint,
+      saveCheckpoint: plan.saveCheckpoint,
+    })
+    expect(out).toEqual([11, 22])
+
+    const req = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 13)
+    // Field 3: reuseCheckpoint (288), Field 4: guestSaveCheckpoint (0), Field 6: reuseSlot (1).
+    expect(req[3]).toBe(288)
+    expect(req[4]).toBe(0)
+    expect(req[6]).toBe(1)
+
+    const telemetry = parseTelemetryLines(stdoutChunks)
+    expect(telemetry).toHaveLength(1)
+    expect(telemetry[0]!['saved_prefix_tokens']).toBe(288)
+    expect(telemetry[0]!['spec_events']).toBe(4)
+    expect(telemetry[0]!['spec_accepted_drafts']).toBe(9)
+    expect(telemetry[0]!['reuse_slot']).toBe(1)
+
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+    // Slot 0 still holds B because guest skipped model_checkpoint(0).
+    expect(adapter.prefixCache.cache?.tokens).toEqual(toksB.slice(0, 288))
+  })
+
+  it('batches sync-out-batch with async persist, joins on close(), and hydrates sync-file-in on preboot', async () => {
+    const fixture = createGuestFixture('batch-sync')
+    const writesOut: string[] = []
+
+    const spawnOut: SpawnLike = () =>
+      asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+              return
+            }
+            writesOut.push(data)
+            if (data.startsWith('sync-out-batch\n')) {
+              proc.pushStdout('synced\n')
+            }
+          },
+        }),
+      )
+
+    const adapter1 = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        asyncPersist: true,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnOut,
+      }),
+    )
+
+    // Boot warm guest so sync-out-batch runs against live warm proc.
+    const preboot1 = adapter1.startWarmGuestBackground()
+    expect(preboot1).not.toBeNull()
+    await preboot1
+    expect(adapter1.warmGuestAlive).toBe(true)
+
+    const tokens = makeRange(160, 100)
+    adapter1.prefixCache.plan(tokens)
+    adapter1.prefixCache.machine.markStarted()
+    adapter1.prefixCache.machine.markSaved()
+    await adapter1.prefixCache.commitPrefixCache()
+
+    // Single batched sync-out-batch command instead of per-slice round trips.
+    expect(writesOut).toHaveLength(1)
+    expect(writesOut[0]!.startsWith('sync-out-batch\n')).toBe(true)
+    expect(writesOut[0]!.endsWith('\nend\n')).toBe(true)
+
+    // close() must join the background flush promise before returning.
+    await adapter1.close()
+    const metaPath = join(fixture.cacheDir, 'prefix-cache.json')
+    const binPath = join(fixture.cacheDir, 'prefix-cache.bin')
+    expect(existsSync(metaPath)).toBe(true)
+    expect(existsSync(binPath)).toBe(true)
+
+    // Second adapter defers binary load for warm guest and uses sync-file-in during background preboot.
+    const writesIn: string[] = []
+    const spawnIn: SpawnLike = () =>
+      asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+              return
+            }
+            writesIn.push(data)
+            if (data.startsWith('sync-file-in ')) {
+              proc.pushStdout('synced\n')
+            }
+          },
+        }),
+      )
+
+    const adapter2 = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnIn,
+      }),
+    )
+
+    expect(adapter2.prefixCache.deferredPrefixBin).not.toBeNull()
+    const bootPromise = adapter2.startWarmGuestBackground()
+    expect(bootPromise).not.toBeNull()
+    await bootPromise
+    expect(adapter2.warmGuestAlive).toBe(true)
+    expect(adapter2.prefixCache.deferredPrefixBin).toBeNull()
+    expect(writesIn).toHaveLength(1)
+    expect(writesIn[0]!.startsWith(`sync-file-in 144 ${binPath}\n`)).toBe(true)
+    expect(writesIn[0]!.endsWith('\nend\n')).toBe(true)
+  })
+
+  it('auto-detects draft.gguf, wires --draft-fd/--draft-bytes/draft_bytes=, parses draft-stats, and honors disable override', async () => {
+    const fixture = createGuestFixture('draft-detect')
+    const draftPath = join(fixture.guestDir, 'draft.gguf')
+    const draftBytes = 123_456
+    writeFileSync(draftPath, Buffer.alloc(draftBytes))
+
+    // 1. Auto-detects <guestDir>/draft.gguf and passes --draft-fd, --draft-bytes, stdio fds, and draft_bytes=.
+    let capturedArgs: string[] = []
+    let capturedFds: number[] = []
+    const stdout1: string[] = []
+
+    const spawnWithDraft: SpawnLike = (_cmd, args, options: SpawnOptions) => {
+      capturedArgs = [...args]
+      const stdio = Array.isArray(options.stdio) ? options.stdio : []
+      capturedFds = stdio
+        .slice(3)
+        .filter((entry): entry is number => typeof entry === 'number')
+      // Both host fds must be open during spawn().
+      for (const fd of capturedFds) {
+        expect(fstatSync(fd).size).toBeGreaterThanOrEqual(0)
+      }
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout(
+                'spec-stats 2 5\ndraft-stats 7 14 21\ntoken 11\ntoken 22\nrequest-done\n',
+              )
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnWithDraft,
+        stdoutWrite: s => {
+          stdout1.push(s)
+        },
+        env: {},
+      }),
+    )
+
+    expect(adapter.draftModelPath).toBe(draftPath)
+    expect(await adapter.generate([1, 2, 3], 2)).toEqual([11, 22])
+
+    expect(capturedArgs).toContain('--draft-fd')
+    expect(capturedArgs).toContain('--draft-bytes')
+    expect(capturedArgs[capturedArgs.indexOf('--draft-fd') + 1]).toBe('4')
+    expect(
+      Number(capturedArgs[capturedArgs.indexOf('--draft-bytes') + 1]),
+    ).toBe(draftBytes)
+    expect(capturedFds).toHaveLength(2)
+    const cmdline = capturedArgs[capturedArgs.indexOf('--cmdline') + 1]!
+    expect(cmdline.split(' ')).toContain(`draft_bytes=${draftBytes}`)
+    // Verify draft fd was closed cleanly in finally after spawn().
+    expect(() => fstatSync(capturedFds[1]!)).toThrow()
+
+    const telemetry1 = parseTelemetryLines(stdout1)
+    expect(telemetry1).toHaveLength(1)
+    expect(telemetry1[0]!['draft_events']).toBe(7)
+    expect(telemetry1[0]!['draft_accepted']).toBe(14)
+    expect(telemetry1[0]!['draft_drafted']).toBe(21)
+    expect(telemetry1[0]!['spec_events']).toBe(2)
+    expect(telemetry1[0]!['spec_accepted_drafts']).toBe(5)
+    await adapter.close()
+
+    // 2. AIAH_METAL_DISABLE_DRAFT=true disables auto-detection and omits draft flags/cmdline/telemetry.
+    let disabledArgs: string[] = []
+    let disabledFds: number[] = []
+    const stdout2: string[] = []
+
+    const spawnDisabled: SpawnLike = (_cmd, args, options: SpawnOptions) => {
+      disabledArgs = [...args]
+      const stdio = Array.isArray(options.stdio) ? options.stdio : []
+      disabledFds = stdio
+        .slice(3)
+        .filter((entry): entry is number => typeof entry === 'number')
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout('token 11\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const disabledAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnDisabled,
+        stdoutWrite: s => {
+          stdout2.push(s)
+        },
+        env: { AIAH_METAL_DISABLE_DRAFT: 'true' },
+      }),
+    )
+
+    expect(disabledAdapter.draftModelPath).toBeNull()
+    expect(await disabledAdapter.generate([1, 2, 3], 1)).toEqual([11])
+    expect(disabledArgs).not.toContain('--draft-fd')
+    expect(disabledArgs).not.toContain('--draft-bytes')
+    expect(disabledFds).toHaveLength(1)
+    const cmdline2 = disabledArgs[disabledArgs.indexOf('--cmdline') + 1]!
+    expect(cmdline2).not.toContain('draft_bytes=')
+
+    const telemetry2 = parseTelemetryLines(stdout2)
+    expect(telemetry2).toHaveLength(1)
+    expect(telemetry2[0]).not.toHaveProperty('draft_events')
+    expect(telemetry2[0]).not.toHaveProperty('draft_accepted')
+    expect(telemetry2[0]).not.toHaveProperty('draft_drafted')
+  })
+
+  it('parses draft-stats during early-stop drain', async () => {
+    const fixture = createGuestFixture('draft-drain')
+    const stdoutChunks: string[] = []
+
+    const fakeSpawn: SpawnLike = () =>
+      asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout('token 11\ndraft-stats 3 6 9\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: s => {
+          stdoutChunks.push(s)
+        },
+      }),
+    )
+
+    const out = await adapter.generate([1, 2, 3], 4, {
+      onToken: toks => toks.length >= 1,
+    })
+    expect(out).toEqual([11])
+
+    const telemetry = parseTelemetryLines(stdoutChunks)
+    expect(telemetry).toHaveLength(1)
+    expect(telemetry[0]!['draft_events']).toBe(3)
+    expect(telemetry[0]!['draft_accepted']).toBe(6)
+    expect(telemetry[0]!['draft_drafted']).toBe(9)
+  })
+
+  it('gives mtp.bin precedence over draft.gguf and respects AIAH_METAL_DISABLE_DRAFT', async () => {
+    const fixture = createGuestFixture('mtp-precedence')
+    const mtpPath = join(fixture.guestDir, 'mtp.bin')
+    const draftPath = join(fixture.guestDir, 'draft.gguf')
+    const mtpBytes = 65_536
+    const draftBytes = 123_456
+    writeFileSync(
+      mtpPath,
+      Buffer.concat([Buffer.from('MTP1'), Buffer.alloc(mtpBytes - 4)]),
+    )
+    writeFileSync(
+      draftPath,
+      Buffer.concat([Buffer.from('GGUF'), Buffer.alloc(draftBytes - 4)]),
+    )
+
+    // 1. mtp.bin takes precedence over draft.gguf.
+    let capturedArgs: string[] = []
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      capturedArgs = [...args]
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout('token 11\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+
+    expect(adapter.draftModelPath).toBe(mtpPath)
+    expect(adapter.isMtpActive()).toBe(true)
+    expect(await adapter.generate([1, 2, 3], 1)).toEqual([11])
+    expect(
+      Number(capturedArgs[capturedArgs.indexOf('--draft-bytes') + 1]),
+    ).toBe(mtpBytes)
+    const cmdline = capturedArgs[capturedArgs.indexOf('--cmdline') + 1]!
+    expect(cmdline.split(' ')).toContain(`draft_bytes=${mtpBytes}`)
+    await adapter.close()
+
+    // 2. AIAH_METAL_DISABLE_DRAFT=true disables mtp.bin auto-detection.
+    const disabled = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        env: { AIAH_METAL_DISABLE_DRAFT: 'true' },
+      }),
+    )
+    expect(disabled.draftModelPath).toBeNull()
+    expect(disabled.isMtpActive()).toBe(false)
+    await disabled.close()
+
+    // 3. Falls back to draft.gguf when mtp.bin is absent.
+    unlinkSync(mtpPath)
+    const fallback = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        env: {},
+      }),
+    )
+    expect(fallback.draftModelPath).toBe(draftPath)
+    expect(fallback.isMtpActive()).toBe(false)
+  })
+
+  it('sets write_logits=0 for pure greedy sampler and 1 for non-greedy or penalized samplers', async () => {
+    const fixture = createGuestFixture('write-logits')
+    let samplerPath = ''
+    let nextWithSampler = false
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout(
+                nextWithSampler
+                  ? 'sample\ntoken 42\nrequest-done\n'
+                  : 'token 42\nrequest-done\n',
+              )
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: op => (op === 'sample' ? { token: 42 } : { ready: true }),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const cases: Array<readonly [Record<string, unknown> | null, number]> = [
+      [null, 0],
+      [
+        {
+          temperature: 0,
+          top_k: 1,
+          presence_penalty: 0,
+          frequency_penalty: 0,
+        },
+        0,
+      ],
+      [
+        {
+          temperature: 0.7,
+          top_k: 40,
+          presence_penalty: 0,
+          frequency_penalty: 0,
+        },
+        1,
+      ],
+      [
+        {
+          temperature: 0,
+          top_k: 1,
+          presence_penalty: 0.5,
+          frequency_penalty: 0,
+        },
+        1,
+      ],
+    ]
+
+    for (const [samplerCfg, expectedWriteLogits] of cases) {
+      nextWithSampler = samplerCfg !== null
+      expect(
+        await adapter.generate([1, 2, 3], 1, { sampler: samplerCfg }),
+      ).toEqual([42])
+      const req = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 13)
+      expect(req[12]).toBe(expectedWriteLogits)
+    }
+  })
+
+  it('overlaps startWarmGuestBackground with TokenizerProcess initialization', async () => {
+    const fixture = createGuestFixture('overlap-init', 4096)
+    const events: string[] = []
+
+    vi.spyOn(
+      MetalAdapter.prototype,
+      'startWarmGuestBackground',
+    ).mockImplementation(() => {
+      events.push('warm-start')
+      return null
+    })
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => {
+          events.push('tokenizer-init')
+          return makeNoopTokenizer()
+        },
+        context: DEFAULT_CONTEXT,
+        startWarmGuest: true,
+      }),
+    )
+
+    expect(events).toEqual(['warm-start', 'tokenizer-init'])
+    await adapter.close()
+  })
+
+  it('orders tokenizer before stage-file wait, refreshes mtp.bin and model identity, enforces timeout, and writes pidfile atomically', async () => {
+    const fixture = createGuestFixture('stage-wait')
+    const stageFile = join(fixture.guestDir, '.staged-ready')
+    const pidFile = join(fixture.guestDir, 'nested', 'serve.pid')
+
+    // 1. Atomic writePidfile creates parent dirs and leaves no temp files.
+    writePidfile(pidFile)
+    expect(readFileSync(pidFile, 'utf8')).toBe(`${process.pid}\n`)
+    expect(readdirSync(join(fixture.guestDir, 'nested'))).toEqual(['serve.pid'])
+
+    // 2. Stage-file ordering: tokenizer starts BEFORE stage file, then mtp.bin & model.gguf update, then warm guest starts.
+    const initialModelStat = statSync(fixture.modelPath, { bigint: true })
+    const events: Array<readonly [string, boolean]> = []
+    let stageTimer: ReturnType<typeof setTimeout> | null = null
+
+    vi.spyOn(
+      MetalAdapter.prototype,
+      'startWarmGuestBackground',
+    ).mockImplementation(function (this: MetalAdapter) {
+      events.push(['warm_started', this.isMtpActive()])
+      return null
+    })
+
+    try {
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          tokenizerBin: 'unused-tokenizer',
+          tokenizerFactory: async () => {
+            events.push(['tokenizer_started', existsSync(stageFile)])
+            stageTimer = setTimeout(() => {
+              writeFileSync(
+                join(fixture.guestDir, 'mtp.bin'),
+                Buffer.concat([Buffer.from('MTP1'), Buffer.alloc(60)]),
+              )
+              // Grow model.gguf to simulate download-model updating ranges 1..N.
+              const fd = openSync(fixture.modelPath, 'r+')
+              try {
+                ftruncateSync(fd, Number(initialModelStat.size) + 4096)
+              } finally {
+                closeSync(fd)
+              }
+              events.push(['stage_written', true])
+              writeFileSync(stageFile, 'ok\n', 'utf8')
+            }, 40)
+            return makeNoopTokenizer()
+          },
+          context: DEFAULT_CONTEXT,
+          startWarmGuest: true,
+          waitForStageFile: stageFile,
+          stageWaitTimeoutMs: 5000,
+          env: {},
+        }),
+      )
+
+      expect(events).toEqual([
+        ['tokenizer_started', false],
+        ['stage_written', true],
+        ['warm_started', true],
+      ])
+      expect(adapter.draftModelPath).toBe(join(fixture.guestDir, 'mtp.bin'))
+      expect(adapter.isMtpActive()).toBe(true)
+      const refreshedIdentity = adapter.prefixCache.prefixModelIdentity
+      expect(Array.isArray(refreshedIdentity)).toBe(true)
+      expect((refreshedIdentity as readonly bigint[])[2]).toBe(
+        initialModelStat.size + 4096n,
+      )
+      await adapter.close()
+    } finally {
+      if (stageTimer !== null) {
+        clearTimeout(stageTimer)
+      }
+    }
+
+    // 3. Timeout path rejects cleanly when stage file never appears.
+    const missingStage = join(fixture.guestDir, '.never-created')
+    await expect(
+      MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        waitForStageFile: missingStage,
+        stageWaitTimeoutMs: 50,
+      }),
+    ).rejects.toThrow(/Timed out waiting for stage file/)
+  })
+
+  it('computes aligned staticPrefixCheckpoint with empty user probe, saves static checkpoint, and preserves disk on hit', async () => {
+    // 1. staticPrefixCheckpoint aligned LCP + Qwen3.5 empty user turn probe.
+    const staticPrefix = makeRange(300)
+    const staticTokens = [...staticPrefix, 9001, 9002, 9003]
+    const fullTokens = [...staticPrefix, ...makeRange(200, 5000)]
+    const seen: Array<Array<Record<string, unknown>>> = []
+
+    const probeAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<Record<string, unknown>>
+            if (!msgs.some(m => m['role'] === 'user')) {
+              throw new AdapterError(
+                'No user query found in messages.',
+                502,
+                'tokenizer_error',
+              )
+            }
+            seen.push(msgs)
+            return { prompt: 'rendered' }
+          }
+          const last = seen[seen.length - 1]!
+          const lastMsg = last[last.length - 1]!
+          if (lastMsg['role'] === 'user' && lastMsg['content'] === '') {
+            return { tokens: staticTokens }
+          }
+          return { tokens: fullTokens }
+        },
+      }),
+    )
+
+    const messages = [
+      { role: 'system', content: 'static system instructions' },
+      { role: 'user', content: 'PR diff' },
+    ]
+    // 300 common tokens rounds down to 288 (18 * 16).
+    expect(
+      await probeAdapter.staticPrefixCheckpoint(
+        messages,
+        null,
+        null,
+        null,
+        true,
+        fullTokens,
+      ),
+    ).toBe(288)
+    expect(seen[seen.length - 1]).toEqual([
+      { role: 'system', content: 'static system instructions' },
+      { role: 'user', content: '' },
+    ])
+
+    // Exact multiple of 16 across entire prompt still leaves >= 1 suffix token.
+    const exactMultiple = makeRange(256)
+    expect(
+      await probeAdapter.staticPrefixCheckpoint(
+        [{ role: 'system', content: 'only system' }],
+        null,
+        null,
+        null,
+        true,
+        exactMultiple,
+      ),
+    ).toBe(240)
+
+    // User-only prompt without tools or response_format has no static prefix.
+    expect(
+      await probeAdapter.staticPrefixCheckpoint(
+        [{ role: 'user', content: 'hello' }],
+        null,
+        null,
+        null,
+        true,
+        fullTokens,
+      ),
+    ).toBe(0)
+
+    // User-only prompt WITH tools probes with a synthetic empty user turn.
+    const tools = [
+      {
+        type: 'function' as const,
+        function: {
+          name: 'read_file',
+          description: 'Read',
+          parameters: {},
+          strict: false,
+        },
+      },
+    ]
+    seen.length = 0
+    expect(
+      await probeAdapter.staticPrefixCheckpoint(
+        [{ role: 'user', content: 'hello' }],
+        null,
+        tools,
+        null,
+        true,
+        fullTokens,
+      ),
+    ).toBe(288)
+    expect(seen[seen.length - 1]).toEqual([{ role: 'user', content: '' }])
+
+    // 2. End-to-end completion() threads staticPrefixCheckpoint on cold miss and preserves disk on hit.
+    const fixture = createGuestFixture('static-cp', 4096)
+    const run1Tokens = makeRange(500)
+    const run2Tokens = [...makeRange(288), ...makeRange(490 - 288, 7000)]
+
+    const adapter1 = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+      }),
+    )
+    vi.spyOn(adapter1, 'tokenizePrompt').mockImplementation(async msgs => {
+      const list = msgs as Array<Record<string, unknown>>
+      const last = list[list.length - 1]
+      if (last?.['role'] === 'user' && last['content'] === '') {
+        return [...makeRange(300), 9999]
+      }
+      return run1Tokens
+    })
+    const plans1: Array<readonly [number, number]> = []
+    vi.spyOn(adapter1, 'generate').mockImplementation(
+      async (_tokens, _count, options) => {
+        plans1.push([
+          options?.reuseCheckpoint ?? 0,
+          options?.saveCheckpoint ?? 0,
+        ])
+        return [7, 1]
+      },
+    )
+    vi.spyOn(adapter1, 'decode').mockResolvedValue('ok')
+
+    await adapter1.completion({
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'diff 1' },
+      ],
+      max_tokens: 4,
+    })
+    expect(plans1).toEqual([[0, 288]])
+    await adapter1.close()
+
+    const metaPath = join(fixture.cacheDir, 'prefix-cache.json')
+    const binPath = join(fixture.cacheDir, 'prefix-cache.bin')
+    const meta1 = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(meta1['checkpoint']).toBe(288)
+    expect(meta1['tokens']).toEqual(run1Tokens.slice(0, 288))
+    const binMtimeBefore = statSync(binPath, { bigint: true }).mtimeNs
+
+    // Second fresh adapter hits 288 from disk, advances RAM checkpoint to 480, and preserves disk at 288.
+    const adapter2 = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+      }),
+    )
+    vi.spyOn(adapter2, 'tokenizePrompt').mockResolvedValue(run2Tokens)
+    const plans2: Array<readonly [number, number]> = []
+    vi.spyOn(adapter2, 'generate').mockImplementation(
+      async (_tokens, _count, options) => {
+        plans2.push([
+          options?.reuseCheckpoint ?? 0,
+          options?.saveCheckpoint ?? 0,
+        ])
+        return [7, 1]
+      },
+    )
+    vi.spyOn(adapter2, 'decode').mockResolvedValue('ok')
+
+    await adapter2.completion({
+      messages: [
+        { role: 'system', content: 'sys' },
+        { role: 'user', content: 'diff 2' },
+      ],
+      max_tokens: 4,
+    })
+    expect(plans2).toEqual([[288, 480]])
+    expect(adapter2.prefixCache.cache?.checkpoint).toBe(480)
+    const metaAfter = JSON.parse(readFileSync(metaPath, 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(metaAfter['checkpoint']).toBe(288)
+    expect(metaAfter['tokens']).toEqual(run1Tokens.slice(0, 288))
+    expect(statSync(binPath, { bigint: true }).mtimeNs).toBe(binMtimeBefore)
+  })
+})

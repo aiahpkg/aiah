@@ -1,0 +1,1204 @@
+/**
+ * @file Download and verify pinned GGUF ranges with HTTP/1.1 keep-alive
+ *   pooling.
+ */
+
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
+import {
+  open,
+  realpath,
+  rename,
+  rm,
+  truncate,
+  writeFile,
+} from 'node:fs/promises'
+import http from 'node:http'
+import type { IncomingMessage } from 'node:http'
+import https from 'node:https'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import type { Readable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import { parseArgs, promisify } from 'node:util'
+
+import { isMainModule } from '../../src/is-main-module.mts'
+
+const execFileAsync = promisify(execFile)
+
+export const MIB = 1024 * 1024
+export const COPY_BUFFER_SIZE = 1024 * 1024
+export const RANGE_SIZE = 32 * MIB
+export const WORKERS = 16
+export const SEED_LIMIT = 8
+export const SEED_BYTES = SEED_LIMIT * RANGE_SIZE
+export const SHARED_MEMORY = '/dev/shm'
+export const SHA256 = /^[0-9a-f]{64}$/
+export const MAX_ATTEMPTS = 3
+export const MAX_REDIRECTS = 5
+export const REQUEST_TIMEOUT = 20
+export const RETRYABLE_HTTP: ReadonlySet<number> = new Set([408, 425, 429])
+export const REDIRECT_HTTP: ReadonlySet<number> = new Set([
+  301, 302, 303, 307, 308,
+])
+
+const RANGE_LAYOUT_RE = /^ranges ([1-9][0-9]*) ([1-9][0-9]*)$/
+const NUMERIC_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+
+export class TransientRangeError extends Error {
+  readonly retryAfter: number | null
+
+  constructor(
+    message: string,
+    retryAfter: number | null = null,
+    options?: ErrorOptions,
+  ) {
+    super(message, options)
+    this.name = 'TransientRangeError'
+    this.retryAfter = retryAfter
+  }
+}
+
+export class PermanentRangeError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'PermanentRangeError'
+  }
+}
+
+export class DownloadCancelled extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'DownloadCancelled'
+  }
+}
+
+export class Model {
+  readonly repo: string
+  readonly revision: string
+  readonly filename: string
+  readonly digest: string
+  readonly size: number
+  readonly baseUrl: string | undefined
+
+  constructor(
+    repo: string,
+    revision: string,
+    filename: string,
+    digest: string,
+    size: number,
+    baseUrl?: string,
+  ) {
+    this.repo = repo
+    this.revision = revision
+    this.filename = filename
+    this.digest = digest
+    this.size = size
+    this.baseUrl = baseUrl
+  }
+
+  get url(): string {
+    const rawBase =
+      this.baseUrl ??
+      process.env['AIAH_HF_BASE_URL'] ??
+      'https://huggingface.co'
+    const base = rawBase.replace(/\/+$/, '')
+    return `${base}/${this.repo}/resolve/${this.revision}/${this.filename}`
+  }
+}
+
+export class Pin {
+  readonly model: Model
+  readonly workers: number
+  readonly bounds: ReadonlyArray<readonly [number, number]>
+  readonly digests: readonly string[]
+
+  constructor(
+    model: Model,
+    workers: number,
+    bounds: ReadonlyArray<readonly [number, number]>,
+    digests: readonly string[],
+  ) {
+    this.model = model
+    this.workers = workers
+    this.bounds = bounds
+    this.digests = digests
+  }
+}
+
+export interface KeepAlivePoolOptions {
+  timeoutMs?: number
+  maxSockets?: number
+}
+
+export interface PoolResponse {
+  finalUrl: string
+  response: IncomingMessage
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) {
+    return true
+  }
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function parseHttpUrl(rawUrl: string): URL {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new PermanentRangeError(`invalid URL: ${rawUrl}`)
+  }
+  const scheme = parsed.protocol.slice(0, -1).toLowerCase()
+  if (scheme !== 'http' && scheme !== 'https') {
+    throw new PermanentRangeError(`unsupported URL scheme: ${scheme}`)
+  }
+  if (!parsed.hostname) {
+    throw new PermanentRangeError(`invalid URL: ${rawUrl}`)
+  }
+  return parsed
+}
+
+async function drainResponse(response: IncomingMessage): Promise<void> {
+  if (response.destroyed || response.closed) {
+    return
+  }
+  await new Promise<void>(resolvePromise => {
+    const done = () => resolvePromise()
+    response.once('close', done)
+    response.once('error', done)
+    response.resume()
+  })
+}
+
+export class KeepAlivePool {
+  readonly timeoutMs: number
+  private readonly httpAgent: http.Agent
+  private readonly httpsAgent: https.Agent
+
+  constructor(options: KeepAlivePoolOptions = {}) {
+    this.timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT * 1000
+    const maxSockets = options.maxSockets ?? 64
+    this.httpAgent = new http.Agent({
+      keepAlive: true,
+      maxSockets,
+      keepAliveMsecs: 30_000,
+    })
+    this.httpsAgent = new https.Agent({
+      keepAlive: true,
+      maxSockets,
+      keepAliveMsecs: 30_000,
+      ALPNProtocols: ['http/1.1'],
+    })
+  }
+
+  private sendOnce(
+    parsed: URL,
+    method: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<{ response: IncomingMessage; reusedSocket: boolean }> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (signal?.aborted) {
+        rejectPromise(new DownloadCancelled('range download cancelled'))
+        return
+      }
+      const isHttps = parsed.protocol === 'https:'
+      const reqOptions: https.RequestOptions = {
+        method,
+        agent: isHttps ? this.httpsAgent : this.httpAgent,
+        headers,
+        timeout: this.timeoutMs,
+      }
+      if (signal) {
+        reqOptions.signal = signal
+      }
+      const req = isHttps
+        ? https.request(parsed, reqOptions)
+        : http.request(parsed, reqOptions)
+
+      let settled = false
+      const settle = (fn: () => void) => {
+        if (!settled) {
+          settled = true
+          fn()
+        }
+      }
+
+      req.once('response', response => {
+        settle(() => {
+          resolvePromise({ response, reusedSocket: req.reusedSocket })
+        })
+      })
+      req.once('timeout', () => {
+        req.destroy(new TransientRangeError('network request timed out'))
+      })
+      req.once('error', error => {
+        settle(() => {
+          if (isAbortError(error, signal)) {
+            rejectPromise(
+              new DownloadCancelled('range download cancelled', {
+                cause: error,
+              }),
+            )
+            return
+          }
+          const wrapped =
+            error instanceof TransientRangeError
+              ? error
+              : new TransientRangeError('network request failed', null, {
+                  cause: error,
+                })
+          Object.assign(wrapped, { _reusedSocket: req.reusedSocket })
+          rejectPromise(wrapped)
+        })
+      })
+      req.end()
+    })
+  }
+
+  private async sendWithStaleRetry(
+    parsed: URL,
+    method: string,
+    headers: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<IncomingMessage> {
+    try {
+      const { response } = await this.sendOnce(parsed, method, headers, signal)
+      return response
+    } catch (error) {
+      if (error instanceof DownloadCancelled) {
+        throw error
+      }
+      const reused =
+        error instanceof Error &&
+        (error as Error & { _reusedSocket?: boolean })._reusedSocket === true
+      if (!reused) {
+        throw error
+      }
+      const { response } = await this.sendOnce(parsed, method, headers, signal)
+      return response
+    }
+  }
+
+  async request(
+    method: string,
+    url: string,
+    headers?: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<PoolResponse> {
+    let curUrl = url
+    const reqHeaders: Record<string, string> = {
+      Connection: 'keep-alive',
+      ...headers,
+    }
+    for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
+      const parsed = parseHttpUrl(curUrl)
+      const response = await this.sendWithStaleRetry(
+        parsed,
+        method,
+        reqHeaders,
+        signal,
+      )
+      const status = response.statusCode ?? 0
+      if (REDIRECT_HTTP.has(status)) {
+        const rawLocation = response.headers['location']
+        const location = Array.isArray(rawLocation)
+          ? rawLocation[0]
+          : rawLocation
+        await drainResponse(response)
+        if (!location) {
+          throw new PermanentRangeError(
+            `redirect without Location: HTTP ${status}`,
+          )
+        }
+        curUrl = new URL(location, curUrl).toString()
+        continue
+      }
+      return { finalUrl: curUrl, response }
+    }
+    throw new PermanentRangeError('too many HTTP redirects')
+  }
+
+  closeAll(): void {
+    this.httpAgent.destroy()
+    this.httpsAgent.destroy()
+  }
+}
+
+function splitLines(text: string): string[] {
+  if (text.length === 0) {
+    return []
+  }
+  return text.replace(/\r?\n$/, '').split(/\r?\n/)
+}
+
+function parsePinLayout(
+  size: number,
+  lines: string[],
+): { workers: number; bounds: Array<readonly [number, number]> } {
+  const firstLine = lines[0]
+  const match = firstLine ? RANGE_LAYOUT_RE.exec(firstLine) : null
+  if (!match) {
+    const bounds: Array<readonly [number, number]> = [0, 1, 2].map(i => [
+      Math.floor((size * i) / 3),
+      Math.floor((size * (i + 1)) / 3),
+    ])
+    return { workers: 3, bounds }
+  }
+  const span = Number(match[1])
+  const workers = Number(match[2])
+  lines.shift()
+  if (Math.ceil(size / span) > lines.length) {
+    throw new Error('invalid GGUF range count')
+  }
+  const bounds: Array<readonly [number, number]> = []
+  for (let start = 0; start < size; start += span) {
+    bounds.push([start, Math.min(start + span, size)])
+  }
+  return { workers, bounds }
+}
+
+function validateRangeLengthsAndSeeds(
+  digests: readonly string[],
+  bounds: ReadonlyArray<readonly [number, number]>,
+  seeds: ReadonlySet<string>,
+): void {
+  const lengths = new Map<string, number>()
+  for (let i = 0; i < digests.length; i++) {
+    const digest = digests[i]!
+    const [start, stop] = bounds[i]!
+    const length = stop - start
+    const existing = lengths.get(digest)
+    if (existing !== undefined && existing !== length) {
+      throw new Error('a range hash must have a consistent size')
+    }
+    lengths.set(digest, length)
+  }
+  let seedBytes = 0
+  for (const seed of seeds) {
+    seedBytes += lengths.get(seed) ?? 0
+  }
+  if (seedBytes > SEED_BYTES) {
+    throw new Error('baked GGUF ranges exceed the byte budget')
+  }
+}
+
+export function readPin(pinPath: string, baseUrl?: string): Pin {
+  const allLines = splitLines(readFileSync(pinPath, 'utf8'))
+  if (allLines.length < 5) {
+    throw new Error('invalid GGUF range manifest')
+  }
+  const [repo, revision, filename, checksum, lengthStr, ...lines] = allLines
+  if (!/^\d+$/.test(lengthStr!)) {
+    throw new Error('invalid GGUF range manifest')
+  }
+  const size = Number(lengthStr)
+  if (!Number.isSafeInteger(size)) {
+    throw new Error('invalid GGUF range manifest')
+  }
+  const model = new Model(repo!, revision!, filename!, checksum!, size, baseUrl)
+  const { workers, bounds } = parsePinLayout(model.size, lines)
+  let seeds = new Set<string>()
+  if (lines[0]?.startsWith('seed ')) {
+    seeds = new Set(lines.shift()!.trim().split(/\s+/).slice(1))
+  }
+  const digestSet = new Set(lines)
+  const seedsValid = [...seeds].every(seed => digestSet.has(seed))
+  const digestsValid = [checksum!, ...lines].every(d => SHA256.test(d))
+  if (
+    model.size < 3 ||
+    workers < 1 ||
+    workers > 32 ||
+    lines.length !== bounds.length ||
+    !digestsValid ||
+    !seedsValid ||
+    seeds.size > SEED_LIMIT
+  ) {
+    throw new Error('invalid GGUF range manifest')
+  }
+  validateRangeLengthsAndSeeds(lines, bounds, seeds)
+  return new Pin(model, workers, bounds, lines)
+}
+
+export function retryAfterSeconds(
+  value: string | string[] | undefined,
+): number | null {
+  const raw = Array.isArray(value) ? value[0] : value
+  if (!raw) {
+    return null
+  }
+  const trimmed = raw.trim()
+  if (NUMERIC_RE.test(trimmed)) {
+    const num = Number(trimmed)
+    if (Number.isFinite(num)) {
+      return Math.min(30, Math.max(0, num))
+    }
+  }
+  const timestamp = Date.parse(trimmed)
+  if (Number.isFinite(timestamp)) {
+    const delay = (timestamp - Date.now()) / 1000
+    return Math.min(30, Math.max(0, delay))
+  }
+  return null
+}
+
+export async function resolveDownloadUrl(
+  url: string,
+  pool?: KeepAlivePool,
+  signal?: AbortSignal,
+): Promise<string> {
+  const ownPool = pool === undefined
+  const activePool = ownPool ? new KeepAlivePool() : pool
+  try {
+    const { finalUrl, response } = await activePool.request(
+      'HEAD',
+      url,
+      undefined,
+      signal,
+    )
+    await drainResponse(response)
+    if (
+      finalUrl &&
+      (finalUrl.startsWith('https://') || finalUrl.startsWith('http://'))
+    ) {
+      return finalUrl
+    }
+  } catch {
+    // Fall back to the original URL on HEAD errors.
+  } finally {
+    if (ownPool) {
+      activePool.closeAll()
+    }
+  }
+  return url
+}
+
+export interface RangeSegment {
+  offset: number
+  length: number
+  expected: string | null
+}
+
+export interface CopySegmentsOptions {
+  cancel?: AbortSignal
+  network?: boolean
+  copyBufferSize?: number
+  timeoutMs?: number
+}
+
+async function writeFull(
+  fh: FileHandle,
+  chunk: Buffer,
+  position: number,
+): Promise<void> {
+  let written = 0
+  while (written < chunk.length) {
+    const { bytesWritten } = await fh.write(
+      chunk,
+      written,
+      chunk.length - written,
+      position + written,
+    )
+    if (bytesWritten <= 0) {
+      throw new Error('incomplete local GGUF write')
+    }
+    written += bytesWritten
+  }
+}
+
+interface SegmentCursor {
+  index: number
+  pos: number
+  remaining: number
+  hash: ReturnType<typeof createHash>
+}
+
+async function consumeChunk(
+  chunk: Buffer,
+  fh: FileHandle,
+  segments: readonly RangeSegment[],
+  cursor: SegmentCursor,
+  copyBufferSize: number,
+  cancel?: AbortSignal,
+): Promise<void> {
+  let offsetInChunk = 0
+  while (offsetInChunk < chunk.length) {
+    if (cancel?.aborted) {
+      throw new DownloadCancelled('range download cancelled')
+    }
+    if (cursor.index >= segments.length) {
+      throw new PermanentRangeError('GGUF range returned too many bytes')
+    }
+    const take = Math.min(
+      cursor.remaining,
+      chunk.length - offsetInChunk,
+      copyBufferSize,
+    )
+    const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
+    await writeFull(fh, slice, cursor.pos)
+    cursor.hash.update(slice)
+    cursor.pos += take
+    cursor.remaining -= take
+    offsetInChunk += take
+    if (cursor.remaining === 0) {
+      if (cancel?.aborted) {
+        throw new DownloadCancelled('range download cancelled')
+      }
+      const seg = segments[cursor.index]!
+      if (seg.expected !== null && cursor.hash.digest('hex') !== seg.expected) {
+        throw new PermanentRangeError('GGUF range failed verification')
+      }
+      cursor.index++
+      const next = segments[cursor.index]
+      if (next) {
+        cursor.pos = next.offset
+        cursor.remaining = next.length
+        cursor.hash = createHash('sha256')
+      }
+    }
+  }
+}
+
+function mapCopyError(
+  error: unknown,
+  network: boolean,
+  cancel?: AbortSignal,
+): unknown {
+  if (error instanceof DownloadCancelled || cancel?.aborted) {
+    return new DownloadCancelled('range download cancelled', { cause: error })
+  }
+  if (error instanceof PermanentRangeError) {
+    return error
+  }
+  if (network) {
+    return new TransientRangeError('network read failed', null, {
+      cause: error,
+    })
+  }
+  return error
+}
+
+async function drainStreamToSegments(
+  stream: Readable,
+  fh: FileHandle,
+  segments: readonly RangeSegment[],
+  cursor: SegmentCursor,
+  copyBufferSize: number,
+  network: boolean,
+  cancel?: AbortSignal,
+): Promise<void> {
+  let writeError: unknown
+  let hasWriteError = false
+  try {
+    for await (const rawChunk of stream) {
+      const chunk = Buffer.isBuffer(rawChunk)
+        ? rawChunk
+        : Buffer.from(rawChunk as Uint8Array)
+      try {
+        await consumeChunk(chunk, fh, segments, cursor, copyBufferSize, cancel)
+      } catch (error) {
+        writeError = error
+        hasWriteError = true
+        stream.destroy()
+        throw error
+      }
+    }
+  } catch (error) {
+    if (hasWriteError) {
+      throw writeError
+    }
+    throw mapCopyError(error, network, cancel)
+  }
+}
+
+export async function copySegments(
+  stream: Readable,
+  fh: FileHandle,
+  segments: readonly RangeSegment[],
+  options: CopySegmentsOptions = {},
+): Promise<void> {
+  const { cancel, network = false, copyBufferSize = COPY_BUFFER_SIZE } = options
+  const first = segments[0]
+  if (!first) {
+    return
+  }
+  const cursor: SegmentCursor = {
+    index: 0,
+    pos: first.offset,
+    remaining: first.length,
+    hash: createHash('sha256'),
+  }
+  const onAbort = () => {
+    stream.destroy(new DownloadCancelled('range download cancelled'))
+  }
+  if (cancel?.aborted) {
+    onAbort()
+    throw new DownloadCancelled('range download cancelled')
+  }
+  cancel?.addEventListener('abort', onAbort, { once: true })
+  try {
+    await drainStreamToSegments(
+      stream,
+      fh,
+      segments,
+      cursor,
+      copyBufferSize,
+      network,
+      cancel,
+    )
+  } finally {
+    cancel?.removeEventListener('abort', onAbort)
+  }
+  if (cancel?.aborted) {
+    throw new DownloadCancelled('range download cancelled')
+  }
+  if (cursor.index < segments.length) {
+    throw network
+      ? new TransientRangeError('incomplete GGUF range')
+      : new Error('incomplete GGUF range')
+  }
+}
+
+export async function copyRange(
+  stream: Readable,
+  fh: FileHandle,
+  offset: number,
+  length: number,
+  expected: string | null,
+  options: CopySegmentsOptions = {},
+): Promise<void> {
+  await copySegments(stream, fh, [{ offset, length, expected }], options)
+}
+
+export async function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (ms <= 0) {
+    if (signal?.aborted) {
+      throw new DownloadCancelled('range download cancelled')
+    }
+    return
+  }
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(new DownloadCancelled('range download cancelled'))
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      rejectPromise(new DownloadCancelled('range download cancelled'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolvePromise()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+export interface FetchRangeOptions {
+  cancel?: AbortSignal
+  parts?: readonly RangeSegment[]
+  directUrl?: string
+  fh?: FileHandle
+  pool?: KeepAlivePool
+  maxAttempts?: number
+  timeoutMs?: number
+  copyBufferSize?: number
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+}
+
+function validateRangeResponse(
+  response: IncomingMessage,
+  start: number,
+  end: number,
+  modelSize: number,
+): void {
+  const status = response.statusCode ?? 0
+  if (status !== 206) {
+    const retryAfter = retryAfterSeconds(response.headers['retry-after'])
+    response.destroy()
+    if (RETRYABLE_HTTP.has(status) || (status >= 500 && status < 600)) {
+      throw new TransientRangeError(`transient HTTP ${status}`, retryAfter)
+    }
+    throw new PermanentRangeError(`permanent HTTP ${status}`)
+  }
+  const expectedHeader = `bytes ${start}-${end}/${modelSize}`
+  if (response.headers['content-range'] !== expectedHeader) {
+    response.destroy()
+    throw new PermanentRangeError('unexpected GGUF Content-Range')
+  }
+}
+
+async function streamRangeToTarget(
+  response: IncomingMessage,
+  target: string,
+  segments: readonly RangeSegment[],
+  options: FetchRangeOptions,
+): Promise<void> {
+  let localFh: FileHandle | undefined
+  try {
+    const activeFh = options.fh ?? (localFh = await open(target, 'r+'))
+    const copyOptions: CopySegmentsOptions = { network: true }
+    if (options.cancel) {
+      copyOptions.cancel = options.cancel
+    }
+    if (options.copyBufferSize !== undefined) {
+      copyOptions.copyBufferSize = options.copyBufferSize
+    }
+    await copySegments(response, activeFh, segments, copyOptions)
+  } catch (error) {
+    response.destroy()
+    throw error
+  } finally {
+    if (localFh) {
+      await localFh.close()
+    }
+  }
+}
+
+function buildRangeRequestUrl(
+  baseUrl: string,
+  modelUrl: string,
+  start: number,
+  end: number,
+  attempt: number,
+): string {
+  if (baseUrl !== modelUrl) {
+    return baseUrl
+  }
+  const suffix = attempt ? `&retry=${attempt}` : ''
+  const sep = baseUrl.includes('?') ? '&' : '?'
+  return `${baseUrl}${sep}range=${start}-${end}${suffix}`
+}
+
+function computeRetryDelayMs(
+  error: TransientRangeError,
+  attempt: number,
+): number {
+  const delaySec =
+    error.retryAfter ?? (0.8 + Math.random() * 0.4) * Math.min(8, 2 ** attempt)
+  return delaySec * 1000
+}
+
+function createOwnedPool(timeoutMs?: number): KeepAlivePool {
+  const poolOptions: KeepAlivePoolOptions = {}
+  if (timeoutMs !== undefined) {
+    poolOptions.timeoutMs = timeoutMs
+  }
+  return new KeepAlivePool(poolOptions)
+}
+
+export async function fetchRange(
+  model: Model,
+  bounds: readonly [number, number],
+  target: string,
+  offset: number,
+  expected: string | null,
+  options: FetchRangeOptions = {},
+): Promise<number> {
+  const [start, stop] = bounds
+  const end = stop - 1
+  const baseUrl = options.directUrl || model.url
+  const maxAttempts = options.maxAttempts ?? MAX_ATTEMPTS
+  const sleepFn = options.sleep ?? sleepAbortable
+  const ownPool = options.pool === undefined
+  const activePool = ownPool
+    ? createOwnedPool(options.timeoutMs)
+    : options.pool!
+  const segments: readonly RangeSegment[] = options.parts ?? [
+    { offset, length: stop - start, expected },
+  ]
+
+  try {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (options.cancel?.aborted) {
+        throw new DownloadCancelled('range download cancelled')
+      }
+      const requestUrl = buildRangeRequestUrl(
+        baseUrl,
+        model.url,
+        start,
+        end,
+        attempt,
+      )
+      try {
+        const { response } = await activePool.request(
+          'GET',
+          requestUrl,
+          { Range: `bytes=${start}-${end}` },
+          options.cancel,
+        )
+        validateRangeResponse(response, start, end, model.size)
+        await streamRangeToTarget(response, target, segments, options)
+        return attempt
+      } catch (error) {
+        if (!(error instanceof TransientRangeError)) {
+          throw error
+        }
+        console.log(
+          `Model range ${start}-${end}: attempt=${attempt + 1} error=${error.name}`,
+        )
+        if (attempt + 1 === maxAttempts) {
+          throw error
+        }
+        await sleepFn(computeRetryDelayMs(error, attempt), options.cancel)
+      }
+    }
+    throw new TransientRangeError('range retries exhausted')
+  } finally {
+    if (ownPool) {
+      activePool.closeAll()
+    }
+  }
+}
+
+export interface AllocateOptions {
+  sharedMemory?: string
+  reserveDisk?: (targetPath: string, size: number) => Promise<boolean> | boolean
+}
+
+async function isUnderDirectory(
+  targetPath: string,
+  directory: string,
+): Promise<boolean> {
+  let resolvedTarget: string
+  let resolvedDir: string
+  try {
+    resolvedTarget = await realpath(targetPath)
+  } catch {
+    resolvedTarget = resolve(targetPath)
+  }
+  try {
+    resolvedDir = await realpath(directory)
+  } catch {
+    resolvedDir = resolve(directory)
+  }
+  const rel = relative(resolvedDir, resolvedTarget)
+  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+async function defaultReserveDisk(
+  targetPath: string,
+  size: number,
+): Promise<boolean> {
+  if (process.platform !== 'linux' || size <= 0) {
+    return false
+  }
+  try {
+    await execFileAsync('fallocate', ['-l', String(size), targetPath])
+    return true
+  } catch {
+    return false
+  }
+}
+
+export async function allocate(
+  target: string,
+  size: number,
+  options: AllocateOptions = {},
+): Promise<void> {
+  const sharedMemory = options.sharedMemory ?? SHARED_MEMORY
+  const fh = await open(target, 'w')
+  try {
+    const onSharedMemory = await isUnderDirectory(target, sharedMemory)
+    // On runner shared memory (/dev/shm), skip fallocate/pre-zeroing and use
+    // ftruncate only so range writes fault 2 MiB hugepages lazily as bytes arrive.
+    if (onSharedMemory) {
+      await fh.truncate(size)
+      return
+    }
+  } finally {
+    await fh.close()
+  }
+
+  const reserve = options.reserveDisk ?? defaultReserveDisk
+  const reserved = await reserve(target, size)
+  if (!reserved) {
+    await truncate(target, size)
+  }
+}
+
+export async function runBoundedJobs<T, R>(
+  items: readonly T[],
+  worker: (item: T, signal: AbortSignal) => Promise<R>,
+  workers: number,
+  abortController = new AbortController(),
+): Promise<R[]> {
+  const results = Array.from<R>({ length: items.length })
+  let nextIndex = 0
+  let hasError = false
+  let firstError: unknown
+
+  const runWorker = async () => {
+    while (!hasError && !abortController.signal.aborted) {
+      const idx = nextIndex++
+      if (idx >= items.length) {
+        return
+      }
+      try {
+        results[idx] = await worker(items[idx]!, abortController.signal)
+      } catch (error) {
+        if (!hasError) {
+          hasError = true
+          firstError = error
+          abortController.abort()
+        }
+        return
+      }
+    }
+  }
+
+  const concurrency = Math.min(workers, items.length)
+  await Promise.all(Array.from({ length: concurrency }, runWorker))
+  if (hasError) {
+    throw firstError
+  }
+  return results
+}
+
+export function parseAlsoArg(spec: string): readonly [string, string] {
+  const sepIndex = spec.lastIndexOf(':')
+  if (sepIndex <= 0 || sepIndex === spec.length - 1) {
+    throw new Error(`invalid --also target (expected OUT:PIN): ${spec}`)
+  }
+  return [spec.slice(0, sepIndex), spec.slice(sepIndex + 1)]
+}
+
+async function touchAtomically(readyPath: string): Promise<void> {
+  const tmpPath = join(
+    dirname(readyPath),
+    `.range0-ready.${process.pid}.${Date.now()}.tmp`,
+  )
+  await writeFile(tmpPath, Buffer.alloc(0))
+  try {
+    await rename(tmpPath, readyPath)
+  } catch (error) {
+    await rm(tmpPath, { force: true })
+    throw error
+  }
+}
+
+export interface DownloadOptions {
+  groupRanges?: number
+  also?: ReadonlyArray<readonly [string, string]>
+  range0Ready?: string
+  workers?: number
+  baseUrl?: string
+  sharedMemory?: string
+  copyBufferSize?: number
+  timeoutMs?: number
+  maxAttempts?: number
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+}
+
+interface RangeJob {
+  targetIdx: number
+  first: number
+}
+
+function resolveWorkerCount(primaryPin: Pin, explicitWorkers?: number): number {
+  const override =
+    explicitWorkers !== undefined
+      ? String(explicitWorkers)
+      : process.env['AIAH_DOWNLOAD_WORKERS'] || 'pin'
+  const workers = override === 'pin' ? primaryPin.workers : Number(override)
+  if (!Number.isInteger(workers) || workers < 1 || workers > 32) {
+    throw new Error('download worker count must be between 1 and 32')
+  }
+  return workers
+}
+
+export async function download(
+  pinPath: string,
+  targetPath: string,
+  options: DownloadOptions = {},
+): Promise<void> {
+  const groupRanges = options.groupRanges ?? 1
+  if (!Number.isInteger(groupRanges) || groupRanges < 1 || groupRanges > 8) {
+    throw new Error('group size must be between 1 and 8')
+  }
+  const specs: Array<readonly [string, Pin]> = [
+    [targetPath, readPin(pinPath, options.baseUrl)],
+  ]
+  for (const [extraTarget, extraPin] of options.also ?? []) {
+    specs.push([extraTarget, readPin(extraPin, options.baseUrl)])
+  }
+
+  const workers = resolveWorkerCount(specs[0]![1], options.workers)
+  const started = performance.now()
+  const allocOptions: AllocateOptions = {}
+  if (options.sharedMemory !== undefined) {
+    allocOptions.sharedMemory = options.sharedMemory
+  }
+  for (const [outPath, specPin] of specs) {
+    await allocate(outPath, specPin.model.size, allocOptions)
+  }
+
+  const fhs: FileHandle[] = []
+  const poolOptions: KeepAlivePoolOptions = {
+    maxSockets: Math.max(workers * 2, 32),
+  }
+  if (options.timeoutMs !== undefined) {
+    poolOptions.timeoutMs = options.timeoutMs
+  }
+  const connPool = new KeepAlivePool(poolOptions)
+  let results: number[]
+  try {
+    const directUrls = await Promise.all(
+      specs.map(([, specPin]) =>
+        resolveDownloadUrl(specPin.model.url, connPool),
+      ),
+    )
+    for (const [outPath] of specs) {
+      fhs.push(await open(outPath, 'r+'))
+    }
+    // Queue Range 0 of the primary model FIRST so header/metadata is ready earliest.
+    const jobs: RangeJob[] = []
+    for (let targetIdx = 0; targetIdx < specs.length; targetIdx++) {
+      const specPin = specs[targetIdx]![1]
+      for (let first = 0; first < specPin.bounds.length; first += groupRanges) {
+        jobs.push({ targetIdx, first })
+      }
+    }
+
+    const prepareGroup = async (
+      job: RangeJob,
+      signal: AbortSignal,
+    ): Promise<number> => {
+      const [outPath, specPin] = specs[job.targetIdx]!
+      const sliceBounds = specPin.bounds.slice(
+        job.first,
+        job.first + groupRanges,
+      )
+      const parts: RangeSegment[] = sliceBounds.map(([s, e], offsetIdx) => ({
+        offset: s,
+        length: e - s,
+        expected: specPin.digests[job.first + offsetIdx]!,
+      }))
+      const start = parts[0]!.offset
+      const lastPart = parts.at(-1)!
+      const stop = lastPart.offset + lastPart.length
+      const fetchOpts: FetchRangeOptions = {
+        cancel: signal,
+        parts,
+        directUrl: directUrls[job.targetIdx]!,
+        fh: fhs[job.targetIdx]!,
+        pool: connPool,
+      }
+      if (options.copyBufferSize !== undefined) {
+        fetchOpts.copyBufferSize = options.copyBufferSize
+      }
+      if (options.timeoutMs !== undefined) {
+        fetchOpts.timeoutMs = options.timeoutMs
+      }
+      if (options.maxAttempts !== undefined) {
+        fetchOpts.maxAttempts = options.maxAttempts
+      }
+      if (options.sleep !== undefined) {
+        fetchOpts.sleep = options.sleep
+      }
+      const retries = await fetchRange(
+        specPin.model,
+        [start, stop],
+        outPath,
+        start,
+        null,
+        fetchOpts,
+      )
+      if (job.targetIdx === 0 && job.first === 0 && options.range0Ready) {
+        await touchAtomically(options.range0Ready)
+      }
+      return retries
+    }
+
+    results = await runBoundedJobs(jobs, prepareGroup, workers)
+  } finally {
+    connPool.closeAll()
+    await Promise.all(fhs.map(fh => fh.close()))
+  }
+
+  const totalBytes = specs.reduce((acc, [, p]) => acc + p.model.size, 0)
+  const totalRanges = specs.reduce((acc, [, p]) => acc + p.bounds.length, 0)
+  const totalRetries = results.reduce((acc, n) => acc + n, 0)
+  const elapsedMs = Math.round(performance.now() - started)
+  console.log(
+    `Model download: bytes=${totalBytes} ranges=${totalRanges} workers=${workers} ` +
+      `http_ranges=${results.length} ` +
+      `retries=${totalRetries} ` +
+      `transfer_verify_ms=${elapsedMs}`,
+  )
+}
+
+const USAGE = `Usage: download-model.mts [options] <target>
+
+Download and verify pinned GGUF ranges.
+
+Options:
+  --pin <path>               Path to model.pin (default: ./model.pin)
+  --group-ranges <N>         Number of consecutive ranges per HTTP request (1-8, default: 1)
+  --also <OUT_PATH:PIN_PATH> Additional OUT_PATH:PIN_PATH target to download in the shared worker pool
+  --range0-ready <path>      Touch this file as soon as Range 0 of the primary model is written and verified
+  --workers <N>              Override concurrent worker count (1-32, default: AIAH_DOWNLOAD_WORKERS or pin)
+  -h, --help                 Show this help message
+`
+
+function parseIntegerFlag(name: string, raw: string): number {
+  if (!/^-?\d+$/.test(raw)) {
+    throw new Error(`invalid integer for --${name}: ${raw}`)
+  }
+  return Number(raw)
+}
+
+export async function main(
+  argv: string[] = process.argv.slice(2),
+): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    options: {
+      pin: { type: 'string' },
+      'group-ranges': { type: 'string' },
+      also: { type: 'string', multiple: true },
+      'range0-ready': { type: 'string' },
+      workers: { type: 'string' },
+      help: { type: 'boolean', short: 'h' },
+    },
+  })
+
+  if (values.help) {
+    process.stdout.write(USAGE)
+    return
+  }
+
+  if (positionals.length !== 1) {
+    process.stderr.write(USAGE)
+    process.exitCode = 2
+    return
+  }
+
+  const defaultPin = fileURLToPath(new URL('./model.pin', import.meta.url))
+  const pinPath = values.pin ?? defaultPin
+  const groupRanges =
+    values['group-ranges'] !== undefined
+      ? parseIntegerFlag('group-ranges', values['group-ranges'])
+      : 1
+  const also = (values.also ?? []).map(parseAlsoArg)
+  const downloadOpts: DownloadOptions = { groupRanges, also }
+  if (values['range0-ready'] !== undefined) {
+    downloadOpts.range0Ready = values['range0-ready']
+  }
+  if (values.workers !== undefined) {
+    downloadOpts.workers = parseIntegerFlag('workers', values.workers)
+  }
+  await download(pinPath, positionals[0]!, downloadOpts)
+}
+
+if (isMainModule(import.meta.url)) {
+  await main()
+}

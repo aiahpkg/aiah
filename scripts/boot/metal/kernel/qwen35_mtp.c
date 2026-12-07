@@ -81,7 +81,7 @@ enum {
 #define MTP_RAM_SLOT_LAST_H_BYTES ((size_t)MTP_HIDDEN * sizeof(uint16_t))
 
 // Guest-visible persistence header at offset 0 of DRAFT_CACHE_BASE (128 B).
-// Mirrored identically in scripts/boot/metal/serve.py (metal-prefix-v4):
+// Mirrored identically in scripts/boot/metal/serve/constants.mts (metal-prefix-v4):
 //   [0..7]   : magic ("MTPP"), version (1)
 //   [8..15]  : slot0 { tokens, kv_start }
 //   [16..79] : ram_slots[0..7] { tokens, kv_start } (8 B each, non-clobbering)

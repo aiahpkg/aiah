@@ -572,7 +572,7 @@ export async function stageGuest(
       await provision(dir)
     }
     const downloadScript = fileURLToPath(
-      new URL('../../smolmaxxing/download-model.py', import.meta.url),
+      new URL('../../smolmaxxing/download-model.mts', import.meta.url),
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     const needPrimary = !input
@@ -585,7 +585,7 @@ export async function stageGuest(
     if (needPrimary) {
       tasks.push(
         execute(
-          'python3',
+          process.execPath,
           [
             downloadScript,
             modelPath,

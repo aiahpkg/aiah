@@ -127,7 +127,7 @@ jobs:
       - name: Verify package and identify the Gemma validation
         id: validation
         env:
-          INPUTS: ${{ hashFiles('scripts/smolmaxxing/model.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.py') }}
+          INPUTS: ${{ hashFiles('scripts/smolmaxxing/model.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.mts') }}
           BUILD_KEY: ${{ steps.build.outputs.key }}
         run: |
           (cd prebake && sha256sum -c SHA256SUMS)

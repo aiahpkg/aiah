@@ -1,6 +1,6 @@
-// socket-lint: mirror-exempt — property/fuzz suite across metal serve.py HTTP, persistent prefix-cache, and ELF32 VMM loader boundaries
+// socket-lint: mirror-exempt — property/fuzz suite across metal serve.mts HTTP, persistent prefix-cache, and ELF32 VMM loader boundaries
 /**
- * @file Property/fuzz suite across the metal serve.py HTTP adapter, persistent
+ * @file Property/fuzz suite across the metal serve.mts HTTP adapter, persistent
  *   prefix-cache loader, and ELF32 VMM loader boundaries.
  */
 
@@ -27,7 +27,7 @@ import { describe, expect, test } from 'vitest'
 const testDir = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(testDir, '../../..')
 const metalDir = path.join(repoRoot, 'scripts/boot/metal')
-const serveScript = path.join(metalDir, 'serve.py')
+const serveScript = path.join(metalDir, 'serve.mts')
 const fuzzElfSource = path.join(metalDir, 'fuzz-kvm-elf.c')
 
 const MODEL_BYTES = 'fake-gguf-model'
@@ -87,7 +87,7 @@ async function startServe(
   extraEnv?: Record<string, string>,
 ): Promise<RunningServer> {
   const child = spawn(
-    'python3',
+    process.execPath,
     [
       serveScript,
       '--guest-dir',
@@ -110,7 +110,7 @@ async function startServe(
     let stderr = ''
     const timer = setTimeout(() => {
       child.kill('SIGKILL')
-      reject(new Error(`serve.py startup timed out\n${stderr}`))
+      reject(new Error(`serve.mts startup timed out\n${stderr}`))
     }, 10_000)
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -130,7 +130,7 @@ async function startServe(
     })
     child.once('exit', code => {
       clearTimeout(timer)
-      reject(new Error(`serve.py exited early (${code ?? 'null'}): ${stderr}`))
+      reject(new Error(`serve.mts exited early (${code ?? 'null'}): ${stderr}`))
     })
   })
 
@@ -407,7 +407,7 @@ async function findCompiler(): Promise<string> {
   throw new Error('No C compiler found to build fuzz-kvm-elf.c')
 }
 
-describe.concurrent('metal serve.py and aiah-kvm fuzzing', () => {
+describe.concurrent('metal serve.mts and aiah-kvm fuzzing', () => {
   test.concurrent('never returns 500 or crashes on hostile/malformed POST payloads', async () => {
     const fixtures = createMetalFixtures()
     const server = await startServe(fixtures)

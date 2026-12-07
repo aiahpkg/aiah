@@ -98,7 +98,7 @@ On x86-64 Linux, prepare the image and start the service:
 
 ```sh
 node scripts/boot/metal/guest.mts prepare /tmp/aiah-metal /path/to/model.gguf
-python3 scripts/boot/metal/serve.py --model /path/to/model.gguf \
+node scripts/boot/metal/serve.mts --model /path/to/model.gguf \
   --guest-dir /tmp/aiah-metal --tokenizer-bin /tmp/aiah-metal/aiah-metal-tokenizer \
   --port 8403 --context 32768
 ```

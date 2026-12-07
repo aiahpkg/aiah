@@ -170,7 +170,7 @@ jobs:
           oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
           tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
-          prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' scripts/boot/metal/serve.py | head -n 1)
+          prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" scripts/boot/metal/serve/constants.mts | head -n 1)
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
           prefix_restore_key="metal-prefix-v4-${abi_sha}-${digest}-4096-"
           prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
@@ -362,7 +362,7 @@ jobs:
           fi
           serve_pidfile="$RUNNER_TEMP/metal-serve.pid"
           rm -f "$serve_pidfile"
-          # Overlap tokenizer integration tests with serve.py startup.
+          # Overlap tokenizer integration tests with serve.mts startup.
           (
             AIAH_METAL_TOKENIZER_BIN="$TOK_DIR/aiah-metal-tokenizer" \
             AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
@@ -372,7 +372,7 @@ jobs:
           # The runner owns the log. Only the child needs the KVM group.
           # shellcheck disable=SC2024
           setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" \
-            python3 scripts/boot/metal/serve.py --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
+            node scripts/boot/metal/serve.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
             --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
           stop_serve() {

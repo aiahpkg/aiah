@@ -9,8 +9,8 @@ Every optimization in this playbook exists to serve that user path:
 - **Ultra-low user CI cost & turnaround:** Every second shaved off `prepare-gemma`, prefix restore, prefill, or speculative decode directly cuts billed CI minutes and PR wait time.
 - **Default Linux hardware only:** Everything must run out-of-the-box on standard hosted Linux runners (both Intel Xeon AVX-512 VNNI and AMD EPYC AVX2) with `/dev/kvm`, zero Docker daemon overhead, and zero special provisioning.
 - **Zero quality loss:** Speedups are strictly 0-ULP bit-exact with `llama-server` so PR reviews, dependency checks, and tool calls remain deterministic and trustworthy.
-- **User-path speed vs. internal security:** Optimize the user execution path (`prepare-gemma`, `guest.mts`, `serve.py`) aggressively to the hardware floor, while keeping strict least-privilege isolation (`packages: write` in a separate `publish` job) on internal build/publish workflows.
-- **Minimal Python — `.mts`-first:** Keep Python strictly minimal. Default all new scripts, helpers, tooling, and tests to Node `.mts` (tested with `vitest`, checked with `tsc`/`oxlint`/`oxfmt`). Only use `.py` when explicitly testing or interfacing with a Python runtime; port remaining legacy `.py` metal scripts (`serve.py`, `download-model.py`, and their unit tests) to `.mts` as a dedicated follow-up track.
+- **User-path speed vs. internal security:** Optimize the user execution path (`prepare-gemma`, `guest.mts`, `serve.mts`) aggressively to the hardware floor, while keeping strict least-privilege isolation (`packages: write` in a separate `publish` job) on internal build/publish workflows.
+- **Minimal Python — `.mts`-first:** Keep Python strictly minimal. Default all scripts, helpers, tooling, and tests to Node `.mts` (tested with `vitest`, checked with `tsc`/`oxlint`/`oxfmt`). Only use `.py` when explicitly testing or interfacing with a Python runtime.
 
 ---
 
@@ -452,13 +452,9 @@ When onboarding any new model family, mirror it cleanly across all 5 browser tou
      nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra \
        scripts/boot/metal/fuzz-kvm-elf.c -o /tmp/fuzz-kvm-elf && /tmp/fuzz-kvm-elf
      ```
-148. **Run Python server & guest tests (exact repo paths):**
+148. **Run metal & smolmaxxing Vitest suites, typecheck & linters:**
      ```sh
-     python3 test/scripts/test_metal_serve.py && python3 test/scripts/test_metal_guest.py
-     ```
-149. **Run Node/Vitest unit tests, typecheck & linters:**
-     ```sh
-     pnpm exec vitest run test/unit/boot/metal-oci-coupling.test.mts test/unit/scripts/metal/workflow.test.mts
+     pnpm exec vitest run test/unit/scripts/metal test/unit/scripts/smolmaxxing test/unit/boot/metal-oci-coupling.test.mts test/integration/metal/serve-fuzz.test.mts
      pnpm exec tsc --noEmit
      ```
 150. **Validate shell scripts & GitHub Actions workflow YAML:**
