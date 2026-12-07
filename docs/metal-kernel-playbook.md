@@ -83,7 +83,7 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
    - Port-0 VNNI uops (`vpdpbusd` + `vpmaddwd`) ÷ core clock × 4 vCPUs.
    - Network download bytes ÷ runner NIC ceiling (`~550–620 MB/s` on Azure GHA).
      Classify every subsystem as **On the Floor**, **Near the Floor**, or **Off the Floor**. Attack **Off/Near the Floor** items first; only rework **On the Floor** items when an algorithmic change (e.g., native MTP, exact residual-bounded screening) lowers the floor itself.
-4. **Never re-test reverted states.** Per `agents/benchmarking.md`, record why a failed hypothesis was reverted in the [Graveyard](#graveyard-of-proven-dead-ends-steps-154162) and move to the next hypothesis.
+4. **Never re-test reverted states.** Per `agents/benchmarking.md`, record why a failed hypothesis was reverted in the [Graveyard](#graveyard-of-proven-dead-ends-steps-154164) and move to the next hypothesis.
 5. **Keep zero dead bytes in every ELF.** Gate every model family and quantizer via `#if AIAH_MODEL_FAMILY == ...` and `#if AIAH_ENABLE_*`, compile with `-ffunction-sections -fdata-sections`, link with `--gc-sections`, and verify zero cross-family symbols via `llvm-nm` ([Runbook 2](#runbook-2-disassembly-spill-bss-and-dead-symbol-hygiene)).
 6. **Enforce code-as-law for coupled artifacts.** Whenever weights or pins must move together (`model.pin`, `mtp.pin`, `guest.pin`, GHCR OCI Layer 2 `mtp.bin`), enforce cryptographic digest equality in `.mts` (`verifyWeightPinCoupling()`) so drift throws loudly instead of silently loading stale weights.
 7. **Separate user-path speed from internal-publish security.** Optimize the user/runtime path (`prepare-gemma`, `guest.mts`, `serve.py`) aggressively for wall-clock latency, while preserving strict least-privilege isolation (`packages: write` isolated to the separate `publish` job with `concurrency`) on internal `publish-metal` CI jobs.
@@ -273,7 +273,7 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
 92. **Pass `k - 1` (accepted drafts only, excluding the target's bonus token) to `draft_update_adaptive_k`.**
 93. **Use exact early-mismatch 4B LM-head pruning (`B3` R20)** — precompute exact `draft_tok[b]` logits, then shrink `mv_lm_active_limit` to `b + 1` on first beating row.
 94. **Probe `draft_tok[b]` + top-32 shortlist at row 0 (`0 B` extra RAM)** to trigger tail pruning immediately at row 0 instead of mid-vocab.
-95. **Use ONLY 4-bit quad-interleaved Q6_K-MSB + fp16 $\rho_v$ (`363 MB`) for exact 0-ULP LM-head screening (`B1` R22B).** In $\mathbb{R}^{2560}$ ($\sqrt{2560} = 50.6$), 1-bit, 2-bit, SVD, and Cluster-MIPS prune `0–1%` (strictly slower); 4-bit prunes `91.3–99.99%` (`1.35–1.45×` speedup, built in `~35 ms` during boot).
+95. **Never trust synthetic Gaussian planted-winner tests for exact 0-ULP LM-head screening (`B1` R22B dead end).** Even 4-bit Q6_K-MSB (`146/210 = 0.695` bandwidth ratio, `363.5 MiB`) regressed real `Qwen3.5-4B` spec decode by `+18.8–22.7%` (`47876751109`) because real `d = 2560` hidden states have `||r||_2 * ||x||_2 ≈ 13–20` Cauchy-Schwarz slack, forcing frequent scattered Q6_K row reloads on top of the 4-bit scan. Keep R20's fused 4-row streaming `5-uop` Q6_K LM-head + `B3` early-mismatch pruning.
 96. **Gate `Q4_K` draft quantization on measured acceptance delta (`<1%` drop required)** before shipping (`~0.6–1.0s` ceiling).
 97. **Keep `spec_prune_start = 1` on grammar-constrained steps (`main.c:1236`).**
 98. **A/B test MTP hidden-state chaining (`normed_buf` vs pre-norm `x_buf`) on real prompts before switching.**
@@ -429,7 +429,7 @@ When onboarding any new model family, mirror it cleanly across all 5 browser tou
 
 ---
 
-## Phase 11 — Pre-Push Verification Commands & Graveyard (Steps 146–162)
+## Phase 11 — Pre-Push Verification Commands & Graveyard (Steps 146–164)
 
 ### Pre-Push Local Verification Commands (Steps 146–153)
 
@@ -475,10 +475,10 @@ When onboarding any new model family, mirror it cleanly across all 5 browser tou
      ```
 153. **Record exact step timings (`gh run view <id> --json jobs`) and `metal-generation` telemetry** before starting the next round.
 
-### Graveyard of Proven Dead Ends (Steps 154–162 — DO NOT RE-TRY WITHOUT NEW EVIDENCE)
+### Graveyard of Proven Dead Ends (Steps 154–164 — DO NOT RE-TRY WITHOUT NEW EVIDENCE)
 
 154. **`use_avx512_dual_fma = 1` in 4B target Q6_K (`00d7753`)**: Splitting FP32 accumulation across 2 interleaved lanes adds 1–3 ULP drift; passes 517-tok prefill parity yet silently flips a 256-token reasoning verdict. **Keep permanently `0`.**
-155. **1-bit, 2-bit, SVD, or Cluster-MIPS exact 0-ULP LM-head screening in $\mathbb{R}^{2560}$**: Because $\sqrt{2560} = 50.6$, Cauchy-Schwarz slack exceeds the $5\text{–}8\,\sigma_L$ greedy argmax gap (`0–1%` pruned, strictly slower). Only **4-bit Q6_K-MSB (`363 MB`)** achieves `91–99.99%` pruning at strict 0-ULP.
+155. **1-bit, 2-bit, 4-bit Q6_K-MSB, SVD, or Cluster-MIPS Cauchy-Schwarz exact 0-ULP LM-head screening in $\mathbb{R}^{2560}$ (`5ad8deb` / `47876751109`)**: Because $\sqrt{2560} = 50.6$, even 4-bit Q6_K-MSB (`146/210 B = 0.695` bandwidth ratio, `363.5 MiB` DRAM) leaves `||r||_2 * ||x||_2 ≈ 13–20` logit slack on real `Qwen3.5-4B` hidden states (vs `99%` on synthetic planted-winner vectors), causing scattered exact Q6_K row fetches on top of the 4-bit scan and `4×` more `batch_n=13` activation reloads than R20's fused 4-row `5-uop` Q6_K kernel (`+301/+354 ms` / `+18.8–22.7%` on Calls 5–6).
 156. **`Q4_0` quantization for MTP weights**: Exact same `144 B / 256` footprint as `Q4_K`, worse accuracy, and scalar-only in `quant.h`. Use `Q6_K` or `Q4_K` only.
 157. **Persisting prefix-subset RAM slots alongside Slot 0**: Bloated `metal-prefix-v3` `125 → 191 MiB` and triggered a `22.2s` restore stall (R21A). Always deduplicate with `_is_prefix_of_persisted_slot0()`.
 158. **`MADV_POPULATE_READ` on draft weights during warm-guest boot**: Stalled warm-guest startup; lazy tmpfs faulting is faster.
@@ -486,3 +486,5 @@ When onboarding any new model family, mirror it cleanly across all 5 browser tou
 160. **Blind disk-restored prefixes without MTP KV persistence**: Drops MTP acceptance `75–85% → 51.8%` (`+4.4–5.3s`) and contaminates RAM slot 3 into the `n == 3` `cap_weak = 3` trap (`+250 ms × 2`).
 161. **Unaligned AP trampoline `jmp` (`8382ee7`)**: Violates 16-byte SysV ABI and `#GP`-faults on aligned SIMD instructions. Always enter C via `call`.
 162. **Externalizing `@sinclair/typebox` helpers or running full `pnpm install` in `review`**: Increases import/startup time (`docs/perf/design.md`). Keep minimal `aiah-rt-v2` deps and lazy-import optional build tools.
+163. **1-row `bi`-inner `b_step = 128` AVX-512 VNNI prefill GEMM (`B2`, `5ad8deb` / `47876751109`)**: Replacing 2-row `bi`-outer tiled GEMM with 1-row `bi`-inner doubled activation loads per row and streamed `nb * batch_n * 256 B` (`174–627 KiB >> 48 KiB` L1d) through L1d on every single row, regressing prefill TTFT by `+18.5%` (Call 2), `+28.7%` (Call 3), and `+31.0%` (Call 4). Keep `bi`-outer L1d-resident activation tiling + 2-row weight-shared microkernels.
+164. **Tightening 4B MTP confidence gating from `0.65 / 0.24` to `0.85 / 0.28` (`A2-tune`, `5ad8deb` / `47876305959`)**: Truncated valid long MTP draft chains, adding `+13` extra 4B spec-verify events on `avx2-f16c` (`123 → 136`, `+3.07s` / `+5.2%` regression) and `+2` on `avx512-vnni` Call 1. Keep `margin >= 0.65f, cum_conf >= 0.24f, k_cap = 12`.

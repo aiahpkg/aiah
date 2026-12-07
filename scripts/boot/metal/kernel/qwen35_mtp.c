@@ -1242,13 +1242,13 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
   mtp_last_base_pos = pos;
 
   // Confidence-gated dynamic draft length K in [1, k_want] (up to 12).
-  // A2-tune: tightened sweet spot (margin >= 0.85f, cum_conf >= 0.28f with
-  // 0.94f per-step self-chain factor) to curb marginal over-drafting while
-  // keeping k_cap = 12 for high-confidence runs.
+  // Retuned to MTP's ~12 ms marginal cost vs ~46 ms target token value
+  // (break-even p ~ 0.26): margin >= 0.65f, cum_conf >= 0.24f with a 0.94f
+  // per-step self-chain factor while preserving normed_buf chaining.
   float cum_conf = sigmoid_f(margin);
   unsigned k_done = 1u;
-  if (!model_end_of_generation(draft_out[0]) && margin >= 0.85f &&
-      cum_conf >= 0.28f) {
+  if (!model_end_of_generation(draft_out[0]) && margin >= 0.65f &&
+      cum_conf >= 0.24f) {
     for (unsigned d = 1u; d < k_want; d++) {
       float margin_d = 10.0f;
       draft_out[d] = mtp_forward_1tok(draft_out[d - 1u], mtp_h_state,
@@ -1258,7 +1258,7 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       if (model_end_of_generation(draft_out[d]))
         break;
       cum_conf *= 0.94f * sigmoid_f(margin_d);
-      if (margin_d < 0.85f || cum_conf < 0.28f)
+      if (margin_d < 0.65f || cum_conf < 0.24f)
         break;
     }
   }

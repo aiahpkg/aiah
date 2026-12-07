@@ -122,15 +122,12 @@ AIAH_API float rope_cos_batch[AIAH_PREFILL_BATCH][QWEN_ROPE_HALF]
     __attribute__((aligned(64)));
 AIAH_API float rope_sin_batch[AIAH_PREFILL_BATCH][QWEN_ROPE_HALF]
     __attribute__((aligned(64)));
-// Per-vCPU contiguous 128-token DeltaNet packing buffers (q, k, v + out_pack):
+// Per-vCPU contiguous 64-token DeltaNet packing buffers (96 KiB/vCPU: q, k, v):
 // eliminates exact 32 KiB power-of-2 L1d conflict misses on qkv_conv[b],
-// reads/writes 48 MiB dn_state_live in 1 pass up to 128 tokens (e.g. Call 4),
-// keeps deltanet_step_head_batch_strip_avx512 stack < 16 KiB, and reuses
+// halves state DRAM passes during 128-token prefill (4 -> 2), and reuses
 // packed (q, k) across both V-heads (h0, h1) sharing each K-head kh.
-enum { QWEN_DN_STRIP = 128 };
+enum { QWEN_DN_STRIP = 64 };
 static float dn_qkv_pack[MAX_WORKERS + 1u][3][QWEN_DN_STRIP][QWEN_SSM_STATE]
-    __attribute__((aligned(64)));
-static float dn_out_pack[MAX_WORKERS + 1u][QWEN_DN_STRIP][QWEN_SSM_STATE]
     __attribute__((aligned(64)));
 AIAH_API float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 #else
@@ -256,8 +253,6 @@ static inline unsigned model_vocab_size(void) { return QWEN_VOCAB; }
 
 #if AIAH_DEF_QWEN35
 
-#include "qwen35_lm_screen.h"
-
 static void qwen_register_tensor(const char *name, Tensor t) {
 #define BIND_W(key, dest)                                                      \
   if (str_equals(name, key ".weight")) {                                       \
@@ -347,12 +342,10 @@ AIAH_API void model_index(void) {
 
 static size_t qwen_fault_embd_bytes;
 static unsigned qwen_fault_embd_chunks;
-static int qwen_fault_build_screen;
 
 static void qwen_fault_worker(void) {
   const size_t chunk_bytes = 16u * 1024u * 1024u;
   unsigned embd_chunks = qwen_fault_embd_chunks;
-  int build_screen = qwen_fault_build_screen;
   unsigned total = embd_chunks + QWEN_LAYERS;
   const volatile uint8_t *embd_p = weights_base + qwen_embeddings.offset;
   size_t embd_total = qwen_fault_embd_bytes;
@@ -361,22 +354,12 @@ static void qwen_fault_worker(void) {
     if (i >= total)
       break;
     if (i < embd_chunks) {
-      if (build_screen) {
-        unsigned rs = i * QWEN_LM_SCREEN_BUILD_CHUNK;
-        unsigned re = rs + QWEN_LM_SCREEN_BUILD_CHUNK;
-        if (re > QWEN_VOCAB)
-          re = QWEN_VOCAB;
-        qwen_lm_screen_build_range(rs, re);
-        continue;
-      }
       size_t s = (size_t)i * chunk_bytes;
       size_t e = s + chunk_bytes;
       if (e > embd_total)
         e = embd_total;
-      for (size_t off = s; off < e; off += 2097152u)
+      for (size_t off = s; off < e; off += 4096u)
         (void)embd_p[off];
-      if (e > s)
-        (void)embd_p[e - 1u];
       continue;
     }
     unsigned li = i - embd_chunks;
@@ -401,19 +384,7 @@ static void qwen_fault_worker(void) {
 
 AIAH_API void model_fault_weights(void) {
   const size_t chunk_bytes = 16u * 1024u * 1024u;
-  qwen_fault_build_screen =
-      (qwen_lm_screen_ptr != (QwenLmScreenRow *)0 && !qwen_lm_screen_built &&
-       qwen_embeddings.type == GGML_TYPE_Q6_K &&
-       qwen_embeddings.width == QWEN_HIDDEN &&
-       qwen_embeddings.rows == QWEN_VOCAB)
-          ? 1
-          : 0;
-  if (qwen_fault_build_screen) {
-    qwen_fault_embd_bytes = 0u;
-    qwen_fault_embd_chunks =
-        (QWEN_VOCAB + QWEN_LM_SCREEN_BUILD_CHUNK - 1u) /
-        QWEN_LM_SCREEN_BUILD_CHUNK;
-  } else if (qwen_embeddings.width && qwen_embeddings.rows) {
+  if (qwen_embeddings.width && qwen_embeddings.rows) {
     qwen_fault_embd_bytes =
         (size_t)qwen_embeddings.rows *
         tensor_row_bytes(qwen_embeddings.width, qwen_embeddings.type);
@@ -424,10 +395,6 @@ AIAH_API void model_fault_weights(void) {
     qwen_fault_embd_chunks = 0u;
   }
   run_parallel(qwen_fault_worker);
-  if (qwen_fault_build_screen) {
-    qwen_lm_screen_built = 1;
-    qwen_fault_build_screen = 0;
-  }
 }
 
 AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
@@ -468,7 +435,7 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   spec_qkv_conv = (float *)ptr;
   ptr += QWEN_SPEC_QKV_BYTES;
 
-  // Optional 8 extra in-RAM prefix cache slots (demand-paged: zero memory fault
+  // Optional 3 extra in-RAM prefix cache slots (demand-paged: zero memory fault
   // unless actually used by a warm guest). Never cleared across requests.
   if (need + (size_t)QWEN_RAM_CACHE_SLOTS * QWEN_RAM_SLOT_BYTES <=
       storage_capacity) {
@@ -481,28 +448,6 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
     qwen_ram_cache_ready = 1;
   } else {
     qwen_ram_cache_ready = 0;
-  }
-
-  // B1 4-bit Q6_K-MSB LM-head screening table (346.7 MiB), strictly AFTER
-  // Slot 0 and all 8 RAM prefix cache slots so zero serve.py cache offsets
-  // overlap. Preserved across persistent-guest resets when base is unchanged.
-  uintptr_t screen_aligned = (ptr + 63u) & ~(uintptr_t)63u;
-  uintptr_t storage_end = storage_base + storage_capacity;
-  if (use_avx512_vnni && quant_batch_u8_act &&
-      qwen_embeddings.type == GGML_TYPE_Q6_K &&
-      qwen_embeddings.width == QWEN_HIDDEN &&
-      qwen_embeddings.rows == QWEN_VOCAB &&
-      screen_aligned <= storage_end &&
-      (size_t)(storage_end - screen_aligned) >= QWEN_LM_SCREEN_MIN_CAP &&
-      (size_t)(storage_end - screen_aligned) >= QWEN_LM_SCREEN_TABLE_BYTES) {
-    QwenLmScreenRow *new_ptr = (QwenLmScreenRow *)screen_aligned;
-    if (new_ptr != qwen_lm_screen_ptr) {
-      qwen_lm_screen_ptr = new_ptr;
-      qwen_lm_screen_built = 0;
-    }
-  } else {
-    qwen_lm_screen_ptr = (QwenLmScreenRow *)0;
-    qwen_lm_screen_built = 0;
   }
 
   // Zero live DeltaNet recurrent state and conv1d history buffer (parallel AVX-512).
@@ -1218,16 +1163,16 @@ deltanet_step_head_batch_strip_avx2(const float *M_src, float *M_dst,
 // (28/32 ZMMs, 0 spills), overlaps r*=vg with k_pack loads, optionally writes
 // M_dst via non-temporal _mm512_stream_ps (A4, -48 MiB RFO) and/or streams
 // mid-batch checkpoint snapshots directly into M_cp0/M_cp1, and writes into
-// caller-provided L1d/L2-contiguous out_pack[QWEN_DN_STRIP][128] (keeping stack
-// < 16 KiB at QWEN_DN_STRIP=128) before vectorized copy-out (bit-exact).
+// L1d-contiguous out_pack[64][128] before vectorized copy-out (bit-exact).
 // Caller issues one _mm_sfence() after all heads complete when NT stores run.
-__attribute__((noinline, target("avx512f,fma"))) static void
-deltanet_step_head_batch_strip_avx512_buf(
-    const float *M_src, float *M_dst, float *M_cp0, float *M_cp1, int nt_store,
-    const float (*q_pack)[QWEN_SSM_STATE],
-    const float (*k_pack)[QWEN_SSM_STATE], const float (*v_pack)[QWEN_SSM_STATE],
-    unsigned h, unsigned b0, unsigned n_tok,
-    float (*out_pack)[QWEN_SSM_STATE]) {
+__attribute__((noinline, target("avx512f,fma"))) AIAH_API void
+deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
+                                      float *M_cp0, float *M_cp1, int nt_store,
+                                      const float (*q_pack)[QWEN_SSM_STATE],
+                                      const float (*k_pack)[QWEN_SSM_STATE],
+                                      const float (*v_pack)[QWEN_SSM_STATE],
+                                      unsigned h, unsigned b0, unsigned n_tok) {
+  float out_pack[QWEN_DN_STRIP][QWEN_SSM_STATE] __attribute__((aligned(64)));
   for (unsigned j = 0; j < QWEN_SSM_STATE; j += 2u) {
     const float *srow0 = M_src + (size_t)j * QWEN_SSM_STATE;
     const float *srow1 = srow0 + QWEN_SSM_STATE;
@@ -1433,29 +1378,6 @@ deltanet_step_head_batch_strip_avx512_buf(
     const float *src_k = out_pack[k];
     for (unsigned j = 0; j < QWEN_SSM_STATE; j += 16u)
       _mm512_storeu_ps(dst_b + j, _mm512_mul_ps(_mm512_load_ps(src_k + j), vscale));
-  }
-}
-
-// ABI-compatible wrapper for legacy qwen35_draft.c callers (keeps stack <= 32 KiB).
-__attribute__((noinline, target("avx512f,fma"))) AIAH_API void
-deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
-                                      float *M_cp0, float *M_cp1, int nt_store,
-                                      const float (*q_pack)[QWEN_SSM_STATE],
-                                      const float (*k_pack)[QWEN_SSM_STATE],
-                                      const float (*v_pack)[QWEN_SSM_STATE],
-                                      unsigned h, unsigned b0, unsigned n_tok) {
-  float out_pack[64][QWEN_SSM_STATE] __attribute__((aligned(64)));
-  unsigned off = 0u;
-  while (off < n_tok) {
-    unsigned chunk = n_tok - off;
-    if (chunk > 64u)
-      chunk = 64u;
-    int is_last = (off + chunk == n_tok);
-    deltanet_step_head_batch_strip_avx512_buf(
-        off == 0u ? M_src : M_dst, M_dst, is_last ? M_cp0 : (float *)0,
-        is_last ? M_cp1 : (float *)0, is_last ? nt_store : 0, q_pack + off,
-        k_pack + off, v_pack + off, h, b0 + off, chunk, out_pack);
-    off += chunk;
   }
 }
 #endif
@@ -2742,14 +2664,9 @@ static void model_forward_1tok_worker(unsigned tid) {
 
   if (compute_logits) {
     int lm_u8 = 0;
-    int lm_screen = 0;
 #if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
     lm_u8 = (quant_batch_u8_act && qwen_embeddings.type == GGML_TYPE_Q6_K &&
              (qwen_embeddings.rows & 15u) == 0u);
-    lm_screen = (lm_u8 && qwen_lm_screen_built &&
-                 model_logits_dst == (float *)0 && use_avx512_vnni &&
-                 qwen_embeddings.width == QWEN_HIDDEN &&
-                 qwen_embeddings.rows == QWEN_VOCAB);
 #endif
     if (tid == 0u) {
       add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
@@ -2772,21 +2689,10 @@ static void model_forward_1tok_worker(unsigned tid) {
       model_argmax_val = -1e30f;
       model_argmax_has_nan = 0;
       mv_argmax_lock = 0;
-#if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
-      if (lm_screen)
-        qwen_lm_screen_1tok_stage0(model_argmax_ignore_eos);
-#endif
     }
     smp_barrier_reset(&sense);
-#if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
-    if (lm_screen) {
-      qwen_lm_screen_1tok_worker(tid);
-    } else
-#endif
-    {
-      float *logits_out = model_logits_dst;
-      matvec_worker_direct(tid, qwen_embeddings, logits_out, lm_u8 ? 2 : 1);
-    }
+    float *logits_out = model_logits_dst;
+    matvec_worker_direct(tid, qwen_embeddings, logits_out, lm_u8 ? 2 : 1);
   } else if (qwen_capture_h_f16 && pos < qwen_capture_h_max) {
     if (tid == 0u) {
       add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
@@ -2804,8 +2710,6 @@ AIAH_API void model_forward(unsigned token, unsigned pos, int compute_logits) {
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_1tok_worker);
-  if (compute_logits && model_argmax_valid)
-    qwen_lm_record_recent(model_argmax_id);
   dn_restore_state_src = (const float *)0;
   dn_restore_conv_src = (const float *)0;
 }
@@ -3233,10 +3137,9 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
             (snap_cp && cp1_state_layer) ? (cp1_state_layer + head_off) : (float *)0;
 #ifndef AIAH_HOST_TEST
         if (use_avx512_vnni)
-          deltanet_step_head_batch_strip_avx512_buf(M_src, M_dst, M_cp0, M_cp1,
-                                                    spec_rec, q_pack, k_pack,
-                                                    v_pack, h, b0, n_tok,
-                                                    dn_out_pack[tid]);
+          deltanet_step_head_batch_strip_avx512(M_src, M_dst, M_cp0, M_cp1,
+                                                spec_rec, q_pack, k_pack,
+                                                v_pack, h, b0, n_tok);
         else if (use_avx2 && use_fma)
           deltanet_step_head_batch_strip_avx2(M_src, M_dst, M_cp0, M_cp1,
                                               q_pack, k_pack, v_pack, h, b0,
@@ -3454,14 +3357,9 @@ static void model_forward_batch_worker(unsigned tid) {
   if (compute_lm == 2) {
     // A6 fused trailing prompt token LM head: identical to model_forward(..., 1).
     int lm_u8 = 0;
-    int lm_screen = 0;
 #if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
     lm_u8 = (quant_batch_u8_act && qwen_embeddings.type == GGML_TYPE_Q6_K &&
              (qwen_embeddings.rows & 15u) == 0u);
-    lm_screen = (lm_u8 && qwen_lm_screen_built &&
-                 model_logits_dst == (float *)0 && use_avx512_vnni &&
-                 qwen_embeddings.width == QWEN_HIDDEN &&
-                 qwen_embeddings.rows == QWEN_VOCAB);
 #endif
     if (qwen_capture_h_f16) {
       const float *on = tensor_f32(qwen_output_norm);
@@ -3499,21 +3397,10 @@ static void model_forward_batch_worker(unsigned tid) {
       model_argmax_val = -1e30f;
       model_argmax_has_nan = 0;
       mv_argmax_lock = 0;
-#if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
-      if (lm_screen)
-        qwen_lm_screen_1tok_stage0(model_argmax_ignore_eos);
-#endif
     }
     smp_barrier_reset(&sense);
-#if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
-    if (lm_screen) {
-      qwen_lm_screen_1tok_worker(tid);
-    } else
-#endif
-    {
-      float *logits_out = model_logits_dst;
-      matvec_worker_direct(tid, qwen_embeddings, logits_out, lm_u8 ? 2 : 1);
-    }
+    float *logits_out = model_logits_dst;
+    matvec_worker_direct(tid, qwen_embeddings, logits_out, lm_u8 ? 2 : 1);
   } else if (compute_lm == 1) {
     const float *on = tensor_f32(qwen_output_norm);
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
@@ -3528,25 +3415,9 @@ static void model_forward_batch_worker(unsigned tid) {
       prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
     }
     smp_barrier_reset(&sense);
-#if AIAH_ENABLE_Q6_K && !defined(AIAH_HOST_TEST)
-    int lm_screen =
-        (qwen_lm_screen_built && mv_lm_slot0_logits == (float *)0 &&
-         use_avx512_vnni && quant_batch_u8_act &&
-         qwen_embeddings.type == GGML_TYPE_Q6_K &&
-         qwen_embeddings.width == QWEN_HIDDEN &&
-         qwen_embeddings.rows == QWEN_VOCAB &&
-         batch_n >= 2u && batch_n <= QWEN_LM_SCREEN_MAX_BATCH);
-    if (lm_screen) {
-      qwen_lm_screen_spec_stage0(tid);
-      smp_barrier_reset(&sense);
-      qwen_lm_screen_spec_worker(tid);
-    } else
-#endif
-    {
-      matvec_batch_lm_head_prep_draft(tid);
-      smp_barrier_reset(&sense);
-      matvec_batch_lm_head_worker(tid);
-    }
+    matvec_batch_lm_head_prep_draft(tid);
+    smp_barrier_reset(&sense);
+    matvec_batch_lm_head_worker(tid);
   } else if (qwen_capture_h_f16) {
     const float *on = tensor_f32(qwen_output_norm);
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
@@ -3594,8 +3465,6 @@ AIAH_API void model_forward_batch_last_logits_cp(const unsigned *tokens,
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
-  if (model_argmax_valid)
-    qwen_lm_record_recent(model_argmax_id);
   mfb_cp_rel = 0u;
   mfb_cp_save_slot0 = 0;
   mfb_cp_save_ram_slot = 0u;
@@ -3800,8 +3669,6 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
-  if (mv_lm_found[0])
-    qwen_lm_record_recent(mv_lm_best_id[0]);
   dn_restore_state_src = (const float *)0;
   dn_restore_conv_src = (const float *)0;
   qwen_spec_record = 0;
