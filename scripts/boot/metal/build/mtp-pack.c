@@ -999,8 +999,8 @@ static inline uint32_t block_bytes_for(uint32_t wtype) {
 }
 
 int main(int argc, char **argv) {
-  uint32_t weight_type = AIAH_GGML_TYPE_Q4_K;
-  uint32_t q6k_mask = AIAH_MTP_Q6K_MASK_Q4KM;
+  uint32_t weight_type = AIAH_GGML_TYPE_Q6_K;
+  uint32_t q6k_mask = 0u;
   const char *pos_args[3];
   int pos_count = 0;
   for (int i = 1; i < argc; i++) {
@@ -1021,7 +1021,7 @@ int main(int argc, char **argv) {
     }
   }
   if (pos_count != 3) {
-    fprintf(stderr, "Usage: %s [--q4km|--q4k|--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--q6k|--q4km|--q4k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
     return 2;
   }
 

@@ -32,9 +32,9 @@ export const modelBase = 4 * 1024 * 1024 * 1024
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
-export const mtpWeightType = 12 // GGML_TYPE_Q4_K (base)
-export const mtpQ6kMask = 0x8d // Q4_K_M: fc, k_proj, v_proj, down_proj = Q6_K
-export const mtpExpectedBytes = 78_700_544
+export const mtpWeightType = 14 // GGML_TYPE_Q6_K
+export const mtpQ6kMask = 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
+export const mtpExpectedBytes = 98_975_744
 
 export interface MtpShardSpec {
   filename: string
