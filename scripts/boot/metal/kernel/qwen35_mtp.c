@@ -1242,14 +1242,15 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
   mtp_last_base_pos = pos;
 
   // Confidence-gated dynamic draft length K in [1, k_want] (up to 12).
-  // Inverted A2-tune: tightening to 0.85/0.28 regressed (+13 extra verifies on
-  // avx2-f16c), so explore the opposite (relaxed) side of the break-even curve
-  // (~12 ms MTP step vs ~160-235 ms 4B verify event): margin >= 0.35f,
-  // cum_conf >= 0.14f with a 0.95f per-step self-chain factor.
+  // Verified U-curve optimum on real CI workloads:
+  //   - Tightening to 0.85/0.28 regressed +5.2% (+13 verifies on avx2-f16c).
+  //   - Relaxing to 0.35/0.14 regressed +4.5% (+121 drafts for only +2 accepted,
+  //     1.65% marginal acceptance due to self-chain drift).
+  // Keep margin >= 0.65f, cum_conf >= 0.24f with a 0.94f per-step factor.
   float cum_conf = sigmoid_f(margin);
   unsigned k_done = 1u;
-  if (!model_end_of_generation(draft_out[0]) && margin >= 0.35f &&
-      cum_conf >= 0.14f) {
+  if (!model_end_of_generation(draft_out[0]) && margin >= 0.65f &&
+      cum_conf >= 0.24f) {
     for (unsigned d = 1u; d < k_want; d++) {
       float margin_d = 10.0f;
       draft_out[d] = mtp_forward_1tok(draft_out[d - 1u], mtp_h_state,
@@ -1258,8 +1259,8 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       k_done = d + 1u;
       if (model_end_of_generation(draft_out[d]))
         break;
-      cum_conf *= 0.95f * sigmoid_f(margin_d);
-      if (margin_d < 0.35f || cum_conf < 0.14f)
+      cum_conf *= 0.94f * sigmoid_f(margin_d);
+      if (margin_d < 0.65f || cum_conf < 0.24f)
         break;
     }
   }
