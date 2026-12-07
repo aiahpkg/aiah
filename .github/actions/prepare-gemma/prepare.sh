@@ -199,12 +199,16 @@ if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_module
     GITHUB_OUTPUT="$rt_out" "$AIAH_NODE" .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
     rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
     rm -f "$rt_out"
-    if [[ "${rt_hit:-false}" != "true" ]]; then
+    if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
       tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
       sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-      npm install --no-save --ignore-scripts --no-audit --no-fund \
+      rt_tmp=$(mktemp -d)
+      npm install --prefix "$rt_tmp" --no-save --ignore-scripts --no-audit --no-fund \
         "@sinclair/typebox@${tb_ver:-0.34.52}" \
         "@socketsecurity/lib@${sl_ver:-7.1.0}"
+      rm -rf node_modules
+      mv "$rt_tmp/node_modules" node_modules
+      rm -rf "$rt_tmp"
       "$AIAH_NODE" .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
     fi
   ) &

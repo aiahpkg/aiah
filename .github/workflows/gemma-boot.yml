@@ -239,9 +239,13 @@ jobs:
             if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
               tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
               sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-              npm install --no-save --ignore-scripts --no-audit --no-fund \
+              rt_tmp=$(mktemp -d)
+              npm install --prefix "$rt_tmp" --no-save --ignore-scripts --no-audit --no-fund \
                 "@sinclair/typebox@${tb_ver:-0.34.52}" \
                 "@socketsecurity/lib@${sl_ver:-7.1.0}"
+              rm -rf node_modules
+              mv "$rt_tmp/node_modules" node_modules
+              rm -rf "$rt_tmp"
               node .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
             fi
           ) &
