@@ -1,12 +1,12 @@
 /*
- * aiah-mtp-pack: Fast 4-thread Qwen3.5-4B native MTP BF16 -> Q6_K packer.
+ * aiah-mtp-pack: Fast 4-thread Qwen3.5-4B native MTP BF16 -> Q4_K/Q6_K packer.
  *
- * Usage: aiah-mtp-pack <shard1.bin> <shard2.bin> <out_mtp.bin>
+ * Usage: aiah-mtp-pack [--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>
  *
  * Converts the 7 GemmaRMSNorm BF16 vectors to F32 with +1.0f folded and
- * quantizes the 8 BF16 projection matrices to GGML Q6_K (210 B per 256 elems)
- * in parallel across 4 threads using runtime-dispatched AVX-512 / AVX2 SIMD
- * and direct mmap I/O.
+ * quantizes the 8 BF16 projection matrices to GGML Q4_K (144 B per 256 elems,
+ * default) or GGML Q6_K (210 B per 256 elems, with --q6k) in parallel across
+ * 4 threads using direct mmap I/O.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -34,7 +34,10 @@
 #define AIAH_MTP_MAGIC 0x3150544Du /* "MTP1" */
 #define AIAH_MTP_VERSION 1u
 #define AIAH_MTP_HEADER_BYTES 4096u
+#define AIAH_GGML_TYPE_Q4_K 12u
 #define AIAH_GGML_TYPE_Q6_K 14u
+#define AIAH_QK_K_BLOCK_ELEMS 256u
+#define AIAH_Q4_K_BLOCK_BYTES 144u
 #define AIAH_Q6_K_BLOCK_ELEMS 256u
 #define AIAH_Q6_K_BLOCK_BYTES 210u
 
@@ -60,7 +63,7 @@ typedef struct {
   uint32_t kv_dim;       /* 1024 */
   uint32_t o_in;         /* 4096 */
   uint32_t head_dim;     /* 256 */
-  uint32_t weight_type;  /* 14 = GGML_TYPE_Q6_K */
+  uint32_t weight_type;  /* 12 = GGML_TYPE_Q4_K (default), 14 = GGML_TYPE_Q6_K */
   uint32_t reserved;
   uint64_t total_bytes;
   /* 7 F32 norm offsets (ALREADY +1.0f folded from GemmaRMSNorm!), 64-byte aligned: */
@@ -71,15 +74,15 @@ typedef struct {
   uint64_t off_q_norm;          /* [256]  F32 */
   uint64_t off_k_norm;          /* [256]  F32 */
   uint64_t off_final_norm;      /* [2560] F32 */
-  /* 8 Q6_K matrix offsets (row-major, 210 B per 256 elements), 64-byte aligned: */
-  uint64_t off_fc;        /* [2560, 5120] Q6_K */
-  uint64_t off_q_proj;    /* [8192, 2560] Q6_K */
-  uint64_t off_k_proj;    /* [1024, 2560] Q6_K */
-  uint64_t off_v_proj;    /* [1024, 2560] Q6_K */
-  uint64_t off_o_proj;    /* [2560, 4096] Q6_K */
-  uint64_t off_gate_proj; /* [9216, 2560] Q6_K */
-  uint64_t off_up_proj;   /* [9216, 2560] Q6_K */
-  uint64_t off_down_proj; /* [2560, 9216] Q6_K */
+  /* 8 Q4_K/Q6_K matrix offsets (row-major, 144 B or 210 B per 256 elems), 64-byte aligned: */
+  uint64_t off_fc;        /* [2560, 5120] Q4_K/Q6_K */
+  uint64_t off_q_proj;    /* [8192, 2560] Q4_K/Q6_K */
+  uint64_t off_k_proj;    /* [1024, 2560] Q4_K/Q6_K */
+  uint64_t off_v_proj;    /* [1024, 2560] Q4_K/Q6_K */
+  uint64_t off_o_proj;    /* [2560, 4096] Q4_K/Q6_K */
+  uint64_t off_gate_proj; /* [9216, 2560] Q4_K/Q6_K */
+  uint64_t off_up_proj;   /* [9216, 2560] Q4_K/Q6_K */
+  uint64_t off_down_proj; /* [2560, 9216] Q4_K/Q6_K */
 } AiahMtpHeader;
 
 _Static_assert(sizeof(AiahMtpHeader) == 168u, "AiahMtpHeader layout mismatch");
@@ -186,6 +189,257 @@ static inline int clamp_i32(int v, int lo, int hi) {
 }
 
 typedef void (*quantize_block_fn)(const uint16_t *src_bf16, uint8_t *dst);
+
+/*
+ * Pack 8 6-bit scales sc[0..7] and 8 6-bit mins m[0..7] into 12 bytes.
+ * Exact inverse of scripts/boot/metal/kernel/quant.h q4k_unpack_scales_mins().
+ */
+static inline void q4k_pack_scales_mins(uint8_t out[12], const uint8_t sc[8],
+                                        const uint8_t m[8]) {
+  for (unsigned j = 0u; j < 4u; j++) {
+    out[j] = (uint8_t)((sc[j] & 63u) | ((sc[j + 4u] >> 4) << 6));
+    out[j + 4u] = (uint8_t)((m[j] & 63u) | ((m[j + 4u] >> 4) << 6));
+    out[j + 8u] = (uint8_t)((sc[j + 4u] & 0x0fu) | ((m[j + 4u] & 0x0fu) << 4));
+  }
+}
+
+/*
+ * Weighted L2-optimal asymmetric 4-bit quantizer for one 32-element sub-block
+ * (llama.cpp make_qkx2_quants style): finds scale >= 0 and out_min >= 0
+ * minimizing sum_j w[j] * (scale * q[j] - out_min - x[j])^2 over q[j] in [0..15].
+ */
+static float make_qkx2_quants_32(const float *x, const float *w, uint8_t *L,
+                                 float *out_min) {
+  float min_x = x[0];
+  float max_x = x[0];
+  float sum_w = w[0];
+  float sum_x = w[0] * x[0];
+  for (unsigned j = 1u; j < 32u; j++) {
+    if (x[j] < min_x) min_x = x[j];
+    if (x[j] > max_x) max_x = x[j];
+    sum_w += w[j];
+    sum_x += w[j] * x[j];
+  }
+  if (min_x > 0.0f) {
+    min_x = 0.0f;
+  }
+  if (max_x == min_x) {
+    memset(L, 0, 32u);
+    *out_min = -min_x;
+    return 0.0f;
+  }
+
+  float iscale = 15.0f / (max_x - min_x);
+  float scale = 1.0f / iscale;
+  float best_min = min_x;
+  float best_error = 0.0f;
+  for (unsigned j = 0u; j < 32u; j++) {
+    int l = clamp_i32((int)lrintf(iscale * (x[j] - min_x)), 0, 15);
+    L[j] = (uint8_t)l;
+    float diff = scale * (float)l + min_x - x[j];
+    best_error += w[j] * diff * diff;
+  }
+
+  uint8_t Laux[32];
+  const float inv_span = 1.0f / (max_x - min_x);
+  for (int is = 0; is <= 20; is++) {
+    float iscale_try = (14.0f + 0.1f * (float)is) * inv_span;
+    float sum_l = 0.0f;
+    float sum_l2 = 0.0f;
+    float sum_xl = 0.0f;
+    for (unsigned j = 0u; j < 32u; j++) {
+      int l = clamp_i32((int)lrintf(iscale_try * (x[j] - min_x)), 0, 15);
+      Laux[j] = (uint8_t)l;
+      float wl = w[j] * (float)l;
+      sum_l += wl;
+      sum_l2 += wl * (float)l;
+      sum_xl += wl * x[j];
+    }
+    float D = sum_w * sum_l2 - sum_l * sum_l;
+    if (D <= 0.0f) {
+      continue;
+    }
+    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+    if (this_min > 0.0f) {
+      this_min = 0.0f;
+      this_scale = (sum_l2 > 0.0f) ? (sum_xl / sum_l2) : 0.0f;
+    }
+    if (this_scale < 0.0f) {
+      continue;
+    }
+    float cur_error = 0.0f;
+    for (unsigned j = 0u; j < 32u; j++) {
+      float diff = this_scale * (float)Laux[j] + this_min - x[j];
+      cur_error += w[j] * diff * diff;
+    }
+    if (cur_error < best_error) {
+      memcpy(L, Laux, 32u);
+      best_error = cur_error;
+      scale = this_scale;
+      best_min = this_min;
+    }
+  }
+
+  for (int it = 0; it < 2 && scale > 0.0f; it++) {
+    float inv_s = 1.0f / scale;
+    float sum_l = 0.0f;
+    float sum_l2 = 0.0f;
+    float sum_xl = 0.0f;
+    for (unsigned j = 0u; j < 32u; j++) {
+      int l = clamp_i32((int)lrintf((x[j] - best_min) * inv_s), 0, 15);
+      Laux[j] = (uint8_t)l;
+      float wl = w[j] * (float)l;
+      sum_l += wl;
+      sum_l2 += wl * (float)l;
+      sum_xl += wl * x[j];
+    }
+    float D = sum_w * sum_l2 - sum_l * sum_l;
+    if (D <= 0.0f) {
+      break;
+    }
+    float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+    float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+    if (this_min > 0.0f) {
+      this_min = 0.0f;
+      this_scale = (sum_l2 > 0.0f) ? (sum_xl / sum_l2) : 0.0f;
+    }
+    if (this_scale < 0.0f) {
+      break;
+    }
+    float cur_error = 0.0f;
+    for (unsigned j = 0u; j < 32u; j++) {
+      float diff = this_scale * (float)Laux[j] + this_min - x[j];
+      cur_error += w[j] * diff * diff;
+    }
+    if (cur_error < best_error) {
+      memcpy(L, Laux, 32u);
+      best_error = cur_error;
+      scale = this_scale;
+      best_min = this_min;
+    } else {
+      break;
+    }
+  }
+
+  *out_min = -best_min;
+  return scale;
+}
+
+/*
+ * Quantize one 256-element block from BF16 to exact GGML Q4_K layout:
+ *   fp16 d, fp16 dmin, scales[12], qs[128]  (144 bytes total)
+ * Bit packing matches scripts/boot/metal/kernel/quant.h dequant_row_q4_k().
+ */
+static void quantize_block_q4_k_scalar(const uint16_t *src_bf16, uint8_t *dst) {
+  float x[256];
+  for (unsigned i = 0u; i < 256u; i++) {
+    x[i] = bf16_to_f32(src_bf16[i]);
+  }
+
+  float x0 = x[0];
+  int all_equal = 1;
+  for (unsigned i = 1u; i < 256u; i++) {
+    if (x[i] != x0) {
+      all_equal = 0;
+      break;
+    }
+  }
+  if (all_equal) {
+    memset(dst, 0, AIAH_Q4_K_BLOCK_BYTES);
+    if (x0 == 0.0f) {
+      return;
+    }
+    if (x0 > 0.0f) {
+      uint16_t d_bits = f32_to_f16(x0);
+      if (f16_to_f32(d_bits) == x0) {
+        static const uint8_t sc1[8] = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
+        static const uint8_t m0[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        memcpy(dst + 0u, &d_bits, sizeof(d_bits));
+        q4k_pack_scales_mins(dst + 4u, sc1, m0);
+        memset(dst + 16u, 0x11, 128u);
+        return;
+      }
+    } else {
+      uint16_t dm_bits = f32_to_f16(-x0);
+      if (f16_to_f32(dm_bits) == -x0) {
+        static const uint8_t sc0[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        static const uint8_t m1[8] = {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u};
+        memcpy(dst + 2u, &dm_bits, sizeof(dm_bits));
+        q4k_pack_scales_mins(dst + 4u, sc0, m1);
+        return;
+      }
+    }
+  }
+
+  float sb_scales[8];
+  float sb_mins[8];
+  uint8_t q[256];
+  float max_scale = 0.0f;
+  float max_min = 0.0f;
+
+  for (unsigned j = 0u; j < 8u; j++) {
+    const float *xb = x + j * 32u;
+    float w[32];
+    float sum_x2 = 0.0f;
+    for (unsigned l = 0u; l < 32u; l++) {
+      sum_x2 += xb[l] * xb[l];
+    }
+    float rms2 = sum_x2 * (1.0f / 32.0f);
+    if (rms2 > 0.0f) {
+      for (unsigned l = 0u; l < 32u; l++) {
+        w[l] = xb[l] * xb[l] + rms2;
+      }
+    } else {
+      for (unsigned l = 0u; l < 32u; l++) {
+        w[l] = 1.0f;
+      }
+    }
+    sb_scales[j] = make_qkx2_quants_32(xb, w, q + j * 32u, &sb_mins[j]);
+    if (sb_scales[j] > max_scale) max_scale = sb_scales[j];
+    if (sb_mins[j] > max_min) max_min = sb_mins[j];
+  }
+
+  uint16_t d_bits = (max_scale > 0.0f) ? f32_to_f16(max_scale / 63.0f) : 0u;
+  uint16_t dm_bits = (max_min > 0.0f) ? f32_to_f16(max_min / 63.0f) : 0u;
+  float d = f16_to_f32(d_bits);
+  float dmin = f16_to_f32(dm_bits);
+  float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+  float inv_dmin = (dmin > 0.0f) ? (1.0f / dmin) : 0.0f;
+
+  uint8_t sc[8];
+  uint8_t m[8];
+  for (unsigned j = 0u; j < 8u; j++) {
+    sc[j] = (d > 0.0f) ? (uint8_t)clamp_i32((int)lrintf(sb_scales[j] * inv_d), 0, 63) : 0u;
+    m[j] = (dmin > 0.0f) ? (uint8_t)clamp_i32((int)lrintf(sb_mins[j] * inv_dmin), 0, 63) : 0u;
+
+    float d1 = d * (float)sc[j];
+    float m1 = dmin * (float)m[j];
+    const float *xb = x + j * 32u;
+    uint8_t *qj = q + j * 32u;
+    if (d1 > 0.0f) {
+      float inv_d1 = 1.0f / d1;
+      for (unsigned l = 0u; l < 32u; l++) {
+        qj[l] = (uint8_t)clamp_i32((int)lrintf((xb[l] + m1) * inv_d1), 0, 15);
+      }
+    } else {
+      memset(qj, 0, 32u);
+    }
+  }
+
+  memcpy(dst + 0u, &d_bits, sizeof(d_bits));
+  memcpy(dst + 2u, &dm_bits, sizeof(dm_bits));
+  q4k_pack_scales_mins(dst + 4u, sc, m);
+
+  uint8_t *qs = dst + 16u;
+  for (unsigned g = 0u; g < 4u; g++) {
+    const uint8_t *q_lo = q + (g * 2u + 0u) * 32u;
+    const uint8_t *q_hi = q + (g * 2u + 1u) * 32u;
+    for (unsigned l = 0u; l < 32u; l++) {
+      qs[g * 32u + l] = (uint8_t)((q_lo[l] & 0x0fu) | ((q_hi[l] & 0x0fu) << 4));
+    }
+  }
+}
 
 /*
  * Quantize one 256-element block from BF16 to exact GGML Q6_K layout:
@@ -594,7 +848,10 @@ static void quantize_block_q6_k_avx512(const uint16_t *src_bf16, uint8_t *dst) {
 
 #endif /* AIAH_MTP_HAS_X86_SIMD */
 
-static quantize_block_fn select_quantize_fn(void) {
+static quantize_block_fn select_quantize_fn(uint32_t weight_type) {
+  if (weight_type == AIAH_GGML_TYPE_Q4_K) {
+    return quantize_block_q4_k_scalar;
+  }
 #if AIAH_MTP_HAS_X86_SIMD
   __builtin_cpu_init();
   if (__builtin_cpu_supports("avx512f") &&
@@ -622,12 +879,14 @@ typedef struct {
   size_t *task_chunk_prefix;
   size_t total_chunks;
   quantize_block_fn quantize_fn;
+  uint32_t block_bytes;
   atomic_size_t next_chunk;
 } PackWork;
 
 static void *pack_worker(void *arg) {
   PackWork *work = (PackWork *)arg;
   quantize_block_fn qfn = work->quantize_fn;
+  const uint32_t block_bytes = work->block_bytes;
   for (;;) {
     size_t chunk_idx = atomic_fetch_add_explicit(&work->next_chunk, 1u, memory_order_relaxed);
     if (chunk_idx >= work->total_chunks) {
@@ -644,14 +903,14 @@ static void *pack_worker(void *arg) {
     if (r1 > t->rows) {
       r1 = t->rows;
     }
-    uint32_t nb = t->cols / AIAH_Q6_K_BLOCK_ELEMS;
-    size_t row_q6_bytes = (size_t)nb * AIAH_Q6_K_BLOCK_BYTES;
+    uint32_t nb = t->cols / AIAH_QK_K_BLOCK_ELEMS;
+    size_t row_bytes = (size_t)nb * block_bytes;
     for (uint32_t r = r0; r < r1; r++) {
       const uint16_t *src_row = t->src + (size_t)r * t->cols;
-      uint8_t *dst_row = t->dst + (size_t)r * row_q6_bytes;
+      uint8_t *dst_row = t->dst + (size_t)r * row_bytes;
       for (uint32_t bi = 0; bi < nb; bi++) {
-        qfn(src_row + (size_t)bi * AIAH_Q6_K_BLOCK_ELEMS,
-            dst_row + (size_t)bi * AIAH_Q6_K_BLOCK_BYTES);
+        qfn(src_row + (size_t)bi * AIAH_QK_K_BLOCK_ELEMS,
+            dst_row + (size_t)bi * block_bytes);
       }
     }
   }
@@ -721,20 +980,39 @@ static void convert_norm_bf16_plus1(const uint8_t *src_bytes, float *dst, uint32
   }
 }
 
-static inline uint64_t q6k_matrix_bytes(uint32_t rows, uint32_t cols) {
-  return (uint64_t)rows * (uint64_t)(cols / AIAH_Q6_K_BLOCK_ELEMS) * AIAH_Q6_K_BLOCK_BYTES;
+static inline uint64_t qk_matrix_bytes(uint32_t rows, uint32_t cols, uint32_t block_bytes) {
+  return (uint64_t)rows * (uint64_t)(cols / AIAH_QK_K_BLOCK_ELEMS) * block_bytes;
 }
 
 #ifndef AIAH_MTP_PACK_NO_MAIN
 int main(int argc, char **argv) {
-  if (argc != 4) {
-    fprintf(stderr, "Usage: %s <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
+  uint32_t weight_type = AIAH_GGML_TYPE_Q4_K;
+  uint32_t block_bytes = AIAH_Q4_K_BLOCK_BYTES;
+  const char *pos_args[3];
+  int pos_count = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--q6k") == 0) {
+      weight_type = AIAH_GGML_TYPE_Q6_K;
+      block_bytes = AIAH_Q6_K_BLOCK_BYTES;
+    } else if (pos_count < 3) {
+      pos_args[pos_count++] = argv[i];
+    } else {
+      pos_count = 4;
+      break;
+    }
+  }
+  if (pos_count != 3) {
+    fprintf(stderr, "Usage: %s [--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
     return 2;
   }
 
-  const uint8_t *shard1 = mmap_readonly_file(argv[1], SHARD1_EXPECTED_BYTES);
+  const char *shard1_path = pos_args[0];
+  const char *shard2_path = pos_args[1];
+  const char *out_path = pos_args[2];
+
+  const uint8_t *shard1 = mmap_readonly_file(shard1_path, SHARD1_EXPECTED_BYTES);
   if (!shard1) return 1;
-  const uint8_t *shard2 = mmap_readonly_file(argv[2], SHARD2_EXPECTED_BYTES);
+  const uint8_t *shard2 = mmap_readonly_file(shard2_path, SHARD2_EXPECTED_BYTES);
   if (!shard2) {
     munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);
     return 1;
@@ -750,7 +1028,7 @@ int main(int argc, char **argv) {
   hdr.kv_dim = AIAH_MTP_KV_DIM;
   hdr.o_in = AIAH_MTP_O_IN;
   hdr.head_dim = AIAH_MTP_HEAD_DIM;
-  hdr.weight_type = AIAH_GGML_TYPE_Q6_K;
+  hdr.weight_type = weight_type;
   hdr.reserved = 0u;
 
   uint64_t off = AIAH_MTP_HEADER_BYTES;
@@ -762,18 +1040,18 @@ int main(int argc, char **argv) {
   hdr.off_k_norm = off;          off = align64(off + (uint64_t)AIAH_MTP_HEAD_DIM * sizeof(float));
   hdr.off_final_norm = off;      off = align64(off + (uint64_t)AIAH_MTP_HIDDEN * sizeof(float));
 
-  hdr.off_fc = off;        off = align64(off + q6k_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u));
-  hdr.off_q_proj = off;    off = align64(off + q6k_matrix_bytes(AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN));
-  hdr.off_k_proj = off;    off = align64(off + q6k_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN));
-  hdr.off_v_proj = off;    off = align64(off + q6k_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN));
-  hdr.off_o_proj = off;    off = align64(off + q6k_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_O_IN));
-  hdr.off_gate_proj = off; off = align64(off + q6k_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN));
-  hdr.off_up_proj = off;   off = align64(off + q6k_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN));
-  hdr.off_down_proj = off; off = align64(off + q6k_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_FFN));
+  hdr.off_fc = off;        off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u, block_bytes));
+  hdr.off_q_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN, block_bytes));
+  hdr.off_k_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, block_bytes));
+  hdr.off_v_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, block_bytes));
+  hdr.off_o_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_O_IN, block_bytes));
+  hdr.off_gate_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, block_bytes));
+  hdr.off_up_proj = off;   off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, block_bytes));
+  hdr.off_down_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_FFN, block_bytes));
   hdr.total_bytes = off;
 
   int out_fd = -1;
-  uint8_t *out = mmap_output_file(argv[3], (size_t)hdr.total_bytes, &out_fd);
+  uint8_t *out = mmap_output_file(out_path, (size_t)hdr.total_bytes, &out_fd);
   if (!out) {
     munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);
     munmap((void *)shard2, (size_t)SHARD2_EXPECTED_BYTES);
@@ -791,7 +1069,7 @@ int main(int argc, char **argv) {
   convert_norm_bf16_plus1(shard2 + 26224640u, (float *)(out + hdr.off_k_norm), AIAH_MTP_HEAD_DIM);
   convert_norm_bf16_plus1(shard2 + 99625984u, (float *)(out + hdr.off_final_norm), AIAH_MTP_HIDDEN);
 
-  /* 8 BF16 projection matrices -> Q6_K in parallel across 4 threads. */
+  /* 8 BF16 projection matrices -> Q4_K (or Q6_K) in parallel across 4 threads. */
   const MatrixTask tasks[8] = {
       {(const uint16_t *)(shard2 + 0u), out + hdr.off_fc, AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u},
       {(const uint16_t *)(shard2 + 52440064u), out + hdr.off_q_proj, AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN},
@@ -815,7 +1093,8 @@ int main(int argc, char **argv) {
   work.num_tasks = 8u;
   work.task_chunk_prefix = prefix;
   work.total_chunks = total_chunks;
-  work.quantize_fn = select_quantize_fn();
+  work.quantize_fn = select_quantize_fn(weight_type);
+  work.block_bytes = block_bytes;
   atomic_init(&work.next_chunk, 0u);
 
   pthread_t threads[PACK_THREADS - 1u];
@@ -834,11 +1113,11 @@ int main(int argc, char **argv) {
 
   int rc = 0;
   if (munmap(out, (size_t)hdr.total_bytes) != 0) {
-    fprintf(stderr, "aiah-mtp-pack: munmap(%s): %s\n", argv[3], strerror(errno));
+    fprintf(stderr, "aiah-mtp-pack: munmap(%s): %s\n", out_path, strerror(errno));
     rc = 1;
   }
   if (close(out_fd) != 0) {
-    fprintf(stderr, "aiah-mtp-pack: close(%s): %s\n", argv[3], strerror(errno));
+    fprintf(stderr, "aiah-mtp-pack: close(%s): %s\n", out_path, strerror(errno));
     rc = 1;
   }
   munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);

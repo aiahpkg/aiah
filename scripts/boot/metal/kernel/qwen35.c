@@ -122,12 +122,15 @@ AIAH_API float rope_cos_batch[AIAH_PREFILL_BATCH][QWEN_ROPE_HALF]
     __attribute__((aligned(64)));
 AIAH_API float rope_sin_batch[AIAH_PREFILL_BATCH][QWEN_ROPE_HALF]
     __attribute__((aligned(64)));
-// Per-vCPU contiguous 64-token DeltaNet packing buffers (96 KiB/vCPU: q, k, v):
+// Per-vCPU contiguous 128-token DeltaNet packing buffers (q, k, v + out):
 // eliminates exact 32 KiB power-of-2 L1d conflict misses on qkv_conv[b],
-// halves state DRAM passes during 128-token prefill (4 -> 2), and reuses
+// keeps Call 4 (68 uncached prefill tokens) to a single 48 MiB state pass,
+// keeps deltanet_step_head_batch_strip_avx512 stack frame < 1 KiB, and reuses
 // packed (q, k) across both V-heads (h0, h1) sharing each K-head kh.
-enum { QWEN_DN_STRIP = 64 };
+enum { QWEN_DN_STRIP = 128 };
 static float dn_qkv_pack[MAX_WORKERS + 1u][3][QWEN_DN_STRIP][QWEN_SSM_STATE]
+    __attribute__((aligned(64)));
+static float dn_out_pack[MAX_WORKERS + 1u][QWEN_DN_STRIP][QWEN_SSM_STATE]
     __attribute__((aligned(64)));
 AIAH_API float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 #else
@@ -1163,7 +1166,7 @@ deltanet_step_head_batch_strip_avx2(const float *M_src, float *M_dst,
 // (28/32 ZMMs, 0 spills), overlaps r*=vg with k_pack loads, optionally writes
 // M_dst via non-temporal _mm512_stream_ps (A4, -48 MiB RFO) and/or streams
 // mid-batch checkpoint snapshots directly into M_cp0/M_cp1, and writes into
-// L1d-contiguous out_pack[64][128] before vectorized copy-out (bit-exact).
+// BSS-backed out_pack[128][128] before vectorized copy-out (bit-exact).
 // Caller issues one _mm_sfence() after all heads complete when NT stores run.
 __attribute__((noinline, target("avx512f,fma"))) AIAH_API void
 deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
@@ -1171,8 +1174,8 @@ deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
                                       const float (*q_pack)[QWEN_SSM_STATE],
                                       const float (*k_pack)[QWEN_SSM_STATE],
                                       const float (*v_pack)[QWEN_SSM_STATE],
+                                      float (*out_pack)[QWEN_SSM_STATE],
                                       unsigned h, unsigned b0, unsigned n_tok) {
-  float out_pack[QWEN_DN_STRIP][QWEN_SSM_STATE] __attribute__((aligned(64)));
   for (unsigned j = 0; j < QWEN_SSM_STATE; j += 2u) {
     const float *srow0 = M_src + (size_t)j * QWEN_SSM_STATE;
     const float *srow1 = srow0 + QWEN_SSM_STATE;
@@ -1201,10 +1204,7 @@ deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
       unsigned b = b0 + k;
       const float *qh = q_pack[k];
       const float *kh_p = k_pack[k];
-      float v0 = v_pack[k][j + 0u];
-      float v1 = v_pack[k][j + 1u];
       __m512 vg = _mm512_set1_ps(dn_gexp_batch[b][h]);
-      float beta = dn_beta_batch[b][h];
 
       __m512 k0 = _mm512_load_ps(kh_p + 0);
       __m512 k1 = _mm512_load_ps(kh_p + 16);
@@ -1238,19 +1238,20 @@ deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
       __m512 k6 = _mm512_load_ps(kh_p + 96);
       __m512 k7 = _mm512_load_ps(kh_p + 112);
       r6 = _mm512_mul_ps(r6, vg);
-      s6 = _mm512_mul_ps(s6, vg);
       r7 = _mm512_mul_ps(r7, vg);
-      s7 = _mm512_mul_ps(s7, vg);
       __m512 pr3 = _mm512_fmadd_ps(r7, k7, _mm512_mul_ps(r6, k6));
+      pr0 = _mm512_add_ps(pr0, _mm512_add_ps(pr2, pr3));
+      s6 = _mm512_mul_ps(s6, vg);
+      s7 = _mm512_mul_ps(s7, vg);
       __m512 ps3 = _mm512_fmadd_ps(s7, k7, _mm512_mul_ps(s6, k6));
+      ps0 = _mm512_add_ps(ps0, _mm512_add_ps(ps2, ps3));
 
-      float pred0 = _mm512_reduce_add_ps(
-          _mm512_add_ps(pr0, _mm512_add_ps(pr2, pr3)));
-      float pred1 = _mm512_reduce_add_ps(
-          _mm512_add_ps(ps0, _mm512_add_ps(ps2, ps3)));
+      float pred0 = _mm512_reduce_add_ps(pr0);
+      float pred1 = _mm512_reduce_add_ps(ps0);
 
-      __m512 vd0 = _mm512_set1_ps((v0 - pred0) * beta);
-      __m512 vd1 = _mm512_set1_ps((v1 - pred1) * beta);
+      float beta = dn_beta_batch[b][h];
+      __m512 vd0 = _mm512_set1_ps((v_pack[k][j + 0u] - pred0) * beta);
+      __m512 vd1 = _mm512_set1_ps((v_pack[k][j + 1u] - pred1) * beta);
 
       r0 = _mm512_fmadd_ps(vd0, k0, r0);
       s0 = _mm512_fmadd_ps(vd1, k0, s0);
@@ -3106,6 +3107,9 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
     float (*q_pack)[QWEN_SSM_STATE] = dn_qkv_pack[tid][0];
     float (*k_pack)[QWEN_SSM_STATE] = dn_qkv_pack[tid][1];
     float (*v_pack)[QWEN_SSM_STATE] = dn_qkv_pack[tid][2];
+#ifndef AIAH_HOST_TEST
+    float (*out_pack)[QWEN_SSM_STATE] = dn_out_pack[tid];
+#endif
     unsigned hs[2] = {h0, h1};
     for (unsigned b0 = 0u; b0 < batch_n;) {
       unsigned n_tok = batch_n - b0;
@@ -3139,7 +3143,7 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
         if (use_avx512_vnni)
           deltanet_step_head_batch_strip_avx512(M_src, M_dst, M_cp0, M_cp1,
                                                 spec_rec, q_pack, k_pack,
-                                                v_pack, h, b0, n_tok);
+                                                v_pack, out_pack, h, b0, n_tok);
         else if (use_avx2 && use_fma)
           deltanet_step_head_batch_strip_avx2(M_src, M_dst, M_cp0, M_cp1,
                                               q_pack, k_pack, v_pack, h, b0,
@@ -3465,6 +3469,8 @@ AIAH_API void model_forward_batch_last_logits_cp(const unsigned *tokens,
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
+  if (model_argmax_valid)
+    mv_lm_record_recent(model_argmax_id);
   mfb_cp_rel = 0u;
   mfb_cp_save_slot0 = 0;
   mfb_cp_save_ram_slot = 0u;
@@ -3676,6 +3682,14 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
     nan_out[b] = mv_lm_nan[b];
   }
+  unsigned active_lim =
+      __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
+  if (active_lim > batch_n)
+    active_lim = batch_n;
+  for (unsigned b = 0; b < active_lim; b++) {
+    if (mv_lm_found[b])
+      mv_lm_record_recent(mv_lm_best_id[b]);
+  }
   if (slot0_best_val_out)
     *slot0_best_val_out = mv_lm_found[0] ? mv_lm_best_val[0] : 0.0f;
 }
@@ -3709,7 +3723,7 @@ extern void deltanet_step_head_batch_strip_avx512(
     const float *M_src, float *M_dst, float *M_cp0, float *M_cp1, int nt_store,
     const float (*q_pack)[QWEN_SSM_STATE],
     const float (*k_pack)[QWEN_SSM_STATE], const float (*v_pack)[QWEN_SSM_STATE],
-    unsigned h, unsigned b0, unsigned n_tok);
+    float (*out_pack)[QWEN_SSM_STATE], unsigned h, unsigned b0, unsigned n_tok);
 #endif
 #endif
 #ifndef AIAH_HOST_TEST

@@ -29,10 +29,11 @@ export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
 export const vocab = 248_320
 export const modelBase = 4 * 1024 * 1024 * 1024
-export const mtpMagic = 0x3150_544d // "MTP1"
+export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
-export const mtpExpectedBytes = 98_975_744
+export const mtpWeightType = 12 // GGML_TYPE_Q4_K
+export const mtpExpectedBytes = 67_887_104
 
 export interface MtpShardSpec {
   filename: string
@@ -223,9 +224,13 @@ export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
       }
       const magic = hdr.readUInt32LE(0)
       const version = hdr.readUInt32LE(4)
+      const weightType = hdr.readUInt32LE(32)
       const totalBytes = hdr.readBigUInt64LE(40)
       return (
-        magic === mtpMagic && version === mtpVersion && totalBytes === st.size
+        magic === mtpMagic &&
+        version === mtpVersion &&
+        weightType === mtpWeightType &&
+        totalBytes === st.size
       )
     } finally {
       await fh.close()
@@ -256,6 +261,67 @@ async function resolveShardUrl(url: string): Promise<string> {
   return url
 }
 
+type MtpChunkAttemptResult =
+  | { kind: 'ok'; buf: Buffer }
+  | { kind: 'fallback' }
+  | { kind: 'retry'; error: Error }
+
+async function tryFetchMtpRange(
+  url: string,
+  absStart: number,
+  absEnd: number,
+  expectedLen: number,
+  expectedPrefix: string,
+  canFallback: boolean,
+): Promise<MtpChunkAttemptResult> {
+  const res = await fetch(url, {
+    headers: {
+      Range: `bytes=${absStart}-${absEnd}`,
+      Connection: 'keep-alive',
+    },
+    signal: AbortSignal.timeout(30_000),
+  })
+  if ((res.status === 400 || res.status === 403) && canFallback) {
+    await res.body?.cancel()
+    return { kind: 'fallback' }
+  }
+  if (res.status !== 206) {
+    await res.body?.cancel()
+    const retryable =
+      RETRYABLE_HTTP.has(res.status) || (res.status >= 500 && res.status < 600)
+    const error = new Error(`MTP range fetch HTTP ${res.status}`)
+    if (!retryable) {
+      throw error
+    }
+    return { kind: 'retry', error }
+  }
+  const contentRange = res.headers.get('content-range') ?? ''
+  if (!contentRange.startsWith(expectedPrefix)) {
+    await res.body?.cancel()
+    throw new Error(
+      `Unexpected MTP Content-Range: ${contentRange} (expected ${expectedPrefix}*)`,
+    )
+  }
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.length !== expectedLen) {
+    return {
+      kind: 'retry',
+      error: new Error(
+        `Short MTP range read: got ${buf.length}, expected ${expectedLen}`,
+      ),
+    }
+  }
+  return { kind: 'ok', buf }
+}
+
+function isFatalMtpFetchError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message.startsWith('MTP range fetch HTTP ') ||
+      error.message.startsWith('Unexpected MTP Content-Range:'))
+  )
+}
+
 async function fetchMtpChunk(
   originUrl: string,
   directUrl: string,
@@ -268,55 +334,25 @@ async function fetchMtpChunk(
   let lastError: unknown
   for (let attempt = 0; attempt < MTP_MAX_ATTEMPTS; attempt++) {
     try {
-      const res = await fetch(activeUrl, {
-        headers: {
-          Range: `bytes=${absStart}-${absEnd}`,
-          Connection: 'keep-alive',
-        },
-        signal: AbortSignal.timeout(30_000),
-      })
-      if (
-        (res.status === 400 || res.status === 403) &&
-        activeUrl !== originUrl
-      ) {
-        await res.body?.cancel()
+      const result = await tryFetchMtpRange(
+        activeUrl,
+        absStart,
+        absEnd,
+        expectedLen,
+        expectedPrefix,
+        activeUrl !== originUrl,
+      )
+      if (result.kind === 'ok') {
+        return result.buf
+      }
+      if (result.kind === 'fallback') {
         // Signed redirect URL may be method-scoped or expired; retry via origin.
         activeUrl = originUrl
         continue
       }
-      if (res.status !== 206) {
-        await res.body?.cancel()
-        const retryable =
-          RETRYABLE_HTTP.has(res.status) ||
-          (res.status >= 500 && res.status < 600)
-        const err = new Error(`MTP range fetch HTTP ${res.status}`)
-        if (!retryable) {
-          throw err
-        }
-        lastError = err
-      } else {
-        const contentRange = res.headers.get('content-range') ?? ''
-        if (!contentRange.startsWith(expectedPrefix)) {
-          await res.body?.cancel()
-          throw new Error(
-            `Unexpected MTP Content-Range: ${contentRange} (expected ${expectedPrefix}*)`,
-          )
-        }
-        const buf = Buffer.from(await res.arrayBuffer())
-        if (buf.length !== expectedLen) {
-          lastError = new Error(
-            `Short MTP range read: got ${buf.length}, expected ${expectedLen}`,
-          )
-        } else {
-          return buf
-        }
-      }
+      lastError = result.error
     } catch (error) {
-      if (
-        error instanceof Error &&
-        (error.message.startsWith('MTP range fetch HTTP ') ||
-          error.message.startsWith('Unexpected MTP Content-Range:'))
-      ) {
+      if (isFatalMtpFetchError(error)) {
         throw error
       }
       lastError = error

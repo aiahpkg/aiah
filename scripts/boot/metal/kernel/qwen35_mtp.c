@@ -6,12 +6,13 @@
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
 
 // Native Qwen3.5-4B 1-layer full-attention Multi-Token Prediction (MTP) draft
-// engine (hidden=2560, ffn=9216, 16 Q heads / 4 KV heads, head_dim=256, Q6_K).
+// engine (hidden=2560, ffn=9216, 16 Q heads / 4 KV heads, head_dim=256,
+// Q4_K or Q6_K).
 //
 // Shared binary header contract ("MTP1") mapped at DRAFT_MODEL_BASE (8..9 GiB):
 //   - 4096-byte little-endian header (AiahMtpHeader)
 //   - 7 F32 norm weights (already +1.0f folded from GemmaRMSNorm), 64B aligned
-//   - 8 Q6_K matrices (row-major, 210 B per 256 elements), 64B aligned
+//   - 8 Q4_K (144 B / 256 elems) or Q6_K (210 B / 256 elems) matrices, 64B aligned
 //
 // Reuses 4B's own qwen_embeddings (at MODEL_BASE) for both token embeddings and
 // the Top-15,344 + 9 special + up to 1,024 dynamic shortlist LM head, and
@@ -29,7 +30,7 @@ typedef struct {
   uint32_t kv_dim;      /* 1024 */
   uint32_t o_in;        /* 4096 */
   uint32_t head_dim;    /* 256 */
-  uint32_t weight_type; /* 14 = GGML_TYPE_Q6_K */
+  uint32_t weight_type; /* 12 = GGML_TYPE_Q4_K, 14 = GGML_TYPE_Q6_K */
   uint32_t reserved;
   uint64_t total_bytes;
   /* 7 F32 norm offsets (already +1.0f folded from GemmaRMSNorm), 64B aligned: */
@@ -40,15 +41,15 @@ typedef struct {
   uint64_t off_q_norm;          /* [256]  F32 */
   uint64_t off_k_norm;          /* [256]  F32 */
   uint64_t off_final_norm;      /* [2560] F32 */
-  /* 8 Q6_K matrix offsets (row-major, 210 B per 256 elements), 64B aligned: */
-  uint64_t off_fc;        /* [2560, 5120] Q6_K */
-  uint64_t off_q_proj;    /* [8192, 2560] Q6_K */
-  uint64_t off_k_proj;    /* [1024, 2560] Q6_K */
-  uint64_t off_v_proj;    /* [1024, 2560] Q6_K */
-  uint64_t off_o_proj;    /* [2560, 4096] Q6_K */
-  uint64_t off_gate_proj; /* [9216, 2560] Q6_K */
-  uint64_t off_up_proj;   /* [9216, 2560] Q6_K */
-  uint64_t off_down_proj; /* [2560, 9216] Q6_K */
+  /* 8 Q4_K/Q6_K matrix offsets (row-major, 144 B or 210 B per 256 elems), 64B aligned: */
+  uint64_t off_fc;        /* [2560, 5120] Q4_K/Q6_K */
+  uint64_t off_q_proj;    /* [8192, 2560] Q4_K/Q6_K */
+  uint64_t off_k_proj;    /* [1024, 2560] Q4_K/Q6_K */
+  uint64_t off_v_proj;    /* [1024, 2560] Q4_K/Q6_K */
+  uint64_t off_o_proj;    /* [2560, 4096] Q4_K/Q6_K */
+  uint64_t off_gate_proj; /* [9216, 2560] Q4_K/Q6_K */
+  uint64_t off_up_proj;   /* [9216, 2560] Q4_K/Q6_K */
+  uint64_t off_down_proj; /* [2560, 9216] Q4_K/Q6_K */
 } AiahMtpHeader;
 
 enum {
@@ -259,12 +260,13 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
   if (hdr.hidden != MTP_HIDDEN || hdr.ffn != MTP_FFN ||
       hdr.q_dim != MTP_Q_DIM || hdr.kv_dim != MTP_KV_DIM ||
       hdr.o_in != MTP_O_IN || hdr.head_dim != MTP_HEAD_DIM ||
-      hdr.weight_type != GGML_TYPE_Q6_K)
+      (hdr.weight_type != GGML_TYPE_Q4_K && hdr.weight_type != GGML_TYPE_Q6_K))
     return 0;
   if (hdr.total_bytes < sizeof(AiahMtpHeader) || hdr.total_bytes > bytes)
     return 0;
 
   uint64_t tb = hdr.total_bytes;
+  uint32_t wt = hdr.weight_type;
   if (!mtp_bind_tensor(hdr.off_pre_fc_norm_emb, MTP_HIDDEN, 1u, GGML_TYPE_F32,
                        tb, &mtp_pre_fc_norm_emb) ||
       !mtp_bind_tensor(hdr.off_pre_fc_norm_hid, MTP_HIDDEN, 1u, GGML_TYPE_F32,
@@ -279,22 +281,21 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
                        &mtp_k_norm) ||
       !mtp_bind_tensor(hdr.off_final_norm, MTP_HIDDEN, 1u, GGML_TYPE_F32, tb,
                        &mtp_final_norm) ||
-      !mtp_bind_tensor(hdr.off_fc, MTP_FC_IN, MTP_HIDDEN, GGML_TYPE_Q6_K, tb,
-                       &mtp_fc) ||
-      !mtp_bind_tensor(hdr.off_q_proj, MTP_HIDDEN, MTP_Q_DIM, GGML_TYPE_Q6_K,
-                       tb, &mtp_q_proj) ||
-      !mtp_bind_tensor(hdr.off_k_proj, MTP_HIDDEN, MTP_KV_DIM, GGML_TYPE_Q6_K,
-                       tb, &mtp_k_proj) ||
-      !mtp_bind_tensor(hdr.off_v_proj, MTP_HIDDEN, MTP_KV_DIM, GGML_TYPE_Q6_K,
-                       tb, &mtp_v_proj) ||
-      !mtp_bind_tensor(hdr.off_o_proj, MTP_O_IN, MTP_HIDDEN, GGML_TYPE_Q6_K, tb,
+      !mtp_bind_tensor(hdr.off_fc, MTP_FC_IN, MTP_HIDDEN, wt, tb, &mtp_fc) ||
+      !mtp_bind_tensor(hdr.off_q_proj, MTP_HIDDEN, MTP_Q_DIM, wt, tb,
+                       &mtp_q_proj) ||
+      !mtp_bind_tensor(hdr.off_k_proj, MTP_HIDDEN, MTP_KV_DIM, wt, tb,
+                       &mtp_k_proj) ||
+      !mtp_bind_tensor(hdr.off_v_proj, MTP_HIDDEN, MTP_KV_DIM, wt, tb,
+                       &mtp_v_proj) ||
+      !mtp_bind_tensor(hdr.off_o_proj, MTP_O_IN, MTP_HIDDEN, wt, tb,
                        &mtp_o_proj) ||
-      !mtp_bind_tensor(hdr.off_gate_proj, MTP_HIDDEN, MTP_FFN, GGML_TYPE_Q6_K,
-                       tb, &mtp_gate_proj) ||
-      !mtp_bind_tensor(hdr.off_up_proj, MTP_HIDDEN, MTP_FFN, GGML_TYPE_Q6_K, tb,
+      !mtp_bind_tensor(hdr.off_gate_proj, MTP_HIDDEN, MTP_FFN, wt, tb,
+                       &mtp_gate_proj) ||
+      !mtp_bind_tensor(hdr.off_up_proj, MTP_HIDDEN, MTP_FFN, wt, tb,
                        &mtp_up_proj) ||
-      !mtp_bind_tensor(hdr.off_down_proj, MTP_FFN, MTP_HIDDEN, GGML_TYPE_Q6_K,
-                       tb, &mtp_down_proj))
+      !mtp_bind_tensor(hdr.off_down_proj, MTP_FFN, MTP_HIDDEN, wt, tb,
+                       &mtp_down_proj))
     return 0;
 
   mtp_weights_base = base;
@@ -1146,7 +1147,8 @@ static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  quant_batch_u8_act = use_avx512_vnni ? 1 : 0;
+  quant_batch_u8_act =
+      (use_avx512_vnni && mtp_fc.type == GGML_TYPE_Q6_K) ? 1 : 0;
   mtb_hist = hist;
   mtb_start_pos = start_pos;
   mtb_batch_n = batch_n;
