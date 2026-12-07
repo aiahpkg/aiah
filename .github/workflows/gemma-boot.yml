@@ -66,6 +66,7 @@ jobs:
         env:
           AIAH_GHCR_TOKEN: ${{ github.token }}
           AIAH_DOWNLOAD_WORKERS: '32'
+          AIAH_METAL_DISABLE_DRAFT: 'true'
         shell: bash
         run: |
           metal_bin_dir="$RUNNER_TEMP/metal-bin"
@@ -355,6 +356,7 @@ jobs:
           [[ "$serve_ready" == "true" ]]
           node scripts/boot/metal/check/review.mts http://127.0.0.1:8403/v1 --with-tools
           stop_serve
+          grep -E '^metal-generation ' "$RUNNER_TEMP/metal-serve.log" | tail -20 || true
           save_pids=()
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then
             post_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')

@@ -28,6 +28,10 @@
 #define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
 #define DEFAULT_MODEL_BASE HIGH_MEM_BASE
+#define DEFAULT_DRAFT_BASE 0x200000000ULL
+#define DEFAULT_DRAFT_CACHE_BASE 0x240000000ULL
+#define DEFAULT_DRAFT_CACHE_BYTES 0x40000000ULL
+#define MAX_DRAFT_MODEL_BYTES 0x40000000ULL
 #define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
 #define DEFAULT_RAM_SIZE (5416ULL * 1024ULL * 1024ULL)
 #define MULTIBOOT_INFO_ADDR 0x9000ULL
@@ -582,7 +586,12 @@ int main(int argc, char **argv) {
   uint64_t model_base = DEFAULT_MODEL_BASE;
   uint64_t mapped_bytes = 0;
   uint64_t ram_size = DEFAULT_RAM_SIZE;
+  uint64_t draft_base = DEFAULT_DRAFT_BASE;
+  uint64_t draft_bytes = 0;
+  uint64_t draft_cache_base = DEFAULT_DRAFT_CACHE_BASE;
+  uint64_t draft_cache_bytes = DEFAULT_DRAFT_CACHE_BYTES;
   int model_fd = -1;
+  int draft_fd = -1;
   int vcpus = 1;
 
   for (int i = 1; i < argc; i++) {
@@ -618,6 +627,31 @@ int main(int argc, char **argv) {
     } else if (strcmp(arg, "--mapped-bytes") == 0) {
       if (parse_u64(val, &mapped_bytes) < 0) {
         fprintf(stderr, "aiah-kvm: invalid --mapped-bytes: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-fd") == 0) {
+      if (parse_int(val, &draft_fd) < 0 || draft_fd < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-fd: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-bytes") == 0) {
+      if (parse_u64(val, &draft_bytes) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-bytes: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-base") == 0) {
+      if (parse_u64(val, &draft_base) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-base: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-cache-base") == 0) {
+      if (parse_u64(val, &draft_cache_base) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-cache-base: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-cache-bytes") == 0) {
+      if (parse_u64(val, &draft_cache_bytes) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-cache-bytes: %s\n", val);
         return 1;
       }
     } else if (strcmp(arg, "--tail") == 0) {
@@ -661,6 +695,28 @@ int main(int argc, char **argv) {
   if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
     fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
     return 1;
+  }
+
+  uint64_t draft_map_bytes = 0;
+  int use_draft = (draft_fd >= 0 && draft_bytes > 0);
+  if (use_draft) {
+    if (draft_bytes > MAX_DRAFT_MODEL_BYTES) {
+      fprintf(stderr, "aiah-kvm: --draft-bytes exceeds 1 GiB limit\n");
+      return 1;
+    }
+    draft_map_bytes = (draft_bytes + 4095ULL) & ~4095ULL;
+    uint64_t high_end = model_base + mapped_bytes + tail_ram_bytes;
+    if (draft_map_bytes == 0 || draft_map_bytes > MAX_DRAFT_MODEL_BYTES ||
+        (draft_base & 0xfffULL) != 0 || (draft_cache_base & 0xfffULL) != 0 ||
+        draft_cache_bytes == 0 || (draft_cache_bytes & 0xfffULL) != 0 ||
+        draft_base < high_end || draft_cache_base < high_end ||
+        draft_base > UINT64_MAX - draft_map_bytes ||
+        draft_cache_base > UINT64_MAX - draft_cache_bytes ||
+        !(draft_base + draft_map_bytes <= draft_cache_base ||
+          draft_cache_base + draft_cache_bytes <= draft_base)) {
+      fprintf(stderr, "aiah-kvm: invalid draft memory layout parameters\n");
+      return 1;
+    }
   }
 
   size_t cmdline_len = strlen(cmdline) + 1;
@@ -844,6 +900,42 @@ int main(int argc, char **argv) {
       return 1;
     }
     if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
+      return 1;
+  }
+
+  void *draft_ptr = NULL;
+  void *draft_cache_ptr = NULL;
+  if (use_draft) {
+    struct stat draft_st;
+    if (fstat(draft_fd, &draft_st) < 0 || draft_st.st_size < 0 ||
+        (uint64_t)draft_st.st_size < draft_bytes) {
+      fprintf(stderr, "aiah-kvm: draft fd smaller than --draft-bytes\n");
+      return 1;
+    }
+    draft_ptr = mmap_aligned_2m((size_t)draft_map_bytes, PROT_READ, MAP_SHARED, draft_fd, 0);
+    if (draft_ptr == MAP_FAILED) {
+      perror("mmap draft model");
+      return 1;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_POPULATE_READ
+    (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_POPULATE_READ);
+#endif
+    if (set_memory_region(vm_fd, 4, draft_base, draft_map_bytes, draft_ptr, KVM_MEM_READONLY) < 0)
+      return 1;
+
+    draft_cache_ptr = mmap_aligned_2m((size_t)draft_cache_bytes, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (draft_cache_ptr == MAP_FAILED) {
+      perror("mmap draft cache RAM");
+      return 1;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(draft_cache_ptr, (size_t)draft_cache_bytes, MADV_HUGEPAGE);
+#endif
+    if (set_memory_region(vm_fd, 5, draft_cache_base, draft_cache_bytes, draft_cache_ptr, 0) < 0)
       return 1;
   }
 
@@ -1064,5 +1156,14 @@ int main(int argc, char **argv) {
     pthread_join(g_vcpus[i].thread, NULL);
   }
   flush_stdout();
+  if (draft_cache_ptr != NULL) {
+    (void)munmap(draft_cache_ptr, (size_t)draft_cache_bytes);
+  }
+  if (draft_ptr != NULL) {
+    (void)munmap(draft_ptr, (size_t)draft_map_bytes);
+  }
+  if (draft_fd >= 0) {
+    (void)close(draft_fd);
+  }
   return atomic_load_explicit(&g_exit_code, memory_order_acquire);
 }

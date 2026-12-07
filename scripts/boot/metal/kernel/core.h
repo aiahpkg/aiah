@@ -795,6 +795,106 @@ static void gguf_skip(uint32_t type) {
   gguf_take(sizes[type]);
 }
 
+// Non-fatal generalized GGUF v3 reader for optional companion models (e.g.
+// Qwen3.5-0.8B draft). Sets err=1 on any bounds/format issue instead of calling
+// fail(), so the guest gracefully falls back to primary-only execution.
+typedef struct {
+  const uint8_t *mem;
+  uint64_t total_bytes;
+  uint64_t cursor;
+  int err;
+} GgufReader;
+
+static inline uint64_t gguf_r_take(GgufReader *r, uint64_t size) {
+  if (r->err || size > r->total_bytes - r->cursor) {
+    r->err = 1;
+    return 0;
+  }
+  uint64_t at = r->cursor;
+  r->cursor += size;
+  return at;
+}
+
+static inline uint32_t gguf_r_u32(GgufReader *r) {
+  uint64_t at = gguf_r_take(r, sizeof(uint32_t));
+  if (r->err)
+    return 0;
+  uint32_t value;
+  __builtin_memcpy(&value, r->mem + at, sizeof(value));
+  return value;
+}
+
+static inline uint64_t gguf_r_u64(GgufReader *r) {
+  uint64_t at = gguf_r_take(r, sizeof(uint64_t));
+  if (r->err)
+    return 0;
+  uint64_t value;
+  __builtin_memcpy(&value, r->mem + at, sizeof(value));
+  return value;
+}
+
+static inline uint64_t gguf_r_string_pos(GgufReader *r, uint32_t *len_out) {
+  uint64_t len = gguf_r_u64(r);
+  if (r->err || len > 0x1000000ull) {
+    r->err = 1;
+    *len_out = 0;
+    return 0;
+  }
+  *len_out = (uint32_t)len;
+  return gguf_r_take(r, len);
+}
+
+static inline void gguf_r_skip(GgufReader *r, uint32_t type) {
+  static const uint32_t sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+  if (r->err)
+    return;
+  if (type == 8u) {
+    uint32_t len;
+    (void)gguf_r_string_pos(r, &len);
+    return;
+  }
+  if (type == 9u) {
+    uint32_t sub = gguf_r_u32(r);
+    uint64_t count = gguf_r_u64(r);
+    if (r->err || sub == 9u) {
+      r->err = 1;
+      return;
+    }
+    if (sub < sizeof(sizes) / sizeof(*sizes) && sizes[sub] != 0u) {
+      if (count > (r->total_bytes - r->cursor) / (uint64_t)sizes[sub]) {
+        r->err = 1;
+        return;
+      }
+      (void)gguf_r_take(r, count * (uint64_t)sizes[sub]);
+      return;
+    }
+    for (uint64_t i = 0; i < count && !r->err; i++)
+      gguf_r_skip(r, sub);
+    return;
+  }
+  if (type >= sizeof(sizes) / sizeof(*sizes)) {
+    r->err = 1;
+    return;
+  }
+  (void)gguf_r_take(r, sizes[type]);
+}
+
+static inline size_t tensor_row_bytes_safe(uint32_t width, uint32_t type) {
+  if (type == GGML_TYPE_Q6_K)
+    return (width & 255u) == 0u ? ((size_t)width / 256u) * 210u : 0u;
+  if (type == GGML_TYPE_Q4_K)
+    return (width & 255u) == 0u ? ((size_t)width / 256u) * 144u : 0u;
+  if (type == GGML_TYPE_Q8_0)
+    return (width & 31u) == 0u ? ((size_t)width / 32u) * 34u : 0u;
+  if (type == GGML_TYPE_Q4_0)
+    return (width & 31u) == 0u ? ((size_t)width / 32u) * 18u : 0u;
+  if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F16)
+    return (size_t)width * 2u;
+  if (type == GGML_TYPE_F32)
+    return (size_t)width * 4u;
+  return 0u;
+}
+
 static inline const float *tensor_f32(Tensor t) {
   return (const float *)(weights_base + t.offset);
 }

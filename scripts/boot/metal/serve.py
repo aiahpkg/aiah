@@ -33,6 +33,9 @@ SAMPLER_HINT_TOKENS_BYTES = SAMPLER_SYNC_BYTES + 512
 SAMPLER_HINT_MAX_TOKENS = 512
 TOKEN_BASE_BYTES = 62 * 1024 * 1024
 MODEL_BASE_BYTES = 0x100000000
+DRAFT_MODEL_BASE_BYTES = 0x200000000
+DRAFT_CACHE_BASE_BYTES = 0x240000000
+DRAFT_CACHE_BYTES = 0x40000000
 LOW_RAM_BYTES = 64 * 1024 * 1024
 LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
 GUEST_RAM_BYTES = 5416 * 1024 * 1024
@@ -393,12 +396,22 @@ class TokenizerProcess:
 
 
 class MetalAdapter:
-    def __init__(self, guest, tokenizer, context=DEFAULT_CONTEXT, model=None, prefix_cache_dir=None):
+    def __init__(self, guest, tokenizer, context=DEFAULT_CONTEXT, model=None, prefix_cache_dir=None, draft_model=None):
         self.guest, self.context = guest, context
         self.lock = threading.Lock()
         self.transaction_lock = threading.Lock()
         self.child = None
         self.model_path = model
+        draft_disabled = os.environ.get("AIAH_METAL_DISABLE_DRAFT", "").lower() == "true"
+        if draft_disabled:
+            self.draft_model_path = None
+        elif draft_model is not None:
+            self.draft_model_path = draft_model if os.path.isfile(draft_model) else None
+        elif isinstance(guest, (str, os.PathLike)):
+            candidate = os.path.join(guest, "draft.gguf")
+            self.draft_model_path = candidate if os.path.isfile(candidate) else None
+        else:
+            self.draft_model_path = None
         self.tokenizer = tokenizer
         self.high_ram_fd = None
         self.high_ram_path = None
@@ -1202,11 +1215,24 @@ class MetalAdapter:
             self._close_warm_guest_locked()
         kvm_bin = os.environ["AIAH_METAL_KVM_BIN"]
         model_fd = os.open(self.model_path, os.O_RDONLY)
+        draft_fd = None
         try:
             model_size = os.fstat(model_fd).st_size
             mapped_bytes = (model_size // MODEL_MAPPING_ALIGNMENT) * MODEL_MAPPING_ALIGNMENT
             tail_ram_bytes = 0 if model_size == mapped_bytes else MODEL_MAPPING_ALIGNMENT
             ram_size = LOW_RAM_BELOW_4G + mapped_bytes + tail_ram_bytes
+            draft_bytes = 0
+            if (
+                self.draft_model_path
+                and os.environ.get("AIAH_METAL_DISABLE_DRAFT", "").lower() != "true"
+                and os.path.isfile(self.draft_model_path)
+            ):
+                draft_fd = os.open(self.draft_model_path, os.O_RDONLY)
+                draft_bytes = os.fstat(draft_fd).st_size
+                if draft_bytes <= 0:
+                    os.close(draft_fd)
+                    draft_fd = None
+                    draft_bytes = 0
             sampler_fd, sampler_path = tempfile.mkstemp(
                 prefix="aiah-metal-warm-", dir=self._sampler_temp_dir()
             )
@@ -1221,6 +1247,8 @@ class MetalAdapter:
                 f"tokens= count=1 ignore_eos=0 context={self.context} "
                 f"sampler=0 vcpus={vcpus} reuse=0 save=0 persistent=1"
             )
+            if draft_fd is not None and draft_bytes > 0:
+                cmdline += f" draft_bytes={draft_bytes}"
             args = [
                 kvm_bin,
                 "--persistent",
@@ -1232,6 +1260,11 @@ class MetalAdapter:
             ]
             if tail_ram_bytes > 0:
                 args.extend(["--tail", os.path.join(self.guest, "tail.bin")])
+            if draft_fd is not None and draft_bytes > 0:
+                args.extend([
+                    "--draft-fd", str(draft_fd),
+                    "--draft-bytes", str(draft_bytes),
+                ])
             args.extend([
                 "--ram-size", str(ram_size),
                 "--sampler-file", sampler_path,
@@ -1245,17 +1278,20 @@ class MetalAdapter:
                 "--vcpus", str(vcpus),
                 "--cmdline", cmdline,
             ])
+            pass_fds = (model_fd, draft_fd) if draft_fd is not None else (model_fd,)
             proc = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=None,
                 text=True,
-                pass_fds=(model_fd,),
+                pass_fds=pass_fds,
                 start_new_session=True,
             )
         finally:
             os.close(model_fd)
+            if draft_fd is not None:
+                os.close(draft_fd)
         self._warm_proc = proc
         for line in proc.stdout:
             if line.startswith("SMP workers ready: "):
@@ -1805,6 +1841,9 @@ class MetalAdapter:
         sample_events = 0
         spec_events = 0
         spec_accepted_drafts = 0
+        draft_events = 0
+        draft_accepted = 0
+        draft_drafted = 0
         vcpus = None
         isa = None
         profile = None
@@ -2014,6 +2053,18 @@ class MetalAdapter:
                             spec_events += int(parts[1])
                             spec_accepted_drafts += int(parts[2])
                         continue
+                    if line.startswith("draft-stats "):
+                        parts = line.split()
+                        if (
+                            len(parts) == 4
+                            and parts[1].isdecimal()
+                            and parts[2].isdecimal()
+                            and parts[3].isdecimal()
+                        ):
+                            draft_events += int(parts[1])
+                            draft_accepted += int(parts[2])
+                            draft_drafted += int(parts[3])
+                        continue
                     if line.startswith("cache restored: "):
                         cache_restored = line.strip() == f"cache restored: {reuse_checkpoint}"
                         continue
@@ -2106,6 +2157,17 @@ class MetalAdapter:
                                                 struct.pack("<I", 1),
                                                 SAMPLER_SYNC_BYTES,
                                             )
+                                        elif ds.startswith("draft-stats "):
+                                            parts = ds.split()
+                                            if (
+                                                len(parts) == 4
+                                                and parts[1].isdecimal()
+                                                and parts[2].isdecimal()
+                                                and parts[3].isdecimal()
+                                            ):
+                                                draft_events += int(parts[1])
+                                                draft_accepted += int(parts[2])
+                                                draft_drafted += int(parts[3])
                                 else:
                                     stop_child()
                             break
@@ -2194,6 +2256,10 @@ class MetalAdapter:
             if spec_events > 0:
                 telemetry["spec_events"] = spec_events
                 telemetry["spec_accepted_drafts"] = spec_accepted_drafts
+            if draft_events > 0:
+                telemetry["draft_events"] = draft_events
+                telemetry["draft_accepted"] = draft_accepted
+                telemetry["draft_drafted"] = draft_drafted
             if reuse_slot > 0:
                 telemetry["reuse_slot"] = reuse_slot
             if getattr(self, "last_prefix_mismatch_at", None) is not None:
@@ -2992,6 +3058,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared guest.mts guest directory")
     parser.add_argument("--model", required=True, help="verified model GGUF used by the native tokenizer")
+    parser.add_argument("--draft-model", default=None, help="optional companion draft model GGUF")
     parser.add_argument("--tokenizer-bin", required=True, help="native persistent tokenizer/template helper executable")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8402)
@@ -3007,7 +3074,7 @@ def main():
         loopback_host = args.host == "localhost"
     if not loopback_host:
         parser.error("--host must be a loopback address")
-    adapter = MetalAdapter(args.guest, args.tokenizer_bin, args.context, args.model)
+    adapter = MetalAdapter(args.guest, args.tokenizer_bin, args.context, args.model, draft_model=args.draft_model)
     adapter._async_persist = True
     def stop(signum, frame):
         adapter.close()

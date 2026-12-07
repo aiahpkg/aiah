@@ -1747,6 +1747,7 @@ static inline void apply_partial_rope_heads(float *vec, unsigned n_heads,
 // vCPU): uses head-major FP16 KV caches ([kvh][t][256], 512 B stride, zero
 // 2 KiB set aliasing), hoisted RoPE tables, zero-copy gate reads, 4-head fused
 // K & V streaming, and L1d-hot Q8_K quantization.
+#if AIAH_ENABLE_BATCH_PREFILL && !defined(AIAH_HOST_TEST)
 __attribute__((noinline, target("avx512f,fma,f16c"))) static void
 fa_qk_scores16_avx512(const float *q0, const float *q1, const float *q2,
                       const float *q3, const uint16_t *k_head, unsigned len,
@@ -1767,6 +1768,7 @@ fa_qk_scores16_avx512(const float *q0, const float *q1, const float *q2,
     }
   }
 }
+#endif
 
 __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
   unsigned fi = fa_cur_idx;

@@ -297,7 +297,7 @@ if [[ -n $metal_dir ]]; then
     echo "metal_bin=$metal_bin" >> "$GITHUB_STATE"
     install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
   fi
-  setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" python3 "$AIAH_ROOT/scripts/boot/metal/serve.py" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+  setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" python3 "$AIAH_ROOT/scripts/boot/metal/serve.py" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
   metal_pid=$!
   echo "metal_pid=$metal_pid" >> "$GITHUB_STATE"
   for ((j=0; j<900; j++)); do

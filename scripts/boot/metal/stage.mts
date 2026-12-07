@@ -8,6 +8,7 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -32,6 +33,15 @@ const pin = (
   )
 ).split('\n')
 export const modelBytes = Number(pin[4])
+const draftPinUrl = new URL('../../smolmaxxing/draft.pin', import.meta.url)
+let draftPin: string[] | undefined
+try {
+  draftPin = (await readFile(draftPinUrl, 'utf8')).split('\n')
+} catch {
+  draftPin = undefined
+}
+export const draftBytes = draftPin ? Number(draftPin[4]) : 0
+export const draftDigest = draftPin ? draftPin[3] : ''
 // A PC NUMA memory range ends on an 8 MiB boundary. Only its tail needs a copy.
 const alignment = 8 * 1024 ** 2
 export const mappedBytes = Math.floor(modelBytes / alignment) * alignment
@@ -79,18 +89,54 @@ export async function stageGuest(
       }
       await provision(dir)
     }
+    const downloadScript = fileURLToPath(
+      new URL('../../smolmaxxing/download-model.py', import.meta.url),
+    )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     if (!input) {
       tasks.push(
         execute('python3', [
-          fileURLToPath(
-            new URL('../../smolmaxxing/download-model.py', import.meta.url),
-          ),
+          downloadScript,
           modelPath,
           '--group-ranges',
           '4',
         ]),
       )
+    }
+    if (
+      draftPin &&
+      draftBytes > 0 &&
+      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+    ) {
+      const draftPath = join(dir, 'draft.gguf')
+      let hasDraft = false
+      try {
+        const draftStat = await stat(draftPath, { bigint: true })
+        hasDraft = draftStat.isFile() && draftStat.size === BigInt(draftBytes)
+      } catch {
+        hasDraft = false
+      }
+      if (!hasDraft) {
+        tasks.push(
+          execute(
+            'python3',
+            [
+              downloadScript,
+              draftPath,
+              '--pin',
+              fileURLToPath(draftPinUrl),
+              '--group-ranges',
+              '2',
+            ],
+            {
+              env: {
+                ...process.env,
+                AIAH_DOWNLOAD_WORKERS: '16',
+              },
+            },
+          ),
+        )
+      }
     }
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {

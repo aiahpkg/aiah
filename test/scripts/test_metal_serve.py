@@ -2754,6 +2754,179 @@ class MetalAdapterTests(unittest.TestCase):
         self.assertEqual(ops, ["tokenize"])
         self.assertGreaterEqual(len(adapter._active_draft_hints), 2)
 
+    def test_draft_model_auto_detect_disable_override_and_kvm_wiring(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-draft-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-draft-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        draft_path = pathlib.Path(guest_dir, "draft.gguf")
+        draft_bytes = 123456
+        draft_path.write_bytes(b"\x00" * draft_bytes)
+        try:
+            # 1. Auto-detects <guest_dir>/draft.gguf and passes --draft-fd, --draft-bytes, pass_fds, and draft_bytes= cmdline.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                self.assertEqual(adapter.draft_model_path, str(draft_path))
+                captured = {}
+
+                def fake_popen(args, **kwargs):
+                    captured["args"] = list(args)
+                    captured["pass_fds"] = tuple(kwargs.get("pass_fds", ()))
+                    # Both fds must be open during Popen.
+                    for fd in captured["pass_fds"]:
+                        self.assertGreaterEqual(os.fstat(fd).st_size, 0)
+                    proc = mock.MagicMock()
+                    proc.pid = 77790
+                    proc.poll.return_value = None
+                    proc.wait.return_value = 0
+                    proc.stdin = io.StringIO()
+                    proc.stdout = io.StringIO(
+                        "SMP workers ready: 4\n"
+                        "ISA: avx512-vnni\n"
+                        "guest-ready\n"
+                        "spec-stats 2 5\n"
+                        "draft-stats 7 14 21\n"
+                        "token 11\n"
+                        "token 22\n"
+                        "request-done\n"
+                    )
+                    return proc
+
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", side_effect=fake_popen):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        out = adapter.generate([1, 2, 3], 2)
+                    self.assertEqual(out, [11, 22])
+
+                args = captured["args"]
+                self.assertIn("--draft-fd", args)
+                self.assertIn("--draft-bytes", args)
+                draft_fd_arg = int(args[args.index("--draft-fd") + 1])
+                draft_bytes_arg = int(args[args.index("--draft-bytes") + 1])
+                self.assertEqual(draft_bytes_arg, draft_bytes)
+                self.assertEqual(len(captured["pass_fds"]), 2)
+                self.assertEqual(captured["pass_fds"][1], draft_fd_arg)
+                cmdline = args[args.index("--cmdline") + 1]
+                self.assertIn(f"draft_bytes={draft_bytes}", cmdline.split())
+                # Verify draft_fd was closed cleanly after Popen.
+                with self.assertRaises(OSError):
+                    os.fstat(draft_fd_arg)
+
+                telemetry = json.loads(
+                    [l for l in buf.getvalue().splitlines() if l.startswith("metal-generation ")][0]
+                    .removeprefix("metal-generation ")
+                )
+                self.assertEqual(telemetry["draft_events"], 7)
+                self.assertEqual(telemetry["draft_accepted"], 14)
+                self.assertEqual(telemetry["draft_drafted"], 21)
+                # Ensure spec_events/spec_accepted_drafts are not double-counted by draft-stats.
+                self.assertEqual(telemetry["spec_events"], 2)
+                self.assertEqual(telemetry["spec_accepted_drafts"], 5)
+            finally:
+                adapter.close()
+
+            # 2. AIAH_METAL_DISABLE_DRAFT=true disables auto-detection and omits draft flags/cmdline.
+            with mock.patch.dict(os.environ, {"AIAH_METAL_DISABLE_DRAFT": "true", "AIAH_METAL_KVM_BIN": "/bin/true"}):
+                with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                    disabled_adapter = metal.MetalAdapter(
+                        guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                    )
+                try:
+                    self.assertIsNone(disabled_adapter.draft_model_path)
+                    captured_disabled = {}
+
+                    def fake_popen_disabled(args, **kwargs):
+                        captured_disabled["args"] = list(args)
+                        captured_disabled["pass_fds"] = tuple(kwargs.get("pass_fds", ()))
+                        proc = mock.MagicMock()
+                        proc.pid = 77791
+                        proc.poll.return_value = None
+                        proc.wait.return_value = 0
+                        proc.stdin = io.StringIO()
+                        proc.stdout = io.StringIO(
+                            "SMP workers ready: 4\n"
+                            "ISA: avx512-vnni\n"
+                            "guest-ready\n"
+                            "token 11\n"
+                            "request-done\n"
+                        )
+                        return proc
+
+                    with mock.patch.object(disabled_adapter, "_can_use_warm_guest", return_value=True), \
+                         mock.patch.object(metal.subprocess, "Popen", side_effect=fake_popen_disabled):
+                        buf2 = io.StringIO()
+                        with contextlib.redirect_stdout(buf2):
+                            self.assertEqual(disabled_adapter.generate([1, 2, 3], 1), [11])
+
+                    self.assertNotIn("--draft-fd", captured_disabled["args"])
+                    self.assertNotIn("--draft-bytes", captured_disabled["args"])
+                    self.assertEqual(len(captured_disabled["pass_fds"]), 1)
+                    cmdline2 = captured_disabled["args"][captured_disabled["args"].index("--cmdline") + 1]
+                    self.assertNotIn("draft_bytes=", cmdline2)
+                    telemetry2 = json.loads(
+                        [l for l in buf2.getvalue().splitlines() if l.startswith("metal-generation ")][0]
+                        .removeprefix("metal-generation ")
+                    )
+                    self.assertNotIn("draft_events", telemetry2)
+                    self.assertNotIn("draft_accepted", telemetry2)
+                    self.assertNotIn("draft_drafted", telemetry2)
+                finally:
+                    disabled_adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
+    def test_draft_stats_parsed_during_early_stop_drain(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-draft-drain-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-draft-drain-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 77792
+                fake_proc.poll.return_value = None
+                fake_proc.wait.return_value = 0
+                fake_proc.stdin = io.StringIO()
+                fake_proc.stdout = io.StringIO(
+                    "SMP workers ready: 4\n"
+                    "ISA: avx512-vnni\n"
+                    "guest-ready\n"
+                    "token 11\n"
+                    "draft-stats 3 6 9\n"
+                    "request-done\n"
+                )
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        out = adapter.generate([1, 2, 3], 4, on_token=lambda toks: len(toks) >= 1)
+                    self.assertEqual(out, [11])
+                telemetry = json.loads(
+                    [l for l in buf.getvalue().splitlines() if l.startswith("metal-generation ")][0]
+                    .removeprefix("metal-generation ")
+                )
+                self.assertEqual(telemetry["draft_events"], 3)
+                self.assertEqual(telemetry["draft_accepted"], 6)
+                self.assertEqual(telemetry["draft_drafted"], 9)
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
