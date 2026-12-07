@@ -118,7 +118,8 @@
     "typescript": "catalog:",
     "vitest": "catalog:",
     "vitiate": "catalog:",
-    "yaml": "catalog:"
+    "yaml": "catalog:",
+    "oxlint-plugin-slimdeer": "0.6.8"
   },
   "devEngines": {
     "packageManager": [
