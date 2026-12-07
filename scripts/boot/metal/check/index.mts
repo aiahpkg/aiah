@@ -208,6 +208,7 @@ async function startWarmGuest(
       ],
       { cwd: dir, stdio: ['pipe', 'pipe', 'inherit', modelFile.fd] },
     )
+    vm.stdin.on('error', () => {})
     const lines = createInterface({ input: vm.stdout })
     const iter = lines[Symbol.asyncIterator]()
     let onlineCpus: number | undefined

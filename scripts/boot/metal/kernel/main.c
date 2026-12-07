@@ -702,14 +702,15 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if ((reuse_checkpoint % 16u) || (save_checkpoint % 16u) ||
           reuse_checkpoint > prompt_count - 1u ||
           save_checkpoint > prompt_count - 1u ||
-          reuse_checkpoint > save_checkpoint)
+          (save_checkpoint > 0u && reuse_checkpoint > save_checkpoint))
         fail();
       if (save_checkpoint_2 &&
           ((save_checkpoint_2 % 16u) || save_checkpoint_2 <= reuse_checkpoint ||
            save_checkpoint_2 >= save_checkpoint || !save_ram_slot_2))
         fail();
       checkpoint_saved =
-          reuse_checkpoint && reuse_checkpoint == save_checkpoint;
+          (save_checkpoint == 0u) ||
+          (reuse_checkpoint && reuse_checkpoint == save_checkpoint);
       checkpoint2_saved = save_checkpoint_2 == 0u;
       pos = 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
@@ -733,7 +734,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
       if (reuse_slot > 0u) {
         model_checkpoint_slot(1, reuse_slot, reuse_checkpoint);
-        if (reuse_checkpoint == save_checkpoint) {
+        if (save_checkpoint > 0u && reuse_checkpoint == save_checkpoint) {
           __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
           model_checkpoint(0);
           __atomic_store_n(CACHE_MARKER, save_checkpoint, __ATOMIC_RELEASE);
@@ -746,15 +747,15 @@ void aiah_main(unsigned magic, const unsigned *info) {
         model_checkpoint(1);
       }
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
-      if (reuse_checkpoint == save_checkpoint && save_ram_slot > 0u &&
-          save_ram_slot != reuse_slot) {
+      if (save_checkpoint > 0u && reuse_checkpoint == save_checkpoint &&
+          save_ram_slot > 0u && save_ram_slot != reuse_slot) {
         model_checkpoint_slot(0, save_ram_slot, save_checkpoint);
       }
 #endif
       print("cache restored: ");
       number(reuse_checkpoint);
       put('\n');
-      if (reuse_checkpoint == save_checkpoint) {
+      if (save_checkpoint > 0u && reuse_checkpoint == save_checkpoint) {
         print("cache saved: ");
         number(save_checkpoint);
         put('\n');
