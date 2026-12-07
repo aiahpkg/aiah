@@ -156,6 +156,20 @@ static unsigned mtp_last_base_pos;
 
 // Autoregressive FP32 hidden state passed between consecutive draft steps d->d+1.
 static float mtp_h_state[MTP_HIDDEN] __attribute__((aligned(64)));
+// Saved FP32 hidden state at best Tree-2 fork point for zero-KV-copy alt branch.
+static float mtp_h_fork[MTP_HIDDEN] __attribute__((aligned(64)));
+
+#define MTP_TREE_MAX_ALT 4u
+#define MTP_TREE_LEAF_SCORE_MIN 0.12f
+#define MTP_TREE_ALT_CONT_CONF_MIN 0.24f
+
+typedef struct {
+  unsigned p_len;
+  unsigned fork_p;
+  unsigned alt_len;
+  unsigned prim[MTP_SPEC_MAX_K];
+  unsigned alt[MTP_TREE_MAX_ALT];
+} MtpTreeDraft;
 
 static inline uintptr_t mtp_align64(uintptr_t ptr) {
   return (ptr + 63u) & ~(uintptr_t)63u;
@@ -491,6 +505,7 @@ static void mtp_fault_weights(void) {
 static unsigned mtp_lm_tid_best_id[MAX_WORKERS + 1u];
 static float mtp_lm_tid_best_val[MAX_WORKERS + 1u];
 static int mtp_lm_tid_found[MAX_WORKERS + 1u];
+static unsigned mtp_lm_tid_second_id[MAX_WORKERS + 1u];
 static float mtp_lm_tid_second_val[MAX_WORKERS + 1u];
 static int mtp_lm_tid_second_found[MAX_WORKERS + 1u];
 static int mtp_lm_ignore_eos;
@@ -504,6 +519,7 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   unsigned local_best_id = 0u;
   float local_best_val = -1e30f;
   int local_found = 0;
+  unsigned local_second_id = 0u;
   float local_second_val = -1e30f;
   int local_second_found = 0;
 
@@ -516,15 +532,15 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
     if (use_avx512_vnni) {
       matvec_q6k_16rows_track_top2_avx512(
           base, row_bytes, MTP_HIDDEN, start, end, 0, &local_best_id,
-          &local_best_val, &local_found, &local_second_val,
+          &local_best_val, &local_found, &local_second_id, &local_second_val,
           &local_second_found);
       continue;
     }
     if (use_avx2 && use_fma && use_f16c) {
       matvec_q6k_8rows_track_top2_avx2(base, row_bytes, MTP_HIDDEN, start, end,
                                        0, &local_best_id, &local_best_val,
-                                       &local_found, &local_second_val,
-                                       &local_second_found);
+                                       &local_found, &local_second_id,
+                                       &local_second_val, &local_second_found);
       continue;
     }
 #endif
@@ -545,13 +561,16 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
           if (local_found) {
+            local_second_id = local_best_id;
             local_second_val = local_best_val;
             local_second_found = 1;
           }
           local_best_val = v;
           local_best_id = id;
           local_found = 1;
-        } else if (!local_second_found || v > local_second_val) {
+        } else if (!local_second_found || v > local_second_val ||
+                   (v == local_second_val && id < local_second_id)) {
+          local_second_id = id;
           local_second_val = v;
           local_second_found = 1;
         }
@@ -564,13 +583,16 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       if (!local_found || v > local_best_val ||
           (v == local_best_val && r < local_best_id)) {
         if (local_found) {
+          local_second_id = local_best_id;
           local_second_val = local_best_val;
           local_second_found = 1;
         }
         local_best_val = v;
         local_best_id = r;
         local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
+      } else if (!local_second_found || v > local_second_val ||
+                 (v == local_second_val && r < local_second_id)) {
+        local_second_id = r;
         local_second_val = v;
         local_second_found = 1;
       }
@@ -603,13 +625,16 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       if (!local_found || v > local_best_val ||
           (v == local_best_val && tok_id < local_best_id)) {
         if (local_found) {
+          local_second_id = local_best_id;
           local_second_val = local_best_val;
           local_second_found = 1;
         }
         local_best_val = v;
         local_best_id = tok_id;
         local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
+      } else if (!local_second_found || v > local_second_val ||
+                 (v == local_second_val && tok_id < local_second_id)) {
+        local_second_id = tok_id;
         local_second_val = v;
         local_second_found = 1;
       }
@@ -625,13 +650,16 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
     if (!local_found || v > local_best_val ||
         (v == local_best_val && tok_id < local_best_id)) {
       if (local_found) {
+        local_second_id = local_best_id;
         local_second_val = local_best_val;
         local_second_found = 1;
       }
       local_best_val = v;
       local_best_id = tok_id;
       local_found = 1;
-    } else if (!local_second_found || v > local_second_val) {
+    } else if (!local_second_found || v > local_second_val ||
+               (v == local_second_val && tok_id < local_second_id)) {
+      local_second_id = tok_id;
       local_second_val = v;
       local_second_found = 1;
     }
@@ -640,15 +668,19 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   mtp_lm_tid_best_id[tid] = local_best_id;
   mtp_lm_tid_best_val[tid] = local_best_val;
   mtp_lm_tid_found[tid] = local_found;
+  mtp_lm_tid_second_id[tid] = local_second_id;
   mtp_lm_tid_second_val[tid] = local_second_val;
   mtp_lm_tid_second_found[tid] = local_second_found;
 }
 
-static unsigned mtp_lm_reduce_argmax(float *margin_out) {
+static unsigned mtp_lm_reduce_argmax(float *margin_out,
+                                     unsigned *second_id_out,
+                                     int *second_found_out) {
   unsigned nw = ap_workers + 1u;
   unsigned best_id = 0u;
   float best_val = -1e30f;
   int found = 0;
+  unsigned second_id = 0u;
   float second_val = -1e30f;
   int second_found = 0;
   for (unsigned t = 0u; t < nw; t++) {
@@ -658,19 +690,25 @@ static unsigned mtp_lm_reduce_argmax(float *margin_out) {
     unsigned id = mtp_lm_tid_best_id[t];
     if (!found || v > best_val || (v == best_val && id < best_id)) {
       if (found) {
+        second_id = best_id;
         second_val = best_val;
         second_found = 1;
       }
       best_val = v;
       best_id = id;
       found = 1;
-    } else if (!second_found || v > second_val) {
+    } else if (!second_found || v > second_val ||
+               (v == second_val && id < second_id)) {
+      second_id = id;
       second_val = v;
       second_found = 1;
     }
     if (mtp_lm_tid_second_found[t]) {
       float v2 = mtp_lm_tid_second_val[t];
-      if (!second_found || v2 > second_val) {
+      unsigned id2 = mtp_lm_tid_second_id[t];
+      if (!second_found || v2 > second_val ||
+          (v2 == second_val && id2 < second_id)) {
+        second_id = id2;
         second_val = v2;
         second_found = 1;
       }
@@ -678,6 +716,10 @@ static unsigned mtp_lm_reduce_argmax(float *margin_out) {
   }
   if (margin_out)
     *margin_out = (found && second_found) ? (best_val - second_val) : 10.0f;
+  if (second_id_out)
+    *second_id_out = second_id;
+  if (second_found_out)
+    *second_found_out = (found && second_found) ? 1 : 0;
   return best_id;
 }
 
@@ -985,7 +1027,8 @@ static void mtp_forward_1tok_worker(unsigned tid) {
 static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
                                  const uint16_t *h_in_f16, unsigned pos,
                                  int compute_shortlist, int ignore_eos,
-                                 float *margin_out, float *h_out) {
+                                 float *margin_out, unsigned *second_id_out,
+                                 int *second_found_out, float *h_out) {
   const uint8_t *saved_wb = weights_base;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
@@ -1000,7 +1043,9 @@ static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
   ap_bar_sense = 0u;
   run_parallel_tid(mtp_forward_1tok_worker);
   weights_base = saved_wb;
-  return compute_shortlist ? mtp_lm_reduce_argmax(margin_out) : 0u;
+  return compute_shortlist
+             ? mtp_lm_reduce_argmax(margin_out, second_id_out, second_found_out)
+             : 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,13 +1190,15 @@ static void mtp_kv_fill_batch_worker(unsigned tid) {
 static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
                                   unsigned batch_n, int with_last_1tok,
                                   unsigned last_tok, int ignore_eos,
-                                  float *margin_out, float *h_out) {
+                                  float *margin_out, unsigned *second_id_out,
+                                  int *second_found_out, float *h_out) {
   if (batch_n == 1u) {
     unsigned tok = with_last_1tok ? last_tok : hist[start_pos + 1u];
     return mtp_forward_1tok(
         tok, (const float *)0,
         mtp_target_h_f16 + (size_t)start_pos * MTP_HIDDEN, start_pos,
-        with_last_1tok, ignore_eos, margin_out, h_out);
+        with_last_1tok, ignore_eos, margin_out, second_id_out, second_found_out,
+        h_out);
   }
   const uint8_t *saved_wb = weights_base;
   int saved_u8 = quant_batch_u8_act;
@@ -1175,7 +1222,9 @@ static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
   run_parallel_tid(mtp_kv_fill_batch_worker);
   quant_batch_u8_act = saved_u8;
   weights_base = saved_wb;
-  return with_last_1tok ? mtp_lm_reduce_argmax(margin_out) : 0u;
+  return with_last_1tok
+             ? mtp_lm_reduce_argmax(margin_out, second_id_out, second_found_out)
+             : 0u;
 }
 
 static void mtp_kv_fill_only(const uint32_t *hist, unsigned target_pos) {
@@ -1192,7 +1241,7 @@ static void mtp_kv_fill_only(const uint32_t *hist, unsigned target_pos) {
     if (chunk > AIAH_PREFILL_BATCH)
       chunk = AIAH_PREFILL_BATCH;
     (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
-                            (float *)0);
+                            (unsigned *)0, (int *)0, (float *)0);
     mtp_pos += chunk;
   }
 }
@@ -1237,7 +1286,7 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
     if (chunk > AIAH_PREFILL_BATCH)
       chunk = AIAH_PREFILL_BATCH;
     (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
-                            (float *)0);
+                            (unsigned *)0, (int *)0, (float *)0);
     mtp_pos += chunk;
   }
 
@@ -1249,10 +1298,11 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
     draft_out[0] = mtp_forward_1tok(
         cur_token, (const float *)0,
         mtp_target_h_f16 + (size_t)(pos - 1u) * MTP_HIDDEN, pos - 1u, 1,
-        ignore_eos, &margin, mtp_h_state);
+        ignore_eos, &margin, (unsigned *)0, (int *)0, mtp_h_state);
   } else {
     draft_out[0] = mtp_kv_fill_batch(hist, mtp_pos, rem, 1, cur_token,
-                                     ignore_eos, &margin, mtp_h_state);
+                                     ignore_eos, &margin, (unsigned *)0,
+                                     (int *)0, mtp_h_state);
   }
   mtp_pos = pos;
   mtp_last_base_pos = pos;
@@ -1271,7 +1321,8 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       float margin_d = 10.0f;
       draft_out[d] = mtp_forward_1tok(draft_out[d - 1u], mtp_h_state,
                                       (const uint16_t *)0, (pos - 1u) + d, 1,
-                                      ignore_eos, &margin_d, mtp_h_state);
+                                      ignore_eos, &margin_d, (unsigned *)0,
+                                      (int *)0, mtp_h_state);
       k_done = d + 1u;
       if (model_end_of_generation(draft_out[d]))
         break;
@@ -1281,6 +1332,144 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
     }
   }
   return k_done;
+}
+
+__attribute__((unused)) static void
+mtp_generate_tree(const uint32_t *hist, unsigned pos, unsigned max_k,
+                  int ignore_eos, MtpTreeDraft *out) {
+  out->p_len = 0u;
+  out->fork_p = 0u;
+  out->alt_len = 0u;
+  if (!mtp_enabled || !max_k || !pos || pos >= mtp_active_context)
+    return;
+  unsigned k_cap = max_k;
+  if (k_cap > MTP_SPEC_MAX_K)
+    k_cap = MTP_SPEC_MAX_K;
+  unsigned max_fit = mtp_active_context - pos;
+  if (k_cap > max_fit)
+    k_cap = max_fit;
+  if (!k_cap)
+    return;
+
+  if (mtp_pos > pos) {
+    mtp_pos = pos;
+    if (mtp_kv_start > mtp_pos)
+      mtp_kv_start = mtp_pos;
+  }
+  if (mtp_pos < mtp_kv_start)
+    mtp_pos = mtp_kv_start;
+  while (pos - mtp_pos > AIAH_PREFILL_BATCH) {
+    unsigned chunk = (pos - 1u) - mtp_pos;
+    if (chunk > AIAH_PREFILL_BATCH)
+      chunk = AIAH_PREFILL_BATCH;
+    (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
+                            (unsigned *)0, (int *)0, (float *)0);
+    mtp_pos += chunk;
+  }
+
+  unsigned cur_token = hist[pos];
+  float reach = 1.0f;
+  float best_score = 0.0f;
+  unsigned best_fork_p = 0u;
+  unsigned best_alt_tok = 0u;
+  int has_fork = 0;
+
+  for (unsigned d = 0u; d < k_cap; d++) {
+    float margin = 10.0f;
+    unsigned second_id = 0u;
+    int second_found = 0;
+    unsigned tok;
+    if (d == 0u) {
+      unsigned rem = pos - mtp_pos;
+      if (rem == 0u) {
+        tok = mtp_forward_1tok(
+            cur_token, (const float *)0,
+            mtp_target_h_f16 + (size_t)(pos - 1u) * MTP_HIDDEN, pos - 1u, 1,
+            ignore_eos, &margin, &second_id, &second_found, mtp_h_state);
+      } else {
+        tok = mtp_kv_fill_batch(hist, mtp_pos, rem, 1, cur_token, ignore_eos,
+                                &margin, &second_id, &second_found,
+                                mtp_h_state);
+      }
+      mtp_pos = pos;
+      mtp_last_base_pos = pos;
+    } else {
+      tok = mtp_forward_1tok(out->prim[d - 1u], mtp_h_state,
+                             (const uint16_t *)0, (pos - 1u) + d, 1, ignore_eos,
+                             &margin, &second_id, &second_found, mtp_h_state);
+    }
+
+    out->prim[d] = tok;
+    out->p_len = d + 1u;
+
+    float p1 = sigmoid_f(margin);
+    float score_d = reach * (1.0f - p1);
+    if (second_found && second_id != tok && score_d > best_score) {
+      best_score = score_d;
+      best_fork_p = d;
+      best_alt_tok = second_id;
+      has_fork = 1;
+      copy_bytes_single(mtp_h_fork, mtp_h_state, MTP_HIDDEN * sizeof(float));
+    }
+
+    if (model_end_of_generation(tok))
+      break;
+
+    float cum_conf = reach * 0.94f * p1;
+    reach = cum_conf;
+    if (d == 0u) {
+      if (margin < 0.65f) {
+        if (!(has_fork && best_score >= MTP_TREE_LEAF_SCORE_MIN &&
+              k_cap >= 3u && cum_conf >= 0.24f))
+          break;
+      } else if (cum_conf < 0.24f) {
+        break;
+      }
+    } else {
+      if (margin < 0.65f || cum_conf < 0.24f)
+        break;
+    }
+  }
+
+  // Zero-KV-copy alt branch from best_fork_p:
+  // KV[mtp_kv_start .. (pos - 1) + best_fork_p] is still intact from the shared
+  // prefix, and mtp_h_fork holds the exact MTP hidden state after step
+  // d = best_fork_p. Alt step j >= 1 writes temporary KV slot
+  // pos + best_fork_p + (j - 1) and attends causally over [mtp_kv_start ..
+  // pos + best_fork_p + (j - 1)], matching primary step d = best_fork_p + j
+  // with alt[0..j-1] substituted.
+  if (has_fork && best_score >= MTP_TREE_LEAF_SCORE_MIN &&
+      out->p_len < MTP_SPEC_MAX_K) {
+    unsigned alt_cap = MTP_SPEC_MAX_K - out->p_len;
+    unsigned depth_cap = k_cap - best_fork_p;
+    if (alt_cap > depth_cap)
+      alt_cap = depth_cap;
+    if (alt_cap > MTP_TREE_MAX_ALT)
+      alt_cap = MTP_TREE_MAX_ALT;
+    if (alt_cap >= 1u) {
+      out->fork_p = best_fork_p;
+      out->alt[0] = best_alt_tok;
+      out->alt_len = 1u;
+      if (alt_cap >= 2u && !model_end_of_generation(best_alt_tok) &&
+          best_score >= MTP_TREE_ALT_CONT_CONF_MIN) {
+        copy_bytes_single(mtp_h_state, mtp_h_fork, MTP_HIDDEN * sizeof(float));
+        float alt_conf = best_score;
+        for (unsigned j = 1u; j < alt_cap; j++) {
+          float alt_m = 10.0f;
+          unsigned alt_next = mtp_forward_1tok(
+              out->alt[j - 1u], mtp_h_state, (const uint16_t *)0,
+              pos + best_fork_p + (j - 1u), 1, ignore_eos, &alt_m,
+              (unsigned *)0, (int *)0, mtp_h_state);
+          out->alt[j] = alt_next;
+          out->alt_len = j + 1u;
+          alt_conf *= 0.94f * sigmoid_f(alt_m);
+          if (model_end_of_generation(alt_next) || alt_m < 0.65f ||
+              alt_conf < 0.24f)
+            break;
+        }
+      }
+    }
+  }
 }
 
 static inline void mtp_sync_after_verify(unsigned accepted_k) {

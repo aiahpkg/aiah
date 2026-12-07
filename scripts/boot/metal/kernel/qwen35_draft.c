@@ -556,6 +556,7 @@ draft_lm_head_shortlist_worker(unsigned tid) {
   unsigned local_best_id = 0u;
   float local_best_val = -1e30f;
   int local_found = 0;
+  unsigned local_second_id = 0u;
   float local_second_val = -1e30f;
   int local_second_found = 0;
 
@@ -568,15 +569,15 @@ draft_lm_head_shortlist_worker(unsigned tid) {
     if (use_avx512_vnni) {
       matvec_q6k_16rows_track_top2_avx512(
           base, row_bytes, DRAFT_HIDDEN, start, end, 0, &local_best_id,
-          &local_best_val, &local_found, &local_second_val,
+          &local_best_val, &local_found, &local_second_id, &local_second_val,
           &local_second_found);
       continue;
     }
     if (use_avx2 && use_fma && use_f16c) {
       matvec_q6k_8rows_track_top2_avx2(base, row_bytes, DRAFT_HIDDEN, start,
                                        end, 0, &local_best_id, &local_best_val,
-                                       &local_found, &local_second_val,
-                                       &local_second_found);
+                                       &local_found, &local_second_id,
+                                       &local_second_val, &local_second_found);
       continue;
     }
 #endif
