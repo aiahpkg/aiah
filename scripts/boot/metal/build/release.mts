@@ -94,7 +94,7 @@ export async function buildGuest(
           [
             'kernel/quant_avx2.c',
             'quant_avx2.c.o',
-            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX2=1'],
+            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX2=1', '-mtune=znver3'],
           ],
           [
             'kernel/qwen35_tu.c',

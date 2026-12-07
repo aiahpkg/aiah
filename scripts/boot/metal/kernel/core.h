@@ -1086,11 +1086,47 @@ copy_checkpoint_bytes_avx2(void *dst, const void *src, size_t bytes) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
   size_t i = 0;
-  for (; i + 32 <= bytes; i += 32) {
-    __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
-    _mm256_storeu_si256((__m256i *)(d + i), v);
+  if (bytes >= 65536u) {
+    uintptr_t mis = (uintptr_t)d & 31u;
+    if (mis) {
+      size_t pre = 32u - mis;
+      if (pre > bytes)
+        pre = bytes;
+      for (; i < pre; i++)
+        d[i] = s[i];
+    }
+    for (; i + 128u <= bytes; i += 128u) {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)(s + i + 0));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(s + i + 32));
+      __m256i v2 = _mm256_loadu_si256((const __m256i *)(s + i + 64));
+      __m256i v3 = _mm256_loadu_si256((const __m256i *)(s + i + 96));
+      _mm256_stream_si256((__m256i *)(d + i + 0), v0);
+      _mm256_stream_si256((__m256i *)(d + i + 32), v1);
+      _mm256_stream_si256((__m256i *)(d + i + 64), v2);
+      _mm256_stream_si256((__m256i *)(d + i + 96), v3);
+    }
+    for (; i + 32u <= bytes; i += 32u) {
+      __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+      _mm256_stream_si256((__m256i *)(d + i), v);
+    }
+    _mm_sfence();
+  } else {
+    for (; i + 128u <= bytes; i += 128u) {
+      __m256i v0 = _mm256_loadu_si256((const __m256i *)(s + i + 0));
+      __m256i v1 = _mm256_loadu_si256((const __m256i *)(s + i + 32));
+      __m256i v2 = _mm256_loadu_si256((const __m256i *)(s + i + 64));
+      __m256i v3 = _mm256_loadu_si256((const __m256i *)(s + i + 96));
+      _mm256_storeu_si256((__m256i *)(d + i + 0), v0);
+      _mm256_storeu_si256((__m256i *)(d + i + 32), v1);
+      _mm256_storeu_si256((__m256i *)(d + i + 64), v2);
+      _mm256_storeu_si256((__m256i *)(d + i + 96), v3);
+    }
+    for (; i + 32u <= bytes; i += 32u) {
+      __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+      _mm256_storeu_si256((__m256i *)(d + i), v);
+    }
   }
-  for (; i + 8 <= bytes; i += 8) {
+  for (; i + 8u <= bytes; i += 8u) {
     uint64_t v;
     __builtin_memcpy(&v, s + i, sizeof(v));
     __builtin_memcpy(d + i, &v, sizeof(v));
@@ -1104,9 +1140,35 @@ zero_bytes_avx2(void *dst, size_t bytes) {
   uint8_t *d = (uint8_t *)dst;
   __m256i z = _mm256_setzero_si256();
   size_t i = 0;
-  for (; i + 32 <= bytes; i += 32)
-    _mm256_storeu_si256((__m256i *)(d + i), z);
-  for (; i + 8 <= bytes; i += 8) {
+  if (bytes >= 65536u) {
+    uintptr_t mis = (uintptr_t)d & 31u;
+    if (mis) {
+      size_t pre = 32u - mis;
+      if (pre > bytes)
+        pre = bytes;
+      for (; i < pre; i++)
+        d[i] = 0;
+    }
+    for (; i + 128u <= bytes; i += 128u) {
+      _mm256_stream_si256((__m256i *)(d + i + 0), z);
+      _mm256_stream_si256((__m256i *)(d + i + 32), z);
+      _mm256_stream_si256((__m256i *)(d + i + 64), z);
+      _mm256_stream_si256((__m256i *)(d + i + 96), z);
+    }
+    for (; i + 32u <= bytes; i += 32u)
+      _mm256_stream_si256((__m256i *)(d + i), z);
+    _mm_sfence();
+  } else {
+    for (; i + 128u <= bytes; i += 128u) {
+      _mm256_storeu_si256((__m256i *)(d + i + 0), z);
+      _mm256_storeu_si256((__m256i *)(d + i + 32), z);
+      _mm256_storeu_si256((__m256i *)(d + i + 64), z);
+      _mm256_storeu_si256((__m256i *)(d + i + 96), z);
+    }
+    for (; i + 32u <= bytes; i += 32u)
+      _mm256_storeu_si256((__m256i *)(d + i), z);
+  }
+  for (; i + 8u <= bytes; i += 8u) {
     uint64_t zv = 0;
     __builtin_memcpy(d + i, &zv, sizeof(zv));
   }

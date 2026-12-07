@@ -802,8 +802,8 @@ mtp_full_attn_1tok_worker(unsigned tid, unsigned pos, unsigned rope_slot,
       float inv1 = 1.0f / exp_sub_sum_avx2(sc1, len, m1);
       float inv2 = 1.0f / exp_sub_sum_avx2(sc2, len, m2);
       float inv3 = 1.0f / exp_sub_sum_avx2(sc3, len, m3);
-      accum2_v_gated_f16_avx2(o0, o1, v_win, sc0, sc1, inv0, inv1, g0, g1, len);
-      accum2_v_gated_f16_avx2(o2, o3, v_win, sc2, sc3, inv2, inv3, g2, g3, len);
+      accum4_v_gated_f16_avx2(o0, o1, o2, o3, v_win, sc0, sc1, sc2, sc3, inv0,
+                              inv1, inv2, inv3, g0, g1, g2, g3, len);
       for (unsigned g = 0u; g < 4u; g++) {
         unsigned h = h0 + g;
         prepare_q8_k_block(attended_buf + h * MTP_HEAD_DIM, &act_q8_k[h]);
@@ -1157,11 +1157,12 @@ static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  quant_batch_u8_act = (use_avx512_vnni && mtp_fc.type == GGML_TYPE_Q6_K &&
-                        mtp_k_proj.type == GGML_TYPE_Q6_K &&
-                        mtp_v_proj.type == GGML_TYPE_Q6_K)
-                           ? 1
-                           : 0;
+  quant_batch_u8_act =
+      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) &&
+       mtp_fc.type == GGML_TYPE_Q6_K && mtp_k_proj.type == GGML_TYPE_Q6_K &&
+       mtp_v_proj.type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
   mtb_hist = hist;
   mtb_start_pos = start_pos;
   mtb_batch_n = batch_n;
