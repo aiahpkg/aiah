@@ -836,4 +836,141 @@ esac
       pool.closeAll()
     }
   })
+
+  it('worker_threads parallel download verifies SHA-256 and creates range0-ready', async () => {
+    await runUpdate()
+    const readyFile = join(root, 'threaded-range0.ready')
+    let headRequests = 0
+    let getRedirects = 0
+    const rangeStarts: number[] = []
+
+    local.setHandler((req, res) => {
+      const url = req.url ?? ''
+      if (!url.startsWith('/cdn/')) {
+        if (req.method === 'HEAD') {
+          headRequests++
+        } else {
+          getRedirects++
+        }
+        res.writeHead(302, {
+          Location: `/cdn${url}`,
+          'Content-Length': '0',
+        })
+        res.end()
+        return
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Length': String(DATA.length) })
+        res.end()
+        return
+      }
+      const [start, end] = parseRangeHeader(req)
+      rangeStarts.push(start)
+      const slice = state.published.subarray(start, end + 1)
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${DATA.length}`,
+        'Content-Length': String(slice.length),
+      })
+      res.end(slice)
+    })
+
+    await download(pinPath, targetPath, {
+      baseUrl: local.baseUrl,
+      range0Ready: readyFile,
+      workers: 2,
+      workerThreads: 2,
+    })
+
+    const downloaded = await readFile(targetPath)
+    expect(downloaded).toEqual(DATA)
+    expect(createHash('sha256').update(downloaded).digest('hex')).toBe(SHA)
+    expect(await readFile(readyFile)).toEqual(Buffer.alloc(0))
+    expect(headRequests).toBe(1)
+    expect(getRedirects).toBe(0)
+    expect(rangeStarts.toSorted((a, b) => a - b)).toEqual([
+      0,
+      SPAN,
+      2 * SPAN,
+      3 * SPAN,
+    ])
+
+    state.published = Buffer.concat([
+      DATA.subarray(0, SPAN),
+      Buffer.from('!'),
+      DATA.subarray(SPAN + 1),
+    ])
+    await expect(
+      download(pinPath, targetPath, {
+        baseUrl: local.baseUrl,
+        workers: 2,
+        workerThreads: 2,
+      }),
+    ).rejects.toThrow(PermanentRangeError)
+  })
+
+  it('worker_threads permanent HTTP 404 cancels stalled sibling worker and preserves PermanentRangeError', async () => {
+    await runUpdate()
+    const calls: number[] = []
+    let notifyFirstRead!: () => void
+    const firstRead = new Promise<void>(resolve => {
+      notifyFirstRead = resolve
+    })
+    const timers: Array<ReturnType<typeof setTimeout>> = []
+
+    local.setHandler((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Length': String(DATA.length) })
+        res.end()
+        return
+      }
+      const [start, end] = parseRangeHeader(req)
+      calls.push(start)
+      if (start === 0) {
+        const slice = DATA.subarray(start, end + 1)
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${DATA.length}`,
+          'Content-Length': String(slice.length),
+        })
+        res.write(slice.subarray(0, 16))
+        notifyFirstRead()
+        const timer = setTimeout(() => {
+          if (!res.destroyed) {
+            res.end(slice.subarray(16))
+          }
+        }, 5000)
+        timers.push(timer)
+        res.once('close', () => clearTimeout(timer))
+        return
+      }
+      void firstRead.then(() => {
+        res.writeHead(404)
+        res.end('missing range')
+      })
+    })
+
+    const started = performance.now()
+    let caught: unknown
+    try {
+      await download(pinPath, targetPath, {
+        baseUrl: local.baseUrl,
+        workers: 2,
+        workerThreads: 2,
+      })
+    } catch (error) {
+      caught = error
+    } finally {
+      for (const timer of timers) {
+        clearTimeout(timer)
+      }
+    }
+
+    expect(caught).toBeInstanceOf(PermanentRangeError)
+    expect((caught as Error).message).toMatch(/permanent HTTP 404/)
+    expect(performance.now() - started).toBeLessThan(3000)
+
+    const snapshot = await readFile(targetPath)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(await readFile(targetPath)).toEqual(snapshot)
+    expect(calls.toSorted((a, b) => a - b)).toEqual([0, SPAN])
+  })
 })
