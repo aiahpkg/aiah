@@ -1145,7 +1145,7 @@ dot4_f32_f16_avx512(const float *q0, const float *q1, const float *q2,
 // 4-token x 4-Q-head (16 Q vectors) fused Q*K dot product: passes 4 contiguous
 // token-group base pointers (q_k + {0,256,512,768}) so all 6 args fit in GPRs
 // (0 pointer spills, 17/32 ZMMs, 4x less K bandwidth & vcvtph2ps, bit-exact).
-__attribute__((noinline, target("avx512f,fma,f16c"))) static void
+__attribute__((always_inline, target("avx512f,fma,f16c"))) static inline void
 dot16_f32_f16_avx512(const float *q0, const float *q1, const float *q2,
                      const float *q3, const uint16_t *k, float out_d[16]) {
   __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
@@ -2278,7 +2278,11 @@ static void model_forward_1tok_worker(unsigned tid) {
       mv_argmax_lock = 0;
     }
     smp_barrier_reset(&sense);
-    float *logits_out = model_logits_dst ? model_logits_dst : vocab_logits;
+    float *logits_out = model_logits_dst
+                            ? model_logits_dst
+                            : ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c))
+                                   ? (float *)0
+                                   : vocab_logits);
     matvec_worker_direct(tid, qwen_embeddings, logits_out, 1);
   }
 }

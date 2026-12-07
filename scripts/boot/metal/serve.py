@@ -860,12 +860,11 @@ class MetalAdapter:
         if slices is None:
             return False
         if self._warm_proc is not None and self._warm_proc.poll() is None:
-            for _size, segments in slices:
-                for fd_offset, chunk_len in segments:
-                    self._warm_proc.stdin.write(f"sync-out {fd_offset} {chunk_len}\n")
-                    self._warm_proc.stdin.flush()
-                    if self._warm_proc.stdout.readline().strip() != "synced":
-                        return False
+            for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
+                self._warm_proc.stdin.write(f"sync-out {fd_offset} {chunk_len}\n")
+                self._warm_proc.stdin.flush()
+                if self._warm_proc.stdout.readline().strip() != "synced":
+                    return False
         if last_tokens is None:
             last_tokens = getattr(self, "_last_full_tokens", None)
         model_size = self.prefix_model_identity[2]
@@ -1138,13 +1137,12 @@ class MetalAdapter:
                 ):
                     slices = self._prefix_cache_slices(cache["checkpoint"])
                     if slices is not None:
-                        for _size, segments in slices:
-                            for fd_offset, chunk_len in segments:
-                                proc.stdin.write(f"sync-in {fd_offset} {chunk_len}\n")
-                                proc.stdin.flush()
-                                if proc.stdout.readline().strip() != "synced":
-                                    self._close_warm_guest()
-                                    raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
+                        for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
+                            proc.stdin.write(f"sync-in {fd_offset} {chunk_len}\n")
+                            proc.stdin.flush()
+                            if proc.stdout.readline().strip() != "synced":
+                                self._close_warm_guest()
+                                raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
                 return proc
         self._close_warm_guest()
         raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
@@ -2220,16 +2218,19 @@ class MetalAdapter:
         constrained = bool(fmt is not None or (tools and choice != "none"))
         use_sampler = constrained or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
         sampler_params = {key: value for key, value in params.items() if value is not None}
-        guest_reasoning_budget = min(256, max(0, count - 64)) if (prompt_opens_think and count < 320) else 0
-        if guest_reasoning_budget > 0:
-            sampler_params["reasoning_budget"] = guest_reasoning_budget
+        if prompt_opens_think:
+            guest_reasoning_budget = min(256, max(0, count - 64)) if count < 320 else 256
+            if count < 320:
+                sampler_params["reasoning_budget"] = guest_reasoning_budget
+        else:
+            guest_reasoning_budget = 0
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
         self._prepare_draft_hints(fmt, tools, choice)
         self.prefix_machine.mark_started()
         self._pending_reasoning_budget = guest_reasoning_budget
-        self._pending_end_think_token = 248069 if guest_reasoning_budget > 0 else 0
+        self._pending_end_think_token = 248069 if prompt_opens_think else 0
         output_tokens = self.generate(
             tokens,
             count,

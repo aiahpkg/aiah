@@ -124,7 +124,7 @@ kvm_build_pid=''
 udev_pid=''
 prefix_restore_pid=''
 rt_restore_pid=''
-if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@sinclair/typebox ]]; then
+if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
   (
     cd "$AIAH_ROOT"
     rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
@@ -133,9 +133,11 @@ if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_module
     rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
     rm -f "$rt_out"
     if [[ "${rt_hit:-false}" != "true" ]]; then
+      tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
+      sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
       npm install --no-save --ignore-scripts --no-audit --no-fund \
-        "$("$AIAH_NODE" -p "const p=require('./package.json').dependencies; '@sinclair/typebox@'+p['@sinclair/typebox']")" \
-        "$("$AIAH_NODE" -p "const p=require('./package.json').dependencies; '@socketsecurity/lib@'+p['@socketsecurity/lib']")"
+        "@sinclair/typebox@${tb_ver:-0.34.52}" \
+        "@socketsecurity/lib@${sl_ver:-7.1.0}"
       "$AIAH_NODE" .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
     fi
   ) &

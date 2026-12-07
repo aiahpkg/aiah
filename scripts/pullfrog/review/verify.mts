@@ -2,7 +2,7 @@
 // describes that expression, conditional on reaching it with those bindings.
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { parseAst } from 'rolldown/parseAst'
+import type { parseAst } from 'rolldown/parseAst'
 import { arrayOperation } from './array-operation.mts'
 import {
   child,
@@ -12,6 +12,7 @@ import {
   identifier,
   literal,
   numericOperation,
+  parseAstLazy,
   singleSpreadOperand,
   spreadOperand,
 } from './assertion.mts'
@@ -502,7 +503,7 @@ export function evaluate(
 
 export function jsResult(source: string, bindings: object): unknown {
   try {
-    const program = parseAst('(' + source + '\n)')
+    const program = parseAstLazy('(' + source + '\n)')
     const statement = program.body[0]
     if (
       program.body.length === 1 &&

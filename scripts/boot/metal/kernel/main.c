@@ -610,7 +610,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       sampler_write_logits =
           __atomic_load_n(&PERSISTENT_REQ->write_logits, __ATOMIC_ACQUIRE);
       reasoning_tokens = 0u;
-      in_thinking = (reasoning_budget > 0u && end_think_token > 0u) ? 1u : 0u;
+      in_thinking = (end_think_token > 0u) ? 1u : 0u;
       if (sampler_enabled > 1u || ignore_eos > 1u || !count ||
           count > active_context)
         fail();
@@ -820,6 +820,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
         fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       token_hist_push(&hist_len, final_token);
+      persist_hist_push(0xffffffffu);
 #endif
       model_logits_dst =
           (sampler_enabled && (sampler_write_logits || !in_thinking))
@@ -854,8 +855,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
                           (!ignore_eos &&
                            __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) ==
                                1u));
-          if (!sampler_enabled && in_thinking && reasoning_budget > 0u &&
-              end_think_token > 0u && reasoning_tokens >= reasoning_budget)
+          if (!sampler_enabled && in_thinking && end_think_token > 0u &&
+              (reasoning_tokens >= reasoning_budget ||
+               reasoning_budget - reasoning_tokens <= 1u))
             can_spec = 0;
           if (can_spec) {
             unsigned max_k = spec_max_k;
@@ -865,11 +867,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
               max_k = remain - 1u;
             if (active_context - pos - 1u < max_k)
               max_k = active_context - pos - 1u;
-            if (!sampler_enabled && in_thinking && reasoning_budget > 0u &&
-                end_think_token > 0u) {
+            if (!sampler_enabled && in_thinking && end_think_token > 0u) {
               unsigned r_rem = reasoning_budget - reasoning_tokens;
-              if (r_rem < max_k)
-                max_k = r_rem;
+              if (r_rem - 1u < max_k)
+                max_k = r_rem - 1u;
             }
             if (sampler_enabled && !last_grammar_miss) {
               unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
@@ -941,6 +942,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
             int hit_stop = 0;
             for (unsigned m = 0; m < k; m++) {
               cur_token = accepted[m];
+              if (!sampler_enabled && in_thinking && end_think_token > 0u) {
+                if (cur_token == end_think_token)
+                  in_thinking = 0u;
+                else
+                  reasoning_tokens++;
+              }
               print_token_line(cur_token);
               emitted++;
               token_hist_push(&hist_len, cur_token);

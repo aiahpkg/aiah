@@ -1,10 +1,23 @@
+import { createRequire } from 'node:module'
 import { posix } from 'node:path'
-import { parseAst } from 'rolldown/parseAst'
+import type { parseAst as ParseAst } from 'rolldown/parseAst'
+
+let cachedParseAst: typeof ParseAst | undefined
+export function parseAstLazy(...args: Parameters<typeof ParseAst>) {
+  if (!cachedParseAst) {
+    cachedParseAst = (
+      createRequire(import.meta.url)('rolldown/parseAst') as {
+        parseAst: typeof ParseAst
+      }
+    ).parseAst
+  }
+  return cachedParseAst(...args)
+}
 import { arrayOperation } from './array-operation.mts'
 import { literalInteger, stringOperation } from './string-operation.mts'
 
 type AstNode = { type: string; [key: string]: unknown }
-type Program = ReturnType<typeof parseAst>
+type Program = ReturnType<typeof ParseAst>
 
 export const replayBuiltins = new Set(['Array', 'Boolean', 'Math', 'Number'])
 
@@ -232,7 +245,7 @@ export function parse(source: string, filename: string): Program | undefined {
         ? 'ts'
         : 'js'
   try {
-    return parseAst(source, { lang }, filename)
+    return parseAstLazy(source, { lang }, filename)
   } catch {
     return undefined
   }
