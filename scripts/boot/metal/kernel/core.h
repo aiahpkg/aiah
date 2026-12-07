@@ -1214,7 +1214,9 @@ static int enable_simd(void) {
   if (avx512f && avx512bw && avx512vl && avx512_vnni && f16c && fma) {
     __asm__ volatile("xsetbv" ::"a"(a | 0xE7u), "d"(d), "c"(0) : "memory");
     use_avx512_vnni = 1;
-    use_avx512_dual_fma = is_intel ? probe_avx512_dual_fma() : 0;
+    // Keep strictly 0-ULP Q6_K summation order; B2 lane-reassociated FMA
+    // introduces 1-3 ULP drift that can flip tokens over 250+ thinking steps.
+    use_avx512_dual_fma = 0;
   } else {
     __asm__ volatile("xsetbv" ::"a"(a | 7u), "d"(d), "c"(0) : "memory");
     use_avx512_vnni = 0;
