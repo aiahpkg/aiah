@@ -163,7 +163,13 @@ const checkpoint = 128
 const changed = [...prefix]
 changed[10] = (changed[10] + 1) % vocab
 assert.notEqual(changed[10], prefix[10])
-const cacheDir = await mkdtemp(join(tmpdir(), 'aiah-metal-prefix-check-'))
+const shmRoot = '/dev/shm'
+let cacheParent = tmpdir()
+try {
+  await access(shmRoot)
+  cacheParent = shmRoot
+} catch {}
+const cacheDir = await mkdtemp(join(cacheParent, 'aiah-metal-prefix-check-'))
 const highRamPath = join(cacheDir, 'high-ram.sparse')
 const highRam = await open(highRamPath, 'w', 0o600)
 await highRam.truncate(cacheMapBytes)

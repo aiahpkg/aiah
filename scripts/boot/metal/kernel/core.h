@@ -1132,11 +1132,16 @@ static void start_aps(unsigned requested) {
   apic_write(0x300, 0x000c8500u);
   wait_icr();
   for (unsigned attempt = 0; attempt < 2; attempt++) {
+    if (ap_ready >= requested - 1)
+      break;
     apic_write(0x310, 0);
     apic_write(0x300, 0x000c0607u);
     wait_icr();
-    for (volatile unsigned d = 0; d < 1000000; d++)
+    for (volatile unsigned d = 0; d < 1000000; d++) {
+      if (ap_ready >= requested - 1)
+        break;
       __asm__ volatile("pause");
+    }
   }
   unsigned spins = 100000000;
   while (ap_ready < requested - 1 && --spins)

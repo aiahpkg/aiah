@@ -659,14 +659,19 @@ class MetalAdapter:
                 else 0
             )
             target_cp = min(max(aligned_static, mismatch_cp), full_save)
-            if target_cp >= PREFIX_CHECKPOINT_TOKENS:
+            if self._can_use_warm_guest():
+                save = full_save
+            elif target_cp >= PREFIX_CHECKPOINT_TOKENS:
                 save = target_cp
             else:
                 save = full_save
-            self._persist_next_commit = True
+            self._persist_next_commit = (
+                save > getattr(self, "persistent_checkpoint", 0)
+                or (getattr(self, "persistent_checkpoint", 0) == 0 and save >= 64)
+            )
         else:
             save = full_save
-            self._persist_next_commit = True
+            self._persist_next_commit = False
 
         self._pending_reuse_slot = reuse_slot
         self._pending_save_ram_slot = self._choose_ram_save_slot(tokens, save, reuse_slot)
@@ -854,6 +859,13 @@ class MetalAdapter:
         slices = self._prefix_cache_slices(checkpoint)
         if slices is None:
             return False
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            for _size, segments in slices:
+                for fd_offset, chunk_len in segments:
+                    self._warm_proc.stdin.write(f"sync-out {fd_offset} {chunk_len}\n")
+                    self._warm_proc.stdin.flush()
+                    if self._warm_proc.stdout.readline().strip() != "synced":
+                        return False
         if last_tokens is None:
             last_tokens = getattr(self, "_last_full_tokens", None)
         model_size = self.prefix_model_identity[2]
@@ -881,7 +893,6 @@ class MetalAdapter:
                             remaining -= step
                             pos += step
                 tmp_bin.flush()
-                os.fsync(tmp_bin.fileno())
             os.replace(tmp_bin_path, bin_path)
             tmp_bin_path = None
 
@@ -909,7 +920,6 @@ class MetalAdapter:
                 os.fchmod(tmp_json.fileno(), 0o600)
                 json.dump(payload, tmp_json, separators=(",", ":"))
                 tmp_json.flush()
-                os.fsync(tmp_json.fileno())
             os.replace(tmp_json_path, json_path)
             tmp_json_path = None
             return True
@@ -1118,6 +1128,23 @@ class MetalAdapter:
             elif line.startswith("ISA: "):
                 self._warm_isa = line.removeprefix("ISA: ").strip()
             elif line.strip() == "guest-ready":
+                cache = self.prefix_machine.cache
+                if (
+                    self.prefix_cache_dir is not None
+                    and self.high_ram_fd is not None
+                    and cache is not None
+                    and type(cache.get("checkpoint")) is int
+                    and cache["checkpoint"] > 0
+                ):
+                    slices = self._prefix_cache_slices(cache["checkpoint"])
+                    if slices is not None:
+                        for _size, segments in slices:
+                            for fd_offset, chunk_len in segments:
+                                proc.stdin.write(f"sync-in {fd_offset} {chunk_len}\n")
+                                proc.stdin.flush()
+                                if proc.stdout.readline().strip() != "synced":
+                                    self._close_warm_guest()
+                                    raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
                 return proc
         self._close_warm_guest()
         raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
@@ -1572,7 +1599,7 @@ class MetalAdapter:
                 _pwrite_all(
                     self._warm_sampler_fd,
                     struct.pack(
-                        "<10I",
+                        "<13I",
                         count,
                         0,
                         1 if sampler is not None else 0,
@@ -1583,6 +1610,9 @@ class MetalAdapter:
                         save_ram_slot,
                         save_checkpoint_2,
                         save_ram_slot_2,
+                        int(getattr(self, "_pending_reasoning_budget", 0) or 0),
+                        int(getattr(self, "_pending_end_think_token", 0) or 0),
+                        1 if sampler is not None else 0,
                     ),
                     PERSISTENT_REQ_BYTES,
                 )
@@ -2055,7 +2085,7 @@ class MetalAdapter:
             if not tools or choice == "none":
                 return None
             visible = current_tokens[:-1] if current_tokens and current_tokens[-1] in stop_ids else current_tokens
-            if not visible:
+            if not visible or (prompt_opens_think and 248069 not in visible):
                 return None
             partial = self.tokenizer_request("parse-chat", {"tokens": visible, "partial": True})
             message = partial.get("message") if isinstance(partial, dict) else None
@@ -2139,6 +2169,8 @@ class MetalAdapter:
             if stop_window == 0 and not can_stream_text:
                 return False
             visible = current[:-1] if current and current[-1] in stop_ids else current
+            if prompt_opens_think and 248069 not in visible:
+                return False
             if len(visible) < decoded_raw_len:
                 decoded = self.decode(visible)
                 decoded_raw_cache = decoded
@@ -2186,15 +2218,18 @@ class MetalAdapter:
             return False
 
         constrained = bool(fmt is not None or (tools and choice != "none"))
-        use_sampler = constrained or prompt_opens_think or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
+        use_sampler = constrained or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
         sampler_params = {key: value for key, value in params.items() if value is not None}
-        if prompt_opens_think and count < 320:
-            sampler_params["reasoning_budget"] = min(256, max(0, count - 64))
+        guest_reasoning_budget = min(256, max(0, count - 64)) if (prompt_opens_think and count < 320) else 0
+        if guest_reasoning_budget > 0:
+            sampler_params["reasoning_budget"] = guest_reasoning_budget
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
         self._prepare_draft_hints(fmt, tools, choice)
         self.prefix_machine.mark_started()
+        self._pending_reasoning_budget = guest_reasoning_budget
+        self._pending_end_think_token = 248069 if guest_reasoning_budget > 0 else 0
         output_tokens = self.generate(
             tokens,
             count,

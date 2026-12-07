@@ -42,10 +42,15 @@ typedef struct {
   uint32_t save_ram_slot;
   uint32_t save_checkpoint_2;
   uint32_t save_ram_slot_2;
+  uint32_t reasoning_budget;
+  uint32_t end_think_token;
+  uint32_t write_logits;
 } PersistentRequest;
 
 static unsigned active_context;
 static unsigned sampler_enabled;
+static unsigned sampler_write_logits = 1u;
+static unsigned reasoning_budget, end_think_token, reasoning_tokens, in_thinking;
 static unsigned reuse_checkpoint, save_checkpoint;
 static unsigned reuse_slot, save_ram_slot;
 static unsigned save_checkpoint_2, save_ram_slot_2;
@@ -62,24 +67,51 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
     has_nan = model_argmax_has_nan;
   } else {
     float best_v = -1e30f;
-    for (unsigned i = 0; i < n_vocab; i++) {
-      float v = vocab_logits[i];
-      if (use_sampler)
+    if (use_sampler) {
+      for (unsigned i = 0; i < n_vocab; i++) {
+        float v = vocab_logits[i];
         SAMPLER_LOGITS[i] = v;
-      if (v != v) {
-        has_nan = 1;
-        continue;
+        if (v != v) {
+          has_nan = 1;
+          continue;
+        }
+        if (ignore_eos && model_end_of_generation(i))
+          continue;
+        if (v > best_v) {
+          best_v = v;
+          best = i;
+        }
       }
-      if (ignore_eos && model_end_of_generation(i))
-        continue;
-      if (v > best_v) {
-        best_v = v;
-        best = i;
+    } else {
+      for (unsigned i = 0; i < n_vocab; i++) {
+        float v = vocab_logits[i];
+        if (v != v) {
+          has_nan = 1;
+          continue;
+        }
+        if (ignore_eos && model_end_of_generation(i))
+          continue;
+        if (v > best_v) {
+          best_v = v;
+          best = i;
+        }
       }
     }
   }
-  if (!use_sampler)
+  if (!use_sampler) {
+    if (in_thinking && reasoning_budget > 0u && end_think_token > 0u) {
+      if (reasoning_tokens >= reasoning_budget) {
+        in_thinking = 0u;
+        return end_think_token;
+      }
+      if (best == end_think_token) {
+        in_thinking = 0u;
+      } else {
+        reasoning_tokens++;
+      }
+    }
     return best;
+  }
   *SAMPLER_ARGMAX_ID = best;
   *SAMPLER_ARGMAX_MAGIC =
       (!has_nan && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
@@ -87,10 +119,17 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   __asm__ volatile("mfence" ::: "memory");
   print("sample\n");
   unsigned id;
-  do {
-    id = *SAMPLER_SYNC;
-    __asm__ volatile("pause" ::: "memory");
-  } while (id == 0xffffffffu);
+  for (;;) {
+    for (unsigned spin = 0; spin < 64u; spin++) {
+      id = *SAMPLER_SYNC;
+      if (id != 0xffffffffu)
+        break;
+      __asm__ volatile("pause" ::: "memory");
+    }
+    if (id != 0xffffffffu)
+      break;
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
+  }
   if (id >= n_vocab || (ignore_eos && model_end_of_generation(id))) {
     print(id >= n_vocab ? "guest invalid sampler token id\n"
                         : "guest sampler returned forbidden end token\n");
@@ -363,10 +402,17 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   __asm__ volatile("mfence" ::: "memory");
   print("sample-spec\n");
   unsigned k;
-  do {
-    k = *SAMPLER_SYNC;
-    __asm__ volatile("pause" ::: "memory");
-  } while (k == 0xffffffffu);
+  for (;;) {
+    for (unsigned spin = 0; spin < 64u; spin++) {
+      k = *SAMPLER_SYNC;
+      if (k != 0xffffffffu)
+        break;
+      __asm__ volatile("pause" ::: "memory");
+    }
+    if (k != 0xffffffffu)
+      break;
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
+  }
   if (!k || k > batch_n) {
     print("guest invalid sampler token id\n");
     fail();
@@ -557,6 +603,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
           __atomic_load_n(&PERSISTENT_REQ->save_checkpoint_2, __ATOMIC_ACQUIRE);
       save_ram_slot_2 =
           __atomic_load_n(&PERSISTENT_REQ->save_ram_slot_2, __ATOMIC_ACQUIRE);
+      reasoning_budget =
+          __atomic_load_n(&PERSISTENT_REQ->reasoning_budget, __ATOMIC_ACQUIRE);
+      end_think_token =
+          __atomic_load_n(&PERSISTENT_REQ->end_think_token, __ATOMIC_ACQUIRE);
+      sampler_write_logits =
+          __atomic_load_n(&PERSISTENT_REQ->write_logits, __ATOMIC_ACQUIRE);
+      reasoning_tokens = 0u;
+      in_thinking = (reasoning_budget > 0u && end_think_token > 0u) ? 1u : 0u;
       if (sampler_enabled > 1u || ignore_eos > 1u || !count ||
           count > active_context)
         fail();
@@ -767,7 +821,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       token_hist_push(&hist_len, final_token);
 #endif
-      model_logits_dst = sampler_enabled ? SAMPLER_LOGITS : vocab_logits;
+      model_logits_dst =
+          (sampler_enabled && (sampler_write_logits || !in_thinking))
+              ? SAMPLER_LOGITS
+              : 0;
       model_argmax_ignore_eos = (int)ignore_eos;
       model_argmax_valid = 0;
       model_forward(final_token, pos++, 1);
@@ -797,6 +854,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
                           (!ignore_eos &&
                            __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) ==
                                1u));
+          if (!sampler_enabled && in_thinking && reasoning_budget > 0u &&
+              end_think_token > 0u && reasoning_tokens >= reasoning_budget)
+            can_spec = 0;
           if (can_spec) {
             unsigned max_k = spec_max_k;
             if (max_k > QWEN_SPEC_ROLLBACK_SLOTS)
@@ -805,12 +865,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
               max_k = remain - 1u;
             if (active_context - pos - 1u < max_k)
               max_k = active_context - pos - 1u;
-            unsigned cap_2g_base = spec_cooldown > 0u ? 2u : 3u;
-            draft_k = lookup_ngram_draft(token_hist, hist_len, max_k,
-                                         cap_2g_base, draft, &from_2gram);
-            if (from_2gram && spec_cooldown > 1u)
-              draft_k = 0u;
-            if (draft_k < 2u && sampler_enabled && !last_grammar_miss) {
+            if (!sampler_enabled && in_thinking && reasoning_budget > 0u &&
+                end_think_token > 0u) {
+              unsigned r_rem = reasoning_budget - reasoning_tokens;
+              if (r_rem < max_k)
+                max_k = r_rem;
+            }
+            if (sampler_enabled && !last_grammar_miss) {
               unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
                                             __ATOMIC_ACQUIRE);
               if (gk >= 1u) {
@@ -823,16 +884,20 @@ void aiah_main(unsigned magic, const unsigned *info) {
                   gk = g_cap;
                 if (gk > SAMPLER_GRAMMAR_DRAFT_MAX)
                   gk = SAMPLER_GRAMMAR_DRAFT_MAX;
-                if (gk >= draft_k) {
-                  for (unsigned di = 0; di < gk; di++)
-                    draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
-                  draft_k = gk;
-                  from_grammar_draft = 1;
-                  from_2gram = 0;
-                }
+                for (unsigned di = 0; di < gk; di++)
+                  draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
+                draft_k = gk;
+                from_grammar_draft = 1;
               }
               __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
                                __ATOMIC_RELEASE);
+            }
+            if (draft_k == 0u && max_k >= 1u) {
+              unsigned cap_2g_base = spec_cooldown > 0u ? 2u : 3u;
+              draft_k = lookup_ngram_draft(token_hist, hist_len, max_k,
+                                           cap_2g_base, draft, &from_2gram);
+              if (from_2gram && spec_cooldown > 1u)
+                draft_k = 0u;
             }
           }
           if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {

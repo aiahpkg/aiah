@@ -145,7 +145,7 @@ static float vocab_logits[QWEN_VOCAB] __attribute__((aligned(64)));
 enum {
   QWEN_SPEC_MAX_BATCH = 13,
   QWEN_SPEC_ROLLBACK_SLOTS = 12,
-  QWEN_RAM_CACHE_SLOTS = 3,
+  QWEN_RAM_CACHE_SLOTS = 8,
   QWEN_RAM_CACHE_MAX_TOKENS = 1024
 };
 static uint16_t *kv_keys[QWEN_FULL_LAYERS];
@@ -330,6 +330,7 @@ static void model_fault_weights(void) {
 
 static void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
                              unsigned ctx) {
+  quant_batch_u8_act = use_avx512_vnni ? 1 : 0;
   size_t need = qwen_total_cache_bytes(ctx);
   if (need > storage_capacity)
     fail();
@@ -1561,6 +1562,27 @@ static inline void apply_partial_rope_heads(float *vec, unsigned n_heads,
 // vCPU): uses head-major FP16 KV caches ([kvh][t][256], 512 B stride, zero
 // 2 KiB set aliasing), hoisted RoPE tables, zero-copy gate reads, 4-head fused
 // K & V streaming, and L1d-hot Q8_K quantization.
+__attribute__((noinline, target("avx512f,fma,f16c"))) static void
+fa_qk_scores16_avx512(const float *q0, const float *q1, const float *q2,
+                      const float *q3, const uint16_t *k_head, unsigned len,
+                      float scale, float scores[4][4][4112],
+                      float maxv[4][4]) {
+  for (unsigned t = 0; t < len; t++) {
+    if (t + 2u < len)
+      __builtin_prefetch(k_head + (size_t)(t + 2u) * QWEN_HEAD_DIM, 0, 1);
+    float ds[16];
+    dot16_f32_f16_avx512(q0, q1, q2, q3, k_head + (size_t)t * QWEN_HEAD_DIM, ds);
+    for (unsigned k = 0; k < 4u; k++) {
+      for (unsigned g = 0; g < 4u; g++) {
+        float s = ds[k * 4u + g] * scale;
+        scores[k][g][t] = s;
+        if (s > maxv[k][g])
+          maxv[k][g] = s;
+      }
+    }
+  }
+}
+
 __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
   unsigned fi = fa_cur_idx;
   unsigned start_pos = fa_cur_pos;
@@ -1615,19 +1637,8 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
         for (unsigned k = 0; k < 4u; k++)
           for (unsigned g = 0; g < 4u; g++)
             maxv[k][g] = -1e30f;
-        for (unsigned t = 0; t < len0; t++) {
-          float ds[16];
-          dot16_f32_f16_avx512(q4base[0], q4base[1], q4base[2], q4base[3],
-                               k_head + (size_t)t * QWEN_HEAD_DIM, ds);
-          for (unsigned k = 0; k < 4u; k++) {
-            for (unsigned g = 0; g < 4u; g++) {
-              float s = ds[k * 4u + g] * QWEN_ATTN_SCALE;
-              fa4_scores[tid][k][g][t] = s;
-              if (s > maxv[k][g])
-                maxv[k][g] = s;
-            }
-          }
-        }
+        fa_qk_scores16_avx512(q4base[0], q4base[1], q4base[2], q4base[3], k_head,
+                              len0, QWEN_ATTN_SCALE, fa4_scores[tid], maxv);
         for (unsigned k = 1u; k < 4u; k++) {
           unsigned lenk = start_pos + b + k + 1u;
           const float *qk = q4base[k];
@@ -2050,7 +2061,11 @@ __attribute__((noinline)) static void deltanet_1tok_fused_worker(unsigned tid) {
   float out0[QWEN_SSM_STATE] __attribute__((aligned(64)));
   float out1[QWEN_SSM_STATE] __attribute__((aligned(64)));
 
-  for (unsigned kh = tid; kh < QWEN_SSM_K_HEADS; kh += nw) {
+  unsigned kh_per = (QWEN_SSM_K_HEADS + nw - 1u) / nw;
+  unsigned kh_s = tid * kh_per;
+  unsigned kh_e = kh_s + kh_per;
+  if (kh_e > QWEN_SSM_K_HEADS) kh_e = QWEN_SSM_K_HEADS;
+  for (unsigned kh = kh_s; kh < kh_e; kh++) {
     unsigned h0 = kh;
     unsigned h1 = kh + QWEN_SSM_K_HEADS;
     conv1d_silu_128_local(cw, cs0, cs1, cs2, qkv_buf, kh * QWEN_SSM_STATE, qh);
@@ -2488,7 +2503,11 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
       (qwen_spec_record ? dn_spec_state : dn_state_live) + layer_off;
   unsigned nw = ap_workers + 1u;
 
-  for (unsigned kh = tid; kh < QWEN_SSM_K_HEADS; kh += nw) {
+  unsigned kh_per = (QWEN_SSM_K_HEADS + nw - 1u) / nw;
+  unsigned kh_s = tid * kh_per;
+  unsigned kh_e = kh_s + kh_per;
+  if (kh_e > QWEN_SSM_K_HEADS) kh_e = QWEN_SSM_K_HEADS;
+  for (unsigned kh = kh_s; kh < kh_e; kh++) {
     unsigned h0 = kh;
     unsigned h1 = kh + QWEN_SSM_K_HEADS;
     unsigned q_off = kh * QWEN_SSM_STATE;

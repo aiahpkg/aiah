@@ -103,6 +103,30 @@ static pthread_mutex_t g_idle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
 static int g_idle_active = 0;
 static int g_persistent = 0;
+static int g_high_ram_fd = -1;
+static uint8_t *g_cache_ptr = NULL;
+static uint64_t g_cache_ram_bytes = 0;
+
+static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
+  if (g_high_ram_fd < 0 || g_cache_ptr == NULL ||
+      offset > g_cache_ram_bytes || len > g_cache_ram_bytes - offset) {
+    return -1;
+  }
+  uint8_t *buf = g_cache_ptr + offset;
+  uint64_t done = 0;
+  while (done < len) {
+    ssize_t n = is_out
+        ? pwrite(g_high_ram_fd, buf + done, (size_t)(len - done), (off_t)(offset + done))
+        : pread(g_high_ram_fd, buf + done, (size_t)(len - done), (off_t)(offset + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) break;
+    done += (uint64_t)n;
+  }
+  return done == len ? 0 : -1;
+}
 
 static void request_stop(const VcpuCtx *self, int code) {
   int expected = 0;
@@ -367,11 +391,32 @@ static void *vcpu_loop(void *arg) {
             pthread_cond_wait(&g_idle_cond, &g_idle_lock);
           }
           pthread_mutex_unlock(&g_idle_lock);
+        } else if (op == 3u) {
+          sched_yield();
         } else {
           flush_stdout();
-          char line[64];
-          int cont = g_persistent && fgets(line, sizeof(line), stdin) != NULL &&
-                     strncmp(line, "go", 2) == 0;
+          char line[128];
+          int cont = 0;
+          while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
+            if (strncmp(line, "go", 2) == 0) {
+              cont = 1;
+              break;
+            }
+            uint64_t off = 0, len = 0;
+            if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+              if (sync_high_ram_range(0, off, len) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (sscanf(line, "sync-out %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+              if (sync_high_ram_range(1, off, len) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            break;
+          }
           pthread_mutex_lock(&g_idle_lock);
           g_idle_active = 0;
           pthread_cond_broadcast(&g_idle_cond);
@@ -628,8 +673,14 @@ int main(int argc, char **argv) {
       close(hfd);
       return 1;
     }
-    cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
-    close(hfd);
+    if (g_persistent) {
+      g_high_ram_fd = hfd;
+      cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    } else {
+      cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+      close(hfd);
+    }
   } else {
     cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
                                 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -641,6 +692,8 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
   (void)madvise(cache_ptr, (size_t)cache_ram_bytes, MADV_HUGEPAGE);
 #endif
+  g_cache_ptr = cache_ptr;
+  g_cache_ram_bytes = cache_ram_bytes;
   if (set_memory_region(vm_fd, 1, LOW_RAM_BYTES, cache_ram_bytes, cache_ptr, 0) < 0)
     return 1;
 

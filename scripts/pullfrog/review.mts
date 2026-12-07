@@ -30,7 +30,8 @@ import {
   MAX_MODEL_REQUEST_HUNKS,
   modelHunkPriority,
 } from './review/priority.mts'
-import { verifyCounterexample } from './review/verify.mts'
+// verifyCounterexample is lazy-imported at call site so lightweight consumers
+// (e.g. scripts/boot/metal/check/review.mts) do not pull in rolldown/parseAst.
 import {
   assertFindingsOnChangedLines,
   changedHeadLines,
@@ -629,6 +630,7 @@ export function assess(
       detail: 'candidate changed the supplied caller contract',
     }
   }
+  const { verifyCounterexample } = await import('./review/verify.mts')
   const observed = verifyCounterexample(unit.patch, unit.path, result.input)
   if (!observed) {
     return {

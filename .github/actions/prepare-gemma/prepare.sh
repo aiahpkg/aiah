@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 pin="$AIAH_ROOT/scripts/smolmaxxing/model.pin"
+if [[ -n ${GITHUB_PATH:-} && -n ${AIAH_NODE:-} ]]; then
+  echo "$(dirname "$AIAH_NODE")" >> "$GITHUB_PATH"
+fi
 { read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
 key="aiah-gguf-v1-$digest"
