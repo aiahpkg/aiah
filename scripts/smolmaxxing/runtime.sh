@@ -57,7 +57,7 @@ if [[ $1 == generate || $1 == check ]]; then
   for overlay in linux-cpu chunk-multiplier retain-file-cache; do
     git -C "$tree" apply --index "$root/patches/smolmaxxing/$overlay.patch"
   done
-  python3 "$root/scripts/smolmaxxing/extract-includes.py" "$tree" "$tmp/includes"
+  node "$root/scripts/smolmaxxing/extract-includes.mts" "$tree" "$tmp/includes"
   {
     printf 'Aiah runtime patch\nllama.cpp base: %s\nsmolmaxxing source: %s\n\n' "$base" "$pin"
     git -C "$root/$sub" show "$pin:LICENSE"

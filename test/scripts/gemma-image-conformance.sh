@@ -21,8 +21,8 @@ check_mode() {
   for ((attempt=0; attempt<90; attempt++)); do
     if curl -fsS --max-time 1 "$endpoint/health" >/dev/null 2>&1; then
       echo "Checking Qwen3.5 response with AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache"
-      python3 "$root/gemma-response.py" "$endpoint/v1"
-      python3 "$root/gemma-response.py" "$endpoint/v1"
+      node "$root/gemma-response.mts" "$endpoint/v1"
+      node "$root/gemma-response.mts" "$endpoint/v1"
       cleanup
       container=''
       return

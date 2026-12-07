@@ -72,7 +72,7 @@ jobs:
       - name: Compute runtime build key
         id: build
         env:
-          INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/smolmaxxing/runtime.pin', 'scripts/smolmaxxing/runtime.sh', 'scripts/smolmaxxing/extract-includes.py', 'scripts/prebake/smolmaxxing.sh') }}
+          INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/smolmaxxing/runtime.pin', 'scripts/smolmaxxing/runtime.sh', 'scripts/smolmaxxing/extract-includes.mts', 'scripts/prebake/smolmaxxing.sh') }}
         run: |
           # A runner without a versioned image gets a run-specific key.
           image=${ImageVersion:-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
@@ -127,7 +127,7 @@ jobs:
       - name: Verify package and identify the Gemma validation
         id: validation
         env:
-          INPUTS: ${{ hashFiles('scripts/smolmaxxing/model.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.py', 'scripts/smolmaxxing/download-model.mts') }}
+          INPUTS: ${{ hashFiles('scripts/smolmaxxing/model.pin', 'test/scripts/smolmaxxing-conformance.sh', 'test/scripts/gemma-response.mts', 'scripts/smolmaxxing/download-model.mts') }}
           BUILD_KEY: ${{ steps.build.outputs.key }}
         run: |
           (cd prebake && sha256sum -c SHA256SUMS)

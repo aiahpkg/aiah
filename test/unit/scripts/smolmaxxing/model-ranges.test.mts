@@ -650,7 +650,7 @@ esac
     await writeExecutable(binDir, 'curl', 'exit 0\n')
     await writeExecutable(
       binDir,
-      'python3',
+      'node',
       `printf 'request %s\\n' "$2" >> "$TEST_TRACE"\n`,
     )
     const model = join(root, 'verified.gguf')

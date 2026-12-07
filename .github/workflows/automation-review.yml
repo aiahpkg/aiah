@@ -105,7 +105,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           if [[ $KIND == prose ]]; then git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; fi
-          python3 scripts/automation/review.py discover "$KIND" "$RUNNER_TEMP/items.json" "$BASE" "$HEAD_SHA"
+          node scripts/automation/review.mts discover "$KIND" "$RUNNER_TEMP/items.json" "$BASE" "$HEAD_SHA"
       - id: prepare
         if: steps.discover.outputs.work == 'true'
         uses: ./.github/actions/prepare-gemma
@@ -119,7 +119,7 @@ jobs:
         env:
           ENDPOINT: ${{ steps.prepare.outputs.endpoint }}
         run: |
-          python3 scripts/automation/review.py review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
+          node scripts/automation/review.mts review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
       - name: Detect changes eligible for a dependency PR
         id: patch
         if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
