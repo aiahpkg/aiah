@@ -8,17 +8,17 @@ import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../../../../src/is-main-module.mts'
+import { resolveModelFamilyProfile } from '../serve/model-profile.mts'
+import type { ModelFamilyId } from '../serve/model-profile.mts'
 import {
   stageGuest,
   cacheMapBytes,
-  maxContext,
   modelBase,
   modelBytes,
   ramSize,
   samplerLogitsBase,
   samplerSyncBase,
   tokenBase,
-  vocab,
 } from '../stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('..', import.meta.url))
@@ -38,12 +38,7 @@ function findTool(candidates: readonly string[]): string {
   return candidates[candidates.length - 1]!
 }
 
-export type MetalModelFamily = 'qwen35' | 'gemma4'
-
-const MODEL_FAMILY_IDS: Record<MetalModelFamily, number> = {
-  qwen35: 1,
-  gemma4: 2,
-}
+export type MetalModelFamily = ModelFamilyId
 
 export async function buildGuest(
   dir: string,
@@ -51,10 +46,7 @@ export async function buildGuest(
     | MetalModelFamily
     | undefined) ?? 'qwen35',
 ) {
-  const familyId = MODEL_FAMILY_IDS[family]
-  if (familyId === undefined) {
-    throw new Error(`Unsupported AIAH_METAL_MODEL_FAMILY: ${String(family)}`)
-  }
+  const profile = resolveModelFamilyProfile(family)
   const compile = [
     '--target=x86_64-none-elf',
     '-O3',
@@ -69,21 +61,21 @@ export async function buildGuest(
     '-ffreestanding',
     '-ffunction-sections',
     '-fdata-sections',
-    '-DAIAH_MODEL_FAMILY=' + familyId,
+    '-DAIAH_MODEL_FAMILY=' + profile.kernelFamilyId,
     '-DMODEL_BASE=' + modelBase + 'ull',
     '-DMODEL_BYTES=' + modelBytes + 'ull',
-    '-DMODEL_CONTEXT=' + maxContext,
+    '-DMODEL_CONTEXT=' + profile.context,
     '-DRAM_BYTES=' + ramSize + 'ull',
     '-DCACHE_MAP_BYTES=' + cacheMapBytes + 'ull',
     '-DTOKEN_BASE=' + tokenBase + 'u',
     '-DSAMPLER_LOGITS_BASE=' + samplerLogitsBase + 'u',
     '-DSAMPLER_SYNC_BASE=' + samplerSyncBase + 'u',
-    '-DMODEL_VOCAB=' + vocab,
+    '-DMODEL_VOCAB=' + profile.vocabSize,
     '-fno-pic',
     '-fno-stack-protector',
   ]
   const objects: ReadonlyArray<readonly [string, string, readonly string[]]> =
-    family === 'qwen35'
+    profile.id === 'qwen35'
       ? [
           ['entry.S', 'entry.S.o', []],
           [

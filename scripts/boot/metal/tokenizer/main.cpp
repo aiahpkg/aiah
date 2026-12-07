@@ -162,9 +162,76 @@ void read_exact_at(int fd, void *data, size_t length, off_t offset) {
   }
 }
 
+llama_token find_exact_special_token(const llama_vocab *vocab,
+                                     const std::string &piece) {
+  const auto seq = tokenize(vocab, piece, false, true);
+  if (seq.size() != 1u) {
+    return LLAMA_TOKEN_NULL;
+  }
+  const llama_token tok = seq[0];
+  const char *text = llama_vocab_get_text(vocab, tok);
+  if (text == nullptr || piece != text) {
+    return LLAMA_TOKEN_NULL;
+  }
+  return tok;
+}
+
+common_json build_model_info(const llama_model *model,
+                             const llama_vocab *vocab) {
+  const int32_t vocab_size = llama_vocab_n_tokens(vocab);
+  common_json eog_ids = common_json::array();
+  for (int32_t id = 0; id < vocab_size; ++id) {
+    if (llama_vocab_is_eog(vocab, static_cast<llama_token>(id))) {
+      eog_ids.push_back(common_json(id));
+    }
+  }
+  const llama_token eos_id = llama_vocab_eos(vocab);
+  const llama_token eot_id = llama_vocab_eot(vocab);
+  llama_token endoftext_id = find_exact_special_token(vocab, "<|endoftext|>");
+  common_json endoftext_text = nullptr;
+  if (endoftext_id != LLAMA_TOKEN_NULL) {
+    endoftext_text = "<|endoftext|>";
+  } else if (eos_id != LLAMA_TOKEN_NULL) {
+    endoftext_id = eos_id;
+    const char *eos_text = llama_vocab_get_text(vocab, eos_id);
+    if (eos_text != nullptr && eos_text[0] != '\0') {
+      endoftext_text = std::string(eos_text);
+    }
+  }
+  const llama_token think_start_id = find_exact_special_token(vocab, "<think>");
+  const llama_token end_think_id = find_exact_special_token(vocab, "</think>");
+  common_json architecture = nullptr;
+  char arch_buf[256] = {};
+  const int32_t arch_len = llama_model_meta_val_str(
+      model, "general.architecture", arch_buf, sizeof(arch_buf));
+  if (arch_len > 0) {
+    architecture = std::string(arch_buf);
+  }
+  common_json info = common_json::object();
+  info["vocab_size"] = vocab_size;
+  info["eog_ids"] = std::move(eog_ids);
+  info["eos_id"] =
+      eos_id != LLAMA_TOKEN_NULL ? common_json(eos_id) : common_json(nullptr);
+  info["eot_id"] =
+      eot_id != LLAMA_TOKEN_NULL ? common_json(eot_id) : common_json(nullptr);
+  info["endoftext_id"] = endoftext_id != LLAMA_TOKEN_NULL
+                             ? common_json(endoftext_id)
+                             : common_json(nullptr);
+  info["endoftext_text"] = std::move(endoftext_text);
+  info["think_start_id"] = think_start_id != LLAMA_TOKEN_NULL
+                               ? common_json(think_start_id)
+                               : common_json(nullptr);
+  info["end_think_id"] = end_think_id != LLAMA_TOKEN_NULL
+                             ? common_json(end_think_id)
+                             : common_json(nullptr);
+  info["architecture"] = std::move(architecture);
+  return info;
+}
+
 common_json handle(const common_json &request, const llama_model *model,
                    const llama_vocab *vocab,
                    const common_chat_templates *templates,
+                   const common_json &model_info,
                    common_chat_parser_params &parser_state,
                    common_chat_prompt &prompt_state, std::string &grammar_state,
                    bool &grammar_lazy_state,
@@ -177,7 +244,12 @@ common_json handle(const common_json &request, const llama_model *model,
   }
   const std::string op = string_field(request, "op");
   if (op == "ready") {
-    return common_json::object({{"ready", true}});
+    common_json res = model_info;
+    res["ready"] = true;
+    return res;
+  }
+  if (op == "model-info") {
+    return model_info;
   }
   if (op == "tokenize") {
     const std::string content = string_field(request, "content");
@@ -1171,6 +1243,16 @@ int main(int argc, char **argv) {
     llama_backend_free();
     return 1;
   }
+  common_json model_info;
+  try {
+    model_info = build_model_info(model, vocab);
+  } catch (const std::exception &error) {
+    std::cerr << "failed to inspect GGUF metadata: " << error.what() << '\n';
+    templates.reset();
+    llama_model_free(model);
+    llama_backend_free();
+    return 1;
+  }
 
   std::string line;
   common_chat_parser_params parser_state;
@@ -1193,11 +1275,11 @@ int main(int argc, char **argv) {
     try {
       if (line == "S") {
         const auto res = handle(common_json::object({{"op", "sample"}}), model,
-                                vocab, templates.get(), parser_state,
-                                prompt_state, grammar_state, grammar_lazy_state,
-                                grammar_triggers_state, generation_prompt_state,
-                                grammar_prefill_state, has_parser_state,
-                                sampler_state);
+                                vocab, templates.get(), model_info,
+                                parser_state, prompt_state, grammar_state,
+                                grammar_lazy_state, grammar_triggers_state,
+                                generation_prompt_state, grammar_prefill_state,
+                                has_parser_state, sampler_state);
         std::cout << res.at("token").get<uint32_t>() << '\n';
         std::cout.flush();
         continue;
@@ -1205,9 +1287,10 @@ int main(int argc, char **argv) {
       if (line == "P") {
         const auto res = handle(
             common_json::object({{"op", "sample-spec"}}), model, vocab,
-            templates.get(), parser_state, prompt_state, grammar_state,
-            grammar_lazy_state, grammar_triggers_state, generation_prompt_state,
-            grammar_prefill_state, has_parser_state, sampler_state);
+            templates.get(), model_info, parser_state, prompt_state,
+            grammar_state, grammar_lazy_state, grammar_triggers_state,
+            generation_prompt_state, grammar_prefill_state, has_parser_state,
+            sampler_state);
         const auto &toks = res.at("tokens");
         for (size_t i = 0; i < toks.size(); ++i) {
           if (i > 0)
@@ -1219,11 +1302,11 @@ int main(int argc, char **argv) {
         continue;
       }
       const common_json request = common_json::parse(line);
-      std::cout << handle(request, model, vocab, templates.get(), parser_state,
-                          prompt_state, grammar_state, grammar_lazy_state,
-                          grammar_triggers_state, generation_prompt_state,
-                          grammar_prefill_state, has_parser_state,
-                          sampler_state)
+      std::cout << handle(request, model, vocab, templates.get(), model_info,
+                          parser_state, prompt_state, grammar_state,
+                          grammar_lazy_state, grammar_triggers_state,
+                          generation_prompt_state, grammar_prefill_state,
+                          has_parser_state, sampler_state)
                        .dump()
                 << '\n';
     } catch (const std::exception &error) {

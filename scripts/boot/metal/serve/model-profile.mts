@@ -1,0 +1,292 @@
+const LOW_RAM_BYTES = 64 * 1024 * 1024
+const LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
+const CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
+const PAGE_BYTES = 4096
+
+export type ModelFamilyId = 'qwen35' | 'gemma4'
+
+export interface MtpProfileConfig {
+  readonly hidden: number
+  readonly heads: number
+  readonly kvHeads: number
+  readonly headDim: number
+  readonly kvDim: number
+  readonly dynSlots: number
+  readonly embdRowBytes: number
+  readonly bitmapBytes: number
+  readonly ramCacheSlots: number
+  readonly ramCacheMaxTokens: number
+  readonly ramSlotKvStride: number
+  readonly ramSlotKvBytes: number
+  readonly ramSlotLastHBytes: number
+  readonly draftCacheBytes: number
+  readonly expectedBinBytes: number
+  readonly weightType: number
+  readonly q6kMask: number
+}
+
+export interface CacheLayoutProfile {
+  readonly fullLayers: number
+  readonly localLayers: number
+  readonly attnHeads: number
+  readonly kvHeads: number
+  readonly headDim: number
+  readonly kvDim: number
+  readonly localCheckpointBytes: number
+  readonly localStateCopies: number
+  readonly specScratchBytes: number
+  readonly ramCacheSlots: number
+  readonly ramCacheMaxTokens: number
+  readonly ramSlotKvStride: number
+  readonly ramSlotKvBytes: number
+  readonly ramSlotBytes: number
+  readonly ramSlotIds: readonly number[]
+  readonly headSliceCount: number
+  readonly headRowBytes: number
+}
+
+export interface ModelFamilyProfile {
+  readonly id: ModelFamilyId
+  readonly kernelFamilyId: number
+  readonly displayName: string
+  readonly architectures: readonly string[]
+  readonly context: number
+  readonly defaultContext: number
+  readonly vocabSize: number
+  readonly prefixCacheAbi: string
+  readonly prefixCheckpointTokens: number
+  readonly defaultStopTokenIds: ReadonlySet<number>
+  readonly defaultEndoftextTokenId: number
+  readonly defaultEndoftextText: string
+  readonly thinkStartTag: string | null
+  readonly thinkEndTag: string | null
+  readonly defaultEndThinkTokenId: number | null
+  readonly pinnedModelDigest: string | null
+  readonly cache: CacheLayoutProfile
+  readonly mtp: MtpProfileConfig | null
+}
+
+const QWEN35_VOCAB = 248_320
+const QWEN35_FULL_LAYERS = 8
+const QWEN35_LOCAL_LAYERS = 24
+const QWEN35_ATTN_HEADS = 16
+const QWEN35_KV_HEADS = 4
+const QWEN35_HEAD_DIM = 256
+const QWEN35_KV_DIM = QWEN35_KV_HEADS * QWEN35_HEAD_DIM
+const QWEN35_SSM_CONV_DIM = 8192
+const QWEN35_SPEC_ROLLBACK_SLOTS = 12
+const QWEN35_LOCAL_CHECKPOINT_BYTES =
+  (QWEN35_LOCAL_LAYERS * 32 * 128 * 128 +
+    QWEN35_LOCAL_LAYERS * 3 * QWEN35_SSM_CONV_DIM) *
+  4
+const QWEN35_SPEC_QKV_BYTES =
+  QWEN35_LOCAL_LAYERS * QWEN35_SPEC_ROLLBACK_SLOTS * QWEN35_SSM_CONV_DIM * 4
+const QWEN35_RAM_CACHE_SLOTS = 8
+const QWEN35_RAM_CACHE_MAX_TOKENS = 1024
+const QWEN35_RAM_SLOT_KV_STRIDE =
+  QWEN35_RAM_CACHE_MAX_TOKENS * QWEN35_KV_DIM * 2
+const QWEN35_RAM_SLOT_KV_BYTES =
+  QWEN35_FULL_LAYERS * 2 * QWEN35_RAM_SLOT_KV_STRIDE
+const QWEN35_RAM_SLOT_BYTES =
+  QWEN35_RAM_SLOT_KV_BYTES + QWEN35_LOCAL_CHECKPOINT_BYTES
+const QWEN35_MTP_HIDDEN = 2560
+const QWEN35_MTP_RAM_SLOT_KV_STRIDE =
+  QWEN35_RAM_CACHE_MAX_TOKENS * QWEN35_KV_DIM * 2
+
+export const QWEN35_PROFILE: ModelFamilyProfile = Object.freeze({
+  id: 'qwen35',
+  kernelFamilyId: 1,
+  displayName: 'Qwen3.5-4B',
+  architectures: Object.freeze(['qwen35', 'qwen3_5', 'qwen3.5']),
+  context: 32_768,
+  defaultContext: 4096,
+  vocabSize: QWEN35_VOCAB,
+  prefixCacheAbi: 'qwen35-4b-q6_k-prefix-v4',
+  prefixCheckpointTokens: 16,
+  defaultStopTokenIds: new Set([1, 50, 106, 248_044, 248_046]),
+  defaultEndoftextTokenId: 248_044,
+  defaultEndoftextText: '<|endoftext|>',
+  thinkStartTag: '<think>',
+  thinkEndTag: '</think>',
+  defaultEndThinkTokenId: 248_069,
+  pinnedModelDigest:
+    'fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66',
+  cache: Object.freeze({
+    fullLayers: QWEN35_FULL_LAYERS,
+    localLayers: QWEN35_LOCAL_LAYERS,
+    attnHeads: QWEN35_ATTN_HEADS,
+    kvHeads: QWEN35_KV_HEADS,
+    headDim: QWEN35_HEAD_DIM,
+    kvDim: QWEN35_KV_DIM,
+    localCheckpointBytes: QWEN35_LOCAL_CHECKPOINT_BYTES,
+    localStateCopies: 3,
+    specScratchBytes: QWEN35_SPEC_QKV_BYTES * 2,
+    ramCacheSlots: QWEN35_RAM_CACHE_SLOTS,
+    ramCacheMaxTokens: QWEN35_RAM_CACHE_MAX_TOKENS,
+    ramSlotKvStride: QWEN35_RAM_SLOT_KV_STRIDE,
+    ramSlotKvBytes: QWEN35_RAM_SLOT_KV_BYTES,
+    ramSlotBytes: QWEN35_RAM_SLOT_BYTES,
+    ramSlotIds: Object.freeze(
+      Array.from({ length: QWEN35_RAM_CACHE_SLOTS }, (_, index) => index + 1),
+    ),
+    headSliceCount: QWEN35_FULL_LAYERS * 2 * QWEN35_KV_HEADS,
+    headRowBytes: QWEN35_HEAD_DIM * 2,
+  }),
+  mtp: Object.freeze({
+    hidden: QWEN35_MTP_HIDDEN,
+    heads: QWEN35_ATTN_HEADS,
+    kvHeads: QWEN35_KV_HEADS,
+    headDim: QWEN35_HEAD_DIM,
+    kvDim: QWEN35_KV_DIM,
+    dynSlots: 1040,
+    embdRowBytes: Math.trunc(QWEN35_MTP_HIDDEN / 256) * 210,
+    bitmapBytes: Math.floor((QWEN35_VOCAB + 7) / 8),
+    ramCacheSlots: QWEN35_RAM_CACHE_SLOTS,
+    ramCacheMaxTokens: QWEN35_RAM_CACHE_MAX_TOKENS,
+    ramSlotKvStride: QWEN35_MTP_RAM_SLOT_KV_STRIDE,
+    ramSlotKvBytes: 2 * QWEN35_MTP_RAM_SLOT_KV_STRIDE,
+    ramSlotLastHBytes: QWEN35_MTP_HIDDEN * 2,
+    draftCacheBytes: 1024 * 1024 * 1024,
+    expectedBinBytes: 98_975_744,
+    weightType: 14, // GGML_TYPE_Q6_K
+    q6kMask: 0,
+  }),
+})
+
+const GEMMA4_FULL_LAYERS = 3
+const GEMMA4_LOCAL_LAYERS = 12
+const GEMMA4_ATTN_HEADS = 8
+const GEMMA4_KV_HEADS = 1
+const GEMMA4_HEAD_DIM = 512
+const GEMMA4_KV_DIM = GEMMA4_KV_HEADS * GEMMA4_HEAD_DIM
+const GEMMA4_LOCAL_WINDOW = 512
+const GEMMA4_LOCAL_DIM = 256
+const GEMMA4_LOCAL_CHECKPOINT_BYTES =
+  2 * GEMMA4_LOCAL_LAYERS * GEMMA4_LOCAL_WINDOW * GEMMA4_LOCAL_DIM * 4
+
+export const GEMMA4_PROFILE: ModelFamilyProfile = Object.freeze({
+  id: 'gemma4',
+  kernelFamilyId: 2,
+  displayName: 'Gemma 4 E2B',
+  architectures: Object.freeze(['gemma4', 'gemma4e']),
+  context: 32_768,
+  defaultContext: 4096,
+  vocabSize: 262_144,
+  prefixCacheAbi: 'gemma4-e2b-prefix-v1',
+  prefixCheckpointTokens: 16,
+  defaultStopTokenIds: new Set([1, 50, 106]),
+  defaultEndoftextTokenId: 1,
+  defaultEndoftextText: '<eos>',
+  thinkStartTag: null,
+  thinkEndTag: null,
+  defaultEndThinkTokenId: null,
+  pinnedModelDigest: null,
+  cache: Object.freeze({
+    fullLayers: GEMMA4_FULL_LAYERS,
+    localLayers: GEMMA4_LOCAL_LAYERS,
+    attnHeads: GEMMA4_ATTN_HEADS,
+    kvHeads: GEMMA4_KV_HEADS,
+    headDim: GEMMA4_HEAD_DIM,
+    kvDim: GEMMA4_KV_DIM,
+    localCheckpointBytes: GEMMA4_LOCAL_CHECKPOINT_BYTES,
+    localStateCopies: 2,
+    specScratchBytes: 0,
+    ramCacheSlots: 0,
+    ramCacheMaxTokens: 0,
+    ramSlotKvStride: 0,
+    ramSlotKvBytes: 0,
+    ramSlotBytes: 0,
+    ramSlotIds: Object.freeze([]),
+    headSliceCount: GEMMA4_FULL_LAYERS * 2 * GEMMA4_KV_HEADS,
+    headRowBytes: GEMMA4_HEAD_DIM * 2,
+  }),
+  mtp: null,
+})
+
+export const MODEL_FAMILY_PROFILES: Readonly<
+  Record<ModelFamilyId, ModelFamilyProfile>
+> = Object.freeze({
+  qwen35: QWEN35_PROFILE,
+  gemma4: GEMMA4_PROFILE,
+})
+
+export const DEFAULT_MODEL_FAMILY_PROFILE: ModelFamilyProfile = QWEN35_PROFILE
+
+export function tryResolveModelFamilyProfile(
+  familyOrArch?: string | null,
+): ModelFamilyProfile | null {
+  if (familyOrArch === undefined || familyOrArch === null) {
+    return null
+  }
+  const normalized = familyOrArch.trim().toLowerCase()
+  if (normalized.length === 0) {
+    return null
+  }
+  for (const profile of Object.values(MODEL_FAMILY_PROFILES)) {
+    if (
+      profile.id === normalized ||
+      profile.architectures.some(arch => arch.toLowerCase() === normalized)
+    ) {
+      return profile
+    }
+  }
+  return null
+}
+
+export function resolveModelFamilyProfile(
+  familyOrArch?: string | null,
+): ModelFamilyProfile {
+  if (
+    familyOrArch === undefined ||
+    familyOrArch === null ||
+    familyOrArch.trim().length === 0
+  ) {
+    return DEFAULT_MODEL_FAMILY_PROFILE
+  }
+  const resolved = tryResolveModelFamilyProfile(familyOrArch)
+  if (resolved !== null) {
+    return resolved
+  }
+  const supported = Object.keys(MODEL_FAMILY_PROFILES).join(', ')
+  throw new Error(
+    `Unsupported metal model family or architecture: "${familyOrArch}" (supported: ${supported})`,
+  )
+}
+
+export function profileTotalCacheBytes(
+  context: number,
+  profile: ModelFamilyProfile = DEFAULT_MODEL_FAMILY_PROFILE,
+): number {
+  const { cache } = profile
+  const kvBytes = cache.fullLayers * 2 * context * cache.kvDim * 2
+  return (
+    kvBytes +
+    cache.localCheckpointBytes * cache.localStateCopies +
+    cache.attnHeads * context * 4 +
+    cache.specScratchBytes
+  )
+}
+
+export function profileRamSlotStorageOffset(
+  context: number,
+  slotId: number,
+  profile: ModelFamilyProfile = DEFAULT_MODEL_FAMILY_PROFILE,
+): number | null {
+  const { cache } = profile
+  if (
+    cache.ramCacheSlots <= 0 ||
+    !Number.isInteger(slotId) ||
+    slotId < 1 ||
+    slotId > cache.ramCacheSlots
+  ) {
+    return null
+  }
+  const base = profileTotalCacheBytes(context, profile)
+  if (
+    base + cache.ramCacheSlots * cache.ramSlotBytes >
+    CACHE_ALIAS_BYTES - PAGE_BYTES
+  ) {
+    return null
+  }
+  return base + (slotId - 1) * cache.ramSlotBytes
+}

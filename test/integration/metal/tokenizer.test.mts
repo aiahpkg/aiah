@@ -24,7 +24,6 @@ import { createInterface } from 'node:readline'
 const helper = process.env['AIAH_METAL_TOKENIZER_BIN']
 const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
-const vocab = 248_320
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
 
@@ -61,6 +60,47 @@ function assertMatchesObject(
   }
 }
 
+function assertNullableInt(value: unknown, field: string) {
+  assert.ok(
+    value === null || (typeof value === 'number' && Number.isInteger(value)),
+    `Expected nullable integer at ${field}`,
+  )
+}
+
+function assertNullableString(value: unknown, field: string) {
+  assert.ok(
+    value === null || (typeof value === 'string' && value.length > 0),
+    `Expected nullable non-empty string at ${field}`,
+  )
+}
+
+function assertModelInfo(info: Record<string, unknown>): number {
+  const vocabSize = info['vocab_size']
+  assert.ok(
+    typeof vocabSize === 'number' &&
+      Number.isInteger(vocabSize) &&
+      vocabSize > 0,
+    'Expected positive integer vocab_size',
+  )
+  assert.ok(Array.isArray(info['eog_ids']) && info['eog_ids'].length > 0)
+  for (const id of info['eog_ids'] as unknown[]) {
+    assert.ok(
+      typeof id === 'number' &&
+        Number.isInteger(id) &&
+        id >= 0 &&
+        id < vocabSize,
+    )
+  }
+  assertNullableInt(info['eos_id'], 'eos_id')
+  assertNullableInt(info['eot_id'], 'eot_id')
+  assertNullableInt(info['endoftext_id'], 'endoftext_id')
+  assertNullableString(info['endoftext_text'], 'endoftext_text')
+  assertNullableInt(info['think_start_id'], 'think_start_id')
+  assertNullableInt(info['end_think_id'], 'end_think_id')
+  assertNullableString(info['architecture'], 'architecture')
+  return vocabSize
+}
+
 function defineSuite(
   suite: (name: string, fn: () => void) => void,
   beforeHook: (fn: () => Promise<void>) => void,
@@ -72,6 +112,8 @@ function defineSuite(
     let lines: ReturnType<typeof createInterface>
     let receive: (() => void) | undefined
     let response: string | undefined
+    let readyInfo: Record<string, unknown> = {}
+    let vocab = 0
 
     function request(
       value: Record<string, unknown>,
@@ -114,12 +156,23 @@ function defineSuite(
         receive?.()
         receive = undefined
       })
-      assert.deepEqual(await request({ op: 'ready' }), { ready: true })
+      const ready = await request({ op: 'ready' })
+      assert.equal(ready['ready'], true)
+      vocab = assertModelInfo(ready)
+      readyInfo = ready
     })
 
     afterHook(() => {
       lines?.close()
       child?.kill('SIGTERM')
+    })
+
+    testCase('reports dynamic model-info matching ready metadata', async () => {
+      const info = await request({ op: 'model-info' })
+      const { ready: readyFlag, ...expected } = readyInfo
+      assert.equal(readyFlag, true)
+      assert.deepEqual(info, expected)
+      assert.equal(Object.hasOwn(info, 'ready'), false)
     })
 
     testCase(
@@ -194,7 +247,10 @@ function defineSuite(
           top_k: 1,
           seed: 7,
         })
-        assert.equal(typeof (await request({ op: 'sample' }))['token'], 'number')
+        assert.equal(
+          typeof (await request({ op: 'sample' }))['token'],
+          'number',
+        )
 
         const tokens = await request({
           op: 'tokenize',
@@ -307,7 +363,7 @@ function defineSuite(
           // draft=[42, 43, 99] -> accepts [42, 43, 44] (3 tokens, stops at mismatch).
           const specMeta = Buffer.alloc(20)
           specMeta.writeUInt32LE(42, 0) // guest_argmax (+4)
-          specMeta.writeUInt32LE(0x4152474d, 4) // guest_argmax_magic (+8)
+          specMeta.writeUInt32LE(0x41_52_47_4d, 4) // guest_argmax_magic (+8)
           specMeta.writeUInt32LE(1, 8) // spec_cap (+12)
           specMeta.writeUInt32LE(4, 12) // spec_count (+16)
           specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)

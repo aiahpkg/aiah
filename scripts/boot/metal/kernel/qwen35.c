@@ -26,8 +26,8 @@ enum {
   QWEN_SSM_KEY_DIM = QWEN_SSM_K_HEADS * QWEN_SSM_STATE, // 2048
   QWEN_SSM_VAL_DIM = QWEN_SSM_V_HEADS * QWEN_SSM_STATE, // 4096
   QWEN_SSM_CONV_DIM = QWEN_SSM_KEY_DIM * 2 + QWEN_SSM_VAL_DIM, // 8192
-  QWEN_EOS_ENDOFTEXT = 248044,
-  QWEN_EOS_IM_END = 248046,
+  QWEN_EOS_ENDOFTEXT = AIAH_EOS_ID_0,
+  QWEN_EOS_IM_END = AIAH_EOS_ID_1,
 };
 
 #define QWEN_RMS_EPS 1e-6f
@@ -249,7 +249,7 @@ static inline int qwen_is_full_layer(unsigned l) {
 }
 
 static inline int model_end_of_generation(unsigned id) {
-  return id == QWEN_EOS_ENDOFTEXT || id == QWEN_EOS_IM_END;
+  return aiah_is_eos_id(id);
 }
 
 static inline unsigned model_vocab_size(void) { return QWEN_VOCAB; }

@@ -12,9 +12,45 @@ import {
 import { isIPv4, isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 
-export const CONTEXT = 32_768
-export const DEFAULT_CONTEXT = 4096
-export const VOCAB = 248_320
+import {
+  DEFAULT_MODEL_FAMILY_PROFILE,
+  GEMMA4_PROFILE,
+  MODEL_FAMILY_PROFILES,
+  profileRamSlotStorageOffset,
+  profileTotalCacheBytes,
+  QWEN35_PROFILE,
+  resolveModelFamilyProfile,
+  tryResolveModelFamilyProfile,
+} from './model-profile.mts'
+import type {
+  CacheLayoutProfile,
+  ModelFamilyId,
+  ModelFamilyProfile,
+  MtpProfileConfig,
+} from './model-profile.mts'
+
+export {
+  DEFAULT_MODEL_FAMILY_PROFILE,
+  GEMMA4_PROFILE,
+  MODEL_FAMILY_PROFILES,
+  profileRamSlotStorageOffset,
+  profileTotalCacheBytes,
+  QWEN35_PROFILE,
+  resolveModelFamilyProfile,
+  tryResolveModelFamilyProfile,
+}
+export type {
+  CacheLayoutProfile,
+  ModelFamilyId,
+  ModelFamilyProfile,
+  MtpProfileConfig,
+}
+
+const QWEN35_MTP = QWEN35_PROFILE.mtp!
+
+export const CONTEXT = QWEN35_PROFILE.context
+export const DEFAULT_CONTEXT = QWEN35_PROFILE.defaultContext
+export const VOCAB = QWEN35_PROFILE.vocabSize
 export const SAMPLER_BYTES = 64 * 1024 * 1024
 export const SAMPLER_SYNC_BYTES = 57 * 1024 * 1024
 export const PERSISTENT_REQ_BYTES = SAMPLER_SYNC_BYTES + 64
@@ -32,38 +68,32 @@ export const GUEST_RAM_BYTES = 5416 * 1024 * 1024
 export const MODEL_MAPPING_ALIGNMENT = 8 * 1024 * 1024
 export const PAGE_BYTES = 4096
 export const CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
-export const LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
-export const QWEN_FULL_LAYERS = 8
-export const QWEN_LIN_LAYERS = 24
-export const QWEN_HEADS = 16
-export const QWEN_KV_HEADS = 4
-export const QWEN_HEAD_DIM = 256
-export const QWEN_KV_DIM = QWEN_KV_HEADS * QWEN_HEAD_DIM
+export const LOCAL_CHECKPOINT_BYTES = QWEN35_PROFILE.cache.localCheckpointBytes
+export const QWEN_FULL_LAYERS = QWEN35_PROFILE.cache.fullLayers
+export const QWEN_LIN_LAYERS = QWEN35_PROFILE.cache.localLayers
+export const QWEN_HEADS = QWEN35_PROFILE.cache.attnHeads
+export const QWEN_KV_HEADS = QWEN35_PROFILE.cache.kvHeads
+export const QWEN_HEAD_DIM = QWEN35_PROFILE.cache.headDim
+export const QWEN_KV_DIM = QWEN35_PROFILE.cache.kvDim
 export const QWEN_SSM_CONV_DIM = 8192
 export const QWEN_SPEC_ROLLBACK_SLOTS = 12
 export const QWEN_SPEC_QKV_BYTES =
   QWEN_LIN_LAYERS * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM * 4
-export const QWEN_RAM_CACHE_SLOTS = 8
-export const QWEN_RAM_CACHE_MAX_TOKENS = 1024
-export const QWEN_RAM_SLOT_KV_STRIDE =
-  QWEN_RAM_CACHE_MAX_TOKENS * QWEN_KV_DIM * 2
-export const QWEN_RAM_SLOT_KV_BYTES =
-  QWEN_FULL_LAYERS * 2 * QWEN_RAM_SLOT_KV_STRIDE
-export const QWEN_RAM_SLOT_BYTES =
-  QWEN_RAM_SLOT_KV_BYTES + LOCAL_CHECKPOINT_BYTES
+export const QWEN_RAM_CACHE_SLOTS = QWEN35_PROFILE.cache.ramCacheSlots
+export const QWEN_RAM_CACHE_MAX_TOKENS = QWEN35_PROFILE.cache.ramCacheMaxTokens
+export const QWEN_RAM_SLOT_KV_STRIDE = QWEN35_PROFILE.cache.ramSlotKvStride
+export const QWEN_RAM_SLOT_KV_BYTES = QWEN35_PROFILE.cache.ramSlotKvBytes
+export const QWEN_RAM_SLOT_BYTES = QWEN35_PROFILE.cache.ramSlotBytes
 export const PERSISTENT_RAM_SLOT_LIMIT = 1
 export const PREFIX_CACHE_ABI = 'qwen35-4b-q6_k-prefix-v4'
-export const PREFIX_CHECKPOINT_TOKENS = 16
-export const RAM_PREFIX_SLOT_IDS: readonly number[] = Array.from(
-  { length: QWEN_RAM_CACHE_SLOTS },
-  (_, index) => index + 1,
-)
-export const ENDOFTEXT_TOKEN_ID = 248_044
+export const PREFIX_CHECKPOINT_TOKENS = QWEN35_PROFILE.prefixCheckpointTokens
+export const RAM_PREFIX_SLOT_IDS: readonly number[] =
+  QWEN35_PROFILE.cache.ramSlotIds
+export const ENDOFTEXT_TOKEN_ID = QWEN35_PROFILE.defaultEndoftextTokenId
 export const MODEL_ID = 'llama-server'
 
-export const STOP_TOKEN_IDS: ReadonlySet<number> = new Set([
-  1, 50, 106, 248_044, 248_046,
-])
+export const STOP_TOKEN_IDS: ReadonlySet<number> =
+  QWEN35_PROFILE.defaultStopTokenIds
 
 export const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
   'model',
@@ -96,20 +126,20 @@ export const ALLOWED_REQUEST_KEYS: ReadonlySet<string> = new Set([
 export const MTP_PERSIST_MAGIC = 0x50_50_54_4d // "MTPP"
 export const MTP_PERSIST_VERSION = 1
 export const MTP_PERSIST_HEADER_BYTES = 128
-export const MTP_HIDDEN = 2560
-export const MTP_HEADS = QWEN_HEADS
-export const MTP_KV_HEADS = QWEN_KV_HEADS
-export const MTP_HEAD_DIM = QWEN_HEAD_DIM
-export const MTP_KV_DIM = QWEN_KV_DIM
-export const MTP_DYN_SLOTS = 1040
-export const MTP_EMBD_ROW_BYTES = Math.trunc(MTP_HIDDEN / 256) * 210
-export const MTP_BITMAP_BYTES = Math.floor((VOCAB + 7) / 8)
-export const MTP_RAM_CACHE_SLOTS = QWEN_RAM_CACHE_SLOTS
-export const MTP_RAM_CACHE_MAX_TOKENS = QWEN_RAM_CACHE_MAX_TOKENS
-export const MTP_RAM_SLOT_KV_STRIDE = MTP_RAM_CACHE_MAX_TOKENS * MTP_KV_DIM * 2
-export const MTP_RAM_SLOT_KV_BYTES = 2 * MTP_RAM_SLOT_KV_STRIDE
-export const MTP_RAM_SLOT_LAST_H_BYTES = MTP_HIDDEN * 2
-export const MTP_DRAFT_CACHE_BYTES = 1024 * 1024 * 1024
+export const MTP_HIDDEN = QWEN35_MTP.hidden
+export const MTP_HEADS = QWEN35_MTP.heads
+export const MTP_KV_HEADS = QWEN35_MTP.kvHeads
+export const MTP_HEAD_DIM = QWEN35_MTP.headDim
+export const MTP_KV_DIM = QWEN35_MTP.kvDim
+export const MTP_DYN_SLOTS = QWEN35_MTP.dynSlots
+export const MTP_EMBD_ROW_BYTES = QWEN35_MTP.embdRowBytes
+export const MTP_BITMAP_BYTES = QWEN35_MTP.bitmapBytes
+export const MTP_RAM_CACHE_SLOTS = QWEN35_MTP.ramCacheSlots
+export const MTP_RAM_CACHE_MAX_TOKENS = QWEN35_MTP.ramCacheMaxTokens
+export const MTP_RAM_SLOT_KV_STRIDE = QWEN35_MTP.ramSlotKvStride
+export const MTP_RAM_SLOT_KV_BYTES = QWEN35_MTP.ramSlotKvBytes
+export const MTP_RAM_SLOT_LAST_H_BYTES = QWEN35_MTP.ramSlotLastHBytes
+export const MTP_DRAFT_CACHE_BYTES = QWEN35_MTP.draftCacheBytes
 
 export interface MtpCacheLayout {
   meta: number
@@ -128,13 +158,17 @@ export function align64(value: number): number {
   return Math.ceil(value / 64) * 64
 }
 
-export function mtpCacheLayout(context: number): MtpCacheLayout | null {
-  if (!Number.isInteger(context) || context < 1) {
+export function mtpCacheLayout(
+  context: number,
+  profile: ModelFamilyProfile = QWEN35_PROFILE,
+): MtpCacheLayout | null {
+  const mtp = profile.mtp
+  if (mtp === null || !Number.isInteger(context) || context < 1) {
     return null
   }
-  const targetHBytes = context * MTP_HIDDEN * 2
-  const kvBytes = MTP_KV_HEADS * context * MTP_HEAD_DIM * 2
-  const scoresBytes = MTP_HEADS * context * 4
+  const targetHBytes = context * mtp.hidden * 2
+  const kvBytes = mtp.kvHeads * context * mtp.headDim * 2
+  const scoresBytes = mtp.heads * context * 4
   let ptr = 0
   const metaOff = ptr
   ptr = align64(ptr + MTP_PERSIST_HEADER_BYTES)
@@ -147,23 +181,23 @@ export function mtpCacheLayout(context: number): MtpCacheLayout | null {
   const attnScoresOff = ptr
   ptr = align64(ptr + scoresBytes)
   const dynRowsOff = ptr
-  ptr = align64(ptr + MTP_DYN_SLOTS * MTP_EMBD_ROW_BYTES)
+  ptr = align64(ptr + mtp.dynSlots * mtp.embdRowBytes)
   const dynIdsOff = ptr
-  ptr = align64(ptr + MTP_DYN_SLOTS * 4)
+  ptr = align64(ptr + mtp.dynSlots * 4)
   const dynBitmapOff = ptr
-  ptr = align64(ptr + MTP_BITMAP_BYTES)
-  if (ptr > MTP_DRAFT_CACHE_BYTES) {
+  ptr = align64(ptr + mtp.bitmapBytes)
+  if (ptr > mtp.draftCacheBytes) {
     return null
   }
   const slotStride =
-    align64(MTP_RAM_SLOT_KV_BYTES) + align64(MTP_RAM_SLOT_LAST_H_BYTES)
+    align64(mtp.ramSlotKvBytes) + align64(mtp.ramSlotLastHBytes)
   const ramSlots: Array<readonly [number, number]> = []
-  if (ptr + MTP_RAM_CACHE_SLOTS * slotStride <= MTP_DRAFT_CACHE_BYTES) {
-    for (let i = 0; i < MTP_RAM_CACHE_SLOTS; i++) {
+  if (ptr + mtp.ramCacheSlots * slotStride <= mtp.draftCacheBytes) {
+    for (let i = 0; i < mtp.ramCacheSlots; i++) {
       const kvOff = ptr
-      ptr = align64(ptr + MTP_RAM_SLOT_KV_BYTES)
+      ptr = align64(ptr + mtp.ramSlotKvBytes)
       const lastHOff = ptr
-      ptr = align64(ptr + MTP_RAM_SLOT_LAST_H_BYTES)
+      ptr = align64(ptr + mtp.ramSlotLastHBytes)
       ramSlots.push([kvOff, lastHOff])
     }
   }
@@ -184,29 +218,36 @@ export function mtpCacheLayout(context: number): MtpCacheLayout | null {
 export function mtpSlot0Slices(
   context: number,
   checkpoint: number,
+  profile: ModelFamilyProfile = QWEN35_PROFILE,
 ): Array<readonly [number, number]> | null {
-  if (!Number.isInteger(checkpoint) || checkpoint < 1 || checkpoint > context) {
+  const mtp = profile.mtp
+  if (
+    mtp === null ||
+    !Number.isInteger(checkpoint) ||
+    checkpoint < 1 ||
+    checkpoint > context
+  ) {
     return null
   }
-  const layout = mtpCacheLayout(context)
+  const layout = mtpCacheLayout(context, profile)
   if (layout === null) {
     return null
   }
   // Bytes [0..15]: magic, version, slot0.tokens, slot0.kv_start (never clobbers ram_slots[0..7]).
   const slices: Array<readonly [number, number]> = [[0, 16]]
   if (checkpoint > 1) {
-    const kvLen = (checkpoint - 1) * MTP_HEAD_DIM * 2
-    const liveHeadStride = context * MTP_HEAD_DIM * 2
-    for (let kvh = 0; kvh < MTP_KV_HEADS; kvh++) {
+    const kvLen = (checkpoint - 1) * mtp.headDim * 2
+    const liveHeadStride = context * mtp.headDim * 2
+    for (let kvh = 0; kvh < mtp.kvHeads; kvh++) {
       slices.push([layout.kv_k + kvh * liveHeadStride, kvLen])
     }
-    for (let kvh = 0; kvh < MTP_KV_HEADS; kvh++) {
+    for (let kvh = 0; kvh < mtp.kvHeads; kvh++) {
       slices.push([layout.kv_v + kvh * liveHeadStride, kvLen])
     }
   }
   slices.push([
-    layout.target_h + (checkpoint - 1) * MTP_RAM_SLOT_LAST_H_BYTES,
-    MTP_RAM_SLOT_LAST_H_BYTES,
+    layout.target_h + (checkpoint - 1) * mtp.ramSlotLastHBytes,
+    mtp.ramSlotLastHBytes,
   ])
   return slices
 }
@@ -215,14 +256,15 @@ function isValidMtpRamSlotArgs(
   context: number,
   slotId: number,
   checkpoint: number,
+  mtp: MtpProfileConfig,
 ): boolean {
   const validSlot =
-    Number.isInteger(slotId) && slotId >= 1 && slotId <= MTP_RAM_CACHE_SLOTS
+    Number.isInteger(slotId) && slotId >= 1 && slotId <= mtp.ramCacheSlots
   const validCheckpoint =
     Number.isInteger(checkpoint) &&
     checkpoint >= 1 &&
     checkpoint <= context &&
-    checkpoint <= MTP_RAM_CACHE_MAX_TOKENS
+    checkpoint <= mtp.ramCacheMaxTokens
   return validSlot && validCheckpoint
 }
 
@@ -230,11 +272,16 @@ export function mtpRamSlotSlices(
   context: number,
   slotId: number,
   checkpoint: number,
+  profile: ModelFamilyProfile = QWEN35_PROFILE,
 ): Array<readonly [number, number]> | null {
-  if (!isValidMtpRamSlotArgs(context, slotId, checkpoint)) {
+  const mtp = profile.mtp
+  if (
+    mtp === null ||
+    !isValidMtpRamSlotArgs(context, slotId, checkpoint, mtp)
+  ) {
     return null
   }
-  const layout = mtpCacheLayout(context)
+  const layout = mtpCacheLayout(context, profile)
   const slot = layout?.ram_slots[slotId - 1]
   if (slot === undefined) {
     return null
@@ -246,16 +293,16 @@ export function mtpRamSlotSlices(
   ]
   const [kvOff, lastHOff] = slot
   if (checkpoint > 1) {
-    const kvLen = (checkpoint - 1) * MTP_HEAD_DIM * 2
-    const ramHeadStride = MTP_RAM_CACHE_MAX_TOKENS * MTP_HEAD_DIM * 2
-    for (let kvh = 0; kvh < MTP_KV_HEADS; kvh++) {
+    const kvLen = (checkpoint - 1) * mtp.headDim * 2
+    const ramHeadStride = mtp.ramCacheMaxTokens * mtp.headDim * 2
+    for (let kvh = 0; kvh < mtp.kvHeads; kvh++) {
       slices.push([kvOff + kvh * ramHeadStride, kvLen])
     }
-    for (let kvh = 0; kvh < MTP_KV_HEADS; kvh++) {
-      slices.push([kvOff + MTP_RAM_SLOT_KV_STRIDE + kvh * ramHeadStride, kvLen])
+    for (let kvh = 0; kvh < mtp.kvHeads; kvh++) {
+      slices.push([kvOff + mtp.ramSlotKvStride + kvh * ramHeadStride, kvLen])
     }
   }
-  slices.push([lastHOff, MTP_RAM_SLOT_LAST_H_BYTES])
+  slices.push([lastHOff, mtp.ramSlotLastHBytes])
   return slices
 }
 
@@ -314,34 +361,14 @@ export function validateMtpBinFile(
 }
 
 export function qwenTotalCacheBytes(context: number): number {
-  const kvBytes = QWEN_FULL_LAYERS * 2 * context * QWEN_KV_DIM * 2
-  return (
-    kvBytes +
-    LOCAL_CHECKPOINT_BYTES * 3 +
-    QWEN_HEADS * context * 4 +
-    QWEN_SPEC_QKV_BYTES * 2
-  )
+  return profileTotalCacheBytes(context, QWEN35_PROFILE)
 }
 
 export function qwenRamSlotStorageOffset(
   context: number,
   slotId: number,
 ): number | null {
-  if (
-    !Number.isInteger(slotId) ||
-    slotId < 1 ||
-    slotId > QWEN_RAM_CACHE_SLOTS
-  ) {
-    return null
-  }
-  const base = qwenTotalCacheBytes(context)
-  if (
-    base + QWEN_RAM_CACHE_SLOTS * QWEN_RAM_SLOT_BYTES >
-    CACHE_ALIAS_BYTES - PAGE_BYTES
-  ) {
-    return null
-  }
-  return base + (slotId - 1) * QWEN_RAM_SLOT_BYTES
+  return profileRamSlotStorageOffset(context, slotId, QWEN35_PROFILE)
 }
 
 export function checkpointMarkerOffset(_modelSize: number): number {

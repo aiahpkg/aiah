@@ -1059,6 +1059,7 @@ function extractSchemaBranches(
 
 function emitBranchHintFragments(
   branch: Record<string, unknown>,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
   count: () => number,
 ): void {
@@ -1066,11 +1067,11 @@ function emitBranchHintFragments(
   for (let idx = 0; idx < variants.length; idx++) {
     const sample = variants[idx]
     const compact = JSON.stringify(sample)
-    addFrag(`</think>\n\n${compact}`)
+    addFrag(`${thinkPrefix}${compact}`)
     if (idx < 2) {
       const spaced = stringifySpacedJson(sample)
       if (spaced !== compact) {
-        addFrag(`</think>\n\n${spaced}`)
+        addFrag(`${thinkPrefix}${spaced}`)
       }
     }
     if (count() >= 8) {
@@ -1081,6 +1082,7 @@ function emitBranchHintFragments(
 
 function collectSchemaHintFragments(
   fmt: unknown,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
   count: () => number,
 ): void {
@@ -1096,7 +1098,7 @@ function collectSchemaHintFragments(
     return
   }
   for (const branch of extractSchemaBranches(schema)) {
-    emitBranchHintFragments(branch, addFrag, count)
+    emitBranchHintFragments(branch, thinkPrefix, addFrag, count)
     if (count() >= 8) {
       return
     }
@@ -1105,6 +1107,7 @@ function collectSchemaHintFragments(
 
 function collectSingleToolHintFragments(
   tool: NormalizedTool,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
 ): void {
   const fn = tool.function
@@ -1118,7 +1121,7 @@ function collectSingleToolHintFragments(
   const paramItems = Object.entries(props).slice(0, 8)
   if (paramItems.length === 0) {
     addFrag(
-      `</think>\n\n<tool_call>\n<function=${name}>\n</function>\n</tool_call>`,
+      `${thinkPrefix}<tool_call>\n<function=${name}>\n</function>\n</tool_call>`,
     )
     return
   }
@@ -1126,7 +1129,7 @@ function collectSingleToolHintFragments(
     .map(([param]) => `<parameter=${param}>\n</parameter>\n`)
     .join('')
   addFrag(
-    `</think>\n\n<tool_call>\n<function=${name}>\n${body}</function>\n</tool_call>`,
+    `${thinkPrefix}<tool_call>\n<function=${name}>\n${body}</function>\n</tool_call>`,
   )
   const enumParts: string[] = []
   for (const [param, pschema] of paramItems) {
@@ -1148,6 +1151,7 @@ function collectSingleToolHintFragments(
 function collectToolHintFragments(
   tools: readonly NormalizedTool[] | null | undefined,
   choice: string | null | undefined,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
 ): void {
   if (!Array.isArray(tools) || tools.length === 0 || choice === 'none') {
@@ -1158,7 +1162,7 @@ function collectToolHintFragments(
       ? tools.filter(tool => tool.function.name === choice)
       : tools.slice(0, 6)
   for (const tool of selected) {
-    collectSingleToolHintFragments(tool, addFrag)
+    collectSingleToolHintFragments(tool, thinkPrefix, addFrag)
   }
 }
 
@@ -1179,6 +1183,7 @@ function extractProtocolNames(
 
 function extractToolResultHints(
   rawContent: string,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
 ): void {
   const stripped = rawContent.trim()
@@ -1193,19 +1198,20 @@ function extractToolResultHints(
       if (typeof val === 'string' || typeof val === 'number') {
         const textVal = String(val).trim()
         if (textVal.length >= 2 && textVal.length <= 64) {
-          addFrag(`</think>\n\n${textVal}`)
+          addFrag(`${thinkPrefix}${textVal}`)
         }
       }
     }
     return
   }
   if (stripped.length >= 2 && stripped.length <= 64) {
-    addFrag(`</think>\n\n${stripped}`)
+    addFrag(`${thinkPrefix}${stripped}`)
   }
 }
 
 function collectProtocolAndToolHints(
   messages: readonly unknown[],
+  thinkPrefix: string,
   addFrag: (text: string) => void,
 ): string[] {
   const protocolNames: string[] = []
@@ -1224,7 +1230,7 @@ function collectProtocolAndToolHints(
     ) {
       extractProtocolNames(rawContent, protocolNames)
     } else if (role === 'tool' && rawContent.length <= 512) {
-      extractToolResultHints(rawContent, addFrag)
+      extractToolResultHints(rawContent, thinkPrefix, addFrag)
     }
   }
   return protocolNames
@@ -1232,6 +1238,7 @@ function collectProtocolAndToolHints(
 
 function collectSingleWordHint(
   messages: readonly unknown[],
+  thinkPrefix: string,
   addFrag: (text: string) => void,
 ): void {
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -1243,7 +1250,7 @@ function collectSingleWordHint(
     ) {
       const match = SINGLE_WORD_DIRECTIVE_RE.exec(msg['content'])
       if (match !== null && match[1] !== undefined) {
-        addFrag(`</think>\n\n${match[1]}`)
+        addFrag(`${thinkPrefix}${match[1]}`)
       }
       break
     }
@@ -1252,23 +1259,28 @@ function collectSingleWordHint(
 
 function collectMessageHintFragments(
   messages: unknown,
+  thinkPrefix: string,
   addFrag: (text: string) => void,
   count: () => number,
 ): void {
   if (!Array.isArray(messages) || count() > 0) {
     return
   }
-  const protocolNames = collectProtocolAndToolHints(messages, addFrag)
+  const protocolNames = collectProtocolAndToolHints(
+    messages,
+    thinkPrefix,
+    addFrag,
+  )
   for (const toolName of protocolNames) {
     addFrag(
-      `</think>\n\n{"tool_calls":[{"name":"${toolName}","arguments":{}}]}`,
+      `${thinkPrefix}{"tool_calls":[{"name":"${toolName}","arguments":{}}]}`,
     )
     addFrag(
-      `</think>\n\n<tool_call>\n<function=${toolName}>\n</function>\n</tool_call>`,
+      `${thinkPrefix}<tool_call>\n<function=${toolName}>\n</function>\n</tool_call>`,
     )
   }
   if (count() === 0) {
-    collectSingleWordHint(messages, addFrag)
+    collectSingleWordHint(messages, thinkPrefix, addFrag)
   }
 }
 
@@ -1277,7 +1289,10 @@ export function buildDraftHintFragments(
   tools: readonly NormalizedTool[] | null | undefined,
   choice: string | null | undefined,
   messages?: unknown,
+  thinkEndTag: string | null = '</think>',
 ): string[] {
+  const thinkPrefix =
+    thinkEndTag !== null && thinkEndTag.length > 0 ? `${thinkEndTag}\n\n` : ''
   const fragments: string[] = []
   const seen = new Set<string>()
   const addFrag = (text: string): void => {
@@ -1287,9 +1302,9 @@ export function buildDraftHintFragments(
     }
   }
   const count = (): number => fragments.length
-  collectSchemaHintFragments(fmt, addFrag, count)
-  collectToolHintFragments(tools, choice, addFrag)
-  collectMessageHintFragments(messages, addFrag, count)
+  collectSchemaHintFragments(fmt, thinkPrefix, addFrag, count)
+  collectToolHintFragments(tools, choice, thinkPrefix, addFrag)
+  collectMessageHintFragments(messages, thinkPrefix, addFrag, count)
   return fragments
 }
 
@@ -1363,6 +1378,7 @@ function readFiniteParam(
 function readTopKParam(
   body: Record<string, unknown>,
   temperature: number,
+  vocabSize: number,
 ): number {
   const rawTopK = body['top_k']
   const topK =
@@ -1374,9 +1390,9 @@ function readTopKParam(
   if (
     !Number.isInteger(topK) ||
     (topK as number) < 1 ||
-    (topK as number) > VOCAB
+    (topK as number) > vocabSize
   ) {
-    throw new AdapterError(`top_k must be an integer from 1 to ${VOCAB}`)
+    throw new AdapterError(`top_k must be an integer from 1 to ${vocabSize}`)
   }
   return topK as number
 }
@@ -1396,7 +1412,10 @@ function readSeedParam(body: Record<string, unknown>): number | null {
   return seed as number
 }
 
-function validateSamplerParams(body: Record<string, unknown>): SamplerParams {
+function validateSamplerParams(
+  body: Record<string, unknown>,
+  vocabSize: number,
+): SamplerParams {
   const temperature = readFiniteParam(
     body,
     'temperature',
@@ -1414,7 +1433,7 @@ function validateSamplerParams(body: Record<string, unknown>): SamplerParams {
     'top_p must be greater than 0 and at most 1',
     true,
   )
-  const topK = readTopKParam(body, temperature)
+  const topK = readTopKParam(body, temperature, vocabSize)
   const presencePenalty = readFiniteParam(
     body,
     'presence_penalty',
@@ -1509,12 +1528,15 @@ function validateRequestResponseFormat(
   return rawFormat as ResponseFormat
 }
 
-export function validateCompletionBody(body: unknown): ValidatedCompletionBody {
+export function validateCompletionBody(
+  body: unknown,
+  vocabSize: number = VOCAB,
+): ValidatedCompletionBody {
   if (!isRecord(body)) {
     throw new AdapterError('Request body must be a JSON object')
   }
   const { model, stream, cachePrompt } = validateBasicCompletionFields(body)
-  const params = validateSamplerParams(body)
+  const params = validateSamplerParams(body, vocabSize)
   const stopSequences = validateStopSequences(body['stop'])
   const includeUsage = validateStreamOptions(body['stream_options'])
   const tools = normalizeTools(body['tools'])
@@ -1590,16 +1612,16 @@ export function resolveCompletionBudget(
 export function stripThinking(
   rawText: string,
   promptOpensThink: boolean,
+  thinkEndTag: string | null = '</think>',
 ): readonly [string, boolean] {
-  if (!promptOpensThink) {
+  if (!promptOpensThink || thinkEndTag === null || thinkEndTag.length === 0) {
     return [rawText, true]
   }
-  const marker = '</think>'
-  const idx = rawText.indexOf(marker)
+  const idx = rawText.indexOf(thinkEndTag)
   if (idx < 0) {
     return ['', false]
   }
-  return [rawText.slice(idx + marker.length).replace(/^\n+/, ''), true]
+  return [rawText.slice(idx + thinkEndTag.length).replace(/^\n+/, ''), true]
 }
 
 export function stripJsonFence(text: string): string {

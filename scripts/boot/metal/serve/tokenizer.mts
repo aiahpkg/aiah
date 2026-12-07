@@ -401,12 +401,82 @@ export class LineReader {
   }
 }
 
+export interface TokenizerModelInfo {
+  readonly vocabSize: number
+  readonly eogIds: ReadonlySet<number>
+  readonly eosId: number | null
+  readonly eotId: number | null
+  readonly endoftextId: number | null
+  readonly endoftextText: string | null
+  readonly thinkStartId: number | null
+  readonly endThinkId: number | null
+  readonly architecture: string | null
+}
+
+function parseOptionalTokenId(
+  value: unknown,
+  vocabSize: number,
+): number | null {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value < vocabSize
+    ? value
+    : null
+}
+
+function parseOptionalNonEmptyString(
+  value: unknown,
+  trim = false,
+): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const normalized = trim ? value.trim() : value
+  return normalized.length > 0 ? normalized : null
+}
+
+export function parseTokenizerModelInfo(
+  raw: Record<string, unknown>,
+): TokenizerModelInfo | null {
+  const vocabSize = raw['vocab_size']
+  if (
+    typeof vocabSize !== 'number' ||
+    !Number.isSafeInteger(vocabSize) ||
+    vocabSize <= 0
+  ) {
+    return null
+  }
+  const eogIds = new Set<number>()
+  const rawEogIds = raw['eog_ids']
+  if (Array.isArray(rawEogIds)) {
+    for (const entry of rawEogIds) {
+      const parsed = parseOptionalTokenId(entry, vocabSize)
+      if (parsed !== null) {
+        eogIds.add(parsed)
+      }
+    }
+  }
+  return {
+    vocabSize,
+    eogIds,
+    eosId: parseOptionalTokenId(raw['eos_id'], vocabSize),
+    eotId: parseOptionalTokenId(raw['eot_id'], vocabSize),
+    endoftextId: parseOptionalTokenId(raw['endoftext_id'], vocabSize),
+    endoftextText: parseOptionalNonEmptyString(raw['endoftext_text']),
+    thinkStartId: parseOptionalTokenId(raw['think_start_id'], vocabSize),
+    endThinkId: parseOptionalTokenId(raw['end_think_id'], vocabSize),
+    architecture: parseOptionalNonEmptyString(raw['architecture'], true),
+  }
+}
+
 export type TokenizerFn = (
   op: string,
   payload: Record<string, unknown>,
 ) => Promise<Record<string, unknown>> | Record<string, unknown>
 
 export interface TokenizerClient {
+  readonly modelInfo?: TokenizerModelInfo | null
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>>
   sampleFast(): Promise<number>
   sampleSpecFast(): Promise<number[]>
@@ -504,6 +574,7 @@ export class TokenizerProcess implements TokenizerClient {
   private _exited: boolean
   private _closed = false
   private _closePromise: Promise<void> | null = null
+  private _modelInfo: TokenizerModelInfo | null = null
 
   private constructor(
     child: TokenizerChildProcess,
@@ -530,6 +601,10 @@ export class TokenizerProcess implements TokenizerClient {
     })
   }
 
+  get modelInfo(): TokenizerModelInfo | null {
+    return this._modelInfo
+  }
+
   static async spawn(
     executable: string,
     model: string,
@@ -546,10 +621,10 @@ export class TokenizerProcess implements TokenizerClient {
     )
     try {
       const ready = await instance.request({ op: 'ready' })
-      const keys = Object.keys(ready)
-      if (keys.length !== 1 || ready['ready'] !== true) {
+      if (ready['ready'] !== true) {
         throw new Error('tokenizer did not report ready')
       }
+      instance._modelInfo = parseTokenizerModelInfo(ready)
       return instance
     } catch (error: unknown) {
       await instance.close()
@@ -557,6 +632,15 @@ export class TokenizerProcess implements TokenizerClient {
         cause: error,
       })
     }
+  }
+
+  async queryModelInfo(): Promise<TokenizerModelInfo | null> {
+    const response = await this.request({ op: 'model-info' })
+    const parsed = parseTokenizerModelInfo(response)
+    if (parsed !== null) {
+      this._modelInfo = parsed
+    }
+    return parsed
   }
 
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>> {

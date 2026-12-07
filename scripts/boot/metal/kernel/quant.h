@@ -6725,7 +6725,7 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -6746,7 +6746,7 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
       local_nan = 1;
       continue;
     }
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -6818,7 +6818,7 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -6840,7 +6840,7 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
       local_nan = 1;
       continue;
     }
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -6911,7 +6911,7 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -6932,7 +6932,7 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
       local_nan = 1;
       continue;
     }
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -6994,7 +6994,7 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -7016,7 +7016,7 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
       local_nan = 1;
       continue;
     }
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -7096,7 +7096,7 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -7119,7 +7119,7 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
         dot_q6_k_avx512_vnni_bx(base + (size_t)r * row_bytes, act_q8_k, width);
     if (v != v)
       continue;
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -7181,7 +7181,7 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
           continue;
         float v = buf[k];
         unsigned id = r + k;
-        if (ignore_eos && (id == 248044u || id == 248046u))
+        if (ignore_eos && aiah_is_eos_id(id))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
@@ -7203,7 +7203,7 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
     float v = dot_q6_k_avx2_bx(base + (size_t)r * row_bytes, act_q8_k, width);
     if (v != v)
       continue;
-    if (ignore_eos && (r == 248044u || r == 248046u))
+    if (ignore_eos && aiah_is_eos_id(r))
       continue;
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
@@ -7297,7 +7297,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
             float v = b4[k];
             unsigned id = r + k;
             if (v != v) { local_nan = 1; continue; }
-            if (ignore_eos && (id == 248044u || id == 248046u)) continue;
+            if (ignore_eos && aiah_is_eos_id(id)) continue;
             if (!local_found || v > local_best_val ||
                 (v == local_best_val && id < local_best_id)) {
               local_best_val = v; local_best_id = id; local_found = 1;
@@ -7307,7 +7307,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
         for (; r < end; r++) {
           float v = dot_q6_k(base + (size_t)r * row_bytes, t.width);
           if (v != v) { local_nan = 1; continue; }
-          if (ignore_eos && (r == 248044u || r == 248046u)) continue;
+          if (ignore_eos && aiah_is_eos_id(r)) continue;
           if (!local_found || v > local_best_val ||
               (v == local_best_val && r < local_best_id)) {
             local_best_val = v; local_best_id = r; local_found = 1;
@@ -7341,7 +7341,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
             float v = b4[k];
             unsigned id = r + k;
             if (v != v) { local_nan = 1; continue; }
-            if (ignore_eos && (id == 248044u || id == 248046u)) continue;
+            if (ignore_eos && aiah_is_eos_id(id)) continue;
             if (!local_found || v > local_best_val ||
                 (v == local_best_val && id < local_best_id)) {
               local_best_val = v; local_best_id = id; local_found = 1;
@@ -7351,7 +7351,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
         for (; r < end; r++) {
           float v = dot_q4_k(base + (size_t)r * row_bytes, t.width);
           if (v != v) { local_nan = 1; continue; }
-          if (ignore_eos && (r == 248044u || r == 248046u)) continue;
+          if (ignore_eos && aiah_is_eos_id(r)) continue;
           if (!local_found || v > local_best_val ||
               (v == local_best_val && r < local_best_id)) {
             local_best_val = v; local_best_id = r; local_found = 1;
@@ -7393,7 +7393,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
         for (; r < end; r++) {
           float v = matvec_row_dot(t, r);
           if (v != v) { local_nan = 1; continue; }
-          if (ignore_eos && (r == 248044u || r == 248046u)) continue;
+          if (ignore_eos && aiah_is_eos_id(r)) continue;
           if (!local_found || v > local_best_val ||
               (v == local_best_val && r < local_best_id)) {
             local_best_val = v; local_best_id = r; local_found = 1;
@@ -7411,7 +7411,7 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
           local_nan = 1;
           continue;
         }
-        if (ignore_eos && (i == 248044u || i == 248046u))
+        if (ignore_eos && aiah_is_eos_id(i))
           continue;
         if (!local_found || v > local_best_val ||
             (v == local_best_val && i < local_best_id)) {
@@ -8792,11 +8792,23 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   const uint8_t *base = weights_base + t.offset;
 
   // 0-RAM Row-0 Shortlist Probe (~48 tokens): recent winners + high-frequency
-  // Qwen3.5 tokens + rows 0..31. Probed per draft slot right after draft_tok[b]
+  // family tokens + rows 0..31. Probed per draft slot right after draft_tok[b]
   // to trigger exact B3 tail pruning before Row 0 of the full vocab scan.
-  static const unsigned hi_freq[12] = {
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+  static const unsigned hi_freq[] = {
       198u, 220u, 264u, 279u, 311u, 323u,
-      369u, 389u, 248044u, 248046u, 248068u, 248069u};
+      369u, 389u, AIAH_EOS_ID_0, AIAH_EOS_ID_1, AIAH_THINK_START_ID,
+      AIAH_THINK_END_ID};
+#else
+  static const unsigned hi_freq[] = {
+      AIAH_EOS_ID_0, AIAH_EOS_ID_1
+#ifdef AIAH_EOS_ID_2
+      , AIAH_EOS_ID_2
+#endif
+  };
+#endif
+  const unsigned n_hi_freq =
+      (unsigned)(sizeof(hi_freq) / sizeof(hi_freq[0]));
   unsigned probe_ids[48];
   unsigned n_probe = 0u;
   for (unsigned i = 0u; i < 4u; i++) {
@@ -8804,7 +8816,7 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
     if (rid < 32u)
       continue;
     int dup = 0;
-    for (unsigned j = 0u; j < 12u; j++) {
+    for (unsigned j = 0u; j < n_hi_freq; j++) {
       if (hi_freq[j] == rid) {
         dup = 1;
         break;
@@ -8813,7 +8825,7 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
     if (!dup)
       probe_ids[n_probe++] = rid;
   }
-  for (unsigned i = 0u; i < 12u; i++)
+  for (unsigned i = 0u; i < n_hi_freq; i++)
     probe_ids[n_probe++] = hi_freq[i];
   for (unsigned r = 0u; r < 32u; r++)
     probe_ids[n_probe++] = r;
@@ -8823,7 +8835,7 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
       break;
     unsigned dtok = mv_lm_draft_tok[b];
     if (dtok >= t.rows ||
-        (ignore_eos && (dtok == 248044u || dtok == 248046u))) {
+        (ignore_eos && aiah_is_eos_id(dtok))) {
       mv_lm_draft_valid[b] = 0;
       continue;
     }
@@ -8846,7 +8858,7 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
             break;
           unsigned rid = probe_ids[pi];
           if (rid >= t.rows || rid == dtok ||
-              (ignore_eos && (rid == 248044u || rid == 248046u)))
+              (ignore_eos && aiah_is_eos_id(rid)))
             continue;
           float pv =
               dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
@@ -8918,12 +8930,8 @@ lm_update_tile16_avx512(unsigned r_base,
       _mm512_storeu_ps(slot0 + r_base, v0);
   }
   __mmask16 eos_mask = 0;
-  if (ignore_eos) {
-    if (248044u >= r_base && 248044u < r_base + 16u)
-      eos_mask |= (__mmask16)(1u << (248044u - r_base));
-    if (248046u >= r_base && 248046u < r_base + 16u)
-      eos_mask |= (__mmask16)(1u << (248046u - r_base));
-  }
+  if (ignore_eos)
+    eos_mask = (__mmask16)aiah_eos_tile_mask(r_base, 16u);
   for (unsigned b = 0; b < batch_n; b++) {
     __m512 vb = _mm512_load_ps(t_buf[b]);
     __mmask16 nan_m = _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q);
@@ -8967,12 +8975,8 @@ lm_update_tile8_avx2(unsigned r_base,
       _mm256_storeu_ps(slot0 + r_base, vs0);
   }
   int eos_mask = 0;
-  if (ignore_eos) {
-    if (248044u >= r_base && 248044u < r_base + 8u)
-      eos_mask |= 1 << (248044u - r_base);
-    if (248046u >= r_base && 248046u < r_base + 8u)
-      eos_mask |= 1 << (248046u - r_base);
-  }
+  if (ignore_eos)
+    eos_mask = (int)aiah_eos_tile_mask(r_base, 8u);
   for (unsigned b = 0; b < batch_n; b++) {
     __m256 vb = _mm256_load_ps(t_buf[b]);
     int nan_m = _mm256_movemask_ps(_mm256_cmp_ps(vb, vb, _CMP_UNORD_Q));
@@ -9013,12 +9017,8 @@ lm_update_tbuf16_avx512(unsigned r_base, const float t_buf[][16],
       _mm512_storeu_ps(slot0 + r_base, v0);
   }
   __mmask16 eos_mask = 0;
-  if (ignore_eos) {
-    if (248044u >= r_base && 248044u < r_base + 16u)
-      eos_mask |= (__mmask16)(1u << (248044u - r_base));
-    if (248046u >= r_base && 248046u < r_base + 16u)
-      eos_mask |= (__mmask16)(1u << (248046u - r_base));
-  }
+  if (ignore_eos)
+    eos_mask = (__mmask16)aiah_eos_tile_mask(r_base, 16u);
   for (unsigned b = 0; b < batch_n; b++) {
     __m512 vb = _mm512_load_ps(t_buf[b]);
     __mmask16 nan_m = _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q);
@@ -9058,12 +9058,8 @@ lm_update_tbuf8_avx2(unsigned r_base, const float t_buf[][8], unsigned batch_n,
       _mm256_storeu_ps(slot0 + r_base, vs0);
   }
   int eos_mask = 0;
-  if (ignore_eos) {
-    if (248044u >= r_base && 248044u < r_base + 8u)
-      eos_mask |= 1 << (248044u - r_base);
-    if (248046u >= r_base && 248046u < r_base + 8u)
-      eos_mask |= 1 << (248046u - r_base);
-  }
+  if (ignore_eos)
+    eos_mask = (int)aiah_eos_tile_mask(r_base, 8u);
   for (unsigned b = 0; b < batch_n; b++) {
     __m256 vb = _mm256_load_ps(t_buf[b]);
     int nan_m = _mm256_movemask_ps(_mm256_cmp_ps(vb, vb, _CMP_UNORD_Q));
@@ -9124,7 +9120,7 @@ matvec_batch_lm_head_worker(unsigned tid) {
     unsigned rid_ = (row_idx);                                                 \
     if (slot0)                                                                 \
       slot0[rid_] = (vals)[0];                                                 \
-    int skip_ = ignore_eos && (rid_ == 248044u || rid_ == 248046u);            \
+    int skip_ = ignore_eos && aiah_is_eos_id(rid_);            \
     unsigned lim_ = (n_active);                                                \
     for (unsigned b_ = 0; b_ < lim_; b_++) {                                   \
       float v_ = (vals)[b_];                                                   \

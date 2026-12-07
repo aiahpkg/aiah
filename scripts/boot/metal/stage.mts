@@ -18,23 +18,28 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
+import { resolveModelFamilyProfile } from './serve/model-profile.mts'
+
 const execute = promisify(execFile)
-export const context = 32_768
-export const maxContext = 32_768
+export const activeProfile = resolveModelFamilyProfile(
+  process.env['AIAH_METAL_MODEL_FAMILY'],
+)
+export const context = activeProfile.context
+export const maxContext = activeProfile.context
 export const lowRamBytes = 64 * 1024 ** 2
 export const lowRamLimit = 2048 * 1024 ** 2
 export const cacheMapBytes = lowRamLimit - lowRamBytes
 export const tokenBase = 62 * 1024 ** 2
 export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
-export const vocab = 248_320
+export const vocab = activeProfile.vocabSize
 export const modelBase = 4 * 1024 * 1024 * 1024
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
-export const mtpWeightType = 14 // GGML_TYPE_Q6_K
-export const mtpQ6kMask = 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
-export const mtpExpectedBytes = 98_975_744
+export const mtpWeightType = activeProfile.mtp?.weightType ?? 14 // GGML_TYPE_Q6_K
+export const mtpQ6kMask = activeProfile.mtp?.q6kMask ?? 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
+export const mtpExpectedBytes = activeProfile.mtp?.expectedBinBytes ?? 0
 
 export interface MtpShardSpec {
   filename: string
@@ -113,7 +118,8 @@ try {
   mtpPinSha256 = ''
 }
 export { mtpPinSha256 }
-export const mtpBytes = mtpPin ? mtpExpectedBytes : 0
+export const mtpBytes =
+  activeProfile.mtp !== null && mtpPin ? mtpExpectedBytes : 0
 export const draftBytes = mtpBytes
 export const draftDigest = ''
 
@@ -211,6 +217,9 @@ async function waitForReadyFile(path: string, timeoutMs = 60_000) {
 }
 
 export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
+  if (mtpExpectedBytes <= 0) {
+    return false
+  }
   try {
     const fh = await open(mtpPath, 'r')
     try {
@@ -574,7 +583,7 @@ async function shouldStageMtp(
   dir: string,
   options?: StageGuestOptions,
 ): Promise<boolean> {
-  if (options?.skipMtpDownload || !mtpPin) {
+  if (options?.skipMtpDownload || activeProfile.mtp === null || !mtpPin) {
     return false
   }
   if (process.env.AIAH_METAL_DISABLE_DRAFT === 'true') {
@@ -589,13 +598,13 @@ export async function stageGuest(
   provision: (dir: string) => Promise<void>,
   options?: StageGuestOptions,
 ) {
-  // The guest graph specializes the pinned Qwen3.5-4B Q6_K shapes and quantizations.
+  // The guest graph specializes pinned model shapes and quantizations when a digest is pinned.
   if (
-    modelDigest !==
-    'fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66'
+    activeProfile.pinnedModelDigest !== null &&
+    modelDigest !== activeProfile.pinnedModelDigest
   ) {
     throw new Error(
-      'Revalidate the bare-metal Qwen3.5 graph against the new model',
+      `Revalidate the bare-metal ${activeProfile.displayName} graph against the new model`,
     )
   }
   await mkdir(dir, { mode: 0o700 })

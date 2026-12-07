@@ -27,14 +27,13 @@ import {
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
   DEFAULT_CONTEXT,
-  ENDOFTEXT_TOKEN_ID,
   formatDraftSlicesCmd,
   LOW_RAM_BELOW_4G,
   MODEL_BASE_BYTES,
   MODEL_MAPPING_ALIGNMENT,
   PERSISTENT_REQ_BYTES,
-  PREFIX_CHECKPOINT_TOKENS,
   pwriteAllSync,
+  resolveModelFamilyProfile,
   SAMPLER_BYTES,
   SAMPLER_HINT_COUNT_BYTES,
   SAMPLER_HINT_MAX_TOKENS,
@@ -42,17 +41,18 @@ import {
   SAMPLER_SYNC_BYTES,
   samplerTempDir,
   stableStringify,
-  STOP_TOKEN_IDS,
   TOKEN_BASE_BYTES,
   tokenLcp,
-  VOCAB,
+  tryResolveModelFamilyProfile,
 } from './constants.mts'
+import type { ModelFamilyProfile } from './constants.mts'
 import {
   computePrefixCacheEnabled,
   formatSyncFileInCmd,
   formatSyncInBatchCmd,
   formatSyncOutBatchCmd,
   getModelIdentity,
+  modelSizeFromIdentity,
   PrefixCacheManager,
 } from './prefix-cache.mts'
 import type { WarmGuestSyncBridge } from './prefix-cache.mts'
@@ -91,7 +91,6 @@ const STAGE_POLL_INTERVAL_MS = 10
 const WARM_CLOSE_GRACE_MS = 1500
 const WARM_BOOT_CLOSE_WAIT_MS = 2000
 const COLD_CLOSE_GRACE_MS = 1000
-const END_THINK_TOKEN_ID = 248_069
 const DECIMAL_RE = /^\d+$/
 
 const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
@@ -171,6 +170,8 @@ export interface MetalAdapterOptions {
   draftModel?: string | null | undefined
   tokenizerBin?: string | null | undefined
   context?: number | undefined
+  modelFamily?: string | null | undefined
+  modelProfile?: ModelFamilyProfile | undefined
   waitForStageFile?: string | null | undefined
   stageWaitTimeoutMs?: number | undefined
   prefixCacheDir?: string | null | undefined
@@ -492,12 +493,12 @@ function isTokenizerClient(
   )
 }
 
-function isValidTokenId(value: unknown): value is number {
+function isValidTokenId(value: unknown, vocabSize: number): value is number {
   return (
     typeof value === 'number' &&
     Number.isInteger(value) &&
     value >= 0 &&
-    value < VOCAB
+    value < vocabSize
   )
 }
 
@@ -674,14 +675,29 @@ function findEarliestStopIndex(
   return earliest
 }
 
-function computeOpensThink(prompt: string): boolean {
-  const lastThink = prompt.lastIndexOf('<think>')
-  const lastEndThink = prompt.lastIndexOf('</think>')
+function computeOpensThink(
+  prompt: string,
+  thinkStartTag: string | null,
+  thinkEndTag: string | null,
+): boolean {
+  if (
+    thinkStartTag === null ||
+    thinkStartTag.length === 0 ||
+    thinkEndTag === null ||
+    thinkEndTag.length === 0
+  ) {
+    return false
+  }
+  const lastThink = prompt.lastIndexOf(thinkStartTag)
+  const lastEndThink = prompt.lastIndexOf(thinkEndTag)
   return lastThink >= 0 && lastEndThink < lastThink
 }
 
-function stripTrailingStopToken(tokens: readonly number[]): readonly number[] {
-  if (tokens.length > 0 && STOP_TOKEN_IDS.has(tokens[tokens.length - 1]!)) {
+function stripTrailingStopToken(
+  tokens: readonly number[],
+  stopTokenIds: ReadonlySet<number>,
+): readonly number[] {
+  if (tokens.length > 0 && stopTokenIds.has(tokens[tokens.length - 1]!)) {
     return tokens.slice(0, -1)
   }
   return tokens
@@ -690,6 +706,7 @@ function stripTrailingStopToken(tokens: readonly number[]): readonly number[] {
 function alignStaticCheckpoint(
   staticTokens: readonly number[],
   fullTokens: readonly number[],
+  checkpointTokens: number,
 ): number {
   if (fullTokens.length === 0) {
     return 0
@@ -697,14 +714,13 @@ function alignStaticCheckpoint(
   const lcp = tokenLcp(staticTokens, fullTokens)
   const maxCp = Math.max(
     0,
-    Math.floor((fullTokens.length - 1) / PREFIX_CHECKPOINT_TOKENS) *
-      PREFIX_CHECKPOINT_TOKENS,
+    Math.floor((fullTokens.length - 1) / checkpointTokens) * checkpointTokens,
   )
   const staticCp = Math.min(
-    Math.floor(lcp / PREFIX_CHECKPOINT_TOKENS) * PREFIX_CHECKPOINT_TOKENS,
+    Math.floor(lcp / checkpointTokens) * checkpointTokens,
     maxCp,
   )
-  return staticCp >= PREFIX_CHECKPOINT_TOKENS ? staticCp : 0
+  return staticCp >= checkpointTokens ? staticCp : 0
 }
 
 function requiresNativeSampler(validated: ValidatedCompletionBody): boolean {
@@ -1002,10 +1018,16 @@ class CompletionStreamTracker {
     if (this._tools.length === 0 || this._choice === 'none') {
       return null
     }
-    const visible = stripTrailingStopToken(currentTokens)
+    const visible = stripTrailingStopToken(
+      currentTokens,
+      this._adapter.stopTokenIds,
+    )
+    const endThinkTokenId = this._adapter.endThinkTokenId
     if (
       visible.length === 0 ||
-      (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID))
+      (this._promptOpensThink &&
+        endThinkTokenId !== null &&
+        !visible.includes(endThinkTokenId))
     ) {
       return null
     }
@@ -1212,11 +1234,13 @@ class CompletionStreamTracker {
   private async _emitRawTextProgress(
     current: readonly number[],
   ): Promise<boolean> {
-    const visible =
-      current.length > 0 && STOP_TOKEN_IDS.has(current[current.length - 1]!)
-        ? current.slice(0, -1)
-        : current
-    if (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID)) {
+    const visible = stripTrailingStopToken(current, this._adapter.stopTokenIds)
+    const endThinkTokenId = this._adapter.endThinkTokenId
+    if (
+      this._promptOpensThink &&
+      endThinkTokenId !== null &&
+      !visible.includes(endThinkTokenId)
+    ) {
       return false
     }
     const rawDecoded = (await this._incrementalDecode(visible)).replace(
@@ -1226,6 +1250,7 @@ class CompletionStreamTracker {
     const [decoded, thinkDone] = stripThinking(
       rawDecoded,
       this._promptOpensThink,
+      this._adapter.profile.thinkEndTag,
     )
     if (!thinkDone) {
       return false
@@ -1315,6 +1340,14 @@ export class MetalAdapter {
   private readonly _stderrWrite: (s: string) => void
   private readonly _nodeBin: string
   private readonly _kvmBin: string | null | undefined
+  private readonly _hasExplicitProfile: boolean
+
+  private _profile: ModelFamilyProfile
+  private _vocabSize: number
+  private _stopTokenIds: ReadonlySet<number>
+  private _endoftextTokenId: number
+  private _endoftextText: string
+  private _endThinkTokenId: number | null
 
   private _tokenizer: TokenizerClient | TokenizerFn | null
   private _initialized = false
@@ -1404,9 +1437,23 @@ export class MetalAdapter {
     this._nodeBin = io.nodeBin
     this._kvmBin = options.kvmBin
     this._devKvmPath = resolveDevKvmPath(options)
+    const explicitFamily =
+      options.modelFamily ?? this._env['AIAH_METAL_MODEL_FAMILY']
+    this._hasExplicitProfile =
+      options.modelProfile !== undefined ||
+      (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
+    this._profile =
+      options.modelProfile ?? resolveModelFamilyProfile(explicitFamily)
+    this._vocabSize = this._profile.vocabSize
+    this._stopTokenIds = this._profile.defaultStopTokenIds
+    this._endoftextTokenId = this._profile.defaultEndoftextTokenId
+    this._endoftextText = this._profile.defaultEndoftextText
+    this._endThinkTokenId = this._profile.defaultEndThinkTokenId
 
     this.prefixCache = new PrefixCacheManager({
       context: this.context,
+      profile: this._profile,
+      vocabSize: this._vocabSize,
       modelPath: this.modelPath,
       prefixCacheDir: resolvePrefixCacheDir(options, this._env),
       asyncPersist: options.asyncPersist ?? false,
@@ -1414,6 +1461,31 @@ export class MetalAdapter {
       isMtpActive: () => this.isMtpActive(),
       warmBridge: this._createWarmBridge(),
     })
+    this._applyTokenizerModelInfo()
+  }
+
+  get profile(): ModelFamilyProfile {
+    return this._profile
+  }
+
+  get vocabSize(): number {
+    return this._vocabSize
+  }
+
+  get stopTokenIds(): ReadonlySet<number> {
+    return this._stopTokenIds
+  }
+
+  get endoftextTokenId(): number {
+    return this._endoftextTokenId
+  }
+
+  get endoftextText(): string {
+    return this._endoftextText
+  }
+
+  get endThinkTokenId(): number | null {
+    return this._endThinkTokenId
   }
 
   get warmGuestAlive(): boolean {
@@ -1474,7 +1546,11 @@ export class MetalAdapter {
   }
 
   isMtpActive(): boolean {
-    if (this.draftModelPath === null || this.draftModelPath.length === 0) {
+    if (
+      this._profile.mtp === null ||
+      this.draftModelPath === null ||
+      this.draftModelPath.length === 0
+    ) {
       return false
     }
     if (
@@ -1715,7 +1791,11 @@ export class MetalAdapter {
         toolChoice,
         parallelToolCalls,
       ))
-    return alignStaticCheckpoint(staticTokens, resolvedFull)
+    return alignStaticCheckpoint(
+      staticTokens,
+      resolvedFull,
+      this._profile.prefixCheckpointTokens,
+    )
   }
 
   async generate(
@@ -1813,6 +1893,7 @@ export class MetalAdapter {
     this.prefixCache.prefixCacheEnabled = computePrefixCacheEnabled(
       this.context,
       modelSize,
+      this._profile,
     )
   }
 
@@ -1834,8 +1915,46 @@ export class MetalAdapter {
     this.prefixCache.highRamPath = null
   }
 
+  private _applyTokenizerModelInfo(): void {
+    if (!isTokenizerClient(this._tokenizer)) {
+      return
+    }
+    const info = this._tokenizer.modelInfo ?? null
+    if (info === null) {
+      return
+    }
+    if (!this._hasExplicitProfile && info.architecture !== null) {
+      const detected = tryResolveModelFamilyProfile(info.architecture)
+      if (detected !== null) {
+        this._profile = detected
+      }
+    }
+    this._vocabSize = info.vocabSize
+    this._stopTokenIds =
+      info.eogIds.size > 0 ? info.eogIds : this._profile.defaultStopTokenIds
+    this._endoftextTokenId =
+      info.endoftextId ?? this._profile.defaultEndoftextTokenId
+    this._endoftextText =
+      info.endoftextText ?? this._profile.defaultEndoftextText
+    this._endThinkTokenId = info.endThinkId
+    this.prefixCache.applyProfile(this._profile, this._vocabSize)
+    if (this.prefixCache.prefixModelIdentity !== null) {
+      const modelSize = modelSizeFromIdentity(
+        this.prefixCache.prefixModelIdentity,
+      )
+      if (modelSize !== null) {
+        this.prefixCache.prefixCacheEnabled = computePrefixCacheEnabled(
+          this.context,
+          modelSize,
+          this._profile,
+        )
+      }
+    }
+  }
+
   private async _initTokenizer(): Promise<void> {
     if (this._tokenizer !== null) {
+      this._applyTokenizerModelInfo()
       return
     }
     if (this._tokenizerBin === null || this.modelPath === null) {
@@ -1846,6 +1965,7 @@ export class MetalAdapter {
         this._tokenizerBin,
         this.modelPath,
       )
+      this._applyTokenizerModelInfo()
       return
     }
     this._tokenizer = await TokenizerProcess.spawn(
@@ -1853,6 +1973,7 @@ export class MetalAdapter {
       this.modelPath,
       { spawnImpl: this._spawnImpl },
     )
+    this._applyTokenizerModelInfo()
   }
 
   private async _waitForStageFile(stageFilePath: string): Promise<void> {
@@ -1893,16 +2014,20 @@ export class MetalAdapter {
   }
 
   private async _initWithoutStageWait(): Promise<void> {
+    const deferWarmForCache = this.prefixCache.prefixCacheDir !== null
+    if (!deferWarmForCache && this._startWarmGuest) {
+      this.startWarmGuestBackground()
+    }
+    await this._initTokenizer()
     if (
       this.prefixCache.prefixCacheEnabled &&
       this.prefixCache.prefixCacheDir !== null
     ) {
       this.prefixCache.loadPersistentPrefixCache()
     }
-    if (this._startWarmGuest) {
+    if (deferWarmForCache && this._startWarmGuest) {
       this.startWarmGuestBackground()
     }
-    await this._initTokenizer()
   }
 
   private async _cleanupFailedInit(): Promise<void> {
@@ -2195,7 +2320,11 @@ export class MetalAdapter {
         'tokenizer_error',
       )
     }
-    const opensThink = computeOpensThink(prompt)
+    const opensThink = computeOpensThink(
+      prompt,
+      this._profile.thinkStartTag,
+      this._profile.thinkEndTag,
+    )
     this.lastPromptOpensThink = opensThink
     return opensThink
   }
@@ -2295,7 +2424,13 @@ export class MetalAdapter {
     this._pendingHintTokens = []
     this._pendingHintKey = null
     this._activeDraftHints = []
-    const fragments = buildDraftHintFragments(fmt, tools, choice, messages)
+    const fragments = buildDraftHintFragments(
+      fmt,
+      tools,
+      choice,
+      messages,
+      this._profile.thinkEndTag,
+    )
     if (fragments.length === 0) {
       return
     }
@@ -2343,16 +2478,19 @@ export class MetalAdapter {
   private async _tokenizeHintFragmentsBatched(
     fragments: readonly string[],
   ): Promise<number[][] | null> {
+    const separatorText = this._endoftextText
+    const separatorTokenId = this._endoftextTokenId
     if (
       !isTokenizerClient(this._tokenizer) ||
       fragments.length <= 1 ||
-      fragments.some(frag => frag.includes('<|endoftext|>'))
+      separatorText.length === 0 ||
+      fragments.some(frag => frag.includes(separatorText))
     ) {
       return null
     }
     try {
       const encoded = await this.tokenizerRequest('tokenize', {
-        content: fragments.join('<|endoftext|>'),
+        content: fragments.join(separatorText),
         add_special: false,
         parse_special: true,
       })
@@ -2363,10 +2501,10 @@ export class MetalAdapter {
       const groups: number[][] = []
       let current: number[] = []
       for (const t of rawToks) {
-        if (t === ENDOFTEXT_TOKEN_ID) {
+        if (t === separatorTokenId) {
           groups.push(current)
           current = []
-        } else if (isValidTokenId(t)) {
+        } else if (isValidTokenId(t, this._vocabSize)) {
           current.push(t)
         }
       }
@@ -2399,7 +2537,7 @@ export class MetalAdapter {
       if (!Array.isArray(rawToks)) {
         continue
       }
-      const valid = rawToks.filter(isValidTokenId)
+      const valid = rawToks.filter(t => isValidTokenId(t, this._vocabSize))
       if (valid.length >= 3) {
         seqs.push(valid)
       }
@@ -2845,7 +2983,7 @@ export class MetalAdapter {
       token = sampled['token']
     }
     ctx.sampleTotalMs += performance.now() - sampleStarted
-    if (!isValidTokenId(token)) {
+    if (!isValidTokenId(token, this._vocabSize)) {
       throw new AdapterError(
         'Native sampler returned an invalid token',
         502,
@@ -2884,7 +3022,7 @@ export class MetalAdapter {
     if (
       !Array.isArray(specTokens) ||
       specTokens.length === 0 ||
-      specTokens.some(token => !isValidTokenId(token))
+      specTokens.some(token => !isValidTokenId(token, this._vocabSize))
     ) {
       throw new AdapterError(
         'Native sampler returned invalid speculative tokens',
@@ -3173,7 +3311,7 @@ export class MetalAdapter {
     body: unknown,
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
-    const validated = validateCompletionBody(body)
+    const validated = validateCompletionBody(body, this._vocabSize)
     const tokens = await this.tokenizePrompt(
       validated.messages,
       validated.responseFormat,
@@ -3312,7 +3450,10 @@ export class MetalAdapter {
     )
     this.prefixCache.machine.markStarted()
     this._pendingReasoningBudget = reasoningBudget
-    this._pendingEndThinkToken = req.promptOpensThink ? END_THINK_TOKEN_ID : 0
+    this._pendingEndThinkToken =
+      req.promptOpensThink && this._endThinkTokenId !== null
+        ? this._endThinkTokenId
+        : 0
     const outputTokens = await this.generate(req.tokens, req.count, {
       onToken: inspectEachToken
         ? current => tracker.emitProgress(current)
@@ -3334,11 +3475,15 @@ export class MetalAdapter {
     const { validated } = req
     let stopped =
       outputTokens.length > 0 &&
-      STOP_TOKEN_IDS.has(outputTokens[outputTokens.length - 1]!)
+      this._stopTokenIds.has(outputTokens[outputTokens.length - 1]!)
     const visibleTokens = stopped ? outputTokens.slice(0, -1) : outputTokens
     let text = await this.decode(visibleTokens)
     if (validated.tools.length === 0) {
-      const [stripped] = stripThinking(text, req.promptOpensThink)
+      const [stripped] = stripThinking(
+        text,
+        req.promptOpensThink,
+        this._profile.thinkEndTag,
+      )
       text = stripped
     }
     const stopIdx = findEarliestStopIndex(text, validated.stopSequences)
