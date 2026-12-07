@@ -7046,9 +7046,8 @@ extern void matvec_q6k_8rows_track_slot0_u8_avx2(
 #endif
 #endif // AIAH_DEF_AVX2
 
-// A6 Top-2 tracking variant for 0.8B/MTP draft shortlist confidence gating and
-// Tree-2 second-best token tracking: tracks (second_id, second_val) alongside
-// (best_id, best_val) with zero overhead on 4B.
+// A6 Top-2 tracking variant for 0.8B draft shortlist confidence gating:
+// tracks second_val alongside (best_id, best_val) with zero overhead on 4B.
 #if AIAH_DEF_AVX512
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
@@ -7056,14 +7055,12 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
                                     unsigned width, unsigned start,
                                     unsigned end, int ignore_eos,
                                     unsigned *best_id_io, float *best_val_io,
-                                    int *found_io, unsigned *second_id_io,
-                                    float *second_val_io,
+                                    int *found_io, float *second_val_io,
                                     int *second_found_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
   int local_found = *found_io;
-  unsigned local_second_id = *second_id_io;
   float local_second_val = *second_val_io;
   int local_second_found = *second_found_io;
   for (; r + 15u < end; r += 16u) {
@@ -7104,16 +7101,13 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
           if (local_found) {
-            local_second_id = local_best_id;
             local_second_val = local_best_val;
             local_second_found = 1;
           }
           local_best_val = v;
           local_best_id = id;
           local_found = 1;
-        } else if (!local_second_found || v > local_second_val ||
-                   (v == local_second_val && id < local_second_id)) {
-          local_second_id = id;
+        } else if (!local_second_found || v > local_second_val) {
           local_second_val = v;
           local_second_found = 1;
         }
@@ -7130,16 +7124,13 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
       if (local_found) {
-        local_second_id = local_best_id;
         local_second_val = local_best_val;
         local_second_found = 1;
       }
       local_best_val = v;
       local_best_id = r;
       local_found = 1;
-    } else if (!local_second_found || v > local_second_val ||
-               (v == local_second_val && r < local_second_id)) {
-      local_second_id = r;
+    } else if (!local_second_found || v > local_second_val) {
       local_second_val = v;
       local_second_found = 1;
     }
@@ -7147,7 +7138,6 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
   *found_io = local_found;
-  *second_id_io = local_second_id;
   *second_val_io = local_second_val;
   *second_found_io = local_second_found;
 }
@@ -7155,8 +7145,7 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
 extern void matvec_q6k_16rows_track_top2_avx512(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
     unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
-    int *found_io, unsigned *second_id_io, float *second_val_io,
-    int *second_found_io);
+    int *found_io, float *second_val_io, int *second_found_io);
 #endif // AIAH_DEF_AVX512
 
 #if AIAH_DEF_AVX2
@@ -7165,13 +7154,11 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
                                  unsigned width, unsigned start, unsigned end,
                                  int ignore_eos, unsigned *best_id_io,
                                  float *best_val_io, int *found_io,
-                                 unsigned *second_id_io, float *second_val_io,
-                                 int *second_found_io) {
+                                 float *second_val_io, int *second_found_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
   int local_found = *found_io;
-  unsigned local_second_id = *second_id_io;
   float local_second_val = *second_val_io;
   int local_second_found = *second_found_io;
   for (; r + 7u < end; r += 8u) {
@@ -7199,16 +7186,13 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
         if (!local_found || v > local_best_val ||
             (v == local_best_val && id < local_best_id)) {
           if (local_found) {
-            local_second_id = local_best_id;
             local_second_val = local_best_val;
             local_second_found = 1;
           }
           local_best_val = v;
           local_best_id = id;
           local_found = 1;
-        } else if (!local_second_found || v > local_second_val ||
-                   (v == local_second_val && id < local_second_id)) {
-          local_second_id = id;
+        } else if (!local_second_found || v > local_second_val) {
           local_second_val = v;
           local_second_found = 1;
         }
@@ -7224,16 +7208,13 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
     if (!local_found || v > local_best_val ||
         (v == local_best_val && r < local_best_id)) {
       if (local_found) {
-        local_second_id = local_best_id;
         local_second_val = local_best_val;
         local_second_found = 1;
       }
       local_best_val = v;
       local_best_id = r;
       local_found = 1;
-    } else if (!local_second_found || v > local_second_val ||
-               (v == local_second_val && r < local_second_id)) {
-      local_second_id = r;
+    } else if (!local_second_found || v > local_second_val) {
       local_second_val = v;
       local_second_found = 1;
     }
@@ -7241,7 +7222,6 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
   *found_io = local_found;
-  *second_id_io = local_second_id;
   *second_val_io = local_second_val;
   *second_found_io = local_second_found;
 }
@@ -7249,8 +7229,7 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
 extern void matvec_q6k_8rows_track_top2_avx2(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
     unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
-    int *found_io, unsigned *second_id_io, float *second_val_io,
-    int *second_found_io);
+    int *found_io, float *second_val_io, int *second_found_io);
 #endif // AIAH_DEF_AVX2
 #endif
 
@@ -8770,12 +8749,6 @@ AIAH_API unsigned mv_lm_prune_end;
 AIAH_API unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
 AIAH_API float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
 AIAH_API int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
-// Tree-2 Order A-first B3 pruning state (alt_end == 0 -> linear mode).
-AIAH_API unsigned mv_lm_tree_fork_p;
-AIAH_API unsigned mv_lm_tree_alt_end;
-AIAH_API unsigned mv_lm_tree_alt_tok;
-AIAH_API float mv_lm_tree_alt_logit;
-AIAH_API int mv_lm_tree_alt_valid;
 #else
 extern unsigned mv_lm_batch_n;
 extern int mv_lm_ignore_eos;
@@ -8790,22 +8763,7 @@ extern unsigned mv_lm_prune_end;
 extern unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
 extern float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
-extern unsigned mv_lm_tree_fork_p;
-extern unsigned mv_lm_tree_alt_end;
-extern unsigned mv_lm_tree_alt_tok;
-extern float mv_lm_tree_alt_logit;
-extern int mv_lm_tree_alt_valid;
 #endif
-
-static inline void matvec_batch_lm_head_set_tree(unsigned fork_p,
-                                                 unsigned alt_end,
-                                                 unsigned alt_tok) {
-  mv_lm_tree_fork_p = fork_p;
-  mv_lm_tree_alt_end = alt_end;
-  mv_lm_tree_alt_tok = alt_tok;
-  mv_lm_tree_alt_logit = -1e30f;
-  mv_lm_tree_alt_valid = 0;
-}
 
 #if AIAH_DEF_AVX2
 AIAH_API unsigned mv_lm_recent_ids[4];
@@ -8822,15 +8780,6 @@ AIAH_API void mv_lm_record_recent(unsigned id) {
   mv_lm_recent_pos = (mv_lm_recent_pos + 1u) & 3u;
 }
 
-static inline void lm_shrink_active_limit(unsigned new_lim) {
-  unsigned old_lim = __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-  while (new_lim < old_lim) {
-    if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim, new_lim, 1,
-                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-      break;
-  }
-}
-
 AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   unsigned nw = ap_workers + 1u;
   Tensor t = mv_tensor;
@@ -8839,8 +8788,6 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   int ignore_eos = mv_lm_ignore_eos;
   if (p_start >= p_end)
     return;
-  unsigned alt_end = mv_lm_tree_alt_end;
-  unsigned fork_p = mv_lm_tree_fork_p;
   size_t row_bytes = tensor_row_bytes(t.width, t.type);
   const uint8_t *base = weights_base + t.offset;
 
@@ -8874,89 +8821,6 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   for (unsigned b = p_start + tid; b < p_end; b += nw) {
     if (b + 1u >= __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
       break;
-    if (alt_end > 0u && b == fork_p) {
-      unsigned dtok = mv_lm_draft_tok[b];
-      unsigned atok = mv_lm_tree_alt_tok;
-      float pv0 = 0.0f;
-      int p_valid = 0;
-      if (dtok < t.rows &&
-          !(ignore_eos && (dtok == 248044u || dtok == 248046u))) {
-#if AIAH_ENABLE_Q6_K
-        if (t.type == GGML_TYPE_Q6_K) {
-          pv0 = dot_q6_k_batch_slot(base + (size_t)dtok * row_bytes, t.width, b);
-          if (pv0 == pv0)
-            p_valid = 1;
-        }
-#endif
-      }
-      mv_lm_draft_logit[b] = pv0;
-      mv_lm_draft_valid[b] = p_valid;
-
-      float av0 = 0.0f;
-      int a_valid = 0;
-      if (atok < t.rows &&
-          !(ignore_eos && (atok == 248044u || atok == 248046u))) {
-#if AIAH_ENABLE_Q6_K
-        if (t.type == GGML_TYPE_Q6_K) {
-          av0 = dot_q6_k_batch_slot(base + (size_t)atok * row_bytes, t.width, b);
-          if (av0 == av0)
-            a_valid = 1;
-        }
-#endif
-      }
-      mv_lm_tree_alt_logit = av0;
-      mv_lm_tree_alt_valid = a_valid;
-
-      // Instant Row-0 cross-check: if alt[0] already beats prim[fork_p],
-      // prune the primary tail immediately (keeping prefix + alt branch).
-      int prim_beaten = 0;
-      int alt_beaten = 0;
-      if (p_valid && a_valid && atok != dtok) {
-        if (av0 > pv0 || (av0 == pv0 && atok < dtok)) {
-          prim_beaten = 1;
-          lm_shrink_active_limit(alt_end);
-        } else if (pv0 > av0 || (pv0 == av0 && dtok < atok)) {
-          alt_beaten = 1;
-        }
-      }
-      if (p_valid || a_valid) {
-#if AIAH_ENABLE_Q6_K
-        if (t.type == GGML_TYPE_Q6_K) {
-          for (unsigned pi = 0u; pi < n_probe; pi++) {
-            if ((pi & 7u) == 0u &&
-                b + 1u >=
-                    __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
-              break;
-            unsigned rid = probe_ids[pi];
-            if (rid >= t.rows ||
-                (ignore_eos && (rid == 248044u || rid == 248046u)))
-              continue;
-            if ((p_valid && rid == dtok) || (a_valid && rid == atok))
-              continue;
-            float pv =
-                dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
-            if (pv != pv)
-              continue;
-            if (!prim_beaten && p_valid &&
-                (pv > pv0 || (pv == pv0 && rid < dtok)))
-              prim_beaten = 1;
-            if (!alt_beaten && a_valid &&
-                (pv > av0 || (pv == av0 && rid < atok)))
-              alt_beaten = 1;
-            if (prim_beaten && alt_beaten) {
-              lm_shrink_active_limit(b + 1u);
-              break;
-            }
-            if (prim_beaten) {
-              lm_shrink_active_limit(alt_end);
-            }
-          }
-        }
-#endif
-      }
-      continue;
-    }
-
     unsigned dtok = mv_lm_draft_tok[b];
     if (dtok >= t.rows ||
         (ignore_eos && (dtok == 248044u || dtok == 248046u))) {
@@ -8974,11 +8838,6 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
     if (ok && v == v) {
       mv_lm_draft_logit[b] = v;
       mv_lm_draft_valid[b] = 1;
-      // Soundness guard for Tree-2 alt slots: never prune below alt_end while
-      // the primary tail [alt_end .. batch_n - 1] is still live.
-      if (alt_end > 0u && b > fork_p && b < alt_end &&
-          __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED) > alt_end)
-        continue;
 #if AIAH_ENABLE_Q6_K
       if (t.type == GGML_TYPE_Q6_K) {
         for (unsigned pi = 0u; pi < n_probe; pi++) {
@@ -8992,7 +8851,15 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
           float pv =
               dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
           if (pv == pv && (pv > v || (pv == v && rid < dtok))) {
-            lm_shrink_active_limit(b + 1u);
+            unsigned new_lim = b + 1u;
+            unsigned old_lim =
+                __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
+            while (new_lim < old_lim) {
+              if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim,
+                                              new_lim, 1, __ATOMIC_RELAXED,
+                                              __ATOMIC_RELAXED))
+                break;
+            }
             break;
           }
         }
@@ -9013,59 +8880,7 @@ static inline unsigned lm_check_prune(unsigned cur_n, const unsigned *local_id,
     return cur_n;
   if (p_end > cur_n - 1u)
     p_end = cur_n - 1u;
-  unsigned alt_end = mv_lm_tree_alt_end;
-  if (__builtin_expect(alt_end == 0u, 1)) {
-    for (unsigned b = p_start; b < p_end; b++) {
-      if (!mv_lm_draft_valid[b] || !local_found[b])
-        continue;
-      unsigned dtok = mv_lm_draft_tok[b];
-      if (local_id[b] == dtok)
-        continue;
-      float dval = mv_lm_draft_logit[b];
-      if (local_val[b] > dval || (local_val[b] == dval && local_id[b] < dtok)) {
-        unsigned new_lim = b + 1u;
-        lm_shrink_active_limit(new_lim);
-        return new_lim;
-      }
-    }
-    return cur_n;
-  }
-
-  unsigned fork_p = mv_lm_tree_fork_p;
-  unsigned new_lim = cur_n;
   for (unsigned b = p_start; b < p_end; b++) {
-    if (b + 1u >= new_lim)
-      break;
-    if (b == fork_p) {
-      if (!local_found[b] || !mv_lm_draft_valid[b])
-        continue;
-      unsigned lid = local_id[b];
-      float lval = local_val[b];
-      unsigned dtok = mv_lm_draft_tok[b];
-      float dval = mv_lm_draft_logit[b];
-      int prim_beaten =
-          (lid != dtok && (lval > dval || (lval == dval && lid < dtok)));
-      if (!prim_beaten)
-        continue;
-      int alt_beaten = 0;
-      if (mv_lm_tree_alt_valid) {
-        unsigned atok = mv_lm_tree_alt_tok;
-        float aval = mv_lm_tree_alt_logit;
-        alt_beaten =
-            (lid != atok && (lval > aval || (lval == aval && lid < atok)));
-      }
-      if (alt_beaten) {
-        new_lim = fork_p + 1u;
-        break;
-      }
-      if (alt_end < new_lim)
-        new_lim = alt_end;
-      continue;
-    }
-    // Soundness guard: alt branch slots [fork_p + 1 .. alt_end - 1] may only
-    // prune once the primary tail [alt_end .. batch_n - 1] is already dead.
-    if (b > fork_p && b < alt_end && new_lim > alt_end)
-      continue;
     if (!mv_lm_draft_valid[b] || !local_found[b])
       continue;
     unsigned dtok = mv_lm_draft_tok[b];
@@ -9073,13 +8888,15 @@ static inline unsigned lm_check_prune(unsigned cur_n, const unsigned *local_id,
       continue;
     float dval = mv_lm_draft_logit[b];
     if (local_val[b] > dval || (local_val[b] == dval && local_id[b] < dtok)) {
-      new_lim = b + 1u;
-      break;
+      unsigned new_lim = b + 1u;
+      unsigned old_lim = __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
+      while (new_lim < old_lim) {
+        if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim, new_lim,
+                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+          break;
+      }
+      return new_lim;
     }
-  }
-  if (new_lim < cur_n) {
-    lm_shrink_active_limit(new_lim);
-    return new_lim;
   }
   return cur_n;
 }
@@ -9599,8 +9416,6 @@ static void matvec_batch_lm_head_prepared(Tensor t, unsigned batch_n,
   mv_lm_active_limit = batch_n;
   mv_lm_prune_start = 0u;
   mv_lm_prune_end = 0u;
-  mv_lm_tree_alt_end = 0u;
-  mv_lm_tree_alt_valid = 0;
   mv_argmax_lock = 0;
   for (unsigned b = 0; b < batch_n; b++) {
     mv_lm_best_id[b] = 0;

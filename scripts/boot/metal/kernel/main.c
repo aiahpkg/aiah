@@ -1237,8 +1237,6 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned remain = count - emitted;
           unsigned draft[QWEN_SPEC_ROLLBACK_SLOTS];
           unsigned draft_k = 0;
-          MtpTreeDraft td;
-          int use_tree = 0;
           int from_grammar_draft = 0;
           int from_neural_draft = 0;
           unsigned match_len = 0u;
@@ -1300,8 +1298,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 draft_k = 0u;
               }
             }
-            // Priority 3: Neural draft (native 4B MTP Tree-2 head or companion
-            // 0.8B, confidence-gated dynamic K; flush deferred A5 slots).
+            // Priority 3: Neural draft (native 4B MTP head or companion 0.8B,
+            // confidence-gated dynamic K up to 10; flush deferred A5 slots).
             if (neural_draft_enabled() && draft_k == 0u) {
               if (pending_draft_save_slot2) {
                 neural_checkpoint_slot(0, pending_draft_save_slot2,
@@ -1321,54 +1319,22 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                                end_think_token, reasoning_budget,
                                                reasoning_tokens);
               if (k_want >= 1u) {
-                if (mtp_enabled) {
-                  td.p_len = 0u;
-                  td.fork_p = 0u;
-                  td.alt_len = 0u;
-                  mtp_generate_tree(token_hist, pos, k_want, (int)ignore_eos,
-                                    &td);
-                  if (td.p_len > k_want)
-                    td.p_len = k_want;
-                  if (td.p_len >= 1u) {
-                    from_neural_draft = 1;
-                    if (td.alt_len > 0u && td.fork_p < td.p_len) {
-                      if (td.alt_len > MTP_TREE_MAX_ALT)
-                        td.alt_len = MTP_TREE_MAX_ALT;
-                      if (td.fork_p + td.alt_len > k_want)
-                        td.alt_len = k_want - td.fork_p;
-                      if (td.p_len + td.alt_len > QWEN_SPEC_ROLLBACK_SLOTS)
-                        td.alt_len = QWEN_SPEC_ROLLBACK_SLOTS - td.p_len;
-                    } else {
-                      td.alt_len = 0u;
-                    }
-                    if (td.alt_len > 0u) {
-                      use_tree = 1;
-                      draft_k = td.p_len;
-                    } else {
-                      for (unsigned d = 0u; d < td.p_len; d++)
-                        draft[d] = td.prim[d];
-                      draft_k = td.p_len;
-                    }
-                  }
-                } else {
-                  draft_k = neural_generate(token_hist, pos, cur_token, k_want,
-                                            (int)ignore_eos, draft);
-                  if (draft_k >= 1u)
-                    from_neural_draft = 1;
-                }
+                draft_k = neural_generate(token_hist, pos, cur_token, k_want,
+                                          (int)ignore_eos, draft);
+                if (draft_k >= 1u)
+                  from_neural_draft = 1;
               }
             }
           }
           int from_2gram = (match_len == 2u);
           if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {
-            unsigned verify_pos = pos;
-            unsigned lin_batch_n = 0u;
-            unsigned lin_argmax[QWEN_SPEC_MAX_BATCH];
-            unsigned lin_draft[QWEN_SPEC_ROLLBACK_SLOTS];
-            int lin_nan[QWEN_SPEC_MAX_BATCH];
-            uint8_t lin_slots[QWEN_SPEC_MAX_BATCH];
-            int projected_alt = 0;
-            unsigned drafted_count = draft_k;
+            unsigned batch_n = 1u + draft_k;
+            unsigned verify_toks[QWEN_SPEC_MAX_BATCH];
+            verify_toks[0] = cur_token;
+            for (unsigned d = 0; d < draft_k; d++)
+              verify_toks[1u + d] = draft[d];
+            unsigned argmax_out[QWEN_SPEC_MAX_BATCH];
+            int nan_out[QWEN_SPEC_MAX_BATCH];
             float spec_best_val0 = 0.0f;
             float *spec_logits_dst =
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
@@ -1376,134 +1342,44 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     : (float *)0;
             unsigned spec_prune_start =
                 (!sampler_enabled || in_thinking) ? 0u : 1u;
-            if (use_tree) {
-              unsigned alt_start = td.fork_p + 1u;
-              unsigned alt_end = alt_start + td.alt_len;
-              unsigned batch_n = 1u + td.p_len + td.alt_len;
-              unsigned verify_toks[QWEN_SPEC_MAX_BATCH];
-              verify_toks[0] = cur_token;
-              for (unsigned m = 0u; m < td.fork_p; m++)
-                verify_toks[1u + m] = td.prim[m];
-              for (unsigned j = 0u; j < td.alt_len; j++)
-                verify_toks[alt_start + j] = td.alt[j];
-              for (unsigned m = td.fork_p; m < td.p_len; m++)
-                verify_toks[alt_end + (m - td.fork_p)] = td.prim[m];
-              unsigned tree_draft_toks[QWEN_SPEC_MAX_BATCH];
-              for (unsigned b = 0u; b + 1u < batch_n; b++) {
-                if (b < td.fork_p) {
-                  tree_draft_toks[b] = td.prim[b];
-                } else if (b == td.fork_p) {
-                  tree_draft_toks[b] = td.prim[td.fork_p];
-                } else if (b < alt_end - 1u) {
-                  tree_draft_toks[b] = td.alt[b - alt_start + 1u];
-                } else if (b == alt_end - 1u) {
-                  tree_draft_toks[b] = 0xffffffffu;
-                } else {
-                  tree_draft_toks[b] =
-                      td.prim[td.fork_p + 1u + (b - alt_end)];
-                }
-              }
-              unsigned spec_argmax[QWEN_SPEC_MAX_BATCH];
-              int spec_nan[QWEN_SPEC_MAX_BATCH];
-              model_forward_batch_spec_tree(
-                  verify_toks, td.p_len, td.fork_p, td.alt_len, verify_pos,
-                  (int)ignore_eos, tree_draft_toks, spec_prune_start,
-                  spec_argmax, spec_nan, spec_logits_dst, &spec_best_val0);
-              projected_alt = 1;
-              for (unsigned m = 0u; m < td.fork_p; m++) {
-                if (spec_nan[m] || spec_argmax[m] != td.prim[m] ||
-                    model_end_of_generation(spec_argmax[m])) {
-                  projected_alt = 0;
-                  break;
-                }
-              }
-              if (projected_alt &&
-                  (spec_nan[td.fork_p] ||
-                   spec_argmax[td.fork_p] != td.alt[0] ||
-                   model_end_of_generation(spec_argmax[td.fork_p]))) {
-                projected_alt = 0;
-              }
-              if (projected_alt) {
-                lin_batch_n = 1u + td.fork_p + td.alt_len;
-                for (unsigned m = 0u; m <= td.fork_p; m++) {
-                  lin_slots[m] = (uint8_t)m;
-                  lin_argmax[m] = spec_argmax[m];
-                  lin_nan[m] = spec_nan[m];
-                }
-                for (unsigned j = 0u; j < td.alt_len; j++) {
-                  unsigned slot = alt_start + j;
-                  lin_slots[td.fork_p + 1u + j] = (uint8_t)slot;
-                  lin_argmax[td.fork_p + 1u + j] = spec_argmax[slot];
-                  lin_nan[td.fork_p + 1u + j] = spec_nan[slot];
-                }
-                for (unsigned m = 0u; m < td.fork_p; m++)
-                  lin_draft[m] = td.prim[m];
-                for (unsigned j = 0u; j < td.alt_len; j++)
-                  lin_draft[td.fork_p + j] = td.alt[j];
-              } else {
-                lin_batch_n = 1u + td.p_len;
-                for (unsigned m = 0u; m <= td.fork_p; m++) {
-                  lin_slots[m] = (uint8_t)m;
-                  lin_argmax[m] = spec_argmax[m];
-                  lin_nan[m] = spec_nan[m];
-                }
-                for (unsigned m = td.fork_p; m < td.p_len; m++) {
-                  unsigned slot = alt_end + (m - td.fork_p);
-                  lin_slots[m + 1u] = (uint8_t)slot;
-                  lin_argmax[m + 1u] = spec_argmax[slot];
-                  lin_nan[m + 1u] = spec_nan[slot];
-                }
-                for (unsigned m = 0u; m < td.p_len; m++)
-                  lin_draft[m] = td.prim[m];
-              }
-              drafted_count = td.p_len + td.alt_len;
-            } else {
-              lin_batch_n = 1u + draft_k;
-              unsigned verify_toks[QWEN_SPEC_MAX_BATCH];
-              verify_toks[0] = cur_token;
-              for (unsigned d = 0; d < draft_k; d++) {
-                verify_toks[1u + d] = draft[d];
-                lin_draft[d] = draft[d];
-              }
-              unsigned spec_prune_end = lin_batch_n - 1u;
-              if (in_thinking && end_think_token > 0u) {
-                unsigned r_rem = reasoning_budget > reasoning_tokens
-                                     ? reasoning_budget - reasoning_tokens
-                                     : 0u;
-                if (r_rem < spec_prune_end)
-                  spec_prune_end = r_rem;
-              }
-              model_forward_batch_spec(
-                  verify_toks, lin_batch_n, verify_pos, lin_argmax, lin_nan,
-                  spec_logits_dst, (int)ignore_eos, draft, spec_prune_start,
-                  spec_prune_end, &spec_best_val0);
+            unsigned spec_prune_end = batch_n - 1u;
+            if (in_thinking && end_think_token > 0u) {
+              unsigned r_rem = reasoning_budget > reasoning_tokens
+                                   ? reasoning_budget - reasoning_tokens
+                                   : 0u;
+              if (r_rem < spec_prune_end)
+                spec_prune_end = r_rem;
             }
+            model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
+                                     nan_out, spec_logits_dst, (int)ignore_eos,
+                                     draft, spec_prune_start, spec_prune_end,
+                                     &spec_best_val0);
             unsigned accepted[QWEN_SPEC_MAX_BATCH];
             unsigned k = 0;
             if (!sampler_enabled) {
-              accepted[0] = lin_argmax[0];
+              accepted[0] = argmax_out[0];
               k = 1u;
-              while (k < lin_batch_n && !lin_nan[k] &&
-                     accepted[k - 1u] == lin_draft[k - 1u] &&
+              while (k < batch_n && !nan_out[k] &&
+                     accepted[k - 1u] == draft[k - 1u] &&
                      !model_end_of_generation(accepted[k - 1u])) {
-                accepted[k] = lin_argmax[k];
+                accepted[k] = argmax_out[k];
                 k++;
               }
               guest_spec_events++;
               guest_spec_accepted += k - 1u;
             } else {
-              if (!spec_logits_dst && !lin_nan[0]) {
-                SAMPLER_LOGITS[lin_argmax[0]] = spec_best_val0;
+              if (!spec_logits_dst && !nan_out[0]) {
+                SAMPLER_LOGITS[argmax_out[0]] = spec_best_val0;
               }
-              k = verify_spec_sampler(lin_batch_n, lin_argmax, lin_draft,
-                                      lin_nan, ignore_eos, accepted);
+              k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
+                                      ignore_eos, accepted);
             }
             if (from_neural_draft) {
               draft_events++;
               draft_accepted += k - 1u;
-              draft_drafted += drafted_count;
-              draft_adaptive_k = neural_update_adaptive_k(
-                  draft_adaptive_k, drafted_count, k - 1u);
+              draft_drafted += draft_k;
+              draft_adaptive_k =
+                  neural_update_adaptive_k(draft_adaptive_k, draft_k, k - 1u);
             } else {
               int weak_draft =
                   (from_2gram || (from_persist && match_len == 3u));
@@ -1543,25 +1419,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
               int stopped =
                   persistent_mode &&
                   __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE);
-              if (use_tree) {
-                int took_alt = (projected_alt && k > td.fork_p + 1u);
-                if (!took_alt && k == 1u + td.p_len) {
-                  model_spec_commit_full();
-                } else if (!stopped) {
-                  if (took_alt) {
-                    model_spec_rollback_path(lin_slots, k, 1,
-                                             verify_pos + td.fork_p + 1u,
-                                             k - (td.fork_p + 1u));
-                  } else {
-                    model_spec_rollback_path(lin_slots, k, 0, 0u, 0u);
-                  }
-                }
-              } else {
-                if (k == lin_batch_n) {
-                  model_spec_commit_full();
-                } else if (!stopped) {
-                  model_spec_rollback(k);
-                }
+              if (k == batch_n) {
+                model_spec_commit_full();
+              } else if (!stopped) {
+                model_spec_rollback(k);
               }
               if (from_neural_draft && !stopped)
                 neural_sync_after_verify(k);
