@@ -1736,8 +1736,9 @@ dot_q6_k_4rows_spec_avx512_vnni(const uint8_t *base, size_t row_bytes,
               sq23_b);
           int32_t sa = hsum4_lane_epi32_lo(fold512_to_128_epi32(a0)) + Ba;
           int32_t sb = hsum4_lane_epi32_lo(fold512_to_128_epi32(a1)) + Bb;
-          __m128 fs2 = _mm_cvtepi32_ps(_mm_setr_epi32(sa, sb, 0, 0));
-          __m128 res = _mm_mul_ps(_mm_mul_ps(dw_pair, _mm_set1_ps(d_row[b])), fs2);
+          __m128 fs2 = _mm_cvtepi32_ps(_mm_setr_epi32(sa, 0, sb, 0));
+          __m128 dw_b = _mm_shuffle_ps(dw_pair, dw_pair, 0x50);
+          __m128 res = _mm_mul_ps(_mm_mul_ps(dw_b, _mm_set1_ps(d_row[b])), fs2);
           if (half == 0u)
             acc01_b01[b >> 1] = res;
           else
