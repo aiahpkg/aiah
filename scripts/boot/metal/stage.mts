@@ -32,8 +32,9 @@ export const modelBase = 4 * 1024 * 1024 * 1024
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
-export const mtpWeightType = 12 // GGML_TYPE_Q4_K
-export const mtpExpectedBytes = 67_887_104
+export const mtpWeightType = 12 // GGML_TYPE_Q4_K (base)
+export const mtpQ6kMask = 0x8d // Q4_K_M: fc, k_proj, v_proj, down_proj = Q6_K
+export const mtpExpectedBytes = 78_700_544
 
 export interface MtpShardSpec {
   filename: string
@@ -225,11 +226,13 @@ export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
       const magic = hdr.readUInt32LE(0)
       const version = hdr.readUInt32LE(4)
       const weightType = hdr.readUInt32LE(32)
+      const q6kMask = hdr.readUInt32LE(36)
       const totalBytes = hdr.readBigUInt64LE(40)
       return (
         magic === mtpMagic &&
         version === mtpVersion &&
         weightType === mtpWeightType &&
+        q6kMask === mtpQ6kMask &&
         totalBytes === st.size
       )
     } finally {

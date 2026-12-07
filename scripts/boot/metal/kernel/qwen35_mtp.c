@@ -31,7 +31,7 @@ typedef struct {
   uint32_t o_in;        /* 4096 */
   uint32_t head_dim;    /* 256 */
   uint32_t weight_type; /* 12 = GGML_TYPE_Q4_K, 14 = GGML_TYPE_Q6_K */
-  uint32_t reserved;
+  uint32_t q6k_mask;    /* bit i = 1 -> matrix i is Q6_K instead of weight_type */
   uint64_t total_bytes;
   /* 7 F32 norm offsets (already +1.0f folded from GemmaRMSNorm), 64B aligned: */
   uint64_t off_pre_fc_norm_emb; /* [2560] F32 */
@@ -260,13 +260,23 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
   if (hdr.hidden != MTP_HIDDEN || hdr.ffn != MTP_FFN ||
       hdr.q_dim != MTP_Q_DIM || hdr.kv_dim != MTP_KV_DIM ||
       hdr.o_in != MTP_O_IN || hdr.head_dim != MTP_HEAD_DIM ||
-      (hdr.weight_type != GGML_TYPE_Q4_K && hdr.weight_type != GGML_TYPE_Q6_K))
+      (hdr.weight_type != GGML_TYPE_Q4_K && hdr.weight_type != GGML_TYPE_Q6_K) ||
+      (hdr.q6k_mask & ~0xffu) != 0u)
     return 0;
   if (hdr.total_bytes < sizeof(AiahMtpHeader) || hdr.total_bytes > bytes)
     return 0;
 
   uint64_t tb = hdr.total_bytes;
   uint32_t wt = hdr.weight_type;
+  uint32_t qm = hdr.q6k_mask;
+  uint32_t wt0 = (qm & (1u << 0)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt1 = (qm & (1u << 1)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt2 = (qm & (1u << 2)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt3 = (qm & (1u << 3)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt4 = (qm & (1u << 4)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt5 = (qm & (1u << 5)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt6 = (qm & (1u << 6)) ? GGML_TYPE_Q6_K : wt;
+  uint32_t wt7 = (qm & (1u << 7)) ? GGML_TYPE_Q6_K : wt;
   if (!mtp_bind_tensor(hdr.off_pre_fc_norm_emb, MTP_HIDDEN, 1u, GGML_TYPE_F32,
                        tb, &mtp_pre_fc_norm_emb) ||
       !mtp_bind_tensor(hdr.off_pre_fc_norm_hid, MTP_HIDDEN, 1u, GGML_TYPE_F32,
@@ -281,20 +291,20 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
                        &mtp_k_norm) ||
       !mtp_bind_tensor(hdr.off_final_norm, MTP_HIDDEN, 1u, GGML_TYPE_F32, tb,
                        &mtp_final_norm) ||
-      !mtp_bind_tensor(hdr.off_fc, MTP_FC_IN, MTP_HIDDEN, wt, tb, &mtp_fc) ||
-      !mtp_bind_tensor(hdr.off_q_proj, MTP_HIDDEN, MTP_Q_DIM, wt, tb,
+      !mtp_bind_tensor(hdr.off_fc, MTP_FC_IN, MTP_HIDDEN, wt0, tb, &mtp_fc) ||
+      !mtp_bind_tensor(hdr.off_q_proj, MTP_HIDDEN, MTP_Q_DIM, wt1, tb,
                        &mtp_q_proj) ||
-      !mtp_bind_tensor(hdr.off_k_proj, MTP_HIDDEN, MTP_KV_DIM, wt, tb,
+      !mtp_bind_tensor(hdr.off_k_proj, MTP_HIDDEN, MTP_KV_DIM, wt2, tb,
                        &mtp_k_proj) ||
-      !mtp_bind_tensor(hdr.off_v_proj, MTP_HIDDEN, MTP_KV_DIM, wt, tb,
+      !mtp_bind_tensor(hdr.off_v_proj, MTP_HIDDEN, MTP_KV_DIM, wt3, tb,
                        &mtp_v_proj) ||
-      !mtp_bind_tensor(hdr.off_o_proj, MTP_O_IN, MTP_HIDDEN, wt, tb,
+      !mtp_bind_tensor(hdr.off_o_proj, MTP_O_IN, MTP_HIDDEN, wt4, tb,
                        &mtp_o_proj) ||
-      !mtp_bind_tensor(hdr.off_gate_proj, MTP_HIDDEN, MTP_FFN, wt, tb,
+      !mtp_bind_tensor(hdr.off_gate_proj, MTP_HIDDEN, MTP_FFN, wt5, tb,
                        &mtp_gate_proj) ||
-      !mtp_bind_tensor(hdr.off_up_proj, MTP_HIDDEN, MTP_FFN, wt, tb,
+      !mtp_bind_tensor(hdr.off_up_proj, MTP_HIDDEN, MTP_FFN, wt6, tb,
                        &mtp_up_proj) ||
-      !mtp_bind_tensor(hdr.off_down_proj, MTP_FFN, MTP_HIDDEN, wt, tb,
+      !mtp_bind_tensor(hdr.off_down_proj, MTP_FFN, MTP_HIDDEN, wt7, tb,
                        &mtp_down_proj))
     return 0;
 
@@ -1147,8 +1157,11 @@ static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  quant_batch_u8_act =
-      (use_avx512_vnni && mtp_fc.type == GGML_TYPE_Q6_K) ? 1 : 0;
+  quant_batch_u8_act = (use_avx512_vnni && mtp_fc.type == GGML_TYPE_Q6_K &&
+                        mtp_k_proj.type == GGML_TYPE_Q6_K &&
+                        mtp_v_proj.type == GGML_TYPE_Q6_K)
+                           ? 1
+                           : 0;
   mtb_hist = hist;
   mtb_start_pos = start_pos;
   mtb_batch_n = batch_n;

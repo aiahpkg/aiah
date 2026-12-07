@@ -53,6 +53,11 @@
 
 #define PACK_THREADS 4u
 #define ROW_CHUNK 64u
+/* Mixed Q4_K_M bitmask: bit i=1 -> matrix i uses Q6_K instead of Q4_K.
+ * Bits: 0=fc, 1=q_proj, 2=k_proj, 3=v_proj, 4=o_proj, 5=gate, 6=up, 7=down.
+ * Q4_K_M keeps fc, k_proj, v_proj, and down_proj at Q6_K (0x8D) while keeping
+ * q_proj, o_proj, gate_proj, and up_proj (65% of layer) at Q4_K -> 78.70 MB. */
+#define AIAH_MTP_Q6K_MASK_Q4KM 0x8du
 
 typedef struct {
   uint32_t magic;
@@ -64,7 +69,7 @@ typedef struct {
   uint32_t o_in;         /* 4096 */
   uint32_t head_dim;     /* 256 */
   uint32_t weight_type;  /* 12 = GGML_TYPE_Q4_K (default), 14 = GGML_TYPE_Q6_K */
-  uint32_t reserved;
+  uint32_t q6k_mask;     /* bit i = 1 -> matrix i is Q6_K instead of weight_type */
   uint64_t total_bytes;
   /* 7 F32 norm offsets (ALREADY +1.0f folded from GemmaRMSNorm!), 64-byte aligned: */
   uint64_t off_pre_fc_norm_emb; /* [2560] F32 */
@@ -871,6 +876,8 @@ typedef struct {
   uint8_t *dst;
   uint32_t rows;
   uint32_t cols;
+  quantize_block_fn quantize_fn;
+  uint32_t block_bytes;
 } MatrixTask;
 
 typedef struct {
@@ -878,15 +885,11 @@ typedef struct {
   size_t num_tasks;
   size_t *task_chunk_prefix;
   size_t total_chunks;
-  quantize_block_fn quantize_fn;
-  uint32_t block_bytes;
   atomic_size_t next_chunk;
 } PackWork;
 
 static void *pack_worker(void *arg) {
   PackWork *work = (PackWork *)arg;
-  quantize_block_fn qfn = work->quantize_fn;
-  const uint32_t block_bytes = work->block_bytes;
   for (;;) {
     size_t chunk_idx = atomic_fetch_add_explicit(&work->next_chunk, 1u, memory_order_relaxed);
     if (chunk_idx >= work->total_chunks) {
@@ -897,6 +900,8 @@ static void *pack_worker(void *arg) {
       ti++;
     }
     const MatrixTask *t = &work->tasks[ti];
+    quantize_block_fn qfn = t->quantize_fn;
+    const uint32_t block_bytes = t->block_bytes;
     size_t local_chunk = chunk_idx - work->task_chunk_prefix[ti];
     uint32_t r0 = (uint32_t)(local_chunk * ROW_CHUNK);
     uint32_t r1 = r0 + ROW_CHUNK;
@@ -985,15 +990,29 @@ static inline uint64_t qk_matrix_bytes(uint32_t rows, uint32_t cols, uint32_t bl
 }
 
 #ifndef AIAH_MTP_PACK_NO_MAIN
+static inline uint32_t matrix_type_for(uint32_t base_type, uint32_t q6k_mask, unsigned idx) {
+  return (q6k_mask & (1u << idx)) ? AIAH_GGML_TYPE_Q6_K : base_type;
+}
+
+static inline uint32_t block_bytes_for(uint32_t wtype) {
+  return (wtype == AIAH_GGML_TYPE_Q6_K) ? AIAH_Q6_K_BLOCK_BYTES : AIAH_Q4_K_BLOCK_BYTES;
+}
+
 int main(int argc, char **argv) {
   uint32_t weight_type = AIAH_GGML_TYPE_Q4_K;
-  uint32_t block_bytes = AIAH_Q4_K_BLOCK_BYTES;
+  uint32_t q6k_mask = AIAH_MTP_Q6K_MASK_Q4KM;
   const char *pos_args[3];
   int pos_count = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--q6k") == 0) {
       weight_type = AIAH_GGML_TYPE_Q6_K;
-      block_bytes = AIAH_Q6_K_BLOCK_BYTES;
+      q6k_mask = 0u;
+    } else if (strcmp(argv[i], "--q4k") == 0) {
+      weight_type = AIAH_GGML_TYPE_Q4_K;
+      q6k_mask = 0u;
+    } else if (strcmp(argv[i], "--q4km") == 0) {
+      weight_type = AIAH_GGML_TYPE_Q4_K;
+      q6k_mask = AIAH_MTP_Q6K_MASK_Q4KM;
     } else if (pos_count < 3) {
       pos_args[pos_count++] = argv[i];
     } else {
@@ -1002,7 +1021,7 @@ int main(int argc, char **argv) {
     }
   }
   if (pos_count != 3) {
-    fprintf(stderr, "Usage: %s [--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--q4km|--q4k|--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
     return 2;
   }
 
@@ -1018,6 +1037,13 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  uint32_t mtypes[8];
+  uint32_t mblk[8];
+  for (unsigned i = 0; i < 8u; i++) {
+    mtypes[i] = matrix_type_for(weight_type, q6k_mask, i);
+    mblk[i] = block_bytes_for(mtypes[i]);
+  }
+
   AiahMtpHeader hdr;
   memset(&hdr, 0, sizeof(hdr));
   hdr.magic = AIAH_MTP_MAGIC;
@@ -1029,7 +1055,7 @@ int main(int argc, char **argv) {
   hdr.o_in = AIAH_MTP_O_IN;
   hdr.head_dim = AIAH_MTP_HEAD_DIM;
   hdr.weight_type = weight_type;
-  hdr.reserved = 0u;
+  hdr.q6k_mask = q6k_mask;
 
   uint64_t off = AIAH_MTP_HEADER_BYTES;
   hdr.off_pre_fc_norm_emb = off; off = align64(off + (uint64_t)AIAH_MTP_HIDDEN * sizeof(float));
@@ -1040,14 +1066,14 @@ int main(int argc, char **argv) {
   hdr.off_k_norm = off;          off = align64(off + (uint64_t)AIAH_MTP_HEAD_DIM * sizeof(float));
   hdr.off_final_norm = off;      off = align64(off + (uint64_t)AIAH_MTP_HIDDEN * sizeof(float));
 
-  hdr.off_fc = off;        off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u, block_bytes));
-  hdr.off_q_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN, block_bytes));
-  hdr.off_k_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, block_bytes));
-  hdr.off_v_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, block_bytes));
-  hdr.off_o_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_O_IN, block_bytes));
-  hdr.off_gate_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, block_bytes));
-  hdr.off_up_proj = off;   off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, block_bytes));
-  hdr.off_down_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_FFN, block_bytes));
+  hdr.off_fc = off;        off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u, mblk[0]));
+  hdr.off_q_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN, mblk[1]));
+  hdr.off_k_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, mblk[2]));
+  hdr.off_v_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, mblk[3]));
+  hdr.off_o_proj = off;    off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_O_IN, mblk[4]));
+  hdr.off_gate_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, mblk[5]));
+  hdr.off_up_proj = off;   off = align64(off + qk_matrix_bytes(AIAH_MTP_FFN, AIAH_MTP_HIDDEN, mblk[6]));
+  hdr.off_down_proj = off; off = align64(off + qk_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_FFN, mblk[7]));
   hdr.total_bytes = off;
 
   int out_fd = -1;
@@ -1069,16 +1095,18 @@ int main(int argc, char **argv) {
   convert_norm_bf16_plus1(shard2 + 26224640u, (float *)(out + hdr.off_k_norm), AIAH_MTP_HEAD_DIM);
   convert_norm_bf16_plus1(shard2 + 99625984u, (float *)(out + hdr.off_final_norm), AIAH_MTP_HIDDEN);
 
-  /* 8 BF16 projection matrices -> Q4_K (or Q6_K) in parallel across 4 threads. */
+  quantize_block_fn q4_fn = select_quantize_fn(AIAH_GGML_TYPE_Q4_K);
+  quantize_block_fn q6_fn = select_quantize_fn(AIAH_GGML_TYPE_Q6_K);
+  /* 8 BF16 projection matrices -> Q4_K / Q6_K in parallel across 4 threads. */
   const MatrixTask tasks[8] = {
-      {(const uint16_t *)(shard2 + 0u), out + hdr.off_fc, AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u},
-      {(const uint16_t *)(shard2 + 52440064u), out + hdr.off_q_proj, AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN},
-      {(const uint16_t *)(shard2 + 26225152u), out + hdr.off_k_proj, AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN},
-      {(const uint16_t *)(shard2 + 94383104u), out + hdr.off_v_proj, AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN},
-      {(const uint16_t *)(shard2 + 31468032u), out + hdr.off_o_proj, AIAH_MTP_HIDDEN, AIAH_MTP_O_IN},
-      {(const uint16_t *)(shard1 + 47185920u), out + hdr.off_gate_proj, AIAH_MTP_FFN, AIAH_MTP_HIDDEN},
-      {(const uint16_t *)(shard1 + 94371840u), out + hdr.off_up_proj, AIAH_MTP_FFN, AIAH_MTP_HIDDEN},
-      {(const uint16_t *)(shard1 + 0u), out + hdr.off_down_proj, AIAH_MTP_HIDDEN, AIAH_MTP_FFN},
+      {(const uint16_t *)(shard2 + 0u), out + hdr.off_fc, AIAH_MTP_HIDDEN, AIAH_MTP_HIDDEN * 2u, mtypes[0] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[0]},
+      {(const uint16_t *)(shard2 + 52440064u), out + hdr.off_q_proj, AIAH_MTP_Q_DIM, AIAH_MTP_HIDDEN, mtypes[1] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[1]},
+      {(const uint16_t *)(shard2 + 26225152u), out + hdr.off_k_proj, AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, mtypes[2] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[2]},
+      {(const uint16_t *)(shard2 + 94383104u), out + hdr.off_v_proj, AIAH_MTP_KV_DIM, AIAH_MTP_HIDDEN, mtypes[3] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[3]},
+      {(const uint16_t *)(shard2 + 31468032u), out + hdr.off_o_proj, AIAH_MTP_HIDDEN, AIAH_MTP_O_IN, mtypes[4] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[4]},
+      {(const uint16_t *)(shard1 + 47185920u), out + hdr.off_gate_proj, AIAH_MTP_FFN, AIAH_MTP_HIDDEN, mtypes[5] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[5]},
+      {(const uint16_t *)(shard1 + 94371840u), out + hdr.off_up_proj, AIAH_MTP_FFN, AIAH_MTP_HIDDEN, mtypes[6] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[6]},
+      {(const uint16_t *)(shard1 + 0u), out + hdr.off_down_proj, AIAH_MTP_HIDDEN, AIAH_MTP_FFN, mtypes[7] == AIAH_GGML_TYPE_Q6_K ? q6_fn : q4_fn, mblk[7]},
   };
 
   size_t prefix[8];
@@ -1093,8 +1121,6 @@ int main(int argc, char **argv) {
   work.num_tasks = 8u;
   work.task_chunk_prefix = prefix;
   work.total_chunks = total_chunks;
-  work.quantize_fn = select_quantize_fn(weight_type);
-  work.block_bytes = block_bytes;
   atomic_init(&work.next_chunk, 0u);
 
   pthread_t threads[PACK_THREADS - 1u];
