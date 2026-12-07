@@ -3496,6 +3496,364 @@ console.log('publish-oci-ok')
             shutil.rmtree(guest_dir, ignore_errors=True)
             shutil.rmtree(cache_dir, ignore_errors=True)
 
+    def test_prefix_v4_abi_and_mtp_cache_layout_slices(self):
+        self.assertEqual(metal.PREFIX_CACHE_ABI, "qwen35-4b-q6_k-prefix-v4")
+        for ctx in (4096, 32768):
+            layout = metal.mtp_cache_layout(ctx)
+            self.assertIsNotNone(layout)
+            self.assertEqual(layout["meta"], 0)
+            self.assertEqual(layout["target_h"], 128)
+            for key in ("meta", "target_h", "kv_k", "kv_v", "attn_scores", "dyn_rows", "dyn_ids", "dyn_bitmap"):
+                self.assertEqual(layout[key] % 64, 0)
+            self.assertEqual(len(layout["ram_slots"]), metal.MTP_RAM_CACHE_SLOTS)
+            for kv_off, lh_off in layout["ram_slots"]:
+                self.assertEqual(kv_off % 64, 0)
+                self.assertEqual(lh_off % 64, 0)
+            self.assertLessEqual(layout["end"], metal.MTP_DRAFT_CACHE_BYTES)
+
+        slot0_544 = metal.mtp_slot0_slices(32768, 544)
+        self.assertEqual(len(slot0_544), 10)
+        self.assertEqual(slot0_544[0], (0, 16))
+        self.assertEqual(sum(length for _, length in slot0_544), 16 + 8 * 543 * 512 + 5120)
+
+        ram5_240 = metal.mtp_ram_slot_slices(32768, 5, 240)
+        self.assertEqual(len(ram5_240), 11)
+        # Non-clobbering header slices: [0..7] magic/version + [48..55] ram_slots[4] only.
+        self.assertEqual(ram5_240[0], (0, 8))
+        self.assertEqual(ram5_240[1], (16 + 4 * 8, 8))
+        self.assertEqual(sum(length for _, length in ram5_240), 16 + 8 * 239 * 512 + 5120)
+
+    def test_prefix_v4_mtp_slot0_and_ram_slot_persist_hydrate_and_graceful_skip(self):
+        ctx = metal.DEFAULT_CONTEXT
+        guest_dir = tempfile.mkdtemp(prefix="aiah-mtp-v4-guest-")
+        cache_dir = tempfile.mkdtemp(prefix="aiah-mtp-v4-cache-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-mtp-v4-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        pathlib.Path(guest_dir, "mtp.bin").write_bytes(b"MTP1" + b"\x00" * 4092)
+        try:
+            class FakeMtpWarmProc:
+                def __init__(self, expected_tokens_by_prefix):
+                    self.writes = []
+                    self.expected_tokens = expected_tokens_by_prefix
+                    self.replies = []
+                    self.stdin = self
+                    self.stdout = self
+                    self._closed = False
+
+                def poll(self):
+                    return None
+
+                def write(self, data):
+                    self.writes.append(data)
+                    if data.startswith("sync-out-batch\n"):
+                        self.replies.append("synced\n")
+                    elif data.startswith("sync-draft-out-slices "):
+                        rest = data.removeprefix("sync-draft-out-slices ").strip()
+                        parts = rest.split()
+                        out_path = parts[0]
+                        count = int(parts[1])
+                        total_len = sum(int(parts[2 + 2 * i + 1]) for i in range(count))
+                        toks = 544 if "mtp-cache.bin" in out_path else 240
+                        hdr = metal.struct.pack(
+                            "<4I",
+                            metal.MTP_PERSIST_MAGIC,
+                            metal.MTP_PERSIST_VERSION,
+                            toks,
+                            0,
+                        )
+                        with open(out_path, "wb") as handle:
+                            handle.write(hdr + b"\xab" * (total_len - len(hdr)))
+                        self.replies.append("synced\n")
+                    elif data.startswith("quit"):
+                        self._closed = True
+
+                def flush(self):
+                    pass
+
+                def close(self):
+                    self._closed = True
+
+                def readline(self):
+                    return self.replies.pop(0) if self.replies else ""
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertTrue(adapter1._mtp_active())
+                fake_proc = FakeMtpWarmProc({"slot0": 544, "ram": 240})
+                adapter1._warm_proc = fake_proc
+
+                review_static = [100 + i for i in range(496)]
+                review_req = review_static + [9000 + i for i in range(64)]  # 560 -> Slot 0 saves 544
+                tools_static = [5000 + i for i in range(240)]
+                tools_req = tools_static + [7000 + i for i in range(16)]    # 256 -> RAM slot saves 240
+
+                with mock.patch.object(adapter1, "_can_use_warm_guest", return_value=True):
+                    self.assertEqual(adapter1._prefix_plan(review_req, static_checkpoint=496), (0, 544))
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+
+                    self.assertEqual(adapter1._prefix_plan(tools_req, static_checkpoint=240), (0, 240))
+                    tools_slot = adapter1._pending_static_ram_slot
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+
+                slot0_meta = json.loads((pathlib.Path(cache_dir) / "prefix-cache.json").read_text("utf-8"))
+                self.assertEqual(slot0_meta["abi"], metal.PREFIX_CACHE_ABI)
+                self.assertEqual(slot0_meta["mtp_file"], "mtp-cache.bin")
+                self.assertEqual(slot0_meta["mtp_tokens"], 544)
+                self.assertTrue((pathlib.Path(cache_dir) / "mtp-cache.bin").is_file())
+
+                slots_meta = json.loads((pathlib.Path(cache_dir) / "prefix-cache-slots.json").read_text("utf-8"))
+                self.assertEqual(slots_meta["slots"][0]["mtp_file"], f"mtp-slot-{tools_slot}.bin")
+                self.assertEqual(slots_meta["slots"][0]["mtp_tokens"], 240)
+                self.assertTrue((pathlib.Path(cache_dir) / f"mtp-slot-{tools_slot}.bin").is_file())
+            finally:
+                adapter1._warm_proc = None
+                adapter1.close()
+
+            # Fresh warm adapter loads BOTH prefix bins and MTP bins and issues sync-draft-in-slices.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
+                 mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
+                adapter2 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertIsNotNone(adapter2._deferred_mtp_bin)
+                self.assertEqual(adapter2._deferred_mtp_bin[1], 544)
+                self.assertEqual(len(adapter2._deferred_mtp_slot_bins), 1)
+                self.assertEqual(adapter2._deferred_mtp_slot_bins[0][0], tools_slot)
+
+                writes_in = []
+
+                class FakeBootProc:
+                    def __init__(self):
+                        self._lines = iter(["ISA: avx512-vnni\n", "guest-ready\n"])
+                        self.stdin = self
+                        self.stdout = self
+
+                    def poll(self):
+                        return None
+
+                    def __iter__(self):
+                        return self._lines
+
+                    def write(self, data):
+                        writes_in.append(data)
+
+                    def flush(self):
+                        pass
+
+                    def close(self):
+                        pass
+
+                    def readline(self):
+                        return "synced\n"
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                with mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=FakeBootProc()):
+                    adapter2._ensure_warm_guest()
+
+                self.assertEqual(len(writes_in), 4)
+                self.assertTrue(writes_in[0].startswith("sync-file-in 544 "))
+                self.assertTrue(writes_in[1].startswith("sync-file-in 0 "))
+                self.assertTrue(
+                    writes_in[2].startswith(
+                        f"sync-draft-in-slices {pathlib.Path(cache_dir) / 'mtp-cache.bin'} 10 "
+                    )
+                )
+                self.assertTrue(
+                    writes_in[3].startswith(
+                        f"sync-draft-in-slices {pathlib.Path(cache_dir) / f'mtp-slot-{tools_slot}.bin'} 11 "
+                    )
+                )
+                self.assertIsNone(adapter2._deferred_mtp_bin)
+                self.assertEqual(adapter2._deferred_mtp_slot_bins, [])
+            finally:
+                adapter2._warm_proc = None
+                adapter2.close()
+
+            # Missing/corrupt MTP companion file must gracefully skip MTP while keeping Slot 0 intact.
+            (pathlib.Path(cache_dir) / "mtp-cache.bin").unlink()
+            (pathlib.Path(cache_dir) / f"mtp-slot-{tools_slot}.bin").write_bytes(b"corrupt")
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
+                 mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
+                adapter3 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertEqual(adapter3.persistent_checkpoint, 544)
+                self.assertIsNotNone(adapter3._deferred_prefix_bin)
+                self.assertIsNone(adapter3._deferred_mtp_bin)
+                self.assertEqual(adapter3._deferred_mtp_slot_bins, [])
+            finally:
+                adapter3.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_write_logits_zero_for_pure_greedy_sampler_and_one_for_nongreedy(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-wlogits-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-wlogits-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            tok = mock.MagicMock(
+                side_effect=lambda op, _payload=None: {"token": 42} if op == "sample" else {"ready": True}
+            )
+            with mock.patch.object(metal, "TokenizerProcess", return_value=tok):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path,
+                )
+            try:
+                sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-wlogits-sampler-")
+                os.ftruncate(sampler_fd, metal.SAMPLER_BYTES)
+                adapter._warm_sampler_fd = sampler_fd
+                adapter._warm_sampler_path = sampler_path
+
+                class FakeProc:
+                    def __init__(self):
+                        self.stdin = self
+                        self.stdout = self
+                        self.with_sampler = False
+
+                    def poll(self):
+                        return None
+
+                    def __iter__(self):
+                        if self.with_sampler:
+                            return iter(["sample\n", "token 42\n", "request-done\n"])
+                        return iter(["token 42\n", "request-done\n"])
+
+                    def write(self, _data):
+                        pass
+
+                    def flush(self):
+                        pass
+
+                    def close(self):
+                        pass
+
+                    def readline(self):
+                        return "request-done\n"
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                fake_proc = FakeProc()
+                adapter._warm_proc = fake_proc
+                cases = [
+                    (None, 0),
+                    ({"temperature": 0, "top_k": 1, "presence_penalty": 0, "frequency_penalty": 0}, 0),
+                    ({"temperature": 0.7, "top_k": 40, "presence_penalty": 0, "frequency_penalty": 0}, 1),
+                    ({"temperature": 0, "top_k": 1, "presence_penalty": 0.5, "frequency_penalty": 0}, 1),
+                ]
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.object(adapter, "_ensure_warm_guest", return_value=fake_proc):
+                    for sampler_cfg, expected_write_logits in cases:
+                        fake_proc.with_sampler = sampler_cfg is not None
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            adapter.generate([1, 2, 3], 1, sampler=sampler_cfg)
+                        req = metal.struct.unpack(
+                            "<13I",
+                            metal._pread_exact(adapter._warm_sampler_fd, 52, metal.PERSISTENT_REQ_BYTES),
+                        )
+                        self.assertEqual(req[12], expected_write_logits, f"Failed for sampler={sampler_cfg}")
+            finally:
+                adapter._warm_proc = None
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
+    def test_wait_for_stage_file_orders_tokenizer_before_stage_and_pidfile_atomic(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-stage-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-stage-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        stage_file = os.path.join(guest_dir, ".staged-ready")
+        pid_file = os.path.join(guest_dir, "nested", "serve.pid")
+        try:
+            metal._write_pidfile(pid_file)
+            self.assertEqual(pathlib.Path(pid_file).read_text("utf-8"), f"{os.getpid()}\n")
+
+            events = []
+
+            def fake_tokenizer_init(_bin, _model):
+                events.append(("tokenizer_started", os.path.exists(stage_file)))
+                return mock.MagicMock()
+
+            def release_stage():
+                metal.time.sleep(0.05)
+                pathlib.Path(guest_dir, "mtp.bin").write_bytes(b"MTP1" + b"\x00" * 60)
+                events.append(("stage_written", True))
+                pathlib.Path(stage_file).write_text("ok\n", encoding="utf-8")
+
+            def fake_warm_start(self_adapter):
+                events.append(("warm_started", self_adapter._mtp_active()))
+                return None
+
+            worker = threading.Thread(target=release_stage, daemon=True)
+            worker.start()
+            with mock.patch.object(metal, "TokenizerProcess", side_effect=fake_tokenizer_init), \
+                 mock.patch.object(metal.MetalAdapter, "start_warm_guest_background", fake_warm_start):
+                adapter = metal.MetalAdapter(
+                    guest_dir,
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                    start_warm_guest=True,
+                    wait_for_stage_file=stage_file,
+                    stage_wait_timeout=5.0,
+                )
+            worker.join(timeout=2.0)
+            try:
+                self.assertEqual(
+                    events,
+                    [
+                        ("tokenizer_started", False),
+                        ("stage_written", True),
+                        ("warm_started", True),
+                    ],
+                )
+                self.assertEqual(adapter.draft_model_path, os.path.join(guest_dir, "mtp.bin"))
+            finally:
+                adapter.close()
+
+            # Timeout path raises TimeoutError cleanly.
+            missing_stage = os.path.join(guest_dir, ".never-created")
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                with self.assertRaises(TimeoutError):
+                    metal.MetalAdapter(
+                        guest_dir,
+                        "unused-tokenizer",
+                        context=metal.DEFAULT_CONTEXT,
+                        model=model_path,
+                        wait_for_stage_file=missing_stage,
+                        stage_wait_timeout=0.05,
+                    )
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

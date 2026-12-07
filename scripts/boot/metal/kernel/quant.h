@@ -16,10 +16,11 @@ typedef struct {
 // Double-buffered single-token Q8_K activation banks (2 x 15 KiB, L1d-resident)
 // so fused producers (e.g. matvec_swiglu_worker) can quantize their output into
 // the alternate bank while all vCPUs are still reading the active input bank.
-static BlockQ8K act_q8_k_banks[2][QUANT_Q8K_BLOCKS]
+#if AIAH_DEF_MAIN
+AIAH_API BlockQ8K act_q8_k_banks[2][QUANT_Q8K_BLOCKS]
     __attribute__((aligned(64)));
-static BlockQ8K *act_q8_k = act_q8_k_banks[0];
-static BlockQ8K *act_q8_k_alt = act_q8_k_banks[1];
+AIAH_API BlockQ8K *act_q8_k = act_q8_k_banks[0];
+AIAH_API BlockQ8K *act_q8_k_alt = act_q8_k_banks[1];
 #if AIAH_ENABLE_BATCH_PREFILL
 // +1 token stagger (129 * 256 B = 33,024 B) breaks exact 32 KiB / 8 KiB
 // power-of-2 L1d 12-way set aliasing across bi/pi blocks.
@@ -30,50 +31,83 @@ enum {
 // Double-buffered SoA transposed [block][token] batch Q8_K banks:
 // Splits qs[256] and bsums[16] (32 B stride, 2 tokens/cache line) from float d,
 // eliminating 32 B/token struct padding and L1d set conflicts.
-static int8_t act_q8_k_qs_banks[2][QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256]
+AIAH_API int8_t act_q8_k_qs_banks[2][QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256]
     __attribute__((aligned(64)));
-static int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs_banks[0];
-static int8_t (*act_q8_k_qs_alt)[AIAH_Q8K_QS_STRIDE][256] =
+AIAH_API int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs_banks[0];
+AIAH_API int8_t (*act_q8_k_qs_alt)[AIAH_Q8K_QS_STRIDE][256] =
     act_q8_k_qs_banks[1];
-static int16_t act_q8_k_bsums_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH][16]
+AIAH_API int16_t act_q8_k_bsums_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH][16]
     __attribute__((aligned(64)));
-static int16_t (*act_q8_k_bsums)[AIAH_PREFILL_BATCH][16] =
+AIAH_API int16_t (*act_q8_k_bsums)[AIAH_PREFILL_BATCH][16] =
     act_q8_k_bsums_banks[0];
-static int16_t (*act_q8_k_bsums_alt)[AIAH_PREFILL_BATCH][16] =
+AIAH_API int16_t (*act_q8_k_bsums_alt)[AIAH_PREFILL_BATCH][16] =
     act_q8_k_bsums_banks[1];
 // Contiguous float scale [block][token] for aligned 4-token SIMD loads.
-static float act_q8_k_batch_d_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH]
+AIAH_API float act_q8_k_batch_d_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH]
     __attribute__((aligned(64)));
-static float (*act_q8_k_batch_d)[AIAH_PREFILL_BATCH] =
+AIAH_API float (*act_q8_k_batch_d)[AIAH_PREFILL_BATCH] =
     act_q8_k_batch_d_banks[0];
-static float (*act_q8_k_batch_d_alt)[AIAH_PREFILL_BATCH] =
+AIAH_API float (*act_q8_k_batch_d_alt)[AIAH_PREFILL_BATCH] =
     act_q8_k_batch_d_banks[1];
+#endif
+#else
+extern BlockQ8K act_q8_k_banks[2][QUANT_Q8K_BLOCKS];
+extern BlockQ8K *act_q8_k;
+extern BlockQ8K *act_q8_k_alt;
+#if AIAH_ENABLE_BATCH_PREFILL
+enum {
+  AIAH_Q8K_QS_STRIDE = AIAH_PREFILL_BATCH + 1,
+  AIAH_Q8_0_T_STRIDE = AIAH_PREFILL_BATCH + 1
+};
+extern int8_t act_q8_k_qs_banks[2][QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256];
+extern int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256];
+extern int8_t (*act_q8_k_qs_alt)[AIAH_Q8K_QS_STRIDE][256];
+extern int16_t act_q8_k_bsums_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH][16];
+extern int16_t (*act_q8_k_bsums)[AIAH_PREFILL_BATCH][16];
+extern int16_t (*act_q8_k_bsums_alt)[AIAH_PREFILL_BATCH][16];
+extern float act_q8_k_batch_d_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH];
+extern float (*act_q8_k_batch_d)[AIAH_PREFILL_BATCH];
+extern float (*act_q8_k_batch_d_alt)[AIAH_PREFILL_BATCH];
+#endif
 #endif
 #endif
 
 #if AIAH_ENABLE_Q8_0 || AIAH_ENABLE_Q4_0
 enum { QUANT_Q8_0_T_MAX_WIDTH = 4096 };
-static int8_t act_q8_0_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH]
+#if AIAH_DEF_MAIN
+AIAH_API int8_t act_q8_0_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH]
     __attribute__((aligned(64)));
-static float act_q8_0_scale_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32]
+AIAH_API float act_q8_0_scale_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32]
     __attribute__((aligned(64)));
-static int32_t act_q8_0_xsum_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32]
+AIAH_API int32_t act_q8_0_xsum_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32]
     __attribute__((aligned(64)));
 #if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q8_0
 // Transposed compact int8 Q8_0 batch [pair64][token][64] (4 KiB per 32-token
 // L1d strip) + precomputed 128*sum(x) bias for bit-exact uint8 vpdpbusd Q8_0
 // GEMM (2x Port-0 throughput vs int16 vpdpwssd, zero vpmovsxbw, shared with
 // AVX2 K-outer Q8_0 tiling).
-static int8_t act_q8_0_t_qs8[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_Q8_0_T_STRIDE][64]
+AIAH_API int8_t act_q8_0_t_qs8[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_Q8_0_T_STRIDE][64]
     __attribute__((aligned(64)));
-static float act_q8_0_t_s0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
+AIAH_API float act_q8_0_t_s0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
     __attribute__((aligned(64)));
-static float act_q8_0_t_s1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
+AIAH_API float act_q8_0_t_s1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
     __attribute__((aligned(64)));
-static int32_t act_q8_0_t_xsum0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
+AIAH_API int32_t act_q8_0_t_xsum0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
     __attribute__((aligned(64)));
-static int32_t act_q8_0_t_xsum1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
+AIAH_API int32_t act_q8_0_t_xsum1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH]
     __attribute__((aligned(64)));
+#endif
+#else
+extern int8_t act_q8_0_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH];
+extern float act_q8_0_scale_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32];
+extern int32_t act_q8_0_xsum_batch[AIAH_PREFILL_BATCH][QUANT_MAX_WIDTH / 32];
+#if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q8_0
+extern int8_t act_q8_0_t_qs8[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_Q8_0_T_STRIDE][64];
+extern float act_q8_0_t_s0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH];
+extern float act_q8_0_t_s1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH];
+extern int32_t act_q8_0_t_xsum0[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH];
+extern int32_t act_q8_0_t_xsum1[QUANT_Q8_0_T_MAX_WIDTH / 64][AIAH_PREFILL_BATCH];
+#endif
 #endif
 #define act_q8_0 (act_q8_0_batch[0])
 #define act_q8_0_scale (act_q8_0_scale_batch[0])
@@ -418,7 +452,11 @@ static void prepare_q8_k(const float *in, unsigned width) {
 }
 
 #if AIAH_ENABLE_BATCH_PREFILL
-static int quant_batch_u8_act = 0;
+#if AIAH_DEF_MAIN
+AIAH_API int quant_batch_u8_act = 0;
+#else
+extern int quant_batch_u8_act;
+#endif
 
 #ifndef AIAH_HOST_TEST
 __attribute__((target("avx512f,avx512bw,avx512vl"))) static void
@@ -750,6 +788,7 @@ static void dot_q6_k_batch_scalar(const uint8_t *p, unsigned width,
 // AVX2+FMA+F16C Q6_K: exact distributivity vpmaddwd(vpmaddubsw(u, x), sc_16)
 // (0 vpackssdw, -33% vpmaddwd, 1 horizontal sum per 256-weight block)
 // ---------------------------------------------------------------------------
+#if AIAH_DEF_AVX2
 __attribute__((always_inline, target("avx2"))) static inline void
 q6k_avx2_expand_half_scales(const int8_t *sc, __m256i *sc01, __m256i *sc23,
                             __m256i *sc45, __m256i *sc67, __m128i *scm_128) {
@@ -802,7 +841,7 @@ q6k_avx2_unpack_half(const uint8_t *ql, const uint8_t *qh, __m256i m4,
                         _mm256_and_si256(_mm256_srli_epi16(qhv, 2), m30));
 }
 
-__attribute__((target("avx2"))) static float
+__attribute__((target("avx2"))) AIAH_API float
 dot_q6_k_avx2_bx(const uint8_t *p, const BlockQ8K *bx_arr, unsigned width) {
   unsigned nb = width / 256u;
   const __m256i m4 = _mm256_set1_epi8(0x0f);
@@ -904,7 +943,7 @@ q6k_avx2_row_half_lowreg(const uint8_t *ql, const uint8_t *qh, const int8_t *sc,
   return _mm_add_epi32(s4, _mm_madd_epi16(scm, bs8));
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q6_k_4rows_avx2(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
                     const uint8_t *p3, unsigned width, const uint8_t *next_p0,
                     size_t next_row_bytes, float *o0, float *o1, float *o2,
@@ -1000,7 +1039,7 @@ q6k_u8_bias_row_avx512(__m512i u0, __m512i u1, __m512i u2, __m512i u3,
 // verify microkernel: streams 4 consecutive rows sequentially with continuous
 // cross-row prefetch, unpacks each half once across all batch_n tokens, and
 // avoids out_tile traffic across all speculative verify batches up to k=7.
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q6_k_4rows_spec_avx2(const uint8_t *base, size_t row_bytes, unsigned width,
                          unsigned batch_n, const uint8_t *next_p0,
                          size_t next_row_bytes, float out_bx4[][4]) {
@@ -1350,7 +1389,7 @@ q6k_avx2_1row_direct(const uint8_t *p, const int8_t (*qs_row)[256],
   }
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q6_k_tile_batch_avx2(const uint8_t *base, size_t row_bytes, unsigned n_rows,
                          unsigned width, unsigned batch_n,
                          float out_tile[][AIAH_PREFILL_BATCH]) {
@@ -1382,7 +1421,7 @@ dot_q6_k_tile_batch_avx2(const uint8_t *base, size_t row_bytes, unsigned n_rows,
   }
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q6_k_swiglu_tile_batch_avx2(const uint8_t *bg, size_t rbg,
                                 const uint8_t *bu, size_t rbu, unsigned n_rows,
                                 unsigned width, unsigned batch_n,
@@ -1421,7 +1460,7 @@ dot_q6_k_swiglu_tile_batch_avx2(const uint8_t *bg, size_t rbg,
   }
 }
 
-__attribute__((target("avx2"))) static void
+__attribute__((target("avx2"))) AIAH_API void
 dot_q6_k_batch_avx2(const uint8_t *p, unsigned width, unsigned batch_n,
                     float *out_vals) {
   unsigned nb = width / 256u;
@@ -1469,10 +1508,37 @@ dot_q6_k_batch_avx2(const uint8_t *p, unsigned width, unsigned batch_n,
   }
 }
 #endif
+#else
+extern float dot_q6_k_avx2_bx(const uint8_t *p, const BlockQ8K *bx_arr,
+                              unsigned width);
+extern void dot_q6_k_4rows_avx2(const uint8_t *p0, const uint8_t *p1,
+                                const uint8_t *p2, const uint8_t *p3,
+                                unsigned width, const uint8_t *next_p0,
+                                size_t next_row_bytes, float *o0, float *o1,
+                                float *o2, float *o3);
+#if AIAH_ENABLE_BATCH_PREFILL
+extern void dot_q6_k_4rows_spec_avx2(const uint8_t *base, size_t row_bytes,
+                                     unsigned width, unsigned batch_n,
+                                     const uint8_t *next_p0,
+                                     size_t next_row_bytes,
+                                     float out_bx4[][4]);
+extern void dot_q6_k_tile_batch_avx2(const uint8_t *base, size_t row_bytes,
+                                     unsigned n_rows, unsigned width,
+                                     unsigned batch_n,
+                                     float tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q6_k_swiglu_tile_batch_avx2(
+    const uint8_t *bg, size_t rbg, const uint8_t *bu, size_t rbu,
+    unsigned n_rows, unsigned width, unsigned batch_n,
+    float g_tile[][AIAH_PREFILL_BATCH], float u_tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q6_k_batch_avx2(const uint8_t *p, unsigned width,
+                                unsigned batch_n, float *out_vals);
+#endif
+#endif // AIAH_DEF_AVX2
 
 // ---------------------------------------------------------------------------
 // AVX-512 VNNI Q6_K: vpermw + vpackssdw + vpmaddwd (zero vpmulld, 1x unpack)
 // ---------------------------------------------------------------------------
+#if AIAH_DEF_AVX512
 __attribute__((always_inline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
 q6k_vnni_unpack_half(const uint8_t *ql, const uint8_t *qh, __m512i m4,
@@ -1556,7 +1622,7 @@ q6k_vnni_block_x4(__m512i u12_0, __m512i u34_0, __m512i u12_1, __m512i u34_1,
 }
 
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static float
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) AIAH_API float
 dot_q6_k_avx512_vnni_bx(const uint8_t *p, const BlockQ8K *bx_arr,
                         unsigned width) {
   unsigned nb = width / 256u;
@@ -1583,7 +1649,7 @@ dot_q6_k_avx512_vnni_bx(const uint8_t *p, const BlockQ8K *bx_arr,
 }
 
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                            const uint8_t *p2, const uint8_t *p3, unsigned width,
                            const uint8_t *next_p0, size_t next_row_bytes,
@@ -1795,7 +1861,7 @@ q6k_quad_u8_dot_block(__m512i wz0, __m512i wz1, __m512i wz2, __m512i wz3,
 // Fast 1-token (slot 0) 4-row quad-u8 kernel used when B3 early-mismatch
 // pruning shrinks active_limit to 1: loads slot 0 x0..x3 ONCE across 4 rows.
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_4rows_slot0_u8_avx512_vnni(const uint8_t *__restrict__ base,
                                     size_t row_bytes, unsigned width,
                                     const uint8_t *next_p0,
@@ -1850,7 +1916,7 @@ dot_q6_k_4rows_slot0_u8_avx512_vnni(const uint8_t *__restrict__ base,
 // Fast 1-token (slot 0) 4-row quad-u8 B2 kernel (Intel dual-512b FMA):
 // Uses exact same 16-lane FP32 accumulation + hsum16_ps as dot_q6_k_batch_slot.
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(const uint8_t *__restrict__ base,
                                        size_t row_bytes, unsigned width,
                                        const uint8_t *next_p0,
@@ -1921,7 +1987,7 @@ dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(const uint8_t *__restrict__ base,
 // Single-row single-slot quad-u8 dot for B3 Step 0 (0-ULP exact FMA parity
 // with both B1 and B2 spec kernels).
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static float
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API float
 dot_q6_k_batch_slot_avx512_vnni(const uint8_t *__restrict__ p, unsigned width,
                                 unsigned b) {
   unsigned nb = width / 256u;
@@ -2069,7 +2135,7 @@ q6k_quad_1row_u8_spec_step(const uint8_t *__restrict__ p,
 // A1 Fused 0-spill, 0-STLF, 0-call 4-row x (2..16)-token AVX-512 VNNI quad-u8
 // speculative verify microkernel (used on AMD Zen 4 & single-FMA CPUs).
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_4rows_spec_u8_avx512_vnni(const uint8_t *__restrict__ base,
                                    size_t row_bytes, unsigned width,
                                    unsigned batch_n, const uint8_t *next_p0,
@@ -2277,7 +2343,7 @@ DEFINE_Q6K_4ROWS_SPEC_U8_F5(
 #undef F5_STEP
 #undef DEFINE_Q6K_4ROWS_SPEC_U8_F5
 
-static inline void
+AIAH_API void
 dot_q6_k_4rows_spec_u8_f5_avx512_vnni(const uint8_t *__restrict__ base,
                                       size_t row_bytes, unsigned width,
                                       unsigned batch_n, const uint8_t *next_p0,
@@ -2338,7 +2404,7 @@ dot_q6_k_4rows_spec_u8_f5_avx512_vnni(const uint8_t *__restrict__ base,
 // Legacy i8-activation 4-row x (1..16)-token AVX-512 VNNI speculative verify
 // microkernel (called only when quant_batch_u8_act == 0).
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_4rows_spec_i8_avx512_vnni(const uint8_t *base, size_t row_bytes,
                                    unsigned width, unsigned batch_n,
                                    const uint8_t *next_p0,
@@ -2939,7 +3005,7 @@ q6k_vpdpbusd_2rows_direct_acc(const uint8_t *p0, const uint8_t *p1,
 }
 
 // Single-row vpdpbusd Q6_K batch kernel (used for odd-row tails).
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
                            float *out_vals) {
   unsigned nb = width / 256u;
@@ -3069,7 +3135,7 @@ dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
 }
 
 // 2-row vpdpbusd Q6_K batch kernel (used for 2-row tails).
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                                  unsigned width, unsigned batch_n,
                                  float *out0, float *out1) {
@@ -3126,7 +3192,7 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 // Hoists invariant strides/pointers and dispatches to B2 Port-5 FMA microkernel
 // on Intel dual-512b FMA CPUs, with L1d-staggered act_q8_k_qs_banks (A3).
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
                                 size_t row_bytes, unsigned n_rows,
                                 unsigned width, unsigned batch_n,
@@ -3218,7 +3284,7 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
 }
 
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *__restrict__ bg,
                                        size_t rbg,
                                        const uint8_t *__restrict__ bu,
@@ -3344,6 +3410,52 @@ dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *__restrict__ bg,
   }
 }
 #endif
+#else
+extern float dot_q6_k_avx512_vnni_bx(const uint8_t *p, const BlockQ8K *bx_arr,
+                                     unsigned width);
+extern void dot_q6_k_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
+                                       const uint8_t *p2, const uint8_t *p3,
+                                       unsigned width, const uint8_t *next_p0,
+                                       size_t next_row_bytes, float *o0,
+                                       float *o1, float *o2, float *o3);
+#if AIAH_ENABLE_BATCH_PREFILL
+extern void dot_q6_k_4rows_slot0_u8_avx512_vnni(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
+    const uint8_t *next_p0, size_t next_row_bytes, float *__restrict__ out4);
+extern void dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
+    const uint8_t *next_p0, size_t next_row_bytes, float *__restrict__ out4);
+extern float dot_q6_k_batch_slot_avx512_vnni(const uint8_t *__restrict__ p,
+                                             unsigned width, unsigned b);
+extern void dot_q6_k_4rows_spec_u8_avx512_vnni(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
+    unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
+    float (*__restrict__ out_bx4)[4]);
+extern void dot_q6_k_4rows_spec_u8_f5_avx512_vnni(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
+    unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
+    float (*__restrict__ out_bx4)[4]);
+extern void dot_q6_k_4rows_spec_i8_avx512_vnni(const uint8_t *base,
+                                               size_t row_bytes, unsigned width,
+                                               unsigned batch_n,
+                                               const uint8_t *next_p0,
+                                               size_t next_row_bytes,
+                                               float out_bx4[][4]);
+extern void dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width,
+                                       unsigned batch_n, float *out_vals);
+extern void dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0,
+                                             const uint8_t *p1, unsigned width,
+                                             unsigned batch_n, float *out0,
+                                             float *out1);
+extern void dot_q6_k_tile_batch_avx512_vnni(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned n_rows,
+    unsigned width, unsigned batch_n, float tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q6_k_swiglu_tile_batch_avx512_vnni(
+    const uint8_t *__restrict__ bg, size_t rbg, const uint8_t *__restrict__ bu,
+    size_t rbu, unsigned n_rows, unsigned width, unsigned batch_n,
+    float g_tile[][AIAH_PREFILL_BATCH], float u_tile[][AIAH_PREFILL_BATCH]);
+#endif
+#endif // AIAH_DEF_AVX512
 #endif // !AIAH_HOST_TEST
 
 static inline float dot_q6_k(const uint8_t *p, unsigned width) {
@@ -4068,8 +4180,9 @@ prepare_q8_0_into_avx2(const float *in, int8_t *dst_qs, float *dst_scale,
   }
 }
 #if AIAH_ENABLE_BATCH_PREFILL && AIAH_ENABLE_Q8_0
+#if AIAH_DEF_AVX512
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,f16c"))) static void
+               target("avx512f,avx512bw,avx512vl,f16c"))) AIAH_API void
 prepare_q8_0_t_slice_avx512(const float *in, unsigned b, unsigned p0,
                             unsigned np) {
   const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
@@ -4119,8 +4232,13 @@ prepare_q8_0_t_slice_avx512(const float *in, unsigned b, unsigned p0,
     }
   }
 }
+#else
+extern void prepare_q8_0_t_slice_avx512(const float *in, unsigned b,
+                                        unsigned p0, unsigned np);
+#endif
 
-__attribute__((noinline, target("avx2,f16c"))) static void
+#if AIAH_DEF_AVX2
+__attribute__((noinline, target("avx2,f16c"))) AIAH_API void
 prepare_q8_0_t_slice_avx2(const float *in, unsigned b, unsigned p0,
                           unsigned np) {
   const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
@@ -4189,6 +4307,10 @@ prepare_q8_0_t_slice_avx2(const float *in, unsigned b, unsigned p0,
     }
   }
 }
+#else
+extern void prepare_q8_0_t_slice_avx2(const float *in, unsigned b, unsigned p0,
+                                      unsigned np);
+#endif
 #endif
 #endif
 
@@ -4330,6 +4452,7 @@ static inline float dot_q8_0_scalar(const uint8_t *p, unsigned width) {
 }
 
 #ifndef AIAH_HOST_TEST
+#if AIAH_DEF_AVX2
 __attribute__((always_inline, target("avx2"))) static inline int32_t
 q8_0_avx2_block_sum(__m256i aw, __m256i w, const int8_t *x_ptr) {
   const __m256i ones = _mm256_set1_epi16(1);
@@ -4338,7 +4461,7 @@ q8_0_avx2_block_sum(__m256i aw, __m256i w, const int8_t *x_ptr) {
   return hsum8_epi32(_mm256_madd_epi16(pairs, ones));
 }
 
-__attribute__((target("avx2"))) static float
+__attribute__((target("avx2"))) AIAH_API float
 dot_q8_0_avx2_at(const uint8_t *p, const int8_t *x_arr, const float *s_arr,
                  unsigned width) {
   float total = 0.0f;
@@ -4354,7 +4477,7 @@ dot_q8_0_avx2_at(const uint8_t *p, const int8_t *x_arr, const float *s_arr,
   return total;
 }
 
-__attribute__((target("avx2"))) static void
+__attribute__((target("avx2"))) AIAH_API void
 dot_q8_0_2rows_avx2(const uint8_t *p0, const uint8_t *p1, unsigned width,
                     float *out0, float *out1) {
   const __m256i ones = _mm256_set1_epi16(1);
@@ -4385,7 +4508,7 @@ dot_q8_0_2rows_avx2(const uint8_t *p0, const uint8_t *p1, unsigned width,
   *out1 = total1;
 }
 
-__attribute__((target("avx2,fma,f16c"))) static void
+__attribute__((target("avx2,fma,f16c"))) AIAH_API void
 dot_q8_0_4rows_avx2(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2,
                     const uint8_t *p3, unsigned width, float *o0, float *o1,
                     float *o2, float *o3) {
@@ -4513,7 +4636,7 @@ q8_0_avx2_2rows_strip_acc(const uint8_t *p0, const uint8_t *p1,
                              out0, out1);
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q8_0_tile_batch_avx2(const uint8_t *base, size_t row_bytes, unsigned n_rows,
                          unsigned width, unsigned batch_n,
                          float out_tile[][AIAH_PREFILL_BATCH]) {
@@ -4544,11 +4667,61 @@ dot_q8_0_tile_batch_avx2(const uint8_t *base, size_t row_bytes, unsigned n_rows,
     }
   }
 }
+
+__attribute__((target("avx2"))) AIAH_API void
+dot_q8_0_4tok_avx2(const uint8_t *p, unsigned width, unsigned b0, float *o0,
+                   float *o1, float *o2, float *o3) {
+  const int8_t *x0 = act_q8_0_batch[b0 + 0];
+  const int8_t *x1 = act_q8_0_batch[b0 + 1];
+  const int8_t *x2 = act_q8_0_batch[b0 + 2];
+  const int8_t *x3 = act_q8_0_batch[b0 + 3];
+  const float *s0 = act_q8_0_scale_batch[b0 + 0];
+  const float *s1 = act_q8_0_scale_batch[b0 + 1];
+  const float *s2 = act_q8_0_scale_batch[b0 + 2];
+  const float *s3 = act_q8_0_scale_batch[b0 + 3];
+  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  for (unsigned i = 0; i < width; i += 32) {
+    unsigned bi = i / 32u;
+    uint16_t d_bits;
+    __builtin_memcpy(&d_bits, p, sizeof(d_bits));
+    float dw = half_value[d_bits];
+    __m256i w = _mm256_loadu_si256((const __m256i *)(p + 2));
+    __m256i aw = _mm256_abs_epi8(w);
+    t0 += (dw * s0[bi]) * (float)q8_0_avx2_block_sum(aw, w, x0 + i);
+    t1 += (dw * s1[bi]) * (float)q8_0_avx2_block_sum(aw, w, x1 + i);
+    t2 += (dw * s2[bi]) * (float)q8_0_avx2_block_sum(aw, w, x2 + i);
+    t3 += (dw * s3[bi]) * (float)q8_0_avx2_block_sum(aw, w, x3 + i);
+    p += 34;
+  }
+  *o0 = t0;
+  *o1 = t1;
+  *o2 = t2;
+  *o3 = t3;
+}
 #endif
+#else
+extern float dot_q8_0_avx2_at(const uint8_t *p, const int8_t *x_arr,
+                              const float *s_arr, unsigned width);
+extern void dot_q8_0_2rows_avx2(const uint8_t *p0, const uint8_t *p1,
+                                unsigned width, float *out0, float *out1);
+extern void dot_q8_0_4rows_avx2(const uint8_t *p0, const uint8_t *p1,
+                                const uint8_t *p2, const uint8_t *p3,
+                                unsigned width, float *o0, float *o1,
+                                float *o2, float *o3);
+#if AIAH_ENABLE_BATCH_PREFILL
+extern void dot_q8_0_tile_batch_avx2(const uint8_t *base, size_t row_bytes,
+                                     unsigned n_rows, unsigned width,
+                                     unsigned batch_n,
+                                     float tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q8_0_4tok_avx2(const uint8_t *p, unsigned width, unsigned b0,
+                               float *o0, float *o1, float *o2, float *o3);
+#endif
+#endif // AIAH_DEF_AVX2
 
 // ---------------------------------------------------------------------------
 // AVX-512 VNNI Q8_0: 64 weights (2 blocks) per vpdpbusd, bit-exact (#4)
 // ---------------------------------------------------------------------------
+#if AIAH_DEF_AVX512
 __attribute__((always_inline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
 q8_0_vnni_load2(const uint8_t *p, __m512i *aw, __mmask64 *neg, float *dw0,
@@ -4605,7 +4778,7 @@ q8_0_vnni_dot2_x4(__m512i aw, __mmask64 neg, __m512i x, __m128i *x0,
                       _mm256_extracti128_si256(hi, 1));
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static float
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) AIAH_API float
 dot_q8_0_avx512_vnni_at(const uint8_t *p, const int8_t *x_arr,
                         const float *s_arr, unsigned width) {
   float total = 0.0f;
@@ -4630,7 +4803,7 @@ dot_q8_0_avx512_vnni_at(const uint8_t *p, const int8_t *x_arr,
   return total;
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) AIAH_API void
 dot_q8_0_2rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1, unsigned width,
                            float *out0, float *out1) {
   float t0 = 0.0f, t1 = 0.0f;
@@ -4676,7 +4849,7 @@ dot_q8_0_2rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1, unsigned width,
 // vpdpbusd computes 64 MACs (2 Q8_0 blocks) in 1 Port-0 cycle (2x faster than
 // int16 vpdpwssd, zero vpmovsxbw/vpabsb/mask_sub), subtracting precomputed
 // 128*sum(x) per 32-element block (100% bit-exact, zero saturation possible).
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q8_0_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                            const uint8_t *p2, const uint8_t *p3, unsigned width,
                            const uint8_t *next_p0, size_t next_row_bytes,
@@ -4938,7 +5111,7 @@ q8_0_vpdpbusd_2rows_strip_acc(const uint8_t *p0, const uint8_t *p1,
                                  xs1_row, b_start, b_end, 0, out0, out1);
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q8_0_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                                  unsigned width, unsigned batch_n,
                                  float *out0, float *out1) {
@@ -4964,7 +5137,7 @@ dot_q8_0_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 // prefetch at pi+6 + cross-row prefetch), 0 calls, 0 spills, 0 STLF, 0 scalar
 // tail, 0 output transpose, 0-ULP bit-exact with q8_0_vpdpbusd_2rows_strip.
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q8_0_4rows_spec_avx512_vnni(const uint8_t *__restrict__ base,
                                 size_t row_bytes, unsigned width,
                                 unsigned batch_n, const uint8_t *next_p0,
@@ -5155,7 +5328,7 @@ dot_q8_0_4rows_spec_avx512_vnni(const uint8_t *__restrict__ base,
 }
 
 // K-outer 16-row + 32-token L1d-strip vpdpbusd Q8_0 GEMM.
-__attribute__((noinline, target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+__attribute__((noinline, target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q8_0_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
                                 unsigned n_rows, unsigned width,
                                 unsigned batch_n,
@@ -5192,7 +5365,7 @@ dot_q8_0_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) AIAH_API void
 dot_q8_0_4tok_avx512_vnni(const uint8_t *p, unsigned width, unsigned b0,
                           float *o0, float *o1, float *o2, float *o3) {
   const int8_t *x0 = act_q8_0_batch[b0 + 0];
@@ -5246,38 +5419,38 @@ dot_q8_0_4tok_avx512_vnni(const uint8_t *p, unsigned width, unsigned b0,
   *o2 = t2;
   *o3 = t3;
 }
-
-__attribute__((target("avx2"))) static void
-dot_q8_0_4tok_avx2(const uint8_t *p, unsigned width, unsigned b0, float *o0,
-                   float *o1, float *o2, float *o3) {
-  const int8_t *x0 = act_q8_0_batch[b0 + 0];
-  const int8_t *x1 = act_q8_0_batch[b0 + 1];
-  const int8_t *x2 = act_q8_0_batch[b0 + 2];
-  const int8_t *x3 = act_q8_0_batch[b0 + 3];
-  const float *s0 = act_q8_0_scale_batch[b0 + 0];
-  const float *s1 = act_q8_0_scale_batch[b0 + 1];
-  const float *s2 = act_q8_0_scale_batch[b0 + 2];
-  const float *s3 = act_q8_0_scale_batch[b0 + 3];
-  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
-  for (unsigned i = 0; i < width; i += 32) {
-    unsigned bi = i / 32u;
-    uint16_t d_bits;
-    __builtin_memcpy(&d_bits, p, sizeof(d_bits));
-    float dw = half_value[d_bits];
-    __m256i w = _mm256_loadu_si256((const __m256i *)(p + 2));
-    __m256i aw = _mm256_abs_epi8(w);
-    t0 += (dw * s0[bi]) * (float)q8_0_avx2_block_sum(aw, w, x0 + i);
-    t1 += (dw * s1[bi]) * (float)q8_0_avx2_block_sum(aw, w, x1 + i);
-    t2 += (dw * s2[bi]) * (float)q8_0_avx2_block_sum(aw, w, x2 + i);
-    t3 += (dw * s3[bi]) * (float)q8_0_avx2_block_sum(aw, w, x3 + i);
-    p += 34;
-  }
-  *o0 = t0;
-  *o1 = t1;
-  *o2 = t2;
-  *o3 = t3;
-}
 #endif
+#else
+extern float dot_q8_0_avx512_vnni_at(const uint8_t *p, const int8_t *x_arr,
+                                     const float *s_arr, unsigned width);
+extern void dot_q8_0_2rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
+                                       unsigned width, float *out0,
+                                       float *out1);
+extern void dot_q8_0_4rows_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
+                                       const uint8_t *p2, const uint8_t *p3,
+                                       unsigned width, const uint8_t *next_p0,
+                                       size_t next_row_bytes, float *o0,
+                                       float *o1, float *o2, float *o3);
+#if AIAH_ENABLE_BATCH_PREFILL
+extern void dot_q8_0_2rows_batch_avx512_vnni(const uint8_t *p0,
+                                             const uint8_t *p1, unsigned width,
+                                             unsigned batch_n, float *out0,
+                                             float *out1);
+extern void dot_q8_0_4rows_spec_avx512_vnni(const uint8_t *__restrict__ base,
+                                            size_t row_bytes, unsigned width,
+                                            unsigned batch_n,
+                                            const uint8_t *next_p0,
+                                            size_t next_row_bytes,
+                                            float (*__restrict__ out_bx4)[4]);
+extern void dot_q8_0_tile_batch_avx512_vnni(const uint8_t *base,
+                                            size_t row_bytes, unsigned n_rows,
+                                            unsigned width, unsigned batch_n,
+                                            float tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q8_0_4tok_avx512_vnni(const uint8_t *p, unsigned width,
+                                      unsigned b0, float *o0, float *o1,
+                                      float *o2, float *o3);
+#endif
+#endif // AIAH_DEF_AVX512
 #endif // !AIAH_HOST_TEST
 
 static inline float dot_q8_0_at(const uint8_t *p, unsigned width, unsigned b) {
@@ -5416,18 +5589,33 @@ static inline float dot_q4_0(const uint8_t *p, unsigned width) {
 // ---------------------------------------------------------------------------
 // Unified SMP-parallel matvec, fused SwiGLU, dual Q8_0, and batched GEMMs
 // ---------------------------------------------------------------------------
-static Tensor mv_tensor;
-static Tensor mv_tensor2;
-static float *mv_output;
-static float *mv_output2;
-static float *model_logits_dst;
-static volatile uint32_t mv_argmax_lock __attribute__((aligned(64)));
-static int model_argmax_ignore_eos;
-static int model_argmax_valid;
-static unsigned model_argmax_id;
-static float model_argmax_val;
-static int model_argmax_has_nan;
-static int mv_track_argmax;
+#if AIAH_DEF_MAIN
+AIAH_API Tensor mv_tensor;
+AIAH_API Tensor mv_tensor2;
+AIAH_API float *mv_output;
+AIAH_API float *mv_output2;
+AIAH_API float *model_logits_dst;
+AIAH_API volatile uint32_t mv_argmax_lock __attribute__((aligned(64)));
+AIAH_API int model_argmax_ignore_eos;
+AIAH_API int model_argmax_valid;
+AIAH_API unsigned model_argmax_id;
+AIAH_API float model_argmax_val;
+AIAH_API int model_argmax_has_nan;
+AIAH_API int mv_track_argmax;
+#else
+extern Tensor mv_tensor;
+extern Tensor mv_tensor2;
+extern float *mv_output;
+extern float *mv_output2;
+extern float *model_logits_dst;
+extern volatile uint32_t mv_argmax_lock;
+extern int model_argmax_ignore_eos;
+extern int model_argmax_valid;
+extern unsigned model_argmax_id;
+extern float model_argmax_val;
+extern int model_argmax_has_nan;
+extern int mv_track_argmax;
+#endif
 
 static float matvec_row_dot(Tensor t, unsigned row) {
   const uint8_t *p = tensor_row_addr(t, row);
@@ -5500,8 +5688,9 @@ static inline int smp_next_range(unsigned tid, unsigned total, unsigned align,
 }
 
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+#if AIAH_DEF_AVX512
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
                                unsigned width, unsigned start, unsigned end,
                                float *out, int ignore_eos,
@@ -5590,7 +5779,115 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
   *nan_io = local_nan;
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+#if AIAH_ENABLE_BATCH_PREFILL
+// 0-ULP bit-exact 5-VNNI-uop quad-u8 LM head tracker for n=1 decode/prefill:
+// reads act_q8_k_qs[bi][0] / act_q8_k_batch_d[bi][0] via integer-exact
+// dot_q6_k_4rows_slot0_u8_avx512_vnni (identical int32 block dots & FP32 FMA
+// order to dot_q6_k_4rows_avx512_vnni, zero FP32 lane reassociation).
+__attribute__((noinline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
+matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
+                                        unsigned width, unsigned start,
+                                        unsigned end, float *out,
+                                        int ignore_eos, unsigned *best_id_io,
+                                        float *best_val_io, int *found_io,
+                                        int *nan_io) {
+  unsigned r = start;
+  unsigned local_best_id = *best_id_io;
+  float local_best_val = *best_val_io;
+  int local_found = *found_io;
+  int local_nan = *nan_io;
+  int used_stream = 0;
+  for (; r + 15u < end; r += 16u) {
+    float buf[16] __attribute__((aligned(64)));
+    const uint8_t *p0 = base + (size_t)r * row_bytes;
+    const uint8_t *p4 = p0 + row_bytes * 4u;
+    const uint8_t *p8 = p0 + row_bytes * 8u;
+    const uint8_t *p12 = p0 + row_bytes * 12u;
+    const uint8_t *p16 =
+        (r + 19u < end) ? (p0 + row_bytes * 16u) : (const uint8_t *)0;
+    dot_q6_k_4rows_slot0_u8_avx512_vnni(p0, row_bytes, width, p4, row_bytes,
+                                        &buf[0]);
+    dot_q6_k_4rows_slot0_u8_avx512_vnni(p4, row_bytes, width, p8, row_bytes,
+                                        &buf[4]);
+    dot_q6_k_4rows_slot0_u8_avx512_vnni(p8, row_bytes, width, p12, row_bytes,
+                                        &buf[8]);
+    dot_q6_k_4rows_slot0_u8_avx512_vnni(p12, row_bytes, width, p16, row_bytes,
+                                        &buf[12]);
+    __m512 vb = _mm512_load_ps(buf);
+    if (out) {
+      if ((((uintptr_t)(out + r)) & 63u) == 0u) {
+        _mm512_stream_ps(out + r, vb);
+        used_stream = 1;
+      } else {
+        _mm512_storeu_ps(out + r, vb);
+      }
+    }
+    __mmask16 nan_m = _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q);
+    if (nan_m)
+      local_nan = 1;
+    __mmask16 cand_m =
+        local_found
+            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_best_val), _CMP_GE_OQ)
+            : (nan_m ^ (uint16_t)0xffffu);
+    if (__builtin_expect(cand_m != 0u, 0)) {
+      for (unsigned k = 0u; k < 16u; k++) {
+        if (!((cand_m >> k) & 1u))
+          continue;
+        float v = buf[k];
+        unsigned id = r + k;
+        if (ignore_eos && (id == 248044u || id == 248046u))
+          continue;
+        if (!local_found || v > local_best_val ||
+            (v == local_best_val && id < local_best_id)) {
+          local_best_val = v;
+          local_best_id = id;
+          local_found = 1;
+        }
+      }
+    }
+  }
+  if (used_stream)
+    _mm_sfence();
+  for (; r < end; r++) {
+    float v =
+        dot_q6_k_batch_slot_avx512_vnni(base + (size_t)r * row_bytes, width, 0u);
+    if (out)
+      out[r] = v;
+    if (v != v) {
+      local_nan = 1;
+      continue;
+    }
+    if (ignore_eos && (r == 248044u || r == 248046u))
+      continue;
+    if (!local_found || v > local_best_val ||
+        (v == local_best_val && r < local_best_id)) {
+      local_best_val = v;
+      local_best_id = r;
+      local_found = 1;
+    }
+  }
+  *best_id_io = local_best_id;
+  *best_val_io = local_best_val;
+  *found_io = local_found;
+  *nan_io = local_nan;
+}
+#endif
+#else
+extern void matvec_q6k_16rows_track_avx512(
+    const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
+    unsigned end, float *out, int ignore_eos, unsigned *best_id_io,
+    float *best_val_io, int *found_io, int *nan_io);
+#if AIAH_ENABLE_BATCH_PREFILL
+extern void matvec_q6k_16rows_track_slot0_u8_avx512(
+    const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
+    unsigned end, float *out, int ignore_eos, unsigned *best_id_io,
+    float *best_val_io, int *found_io, int *nan_io);
+#endif
+#endif // AIAH_DEF_AVX512
+
+#if AIAH_DEF_AVX2
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
                             unsigned width, unsigned start, unsigned end,
                             float *out, int ignore_eos, unsigned *best_id_io,
@@ -5670,11 +5967,20 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
   *found_io = local_found;
   *nan_io = local_nan;
 }
+#else
+extern void matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
+                                        unsigned width, unsigned start,
+                                        unsigned end, float *out,
+                                        int ignore_eos, unsigned *best_id_io,
+                                        float *best_val_io, int *found_io,
+                                        int *nan_io);
+#endif // AIAH_DEF_AVX2
 
 // A6 Top-2 tracking variant for 0.8B draft shortlist confidence gating:
 // tracks second_val alongside (best_id, best_val) with zero overhead on 4B.
+#if AIAH_DEF_AVX512
 __attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
                                     unsigned width, unsigned start,
                                     unsigned end, int ignore_eos,
@@ -5765,8 +6071,15 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
   *second_val_io = local_second_val;
   *second_found_io = local_second_found;
 }
+#else
+extern void matvec_q6k_16rows_track_top2_avx512(
+    const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
+    unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
+    int *found_io, float *second_val_io, int *second_found_io);
+#endif // AIAH_DEF_AVX512
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+#if AIAH_DEF_AVX2
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
                                  unsigned width, unsigned start, unsigned end,
                                  int ignore_eos, unsigned *best_id_io,
@@ -5846,9 +6159,16 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
   *second_val_io = local_second_val;
   *second_found_io = local_second_found;
 }
+#else
+extern void matvec_q6k_8rows_track_top2_avx2(
+    const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
+    unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
+    int *found_io, float *second_val_io, int *second_found_io);
+#endif // AIAH_DEF_AVX2
 #endif
 
-__attribute__((noinline)) static void
+#if AIAH_DEF_MAIN
+__attribute__((noinline)) AIAH_API void
 matvec_worker_direct(unsigned tid, Tensor t, float *out,
                                  int track) {
   int ignore_eos = model_argmax_ignore_eos;
@@ -5862,12 +6182,22 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
   int local_nan = 0;
   int did_static = 0;
   unsigned start, end;
-  while (smp_next_range(tid, rows, 4u, chunk, &did_static, &start, &end)) {
+  unsigned row_align = (track == 2) ? 16u : 4u;
+  while (smp_next_range(tid, rows, row_align, chunk, &did_static, &start,
+                        &end)) {
     unsigned r = start;
     int tracked_inline = 0;
 #if AIAH_ENABLE_Q6_K
     if (t.type == GGML_TYPE_Q6_K) {
 #if !defined(AIAH_HOST_TEST)
+#if AIAH_ENABLE_BATCH_PREFILL
+      if (track == 2 && quant_batch_u8_act && use_avx512_vnni) {
+        tracked_inline = 1;
+        matvec_q6k_16rows_track_slot0_u8_avx512(
+            base, row_bytes, t.width, start, end, out, ignore_eos,
+            &local_best_id, &local_best_val, &local_found, &local_nan);
+      } else
+#endif
       if (track && use_avx512_vnni) {
         tracked_inline = 1;
         matvec_q6k_16rows_track_avx512(base, row_bytes, t.width, start, end,
@@ -6043,6 +6373,9 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
 static void matvec_worker(unsigned tid) {
   matvec_worker_direct(tid, mv_tensor, mv_output, mv_track_argmax);
 }
+#else
+extern void matvec_worker_direct(unsigned tid, Tensor t, float *out, int track);
+#endif
 
 static void prepare_input_for_type(uint32_t type, const float *in,
                                    unsigned width) {
@@ -6068,6 +6401,7 @@ static void prepare_input_for_type(uint32_t type, const float *in,
   fail();
 }
 
+#if AIAH_DEF_MAIN
 static void matvec_prepared(Tensor t, float *out) {
   mv_tensor = t;
   mv_output = out;
@@ -6092,12 +6426,13 @@ static void matvec_lm_head(Tensor t, const float *in, float *out) {
   run_parallel_tid(matvec_worker);
   mv_track_argmax = 0;
 }
+#endif
 
 #if (AIAH_ENABLE_Q6_K || AIAH_ENABLE_Q4_K) && AIAH_ENABLE_SWIGLU
 static int mv_swiglu_prep_q8k;
 
 #ifndef AIAH_HOST_TEST
-__attribute__((noinline, target("avx512f,fma"))) static void
+__attribute__((target("avx512f,fma"))) static inline void
 silu_mul_avx512(float *dst, const float *g, const float *u, unsigned n) {
   unsigned i = 0;
   for (; i + 16u <= n; i += 16u) {
@@ -6109,7 +6444,7 @@ silu_mul_avx512(float *dst, const float *g, const float *u, unsigned n) {
     dst[i] = silu_f(g[i]) * u[i];
 }
 
-__attribute__((noinline, target("avx2,fma"))) static void
+__attribute__((target("avx2,fma"))) static inline void
 silu_mul_avx2(float *dst, const float *g, const float *u, unsigned n) {
   unsigned i = 0;
   for (; i + 8u <= n; i += 8u) {
@@ -6122,7 +6457,8 @@ silu_mul_avx2(float *dst, const float *g, const float *u, unsigned n) {
 }
 #endif
 
-__attribute__((noinline)) static void
+#if AIAH_DEF_MAIN
+__attribute__((noinline)) AIAH_API void
 matvec_swiglu_worker_direct(unsigned tid, Tensor tg, Tensor tu,
                                         float *out, int prep_q8k) {
   unsigned rows = tg.rows;
@@ -6212,6 +6548,10 @@ static void matvec_swiglu_worker(unsigned tid) {
   matvec_swiglu_worker_direct(tid, mv_tensor, mv_tensor2, mv_output,
                               mv_swiglu_prep_q8k);
 }
+#else
+extern void matvec_swiglu_worker_direct(unsigned tid, Tensor tg, Tensor tu,
+                                        float *out, int prep_q8k);
+#endif
 
 static inline void smp_barrier_reset_swap_q8k(unsigned *local_sense) {
   if (!ap_workers) {
@@ -6240,6 +6580,7 @@ static inline void smp_barrier_reset_swap_q8k(unsigned *local_sense) {
   }
 }
 
+#if AIAH_DEF_MAIN
 static void matvec_swiglu_prepared(Tensor gate_t, Tensor up_t, float *out,
                                    int prep_q8k) {
   mv_tensor = gate_t;
@@ -6253,6 +6594,7 @@ static void matvec_swiglu_prepared(Tensor gate_t, Tensor up_t, float *out,
     act_q8_k_alt = tmp;
   }
 }
+#endif
 #endif
 
 #if AIAH_ENABLE_Q8_0
@@ -6299,12 +6641,13 @@ static void matvec_dual_q8_0_prepared(Tensor t0, float *out0, Tensor t1,
 // Fused multi-projection dispatcher for up to 4 same-input tensors (e.g.
 // attn_qkv + attn_gate + ssm_beta + ssm_alpha or attn_q + attn_k + attn_v)
 // in a single SMP barrier.
-static Tensor mv_multi_t[4];
-static float *mv_multi_out[4];
-static unsigned mv_multi_count;
-static unsigned mv_multi_offsets[5];
+#if AIAH_DEF_MAIN
+AIAH_API Tensor mv_multi_t[4];
+AIAH_API float *mv_multi_out[4];
+AIAH_API unsigned mv_multi_count;
+AIAH_API unsigned mv_multi_offsets[5];
 
-__attribute__((noinline)) static void matvec_multi_worker(unsigned tid) {
+__attribute__((noinline)) AIAH_API void matvec_multi_worker(unsigned tid) {
   unsigned n = mv_multi_count;
   unsigned total = mv_multi_offsets[n];
   const unsigned chunk = 32u;
@@ -6394,12 +6737,26 @@ static void matvec_multi_prepared(unsigned count, const Tensor *ts,
   mv_multi_offsets[count] = off;
   run_parallel_tid(matvec_multi_worker);
 }
+#else
+extern Tensor mv_multi_t[4];
+extern float *mv_multi_out[4];
+extern unsigned mv_multi_count;
+extern unsigned mv_multi_offsets[5];
+extern void matvec_multi_worker(unsigned tid);
+#endif
 
 #if AIAH_ENABLE_BATCH_PREFILL
-static unsigned mv_batch_n;
-static unsigned mv_batch_stride;
-static unsigned mv_multi_strides[4];
+#if AIAH_DEF_MAIN
+AIAH_API unsigned mv_batch_n;
+AIAH_API unsigned mv_batch_stride;
+AIAH_API unsigned mv_multi_strides[4];
+#else
+extern unsigned mv_batch_n;
+extern unsigned mv_batch_stride;
+extern unsigned mv_multi_strides[4];
+#endif
 
+#if AIAH_DEF_AVX2
 #ifndef AIAH_HOST_TEST
 __attribute__((noinline, target("avx2"))) static void
 store_tile8_avx2(const float tile[][AIAH_PREFILL_BATCH], float *out,
@@ -6455,7 +6812,7 @@ static inline void store_tile16_avx2(const float tile[][AIAH_PREFILL_BATCH],
 }
 #endif
 
-__attribute__((noinline)) static void
+__attribute__((noinline)) AIAH_API void
 matvec_batch_worker_direct(unsigned tid, Tensor t, float *out,
                                        unsigned stride, unsigned batch_n) {
   unsigned rows = t.rows;
@@ -6677,7 +7034,7 @@ static void matvec_batch_prepared(Tensor t, float *out_base,
   run_parallel_tid(matvec_batch_worker);
 }
 
-__attribute__((noinline)) static void
+__attribute__((noinline)) AIAH_API void
 matvec_batch_multi_worker(unsigned tid) {
   unsigned n = mv_multi_count;
   unsigned total = mv_multi_offsets[n];
@@ -6947,7 +7304,7 @@ static void matvec_batch(Tensor t, const float *in_base, unsigned in_stride,
 static float swiglu_blk_buf[MAX_WORKERS + 1u][AIAH_PREFILL_BATCH][256]
     __attribute__((aligned(64)));
 
-__attribute__((noinline)) static void
+__attribute__((noinline)) AIAH_API void
 matvec_batch_swiglu_worker_direct(unsigned tid, Tensor tg,
                                               Tensor tu, float *out,
                                               unsigned stride,
@@ -7211,29 +7568,91 @@ static void matvec_batch_swiglu_prepared(Tensor gate_t, Tensor up_t,
     swap_q8k_batch_banks();
 }
 #endif
+#else
+extern void matvec_batch_worker_direct(unsigned tid, Tensor t, float *out,
+                                       unsigned stride, unsigned batch_n);
+extern void matvec_batch_multi_worker(unsigned tid);
+#if (AIAH_ENABLE_Q6_K || AIAH_ENABLE_Q4_K) && AIAH_ENABLE_SWIGLU
+extern void matvec_batch_swiglu_worker_direct(unsigned tid, Tensor tg,
+                                              Tensor tu, float *out,
+                                              unsigned stride,
+                                              unsigned batch_n, int prep_q8k);
+static inline void swap_q8k_batch_banks(void) {
+  int8_t (*tmp_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs;
+  act_q8_k_qs = act_q8_k_qs_alt;
+  act_q8_k_qs_alt = tmp_qs;
+  int16_t (*tmp_bs)[AIAH_PREFILL_BATCH][16] = act_q8_k_bsums;
+  act_q8_k_bsums = act_q8_k_bsums_alt;
+  act_q8_k_bsums_alt = tmp_bs;
+  float (*tmp_d)[AIAH_PREFILL_BATCH] = act_q8_k_batch_d;
+  act_q8_k_batch_d = act_q8_k_batch_d_alt;
+  act_q8_k_batch_d_alt = tmp_d;
+}
+
+static inline void smp_barrier_reset_swap_q8k_batch(unsigned *local_sense) {
+  if (!ap_workers) {
+    ap_next = 0u;
+    swap_q8k_batch_banks();
+    return;
+  }
+  unsigned target = ap_workers + 1u;
+  unsigned next_sense = *local_sense ^ 1u;
+  *local_sense = next_sense;
+  if (__atomic_add_fetch(&ap_bar_count, 1u, __ATOMIC_ACQ_REL) == target) {
+    swap_q8k_batch_banks();
+    __atomic_store_n(&ap_next, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ap_bar_count, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&ap_bar_sense, next_sense, __ATOMIC_RELEASE);
+    return;
+  }
+  while (__atomic_load_n(&ap_bar_sense, __ATOMIC_ACQUIRE) != next_sense) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+}
+#endif
+#endif // AIAH_DEF_AVX2
 
 // Batched LM head for lossless speculative verification (batch_n <= 16):
 // streams the 521 MiB token_embd matrix ONCE across all batch_n tokens,
 // computing exact parallel argmax + NaN detection per slot and optionally
 // writing slot 0's full logits into slot0_logits (for grammar/budget fallback).
 enum { QUANT_SPEC_MAX_BATCH = 16 };
-static unsigned mv_lm_batch_n;
-static int mv_lm_ignore_eos;
-static float *mv_lm_slot0_logits;
-static unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
-static float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
-static int mv_lm_found[QUANT_SPEC_MAX_BATCH];
-static int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
+#if AIAH_DEF_MAIN
+AIAH_API unsigned mv_lm_batch_n;
+AIAH_API int mv_lm_ignore_eos;
+AIAH_API float *mv_lm_slot0_logits;
+AIAH_API unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
+AIAH_API float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
+AIAH_API int mv_lm_found[QUANT_SPEC_MAX_BATCH];
+AIAH_API int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
 // B3 Exact Early-Mismatch Slot Pruning state:
 // active_limit shrinks monotonically whenever any vCPU proves argmax[b] != draft[b].
-static volatile unsigned mv_lm_active_limit __attribute__((aligned(64)));
-static unsigned mv_lm_prune_start;
-static unsigned mv_lm_prune_end;
-static unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
-static float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
-static int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
+AIAH_API volatile unsigned mv_lm_active_limit __attribute__((aligned(64)));
+AIAH_API unsigned mv_lm_prune_start;
+AIAH_API unsigned mv_lm_prune_end;
+AIAH_API unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
+AIAH_API float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
+AIAH_API int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
+#else
+extern unsigned mv_lm_batch_n;
+extern int mv_lm_ignore_eos;
+extern float *mv_lm_slot0_logits;
+extern unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
+extern float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
+extern int mv_lm_found[QUANT_SPEC_MAX_BATCH];
+extern int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
+extern volatile unsigned mv_lm_active_limit;
+extern unsigned mv_lm_prune_start;
+extern unsigned mv_lm_prune_end;
+extern unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
+extern float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
+extern int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
+#endif
 
-static void matvec_batch_lm_head_prep_draft(unsigned tid) {
+#if AIAH_DEF_AVX2
+AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   unsigned nw = ap_workers + 1u;
   Tensor t = mv_tensor;
   unsigned p_start = mv_lm_prune_start;
@@ -7499,7 +7918,7 @@ lm_update_tbuf8_avx2(unsigned r_base, const float t_buf[][8], unsigned batch_n,
 }
 #endif
 
-__attribute__((noinline)) static void
+__attribute__((noinline)) AIAH_API void
 matvec_batch_lm_head_worker(unsigned tid) {
   Tensor t = mv_tensor;
   unsigned batch_n = mv_lm_batch_n;
@@ -7851,6 +8270,10 @@ static void matvec_batch_dual_q8_0_prepared(Tensor t0, float *out0, Tensor t1,
   run_parallel(matvec_batch_dual_q8_0_worker);
 }
 #endif
+#else
+extern void matvec_batch_lm_head_prep_draft(unsigned tid);
+extern void matvec_batch_lm_head_worker(unsigned tid);
+#endif // AIAH_DEF_AVX2
 #endif // AIAH_ENABLE_BATCH_PREFILL
 
 #endif

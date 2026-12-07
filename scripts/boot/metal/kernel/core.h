@@ -14,6 +14,7 @@
 #include <immintrin.h>
 #include "../layout.h"
 
+#if AIAH_DEF_MAIN
 void *memcpy(void *dst, const void *src, size_t n) {
   void *ret = dst;
   __asm__ volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(n) : : "memory");
@@ -28,6 +29,10 @@ void *memset(void *dst, int c, size_t n) {
                    : "memory");
   return ret;
 }
+#else
+extern void *memcpy(void *dst, const void *src, size_t n);
+extern void *memset(void *dst, int c, size_t n);
+#endif
 #endif
 
 typedef struct {
@@ -47,9 +52,15 @@ static const uint8_t *const model_mem = (const uint8_t *)(uintptr_t)MODEL_BASE;
 static const uint64_t model_total_bytes = (uint64_t)MODEL_BYTES;
 #endif
 
-static const uint8_t *weights_base;
-static float half_value[65536];
-static int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
+#if AIAH_DEF_MAIN
+AIAH_API const uint8_t *weights_base;
+AIAH_API float half_value[65536];
+AIAH_API int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
+#else
+extern const uint8_t *weights_base;
+extern float half_value[65536];
+extern int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
+#endif
 
 static inline float as_float(uint32_t bits) {
   union {
@@ -67,7 +78,8 @@ static inline uint32_t as_u32(float f) {
   return v.u;
 }
 
-static void init_half(void) {
+#if AIAH_DEF_MAIN
+AIAH_API void init_half(void) {
   for (unsigned i = 0; i < 65536; i++) {
     unsigned e = (i >> 10) & 31, m = i & 1023;
     float f = e == 0 ? m * 0x1p-24f
@@ -77,7 +89,7 @@ static void init_half(void) {
 }
 
 // Round float32 to IEEE 754 binary16 (ties to even, handles subnormals).
-static uint16_t float_half(float x) {
+AIAH_API uint16_t float_half(float x) {
   uint32_t u = as_u32(x);
   unsigned sign = (u >> 16) & 0x8000u;
   unsigned abs = u & 0x7fffffffu;
@@ -100,7 +112,7 @@ static uint16_t float_half(float x) {
 }
 
 // Freestanding serial I/O and exit primitives.
-static void put(char c) {
+AIAH_API void put(char c) {
 #ifdef AIAH_HOST_TEST
   putchar((unsigned char)c);
 #else
@@ -112,7 +124,7 @@ static void put(char c) {
 #endif
 }
 
-static void print_len(const char *s, size_t len) {
+AIAH_API void print_len(const char *s, size_t len) {
 #ifdef AIAH_HOST_TEST
   fwrite(s, 1, len, stdout);
 #else
@@ -133,14 +145,14 @@ static void print_len(const char *s, size_t len) {
 #endif
 }
 
-static void print(const char *s) {
+AIAH_API void print(const char *s) {
   size_t len = 0;
   while (s[len])
     len++;
   print_len(s, len);
 }
 
-static void number(unsigned n) {
+AIAH_API void number(unsigned n) {
   char buf[16];
   unsigned i = sizeof(buf);
   do {
@@ -150,7 +162,7 @@ static void number(unsigned n) {
   print_len(buf + i, sizeof(buf) - i);
 }
 
-static void print_token_line(unsigned id) {
+AIAH_API void print_token_line(unsigned id) {
   char buf[24];
   unsigned pos = 0;
   buf[pos++] = 't';
@@ -171,7 +183,7 @@ static void print_token_line(unsigned id) {
   print_len(buf, pos);
 }
 
-static void stop(unsigned status) {
+AIAH_API void stop(unsigned status) {
 #ifdef AIAH_HOST_TEST
   fflush(stdout);
   exit(status == 16 ? 0 : (int)status);
@@ -182,10 +194,21 @@ static void stop(unsigned status) {
 #endif
 }
 
-static void fail(void) {
+AIAH_API void fail(void) {
   print("Invalid model or boot input\n");
   stop(1);
 }
+#else
+extern void init_half(void);
+extern uint16_t float_half(float x);
+extern void put(char c);
+extern void print_len(const char *s, size_t len);
+extern void print(const char *s);
+extern void number(unsigned n);
+extern void print_token_line(unsigned id);
+extern void stop(unsigned status);
+extern void fail(void);
+#endif
 
 static inline uint64_t rdtsc_now(void) {
 #ifdef AIAH_HOST_TEST
@@ -206,7 +229,8 @@ static inline float root(float v) {
 #endif
 }
 
-static float exponential(float x) {
+#if AIAH_DEF_MAIN
+AIAH_API float exponential(float x) {
   if (x < -87.0f)
     return 0.0f;
   if (x > 88.0f)
@@ -231,7 +255,7 @@ static float exponential(float x) {
   return as_float((uint32_t)exp_bits << 23) * poly;
 }
 
-static float natural_log(float x) {
+AIAH_API float natural_log(float x) {
   if (x <= 0.0f)
     return -87.0f;
   uint32_t u = as_u32(x);
@@ -249,6 +273,10 @@ static float natural_log(float x) {
                     t2 * (0.2f + t2 * (0.14285715f + t2 * 0.11111111f))));
   return poly + (float)e * 0.6931471805599453f;
 }
+#else
+extern float exponential(float x);
+extern float natural_log(float x);
+#endif
 
 static inline float sigmoid_f(float x) {
   if (x >= 0.0f) {
@@ -316,6 +344,7 @@ silu_avx512(__m512 x) {
   return _mm512_mul_ps(x, sigmoid_avx512(x));
 }
 
+#if AIAH_DEF_MAIN
 __attribute__((target("avx512f,fma"))) static void
 rms_norm_avx512(float *out, const float *in, const float *w, unsigned dim,
                 float eps) {
@@ -406,6 +435,7 @@ l2_norm_inplace_avx512(float *v, unsigned dim, float eps) {
   for (; i < dim; i++)
     v[i] *= scale;
 }
+#endif
 
 // 8-wide AVX2+FMA exp/sigmoid/SiLU & norm primitives (mirrors AVX-512 path for
 // non-AVX-512 Zen3/Haswell/Skylake CPUs).
@@ -474,6 +504,7 @@ silu_avx2(__m256 x) {
   return _mm256_mul_ps(x, sigmoid_avx2(x));
 }
 
+#if AIAH_DEF_MAIN
 __attribute__((target("avx2,fma"))) static void
 rms_norm_avx2(float *out, const float *in, const float *w, unsigned dim,
               float eps) {
@@ -568,6 +599,7 @@ l2_norm_inplace_avx2(float *v, unsigned dim, float eps) {
     v[i] *= scale;
 }
 #endif
+#endif
 
 static inline float softplus_f(float x) {
   // Numerically stable log(1 + exp(x)) matching ggml_softplus.
@@ -579,7 +611,8 @@ static inline float softplus_f(float x) {
 }
 
 // High-accuracy freestanding sin/cos for RoPE angle computation.
-static void sincos_f(double angle, float *s_out, float *c_out) {
+#if AIAH_DEF_MAIN
+AIAH_API void sincos_f(double angle, float *s_out, float *c_out) {
   const double two_pi = 6.283185307179586476925286766559;
   const double pi = 3.1415926535897932384626433832795;
   const double half_pi = 1.5707963267948966192313216916398;
@@ -611,6 +644,9 @@ static void sincos_f(double angle, float *s_out, float *c_out) {
   *s_out = (float)s;
   *c_out = (float)(sign_c * c);
 }
+#else
+extern void sincos_f(double angle, float *s_out, float *c_out);
+#endif
 
 static inline float power_d(double base, double exp_val) {
   // base^exp_val via exp(exp_val * ln(base)) in double precision for RoPE freq.
@@ -658,9 +694,10 @@ static inline float power_d(double base, double exp_val) {
   return (float)(pw.d * p);
 }
 
-__attribute__((noinline)) static void rms_norm(float *out, const float *in,
-                                               const float *w, unsigned dim,
-                                               float eps) {
+#if AIAH_DEF_MAIN
+__attribute__((noinline)) AIAH_API void rms_norm(float *out, const float *in,
+                                                 const float *w, unsigned dim,
+                                                 float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 32u) {
     rms_norm_avx512(out, in, w, dim, eps);
@@ -679,7 +716,7 @@ __attribute__((noinline)) static void rms_norm(float *out, const float *in,
     out[i] = in[i] * inv * w[i];
 }
 
-__attribute__((noinline)) static void
+__attribute__((noinline)) AIAH_API void
 add_rms_norm(float *x, const float *delta, float *out, const float *w,
              unsigned dim, float eps) {
 #ifndef AIAH_HOST_TEST
@@ -703,8 +740,8 @@ add_rms_norm(float *x, const float *delta, float *out, const float *w,
     out[i] = x[i] * inv * w[i];
 }
 
-__attribute__((noinline)) static void l2_norm_inplace(float *v, unsigned dim,
-                                                      float eps) {
+__attribute__((noinline)) AIAH_API void l2_norm_inplace(float *v, unsigned dim,
+                                                        float eps) {
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && dim >= 16u) {
     l2_norm_inplace_avx512(v, dim, eps);
@@ -725,9 +762,9 @@ __attribute__((noinline)) static void l2_norm_inplace(float *v, unsigned dim,
 }
 
 // GGUF v3 binary header cursor (64-bit offsets).
-static uint64_t gguf_cursor;
+AIAH_API uint64_t gguf_cursor;
 
-static uint64_t gguf_take(uint64_t size) {
+AIAH_API uint64_t gguf_take(uint64_t size) {
   if (size > model_total_bytes - gguf_cursor)
     fail();
   uint64_t at = gguf_cursor;
@@ -735,19 +772,19 @@ static uint64_t gguf_take(uint64_t size) {
   return at;
 }
 
-static uint32_t gguf_u32(void) {
+AIAH_API uint32_t gguf_u32(void) {
   uint32_t value;
   __builtin_memcpy(&value, model_mem + gguf_take(sizeof(value)), sizeof(value));
   return value;
 }
 
-static uint64_t gguf_u64(void) {
+AIAH_API uint64_t gguf_u64(void) {
   uint64_t value;
   __builtin_memcpy(&value, model_mem + gguf_take(sizeof(value)), sizeof(value));
   return value;
 }
 
-static uint64_t gguf_string_pos(uint32_t *len_out) {
+AIAH_API uint64_t gguf_string_pos(uint32_t *len_out) {
   uint64_t len = gguf_u64();
   if (len > 0x1000000ull)
     fail();
@@ -755,7 +792,7 @@ static uint64_t gguf_string_pos(uint32_t *len_out) {
   return gguf_take(len);
 }
 
-static int str_equals(const char *a, const char *b) {
+AIAH_API int str_equals(const char *a, const char *b) {
   while (*b && *a == *b) {
     a++;
     b++;
@@ -763,14 +800,14 @@ static int str_equals(const char *a, const char *b) {
   return !*a && !*b;
 }
 
-static int model_string_is(uint64_t at, uint32_t length, const char *name) {
+AIAH_API int model_string_is(uint64_t at, uint32_t length, const char *name) {
   uint32_t i = 0;
   while (i < length && name[i] && model_mem[at + i] == (uint8_t)name[i])
     i++;
   return i == length && !name[i];
 }
 
-static void gguf_skip(uint32_t type) {
+AIAH_API void gguf_skip(uint32_t type) {
   static const uint32_t sizes[] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
   if (type == 8) {
     uint32_t len;
@@ -794,6 +831,21 @@ static void gguf_skip(uint32_t type) {
     fail();
   gguf_take(sizes[type]);
 }
+#else
+extern void rms_norm(float *out, const float *in, const float *w, unsigned dim,
+                     float eps);
+extern void add_rms_norm(float *x, const float *delta, float *out,
+                         const float *w, unsigned dim, float eps);
+extern void l2_norm_inplace(float *v, unsigned dim, float eps);
+extern uint64_t gguf_cursor;
+extern uint64_t gguf_take(uint64_t size);
+extern uint32_t gguf_u32(void);
+extern uint64_t gguf_u64(void);
+extern uint64_t gguf_string_pos(uint32_t *len_out);
+extern int str_equals(const char *a, const char *b);
+extern int model_string_is(uint64_t at, uint32_t length, const char *name);
+extern void gguf_skip(uint32_t type);
+#endif
 
 // Non-fatal generalized GGUF v3 reader for optional companion models (e.g.
 // Qwen3.5-0.8B draft). Sets err=1 on any bounds/format issue instead of calling
@@ -921,7 +973,8 @@ static inline const uint8_t *tensor_row_addr(Tensor t, uint32_t row) {
          (size_t)row * tensor_row_bytes(t.width, t.type);
 }
 
-static void fault_tensor(Tensor t) {
+#if AIAH_DEF_MAIN
+AIAH_API void fault_tensor(Tensor t) {
   if (!t.width || !t.rows)
     return;
   size_t bytes = (size_t)t.rows * tensor_row_bytes(t.width, t.type);
@@ -1062,7 +1115,7 @@ zero_bytes_avx2(void *dst, size_t bytes) {
 }
 #endif
 
-static void copy_bytes_single(void *dst, const void *src, size_t bytes) {
+AIAH_API void copy_bytes_single(void *dst, const void *src, size_t bytes) {
 #ifdef AIAH_HOST_TEST
   memcpy(dst, src, bytes);
 #else
@@ -1087,7 +1140,7 @@ static void copy_bytes_single(void *dst, const void *src, size_t bytes) {
 #endif
 }
 
-static void zero_bytes_single(void *dst, size_t bytes) {
+AIAH_API void zero_bytes_single(void *dst, size_t bytes) {
 #ifdef AIAH_HOST_TEST
   memset(dst, 0, bytes);
 #else
@@ -1178,7 +1231,7 @@ probe_avx512_dual_fma(void) {
 #endif
 
 // CPUID & SIMD enablement (bare-metal x86_64 only).
-static int enable_simd(void) {
+AIAH_API int enable_simd(void) {
 #ifdef AIAH_HOST_TEST
   use_avx2 = 0;
   use_fma = 0;
@@ -1227,6 +1280,12 @@ static int enable_simd(void) {
   return 1;
 #endif
 }
+#else
+extern void fault_tensor(Tensor t);
+extern void copy_bytes_single(void *dst, const void *src, size_t bytes);
+extern void zero_bytes_single(void *dst, size_t bytes);
+extern int enable_simd(void);
+#endif
 
 // Generic 4-vCPU SMP work-queue dispatcher (shared across model families).
 enum {
@@ -1249,16 +1308,17 @@ typedef enum {
 // Isolate hot SMP atomics onto separate 64-byte cache lines to eliminate
 // false sharing during work-stealing (__atomic_fetch_add on ap_next) and
 // completion barriers (ap_done).
-static volatile unsigned ap_next __attribute__((aligned(64)));
-static volatile unsigned ap_done __attribute__((aligned(64)));
-static volatile unsigned ap_epoch __attribute__((aligned(64)));
-static volatile unsigned ap_bar_count __attribute__((aligned(64)));
-static volatile unsigned ap_bar_sense __attribute__((aligned(64)));
-static volatile unsigned ap_ready;
-static volatile ApLifecycle ap_lifecycle = AP_LIFECYCLE_STOPPED;
-static volatile ApWorkFn ap_work_fn;
-static volatile ApTidWorkFn ap_tid_work_fn;
-static unsigned ap_workers;
+#if AIAH_DEF_MAIN
+AIAH_API volatile unsigned ap_next __attribute__((aligned(64)));
+AIAH_API volatile unsigned ap_done __attribute__((aligned(64)));
+AIAH_API volatile unsigned ap_epoch __attribute__((aligned(64)));
+AIAH_API volatile unsigned ap_bar_count __attribute__((aligned(64)));
+AIAH_API volatile unsigned ap_bar_sense __attribute__((aligned(64)));
+AIAH_API volatile unsigned ap_ready;
+AIAH_API volatile ApLifecycle ap_lifecycle = AP_LIFECYCLE_STOPPED;
+AIAH_API volatile ApWorkFn ap_work_fn;
+AIAH_API volatile ApTidWorkFn ap_tid_work_fn;
+AIAH_API unsigned ap_workers;
 
 #ifndef AIAH_HOST_TEST
 extern unsigned char ap_trampoline_start[], ap_trampoline_end[];
@@ -1395,7 +1455,7 @@ static void stop_aps(void) {}
 static void start_aps(unsigned requested) { (void)requested; }
 #endif
 
-static void run_parallel(ApWorkFn fn) {
+AIAH_API void run_parallel(ApWorkFn fn) {
   if (!ap_workers) {
     ap_next = 0;
     fn();
@@ -1415,7 +1475,7 @@ static void run_parallel(ApWorkFn fn) {
   __atomic_store_n(&ap_work_fn, (ApWorkFn)0, __ATOMIC_RELEASE);
 }
 
-static void run_parallel_tid(ApTidWorkFn fn) {
+AIAH_API void run_parallel_tid(ApTidWorkFn fn) {
   if (!ap_workers) {
     ap_next = 0;
     fn(0u);
@@ -1434,6 +1494,20 @@ static void run_parallel_tid(ApTidWorkFn fn) {
   }
   __atomic_store_n(&ap_tid_work_fn, (ApTidWorkFn)0, __ATOMIC_RELEASE);
 }
+#else
+extern volatile unsigned ap_next;
+extern volatile unsigned ap_done;
+extern volatile unsigned ap_epoch;
+extern volatile unsigned ap_bar_count;
+extern volatile unsigned ap_bar_sense;
+extern volatile unsigned ap_ready;
+extern volatile ApLifecycle ap_lifecycle;
+extern volatile ApWorkFn ap_work_fn;
+extern volatile ApTidWorkFn ap_tid_work_fn;
+extern unsigned ap_workers;
+extern void run_parallel(ApWorkFn fn);
+extern void run_parallel_tid(ApTidWorkFn fn);
+#endif
 
 // Sense-reversing cache-line barrier for persistent single-epoch workers:
 // resets ap_next on the last arriving thread right before releasing all vCPUs.
@@ -1459,6 +1533,7 @@ static inline int smp_barrier_reset(unsigned *local_sense) {
   return 0;
 }
 
+#if AIAH_DEF_MAIN
 static uint8_t *par_mem_dst;
 static const uint8_t *par_mem_src;
 static size_t par_mem_bytes;
@@ -1496,7 +1571,7 @@ static void par_zero_worker(void) {
   }
 }
 
-static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
+AIAH_API void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
   if (!ap_workers || bytes < 524288u) {
     copy_bytes_single(dst, src, bytes);
     return;
@@ -1507,7 +1582,7 @@ static void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes) {
   run_parallel(par_copy_worker);
 }
 
-static void zero_checkpoint_bytes(void *dst, size_t bytes) {
+AIAH_API void zero_checkpoint_bytes(void *dst, size_t bytes) {
   if (!ap_workers || bytes < 524288u) {
     zero_bytes_single(dst, bytes);
     return;
@@ -1516,5 +1591,9 @@ static void zero_checkpoint_bytes(void *dst, size_t bytes) {
   par_mem_bytes = bytes;
   run_parallel(par_zero_worker);
 }
+#else
+extern void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes);
+extern void zero_checkpoint_bytes(void *dst, size_t bytes);
+#endif
 
 #endif

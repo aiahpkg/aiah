@@ -80,6 +80,31 @@ enum {
 #define MTP_RAM_SLOT_KV_BYTES (2u * MTP_RAM_SLOT_KV_STRIDE)
 #define MTP_RAM_SLOT_LAST_H_BYTES ((size_t)MTP_HIDDEN * sizeof(uint16_t))
 
+// Guest-visible persistence header at offset 0 of DRAFT_CACHE_BASE (128 B).
+// Mirrored identically in scripts/boot/metal/serve.py (metal-prefix-v4):
+//   [0..7]   : magic ("MTPP"), version (1)
+//   [8..15]  : slot0 { tokens, kv_start }
+//   [16..79] : ram_slots[0..7] { tokens, kv_start } (8 B each, non-clobbering)
+//   [80..127]: reserved
+#define MTP_PERSIST_MAGIC 0x5050544Du /* "MTPP" */
+#define MTP_PERSIST_VERSION 1u
+
+typedef struct {
+  uint32_t tokens;
+  uint32_t kv_start;
+} MtpSlotMeta;
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  MtpSlotMeta slot0;
+  MtpSlotMeta ram_slots[MTP_RAM_CACHE_SLOTS];
+  uint32_t reserved[12];
+} MtpPersistHeader;
+
+_Static_assert(sizeof(MtpPersistHeader) == 128u,
+               "MtpPersistHeader must be exactly 128 bytes");
+
 static const uint32_t mtp_special_tokens[MTP_SPECIAL_COUNT] = {
     248044u, 248045u, 248046u, 248058u, 248059u,
     248066u, 248067u, 248068u, 248069u,
@@ -107,6 +132,7 @@ static Tensor mtp_up_proj;
 static Tensor mtp_down_proj;
 
 // Runtime buffers allocated inside DRAFT_CACHE_BASE (9..10 GiB).
+static MtpPersistHeader *mtp_persist_meta; // offset 0 (128 B)
 static uint16_t *mtp_target_h_f16; // [active_context][2560] FP16
 static uint16_t *mtp_kv_k;         // [4][active_context][256] FP16
 static uint16_t *mtp_kv_v;         // [4][active_context][256] FP16
@@ -134,9 +160,23 @@ static inline uintptr_t mtp_align64(uintptr_t ptr) {
   return (ptr + 63u) & ~(uintptr_t)63u;
 }
 
+static inline void mtp_clear_slot0_meta(void) {
+  if (mtp_persist_meta) {
+    mtp_persist_meta->slot0.tokens = 0u;
+    mtp_persist_meta->slot0.kv_start = 0u;
+  }
+}
+
 static inline void mtp_invalidate_slot(unsigned slot) {
-  if (mtp_ram_cache_ready && slot >= 1u && slot <= MTP_RAM_CACHE_SLOTS)
-    mtp_ram_slot_tokens[slot - 1u] = 0u;
+  if (mtp_ram_cache_ready && slot >= 1u && slot <= MTP_RAM_CACHE_SLOTS) {
+    unsigned idx = slot - 1u;
+    mtp_ram_slot_tokens[idx] = 0u;
+    mtp_ram_slot_kv_start[idx] = 0u;
+    if (mtp_persist_meta) {
+      mtp_persist_meta->ram_slots[idx].tokens = 0u;
+      mtp_persist_meta->ram_slots[idx].kv_start = 0u;
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -307,6 +347,8 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
                     sizeof(uint16_t);
   size_t scores_bytes = (size_t)MTP_HEADS * (size_t)ctx * sizeof(float);
 
+  mtp_persist_meta = (MtpPersistHeader *)ptr;
+  ptr = mtp_align64(ptr + sizeof(MtpPersistHeader));
   mtp_target_h_f16 = (uint16_t *)ptr;
   ptr = mtp_align64(ptr + target_h_bytes);
   mtp_kv_k = (uint16_t *)ptr;
@@ -323,9 +365,14 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
   ptr = mtp_align64(ptr + MTP_BITMAP_BYTES);
 
   if (ptr > end_limit) {
+    mtp_persist_meta = (MtpPersistHeader *)0;
     mtp_enabled = 0;
     return 0;
   }
+
+  zero_bytes_single(mtp_persist_meta, sizeof(MtpPersistHeader));
+  mtp_persist_meta->magic = MTP_PERSIST_MAGIC;
+  mtp_persist_meta->version = MTP_PERSIST_VERSION;
 
   mtp_active_context = ctx;
   mtp_kv_start = 0u;
@@ -368,6 +415,7 @@ static inline void mtp_reset_state(void) {
   mtp_kv_start = 0u;
   mtp_pos = 0u;
   mtp_last_base_pos = 0u;
+  mtp_clear_slot0_meta();
 }
 
 static inline void mtp_set_kv_window_start(unsigned start_pos) {
@@ -376,6 +424,25 @@ static inline void mtp_set_kv_window_start(unsigned start_pos) {
   mtp_kv_start = start_pos;
   mtp_pos = start_pos;
   mtp_last_base_pos = start_pos;
+  mtp_clear_slot0_meta();
+}
+
+static inline void mtp_restore_disk_slot0(unsigned tokens) {
+  if (!mtp_enabled)
+    return;
+  if (mtp_persist_meta && mtp_persist_meta->magic == MTP_PERSIST_MAGIC &&
+      mtp_persist_meta->version == MTP_PERSIST_VERSION &&
+      mtp_persist_meta->slot0.tokens == tokens &&
+      mtp_persist_meta->slot0.kv_start == 0u && tokens > 0u &&
+      tokens <= mtp_active_context) {
+    // Host sync-draft-in-slices (or prior Slot 0 save) already populated
+    // mtp_kv_k/v[0..tokens-2] and mtp_target_h_f16[tokens-1].
+    mtp_kv_start = 0u;
+    mtp_pos = tokens - 1u;
+    mtp_last_base_pos = tokens - 1u;
+    return;
+  }
+  mtp_set_kv_window_start(tokens);
 }
 
 // ---------------------------------------------------------------------------
@@ -1174,11 +1241,14 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
   mtp_pos = pos;
   mtp_last_base_pos = pos;
 
-  // Confidence-gated dynamic draft length K in [1, k_want] (up to 10).
+  // Confidence-gated dynamic draft length K in [1, k_want] (up to 12).
+  // Retuned to MTP's ~12 ms marginal cost vs ~46 ms target token value
+  // (break-even p ~ 0.26): margin >= 0.65f, cum_conf >= 0.24f with a 0.94f
+  // per-step self-chain factor while preserving normed_buf chaining.
   float cum_conf = sigmoid_f(margin);
   unsigned k_done = 1u;
-  if (!model_end_of_generation(draft_out[0]) && margin >= 1.1f &&
-      cum_conf >= 0.33f) {
+  if (!model_end_of_generation(draft_out[0]) && margin >= 0.65f &&
+      cum_conf >= 0.24f) {
     for (unsigned d = 1u; d < k_want; d++) {
       float margin_d = 10.0f;
       draft_out[d] = mtp_forward_1tok(draft_out[d - 1u], mtp_h_state,
@@ -1187,8 +1257,8 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       k_done = d + 1u;
       if (model_end_of_generation(draft_out[d]))
         break;
-      cum_conf *= sigmoid_f(margin_d);
-      if (margin_d < 1.1f || cum_conf < 0.33f)
+      cum_conf *= 0.94f * sigmoid_f(margin_d);
+      if (margin_d < 0.65f || cum_conf < 0.24f)
         break;
     }
   }
@@ -1248,6 +1318,27 @@ static void mtp_kv_slot_copy_worker(unsigned tid) {
   }
 }
 
+static void mtp_finalize_slot0(unsigned tokens, const uint32_t *hist) {
+  if (!mtp_enabled || !mtp_persist_meta || !tokens ||
+      tokens > mtp_active_context)
+    return;
+  if (tokens <= mtp_kv_start) {
+    mtp_clear_slot0_meta();
+    return;
+  }
+  unsigned kv_end = tokens - 1u;
+  if (hist && mtp_pos < kv_end)
+    mtp_kv_fill_only(hist, kv_end);
+  if (mtp_pos < kv_end) {
+    mtp_clear_slot0_meta();
+    return;
+  }
+  mtp_persist_meta->magic = MTP_PERSIST_MAGIC;
+  mtp_persist_meta->version = MTP_PERSIST_VERSION;
+  mtp_persist_meta->slot0.tokens = tokens;
+  mtp_persist_meta->slot0.kv_start = mtp_kv_start;
+}
+
 static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
                                 const uint32_t *hist) {
   if (!mtp_enabled)
@@ -1260,10 +1351,20 @@ static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
   }
   unsigned idx = slot - 1u;
   if (restore) {
+    mtp_clear_slot0_meta();
     if (mtp_ram_slot_tokens[idx] != tokens) {
-      // Cache miss -> 0.0 ms disk-style window start at `tokens`.
-      mtp_set_kv_window_start(tokens);
-      return;
+      // Check host-hydrated MtpPersistHeader for disk-loaded RAM slot hit.
+      if (mtp_persist_meta && mtp_persist_meta->magic == MTP_PERSIST_MAGIC &&
+          mtp_persist_meta->version == MTP_PERSIST_VERSION &&
+          mtp_persist_meta->ram_slots[idx].tokens == tokens &&
+          mtp_persist_meta->ram_slots[idx].kv_start < tokens) {
+        mtp_ram_slot_tokens[idx] = mtp_persist_meta->ram_slots[idx].tokens;
+        mtp_ram_slot_kv_start[idx] = mtp_persist_meta->ram_slots[idx].kv_start;
+      } else {
+        // Cache miss -> 0.0 ms disk-style window start at `tokens`.
+        mtp_set_kv_window_start(tokens);
+        return;
+      }
     }
     unsigned saved_start = mtp_ram_slot_kv_start[idx];
     unsigned kv_end = tokens - 1u;
@@ -1286,14 +1387,14 @@ static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
   // tokens > mtp_kv_start). If not available (e.g. disk restore right at
   // `tokens`), invalidate the slot so future restores fall back cleanly.
   if (tokens <= mtp_kv_start) {
-    mtp_ram_slot_tokens[idx] = 0u;
+    mtp_invalidate_slot(slot);
     return;
   }
   unsigned kv_end = tokens - 1u;
   if (hist && mtp_pos < kv_end)
     mtp_kv_fill_only(hist, kv_end);
   if (mtp_pos < kv_end) {
-    mtp_ram_slot_tokens[idx] = 0u;
+    mtp_invalidate_slot(slot);
     return;
   }
   if (kv_end > mtp_kv_start) {
@@ -1308,6 +1409,12 @@ static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
                     MTP_RAM_SLOT_LAST_H_BYTES);
   mtp_ram_slot_kv_start[idx] = mtp_kv_start;
   mtp_ram_slot_tokens[idx] = tokens;
+  if (mtp_persist_meta) {
+    mtp_persist_meta->magic = MTP_PERSIST_MAGIC;
+    mtp_persist_meta->version = MTP_PERSIST_VERSION;
+    mtp_persist_meta->ram_slots[idx].tokens = tokens;
+    mtp_persist_meta->ram_slots[idx].kv_start = mtp_kv_start;
+  }
 }
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL

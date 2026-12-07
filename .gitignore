@@ -45,6 +45,10 @@
 !/.vowen/**/*.json
 !/.vowen/**/*.mts
 
+!/agents/
+!/agents/**/
+!/agents/**/*.md
+
 !/assets/
 !/assets/**/
 !/assets/**/*.svg

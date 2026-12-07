@@ -1,5 +1,7 @@
 # Aiah Bare-Metal Kernel Foundation
 
+> See the end-to-end 162-step SOP, 0-ULP laws, triage runbooks, and dead-ends graveyard in [`docs/metal-kernel-playbook.md`](../../../../docs/metal-kernel-playbook.md).
+
 This directory implements Aiah's modular 64-bit x86-64 KVM unikernel (`aiah-metal.elf`).
 It separates **shared kernel fundamentals** from **model-family execution graphs** so new
 architectures (Qwen, Gemma, or future families) can be added quickly while keeping every

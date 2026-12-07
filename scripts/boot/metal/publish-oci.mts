@@ -1,7 +1,9 @@
 // Direct GHCR OCI v2 publisher for the bare-metal Aiah guest image.
-// Builds two deterministic gzipped tar layers (Layer 0: kernel + metadata ~90 KB;
-// Layer 1: /usr/local/bin/aiah-metal-tokenizer ~3 MB), skips uploading blobs
-// already present in GHCR via HEAD, pushes config + manifest, and emits guest.pin.
+// Builds deterministic OCI layers:
+//   Layer 0 (tar+gzip, ~90 KB): kernel ELF + licenses + model.sha256 + mtp.sha256 + mtp.pin.sha256
+//   Layer 1 (tar+gzip, ~3 MB): /usr/local/bin/aiah-metal-tokenizer (skipped on HEAD hit)
+//   Layer 2 (uncompressed tar, ~98.98 MB): mtp.bin (zero gzip CPU, skipped on HEAD hit)
+// Pushes config + manifest with weight-coupling annotations and emits guest.pin.
 // Uses only Node built-in modules so the publish job needs no repo checkout or Docker.
 import { createHash } from 'node:crypto'
 import { appendFile, readFile } from 'node:fs/promises'
@@ -22,20 +24,29 @@ export interface OciDescriptor {
   size: number
 }
 
+export interface BuiltOciLayer {
+  tarBytes: Buffer
+  blobBytes: Buffer
+  gzipBytes?: Buffer
+  diffId: string
+  descriptor: OciDescriptor
+}
+
 export interface BuiltOciImage {
   configBytes: Buffer
   configDescriptor: OciDescriptor
-  layers: Array<{
-    tarBytes: Buffer
-    gzipBytes: Buffer
-    diffId: string
-    descriptor: OciDescriptor
-  }>
+  layers: BuiltOciLayer[]
   manifestBytes: Buffer
   manifestDigest: string
   elfSha256: string
   modelSha256: string
   tokenizerSha256: string
+  mtpSha256?: string
+  mtpPinSha256?: string
+}
+
+export interface BuildOciOptions {
+  includeMtp?: boolean
 }
 
 export interface PublishOptions {
@@ -45,6 +56,7 @@ export interface PublishOptions {
   token?: string
   actor?: string
   labels?: Record<string, string>
+  includeMtp?: boolean
   dryRun?: boolean
   fetchImpl?: typeof fetch
   registryBase?: string
@@ -53,6 +65,17 @@ export interface PublishOptions {
 
 export function sha256Hex(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
+}
+
+async function readOptionalFile(path: string): Promise<Buffer | undefined> {
+  try {
+    return await readFile(path)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return undefined
+    }
+    throw error
+  }
 }
 
 function writeOctal(
@@ -134,7 +157,7 @@ export function buildOciConfig(
   const sortedLabels = Object.fromEntries(
     Object.entries(labels)
       .filter(([, value]) => Boolean(value))
-      .sort(([a], [b]) => a.localeCompare(b)),
+      .toSorted(([a], [b]) => a.localeCompare(b)),
   )
   const payload = {
     architecture: 'amd64',
@@ -156,7 +179,7 @@ export function buildOciManifest(
   const sortedAnnotations = Object.fromEntries(
     Object.entries(annotations)
       .filter(([, value]) => Boolean(value))
-      .sort(([a], [b]) => a.localeCompare(b)),
+      .toSorted(([a], [b]) => a.localeCompare(b)),
   )
   const payload: Record<string, unknown> = {
     schemaVersion: 2,
@@ -170,12 +193,64 @@ export function buildOciManifest(
   return Buffer.from(JSON.stringify(payload), 'utf8')
 }
 
+interface LoadedMtpArtifacts {
+  mtpBin: Buffer
+  mtpSha256: string
+  mtpPinSha256: string
+  licenseQwen?: Buffer
+}
+
+async function loadMtpArtifacts(
+  root: string,
+  includeMtp: boolean | undefined,
+): Promise<LoadedMtpArtifacts | undefined> {
+  if (includeMtp === false) {
+    return undefined
+  }
+  const [mtpBinOpt, mtpPinShaOpt, licenseQwen] = await Promise.all([
+    readOptionalFile(join(root, 'mtp.bin')),
+    readOptionalFile(join(root, 'mtp.pin.sha256')),
+    readOptionalFile(join(root, 'LICENSE-qwen')),
+  ])
+  const shouldInclude =
+    includeMtp === true || mtpBinOpt !== undefined || mtpPinShaOpt !== undefined
+  if (!shouldInclude) {
+    return undefined
+  }
+  if (!mtpBinOpt) {
+    throw new Error(
+      `Missing required mtp.bin in ${root} (pass --no-mtp to publish without GHCR Layer 2 MTP weights)`,
+    )
+  }
+  if (!mtpPinShaOpt) {
+    throw new Error(
+      `Missing required mtp.pin.sha256 in ${root} (compute sha256sum scripts/smolmaxxing/mtp.pin to couple Layer 2 mtp.bin)`,
+    )
+  }
+  if (mtpBinOpt.subarray(0, 4).toString('ascii') !== 'MTP1') {
+    throw new Error(
+      `Invalid mtp.bin magic in ${root}: expected "MTP1" (4d 54 50 31)`,
+    )
+  }
+  const mtpPinSha256 = mtpPinShaOpt.toString('utf8').trim()
+  if (!/^[a-f0-9]{64}$/.test(mtpPinSha256)) {
+    throw new Error(`Invalid mtp.pin.sha256 contents: ${mtpPinSha256}`)
+  }
+  return {
+    mtpBin: mtpBinOpt,
+    mtpSha256: sha256Hex(mtpBinOpt),
+    mtpPinSha256,
+    licenseQwen,
+  }
+}
+
 export async function buildOciImageFromGuestDir(
   guestDir: string,
   labels: Record<string, string> = {},
+  options: BuildOciOptions = {},
 ): Promise<BuiltOciImage> {
   const root = resolve(guestDir)
-  const [elf, license, licenseLlama, licenseSmol, modelShaRaw, tokenizer] =
+  const [elf, license, licenseLlama, licenseSmol, modelShaRaw, tokenizer, mtp] =
     await Promise.all([
       readFile(join(root, 'aiah-metal.elf')),
       readFile(join(root, 'LICENSE')),
@@ -183,6 +258,7 @@ export async function buildOciImageFromGuestDir(
       readFile(join(root, 'LICENSE-smolmaxxing')),
       readFile(join(root, 'model.sha256')),
       readFile(join(root, 'aiah-metal-tokenizer')),
+      loadMtpArtifacts(root, options.includeMtp),
     ])
   const modelSha256 = modelShaRaw.toString('utf8').trim()
   if (!/^[a-f0-9]{64}$/.test(modelSha256)) {
@@ -191,14 +267,32 @@ export async function buildOciImageFromGuestDir(
   const elfSha256 = sha256Hex(elf)
   const tokenizerSha256 = sha256Hex(tokenizer)
 
-  // Layer 0: kernel ELF + licenses + model.sha256 (~90 KB).
-  const layer0Tar = buildTar([
+  // Layer 0: kernel ELF + licenses + model.sha256 (+ mtp.sha256 + mtp.pin.sha256 when MTP included, ~90 KB).
+  const layer0Entries: TarEntryInput[] = [
     { name: 'LICENSE', content: license, mode: 0o644 },
     { name: 'LICENSE-llama', content: licenseLlama, mode: 0o644 },
     { name: 'LICENSE-smolmaxxing', content: licenseSmol, mode: 0o644 },
+    ...(mtp?.licenseQwen
+      ? [{ name: 'LICENSE-qwen', content: mtp.licenseQwen, mode: 0o644 }]
+      : []),
     { name: 'aiah-metal.elf', content: elf, mode: 0o644 },
     { name: 'model.sha256', content: modelShaRaw, mode: 0o644 },
-  ])
+    ...(mtp
+      ? [
+          {
+            name: 'mtp.sha256',
+            content: Buffer.from(mtp.mtpSha256 + '\n', 'utf8'),
+            mode: 0o644,
+          },
+          {
+            name: 'mtp.pin.sha256',
+            content: Buffer.from(mtp.mtpPinSha256 + '\n', 'utf8'),
+            mode: 0o644,
+          },
+        ]
+      : []),
+  ]
+  const layer0Tar = buildTar(layer0Entries)
   const layer0Gz = buildDeterministicGzip(layer0Tar)
 
   // Layer 1: pinned native tokenizer binary (~3 MB, skipped on HEAD hit).
@@ -214,9 +308,10 @@ export async function buildOciImageFromGuestDir(
   ])
   const layer1Gz = buildDeterministicGzip(layer1Tar)
 
-  const layers = [
+  const layers: BuiltOciLayer[] = [
     {
       tarBytes: layer0Tar,
+      blobBytes: layer0Gz,
       gzipBytes: layer0Gz,
       diffId: `sha256:${sha256Hex(layer0Tar)}`,
       descriptor: {
@@ -227,6 +322,7 @@ export async function buildOciImageFromGuestDir(
     },
     {
       tarBytes: layer1Tar,
+      blobBytes: layer1Gz,
       gzipBytes: layer1Gz,
       diffId: `sha256:${sha256Hex(layer1Tar)}`,
       descriptor: {
@@ -236,6 +332,35 @@ export async function buildOciImageFromGuestDir(
       },
     },
   ]
+
+  // Layer 2: uncompressed tar carrying pre-packed mtp.bin (~98.98 MB, zero gzip CPU, skipped on HEAD hit).
+  if (mtp) {
+    const layer2Tar = buildTar([
+      { name: 'mtp.bin', content: mtp.mtpBin, mode: 0o644 },
+    ])
+    const layer2Digest = `sha256:${sha256Hex(layer2Tar)}`
+    layers.push({
+      tarBytes: layer2Tar,
+      blobBytes: layer2Tar,
+      diffId: layer2Digest,
+      descriptor: {
+        mediaType: 'application/vnd.oci.image.layer.v1.tar',
+        digest: layer2Digest,
+        size: layer2Tar.length,
+      },
+    })
+  }
+
+  const manifestAnnotations: Record<string, string> = {
+    ...labels,
+    'org.aiah.model.sha256': modelSha256,
+    ...(mtp
+      ? {
+          'org.aiah.mtp.sha256': mtp.mtpSha256,
+          'org.aiah.mtp.pin.sha256': mtp.mtpPinSha256,
+        }
+      : {}),
+  }
 
   const configBytes = buildOciConfig(
     layers.map(l => l.diffId),
@@ -249,7 +374,7 @@ export async function buildOciImageFromGuestDir(
   const manifestBytes = buildOciManifest(
     configDescriptor,
     layers.map(l => l.descriptor),
-    labels,
+    manifestAnnotations,
   )
   const manifestDigest = `sha256:${sha256Hex(manifestBytes)}`
 
@@ -262,7 +387,21 @@ export async function buildOciImageFromGuestDir(
     elfSha256,
     modelSha256,
     tokenizerSha256,
+    ...(mtp
+      ? { mtpSha256: mtp.mtpSha256, mtpPinSha256: mtp.mtpPinSha256 }
+      : {}),
   }
+}
+
+function formatGuestPin(
+  image: string,
+  digest: string,
+  built: BuiltOciImage,
+): string {
+  const base = `${image}@${digest} ${built.elfSha256} ${built.modelSha256} ${built.tokenizerSha256}`
+  return built.mtpSha256 && built.mtpPinSha256
+    ? `${base} ${built.mtpSha256} ${built.mtpPinSha256}`
+    : base
 }
 
 async function fetchPushToken(
@@ -339,7 +478,7 @@ async function ensureBlobUploaded(
       'Content-Length': String(bytes.length),
     },
     body: new Uint8Array(bytes),
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(180_000),
   })
   if (putRes.status !== 201) {
     throw new Error(
@@ -357,6 +496,7 @@ export async function publishOciImage(options: PublishOptions) {
     token,
     actor = 'token',
     labels = {},
+    includeMtp,
     dryRun = false,
     fetchImpl = fetch,
     registryBase = 'https://ghcr.io',
@@ -368,11 +508,18 @@ export async function publishOciImage(options: PublishOptions) {
   if (!/^[A-Za-z0-9_.-]+$/.test(tag)) {
     throw new Error(`Invalid OCI tag: ${tag}`)
   }
-  const built = await buildOciImageFromGuestDir(guestDir, labels)
+  const built = await buildOciImageFromGuestDir(guestDir, labels, {
+    includeMtp,
+  })
   const image = `ghcr.io/${repo}`
   if (dryRun) {
-    const pin = `${image}@${built.manifestDigest} ${built.elfSha256} ${built.modelSha256} ${built.tokenizerSha256}`
-    return { digest: built.manifestDigest, pin, skippedLayers: [] as number[], built }
+    const pin = formatGuestPin(image, built.manifestDigest, built)
+    return {
+      digest: built.manifestDigest,
+      pin,
+      skippedLayers: [] as number[],
+      built,
+    }
   }
   if (!token) {
     throw new Error('GHCR publish requires TOKEN or GITHUB_TOKEN')
@@ -380,7 +527,7 @@ export async function publishOciImage(options: PublishOptions) {
   const bearer = await fetchPushToken(repo, actor, token, tokenBase, fetchImpl)
   const skippedLayers: number[] = []
 
-  // Upload config + layers in parallel (Layer 1 skips via HEAD when unchanged).
+  // Upload config + layers in parallel (unchanged layers skip via HEAD 200).
   const uploadResults = await Promise.all([
     ensureBlobUploaded(
       registryBase,
@@ -395,7 +542,7 @@ export async function publishOciImage(options: PublishOptions) {
         registryBase,
         repo,
         layer.descriptor.digest,
-        layer.gzipBytes,
+        layer.blobBytes,
         bearer,
         fetchImpl,
       ).then(uploaded => {
@@ -436,20 +583,22 @@ export async function publishOciImage(options: PublishOptions) {
       `Manifest digest mismatch: registry returned ${serverDigest}, local computed ${built.manifestDigest}`,
     )
   }
-  const pin = `${image}@${serverDigest} ${built.elfSha256} ${built.modelSha256} ${built.tokenizerSha256}`
+  const pin = formatGuestPin(image, serverDigest, built)
   return { digest: serverDigest, pin, skippedLayers, built }
 }
 
-async function main() {
-  const args = process.argv.slice(2)
+function parseCliArgs(args: readonly string[]) {
   let guestDir: string | undefined
   let repo = `${(process.env.GITHUB_REPOSITORY_OWNER || 'aiahpkg').toLowerCase()}/aiah-llama`
   let tag = 'gemma-metal'
+  let includeMtp = true
   let dryRun = false
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
     if (arg === '--dry-run') {
       dryRun = true
+    } else if (arg === '--no-mtp') {
+      includeMtp = false
     } else if (arg === '--repo') {
       repo = args[++i] ?? ''
     } else if (arg === '--tag') {
@@ -462,9 +611,16 @@ async function main() {
   }
   if (!guestDir) {
     throw new Error(
-      'Usage: publish-oci.mts GUEST_DIR [--repo OWNER/NAME] [--tag TAG] [--dry-run]',
+      'Usage: publish-oci.mts GUEST_DIR [--repo OWNER/NAME] [--tag TAG] [--no-mtp] [--dry-run]',
     )
   }
+  return { guestDir, repo, tag, includeMtp, dryRun }
+}
+
+async function main() {
+  const { guestDir, repo, tag, includeMtp, dryRun } = parseCliArgs(
+    process.argv.slice(2),
+  )
   const labels: Record<string, string> = {}
   if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY) {
     labels['org.opencontainers.image.source'] =
@@ -484,6 +640,7 @@ async function main() {
     token,
     actor,
     labels,
+    includeMtp,
     dryRun,
   })
   console.log(result.pin)

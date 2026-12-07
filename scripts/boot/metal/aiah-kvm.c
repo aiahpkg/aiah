@@ -110,6 +110,8 @@ static int g_persistent = 0;
 static int g_high_ram_fd = -1;
 static uint8_t *g_cache_ptr = NULL;
 static uint64_t g_cache_ram_bytes = 0;
+static uint8_t *g_draft_cache_ptr = NULL;
+static uint64_t g_draft_cache_bytes = 0;
 
 static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
   if (g_high_ram_fd < 0 || g_cache_ptr == NULL ||
@@ -132,25 +134,30 @@ static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
   return done == len ? 0 : -1;
 }
 
-static int sync_stream_range(int fd, int is_out, uint64_t offset, uint64_t len) {
-  if (fd < 0 || g_cache_ptr == NULL ||
-      offset > g_cache_ram_bytes || len > g_cache_ram_bytes - offset) {
+static int sync_buf_stream_range(int fd, int is_out, uint8_t *base,
+                                 uint64_t cap, uint64_t offset, uint64_t len) {
+  if (fd < 0 || base == NULL || offset > cap || len > cap - offset) {
     return -1;
   }
-  uint8_t *buf = g_cache_ptr + offset;
+  uint8_t *buf = base + offset;
   uint64_t done = 0;
   while (done < len) {
     ssize_t n = is_out
         ? write(fd, buf + done, (size_t)(len - done))
         : read(fd, buf + done, (size_t)(len - done));
     if (n < 0) {
-      if (errno == EINTR) continue;
+      if (errno == EINTR || errno == EAGAIN) continue;
       return -1;
     }
     if (n == 0) break;
     done += (uint64_t)n;
   }
   return done == len ? 0 : -1;
+}
+
+static int sync_stream_range(int fd, int is_out, uint64_t offset, uint64_t len) {
+  return sync_buf_stream_range(fd, is_out, g_cache_ptr, g_cache_ram_bytes,
+                               offset, len);
 }
 
 static int is_batch_end(const char *s) {
@@ -224,6 +231,115 @@ static int handle_sync_file(int is_out, char *args) {
     memcpy(g_cache_ptr, &marker, sizeof(marker));
   }
   return 0;
+}
+
+enum { MAX_DRAFT_SYNC_SLICES = 64 };
+
+static int parse_u64_token(const char *start, const char *end, uint64_t *out) {
+  if (start >= end) return -1;
+  uint64_t val = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p < '0' || *p > '9') return -1;
+    uint64_t d = (uint64_t)(*p - '0');
+    if (val > (UINT64_MAX - d) / 10ULL) return -1;
+    val = val * 10ULL + d;
+  }
+  *out = val;
+  return 0;
+}
+
+// Handles: sync-draft-{in,out}-slices <path> <count> <off0> <len0> ...
+// Scans trailing unsigned integers from the right so paths containing spaces
+// still parse unambiguously, validates all slices against g_draft_cache_bytes
+// before touching the filesystem, and streams all slices in one round-trip.
+static int handle_sync_draft_slices(int is_out, char *args) {
+  if (args == NULL || g_draft_cache_ptr == NULL || g_draft_cache_bytes == 0) {
+    return -1;
+  }
+  while (*args == ' ' || *args == '\t') {
+    args++;
+  }
+  size_t alen = strlen(args);
+  while (alen > 0 && (args[alen - 1] == '\n' || args[alen - 1] == '\r' ||
+                      args[alen - 1] == ' ' || args[alen - 1] == '\t')) {
+    args[--alen] = '\0';
+  }
+  if (alen == 0) return -1;
+
+  uint64_t rvals[1 + 2 * MAX_DRAFT_SYNC_SLICES];
+  const char *rtok_start[1 + 2 * MAX_DRAFT_SYNC_SLICES];
+  int n_rvals = 0;
+  const char *cur = args + alen;
+  while (cur > args && n_rvals < (int)(1 + 2 * MAX_DRAFT_SYNC_SLICES)) {
+    const char *tok_end = cur;
+    while (tok_end > args && (tok_end[-1] == ' ' || tok_end[-1] == '\t')) {
+      tok_end--;
+    }
+    const char *tok_start = tok_end;
+    while (tok_start > args && tok_start[-1] != ' ' && tok_start[-1] != '\t') {
+      tok_start--;
+    }
+    uint64_t val = 0;
+    if (parse_u64_token(tok_start, tok_end, &val) < 0) {
+      break;
+    }
+    rvals[n_rvals] = val;
+    rtok_start[n_rvals] = tok_start;
+    n_rvals++;
+    cur = tok_start;
+  }
+
+  // rvals[0] is the last token (len_{count-1}); rvals[2*count] is count.
+  int matched_count = 0;
+  int max_c = (n_rvals - 1) / 2;
+  if (max_c > MAX_DRAFT_SYNC_SLICES) max_c = MAX_DRAFT_SYNC_SLICES;
+  for (int c = max_c; c >= 1; c--) {
+    if (rvals[2 * c] == (uint64_t)c) {
+      matched_count = c;
+      break;
+    }
+  }
+  if (matched_count < 1) return -1;
+
+  const char *count_pos = rtok_start[2 * matched_count];
+  if (count_pos <= args) return -1;
+  size_t path_len = (size_t)(count_pos - args);
+  while (path_len > 0 && (args[path_len - 1] == ' ' || args[path_len - 1] == '\t')) {
+    path_len--;
+  }
+  if (path_len == 0) return -1;
+  args[path_len] = '\0';
+  const char *path = args;
+
+  uint64_t offs[MAX_DRAFT_SYNC_SLICES];
+  uint64_t lens[MAX_DRAFT_SYNC_SLICES];
+  for (int i = 0; i < matched_count; i++) {
+    int base_idx = 2 * (matched_count - 1 - i);
+    offs[i] = rvals[base_idx + 1];
+    lens[i] = rvals[base_idx];
+    if (offs[i] > g_draft_cache_bytes ||
+        lens[i] > g_draft_cache_bytes - offs[i]) {
+      return -1;
+    }
+  }
+
+  int fd = is_out
+      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+      : open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+
+  int ok = 1;
+  for (int i = 0; i < matched_count; i++) {
+    if (sync_buf_stream_range(fd, is_out, g_draft_cache_ptr,
+                              g_draft_cache_bytes, offs[i], lens[i]) < 0) {
+      ok = 0;
+      break;
+    }
+  }
+  if (close(fd) != 0) {
+    ok = 0;
+  }
+  return ok ? 0 : -1;
 }
 
 static void request_stop(const VcpuCtx *self, int code) {
@@ -521,6 +637,24 @@ static void *vcpu_loop(void *arg) {
             if (strncmp(line, "sync-file-out ", 14) == 0) {
               if (handle_sync_file(1, line + 14) < 0) break;
               printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-draft-in-slices ", 21) == 0) {
+              if (handle_sync_draft_slices(0, line + 21) < 0) {
+                printf("sync-error\n");
+              } else {
+                printf("synced\n");
+              }
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-draft-out-slices ", 22) == 0) {
+              if (handle_sync_draft_slices(1, line + 22) < 0) {
+                printf("sync-error\n");
+              } else {
+                printf("synced\n");
+              }
               fflush(stdout);
               continue;
             }
@@ -934,6 +1068,8 @@ int main(int argc, char **argv) {
 #endif
     if (set_memory_region(vm_fd, 5, draft_cache_base, draft_cache_bytes, draft_cache_ptr, 0) < 0)
       return 1;
+    g_draft_cache_ptr = (uint8_t *)draft_cache_ptr;
+    g_draft_cache_bytes = draft_cache_bytes;
   }
 
   uint64_t entry = 0;
@@ -1154,6 +1290,8 @@ int main(int argc, char **argv) {
   }
   flush_stdout();
   if (draft_cache_ptr != NULL) {
+    g_draft_cache_ptr = NULL;
+    g_draft_cache_bytes = 0;
     (void)munmap(draft_cache_ptr, (size_t)draft_cache_bytes);
   }
   if (draft_ptr != NULL) {

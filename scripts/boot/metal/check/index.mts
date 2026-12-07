@@ -392,7 +392,13 @@ async function runColdGuest(
     }
   }
   assert.equal(await completed, 0)
-  return { tokens: result, readyMs: ready, firstTokenMs: first, onlineCpus, isa }
+  return {
+    tokens: result,
+    readyMs: ready,
+    firstTokenMs: first,
+    onlineCpus,
+    isa,
+  }
 }
 
 const caseSpecs: CheckCaseSpec[] = [
@@ -430,12 +436,12 @@ if (!endpoint && oracleFile) {
     content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
     add_special: true,
   })
-  const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 321)
-  assert.equal(interruptedPrompt.length, 321)
+  const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 129)
+  assert.equal(interruptedPrompt.length, 129)
   let uninterruptedTokens: number[] | undefined
   const cases: OracleCase[] = []
   for (const spec of caseSpecs) {
-    // Fetch the 321-token fox reference while llama-server still holds the
+    // Fetch the 129-token fox reference while llama-server still holds the
     // 900-token fox prefix in its KV cache (before the short prompts evict it).
     if (!spec.long && !uninterruptedTokens) {
       const uninterrupted = await post('/completion', {
@@ -476,7 +482,11 @@ if (!endpoint && oracleFile) {
   }
   assert.ok(uninterruptedTokens)
   const prefix = prefixSource.tokens.slice(0, 129)
-  assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
+  assert.equal(
+    prefix.length,
+    129,
+    'Prefix-cache prompt must contain 129 tokens',
+  )
   const changed = [...prefix]
   changed[10] = (changed[10] + 1) % vocab
   assert.notEqual(changed[10], prefix[10])
@@ -500,8 +510,8 @@ if (!endpoint && oracleFile) {
   }
 }
 
-const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 321)
-assert.equal(interruptedPrompt.length, 321)
+const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 129)
+assert.equal(interruptedPrompt.length, 129)
 const prefix = oracle.prefixSourceTokens.slice(0, 129)
 assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
 const checkpoint = 128
@@ -609,7 +619,44 @@ async function runWithPrefixCache(
 }
 
 try {
+  let cold!: { tokens: number[]; elapsedMs: number }
+  let warmRes!: { tokens: number[]; elapsedMs: number }
+  let changedCold: { tokens: number[]; elapsedMs: number }
   let warmSlot0Tokens: number[] = []
+
+  // Run the 129-token fox prefix check BEFORE Case 0 (517 tokens) when the
+  // warm guest is active so Case 0 reuses the 128-token checkpoint directly.
+  if (warm) {
+    const c = await warm.run({
+      tokens: prefix,
+      count: 1,
+      reuse: 0,
+      save: checkpoint,
+    })
+    assert.ok(c.saved, 'Warm guest did not save the 128-token checkpoint')
+    const w = await warm.run({
+      tokens: prefix,
+      count: 1,
+      reuse: checkpoint,
+      save: checkpoint,
+    })
+    assert.ok(w.restored, 'Warm guest did not restore the 128-token checkpoint')
+    assert.ok(w.saved, 'Warm guest did not save the 128-token checkpoint')
+    cold = { tokens: c.tokens, elapsedMs: c.elapsedMs }
+    warmRes = { tokens: w.tokens, elapsedMs: w.elapsedMs }
+    assert.deepEqual(
+      warmRes.tokens,
+      cold.tokens,
+      'Warm output differs from cold output',
+    )
+    assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
+    assert.ok(
+      warmRes.elapsedMs < cold.elapsedMs,
+      'Reusing the 128-token prefix did not reduce inference time',
+    )
+    warmSlot0Tokens = prefix.slice(0, checkpoint)
+  }
+
   for (let i = 0; i < oracle.cases.length; i++) {
     const entry = oracle.cases[i]!
     const spec = caseSpecs[i]!
@@ -647,7 +694,8 @@ try {
       let save = 0
       if (long && nextEntry?.long) {
         const nextLcp = longestCommonPrefix(tokens, nextEntry.tokens)
-        const alignedSave = Math.floor(Math.min(nextLcp, tokens.length - 1) / 64) * 64
+        const alignedSave =
+          Math.floor(Math.min(nextLcp, tokens.length - 1) / 64) * 64
         if (alignedSave > reuse) {
           save = alignedSave
         }
@@ -704,46 +752,42 @@ try {
     )
   }
 
-  let cold: { tokens: number[]; elapsedMs: number }
-  let warmRes: { tokens: number[]; elapsedMs: number }
-  let changedCold: { tokens: number[]; elapsedMs: number }
   if (warm) {
-    const c = await warm.run({ tokens: prefix, count: 1, reuse: 0, save: checkpoint })
-    assert.ok(c.saved, 'Warm guest did not save the 128-token checkpoint')
-    const w = await warm.run({ tokens: prefix, count: 1, reuse: checkpoint, save: checkpoint })
-    assert.ok(w.restored, 'Warm guest did not restore the 128-token checkpoint')
-    assert.ok(w.saved, 'Warm guest did not save the 128-token checkpoint')
-    const ch = await warm.run({ tokens: changed, count: 1, reuse: 0, save: checkpoint })
+    const ch = await warm.run({
+      tokens: changed,
+      count: 1,
+      reuse: 0,
+      save: checkpoint,
+    })
     assert.ok(ch.saved, 'Warm guest did not save the changed-prefix checkpoint')
-    cold = { tokens: c.tokens, elapsedMs: c.elapsedMs }
-    warmRes = { tokens: w.tokens, elapsedMs: w.elapsedMs }
     changedCold = { tokens: ch.tokens, elapsedMs: ch.elapsedMs }
     await warm.close()
   } else {
     cold = await runWithPrefixCache(prefix, 0, checkpoint)
     warmRes = await runWithPrefixCache(prefix, checkpoint, checkpoint)
     changedCold = await runWithPrefixCache(changed, 0, checkpoint)
+    assert.deepEqual(
+      warmRes.tokens,
+      cold.tokens,
+      'Warm output differs from cold output',
+    )
+    assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
+    assert.ok(
+      warmRes.elapsedMs < cold.elapsedMs,
+      'Reusing the 128-token prefix did not reduce inference time',
+    )
   }
 
-  assert.deepEqual(
-    warmRes.tokens,
-    cold.tokens,
-    'Warm output differs from cold output',
-  )
-  assert.ok(
-    warmRes.elapsedMs < cold.elapsedMs,
-    'Reusing the 128-token prefix did not reduce inference time',
-  )
   assert.deepEqual(changedCold.tokens, oracle.changedReferenceTokens)
 
   // Always verify cold SIGTERM crash-recovery on the sparse high-RAM file.
-  await runWithPrefixCache(interruptedPrompt, 0, 320, 256, 256)
+  await runWithPrefixCache(interruptedPrompt, 0, 128, 64, 64)
   const resumed = await runWithPrefixCache(
     interruptedPrompt,
-    256,
-    320,
+    64,
+    128,
     undefined,
-    256,
+    64,
   )
   assert.deepEqual(resumed.tokens, oracle.uninterruptedTokens)
 

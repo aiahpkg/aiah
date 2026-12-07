@@ -26,10 +26,12 @@ import {
   modelBase,
   modelBytes,
   modelDigest,
+  type ParsedGuestPin,
   ramSize,
   stageGuest,
   tailRamBytes,
   tokenBase,
+  verifyWeightPinCoupling,
   vocab,
 } from './stage.mts'
 const execute = promisify(execFile)
@@ -160,7 +162,7 @@ function extractTarTargets(
     if (typeFlag === '0' || typeFlag === '\0') {
       const normalized = normalizeTarPath(entryName)
       if (wantedPaths.has(normalized)) {
-        found.set(normalized, Buffer.from(tarBuf.subarray(dataStart, dataEnd)))
+        found.set(normalized, tarBuf.subarray(dataStart, dataEnd))
       }
     }
     offset = nextOffset
@@ -247,6 +249,28 @@ async function fetchGhcrManifest(
   return parsed
 }
 
+interface GuestArtifact {
+  imagePath: string
+  name: string
+  expected: string
+  verify: 'sha256' | 'text'
+}
+
+function verifyArtifactContent(artifact: GuestArtifact, content: Buffer) {
+  if (artifact.verify === 'text') {
+    const actual = content.toString('utf8').trim()
+    if (actual !== artifact.expected) {
+      throw new PinIntegrityError(
+        `${artifact.name} content (${actual}) differs from guest.pin (${artifact.expected})`,
+      )
+    }
+    return
+  }
+  if (sha256Hex(content) !== artifact.expected) {
+    throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
+  }
+}
+
 async function fetchGhcrBlob(
   repo: string,
   digest: string,
@@ -254,7 +278,7 @@ async function fetchGhcrBlob(
 ): Promise<Buffer> {
   const res = await fetch(`https://ghcr.io/v2/${repo}/blobs/${digest}`, {
     headers: { Authorization: `Bearer ${bearer}` },
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(120_000),
   })
   if (!res.ok) {
     throw new Error(`GHCR blob fetch failed (${digest}): HTTP ${res.status}`)
@@ -266,10 +290,17 @@ async function fetchGhcrBlob(
   return raw
 }
 
+const DIRECT_OCI_LAYER_HINTS: Record<string, number> = {
+  'aiah-metal.elf': 0,
+  'mtp.pin.sha256': 0,
+  'usr/local/bin/aiah-metal-tokenizer': 1,
+  'mtp.bin': 2,
+}
+
 async function pullGuestDirectOci(
   image: string,
   output: string,
-  missing: ReadonlyArray<readonly [string, string, string]>,
+  missing: readonly GuestArtifact[],
 ) {
   const match = /^ghcr\.io\/([\w./-]+)@(sha256:[a-f0-9]{64})$/.exec(image)
   if (!match) {
@@ -282,9 +313,9 @@ async function pullGuestDirectOci(
   if (!layers.length) {
     throw new Error('GHCR manifest contains no layers')
   }
-  const remaining = new Map<string, readonly [string, string]>()
-  for (const [imagePath, name, expected] of missing) {
-    remaining.set(normalizeTarPath(imagePath), [name, expected])
+  const remaining = new Map<string, GuestArtifact>()
+  for (const artifact of missing) {
+    remaining.set(normalizeTarPath(artifact.imagePath), artifact)
   }
   const extracted = new Map<string, Buffer>()
   const inspectLayers = async (indices: number[]) => {
@@ -309,25 +340,24 @@ async function pullGuestDirectOci(
     }
   }
 
-  // Pull ONLY the needed layer(s): Layer 0 (~90 KB) carries aiah-metal.elf,
-  // Layer 1 (~3 MB) carries usr/local/bin/aiah-metal-tokenizer.
+  // Pull ONLY the needed layer(s):
+  //   Layer 0 (~90 KB, gzip): aiah-metal.elf, mtp.pin.sha256
+  //   Layer 1 (~3 MB, gzip): usr/local/bin/aiah-metal-tokenizer
+  //   Layer 2 (~98.98 MB, uncompressed tar): mtp.bin
   const allIndices = layers.map((_, idx) => idx)
-  let primaryIndices: number[]
-  if (
-    remaining.size === 1 &&
-    remaining.has('aiah-metal.elf') &&
-    layers.length >= 1
-  ) {
-    primaryIndices = [0]
-  } else if (
-    remaining.size === 1 &&
-    remaining.has('usr/local/bin/aiah-metal-tokenizer') &&
-    layers.length >= 2
-  ) {
-    primaryIndices = [1]
-  } else {
-    primaryIndices = allIndices
+  const hintedIndices = new Set<number>()
+  let allHinted = remaining.size > 0
+  for (const pathKey of remaining.keys()) {
+    const hinted = DIRECT_OCI_LAYER_HINTS[pathKey]
+    if (hinted === undefined || hinted >= layers.length) {
+      allHinted = false
+      break
+    }
+    hintedIndices.add(hinted)
   }
+  const primaryIndices = allHinted
+    ? [...hintedIndices].toSorted((a, b) => a - b)
+    : allIndices
   await inspectLayers(primaryIndices)
   if (remaining.size > 0) {
     const primarySet = new Set(primaryIndices)
@@ -342,19 +372,17 @@ async function pullGuestDirectOci(
     )
   }
   await Promise.all(
-    missing.map(async ([imagePath, name, expected]) => {
-      const content = extracted.get(normalizeTarPath(imagePath))
+    missing.map(async artifact => {
+      const content = extracted.get(normalizeTarPath(artifact.imagePath))
       if (!content) {
-        throw new Error(`Missing extracted artifact ${name}`)
+        throw new Error(`Missing extracted artifact ${artifact.name}`)
       }
-      if (sha256Hex(content) !== expected) {
-        throw new PinIntegrityError(name + ' differs from guest.pin')
-      }
-      const outPath = join(output, name)
-      const mode = name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
-      await writeFile(outPath, content, { mode })
-      if (mode === 0o755) {
-        await chmod(outPath, mode)
+      verifyArtifactContent(artifact, content)
+      const outPath = join(output, artifact.name)
+      const fileMode = artifact.name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
+      await writeFile(outPath, content, { mode: fileMode })
+      if (fileMode === 0o755) {
+        await chmod(outPath, fileMode)
       }
     }),
   )
@@ -363,7 +391,7 @@ async function pullGuestDirectOci(
 async function pullGuestDocker(
   image: string,
   output: string,
-  missing: ReadonlyArray<readonly [string, string, string]>,
+  missing: readonly GuestArtifact[],
 ) {
   if (process.env.AIAH_GHCR_TOKEN && process.env.GITHUB_ACTOR) {
     await new Promise<void>((resolveLogin, rejectLogin) => {
@@ -399,13 +427,14 @@ async function pullGuestDocker(
   const container = stdout.trim()
   try {
     await Promise.all(
-      missing.map(async ([imagePath, name, expected]) => {
-        const path = join(output, name)
-        await execute('docker', ['cp', container + ':' + imagePath, path])
-        const actual = sha256Hex(await readFile(path))
-        if (actual !== expected) {
-          throw new PinIntegrityError(name + ' differs from guest.pin')
-        }
+      missing.map(async artifact => {
+        const path = join(output, artifact.name)
+        await execute('docker', [
+          'cp',
+          container + ':' + artifact.imagePath,
+          path,
+        ])
+        verifyArtifactContent(artifact, await readFile(path))
       }),
     )
   } finally {
@@ -413,43 +442,66 @@ async function pullGuestDocker(
   }
 }
 
-async function pullGuest(output: string) {
-  const [image, kernel, model, tokenizer] = (
-    await readFile(join(source, 'guest.pin'), 'utf8')
-  )
-    .trim()
-    .split(/\s+/)
-  if (
-    !/^ghcr\.io\/[\w./-]+@sha256:[a-f0-9]{64}$/.test(image) ||
-    !/^[a-f0-9]{64}$/.test(kernel) ||
-    !/^[a-f0-9]{64}$/.test(tokenizer) ||
-    model !== modelDigest
-  ) {
-    throw new Error('Invalid guest pin or incompatible Qwen3.5 model')
-  }
-  const artifacts = [
-    ['/aiah-metal.elf', 'aiah-metal.elf', kernel],
-    ['/usr/local/bin/aiah-metal-tokenizer', 'aiah-metal-tokenizer', tokenizer],
-  ] as const
+async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
+  const parsedPin =
+    preverifiedPin ??
+    verifyWeightPinCoupling(await readFile(join(source, 'guest.pin'), 'utf8'))
+  const pullMtpFromOci =
+    Boolean(parsedPin.mtpSha256 && parsedPin.mtpPinSha256) &&
+    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+  const artifacts: GuestArtifact[] = [
+    {
+      imagePath: '/aiah-metal.elf',
+      name: 'aiah-metal.elf',
+      expected: parsedPin.kernel,
+      verify: 'sha256',
+    },
+    {
+      imagePath: '/usr/local/bin/aiah-metal-tokenizer',
+      name: 'aiah-metal-tokenizer',
+      expected: parsedPin.tokenizer,
+      verify: 'sha256',
+    },
+    ...(pullMtpFromOci
+      ? [
+          {
+            imagePath: '/mtp.bin',
+            name: 'mtp.bin',
+            expected: parsedPin.mtpSha256!,
+            verify: 'sha256' as const,
+          },
+          {
+            imagePath: '/mtp.pin.sha256',
+            name: 'mtp.pin.sha256',
+            expected: parsedPin.mtpPinSha256!,
+            verify: 'text' as const,
+          },
+        ]
+      : []),
+  ]
   const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
   const tokenizerOnlyCache =
     process.env.AIAH_METAL_CACHE_TOKENIZER_ONLY === 'true'
+  const isCacheable = (name: string) =>
+    tokenizerOnlyCache
+      ? name === 'aiah-metal-tokenizer'
+      : name !== 'mtp.bin' && name !== 'mtp.pin.sha256'
   const cachedNames = new Set<string>()
-  const missing: Array<readonly [string, string, string]> = []
+  const missing: GuestArtifact[] = []
   if (guestCacheDir) {
     await Promise.all(
       artifacts.map(async artifact => {
-        const [, name, expected] = artifact
-        try {
-          const cachedPath = join(guestCacheDir, name)
-          const actual = sha256Hex(await readFile(cachedPath))
-          if (actual === expected) {
-            await copyFile(cachedPath, join(output, name))
-            cachedNames.add(name)
+        if (isCacheable(artifact.name)) {
+          try {
+            const cachedPath = join(guestCacheDir, artifact.name)
+            const content = await readFile(cachedPath)
+            verifyArtifactContent(artifact, content)
+            await copyFile(cachedPath, join(output, artifact.name))
+            cachedNames.add(artifact.name)
             return
+          } catch {
+            // Cache miss for this artifact.
           }
-        } catch {
-          // Cache miss for this artifact.
         }
         missing.push(artifact)
       }),
@@ -461,10 +513,10 @@ async function pullGuest(output: string) {
     return
   }
   if (process.env.AIAH_USE_DOCKER_PULL === 'true') {
-    await pullGuestDocker(image, output, missing)
+    await pullGuestDocker(parsedPin.image, output, missing)
   } else {
     try {
-      await pullGuestDirectOci(image, output, missing)
+      await pullGuestDirectOci(parsedPin.image, output, missing)
     } catch (error) {
       if (error instanceof PinIntegrityError) {
         throw error
@@ -472,19 +524,20 @@ async function pullGuest(output: string) {
       console.error(
         `Direct GHCR OCI fetch failed (${error instanceof Error ? error.message : String(error)}); falling back to docker`,
       )
-      await pullGuestDocker(image, output, missing)
+      await pullGuestDocker(parsedPin.image, output, missing)
     }
   }
   if (guestCacheDir) {
-    const toCache = missing.filter(
-      ([, name]) => !tokenizerOnlyCache || name === 'aiah-metal-tokenizer',
-    )
+    const toCache = missing.filter(artifact => isCacheable(artifact.name))
     if (toCache.length) {
       await mkdir(guestCacheDir, { recursive: true })
       await Promise.all(
-        toCache.map(async ([, name]) => {
-          if (!cachedNames.has(name)) {
-            await copyFile(join(output, name), join(guestCacheDir, name))
+        toCache.map(async artifact => {
+          if (!cachedNames.has(artifact.name)) {
+            await copyFile(
+              join(output, artifact.name),
+              join(guestCacheDir, artifact.name),
+            )
           }
         }),
       )
@@ -493,7 +546,15 @@ async function pullGuest(output: string) {
 }
 const descriptor = join(dir, modelDigest + '.json')
 if (mode === 'fetch' || mode === 'prepare') {
-  await stageGuest(dir, input, pullGuest)
+  const verifiedPin = verifyWeightPinCoupling(
+    await readFile(join(source, 'guest.pin'), 'utf8'),
+  )
+  const skipMtpDownload =
+    Boolean(verifiedPin.mtpSha256 && verifiedPin.mtpPinSha256) &&
+    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+  await stageGuest(dir, input, outDir => pullGuest(outDir, verifiedPin), {
+    skipMtpDownload,
+  })
 } else {
   const configured = process.env.AIAH_CONTEXT
   const context = configured === undefined ? defaultContext : Number(configured)

@@ -5,7 +5,8 @@
  *
  * Converts the 7 GemmaRMSNorm BF16 vectors to F32 with +1.0f folded and
  * quantizes the 8 BF16 projection matrices to GGML Q6_K (210 B per 256 elems)
- * in parallel across 4 threads.
+ * in parallel across 4 threads using runtime-dispatched AVX-512 / AVX2 SIMD
+ * and direct mmap I/O.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -19,8 +20,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define AIAH_MTP_HAS_X86_SIMD 1
+#else
+#define AIAH_MTP_HAS_X86_SIMD 0
+#endif
 
 #define AIAH_MTP_MAGIC 0x3150544Du /* "MTP1" */
 #define AIAH_MTP_VERSION 1u
@@ -176,12 +185,14 @@ static inline int clamp_i32(int v, int lo, int hi) {
   return v;
 }
 
+typedef void (*quantize_block_fn)(const uint16_t *src_bf16, uint8_t *dst);
+
 /*
  * Quantize one 256-element block from BF16 to exact GGML Q6_K layout:
  *   ql[128], qh[64], scales[16], fp16 d  (210 bytes total)
  * Bit packing matches scripts/boot/metal/kernel/quant.h dequant_row_q6_k().
  */
-static void quantize_block_q6_k(const uint16_t *src_bf16, uint8_t *dst) {
+static void quantize_block_q6_k_scalar(const uint16_t *src_bf16, uint8_t *dst) {
   float x[256];
   float sb_scale[16];
   float max_abs_scale = 0.0f;
@@ -292,6 +303,312 @@ static void quantize_block_q6_k(const uint16_t *src_bf16, uint8_t *dst) {
   memcpy(dst + 208u, &d_bits, sizeof(d_bits));
 }
 
+#if AIAH_MTP_HAS_X86_SIMD
+
+#define PACK_Q6_K_BITS_AVX2(u_arr, ql_ptr, qh_ptr)                                 \
+  do {                                                                             \
+    const __m256i mask0f = _mm256_set1_epi8(0x0f);                                 \
+    const __m256i maskf0 = _mm256_set1_epi8((char)0xf0);                           \
+    const __m256i mask03 = _mm256_set1_epi8(0x03);                                 \
+    const __m256i mask0c = _mm256_set1_epi8(0x0c);                                 \
+    const __m256i mask30 = _mm256_set1_epi8(0x30);                                 \
+    const __m256i maskc0 = _mm256_set1_epi8((char)0xc0);                           \
+    for (unsigned half = 0; half < 2u; half++) {                                   \
+      const uint8_t *u_h = (u_arr) + half * 128u;                                  \
+      uint8_t *ql_h = (ql_ptr) + half * 64u;                                       \
+      uint8_t *qh_h = (qh_ptr) + half * 32u;                                       \
+      __m256i u1 = _mm256_load_si256((const __m256i *)(u_h + 0u));                 \
+      __m256i u2 = _mm256_load_si256((const __m256i *)(u_h + 32u));                \
+      __m256i u3 = _mm256_load_si256((const __m256i *)(u_h + 64u));                \
+      __m256i u4 = _mm256_load_si256((const __m256i *)(u_h + 96u));                \
+      __m256i ql0 = _mm256_or_si256(_mm256_and_si256(u1, mask0f),                  \
+                                    _mm256_and_si256(_mm256_slli_epi16(u3, 4), maskf0)); \
+      __m256i ql1 = _mm256_or_si256(_mm256_and_si256(u2, mask0f),                  \
+                                    _mm256_and_si256(_mm256_slli_epi16(u4, 4), maskf0)); \
+      __m256i qh0 = _mm256_or_si256(                                               \
+          _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(u1, 4), mask03),      \
+                          _mm256_and_si256(_mm256_srli_epi16(u2, 2), mask0c)),     \
+          _mm256_or_si256(_mm256_and_si256(u3, mask30),                            \
+                          _mm256_and_si256(_mm256_slli_epi16(u4, 2), maskc0)));    \
+      _mm256_storeu_si256((__m256i *)ql_h, ql0);                                   \
+      _mm256_storeu_si256((__m256i *)(ql_h + 32u), ql1);                           \
+      _mm256_storeu_si256((__m256i *)qh_h, qh0);                                   \
+    }                                                                              \
+  } while (0)
+
+__attribute__((target("avx2,fma")))
+static inline float hmax_ps_avx2(__m256 v) {
+  __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  __m128 m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+  __m128 m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+  return _mm_cvtss_f32(m32);
+}
+
+__attribute__((target("avx2,fma")))
+static inline float hsum_ps_avx2(__m256 v) {
+  __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+  __m128 s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+  __m128 s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
+  return _mm_cvtss_f32(s32);
+}
+
+__attribute__((target("avx2,fma")))
+static inline int32_t hsum_epi32_avx2(__m256i v) {
+  __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+  __m128i s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+  __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 1));
+  return _mm_cvtsi128_si32(s32);
+}
+
+__attribute__((target("avx2,fma")))
+static void quantize_block_q6_k_avx2(const uint16_t *src_bf16, uint8_t *dst) {
+  _Alignas(32) float x[256];
+  float sb_scale[16];
+  float max_abs_scale = 0.0f;
+
+  for (unsigned i = 0; i < 256u; i += 8u) {
+    __m128i raw = _mm_loadu_si128((const __m128i *)(src_bf16 + i));
+    __m256i u32 = _mm256_cvtepu16_epi32(raw);
+    __m256 f32 = _mm256_castsi256_ps(_mm256_slli_epi32(u32, 16));
+    _mm256_store_ps(x + i, f32);
+  }
+
+  const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+  const __m256i vmin = _mm256_set1_epi32(-32);
+  const __m256i vmax_q = _mm256_set1_epi32(31);
+  const __m256i v32 = _mm256_set1_epi32(32);
+
+  for (unsigned ib = 0; ib < 16u; ib++) {
+    const float *xb = x + ib * 16u;
+    __m256 vx0 = _mm256_load_ps(xb);
+    __m256 vx1 = _mm256_load_ps(xb + 8u);
+    __m256 va0 = _mm256_andnot_ps(sign_mask, vx0);
+    __m256 va1 = _mm256_andnot_ps(sign_mask, vx1);
+    float amax = hmax_ps_avx2(_mm256_max_ps(va0, va1));
+    if (amax == 0.0f) {
+      sb_scale[ib] = 0.0f;
+      continue;
+    }
+
+    __m256 vamax = _mm256_set1_ps(amax);
+    int m0 = _mm256_movemask_ps(_mm256_cmp_ps(va0, vamax, _CMP_EQ_OQ));
+    int idx = m0 ? __builtin_ctz((unsigned)m0)
+                 : (8 + __builtin_ctz((unsigned)_mm256_movemask_ps(
+                            _mm256_cmp_ps(va1, vamax, _CMP_EQ_OQ))));
+    float max_val = xb[idx];
+
+    float iscale = -32.0f / max_val;
+    __m256 visc = _mm256_set1_ps(iscale);
+    __m256i l0 = _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(visc, vx0)), vmax_q));
+    __m256i l1 = _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(visc, vx1)), vmax_q));
+    float sumlx = hsum_ps_avx2(_mm256_add_ps(_mm256_mul_ps(vx0, _mm256_cvtepi32_ps(l0)),
+                                             _mm256_mul_ps(vx1, _mm256_cvtepi32_ps(l1))));
+    float suml2 = (float)hsum_epi32_avx2(_mm256_add_epi32(_mm256_mullo_epi32(l0, l0),
+                                                          _mm256_mullo_epi32(l1, l1)));
+    float scale = (suml2 > 0.0f) ? (sumlx / suml2) : (1.0f / iscale);
+    if (scale != 0.0f) {
+      __m256 vinv = _mm256_set1_ps(1.0f / scale);
+      __m256i r0 = _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(vinv, vx0)), vmax_q));
+      __m256i r1 = _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(vinv, vx1)), vmax_q));
+      float slx = hsum_ps_avx2(_mm256_add_ps(_mm256_mul_ps(vx0, _mm256_cvtepi32_ps(r0)),
+                                             _mm256_mul_ps(vx1, _mm256_cvtepi32_ps(r1))));
+      float sl2 = (float)hsum_epi32_avx2(_mm256_add_epi32(_mm256_mullo_epi32(r0, r0),
+                                                          _mm256_mullo_epi32(r1, r1)));
+      if (sl2 > 0.0f && slx * slx * suml2 > sumlx * sumlx * sl2) {
+        scale = slx / sl2;
+      }
+    }
+    sb_scale[ib] = scale;
+    float as = fabsf(scale);
+    if (as > max_abs_scale) {
+      max_abs_scale = as;
+    }
+  }
+
+  if (max_abs_scale == 0.0f) {
+    memset(dst, 0, AIAH_Q6_K_BLOCK_BYTES);
+    return;
+  }
+
+  uint16_t d_bits = f32_to_f16(max_abs_scale / 127.0f);
+  float d = f16_to_f32(d_bits);
+  if (d == 0.0f) {
+    memset(dst, 0, AIAH_Q6_K_BLOCK_BYTES);
+    return;
+  }
+
+  uint8_t *ql = dst;
+  uint8_t *qh = dst + 128u;
+  int8_t *sc = (int8_t *)(dst + 192u);
+  _Alignas(32) uint8_t u[256];
+  float inv_d = 1.0f / d;
+  const __m128i u_zero = _mm_set1_epi8(32);
+
+  for (unsigned ib = 0; ib < 16u; ib++) {
+    int isc = clamp_i32((int)lrintf(sb_scale[ib] * inv_d), -127, 127);
+    sc[ib] = (int8_t)isc;
+    float eff = d * (float)isc;
+    if (eff == 0.0f) {
+      _mm_store_si128((__m128i *)(u + ib * 16u), u_zero);
+    } else {
+      __m256 vinv = _mm256_set1_ps(1.0f / eff);
+      const float *xb = x + ib * 16u;
+      __m256i q0 = _mm256_add_epi32(
+          _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(xb), vinv)), vmax_q)),
+          v32);
+      __m256i q1 = _mm256_add_epi32(
+          _mm256_max_epi32(vmin, _mm256_min_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_load_ps(xb + 8u), vinv)), vmax_q)),
+          v32);
+      __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+      __m128i packed = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+      _mm_store_si128((__m128i *)(u + ib * 16u), packed);
+    }
+  }
+
+  PACK_Q6_K_BITS_AVX2(u, ql, qh);
+  memcpy(dst + 208u, &d_bits, sizeof(d_bits));
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static inline float hmax_ps_avx512(__m512 v) {
+  __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+  __m256 m256 = _mm256_max_ps(_mm512_castps512_ps256(v), hi);
+  __m128 m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps(m256, 1));
+  __m128 m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+  __m128 m32 = _mm_max_ss(m64, _mm_shuffle_ps(m64, m64, 1));
+  return _mm_cvtss_f32(m32);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static inline float hsum_ps_avx512(__m512 v) {
+  __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+  __m256 s256 = _mm256_add_ps(_mm512_castps512_ps256(v), hi);
+  __m128 s128 = _mm_add_ps(_mm256_castps256_ps128(s256), _mm256_extractf128_ps(s256, 1));
+  __m128 s64 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
+  __m128 s32 = _mm_add_ss(s64, _mm_shuffle_ps(s64, s64, 1));
+  return _mm_cvtss_f32(s32);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static inline int32_t hsum_epi32_avx512(__m512i v) {
+  __m256i s256 = _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+  __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(s256), _mm256_extracti128_si256(s256, 1));
+  __m128i s64 = _mm_add_epi32(s128, _mm_unpackhi_epi64(s128, s128));
+  __m128i s32 = _mm_add_epi32(s64, _mm_shuffle_epi32(s64, 1));
+  return _mm_cvtsi128_si32(s32);
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static void quantize_block_q6_k_avx512(const uint16_t *src_bf16, uint8_t *dst) {
+  _Alignas(64) float x[256];
+  float sb_scale[16];
+  float max_abs_scale = 0.0f;
+
+  for (unsigned i = 0; i < 256u; i += 16u) {
+    __m256i raw = _mm256_loadu_si256((const __m256i *)(src_bf16 + i));
+    __m512i u32 = _mm512_cvtepu16_epi32(raw);
+    __m512 f32 = _mm512_castsi512_ps(_mm512_slli_epi32(u32, 16));
+    _mm512_store_ps(x + i, f32);
+  }
+
+  const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+  const __m512i vmin = _mm512_set1_epi32(-32);
+  const __m512i vmax_q = _mm512_set1_epi32(31);
+  const __m512i v32 = _mm512_set1_epi32(32);
+
+  for (unsigned ib = 0; ib < 16u; ib++) {
+    const float *xb = x + ib * 16u;
+    __m512 vx = _mm512_load_ps(xb);
+    __m512 vabs = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), abs_mask));
+    float amax = hmax_ps_avx512(vabs);
+    if (amax == 0.0f) {
+      sb_scale[ib] = 0.0f;
+      continue;
+    }
+
+    __mmask16 eq = _mm512_cmp_ps_mask(vabs, _mm512_set1_ps(amax), _CMP_EQ_OQ);
+    int idx = __builtin_ctz((unsigned)eq);
+    float max_val = xb[idx];
+
+    float iscale = -32.0f / max_val;
+    __m512i vl = _mm512_max_epi32(
+        vmin, _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_set1_ps(iscale), vx)), vmax_q));
+    float sumlx = hsum_ps_avx512(_mm512_mul_ps(vx, _mm512_cvtepi32_ps(vl)));
+    float suml2 = (float)hsum_epi32_avx512(_mm512_mullo_epi32(vl, vl));
+    float scale = (suml2 > 0.0f) ? (sumlx / suml2) : (1.0f / iscale);
+    if (scale != 0.0f) {
+      __m512i vr = _mm512_max_epi32(
+          vmin, _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_set1_ps(1.0f / scale), vx)), vmax_q));
+      float slx = hsum_ps_avx512(_mm512_mul_ps(vx, _mm512_cvtepi32_ps(vr)));
+      float sl2 = (float)hsum_epi32_avx512(_mm512_mullo_epi32(vr, vr));
+      if (sl2 > 0.0f && slx * slx * suml2 > sumlx * sumlx * sl2) {
+        scale = slx / sl2;
+      }
+    }
+    sb_scale[ib] = scale;
+    float as = fabsf(scale);
+    if (as > max_abs_scale) {
+      max_abs_scale = as;
+    }
+  }
+
+  if (max_abs_scale == 0.0f) {
+    memset(dst, 0, AIAH_Q6_K_BLOCK_BYTES);
+    return;
+  }
+
+  uint16_t d_bits = f32_to_f16(max_abs_scale / 127.0f);
+  float d = f16_to_f32(d_bits);
+  if (d == 0.0f) {
+    memset(dst, 0, AIAH_Q6_K_BLOCK_BYTES);
+    return;
+  }
+
+  uint8_t *ql = dst;
+  uint8_t *qh = dst + 128u;
+  int8_t *sc = (int8_t *)(dst + 192u);
+  _Alignas(32) uint8_t u[256];
+  float inv_d = 1.0f / d;
+  const __m128i u_zero = _mm_set1_epi8(32);
+
+  for (unsigned ib = 0; ib < 16u; ib++) {
+    int isc = clamp_i32((int)lrintf(sb_scale[ib] * inv_d), -127, 127);
+    sc[ib] = (int8_t)isc;
+    float eff = d * (float)isc;
+    if (eff == 0.0f) {
+      _mm_store_si128((__m128i *)(u + ib * 16u), u_zero);
+    } else {
+      __m512 vx = _mm512_load_ps(x + ib * 16u);
+      __m512i vq = _mm512_add_epi32(
+          _mm512_max_epi32(
+              vmin,
+              _mm512_min_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(vx, _mm512_set1_ps(1.0f / eff))), vmax_q)),
+          v32);
+      _mm_store_si128((__m128i *)(u + ib * 16u), _mm512_cvtepi32_epi8(vq));
+    }
+  }
+
+  PACK_Q6_K_BITS_AVX2(u, ql, qh);
+  memcpy(dst + 208u, &d_bits, sizeof(d_bits));
+}
+
+#endif /* AIAH_MTP_HAS_X86_SIMD */
+
+static quantize_block_fn select_quantize_fn(void) {
+#if AIAH_MTP_HAS_X86_SIMD
+  __builtin_cpu_init();
+  if (__builtin_cpu_supports("avx512f") &&
+      __builtin_cpu_supports("avx2") &&
+      __builtin_cpu_supports("fma")) {
+    return quantize_block_q6_k_avx512;
+  }
+  if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) {
+    return quantize_block_q6_k_avx2;
+  }
+#endif
+  return quantize_block_q6_k_scalar;
+}
+
 typedef struct {
   const uint16_t *src;
   uint8_t *dst;
@@ -304,11 +621,13 @@ typedef struct {
   size_t num_tasks;
   size_t *task_chunk_prefix;
   size_t total_chunks;
+  quantize_block_fn quantize_fn;
   atomic_size_t next_chunk;
 } PackWork;
 
 static void *pack_worker(void *arg) {
   PackWork *work = (PackWork *)arg;
+  quantize_block_fn qfn = work->quantize_fn;
   for (;;) {
     size_t chunk_idx = atomic_fetch_add_explicit(&work->next_chunk, 1u, memory_order_relaxed);
     if (chunk_idx >= work->total_chunks) {
@@ -331,15 +650,15 @@ static void *pack_worker(void *arg) {
       const uint16_t *src_row = t->src + (size_t)r * t->cols;
       uint8_t *dst_row = t->dst + (size_t)r * row_q6_bytes;
       for (uint32_t bi = 0; bi < nb; bi++) {
-        quantize_block_q6_k(src_row + (size_t)bi * AIAH_Q6_K_BLOCK_ELEMS,
-                            dst_row + (size_t)bi * AIAH_Q6_K_BLOCK_BYTES);
+        qfn(src_row + (size_t)bi * AIAH_Q6_K_BLOCK_ELEMS,
+            dst_row + (size_t)bi * AIAH_Q6_K_BLOCK_BYTES);
       }
     }
   }
   return NULL;
 }
 
-static uint8_t *read_exact_file(const char *path, uint64_t expected_bytes) {
+static const uint8_t *mmap_readonly_file(const char *path, uint64_t expected_bytes) {
   int fd = open(path, O_RDONLY);
   if (fd < 0) {
     fprintf(stderr, "aiah-mtp-pack: open(%s): %s\n", path, strerror(errno));
@@ -360,60 +679,37 @@ static uint8_t *read_exact_file(const char *path, uint64_t expected_bytes) {
     close(fd);
     return NULL;
   }
-  uint8_t *buf = (uint8_t *)malloc((size_t)expected_bytes);
-  if (!buf) {
-    fprintf(stderr, "aiah-mtp-pack: malloc(%llu) failed\n", (unsigned long long)expected_bytes);
+  void *ptr = mmap(NULL, (size_t)expected_bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+  close(fd);
+  if (ptr == MAP_FAILED) {
+    fprintf(stderr, "aiah-mtp-pack: mmap(%s): %s\n", path, strerror(errno));
+    return NULL;
+  }
+#ifdef MADV_SEQUENTIAL
+  (void)madvise(ptr, (size_t)expected_bytes, MADV_SEQUENTIAL);
+#endif
+  return (const uint8_t *)ptr;
+}
+
+static uint8_t *mmap_output_file(const char *path, size_t len, int *out_fd) {
+  int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "aiah-mtp-pack: open(%s): %s\n", path, strerror(errno));
+    return NULL;
+  }
+  if (ftruncate(fd, (off_t)len) != 0) {
+    fprintf(stderr, "aiah-mtp-pack: ftruncate(%s, %zu): %s\n", path, len, strerror(errno));
     close(fd);
     return NULL;
   }
-  size_t pos = 0;
-  while (pos < (size_t)expected_bytes) {
-    ssize_t n = read(fd, buf + pos, (size_t)expected_bytes - pos);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      fprintf(stderr, "aiah-mtp-pack: read(%s): %s\n", path, strerror(errno));
-      free(buf);
-      close(fd);
-      return NULL;
-    }
-    if (n == 0) {
-      fprintf(stderr, "aiah-mtp-pack: unexpected EOF reading %s\n", path);
-      free(buf);
-      close(fd);
-      return NULL;
-    }
-    pos += (size_t)n;
+  void *ptr = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (ptr == MAP_FAILED) {
+    fprintf(stderr, "aiah-mtp-pack: mmap(%s): %s\n", path, strerror(errno));
+    close(fd);
+    return NULL;
   }
-  close(fd);
-  return buf;
-}
-
-static int write_exact_file(const char *path, const uint8_t *buf, size_t len) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) {
-    fprintf(stderr, "aiah-mtp-pack: open(%s): %s\n", path, strerror(errno));
-    return -1;
-  }
-  size_t pos = 0;
-  while (pos < len) {
-    size_t chunk = len - pos;
-    if (chunk > 4u * 1024u * 1024u) {
-      chunk = 4u * 1024u * 1024u;
-    }
-    ssize_t n = write(fd, buf + pos, chunk);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      fprintf(stderr, "aiah-mtp-pack: write(%s): %s\n", path, strerror(errno));
-      close(fd);
-      return -1;
-    }
-    pos += (size_t)n;
-  }
-  if (close(fd) != 0) {
-    fprintf(stderr, "aiah-mtp-pack: close(%s): %s\n", path, strerror(errno));
-    return -1;
-  }
-  return 0;
+  *out_fd = fd;
+  return (uint8_t *)ptr;
 }
 
 static void convert_norm_bf16_plus1(const uint8_t *src_bytes, float *dst, uint32_t count) {
@@ -429,17 +725,18 @@ static inline uint64_t q6k_matrix_bytes(uint32_t rows, uint32_t cols) {
   return (uint64_t)rows * (uint64_t)(cols / AIAH_Q6_K_BLOCK_ELEMS) * AIAH_Q6_K_BLOCK_BYTES;
 }
 
+#ifndef AIAH_MTP_PACK_NO_MAIN
 int main(int argc, char **argv) {
   if (argc != 4) {
     fprintf(stderr, "Usage: %s <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
     return 2;
   }
 
-  uint8_t *shard1 = read_exact_file(argv[1], SHARD1_EXPECTED_BYTES);
+  const uint8_t *shard1 = mmap_readonly_file(argv[1], SHARD1_EXPECTED_BYTES);
   if (!shard1) return 1;
-  uint8_t *shard2 = read_exact_file(argv[2], SHARD2_EXPECTED_BYTES);
+  const uint8_t *shard2 = mmap_readonly_file(argv[2], SHARD2_EXPECTED_BYTES);
   if (!shard2) {
-    free(shard1);
+    munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);
     return 1;
   }
 
@@ -475,11 +772,11 @@ int main(int argc, char **argv) {
   hdr.off_down_proj = off; off = align64(off + q6k_matrix_bytes(AIAH_MTP_HIDDEN, AIAH_MTP_FFN));
   hdr.total_bytes = off;
 
-  uint8_t *out = (uint8_t *)calloc(1u, (size_t)hdr.total_bytes);
+  int out_fd = -1;
+  uint8_t *out = mmap_output_file(argv[3], (size_t)hdr.total_bytes, &out_fd);
   if (!out) {
-    fprintf(stderr, "aiah-mtp-pack: calloc(%llu) failed\n", (unsigned long long)hdr.total_bytes);
-    free(shard1);
-    free(shard2);
+    munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);
+    munmap((void *)shard2, (size_t)SHARD2_EXPECTED_BYTES);
     return 1;
   }
 
@@ -518,6 +815,7 @@ int main(int argc, char **argv) {
   work.num_tasks = 8u;
   work.task_chunk_prefix = prefix;
   work.total_chunks = total_chunks;
+  work.quantize_fn = select_quantize_fn();
   atomic_init(&work.next_chunk, 0u);
 
   pthread_t threads[PACK_THREADS - 1u];
@@ -534,9 +832,17 @@ int main(int argc, char **argv) {
     pthread_join(threads[i], NULL);
   }
 
-  int rc = write_exact_file(argv[3], out, (size_t)hdr.total_bytes);
-  free(out);
-  free(shard1);
-  free(shard2);
-  return rc == 0 ? 0 : 1;
+  int rc = 0;
+  if (munmap(out, (size_t)hdr.total_bytes) != 0) {
+    fprintf(stderr, "aiah-mtp-pack: munmap(%s): %s\n", argv[3], strerror(errno));
+    rc = 1;
+  }
+  if (close(out_fd) != 0) {
+    fprintf(stderr, "aiah-mtp-pack: close(%s): %s\n", argv[3], strerror(errno));
+    rc = 1;
+  }
+  munmap((void *)shard1, (size_t)SHARD1_EXPECTED_BYTES);
+  munmap((void *)shard2, (size_t)SHARD2_EXPECTED_BYTES);
+  return rc;
 }
+#endif /* AIAH_MTP_PACK_NO_MAIN */

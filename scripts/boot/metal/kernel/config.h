@@ -33,6 +33,9 @@
 #define AIAH_ENABLE_PARTIAL_ROPE 1
 #define AIAH_ENABLE_BATCH_PREFILL 1
 #define AIAH_PREFILL_BATCH 128
+#ifndef AIAH_ENABLE_LEGACY_DRAFT
+#define AIAH_ENABLE_LEGACY_DRAFT 0
+#endif
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
 #define AIAH_MODEL_NAME "Gemma 4 E2B"
 #define AIAH_ENABLE_Q6_K 0
@@ -63,5 +66,39 @@ enum {
   GGML_TYPE_Q6_K = 14,
   GGML_TYPE_BF16 = 30
 };
+
+// Optional 4-TU parallel compilation support (A7):
+// When AIAH_MULTI_TU == 0 (gemma4, host C tests, single-TU builds), all symbols
+// stay `static` and compile in one TU. When AIAH_MULTI_TU == 1, release.mts
+// compiles quant_avx512.c, quant_avx2.c, qwen35_tu.c, and main.c concurrently.
+#ifndef AIAH_MULTI_TU
+#define AIAH_MULTI_TU 0
+#endif
+
+#if AIAH_MULTI_TU
+#ifndef AIAH_TU_MAIN
+#define AIAH_TU_MAIN 0
+#endif
+#ifndef AIAH_TU_QUANT_AVX512
+#define AIAH_TU_QUANT_AVX512 0
+#endif
+#ifndef AIAH_TU_QUANT_AVX2
+#define AIAH_TU_QUANT_AVX2 0
+#endif
+#ifndef AIAH_TU_QWEN35
+#define AIAH_TU_QWEN35 0
+#endif
+#define AIAH_API
+#define AIAH_DEF_MAIN AIAH_TU_MAIN
+#define AIAH_DEF_AVX512 AIAH_TU_QUANT_AVX512
+#define AIAH_DEF_AVX2 AIAH_TU_QUANT_AVX2
+#define AIAH_DEF_QWEN35 AIAH_TU_QWEN35
+#else
+#define AIAH_API static
+#define AIAH_DEF_MAIN 1
+#define AIAH_DEF_AVX512 1
+#define AIAH_DEF_AVX2 1
+#define AIAH_DEF_QWEN35 1
+#endif
 
 #endif

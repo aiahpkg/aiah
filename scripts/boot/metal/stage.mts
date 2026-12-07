@@ -29,7 +29,7 @@ export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
 export const vocab = 248_320
 export const modelBase = 4 * 1024 * 1024 * 1024
-export const mtpMagic = 0x3150544d // "MTP1"
+export const mtpMagic = 0x3150_544d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
 export const mtpExpectedBytes = 98_975_744
@@ -101,11 +101,16 @@ export const modelBytes = Number(pin[4])
 
 const mtpPinUrl = new URL('../../smolmaxxing/mtp.pin', import.meta.url)
 let mtpPin: MtpPinSpec | undefined
+let mtpPinSha256 = ''
 try {
-  mtpPin = parseMtpPin(await readFile(mtpPinUrl, 'utf8'))
+  const mtpPinRaw = await readFile(mtpPinUrl)
+  mtpPinSha256 = createHash('sha256').update(mtpPinRaw).digest('hex')
+  mtpPin = parseMtpPin(mtpPinRaw.toString('utf8'))
 } catch {
   mtpPin = undefined
+  mtpPinSha256 = ''
 }
+export { mtpPinSha256 }
 export const mtpBytes = mtpPin ? mtpExpectedBytes : 0
 export const draftBytes = mtpBytes
 export const draftDigest = ''
@@ -119,6 +124,77 @@ export function identity(stat: BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(',')
 }
 export const modelDigest = pin[3]
+
+export class PinCouplingError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'PinCouplingError'
+  }
+}
+
+export interface ParsedGuestPin {
+  image: string
+  kernel: string
+  model: string
+  tokenizer: string
+  mtpSha256?: string
+  mtpPinSha256?: string
+}
+
+export interface VerifyWeightPinCouplingOptions {
+  expectedModelDigest?: string
+  expectedMtpPinSha256?: string
+}
+
+const SHA256_RE = /^[a-f0-9]{64}$/
+const GHCR_PIN_RE = /^ghcr\.io\/[\w./-]+@sha256:[a-f0-9]{64}$/
+
+function parseGuestPinFields(pinLine: string): ParsedGuestPin {
+  const parts = pinLine.trim().split(/\s+/).filter(Boolean)
+  if (parts.length !== 4 && parts.length !== 6) {
+    throw new PinCouplingError(
+      `Invalid scripts/boot/metal/guest.pin: expected 4 or 6 whitespace-separated fields, got ${parts.length}`,
+    )
+  }
+  const [image, kernel, model, tokenizer, mtpSha256, guestMtpPinSha256] = parts
+  const digests = parts.slice(1)
+  if (!GHCR_PIN_RE.test(image!) || !digests.every(d => SHA256_RE.test(d))) {
+    throw new PinCouplingError(
+      'Invalid scripts/boot/metal/guest.pin field format',
+    )
+  }
+  return {
+    image: image!,
+    kernel: kernel!,
+    model: model!,
+    tokenizer: tokenizer!,
+    ...(parts.length === 6
+      ? { mtpSha256: mtpSha256!, mtpPinSha256: guestMtpPinSha256! }
+      : {}),
+  }
+}
+
+export function verifyWeightPinCoupling(
+  pinLine: string,
+  opts: VerifyWeightPinCouplingOptions = {},
+): ParsedGuestPin {
+  const parsed = parseGuestPinFields(pinLine)
+  const expectedModel = opts.expectedModelDigest ?? modelDigest
+  if (parsed.model !== expectedModel) {
+    throw new PinCouplingError(
+      `scripts/smolmaxxing/model.pin changed (got ${expectedModel ?? '<missing>'}, guest.pin expects ${parsed.model}) — run publish-metal and update scripts/boot/metal/guest.pin`,
+    )
+  }
+  if (parsed.mtpPinSha256 !== undefined) {
+    const expectedMtpPin = opts.expectedMtpPinSha256 ?? mtpPinSha256
+    if (!expectedMtpPin || parsed.mtpPinSha256 !== expectedMtpPin) {
+      throw new PinCouplingError(
+        `scripts/smolmaxxing/mtp.pin changed (got ${expectedMtpPin || '<missing>'}, guest.pin expects ${parsed.mtpPinSha256}) — run publish-metal and update scripts/boot/metal/guest.pin before using GHCR Layer 2 mtp.bin`,
+      )
+    }
+  }
+  return parsed
+}
 
 async function waitForReadyFile(path: string, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs
@@ -148,7 +224,9 @@ export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
       const magic = hdr.readUInt32LE(0)
       const version = hdr.readUInt32LE(4)
       const totalBytes = hdr.readBigUInt64LE(40)
-      return magic === mtpMagic && version === mtpVersion && totalBytes === st.size
+      return (
+        magic === mtpMagic && version === mtpVersion && totalBytes === st.size
+      )
     } finally {
       await fh.close()
     }
@@ -310,6 +388,8 @@ async function resolveMtpPackBin(): Promise<{
     }
     await execute(compiler, [
       '-O3',
+      '-fno-math-errno',
+      '-fno-trapping-math',
       '-Wall',
       '-Wextra',
       '-Werror',
@@ -447,10 +527,28 @@ export async function stageMtp(
   }
 }
 
+export interface StageGuestOptions {
+  skipMtpDownload?: boolean
+}
+
+async function shouldStageMtp(
+  dir: string,
+  options?: StageGuestOptions,
+): Promise<boolean> {
+  if (options?.skipMtpDownload || !mtpPin) {
+    return false
+  }
+  if (process.env.AIAH_METAL_DISABLE_DRAFT === 'true') {
+    return false
+  }
+  return !(await hasValidMtpBin(join(dir, 'mtp.bin')))
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
   provision: (dir: string) => Promise<void>,
+  options?: StageGuestOptions,
 ) {
   // The guest graph specializes the pinned Qwen3.5-4B Q6_K shapes and quantizations.
   if (
@@ -478,10 +576,7 @@ export async function stageGuest(
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     const needPrimary = !input
-    const needMtp =
-      Boolean(mtpPin) &&
-      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true' &&
-      !(await hasValidMtpBin(join(dir, 'mtp.bin')))
+    const needMtp = await shouldStageMtp(dir, options)
     const downloadEnv = {
       ...process.env,
       AIAH_DOWNLOAD_WORKERS: process.env.AIAH_DOWNLOAD_WORKERS || '16',
@@ -495,7 +590,7 @@ export async function stageGuest(
             downloadScript,
             modelPath,
             '--group-ranges',
-            '1',
+            '2',
             ...(range0Ready ? ['--range0-ready', range0Ready] : []),
           ],
           { env: downloadEnv },

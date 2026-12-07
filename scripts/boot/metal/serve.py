@@ -58,11 +58,161 @@ QWEN_RAM_SLOT_KV_STRIDE = QWEN_RAM_CACHE_MAX_TOKENS * QWEN_KV_DIM * 2
 QWEN_RAM_SLOT_KV_BYTES = QWEN_FULL_LAYERS * 2 * QWEN_RAM_SLOT_KV_STRIDE
 QWEN_RAM_SLOT_BYTES = QWEN_RAM_SLOT_KV_BYTES + LOCAL_CHECKPOINT_BYTES
 PERSISTENT_RAM_SLOT_LIMIT = 1
-PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v3"
+PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v4"
 PREFIX_CHECKPOINT_TOKENS = 16
 RAM_PREFIX_SLOT_IDS = tuple(range(1, QWEN_RAM_CACHE_SLOTS + 1))
 ENDOFTEXT_TOKEN_ID = 248044
 MODEL_ID = "llama-server"
+
+MTP_PERSIST_MAGIC = 0x5050544D  # "MTPP"
+MTP_PERSIST_VERSION = 1
+MTP_PERSIST_HEADER_BYTES = 128
+MTP_HIDDEN = 2560
+MTP_HEADS = QWEN_HEADS
+MTP_KV_HEADS = QWEN_KV_HEADS
+MTP_HEAD_DIM = QWEN_HEAD_DIM
+MTP_KV_DIM = QWEN_KV_DIM
+MTP_DYN_SLOTS = 1040
+MTP_EMBD_ROW_BYTES = (MTP_HIDDEN // 256) * 210
+MTP_BITMAP_BYTES = (VOCAB + 7) // 8
+MTP_RAM_CACHE_SLOTS = QWEN_RAM_CACHE_SLOTS
+MTP_RAM_CACHE_MAX_TOKENS = QWEN_RAM_CACHE_MAX_TOKENS
+MTP_RAM_SLOT_KV_STRIDE = MTP_RAM_CACHE_MAX_TOKENS * MTP_KV_DIM * 2
+MTP_RAM_SLOT_KV_BYTES = 2 * MTP_RAM_SLOT_KV_STRIDE
+MTP_RAM_SLOT_LAST_H_BYTES = MTP_HIDDEN * 2
+MTP_DRAFT_CACHE_BYTES = 1024 * 1024 * 1024
+
+
+def _align64(value):
+    return (value + 63) & ~63
+
+
+def mtp_cache_layout(context):
+    """Exact DRAFT_CACHE_BASE buffer offsets matching scripts/boot/metal/kernel/qwen35_mtp.c."""
+    if type(context) is not int or context < 1:
+        return None
+    target_h_bytes = context * MTP_HIDDEN * 2
+    kv_bytes = MTP_KV_HEADS * context * MTP_HEAD_DIM * 2
+    scores_bytes = MTP_HEADS * context * 4
+    ptr = 0
+    meta_off = ptr
+    ptr = _align64(ptr + MTP_PERSIST_HEADER_BYTES)
+    target_h_off = ptr
+    ptr = _align64(ptr + target_h_bytes)
+    kv_k_off = ptr
+    ptr = _align64(ptr + kv_bytes)
+    kv_v_off = ptr
+    ptr = _align64(ptr + kv_bytes)
+    attn_scores_off = ptr
+    ptr = _align64(ptr + scores_bytes)
+    dyn_rows_off = ptr
+    ptr = _align64(ptr + MTP_DYN_SLOTS * MTP_EMBD_ROW_BYTES)
+    dyn_ids_off = ptr
+    ptr = _align64(ptr + MTP_DYN_SLOTS * 4)
+    dyn_bitmap_off = ptr
+    ptr = _align64(ptr + MTP_BITMAP_BYTES)
+    if ptr > MTP_DRAFT_CACHE_BYTES:
+        return None
+    slot_stride = _align64(MTP_RAM_SLOT_KV_BYTES) + _align64(MTP_RAM_SLOT_LAST_H_BYTES)
+    ram_slots = []
+    if ptr + MTP_RAM_CACHE_SLOTS * slot_stride <= MTP_DRAFT_CACHE_BYTES:
+        for _ in range(MTP_RAM_CACHE_SLOTS):
+            kv_off = ptr
+            ptr = _align64(ptr + MTP_RAM_SLOT_KV_BYTES)
+            last_h_off = ptr
+            ptr = _align64(ptr + MTP_RAM_SLOT_LAST_H_BYTES)
+            ram_slots.append((kv_off, last_h_off))
+    return {
+        "meta": meta_off,
+        "target_h": target_h_off,
+        "kv_k": kv_k_off,
+        "kv_v": kv_v_off,
+        "attn_scores": attn_scores_off,
+        "dyn_rows": dyn_rows_off,
+        "dyn_ids": dyn_ids_off,
+        "dyn_bitmap": dyn_bitmap_off,
+        "ram_slots": ram_slots,
+        "end": ptr,
+    }
+
+
+def mtp_slot0_slices(context, checkpoint):
+    """Return DRAFT_CACHE_BASE (offset, length) slices for Slot 0 at `checkpoint` tokens."""
+    if type(checkpoint) is not int or checkpoint < 1 or checkpoint > context:
+        return None
+    layout = mtp_cache_layout(context)
+    if layout is None:
+        return None
+    # Bytes [0..15]: magic, version, slot0.tokens, slot0.kv_start (never clobbers ram_slots[0..7]).
+    slices = [(0, 16)]
+    if checkpoint > 1:
+        kv_len = (checkpoint - 1) * MTP_HEAD_DIM * 2
+        live_head_stride = context * MTP_HEAD_DIM * 2
+        for kvh in range(MTP_KV_HEADS):
+            slices.append((layout["kv_k"] + kvh * live_head_stride, kv_len))
+        for kvh in range(MTP_KV_HEADS):
+            slices.append((layout["kv_v"] + kvh * live_head_stride, kv_len))
+    slices.append((
+        layout["target_h"] + (checkpoint - 1) * MTP_RAM_SLOT_LAST_H_BYTES,
+        MTP_RAM_SLOT_LAST_H_BYTES,
+    ))
+    return slices
+
+
+def mtp_ram_slot_slices(context, slot_id, checkpoint):
+    """Return DRAFT_CACHE_BASE (offset, length) slices for RAM slot `slot_id` (1..8)."""
+    if (
+        type(slot_id) is not int
+        or not (1 <= slot_id <= MTP_RAM_CACHE_SLOTS)
+        or type(checkpoint) is not int
+        or checkpoint < 1
+        or checkpoint > context
+        or checkpoint > MTP_RAM_CACHE_MAX_TOKENS
+    ):
+        return None
+    layout = mtp_cache_layout(context)
+    if layout is None or len(layout["ram_slots"]) < slot_id:
+        return None
+    # Bytes [0..7]: magic, version; [16 + (slot_id-1)*8 .. +8]: this slot's meta ONLY.
+    slices = [(0, 8), (16 + (slot_id - 1) * 8, 8)]
+    kv_off, last_h_off = layout["ram_slots"][slot_id - 1]
+    if checkpoint > 1:
+        kv_len = (checkpoint - 1) * MTP_HEAD_DIM * 2
+        ram_head_stride = MTP_RAM_CACHE_MAX_TOKENS * MTP_HEAD_DIM * 2
+        for kvh in range(MTP_KV_HEADS):
+            slices.append((kv_off + kvh * ram_head_stride, kv_len))
+        for kvh in range(MTP_KV_HEADS):
+            slices.append((kv_off + MTP_RAM_SLOT_KV_STRIDE + kvh * ram_head_stride, kv_len))
+    slices.append((last_h_off, MTP_RAM_SLOT_LAST_H_BYTES))
+    return slices
+
+
+def _format_draft_slices_cmd(op, path, slices):
+    parts = [op, str(path), str(len(slices))]
+    for off, length in slices:
+        parts.append(str(off))
+        parts.append(str(length))
+    return " ".join(parts) + "\n"
+
+
+def _validate_mtp_bin_file(path, expected_bytes, expected_tokens):
+    try:
+        with open(path, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size != expected_bytes:
+                return False
+            hdr = handle.read(16)
+            if len(hdr) != 16:
+                return False
+            magic, version, tokens, kv_start = struct.unpack("<4I", hdr)
+            return (
+                magic == MTP_PERSIST_MAGIC
+                and version == MTP_PERSIST_VERSION
+                and tokens == expected_tokens
+                and kv_start == 0
+            )
+    except OSError:
+        return False
 
 
 def qwen_total_cache_bytes(context):
@@ -430,28 +580,51 @@ class TokenizerProcess:
 
 
 class MetalAdapter:
-    def __init__(self, guest, tokenizer, context=DEFAULT_CONTEXT, model=None, prefix_cache_dir=None, draft_model=None, start_warm_guest=False):
+    @staticmethod
+    def _resolve_draft_model_path(guest, draft_model=None):
+        draft_disabled = os.environ.get("AIAH_METAL_DISABLE_DRAFT", "").lower() == "true"
+        if draft_disabled:
+            return None
+        if draft_model is not None:
+            return draft_model if os.path.isfile(draft_model) else None
+        if isinstance(guest, (str, os.PathLike)):
+            mtp_candidate = os.path.join(guest, "mtp.bin")
+            draft_candidate = os.path.join(guest, "draft.gguf")
+            if os.path.isfile(mtp_candidate):
+                return mtp_candidate
+            if os.path.isfile(draft_candidate):
+                return draft_candidate
+        return None
+
+    def _mtp_active(self):
+        if not self.draft_model_path:
+            return False
+        if os.environ.get("AIAH_METAL_DISABLE_DRAFT", "").lower() == "true":
+            return False
+        return (
+            os.path.basename(self.draft_model_path).endswith("mtp.bin")
+            and os.path.isfile(self.draft_model_path)
+        )
+
+    def __init__(
+        self,
+        guest,
+        tokenizer,
+        context=DEFAULT_CONTEXT,
+        model=None,
+        prefix_cache_dir=None,
+        draft_model=None,
+        start_warm_guest=False,
+        wait_for_stage_file=None,
+        stage_wait_timeout=120.0,
+    ):
         self.guest, self.context = guest, context
         self.lock = threading.Lock()
         self.transaction_lock = threading.Lock()
         self.child = None
         self.model_path = model
-        draft_disabled = os.environ.get("AIAH_METAL_DISABLE_DRAFT", "").lower() == "true"
-        if draft_disabled:
-            self.draft_model_path = None
-        elif draft_model is not None:
-            self.draft_model_path = draft_model if os.path.isfile(draft_model) else None
-        elif isinstance(guest, (str, os.PathLike)):
-            mtp_candidate = os.path.join(guest, "mtp.bin")
-            draft_candidate = os.path.join(guest, "draft.gguf")
-            if os.path.isfile(mtp_candidate):
-                self.draft_model_path = mtp_candidate
-            elif os.path.isfile(draft_candidate):
-                self.draft_model_path = draft_candidate
-            else:
-                self.draft_model_path = None
-        else:
-            self.draft_model_path = None
+        self._explicit_draft_model = draft_model
+        self.draft_model_path = self._resolve_draft_model_path(guest, draft_model)
         self.tokenizer = tokenizer
         self.high_ram_fd = None
         self.high_ram_path = None
@@ -485,6 +658,8 @@ class MetalAdapter:
         self._async_persist = False
         self._deferred_prefix_bin = None
         self._deferred_ram_slot_bins = []
+        self._deferred_mtp_bin = None
+        self._deferred_mtp_slot_bins = []
         self._persisted_ram_slots = {}
         self._persisted_ram_slot_seq = 0
         self._ram_prefix_slots = {}
@@ -521,22 +696,63 @@ class MetalAdapter:
             )
             os.fchmod(self.high_ram_fd, 0o600)
             os.ftruncate(self.high_ram_fd, self.high_ram_bytes)
-            if self.prefix_cache_enabled and self.prefix_cache_dir is not None:
-                self._load_persistent_prefix_cache()
-            if start_warm_guest:
-                self.start_warm_guest_background()
-            try:
-                self.tokenizer = TokenizerProcess(tokenizer, model)
-            except Exception:
-                boot_thread = self._warm_boot_thread
-                if boot_thread is not None and boot_thread.is_alive():
-                    boot_thread.join(timeout=2.0)
-                self._close_warm_guest()
-                os.close(self.high_ram_fd)
-                self.high_ram_fd = None
-                os.unlink(self.high_ram_path)
-                self.high_ram_path = None
-                raise
+            if wait_for_stage_file:
+                try:
+                    # Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
+                    # up in parallel while guest ELF / MTP staging finishes.
+                    self.tokenizer = TokenizerProcess(tokenizer, model)
+                    deadline = time.monotonic() + float(stage_wait_timeout)
+                    while not os.path.exists(wait_for_stage_file):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"Timed out waiting for stage file: {wait_for_stage_file}"
+                            )
+                        time.sleep(0.01)
+                    self.draft_model_path = self._resolve_draft_model_path(
+                        guest, self._explicit_draft_model
+                    )
+                    if self.prefix_cache_enabled and self.prefix_cache_dir is not None:
+                        self._load_persistent_prefix_cache()
+                    if start_warm_guest:
+                        self.start_warm_guest_background()
+                except Exception:
+                    boot_thread = self._warm_boot_thread
+                    if boot_thread is not None and boot_thread.is_alive():
+                        boot_thread.join(timeout=2.0)
+                    self._close_warm_guest()
+                    if hasattr(self.tokenizer, "close"):
+                        try:
+                            self.tokenizer.close()
+                        except Exception:
+                            pass
+                        self.tokenizer = None
+                    if self.high_ram_fd is not None:
+                        os.close(self.high_ram_fd)
+                        self.high_ram_fd = None
+                    if self.high_ram_path is not None:
+                        try:
+                            os.unlink(self.high_ram_path)
+                        except FileNotFoundError:
+                            pass
+                        self.high_ram_path = None
+                    raise
+            else:
+                if self.prefix_cache_enabled and self.prefix_cache_dir is not None:
+                    self._load_persistent_prefix_cache()
+                if start_warm_guest:
+                    self.start_warm_guest_background()
+                try:
+                    self.tokenizer = TokenizerProcess(tokenizer, model)
+                except Exception:
+                    boot_thread = self._warm_boot_thread
+                    if boot_thread is not None and boot_thread.is_alive():
+                        boot_thread.join(timeout=2.0)
+                    self._close_warm_guest()
+                    os.close(self.high_ram_fd)
+                    self.high_ram_fd = None
+                    os.unlink(self.high_ram_path)
+                    self.high_ram_path = None
+                    raise
 
     @property
     def prefix_cache(self):
@@ -573,6 +789,8 @@ class MetalAdapter:
         self._pending_full_tokens = None
         self._deferred_prefix_bin = None
         self._deferred_ram_slot_bins = []
+        self._deferred_mtp_bin = None
+        self._deferred_mtp_slot_bins = []
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
@@ -950,6 +1168,7 @@ class MetalAdapter:
         self.persistent_last_tokens = None
         self._allow_persistent_promotion = False
         self._deferred_prefix_bin = None
+        self._deferred_mtp_bin = None
         if (
             self.prefix_cache_dir is None
             or not self.prefix_cache_enabled
@@ -1021,6 +1240,20 @@ class MetalAdapter:
                     checkpoint.to_bytes(4, "little"),
                     self.checkpoint_marker_offset,
                 )
+            elif (
+                self._mtp_active()
+                and meta.get("mtp_file") == "mtp-cache.bin"
+                and meta.get("mtp_tokens") == checkpoint
+            ):
+                mtp_slices = mtp_slot0_slices(self.context, checkpoint)
+                if mtp_slices is not None:
+                    expected_mtp_bytes = sum(length for _, length in mtp_slices)
+                    mtp_path = self.prefix_cache_dir / "mtp-cache.bin"
+                    if (
+                        meta.get("mtp_bytes") == expected_mtp_bytes
+                        and _validate_mtp_bin_file(mtp_path, expected_mtp_bytes, checkpoint)
+                    ):
+                        self._deferred_mtp_bin = (str(mtp_path), checkpoint)
             self.prefix_machine.set_cache({
                 "abi": PREFIX_CACHE_ABI,
                 "context": self.context,
@@ -1039,6 +1272,7 @@ class MetalAdapter:
             self.persistent_last_tokens = None
             self._allow_persistent_promotion = False
             self._deferred_prefix_bin = None
+            self._deferred_mtp_bin = None
         self._load_persistent_ram_slots()
 
     def _is_prefix_of_persisted_slot0(self, tokens):
@@ -1062,6 +1296,7 @@ class MetalAdapter:
 
     def _load_persistent_ram_slots(self):
         self._deferred_ram_slot_bins = []
+        self._deferred_mtp_slot_bins = []
         self._persisted_ram_slots = {}
         self._persisted_ram_slot_seq = 0
         if (
@@ -1147,6 +1382,28 @@ class MetalAdapter:
                 except (OSError, EOFError):
                     pruned_stale = True
                     continue
+                mtp_meta = None
+                mtp_name = f"mtp-slot-{slot_id}.bin"
+                if (
+                    self._can_use_warm_guest()
+                    and self._mtp_active()
+                    and item.get("mtp_file") == mtp_name
+                    and item.get("mtp_tokens") == checkpoint
+                ):
+                    mtp_slices = mtp_ram_slot_slices(self.context, slot_id, checkpoint)
+                    if mtp_slices is not None:
+                        expected_mtp_bytes = sum(length for _, length in mtp_slices)
+                        mtp_path = self.prefix_cache_dir / mtp_name
+                        if (
+                            item.get("mtp_bytes") == expected_mtp_bytes
+                            and _validate_mtp_bin_file(mtp_path, expected_mtp_bytes, checkpoint)
+                        ):
+                            self._deferred_mtp_slot_bins.append((slot_id, str(mtp_path), checkpoint))
+                            mtp_meta = {
+                                "mtp_file": mtp_name,
+                                "mtp_bytes": expected_mtp_bytes,
+                                "mtp_tokens": checkpoint,
+                            }
                 seen_slots.add(slot_id)
                 self._ram_prefix_clock += 1
                 self._ram_prefix_slots[slot_id] = {
@@ -1156,16 +1413,20 @@ class MetalAdapter:
                     "static": True,
                 }
                 self._persisted_ram_slot_seq += 1
-                self._persisted_ram_slots[slot_id] = {
+                slot_record = {
                     "checkpoint": checkpoint,
                     "tokens": list(tokens),
                     "order": self._persisted_ram_slot_seq,
                 }
+                if mtp_meta is not None:
+                    slot_record.update(mtp_meta)
+                self._persisted_ram_slots[slot_id] = slot_record
                 loaded += 1
             if pruned_stale:
                 self._prune_persistent_ram_slot_files(seen_slots)
         except (OSError, ValueError, TypeError):
             self._deferred_ram_slot_bins = []
+            self._deferred_mtp_slot_bins = []
             self._persisted_ram_slots = {}
 
     def _join_persist_thread(self):
@@ -1176,13 +1437,16 @@ class MetalAdapter:
                 self._persist_thread = None
 
     @staticmethod
-    def _write_persistent_files(prefix_cache_dir, high_ram_fd, slices, payload):
+    def _write_persistent_files(
+        prefix_cache_dir, high_ram_fd, slices, payload, staged_mtp_tmp=None,
+    ):
         tmp_bin_path = None
         tmp_json_path = None
         try:
             os.makedirs(prefix_cache_dir, mode=0o700, exist_ok=True)
             bin_path = prefix_cache_dir / "prefix-cache.bin"
             json_path = prefix_cache_dir / "prefix-cache.json"
+            mtp_path = prefix_cache_dir / "mtp-cache.bin"
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=prefix_cache_dir,
@@ -1204,6 +1468,15 @@ class MetalAdapter:
             os.replace(tmp_bin_path, bin_path)
             tmp_bin_path = None
 
+            if staged_mtp_tmp is not None:
+                os.replace(staged_mtp_tmp, mtp_path)
+                staged_mtp_tmp = None
+            else:
+                try:
+                    os.unlink(mtp_path)
+                except FileNotFoundError:
+                    pass
+
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -1222,12 +1495,46 @@ class MetalAdapter:
             print(f"metal-prefix-cache-save-failed error={error}", file=sys.stderr, flush=True)
             return False
         finally:
-            for leftover in (tmp_bin_path, tmp_json_path):
+            for leftover in (tmp_bin_path, tmp_json_path, staged_mtp_tmp):
                 if leftover is not None:
                     try:
                         os.unlink(leftover)
                     except OSError:
                         pass
+
+    def _stage_mtp_slices_out(self, prefix_name, mtp_slices, expected_tokens):
+        if (
+            self.prefix_cache_dir is None
+            or not self._mtp_active()
+            or self._warm_proc is None
+            or self._warm_proc.poll() is not None
+            or not mtp_slices
+        ):
+            return None, 0
+        expected_bytes = sum(length for _, length in mtp_slices)
+        tmp_path = None
+        try:
+            os.makedirs(self.prefix_cache_dir, mode=0o700, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=f".{prefix_name}.",
+                dir=self.prefix_cache_dir,
+            )
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+            cmd = _format_draft_slices_cmd("sync-draft-out-slices", tmp_path, mtp_slices)
+            self._warm_proc.stdin.write(cmd)
+            self._warm_proc.stdin.flush()
+            reply = self._warm_proc.stdout.readline().strip()
+            if reply == "synced" and _validate_mtp_bin_file(tmp_path, expected_bytes, expected_tokens):
+                return tmp_path, expected_bytes
+        except OSError:
+            pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        return None, 0
 
     def _save_persistent_prefix_cache(self, last_tokens=None):
         cache = self.prefix_machine.cache
@@ -1255,6 +1562,8 @@ class MetalAdapter:
         if slices is None:
             return False
         self._join_persist_thread()
+        staged_mtp_tmp = None
+        staged_mtp_bytes = 0
         if self._warm_proc is not None and self._warm_proc.poll() is None:
             ranges = [(0, 4)] + [seg for _size, segments in slices for seg in segments]
             batch = ["sync-out-batch\n"]
@@ -1264,6 +1573,11 @@ class MetalAdapter:
             self._warm_proc.stdin.flush()
             if self._warm_proc.stdout.readline().strip() != "synced":
                 return False
+            if self._mtp_active():
+                mtp_slices = mtp_slot0_slices(self.context, checkpoint)
+                staged_mtp_tmp, staged_mtp_bytes = self._stage_mtp_slices_out(
+                    "mtp-cache.bin", mtp_slices, checkpoint,
+                )
         if last_tokens is None:
             last_tokens = getattr(self, "_last_full_tokens", None)
         model_size = self.prefix_model_identity[2]
@@ -1274,6 +1588,10 @@ class MetalAdapter:
             "checkpoint": checkpoint,
             "tokens": list(tokens),
         }
+        if staged_mtp_tmp is not None and staged_mtp_bytes > 0:
+            payload["mtp_file"] = "mtp-cache.bin"
+            payload["mtp_bytes"] = staged_mtp_bytes
+            payload["mtp_tokens"] = checkpoint
         if (
             isinstance(last_tokens, list)
             and len(last_tokens) >= checkpoint
@@ -1283,26 +1601,42 @@ class MetalAdapter:
         if self._async_persist:
             prefix_dir = self.prefix_cache_dir
             high_fd = self.high_ram_fd
+            mtp_tmp = staged_mtp_tmp
 
             def _flush_worker():
                 with self._persist_lock:
-                    self._write_persistent_files(prefix_dir, high_fd, slices, payload)
+                    self._write_persistent_files(
+                        prefix_dir, high_fd, slices, payload, staged_mtp_tmp=mtp_tmp,
+                    )
 
             thread = threading.Thread(target=_flush_worker, name="metal-prefix-flush", daemon=True)
             self._persist_thread = thread
             thread.start()
             return True
-        return self._write_persistent_files(self.prefix_cache_dir, self.high_ram_fd, slices, payload)
+        return self._write_persistent_files(
+            self.prefix_cache_dir,
+            self.high_ram_fd,
+            slices,
+            payload,
+            staged_mtp_tmp=staged_mtp_tmp,
+        )
 
     @staticmethod
     def _write_persistent_ram_slot_files(
-        prefix_cache_dir, high_ram_fd, slot_id, slices, slots_payload, evicted_slots=(),
+        prefix_cache_dir,
+        high_ram_fd,
+        slot_id,
+        slices,
+        slots_payload,
+        evicted_slots=(),
+        staged_mtp_tmp=None,
     ):
         tmp_bin_path = None
         tmp_json_path = None
         try:
             os.makedirs(prefix_cache_dir, mode=0o700, exist_ok=True)
             bin_path = prefix_cache_dir / f"prefix-slot-{slot_id}.bin"
+            mtp_path = prefix_cache_dir / f"mtp-slot-{slot_id}.bin"
             json_path = prefix_cache_dir / "prefix-cache-slots.json"
             with tempfile.NamedTemporaryFile(
                 mode="wb",
@@ -1325,6 +1659,15 @@ class MetalAdapter:
             os.replace(tmp_bin_path, bin_path)
             tmp_bin_path = None
 
+            if staged_mtp_tmp is not None:
+                os.replace(staged_mtp_tmp, mtp_path)
+                staged_mtp_tmp = None
+            else:
+                try:
+                    os.unlink(mtp_path)
+                except FileNotFoundError:
+                    pass
+
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -1342,19 +1685,27 @@ class MetalAdapter:
             active_slot_files = {
                 f"prefix-slot-{s['slot']}.bin" for s in slots_payload.get("slots", ())
             }
+            active_mtp_files = {
+                s["mtp_file"]
+                for s in slots_payload.get("slots", ())
+                if isinstance(s.get("mtp_file"), str)
+            }
             for old_slot in evicted_slots:
-                try:
-                    os.unlink(prefix_cache_dir / f"prefix-slot-{old_slot}.bin")
-                except FileNotFoundError:
-                    pass
+                for old_name in (f"prefix-slot-{old_slot}.bin", f"mtp-slot-{old_slot}.bin"):
+                    try:
+                        os.unlink(prefix_cache_dir / old_name)
+                    except FileNotFoundError:
+                        pass
             try:
                 for entry in os.scandir(prefix_cache_dir):
-                    if (
-                        entry.is_file()
-                        and entry.name.startswith("prefix-slot-")
-                        and entry.name.endswith(".bin")
-                        and entry.name not in active_slot_files
-                    ):
+                    if not entry.is_file() or not entry.name.endswith(".bin"):
+                        continue
+                    if entry.name.startswith("prefix-slot-") and entry.name not in active_slot_files:
+                        try:
+                            os.unlink(entry.path)
+                        except FileNotFoundError:
+                            pass
+                    elif entry.name.startswith("mtp-slot-") and entry.name not in active_mtp_files:
                         try:
                             os.unlink(entry.path)
                         except FileNotFoundError:
@@ -1366,7 +1717,7 @@ class MetalAdapter:
             print(f"metal-prefix-slot-save-failed slot={slot_id} error={error}", file=sys.stderr, flush=True)
             return False
         finally:
-            for leftover in (tmp_bin_path, tmp_json_path):
+            for leftover in (tmp_bin_path, tmp_json_path, staged_mtp_tmp):
                 if leftover is not None:
                     try:
                         os.unlink(leftover)
@@ -1385,18 +1736,28 @@ class MetalAdapter:
             ),
             key=lambda kv: kv[1]["order"],
         )
+        active_mtp_files = {
+            s_meta["mtp_file"]
+            for _, s_meta in ordered_slots
+            if isinstance(s_meta.get("mtp_file"), str)
+        }
+        slot_entries = []
+        for s_id, s_meta in ordered_slots:
+            rec = {
+                "slot": s_id,
+                "checkpoint": s_meta["checkpoint"],
+                "tokens": list(s_meta["tokens"]),
+            }
+            if isinstance(s_meta.get("mtp_file"), str):
+                rec["mtp_file"] = s_meta["mtp_file"]
+                rec["mtp_bytes"] = s_meta["mtp_bytes"]
+                rec["mtp_tokens"] = s_meta["mtp_tokens"]
+            slot_entries.append(rec)
         slots_payload = {
             "abi": PREFIX_CACHE_ABI,
             "context": self.context,
             "model_size": self.prefix_model_identity[2],
-            "slots": [
-                {
-                    "slot": s_id,
-                    "checkpoint": s_meta["checkpoint"],
-                    "tokens": list(s_meta["tokens"]),
-                }
-                for s_id, s_meta in ordered_slots
-            ],
+            "slots": slot_entries,
         }
         tmp_json_path = None
         try:
@@ -1421,12 +1782,14 @@ class MetalAdapter:
                 except FileNotFoundError:
                     pass
             for entry in os.scandir(self.prefix_cache_dir):
-                if (
-                    entry.is_file()
-                    and entry.name.startswith("prefix-slot-")
-                    and entry.name.endswith(".bin")
-                    and entry.name not in active_files
-                ):
+                if not entry.is_file() or not entry.name.endswith(".bin"):
+                    continue
+                if entry.name.startswith("prefix-slot-") and entry.name not in active_files:
+                    try:
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass
+                elif entry.name.startswith("mtp-slot-") and entry.name not in active_mtp_files:
                     try:
                         os.unlink(entry.path)
                     except FileNotFoundError:
@@ -1471,6 +1834,8 @@ class MetalAdapter:
         if slices is None:
             return False
         self._join_persist_thread()
+        staged_mtp_tmp = None
+        staged_mtp_bytes = 0
         if self._warm_proc is not None and self._warm_proc.poll() is None:
             ranges = [seg for _size, segments in slices for seg in segments]
             batch = ["sync-out-batch\n"]
@@ -1480,12 +1845,22 @@ class MetalAdapter:
             self._warm_proc.stdin.flush()
             if self._warm_proc.stdout.readline().strip() != "synced":
                 return False
+            if self._mtp_active():
+                mtp_slices = mtp_ram_slot_slices(self.context, slot_id, checkpoint)
+                staged_mtp_tmp, staged_mtp_bytes = self._stage_mtp_slices_out(
+                    f"mtp-slot-{slot_id}.bin", mtp_slices, checkpoint,
+                )
         self._persisted_ram_slot_seq += 1
-        self._persisted_ram_slots[slot_id] = {
+        slot_record = {
             "checkpoint": checkpoint,
             "tokens": list(tokens),
             "order": self._persisted_ram_slot_seq,
         }
+        if staged_mtp_tmp is not None and staged_mtp_bytes > 0:
+            slot_record["mtp_file"] = f"mtp-slot-{slot_id}.bin"
+            slot_record["mtp_bytes"] = staged_mtp_bytes
+            slot_record["mtp_tokens"] = checkpoint
+        self._persisted_ram_slots[slot_id] = slot_record
         evicted_slots = []
         while len(self._persisted_ram_slots) > PERSISTENT_RAM_SLOT_LIMIT:
             oldest_slot = min(
@@ -1500,28 +1875,40 @@ class MetalAdapter:
             self._persisted_ram_slots.items(),
             key=lambda kv: kv[1]["order"],
         )
+        slot_entries = []
+        for s_id, s_meta in ordered_slots:
+            rec = {
+                "slot": s_id,
+                "checkpoint": s_meta["checkpoint"],
+                "tokens": list(s_meta["tokens"]),
+            }
+            if isinstance(s_meta.get("mtp_file"), str):
+                rec["mtp_file"] = s_meta["mtp_file"]
+                rec["mtp_bytes"] = s_meta["mtp_bytes"]
+                rec["mtp_tokens"] = s_meta["mtp_tokens"]
+            slot_entries.append(rec)
         slots_payload = {
             "abi": PREFIX_CACHE_ABI,
             "context": self.context,
             "model_size": model_size,
-            "slots": [
-                {
-                    "slot": s_id,
-                    "checkpoint": s_meta["checkpoint"],
-                    "tokens": list(s_meta["tokens"]),
-                }
-                for s_id, s_meta in ordered_slots
-            ],
+            "slots": slot_entries,
         }
         if self._async_persist:
             prefix_dir = self.prefix_cache_dir
             high_fd = self.high_ram_fd
             evicted = tuple(evicted_slots)
+            mtp_tmp = staged_mtp_tmp
 
             def _flush_slot_worker():
                 with self._persist_lock:
                     self._write_persistent_ram_slot_files(
-                        prefix_dir, high_fd, slot_id, slices, slots_payload, evicted,
+                        prefix_dir,
+                        high_fd,
+                        slot_id,
+                        slices,
+                        slots_payload,
+                        evicted,
+                        staged_mtp_tmp=mtp_tmp,
                     )
 
             thread = threading.Thread(target=_flush_slot_worker, name="metal-prefix-slot-flush", daemon=True)
@@ -1529,7 +1916,13 @@ class MetalAdapter:
             thread.start()
             return True
         return self._write_persistent_ram_slot_files(
-            self.prefix_cache_dir, self.high_ram_fd, slot_id, slices, slots_payload, evicted_slots,
+            self.prefix_cache_dir,
+            self.high_ram_fd,
+            slot_id,
+            slices,
+            slots_payload,
+            evicted_slots,
+            staged_mtp_tmp=staged_mtp_tmp,
         )
 
     def _commit_prefix_cache(self):
@@ -1638,6 +2031,8 @@ class MetalAdapter:
         self._warm_isa = None
         self._ram_prefix_slots.clear()
         self._deferred_ram_slot_bins = []
+        self._deferred_mtp_bin = None
+        self._deferred_mtp_slot_bins = []
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
@@ -1847,6 +2242,33 @@ class MetalAdapter:
                                 "guest_error",
                             )
                     self._deferred_ram_slot_bins = []
+                if self.prefix_cache_dir is not None and self._mtp_active():
+                    deferred_mtp = self._deferred_mtp_bin
+                    if (
+                        deferred_mtp is not None
+                        and cache is not None
+                        and deferred_mtp[1] == cache.get("checkpoint")
+                    ):
+                        mtp_path, mtp_cp = deferred_mtp
+                        mtp_slices = mtp_slot0_slices(self.context, mtp_cp)
+                        if mtp_slices is not None:
+                            proc.stdin.write(
+                                _format_draft_slices_cmd("sync-draft-in-slices", mtp_path, mtp_slices)
+                            )
+                            proc.stdin.flush()
+                            _ = proc.stdout.readline().strip()
+                        self._deferred_mtp_bin = None
+                    if self._deferred_mtp_slot_bins:
+                        for slot_id, mtp_slot_path, slot_cp in list(self._deferred_mtp_slot_bins):
+                            mtp_slices = mtp_ram_slot_slices(self.context, slot_id, slot_cp)
+                            if mtp_slices is None:
+                                continue
+                            proc.stdin.write(
+                                _format_draft_slices_cmd("sync-draft-in-slices", mtp_slot_path, mtp_slices)
+                            )
+                            proc.stdin.flush()
+                            _ = proc.stdout.readline().strip()
+                        self._deferred_mtp_slot_bins = []
                 return proc
         self._close_warm_guest_locked()
         raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
@@ -2455,6 +2877,13 @@ class MetalAdapter:
                     struct.pack("<I", len(hint_tokens)),
                     SAMPLER_HINT_COUNT_BYTES,
                 )
+                is_pure_greedy_sampler = (
+                    sampler is not None
+                    and (sampler.get("temperature", 0) == 0 or sampler.get("top_k") == 1)
+                    and sampler.get("presence_penalty", 0) == 0
+                    and sampler.get("frequency_penalty", 0) == 0
+                )
+                write_logits = 1 if (sampler is not None and not is_pure_greedy_sampler) else 0
                 _pwrite_all(self._warm_sampler_fd, token_csv, TOKEN_BASE_BYTES)
                 _pwrite_all(
                     self._warm_sampler_fd,
@@ -2472,7 +2901,7 @@ class MetalAdapter:
                         save_ram_slot_2,
                         int(getattr(self, "_pending_reasoning_budget", 0) or 0),
                         int(getattr(self, "_pending_end_think_token", 0) or 0),
-                        1 if sampler is not None else 0,
+                        write_logits,
                     ),
                     PERSISTENT_REQ_BYTES,
                 )
@@ -3570,6 +3999,32 @@ def create_server(adapter, host, port):
     return Server((host, port), Handler)
 
 
+def _write_pidfile(path):
+    pid_path = Path(path)
+    if pid_path.parent:
+        os.makedirs(pid_path.parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=pid_path.parent if pid_path.parent else ".",
+            prefix=f".{pid_path.name}.",
+            delete=False,
+        ) as handle:
+            tmp_path = handle.name
+            handle.write(f"{os.getpid()}\n")
+            handle.flush()
+        os.replace(tmp_path, pid_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared guest.mts guest directory")
@@ -3579,7 +4034,19 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8402)
     parser.add_argument("--context", type=int, default=DEFAULT_CONTEXT)
+    parser.add_argument(
+        "--wait-for-stage-file",
+        default=None,
+        help="start TokenizerProcess first, then poll until this stage-ready file appears before booting the warm guest",
+    )
+    parser.add_argument(
+        "--pidfile",
+        default=None,
+        help="write server PID to this file immediately on startup",
+    )
     args = parser.parse_args()
+    if args.pidfile:
+        _write_pidfile(args.pidfile)
     if not 1 <= args.context <= CONTEXT:
         parser.error(f"--context must be between 1 and {CONTEXT}")
     if not 0 <= args.port <= 65535:
@@ -3597,6 +4064,7 @@ def main():
         args.model,
         draft_model=args.draft_model,
         start_warm_guest=True,
+        wait_for_stage_file=args.wait_for_stage_file,
     )
     adapter._async_persist = True
     def stop(signum, frame):

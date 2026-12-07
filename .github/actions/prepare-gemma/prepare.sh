@@ -11,13 +11,26 @@ cache() {
   "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/$1.mts" --key "$key" --path "$cached"
 }
 if [[ ${1:-} == save ]]; then
-  if [[ -n ${STATE_metal_pid:-} ]]; then
-    kill -- -"$STATE_metal_pid" >/dev/null 2>&1 || kill "$STATE_metal_pid" >/dev/null 2>&1 || true
-    # Wait briefly for serve.py's SIGTERM handler to finish any in-flight async prefix-cache flush.
-    for ((w=0; w<100; w++)); do
-      if ! kill -0 "$STATE_metal_pid" 2>/dev/null; then break; fi
-      sleep 0.05
-    done
+  if [[ -n ${STATE_metal_pidfile:-} || -n ${STATE_metal_pid:-} ]]; then
+    stop_pid=''
+    if [[ -n ${STATE_metal_pidfile:-} && -f ${STATE_metal_pidfile:-} ]]; then
+      stop_pid=$(cat "$STATE_metal_pidfile" 2>/dev/null || true)
+    fi
+    if [[ -n $stop_pid ]]; then
+      kill "$stop_pid" >/dev/null 2>&1 || true
+      # Wait briefly for serve.py's SIGTERM handler to finish any in-flight async prefix-cache flush.
+      for ((w=0; w<100; w++)); do
+        if ! kill -0 "$stop_pid" 2>/dev/null; then break; fi
+        sleep 0.05
+      done
+    elif [[ -n ${STATE_metal_pid:-} ]]; then
+      kill -- -"$STATE_metal_pid" >/dev/null 2>&1 || kill "$STATE_metal_pid" >/dev/null 2>&1 || true
+      for ((w=0; w<100; w++)); do
+        if ! kill -0 "$STATE_metal_pid" 2>/dev/null; then break; fi
+        sleep 0.05
+      done
+    fi
+    if [[ -n ${STATE_metal_pidfile:-} ]]; then rm -f -- "$STATE_metal_pidfile"; fi
     # Include timings and token counts for diagnosing client deadlines.
     grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
   fi
@@ -157,12 +170,19 @@ kvm_hit_file=''
 bin_hit_file=''
 guest_cache_ready=''
 kvm_ready_file=''
+udev_ready=''
+range0_ready=''
+stage_ready_file=''
+metal_pidfile=''
+early_serve_flag=''
+fetch_done_file=''
+early_watch_pid=''
 if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]]; then
   # Start prefix cache restore FIRST so it begins downloading at t=0 before smaller caches.
   metal_prefix_cache="${AIAH_METAL_PREFIX_CACHE_DIR:-$RUNNER_TEMP/aiah-metal-prefix-cache}"
   prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$AIAH_ROOT/scripts/boot/metal/serve.py" | head -n 1)
   abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-  prefix_restore_key="metal-prefix-v3-${abi_sha}-${digest}-${context}-"
+  prefix_restore_key="metal-prefix-v4-${abi_sha}-${digest}-${context}-"
   prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
   {
     echo "metal_prefix_cache=$metal_prefix_cache"
@@ -208,7 +228,14 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   kvm_hit_file="$RUNNER_TEMP/aiah-kvm.hit"
   guest_cache_ready="$RUNNER_TEMP/aiah-metal-bin.ready"
   kvm_ready_file="$RUNNER_TEMP/aiah-kvm.ready"
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file"
+  udev_ready="$RUNNER_TEMP/aiah-udev.ready"
+  range0_ready="$RUNNER_TEMP/aiah-range0.ready"
+  stage_ready_file="$RUNNER_TEMP/aiah-stage.ready"
+  metal_pidfile="$RUNNER_TEMP/aiah-metal.pid"
+  early_serve_flag="$RUNNER_TEMP/aiah-early-serve.pid"
+  fetch_done_file="$RUNNER_TEMP/aiah-fetch.done"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$stage_ready_file" "$metal_pidfile" "$early_serve_flag" "$fetch_done_file"
+  echo "metal_pidfile=$metal_pidfile" >> "$GITHUB_STATE"
   (
     bin_out=$(mktemp)
     GITHUB_OUTPUT="$bin_out" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
@@ -238,12 +265,35 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     : > "$kvm_ready_file"
   ) &
   kvm_build_pid=$!
-  bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --udev-only &
+  (
+    bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --udev-only
+    : > "$udev_ready"
+  ) &
   udev_pid=$!
 fi
 if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+  # Pre-boot serve.py as soon as Range 0 + cached tokenizer + udev are ready so
+  # TokenizerProcess initializes while the remaining GGUF ranges finish downloading.
+  (
+    while [[ ! -f $fetch_done_file ]]; do
+      if [[ -f $range0_ready && -f $guest_cache_ready && -f $udev_ready && -f $metal_dir/model.gguf ]]; then
+        if [[ -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
+          chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer"
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" python3 "$AIAH_ROOT/scripts/boot/metal/serve.py" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+          echo "$!" > "$early_serve_flag"
+        fi
+        exit 0
+      fi
+      sleep 0.02
+    done
+  ) &
+  early_watch_pid=$!
   # Fetch starts model download immediately while provisioning awaits binary cache restore.
-  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
+  fetch_rc=0
+  AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" || fetch_rc=$?
+  : > "$fetch_done_file"
+  wait "$early_watch_pid" || true
+  if (( fetch_rc != 0 )); then exit "$fetch_rc"; fi
   cached="$metal_dir/model.gguf"
 elif ! valid; then
   restored=false
@@ -277,7 +327,7 @@ if [[ -n $metal_dir ]]; then
   if [[ -n $prefix_restore_pid ]]; then wait "$prefix_restore_pid" || true; fi
   bin_hit=$(cat "$bin_hit_file" 2>/dev/null || echo false)
   kvm_hit=$(cat "$kvm_hit_file" 2>/dev/null || echo false)
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$fetch_done_file"
   if [[ -d $metal_prefix_cache ]]; then
     pre_sig=$(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
     echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
@@ -297,20 +347,30 @@ if [[ -n $metal_dir ]]; then
       echo "metal_kvm_key=$kvm_key"
     } >> "$GITHUB_STATE"
   fi
-  # The private weights filesystem is mounted noexec; execute tokenizer directly from RUNNER_TEMP cache dir.
-  if [[ -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
-    chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer"
-    metal_bin="$metal_bin_dir/aiah-metal-tokenizer"
+  # Release any early-started serve.py (waiting on stage_ready_file) now that
+  # staging, KVM build, udev, and prefix-cache restore have all completed.
+  : > "$stage_ready_file"
+  if [[ -s $early_serve_flag ]]; then
+    metal_pid=$(cat "$early_serve_flag")
+    rm -f "$early_serve_flag"
   else
-    metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")
-    echo "metal_bin=$metal_bin" >> "$GITHUB_STATE"
-    install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
+    rm -f "$early_serve_flag"
+    # The private weights filesystem is mounted noexec; execute tokenizer directly from RUNNER_TEMP cache dir.
+    if [[ -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
+      chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer"
+      metal_bin="$metal_bin_dir/aiah-metal-tokenizer"
+    else
+      metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")
+      echo "metal_bin=$metal_bin" >> "$GITHUB_STATE"
+      install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
+    fi
+    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" python3 "$AIAH_ROOT/scripts/boot/metal/serve.py" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" --pidfile "$metal_pidfile" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+    metal_pid=$!
   fi
-  setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" python3 "$AIAH_ROOT/scripts/boot/metal/serve.py" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
-  metal_pid=$!
   echo "metal_pid=$metal_pid" >> "$GITHUB_STATE"
   for ((j=0; j<900; j++)); do
     if grep -q '^metal-ready ' "$RUNNER_TEMP/aiah-metal.log"; then
+      rm -f "$stage_ready_file"
       metal_endpoint=$(awk '/^metal-ready / {print $2; exit}' "$RUNNER_TEMP/aiah-metal.log")
       if ! curl --fail --silent --show-error --max-time 2 "$metal_endpoint/health" >/dev/null; then
         echo 'Metal server announced readiness but failed its health check.' >&2
@@ -320,9 +380,15 @@ if [[ -n $metal_dir ]]; then
       echo "endpoint=$metal_endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0
     fi
-    if ! kill -0 "$metal_pid" 2>/dev/null; then break; fi
+    serve_pid=$(cat "$metal_pidfile" 2>/dev/null || true)
+    if [[ -n $serve_pid ]]; then
+      if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
+    elif [[ ! -d /proc/$metal_pid ]] && ! kill -0 "$metal_pid" 2>/dev/null; then
+      break
+    fi
     sleep 0.05
   done
+  rm -f "$stage_ready_file"
   cat "$RUNNER_TEMP/aiah-metal.log" >&2
   exit 1
 fi

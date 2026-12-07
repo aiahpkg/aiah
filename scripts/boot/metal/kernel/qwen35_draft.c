@@ -928,14 +928,17 @@ __attribute__((noinline)) static void draft_dn_batch_worker(unsigned tid) {
       float *M_dst = layer_dst + head_off;
 #ifndef AIAH_HOST_TEST
       if (use_avx512_vnni)
-        deltanet_step_head_batch_strip_avx512(M_src, M_dst, 0, q_pack, k_pack,
+        deltanet_step_head_batch_strip_avx512(M_src, M_dst, (float *)0,
+                                              (float *)0, 0, q_pack, k_pack,
                                               v_pack, kh, b0, n_tok);
       else if (use_avx2 && use_fma)
-        deltanet_step_head_batch_strip_avx2(M_src, M_dst, q_pack, k_pack,
+        deltanet_step_head_batch_strip_avx2(M_src, M_dst, (float *)0,
+                                            (float *)0, q_pack, k_pack,
                                             v_pack, kh, b0, n_tok);
       else
 #endif
-        deltanet_step_head_batch_strip_scalar(M_src, M_dst, q_pack, k_pack,
+        deltanet_step_head_batch_strip_scalar(M_src, M_dst, (float *)0,
+                                              (float *)0, q_pack, k_pack,
                                               v_pack, kh, b0, n_tok);
     }
 

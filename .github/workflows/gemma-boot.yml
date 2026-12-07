@@ -140,9 +140,17 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
+      - name: Fetch build and verification sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1 --wildcards \
+              '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' \
+              '*/test/integration/metal' '*/LICENSE' \
+              '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Prepare virtualization, caches, release guest, and optional reference server
         if: inputs.sweep == 'publish-metal'
@@ -151,7 +159,7 @@ jobs:
           AIAH_DOWNLOAD_WORKERS: '16'
         run: |
           set -euo pipefail
-          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+          weights=$(AIAH_METAL_BUILD_RELEASE=true bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
           guest="$weights/metal"
           model="$guest/model.gguf"
           kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
@@ -164,7 +172,7 @@ jobs:
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
           prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' scripts/boot/metal/serve.py | head -n 1)
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-          prefix_restore_key="metal-prefix-v3-${abi_sha}-${digest}-4096-"
+          prefix_restore_key="metal-prefix-v4-${abi_sha}-${digest}-4096-"
           prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
           {
             echo "WEIGHTS_DIR=$weights"
@@ -314,8 +322,12 @@ jobs:
         env:
           AIAH_REQUIRE_KVM: 'true'
         run: |
+          # Hoist persistent prefix cache restore while the NIC is idle during token verification.
+          (node .vowen/scripts/cache/restore.mts --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+          prefix_restore_pid=$!
+          check_rc=0
           if [[ "${ORACLE_HIT:-false}" == "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
-            sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json"
+            sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
           else
             ready=false
             for ((i=0; i<400; i++)); do
@@ -325,9 +337,14 @@ jobs:
               fi
               sleep 0.05
             done
-            [[ "$ready" == "true" ]]
-            sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json"
+            if [[ "$ready" != "true" ]]; then
+              check_rc=1
+            else
+              sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
+            fi
           fi
+          wait "$prefix_restore_pid" || true
+          exit "$check_rc"
       - if: failure() && inputs.sweep == 'publish-metal'
         run: if [[ -f "$RUNNER_TEMP/direct.log" ]]; then tail -30 "$RUNNER_TEMP/direct.log"; fi
 
@@ -335,35 +352,44 @@ jobs:
         if: inputs.sweep == 'publish-metal'
         run: |
           chmod +x "$TOK_DIR/aiah-metal-tokenizer"
-          # Restore persistent prefix cache in parallel with tokenizer integration tests,
-          # then start serve.py in the background while tokenizer tests finish.
-          (node .vowen/scripts/cache/restore.mts --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" || true) &
-          prefix_restore_pid=$!
+          pre_sig=''
+          if [[ -d "$PREFIX_CACHE_DIR" ]]; then
+            pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+          fi
+          serve_pidfile="$RUNNER_TEMP/metal-serve.pid"
+          rm -f "$serve_pidfile"
+          # Overlap tokenizer integration tests with serve.py startup.
           (
             AIAH_METAL_TOKENIZER_BIN="$TOK_DIR/aiah-metal-tokenizer" \
             AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
               node --test test/integration/metal/tokenizer.test.mts
           ) &
           tok_test_pid=$!
-          wait "$prefix_restore_pid" || true
-          pre_sig=''
-          if [[ -d "$PREFIX_CACHE_DIR" ]]; then
-            pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
-          fi
           # The runner owns the log. Only the child needs the KVM group.
           # shellcheck disable=SC2024
           setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" \
             python3 scripts/boot/metal/serve.py --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
-            --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
+            --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
           stop_serve() {
-            if kill -0 "$pid" 2>/dev/null; then
+            local stop_pid=''
+            if [[ -f "$serve_pidfile" ]]; then
+              stop_pid=$(cat "$serve_pidfile" 2>/dev/null || true)
+            fi
+            if [[ -n "$stop_pid" ]] && kill -0 "$stop_pid" 2>/dev/null; then
+              kill "$stop_pid" 2>/dev/null || true
+              for ((w=0; w<100; w++)); do
+                if ! kill -0 "$stop_pid" 2>/dev/null; then break; fi
+                sleep 0.05
+              done
+            elif kill -0 "$pid" 2>/dev/null; then
               kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
               for ((w=0; w<100; w++)); do
                 if ! kill -0 "$pid" 2>/dev/null; then break; fi
                 sleep 0.05
               done
             fi
+            rm -f "$serve_pidfile"
           }
           trap stop_serve EXIT
           wait "$tok_test_pid"
@@ -373,7 +399,12 @@ jobs:
               serve_ready=true
               break
             fi
-            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            serve_pid=$(cat "$serve_pidfile" 2>/dev/null || true)
+            if [[ -n "$serve_pid" ]]; then
+              if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
+            elif [[ ! -d /proc/$pid ]] && ! kill -0 "$pid" 2>/dev/null; then
+              break
+            fi
             sleep 0.05
           done
           [[ "$serve_ready" == "true" ]]
@@ -405,15 +436,17 @@ jobs:
         if: inputs.sweep == 'publish-metal'
         run: |
           mkdir "$RUNNER_TEMP/guest-release"
-          cp "$GEMMA_GUEST/aiah-metal.elf" LICENSE "$RUNNER_TEMP/guest-release/"
+          cp "$GEMMA_GUEST/aiah-metal.elf" "$GEMMA_GUEST/mtp.bin" LICENSE patches/smolmaxxing/LICENSE-qwen "$RUNNER_TEMP/guest-release/"
           cp "$TOK_DIR/aiah-metal-tokenizer" "$TOK_DIR/LICENSE-llama" "$TOK_DIR/LICENSE-smolmaxxing" "$RUNNER_TEMP/guest-release/"
           sed -n '4p' scripts/smolmaxxing/model.pin > "$RUNNER_TEMP/guest-release/model.sha256"
+          sha256sum scripts/smolmaxxing/mtp.pin | awk '{print $1}' > "$RUNNER_TEMP/guest-release/mtp.pin.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.sweep == 'publish-metal'
         with:
           name: tested-guest
           path: ${{ runner.temp }}/guest-release/
           retention-days: 1
+          compression-level: 0
 
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''
