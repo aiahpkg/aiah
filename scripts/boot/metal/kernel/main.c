@@ -1025,7 +1025,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned total_remain = prompt_count - pos;
           int fuse_plain = !need_cp1;
           int fuse_mid_cp =
-              need_cp1 && next_checkpoint == save_checkpoint &&
+              need_cp1 && pos == reuse_checkpoint &&
+              next_checkpoint == save_checkpoint &&
               save_checkpoint > pos && save_checkpoint < prompt_count &&
               (!save_ram_slot || save_checkpoint <= QWEN_RAM_CACHE_MAX_TOKENS);
           if ((fuse_plain || fuse_mid_cp) && total_remain >= 2u &&
