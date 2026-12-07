@@ -30,6 +30,11 @@ esac
 if [[ $mode == all || $mode == compile ]]; then
   gcc -O2 -Wall -Wextra -pthread "$root/scripts/boot/metal/aiah-kvm.c" -o "$out"
   chmod 0755 "$out"
+  if [[ -f "$root/scripts/boot/metal/build/mtp-pack.c" ]]; then
+    mtp_out="$(dirname "$out")/aiah-mtp-pack"
+    gcc -O3 -Wall -Wextra -Werror -pthread "$root/scripts/boot/metal/build/mtp-pack.c" -o "$mtp_out" -lm
+    chmod 0755 "$mtp_out"
+  fi
 fi
 
 if [[ $mode == all || $mode == udev ]]; then

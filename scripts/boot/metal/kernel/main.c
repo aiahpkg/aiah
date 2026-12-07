@@ -9,6 +9,7 @@
 #include "qwen35.c"
 #if AIAH_ENABLE_BATCH_PREFILL
 #include "qwen35_draft.c"
+#include "qwen35_mtp.c"
 #endif
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
 #include "gemma4.c"
@@ -461,6 +462,69 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   }
   return k;
 }
+
+static inline int neural_draft_enabled(void) {
+  return mtp_enabled || draft_enabled;
+}
+
+static inline void neural_dyn_reset(void) {
+  if (mtp_enabled)
+    mtp_dyn_reset();
+  else if (draft_enabled)
+    draft_dyn_reset();
+}
+
+static inline void neural_dyn_add_token(uint32_t tok) {
+  if (mtp_enabled)
+    mtp_dyn_add_token(tok);
+  else if (draft_enabled)
+    draft_dyn_add_token(tok);
+}
+
+static inline void neural_reset_state(void) {
+  if (mtp_enabled)
+    mtp_reset_state();
+  else if (draft_enabled)
+    draft_reset_state();
+}
+
+static inline void neural_disk_restore(unsigned cp) {
+  if (mtp_enabled)
+    mtp_set_kv_window_start(cp);
+  else if (draft_enabled)
+    draft_reset_state();
+}
+
+static inline void neural_invalidate_slot(unsigned slot) {
+  if (mtp_enabled)
+    mtp_invalidate_slot(slot);
+  else if (draft_enabled)
+    draft_invalidate_slot(slot);
+}
+
+static inline void neural_checkpoint_slot(int restore, unsigned slot,
+                                          unsigned tokens,
+                                          const uint32_t *hist) {
+  if (mtp_enabled)
+    mtp_checkpoint_slot(restore, slot, tokens, hist);
+  else if (draft_enabled)
+    draft_checkpoint_slot(restore, slot, tokens, hist);
+}
+
+static inline unsigned neural_generate(const uint32_t *hist, unsigned pos,
+                                       unsigned cur_token, unsigned k_want,
+                                       int ignore_eos, unsigned *draft_out) {
+  if (mtp_enabled)
+    return mtp_generate(hist, pos, cur_token, k_want, ignore_eos, draft_out);
+  return draft_generate(hist, pos, cur_token, k_want, ignore_eos, draft_out);
+}
+
+static inline void neural_sync_after_verify(unsigned accepted_k) {
+  if (mtp_enabled)
+    mtp_sync_after_verify(accepted_k);
+  else if (draft_enabled)
+    draft_sync_after_verify(accepted_k);
+}
 #endif
 
 static unsigned decimal(const char **str) {
@@ -642,9 +706,21 @@ void aiah_main(unsigned magic, const unsigned *info) {
       cache_clean = 1;
       model_fault_weights();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
-      if (draft_model_bytes > 0ull) {
-        if (draft_index((const uint8_t *)(uintptr_t)DRAFT_MODEL_BASE,
-                        draft_model_bytes)) {
+      if (draft_model_bytes >= 4ull) {
+        const uint8_t *draft_base = (const uint8_t *)(uintptr_t)DRAFT_MODEL_BASE;
+        uint32_t dmagic;
+        __builtin_memcpy(&dmagic, draft_base, sizeof(dmagic));
+        if (dmagic == AIAH_MTP_MAGIC) {
+          if (mtp_index(draft_base, draft_model_bytes)) {
+            if (mtp_init_cache((uintptr_t)DRAFT_CACHE_BASE,
+                               (size_t)DRAFT_CACHE_BYTES, active_context)) {
+              mtp_fault_weights();
+              qwen_capture_h_f16 = mtp_target_h_f16;
+              qwen_capture_h_max = active_context;
+              print("Draft model ready (Qwen3.5-4B-MTP)\n");
+            }
+          }
+        } else if (draft_index(draft_base, draft_model_bytes)) {
           if (draft_init_cache((uintptr_t)DRAFT_CACHE_BASE,
                                (size_t)DRAFT_CACHE_BYTES, active_context)) {
             draft_fault_weights();
@@ -779,14 +855,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
       pending_draft_save_cp1 = 0u;
       pending_draft_save_slot2 = 0u;
       pending_draft_save_cp2 = 0u;
-      if (draft_enabled) {
-        draft_dyn_reset();
+      if (neural_draft_enabled()) {
+        neural_dyn_reset();
         if (end_think_token > 0u)
-          draft_dyn_add_token(end_think_token);
+          neural_dyn_add_token(end_think_token);
         for (unsigned hi = 0u; hi < draft_hint_count; hi++)
-          draft_dyn_add_token(draft_hint_toks[hi]);
+          neural_dyn_add_token(draft_hint_toks[hi]);
         if (reuse_checkpoint == 0u)
-          draft_reset_state();
+          neural_reset_state();
       }
 #endif
       next_checkpoint = reuse_checkpoint + checkpoint_stride;
@@ -808,9 +884,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (reuse_slot > 0u) {
         model_checkpoint_slot(1, reuse_slot, reuse_checkpoint);
 #if AIAH_ENABLE_BATCH_PREFILL
-        if (draft_enabled)
-          draft_checkpoint_slot(1, reuse_slot, reuse_checkpoint,
-                                (const uint32_t *)0);
+        if (neural_draft_enabled())
+          neural_checkpoint_slot(1, reuse_slot, reuse_checkpoint,
+                                 (const uint32_t *)0);
 #endif
         if (save_checkpoint > 0u && reuse_checkpoint == save_checkpoint) {
           __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
@@ -824,8 +900,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
           fail();
         model_checkpoint(1);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
-        if (draft_enabled)
-          draft_reset_state();
+        if (neural_draft_enabled())
+          neural_disk_restore(reuse_checkpoint);
 #endif
       }
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
@@ -846,7 +922,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
         unsigned rtok = decimal(&s);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
         token_hist_push(&hist_len, rtok);
-        draft_dyn_add_token(rtok);
+        neural_dyn_add_token(rtok);
 #else
         (void)rtok;
 #endif
@@ -856,11 +932,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
         pos++;
       }
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
-      if (draft_enabled && save_checkpoint > 0u &&
+      if (neural_draft_enabled() && save_checkpoint > 0u &&
           reuse_checkpoint == save_checkpoint && save_ram_slot > 0u &&
           save_ram_slot != reuse_slot) {
-        // A5: Defer 0.8B draft checkpoint save until after Token 0 is emitted.
-        draft_invalidate_slot(save_ram_slot);
+        // A5: Defer neural draft checkpoint save until after Token 0 is emitted.
+        neural_invalidate_slot(save_ram_slot);
         pending_draft_save_slot1 = save_ram_slot;
         pending_draft_save_cp1 = save_checkpoint;
       }
@@ -893,7 +969,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               }
               batch_tokens[bi] = tok;
               token_hist_push(&hist_len, tok);
-              draft_dyn_add_token(tok);
+              neural_dyn_add_token(tok);
             }
             persist_hist_push(0xffffffffu);
             model_logits_dst =
@@ -938,7 +1014,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           batch_tokens[bi] = tok;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
           token_hist_push(&hist_len, tok);
-          draft_dyn_add_token(tok);
+          neural_dyn_add_token(tok);
 #endif
         }
         if (remain == 1u) {
@@ -958,9 +1034,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
           model_checkpoint_slot(0, save_ram_slot_2, pos);
 #if AIAH_ENABLE_BATCH_PREFILL
-          if (draft_enabled) {
-            // A5: Defer 0.8B draft checkpoint save until after Token 0.
-            draft_invalidate_slot(save_ram_slot_2);
+          if (neural_draft_enabled()) {
+            // A5: Defer neural draft checkpoint save until after Token 0.
+            neural_invalidate_slot(save_ram_slot_2);
             pending_draft_save_slot2 = save_ram_slot_2;
             pending_draft_save_cp2 = pos;
           }
@@ -976,9 +1052,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
           if (pos == save_checkpoint && save_ram_slot > 0u) {
             model_checkpoint_slot(0, save_ram_slot, pos);
 #if AIAH_ENABLE_BATCH_PREFILL
-            if (draft_enabled) {
-              // A5: Defer 0.8B draft checkpoint save until after Token 0.
-              draft_invalidate_slot(save_ram_slot);
+            if (neural_draft_enabled()) {
+              // A5: Defer neural draft checkpoint save until after Token 0.
+              neural_invalidate_slot(save_ram_slot);
               pending_draft_save_slot1 = save_ram_slot;
               pending_draft_save_cp1 = pos;
             }
@@ -1012,7 +1088,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
         token_hist_push(&hist_len, final_token);
-        draft_dyn_add_token(final_token);
+        neural_dyn_add_token(final_token);
         persist_hist_push(0xffffffffu);
 #endif
         model_logits_dst =
@@ -1040,7 +1116,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
         print_token_line(cur_token);
         unsigned emitted = 1u;
         token_hist_push(&hist_len, cur_token);
-        draft_dyn_add_token(cur_token);
+        neural_dyn_add_token(cur_token);
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0;
         int last_grammar_miss = 0;
@@ -1101,15 +1177,15 @@ void aiah_main(unsigned magic, const unsigned *info) {
               __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
                                __ATOMIC_RELEASE);
             }
-            // Priority 2: N-gram match (0 ms). When companion draft is active,
-            // only accept strong 3..5-gram matches (draft_k >= 2) and delegate
-            // weak/miss turns to the companion 0.8B draft model.
+            // Priority 2: N-gram match (0 ms). When neural draft (MTP or 0.8B)
+            // is active, only accept strong 3..5-gram matches (draft_k >= 2)
+            // and delegate weak/miss turns to the neural draft head.
             if (draft_k == 0u && max_k >= 1u) {
               unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
               draft_k = lookup_ngram_draft(token_hist, hist_len, max_k,
                                            max_k_cap, cap_weak, draft,
                                            &match_len, &from_persist);
-              if (draft_enabled) {
+              if (neural_draft_enabled()) {
                 if (match_len < 3u || draft_k < 2u) {
                   draft_k = 0u;
                   match_len = 0u;
@@ -1119,17 +1195,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 draft_k = 0u;
               }
             }
-            // Priority 3: Companion Qwen3.5-0.8B neural draft (confidence-gated
-            // dynamic K up to 10; flush deferred A5 draft checkpoints first).
-            if (draft_enabled && draft_k == 0u) {
+            // Priority 3: Neural draft (native 4B MTP head or companion 0.8B,
+            // confidence-gated dynamic K up to 10; flush deferred A5 slots).
+            if (neural_draft_enabled() && draft_k == 0u) {
               if (pending_draft_save_slot2) {
-                draft_checkpoint_slot(0, pending_draft_save_slot2,
-                                      pending_draft_save_cp2, token_hist);
+                neural_checkpoint_slot(0, pending_draft_save_slot2,
+                                       pending_draft_save_cp2, token_hist);
                 pending_draft_save_slot2 = 0u;
               }
               if (pending_draft_save_slot1) {
-                draft_checkpoint_slot(0, pending_draft_save_slot1,
-                                      pending_draft_save_cp1, token_hist);
+                neural_checkpoint_slot(0, pending_draft_save_slot1,
+                                       pending_draft_save_cp1, token_hist);
                 pending_draft_save_slot1 = 0u;
               }
               unsigned k_cap = draft_adaptive_k < 10u ? 10u : draft_adaptive_k;
@@ -1137,8 +1213,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                               end_think_token, reasoning_budget,
                                               reasoning_tokens);
               if (k_want >= 1u) {
-                draft_k = draft_generate(token_hist, pos, cur_token, k_want,
-                                         (int)ignore_eos, draft);
+                draft_k = neural_generate(token_hist, pos, cur_token, k_want,
+                                          (int)ignore_eos, draft);
                 if (draft_k >= 1u)
                   from_neural_draft = 1;
               }
@@ -1220,7 +1296,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               print_token_line(cur_token);
               emitted++;
               token_hist_push(&hist_len, cur_token);
-              draft_dyn_add_token(cur_token);
+              neural_dyn_add_token(cur_token);
               persist_hist_push(cur_token);
               if (model_end_of_generation(cur_token) || emitted >= count) {
                 hit_stop = 1;
@@ -1238,7 +1314,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 model_spec_rollback(k);
               }
               if (from_neural_draft && !stopped)
-                draft_sync_after_verify(k);
+                neural_sync_after_verify(k);
             }
           } else {
             if (spec_cooldown > 0u)
@@ -1260,7 +1336,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             print_token_line(cur_token);
             emitted++;
             token_hist_push(&hist_len, cur_token);
-            draft_dyn_add_token(cur_token);
+            neural_dyn_add_token(cur_token);
             persist_hist_push(cur_token);
           }
         }

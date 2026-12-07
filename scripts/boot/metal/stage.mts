@@ -1,17 +1,20 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
+import { constants } from 'node:fs'
 import {
   access,
   mkdir,
+  mkdtemp,
   open,
   readFile,
   realpath,
+  rename,
   rm,
-  stat,
   writeFile,
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
@@ -26,6 +29,68 @@ export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
 export const vocab = 248_320
 export const modelBase = 4 * 1024 * 1024 * 1024
+export const mtpMagic = 0x3150544d // "MTP1"
+export const mtpVersion = 1
+export const mtpHeaderBytes = 4096
+export const mtpExpectedBytes = 98_975_744
+
+export interface MtpShardSpec {
+  filename: string
+  start: number
+  end: number
+  bytes: number
+  sha256: string
+}
+
+export interface MtpPinSpec {
+  repo: string
+  commit: string
+  shards: readonly [MtpShardSpec, MtpShardSpec]
+}
+
+export function parseMtpPin(raw: string): MtpPinSpec {
+  const lines = raw
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+  if (lines.length !== 4) {
+    throw new Error('Invalid mtp.pin: expected repo, commit, and 2 shard lines')
+  }
+  const repo = lines[0]!
+  const commit = lines[1]!
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[0-9a-f]{40}$/.test(commit)) {
+    throw new Error('Invalid mtp.pin repo or commit')
+  }
+  const parseShard = (line: string): MtpShardSpec => {
+    const parts = line.split(/\s+/)
+    if (parts.length !== 5) {
+      throw new Error(`Invalid mtp.pin shard entry: ${line}`)
+    }
+    const [filename, startStr, endStr, bytesStr, sha256] = parts
+    const start = Number(startStr)
+    const end = Number(endStr)
+    const bytes = Number(bytesStr)
+    if (
+      !filename ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      !Number.isSafeInteger(bytes) ||
+      start < 0 ||
+      end < start ||
+      end - start + 1 !== bytes ||
+      !/^[0-9a-f]{64}$/.test(sha256!)
+    ) {
+      throw new Error(`Invalid mtp.pin shard bounds or digest: ${line}`)
+    }
+    return { filename, start, end, bytes, sha256: sha256! }
+  }
+  return {
+    repo,
+    commit,
+    shards: [parseShard(lines[2]!), parseShard(lines[3]!)],
+  }
+}
+
 const pin = (
   await readFile(
     new URL('../../smolmaxxing/model.pin', import.meta.url),
@@ -33,15 +98,18 @@ const pin = (
   )
 ).split('\n')
 export const modelBytes = Number(pin[4])
-const draftPinUrl = new URL('../../smolmaxxing/draft.pin', import.meta.url)
-let draftPin: string[] | undefined
+
+const mtpPinUrl = new URL('../../smolmaxxing/mtp.pin', import.meta.url)
+let mtpPin: MtpPinSpec | undefined
 try {
-  draftPin = (await readFile(draftPinUrl, 'utf8')).split('\n')
+  mtpPin = parseMtpPin(await readFile(mtpPinUrl, 'utf8'))
 } catch {
-  draftPin = undefined
+  mtpPin = undefined
 }
-export const draftBytes = draftPin ? Number(draftPin[4]) : 0
-export const draftDigest = draftPin ? draftPin[3] : ''
+export const mtpBytes = mtpPin ? mtpExpectedBytes : 0
+export const draftBytes = mtpBytes
+export const draftDigest = ''
+
 // A PC NUMA memory range ends on an 8 MiB boundary. Only its tail needs a copy.
 const alignment = 8 * 1024 ** 2
 export const mappedBytes = Math.floor(modelBytes / alignment) * alignment
@@ -51,6 +119,7 @@ export function identity(stat: BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(',')
 }
 export const modelDigest = pin[3]
+
 async function waitForReadyFile(path: string, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -60,6 +129,321 @@ async function waitForReadyFile(path: string, timeoutMs = 60_000) {
     } catch {
       await new Promise(resolve => setTimeout(resolve, 25))
     }
+  }
+}
+
+export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
+  try {
+    const fh = await open(mtpPath, 'r')
+    try {
+      const st = await fh.stat({ bigint: true })
+      if (!st.isFile() || st.size !== BigInt(mtpExpectedBytes)) {
+        return false
+      }
+      const hdr = Buffer.allocUnsafe(48)
+      const { bytesRead } = await fh.read(hdr, 0, hdr.length, 0)
+      if (bytesRead !== hdr.length) {
+        return false
+      }
+      const magic = hdr.readUInt32LE(0)
+      const version = hdr.readUInt32LE(4)
+      const totalBytes = hdr.readBigUInt64LE(40)
+      return magic === mtpMagic && version === mtpVersion && totalBytes === st.size
+    } finally {
+      await fh.close()
+    }
+  } catch {
+    return false
+  }
+}
+
+const MTP_CHUNK_BYTES = 32 * 1024 * 1024
+const MTP_FETCH_CONCURRENCY = 8
+const MTP_MAX_ATTEMPTS = 3
+const RETRYABLE_HTTP = new Set([408, 425, 429])
+
+async function resolveShardUrl(url: string): Promise<string> {
+  try {
+    const res = await fetch(url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (res.ok && res.url && /^https?:\/\//.test(res.url)) {
+      return res.url
+    }
+  } catch {
+    // Fall back to original URL on HEAD errors.
+  }
+  return url
+}
+
+async function fetchMtpChunk(
+  originUrl: string,
+  directUrl: string,
+  absStart: number,
+  absEnd: number,
+): Promise<Buffer> {
+  const expectedLen = absEnd - absStart + 1
+  const expectedPrefix = `bytes ${absStart}-${absEnd}/`
+  let activeUrl = directUrl
+  let lastError: unknown
+  for (let attempt = 0; attempt < MTP_MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch(activeUrl, {
+        headers: {
+          Range: `bytes=${absStart}-${absEnd}`,
+          Connection: 'keep-alive',
+        },
+        signal: AbortSignal.timeout(30_000),
+      })
+      if (
+        (res.status === 400 || res.status === 403) &&
+        activeUrl !== originUrl
+      ) {
+        await res.body?.cancel()
+        // Signed redirect URL may be method-scoped or expired; retry via origin.
+        activeUrl = originUrl
+        continue
+      }
+      if (res.status !== 206) {
+        await res.body?.cancel()
+        const retryable =
+          RETRYABLE_HTTP.has(res.status) ||
+          (res.status >= 500 && res.status < 600)
+        const err = new Error(`MTP range fetch HTTP ${res.status}`)
+        if (!retryable) {
+          throw err
+        }
+        lastError = err
+      } else {
+        const contentRange = res.headers.get('content-range') ?? ''
+        if (!contentRange.startsWith(expectedPrefix)) {
+          await res.body?.cancel()
+          throw new Error(
+            `Unexpected MTP Content-Range: ${contentRange} (expected ${expectedPrefix}*)`,
+          )
+        }
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length !== expectedLen) {
+          lastError = new Error(
+            `Short MTP range read: got ${buf.length}, expected ${expectedLen}`,
+          )
+        } else {
+          return buf
+        }
+      }
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error.message.startsWith('MTP range fetch HTTP ') ||
+          error.message.startsWith('Unexpected MTP Content-Range:'))
+      ) {
+        throw error
+      }
+      lastError = error
+    }
+    if (attempt + 1 < MTP_MAX_ATTEMPTS) {
+      await new Promise(r => setTimeout(r, 500 * 2 ** attempt))
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('MTP range fetch failed')
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash('sha256')
+  const fh = await open(filePath, 'r')
+  try {
+    for await (const chunk of fh.createReadStream({
+      autoClose: false,
+      highWaterMark: 4 * 1024 * 1024,
+    })) {
+      hash.update(chunk as Buffer)
+    }
+  } finally {
+    await fh.close()
+  }
+  return hash.digest('hex')
+}
+
+async function isExecutable(filePath: string): Promise<boolean> {
+  try {
+    await access(filePath, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function resolveMtpPackBin(): Promise<{
+  bin: string
+  cleanupDir?: string
+}> {
+  const readyFile = process.env.AIAH_METAL_MTP_PACK_READY_FILE
+  if (readyFile) {
+    await waitForReadyFile(readyFile)
+  }
+  const explicit = process.env.AIAH_METAL_MTP_PACK_BIN
+  if (explicit && (await isExecutable(explicit))) {
+    return { bin: explicit }
+  }
+  const kvmBin = process.env.AIAH_METAL_KVM_BIN
+  if (kvmBin) {
+    const sibling = join(dirname(kvmBin), 'aiah-mtp-pack')
+    if (await isExecutable(sibling)) {
+      return { bin: sibling }
+    }
+  }
+  // Compile on the fly into os.tmpdir() (outside noexec tmpfs) as a fallback.
+  const srcPath = fileURLToPath(new URL('./build/mtp-pack.c', import.meta.url))
+  const buildDir = await mkdtemp(join(tmpdir(), 'aiah-mtp-pack-'))
+  const binPath = join(buildDir, 'aiah-mtp-pack')
+  try {
+    let compiler = 'cc'
+    try {
+      await execute('gcc', ['--version'])
+      compiler = 'gcc'
+    } catch {
+      compiler = 'cc'
+    }
+    await execute(compiler, [
+      '-O3',
+      '-Wall',
+      '-Wextra',
+      '-Werror',
+      '-pthread',
+      srcPath,
+      '-o',
+      binPath,
+      '-lm',
+    ])
+    return { bin: binPath, cleanupDir: buildDir }
+  } catch (error) {
+    await rm(buildDir, { recursive: true, force: true })
+    throw error
+  }
+}
+
+export async function stageMtp(
+  dir: string,
+  spec: MtpPinSpec = mtpPin!,
+): Promise<void> {
+  const mtpPath = join(dir, 'mtp.bin')
+  if (await hasValidMtpBin(mtpPath)) {
+    return
+  }
+  const startedMs = Date.now()
+  const shardPaths = [
+    join(dir, '.mtp-shard-1.bin'),
+    join(dir, '.mtp-shard-2.bin'),
+  ] as const
+  const mtpTmpPath = join(dir, '.mtp.bin.tmp')
+  const originUrls = spec.shards.map(
+    s =>
+      `https://huggingface.co/${spec.repo}/resolve/${spec.commit}/${s.filename}`,
+  )
+  const directUrls = await Promise.all(originUrls.map(resolveShardUrl))
+
+  interface ChunkJob {
+    shardIdx: 0 | 1
+    absStart: number
+    absEnd: number
+    localOffset: number
+  }
+  const jobs: ChunkJob[] = []
+  for (let si = 0; si < 2; si++) {
+    const shard = spec.shards[si as 0 | 1]
+    for (let off = 0; off < shard.bytes; off += MTP_CHUNK_BYTES) {
+      const len = Math.min(MTP_CHUNK_BYTES, shard.bytes - off)
+      jobs.push({
+        shardIdx: si as 0 | 1,
+        absStart: shard.start + off,
+        absEnd: shard.start + off + len - 1,
+        localOffset: off,
+      })
+    }
+  }
+
+  let cleanupDir: string | undefined
+  try {
+    const fhs = await Promise.all([
+      open(shardPaths[0], 'w+', 0o600),
+      open(shardPaths[1], 'w+', 0o600),
+    ])
+    try {
+      await Promise.all([
+        fhs[0].truncate(spec.shards[0].bytes),
+        fhs[1].truncate(spec.shards[1].bytes),
+      ])
+      let nextJob = 0
+      const workerCount = Math.min(MTP_FETCH_CONCURRENCY, jobs.length)
+      const workers = Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          const idx = nextJob++
+          if (idx >= jobs.length) {
+            return
+          }
+          const job = jobs[idx]!
+          const buf = await fetchMtpChunk(
+            originUrls[job.shardIdx]!,
+            directUrls[job.shardIdx]!,
+            job.absStart,
+            job.absEnd,
+          )
+          let written = 0
+          while (written < buf.length) {
+            const { bytesWritten } = await fhs[job.shardIdx].write(
+              buf,
+              written,
+              buf.length - written,
+              job.localOffset + written,
+            )
+            if (bytesWritten <= 0) {
+              throw new Error('Short write staging MTP shard slice')
+            }
+            written += bytesWritten
+          }
+        }
+      })
+      await Promise.all(workers)
+    } finally {
+      await Promise.all(fhs.map(fh => fh.close()))
+    }
+
+    const downloadMs = Date.now() - startedMs
+    const digests = await Promise.all([
+      sha256File(shardPaths[0]),
+      sha256File(shardPaths[1]),
+    ])
+    for (let si = 0; si < 2; si++) {
+      if (digests[si] !== spec.shards[si as 0 | 1].sha256) {
+        throw new Error(
+          `MTP shard ${si + 1} SHA-256 mismatch: got ${digests[si]}, expected ${spec.shards[si as 0 | 1].sha256}`,
+        )
+      }
+    }
+
+    const packStartMs = Date.now()
+    const resolved = await resolveMtpPackBin()
+    cleanupDir = resolved.cleanupDir
+    await execute(resolved.bin, [shardPaths[0], shardPaths[1], mtpTmpPath])
+    await rename(mtpTmpPath, mtpPath)
+    if (!(await hasValidMtpBin(mtpPath))) {
+      throw new Error('Packed mtp.bin failed header/size verification')
+    }
+    const packMs = Date.now() - packStartMs
+    console.log(
+      `MTP draft staged: bytes=${mtpExpectedBytes} chunks=${jobs.length} download_ms=${downloadMs} pack_ms=${packMs}`,
+    )
+  } finally {
+    await Promise.all([
+      rm(shardPaths[0], { force: true }),
+      rm(shardPaths[1], { force: true }),
+      rm(mtpTmpPath, { force: true }),
+      ...(cleanupDir ? [rm(cleanupDir, { recursive: true, force: true })] : []),
+    ])
   }
 }
 
@@ -94,45 +478,16 @@ export async function stageGuest(
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     const needPrimary = !input
-    let needDraft = false
-    const draftPath = join(dir, 'draft.gguf')
-    if (
-      draftPin &&
-      draftBytes > 0 &&
-      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
-    ) {
-      let hasDraft = false
-      try {
-        const draftStat = await stat(draftPath, { bigint: true })
-        hasDraft = draftStat.isFile() && draftStat.size === BigInt(draftBytes)
-      } catch {
-        hasDraft = false
-      }
-      needDraft = !hasDraft
-    }
+    const needMtp =
+      Boolean(mtpPin) &&
+      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true' &&
+      !(await hasValidMtpBin(join(dir, 'mtp.bin')))
     const downloadEnv = {
       ...process.env,
       AIAH_DOWNLOAD_WORKERS: process.env.AIAH_DOWNLOAD_WORKERS || '16',
     }
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
-    if (needPrimary && needDraft) {
-      // Single keep-alive 16-worker pool downloading primary + draft concurrently.
-      tasks.push(
-        execute(
-          'python3',
-          [
-            downloadScript,
-            modelPath,
-            '--group-ranges',
-            '1',
-            '--also',
-            `${draftPath}:${fileURLToPath(draftPinUrl)}`,
-            ...(range0Ready ? ['--range0-ready', range0Ready] : []),
-          ],
-          { env: downloadEnv },
-        ),
-      )
-    } else if (needPrimary) {
+    if (needPrimary) {
       tasks.push(
         execute(
           'python3',
@@ -146,21 +501,9 @@ export async function stageGuest(
           { env: downloadEnv },
         ),
       )
-    } else if (needDraft) {
-      tasks.push(
-        execute(
-          'python3',
-          [
-            downloadScript,
-            draftPath,
-            '--pin',
-            fileURLToPath(draftPinUrl),
-            '--group-ranges',
-            '1',
-          ],
-          { env: downloadEnv },
-        ),
-      )
+    }
+    if (needMtp && mtpPin) {
+      tasks.push(stageMtp(dir, mtpPin))
     }
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {

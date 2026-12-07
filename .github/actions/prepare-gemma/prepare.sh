@@ -143,6 +143,7 @@ valid() { [[ -f $cached ]] && echo "$digest  $cached" | sha256sum --check --stat
 metal_dir=''
 metal_kvm=''
 metal_kvm_dir=''
+metal_mtp_pack=''
 metal_bin_dir=''
 metal_prefix_cache=''
 kvm_build_pid=''
@@ -155,6 +156,21 @@ bin_key=''
 kvm_hit_file=''
 bin_hit_file=''
 guest_cache_ready=''
+kvm_ready_file=''
+if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]]; then
+  # Start prefix cache restore FIRST so it begins downloading at t=0 before smaller caches.
+  metal_prefix_cache="${AIAH_METAL_PREFIX_CACHE_DIR:-$RUNNER_TEMP/aiah-metal-prefix-cache}"
+  prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$AIAH_ROOT/scripts/boot/metal/serve.py" | head -n 1)
+  abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
+  prefix_restore_key="metal-prefix-v3-${abi_sha}-${digest}-${context}-"
+  prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
+  {
+    echo "metal_prefix_cache=$metal_prefix_cache"
+    echo "metal_prefix_key=$prefix_key"
+  } >> "$GITHUB_STATE"
+  ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" || true) &
+  prefix_restore_pid=$!
+fi
 if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
   (
     cd "$AIAH_ROOT"
@@ -183,13 +199,16 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
   metal_kvm="$metal_kvm_dir/aiah-kvm"
+  metal_mtp_pack="$metal_kvm_dir/aiah-mtp-pack"
+  export AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack"
   tok_sha=$(awk '{print $4}' "$AIAH_ROOT/scripts/boot/metal/guest.pin")
   bin_key="aiah-metal-tok-v1-${tok_sha}"
-  kvm_key="aiah-kvm-v1-$(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" | sha256sum | awk '{print $1}')"
+  kvm_key="aiah-kvm-v1-$(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/build/mtp-pack.c" | sha256sum | awk '{print $1}')"
   bin_hit_file="$RUNNER_TEMP/aiah-metal-bin.hit"
   kvm_hit_file="$RUNNER_TEMP/aiah-kvm.hit"
   guest_cache_ready="$RUNNER_TEMP/aiah-metal-bin.ready"
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready"
+  kvm_ready_file="$RUNNER_TEMP/aiah-kvm.ready"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file"
   (
     bin_out=$(mktemp)
     GITHUB_OUTPUT="$bin_out" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
@@ -206,7 +225,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
     rm -f "$kvm_out"
     mkdir -p "$metal_kvm_dir"
-    if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm" ]]; then
+    if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm" && -x "$metal_mtp_pack" ]]; then
       echo true > "$kvm_hit_file"
     else
       echo false > "$kvm_hit_file"
@@ -216,25 +235,15 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
         sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86
       fi
     fi
+    : > "$kvm_ready_file"
   ) &
   kvm_build_pid=$!
   bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --udev-only &
   udev_pid=$!
-  metal_prefix_cache="${AIAH_METAL_PREFIX_CACHE_DIR:-$RUNNER_TEMP/aiah-metal-prefix-cache}"
-  prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$AIAH_ROOT/scripts/boot/metal/serve.py" | head -n 1)
-  abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-  prefix_restore_key="metal-prefix-v3-${abi_sha}-${digest}-${context}-"
-  prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
-  {
-    echo "metal_prefix_cache=$metal_prefix_cache"
-    echo "metal_prefix_key=$prefix_key"
-  } >> "$GITHUB_STATE"
-  ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" || true) &
-  prefix_restore_pid=$!
 fi
 if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
   # Fetch starts model download immediately while provisioning awaits binary cache restore.
-  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
+  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
   cached="$metal_dir/model.gguf"
 elif ! valid; then
   restored=false
@@ -268,13 +277,13 @@ if [[ -n $metal_dir ]]; then
   if [[ -n $prefix_restore_pid ]]; then wait "$prefix_restore_pid" || true; fi
   bin_hit=$(cat "$bin_hit_file" 2>/dev/null || echo false)
   kvm_hit=$(cat "$kvm_hit_file" 2>/dev/null || echo false)
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready" "$kvm_ready_file"
   if [[ -d $metal_prefix_cache ]]; then
     pre_sig=$(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
     echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
   fi
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
-    AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+    AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi
   if [[ "${bin_hit:-false}" != "true" ]]; then
     {

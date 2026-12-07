@@ -57,7 +57,7 @@ QWEN_RAM_CACHE_MAX_TOKENS = 1024
 QWEN_RAM_SLOT_KV_STRIDE = QWEN_RAM_CACHE_MAX_TOKENS * QWEN_KV_DIM * 2
 QWEN_RAM_SLOT_KV_BYTES = QWEN_FULL_LAYERS * 2 * QWEN_RAM_SLOT_KV_STRIDE
 QWEN_RAM_SLOT_BYTES = QWEN_RAM_SLOT_KV_BYTES + LOCAL_CHECKPOINT_BYTES
-PERSISTENT_RAM_SLOT_LIMIT = 2
+PERSISTENT_RAM_SLOT_LIMIT = 1
 PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v3"
 PREFIX_CHECKPOINT_TOKENS = 16
 RAM_PREFIX_SLOT_IDS = tuple(range(1, QWEN_RAM_CACHE_SLOTS + 1))
@@ -442,8 +442,14 @@ class MetalAdapter:
         elif draft_model is not None:
             self.draft_model_path = draft_model if os.path.isfile(draft_model) else None
         elif isinstance(guest, (str, os.PathLike)):
-            candidate = os.path.join(guest, "draft.gguf")
-            self.draft_model_path = candidate if os.path.isfile(candidate) else None
+            mtp_candidate = os.path.join(guest, "mtp.bin")
+            draft_candidate = os.path.join(guest, "draft.gguf")
+            if os.path.isfile(mtp_candidate):
+                self.draft_model_path = mtp_candidate
+            elif os.path.isfile(draft_candidate):
+                self.draft_model_path = draft_candidate
+            else:
+                self.draft_model_path = None
         else:
             self.draft_model_path = None
         self.tokenizer = tokenizer
@@ -461,6 +467,7 @@ class MetalAdapter:
         self.last_prefix_mismatch_at = None
         self._persist_next_commit = True
         self.persistent_checkpoint = 0
+        self.persistent_slot0_tokens = None
         self.persistent_last_tokens = None
         self._pending_full_tokens = None
         self._last_full_tokens = None
@@ -939,6 +946,7 @@ class MetalAdapter:
 
     def _load_persistent_prefix_cache(self):
         self.persistent_checkpoint = 0
+        self.persistent_slot0_tokens = None
         self.persistent_last_tokens = None
         self._allow_persistent_promotion = False
         self._deferred_prefix_bin = None
@@ -1021,15 +1029,36 @@ class MetalAdapter:
                 "tokens": list(tokens),
             })
             self.persistent_checkpoint = checkpoint
+            self.persistent_slot0_tokens = list(tokens)
             self.persistent_last_tokens = persistent_last_tokens
             self._allow_persistent_promotion = persistent_last_tokens is not None
         except (OSError, ValueError, TypeError, EOFError):
             self.prefix_machine.invalidate()
             self.persistent_checkpoint = 0
+            self.persistent_slot0_tokens = None
             self.persistent_last_tokens = None
             self._allow_persistent_promotion = False
             self._deferred_prefix_bin = None
         self._load_persistent_ram_slots()
+
+    def _is_prefix_of_persisted_slot0(self, tokens):
+        if not isinstance(tokens, list) or not tokens:
+            return False
+        persisted_slot0 = getattr(self, "persistent_slot0_tokens", None)
+        if persisted_slot0 is None:
+            slot0 = self.prefix_machine.cache
+            if (
+                slot0 is not None
+                and self.persistent_checkpoint > 0
+                and slot0.get("checkpoint") == self.persistent_checkpoint
+                and isinstance(slot0.get("tokens"), list)
+            ):
+                persisted_slot0 = slot0["tokens"]
+        return (
+            persisted_slot0 is not None
+            and len(persisted_slot0) >= len(tokens)
+            and persisted_slot0[:len(tokens)] == tokens
+        )
 
     def _load_persistent_ram_slots(self):
         self._deferred_ram_slot_bins = []
@@ -1063,10 +1092,13 @@ class MetalAdapter:
                 return
             seen_slots = set()
             loaded = 0
+            pruned_stale = False
             for item in raw_slots:
                 if loaded >= PERSISTENT_RAM_SLOT_LIMIT:
+                    pruned_stale = True
                     break
                 if not isinstance(item, dict):
+                    pruned_stale = True
                     continue
                 slot_id = item.get("slot")
                 checkpoint = item.get("checkpoint")
@@ -1080,9 +1112,14 @@ class MetalAdapter:
                     or len(tokens) != checkpoint
                     or any(type(t) is not int or not 0 <= t < VOCAB for t in tokens)
                 ):
+                    pruned_stale = True
+                    continue
+                if self._is_prefix_of_persisted_slot0(tokens):
+                    pruned_stale = True
                     continue
                 slices = self._ram_slot_cache_slices(slot_id, checkpoint)
                 if slices is None:
+                    pruned_stale = True
                     continue
                 expected_bin_bytes = sum(size for size, _ in slices)
                 bin_path = self.prefix_cache_dir / f"prefix-slot-{slot_id}.bin"
@@ -1090,6 +1127,7 @@ class MetalAdapter:
                     with open(bin_path, "rb") as bin_file:
                         bin_stat = os.fstat(bin_file.fileno())
                         if not stat.S_ISREG(bin_stat.st_mode) or bin_stat.st_size != expected_bin_bytes:
+                            pruned_stale = True
                             continue
                         if self._can_use_warm_guest():
                             self._deferred_ram_slot_bins.append((slot_id, str(bin_path), checkpoint))
@@ -1107,6 +1145,7 @@ class MetalAdapter:
                                         remaining -= step
                                         pos += step
                 except (OSError, EOFError):
+                    pruned_stale = True
                     continue
                 seen_slots.add(slot_id)
                 self._ram_prefix_clock += 1
@@ -1123,6 +1162,8 @@ class MetalAdapter:
                     "order": self._persisted_ram_slot_seq,
                 }
                 loaded += 1
+            if pruned_stale:
+                self._prune_persistent_ram_slot_files(seen_slots)
         except (OSError, ValueError, TypeError):
             self._deferred_ram_slot_bins = []
             self._persisted_ram_slots = {}
@@ -1298,11 +1339,28 @@ class MetalAdapter:
             os.replace(tmp_json_path, json_path)
             tmp_json_path = None
 
+            active_slot_files = {
+                f"prefix-slot-{s['slot']}.bin" for s in slots_payload.get("slots", ())
+            }
             for old_slot in evicted_slots:
                 try:
                     os.unlink(prefix_cache_dir / f"prefix-slot-{old_slot}.bin")
                 except FileNotFoundError:
                     pass
+            try:
+                for entry in os.scandir(prefix_cache_dir):
+                    if (
+                        entry.is_file()
+                        and entry.name.startswith("prefix-slot-")
+                        and entry.name.endswith(".bin")
+                        and entry.name not in active_slot_files
+                    ):
+                        try:
+                            os.unlink(entry.path)
+                        except FileNotFoundError:
+                            pass
+            except OSError:
+                pass
             return True
         except (OSError, ValueError, TypeError, EOFError) as error:
             print(f"metal-prefix-slot-save-failed slot={slot_id} error={error}", file=sys.stderr, flush=True)
@@ -1314,6 +1372,73 @@ class MetalAdapter:
                         os.unlink(leftover)
                     except OSError:
                         pass
+
+    def _prune_persistent_ram_slot_files(self, active_slots):
+        if self.prefix_cache_dir is None or self.prefix_model_identity is None:
+            return
+        active_files = {f"prefix-slot-{s_id}.bin" for s_id in active_slots}
+        ordered_slots = sorted(
+            (
+                (s_id, s_meta)
+                for s_id, s_meta in self._persisted_ram_slots.items()
+                if s_id in active_slots
+            ),
+            key=lambda kv: kv[1]["order"],
+        )
+        slots_payload = {
+            "abi": PREFIX_CACHE_ABI,
+            "context": self.context,
+            "model_size": self.prefix_model_identity[2],
+            "slots": [
+                {
+                    "slot": s_id,
+                    "checkpoint": s_meta["checkpoint"],
+                    "tokens": list(s_meta["tokens"]),
+                }
+                for s_id, s_meta in ordered_slots
+            ],
+        }
+        tmp_json_path = None
+        try:
+            json_path = self.prefix_cache_dir / "prefix-cache-slots.json"
+            if ordered_slots:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.prefix_cache_dir,
+                    prefix=".prefix-cache-slots.json.",
+                    delete=False,
+                ) as tmp_json:
+                    tmp_json_path = tmp_json.name
+                    os.fchmod(tmp_json.fileno(), 0o600)
+                    json.dump(slots_payload, tmp_json, separators=(",", ":"))
+                    tmp_json.flush()
+                os.replace(tmp_json_path, json_path)
+                tmp_json_path = None
+            else:
+                try:
+                    os.unlink(json_path)
+                except FileNotFoundError:
+                    pass
+            for entry in os.scandir(self.prefix_cache_dir):
+                if (
+                    entry.is_file()
+                    and entry.name.startswith("prefix-slot-")
+                    and entry.name.endswith(".bin")
+                    and entry.name not in active_files
+                ):
+                    try:
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass
+        except OSError:
+            pass
+        finally:
+            if tmp_json_path is not None:
+                try:
+                    os.unlink(tmp_json_path)
+                except OSError:
+                    pass
 
     def _save_persistent_ram_slot(self, slot_id):
         if (
@@ -1335,14 +1460,9 @@ class MetalAdapter:
             or len(tokens) != checkpoint
         ):
             return False
-        # Skip if Slot 0 already persisted the exact same prefix or another RAM slot already did.
-        slot0 = self.prefix_machine.cache
-        if (
-            slot0 is not None
-            and self.persistent_checkpoint == checkpoint
-            and slot0.get("checkpoint") == checkpoint
-            and slot0.get("tokens") == tokens
-        ):
+        # Never persist a RAM slot whose tokens are a prefix of Slot 0's persisted tokens,
+        # or if another persisted RAM slot already covers the exact same prefix.
+        if self._is_prefix_of_persisted_slot0(tokens):
             return False
         for existing_slot, existing in self._persisted_ram_slots.items():
             if existing.get("checkpoint") == checkpoint and existing.get("tokens") == tokens:
@@ -1467,8 +1587,18 @@ class MetalAdapter:
             if self._save_persistent_prefix_cache(last_tokens=last_tokens):
                 self._allow_persistent_promotion = False
                 self.persistent_checkpoint = cache["checkpoint"]
+                self.persistent_slot0_tokens = list(cache["tokens"])
                 self.persistent_last_tokens = list(last_tokens) if last_tokens is not None else None
                 self._persist_next_commit = False
+                redundant_slots = [
+                    s_id
+                    for s_id, s_meta in self._persisted_ram_slots.items()
+                    if self._is_prefix_of_persisted_slot0(s_meta.get("tokens"))
+                ]
+                if redundant_slots:
+                    for s_id in redundant_slots:
+                        del self._persisted_ram_slots[s_id]
+                    self._prune_persistent_ram_slot_files(set(self._persisted_ram_slots))
         if (
             static_ram_slot > 0
             and static_ram_slot in self._ram_prefix_slots

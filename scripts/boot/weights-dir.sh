@@ -3,8 +3,13 @@
 set -euo pipefail
 size=$(sed -n '5p' scripts/smolmaxxing/model.pin)
 draft_size=0
-if [[ ${3:-direct} == metal && ${AIAH_METAL_DISABLE_DRAFT:-false} != true && -f scripts/smolmaxxing/draft.pin ]]; then
-  draft_size=$(sed -n '5p' scripts/smolmaxxing/draft.pin)
+if [[ ${3:-direct} == metal && ${AIAH_METAL_DISABLE_DRAFT:-false} != true ]]; then
+  if [[ -f scripts/smolmaxxing/mtp.pin ]]; then
+    # Reserve 384 MiB for temporary BF16 MTP shard slices (~230 MiB) + packed mtp.bin (~94 MiB).
+    draft_size=$((384 * 1048576))
+  elif [[ -f scripts/smolmaxxing/draft.pin ]]; then
+    draft_size=$(sed -n '5p' scripts/smolmaxxing/draft.pin)
+  fi
 fi
 total_size=$((size + draft_size))
 base=$1

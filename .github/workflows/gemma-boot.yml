@@ -73,7 +73,7 @@ jobs:
           metal_kvm_dir="$RUNNER_TEMP/metal-kvm"
           tok_sha=$(awk '{print $4}' scripts/boot/metal/guest.pin)
           bin_key="aiah-metal-tok-v1-${tok_sha}"
-          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
+          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
           bin_hit_file="$RUNNER_TEMP/metal-bin.hit"
           kvm_hit_file="$RUNNER_TEMP/metal-kvm.hit"
           guest_cache_ready="$RUNNER_TEMP/metal-bin.ready"
@@ -97,7 +97,7 @@ jobs:
             kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
             rm -f "$kvm_out"
             mkdir -p "$metal_kvm_dir"
-            if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm_dir/aiah-kvm" ]]; then
+            if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm_dir/aiah-kvm" && -x "$metal_kvm_dir/aiah-mtp-pack" ]]; then
               echo true > "$kvm_hit_file"
               bash scripts/boot/metal/setup-kvm.sh --udev-only
             else
@@ -158,7 +158,7 @@ jobs:
           oracle_dir="$RUNNER_TEMP/metal-oracle"
           prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
           tok_dir="$RUNNER_TEMP/tokenizer"
-          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
+          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
           oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
           tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
@@ -170,6 +170,7 @@ jobs:
             echo "WEIGHTS_DIR=$weights"
             echo "GEMMA_GUEST=$guest"
             echo "AIAH_METAL_KVM_BIN=$kvm_dir/aiah-kvm"
+            echo "AIAH_METAL_MTP_PACK_BIN=$kvm_dir/aiah-mtp-pack"
             echo "KVM_DIR=$kvm_dir"
             echo "KVM_KEY=$kvm_key"
             echo "ORACLE_DIR=$oracle_dir"
@@ -181,9 +182,10 @@ jobs:
           } >> "$GITHUB_ENV"
 
           toolchain_ready="$RUNNER_TEMP/toolchain.ready"
+          kvm_ready="$RUNNER_TEMP/kvm.ready"
           kvm_hit_file="$RUNNER_TEMP/kvm.hit"
           oracle_hit_file="$RUNNER_TEMP/oracle.hit"
-          rm -f "$toolchain_ready" "$kvm_hit_file" "$oracle_hit_file"
+          rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$oracle_hit_file"
 
           # 1. Verify preinstalled compiler toolchain (clang + GNU ld/objcopy are preinstalled on ubuntu-24.04).
           (
@@ -205,12 +207,14 @@ jobs:
             kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
             rm -f "$kvm_out"
             mkdir -p "$kvm_dir"
-            if [[ "${kvm_hit:-false}" == "true" && -x "$kvm_dir/aiah-kvm" ]]; then
+            if [[ "${kvm_hit:-false}" == "true" && -x "$kvm_dir/aiah-kvm" && -x "$kvm_dir/aiah-mtp-pack" ]]; then
               echo true > "$kvm_hit_file"
+              : > "$kvm_ready"
               bash scripts/boot/metal/setup-kvm.sh --udev-only
             else
               echo false > "$kvm_hit_file"
               nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
+              : > "$kvm_ready"
             fi
             nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
             nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
@@ -263,7 +267,7 @@ jobs:
           tok_pid=$!
 
           # 6. Start model download immediately while compilation waits for toolchain.ready.
-          AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" node scripts/boot/metal/build/release.mts "$guest" &
+          AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" AIAH_METAL_MTP_PACK_BIN="$kvm_dir/aiah-mtp-pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready" node scripts/boot/metal/build/release.mts "$guest" &
           build_pid=$!
 
           wait "$oracle_pid"

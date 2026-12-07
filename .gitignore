@@ -124,6 +124,7 @@ test-results/
 # Freestanding bare-metal guest sources
 !/scripts/boot/metal/*.S
 !/scripts/boot/metal/*.c
+!/scripts/boot/metal/build/*.c
 !/scripts/boot/metal/elf32-loader.h
 !/scripts/boot/metal/layout.h
 !/scripts/boot/metal/guest.ld

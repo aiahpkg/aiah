@@ -179,6 +179,10 @@ static float spec_gexp_save[QWEN_LIN_LAYERS][QWEN_SPEC_ROLLBACK_SLOTS]
                            [QWEN_SSM_V_HEADS];
 static int qwen_spec_record;
 static unsigned qwen_active_context;
+// Optional MTP post-output_norm hidden-state capture buffer (FP16 [pos][2560]).
+// NULL when MTP is disabled -> single untaken branch, zero overhead.
+static uint16_t *qwen_capture_h_f16;
+static unsigned qwen_capture_h_max;
 #if AIAH_ENABLE_BATCH_PREFILL && !defined(AIAH_HOST_TEST)
 // +64 B (+16 floats) stagger per head eliminates 16-way L1d set conflicts
 // across the 16 score streams (4112 * 4 = 16,448 B vs exact 16 KiB alias).
@@ -2539,6 +2543,10 @@ static void model_forward_1tok_worker(unsigned tid) {
     if (tid == 0u) {
       add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
                    QWEN_HIDDEN, QWEN_RMS_EPS);
+      if (qwen_capture_h_f16 && pos < qwen_capture_h_max) {
+        store_kv_f16(qwen_capture_h_f16 + (size_t)pos * QWEN_HIDDEN,
+                     normed_buf, QWEN_HIDDEN);
+      }
       prepare_input_for_type(qwen_embeddings.type, normed_buf,
                              qwen_embeddings.width);
       model_argmax_valid = 0;
@@ -2550,6 +2558,13 @@ static void model_forward_1tok_worker(unsigned tid) {
     smp_barrier_reset(&sense);
     float *logits_out = model_logits_dst;
     matvec_worker_direct(tid, qwen_embeddings, logits_out, 1);
+  } else if (qwen_capture_h_f16 && pos < qwen_capture_h_max) {
+    if (tid == 0u) {
+      add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
+                   QWEN_HIDDEN, QWEN_RMS_EPS);
+      store_kv_f16(qwen_capture_h_f16 + (size_t)pos * QWEN_HIDDEN,
+                   normed_buf, QWEN_HIDDEN);
+    }
   }
 }
 
@@ -3090,10 +3105,28 @@ static void model_forward_batch_worker(unsigned tid) {
 
   if (compute_lm == 2) {
     // A6 fused trailing prompt token LM head: identical to model_forward(..., 1).
+    if (qwen_capture_h_f16) {
+      const float *on = tensor_f32(qwen_output_norm);
+      float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
+      for (unsigned b = tid; b + 1u < batch_n; b += nw) {
+        unsigned pb = start_pos + b;
+        if (pb < qwen_capture_h_max) {
+          add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, on, QWEN_HIDDEN,
+                       QWEN_RMS_EPS);
+          store_kv_f16(qwen_capture_h_f16 + (size_t)pb * QWEN_HIDDEN, norm_tmp,
+                       QWEN_HIDDEN);
+        }
+      }
+    }
     if (tid == 0u) {
       unsigned last = batch_n - 1u;
       add_rms_norm(x_batch[last], tmp_batch[last], normed_buf,
                    tensor_f32(qwen_output_norm), QWEN_HIDDEN, QWEN_RMS_EPS);
+      if (qwen_capture_h_f16 && start_pos + last < qwen_capture_h_max) {
+        store_kv_f16(
+            qwen_capture_h_f16 + (size_t)(start_pos + last) * QWEN_HIDDEN,
+            normed_buf, QWEN_HIDDEN);
+      }
       prepare_input_for_type(qwen_embeddings.type, normed_buf,
                              qwen_embeddings.width);
       model_argmax_valid = 0;
@@ -3111,12 +3144,29 @@ static void model_forward_batch_worker(unsigned tid) {
     for (unsigned b = tid; b < batch_n; b += nw) {
       add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, on, QWEN_HIDDEN,
                    QWEN_RMS_EPS);
+      if (qwen_capture_h_f16 && start_pos + b < qwen_capture_h_max) {
+        store_kv_f16(
+            qwen_capture_h_f16 + (size_t)(start_pos + b) * QWEN_HIDDEN,
+            norm_tmp, QWEN_HIDDEN);
+      }
       prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
     }
     smp_barrier_reset(&sense);
     matvec_batch_lm_head_prep_draft(tid);
     smp_barrier_reset(&sense);
     matvec_batch_lm_head_worker(tid);
+  } else if (qwen_capture_h_f16) {
+    const float *on = tensor_f32(qwen_output_norm);
+    float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
+    for (unsigned b = tid; b < batch_n; b += nw) {
+      unsigned pb = start_pos + b;
+      if (pb < qwen_capture_h_max) {
+        add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, on, QWEN_HIDDEN,
+                     QWEN_RMS_EPS);
+        store_kv_f16(qwen_capture_h_f16 + (size_t)pb * QWEN_HIDDEN, norm_tmp,
+                     QWEN_HIDDEN);
+      }
+    }
   }
 }
 

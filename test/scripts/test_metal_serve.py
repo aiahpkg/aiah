@@ -2971,21 +2971,14 @@ class MetalAdapterTests(unittest.TestCase):
                 )
             try:
                 static_a = [100 + i for i in range(128)]
-                req_a = static_a + [2000 + i for i in range(96)]  # 224 -> full_save=208, static=128
+                req_a = static_a + [2000 + i for i in range(160)]  # 288 -> full_save=272, static=128
                 static_b = [3000 + i for i in range(192)]
-                req_b = static_b + [4000 + i for i in range(80)]  # 272 -> full_save=256, static=192
+                req_b = static_b + [4000 + i for i in range(32)]  # 224 -> full_save=208 (<272), static=192
                 static_c = [5000 + i for i in range(144)]
-                req_c = static_c + [6000 + i for i in range(80)]  # 224 -> full_save=208, static=144
+                req_c = static_c + [6000 + i for i in range(80)]  # 224 -> full_save=208 (<272), static=144
 
                 storage_base = adapter1.checkpoint_marker_offset + metal.PAGE_BYTES
-                # Seed recognizable patterns in RAM slot 2 (static_a) and RAM slot 4 (static_b).
-                slot2_base = storage_base + metal.qwen_ram_slot_storage_offset(ctx, 2)
-                slot2_kv_pattern = bytes([0xA2]) * (128 * 256 * 2)
-                slot2_dn_pattern = b"SLOT2-DN-STATE!!" * (metal.LOCAL_CHECKPOINT_BYTES // 16)
-                for idx in range(64):
-                    metal._pwrite_all(adapter1.high_ram_fd, slot2_kv_pattern, slot2_base + idx * (1024 * 256 * 2))
-                metal._pwrite_all(adapter1.high_ram_fd, slot2_dn_pattern, slot2_base + metal.QWEN_RAM_SLOT_KV_BYTES)
-
+                # Seed recognizable patterns in RAM slot 4 (static_b).
                 slot4_base = storage_base + metal.qwen_ram_slot_storage_offset(ctx, 4)
                 slot4_kv_pattern = bytes([0xB4]) * (192 * 256 * 2)
                 slot4_dn_pattern = b"SLOT4-DN-STATE!!" * (metal.LOCAL_CHECKPOINT_BYTES // 16)
@@ -2994,17 +2987,19 @@ class MetalAdapterTests(unittest.TestCase):
                 metal._pwrite_all(adapter1.high_ram_fd, slot4_dn_pattern, slot4_base + metal.QWEN_RAM_SLOT_KV_BYTES)
 
                 with mock.patch.object(adapter1, "_can_use_warm_guest", return_value=True):
-                    # Call 1 (no tools): persists Slot 0 (208) + static RAM slot 2 (128).
-                    self.assertEqual(adapter1._prefix_plan(req_a, static_checkpoint=128), (0, 208))
+                    # Call 1 (no tools): persists Slot 0 (272) and skips persisting static RAM slot 2
+                    # because static_a (128) is already a prefix of Slot 0's persisted 272 tokens.
+                    self.assertEqual(adapter1._prefix_plan(req_a, static_checkpoint=128), (0, 272))
                     self.assertEqual(adapter1._pending_save_ram_slot, 1)
                     self.assertEqual(adapter1._pending_save_ram_slot_2, 2)
                     self.assertEqual(adapter1._pending_static_ram_slot, 2)
                     adapter1.prefix_machine.mark_started()
                     adapter1.prefix_machine.mark_saved()
                     adapter1._commit_prefix_cache()
+                    self.assertFalse((pathlib.Path(cache_dir) / "prefix-slot-2.bin").exists())
 
-                    # Call 3 (# Tools): persists static RAM slot 4 (192).
-                    self.assertEqual(adapter1._prefix_plan(req_b, static_checkpoint=192), (0, 256))
+                    # Call 3 (# Tools, shorter than Slot 0): persists distinct static RAM slot 4 (192).
+                    self.assertEqual(adapter1._prefix_plan(req_b, static_checkpoint=192), (0, 208))
                     self.assertEqual(adapter1._pending_save_ram_slot, 3)
                     self.assertEqual(adapter1._pending_save_ram_slot_2, 4)
                     self.assertEqual(adapter1._pending_static_ram_slot, 4)
@@ -3016,11 +3011,35 @@ class MetalAdapterTests(unittest.TestCase):
 
             slots_json = json.loads((pathlib.Path(cache_dir) / "prefix-cache-slots.json").read_text(encoding="utf-8"))
             self.assertEqual(slots_json["abi"], metal.PREFIX_CACHE_ABI)
-            self.assertEqual([s["slot"] for s in slots_json["slots"]], [2, 4])
-            self.assertTrue((pathlib.Path(cache_dir) / "prefix-slot-2.bin").is_file())
+            self.assertEqual([s["slot"] for s in slots_json["slots"]], [4])
+            self.assertFalse((pathlib.Path(cache_dir) / "prefix-slot-2.bin").exists())
             self.assertTrue((pathlib.Path(cache_dir) / "prefix-slot-4.bin").is_file())
 
-            # Fresh warm adapter loads Slot 0 + both RAM slots via sync-file-in on warm boot!
+            # Verify exact byte reload into high_ram_fd when non-warm adapter reads prefix-slot-4.bin.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter_cold = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                storage_base_cold = adapter_cold.checkpoint_marker_offset + metal.PAGE_BYTES
+                slot4_base_cold = storage_base_cold + metal.qwen_ram_slot_storage_offset(ctx, 4)
+                self.assertEqual(
+                    metal._pread_exact(adapter_cold.high_ram_fd, 192 * 256 * 2, slot4_base_cold),
+                    slot4_kv_pattern,
+                )
+                self.assertEqual(
+                    metal._pread_exact(
+                        adapter_cold.high_ram_fd,
+                        metal.LOCAL_CHECKPOINT_BYTES,
+                        slot4_base_cold + metal.QWEN_RAM_SLOT_KV_BYTES,
+                    ),
+                    slot4_dn_pattern,
+                )
+            finally:
+                adapter_cold.close()
+
+            # Fresh warm adapter loads Slot 0 + RAM slot 4 via sync-file-in on warm boot!
             writes_in = []
 
             class FakeStdinIn:
@@ -3037,8 +3056,8 @@ class MetalAdapterTests(unittest.TestCase):
             fake_proc.poll.return_value = None
             fake_proc.wait.return_value = 0
             fake_proc.stdin = FakeStdinIn()
-            # 1 synced for Slot 0 + 2 synced for RAM slots 2 and 4.
-            fake_proc.stdout = io.StringIO("SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\nsynced\nsynced\nsynced\n")
+            # 1 synced for Slot 0 + 1 synced for RAM slot 4.
+            fake_proc.stdout = io.StringIO("SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\nsynced\nsynced\n")
 
             with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
                  mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
@@ -3047,31 +3066,24 @@ class MetalAdapterTests(unittest.TestCase):
                     prefix_cache_dir=cache_dir,
                 )
             try:
-                self.assertEqual([item[0] for item in adapter2._deferred_ram_slot_bins], [2, 4])
+                self.assertEqual([item[0] for item in adapter2._deferred_ram_slot_bins], [4])
                 with mock.patch.object(adapter2, "_can_use_warm_guest", return_value=True), \
                      mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
                      mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc):
                     adapter2._ensure_warm_guest()
-                    self.assertEqual(len(writes_in), 3)
-                    self.assertTrue(writes_in[0].startswith(f"sync-file-in 256 {pathlib.Path(cache_dir) / 'prefix-cache.bin'}\n"))
-                    self.assertTrue(writes_in[1].startswith(f"sync-file-in 0 {pathlib.Path(cache_dir) / 'prefix-slot-2.bin'}\n"))
-                    self.assertTrue(writes_in[2].startswith(f"sync-file-in 0 {pathlib.Path(cache_dir) / 'prefix-slot-4.bin'}\n"))
+                    self.assertEqual(len(writes_in), 2)
+                    self.assertTrue(writes_in[0].startswith(f"sync-file-in 272 {pathlib.Path(cache_dir) / 'prefix-cache.bin'}\n"))
+                    self.assertTrue(writes_in[1].startswith(f"sync-file-in 0 {pathlib.Path(cache_dir) / 'prefix-slot-4.bin'}\n"))
                     self.assertEqual(adapter2._deferred_ram_slot_bins, [])
 
-                    # Instant warm RAM slot hit on Call 1 (new diff after static_a) and Call 3 (# Tools static_b)!
-                    self.assertEqual(adapter2._prefix_plan(static_a + [9991, 9992]), (128, 128))
-                    self.assertEqual(adapter2._pending_reuse_slot, 2)
-                    adapter2.prefix_machine.mark_started()
-                    adapter2.prefix_machine.mark_saved()
-                    adapter2._commit_prefix_cache()
-
+                    # Instant warm RAM slot hit on Call 3 (# Tools static_b)!
                     self.assertEqual(adapter2._prefix_plan(static_b + [8881, 8882]), (192, 192))
                     self.assertEqual(adapter2._pending_reuse_slot, 4)
                     adapter2.prefix_machine.mark_started()
                     adapter2.prefix_machine.mark_saved()
                     adapter2._commit_prefix_cache()
 
-                    # Persisting a 3rd static slot evicts the oldest persisted slot (slot 2) and removes its bin file.
+                    # Persisting a 2nd distinct static slot evicts slot 4 (PERSISTENT_RAM_SLOT_LIMIT == 1) and removes its bin file.
                     fake_proc.stdout = io.StringIO("synced\n")
                     self.assertEqual(adapter2._prefix_plan(req_c, static_checkpoint=144), (0, 208))
                     evict_slot = adapter2._pending_static_ram_slot
@@ -3079,36 +3091,13 @@ class MetalAdapterTests(unittest.TestCase):
                     adapter2.prefix_machine.mark_started()
                     adapter2.prefix_machine.mark_saved()
                     adapter2._commit_prefix_cache()
-                    self.assertFalse((pathlib.Path(cache_dir) / "prefix-slot-2.bin").exists())
+                    self.assertFalse((pathlib.Path(cache_dir) / "prefix-slot-4.bin").exists())
                     slots_after = json.loads((pathlib.Path(cache_dir) / "prefix-cache-slots.json").read_text(encoding="utf-8"))
                     self.assertEqual(len(slots_after["slots"]), metal.PERSISTENT_RAM_SLOT_LIMIT)
-                    self.assertEqual([s["slot"] for s in slots_after["slots"]], [4, evict_slot])
+                    self.assertEqual(metal.PERSISTENT_RAM_SLOT_LIMIT, 1)
+                    self.assertEqual([s["slot"] for s in slots_after["slots"]], [evict_slot])
             finally:
                 adapter2.close()
-
-            # Verify exact byte reload into high_ram_fd when non-warm adapter reads prefix-slot-4.bin.
-            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
-                adapter3 = metal.MetalAdapter(
-                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
-                    prefix_cache_dir=cache_dir,
-                )
-            try:
-                storage_base3 = adapter3.checkpoint_marker_offset + metal.PAGE_BYTES
-                slot4_base3 = storage_base3 + metal.qwen_ram_slot_storage_offset(ctx, 4)
-                self.assertEqual(
-                    metal._pread_exact(adapter3.high_ram_fd, 192 * 256 * 2, slot4_base3),
-                    slot4_kv_pattern,
-                )
-                self.assertEqual(
-                    metal._pread_exact(
-                        adapter3.high_ram_fd,
-                        metal.LOCAL_CHECKPOINT_BYTES,
-                        slot4_base3 + metal.QWEN_RAM_SLOT_KV_BYTES,
-                    ),
-                    slot4_dn_pattern,
-                )
-            finally:
-                adapter3.close()
         finally:
             os.unlink(model_path)
             shutil.rmtree(guest_dir, ignore_errors=True)
@@ -3353,6 +3342,159 @@ console.log('publish-oci-ok')
             self.assertIn("publish-oci-ok", proc.stdout)
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+    def test_mtp_bin_auto_detect_precedence_and_disable_override(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-mtp-guest-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-mtp-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        mtp_path = pathlib.Path(guest_dir, "mtp.bin")
+        draft_path = pathlib.Path(guest_dir, "draft.gguf")
+        mtp_bytes = 65536
+        draft_bytes = 123456
+        mtp_path.write_bytes(b"MTP1" + b"\x00" * (mtp_bytes - 4))
+        draft_path.write_bytes(b"GGUF" + b"\x00" * (draft_bytes - 4))
+        try:
+            # 1. mtp.bin takes precedence over draft.gguf and wires --draft-fd / --draft-bytes / draft_bytes=.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                self.assertEqual(adapter.draft_model_path, str(mtp_path))
+                captured = {}
+
+                def fake_popen(args, **kwargs):
+                    captured["args"] = list(args)
+                    captured["pass_fds"] = tuple(kwargs.get("pass_fds", ()))
+                    proc = mock.MagicMock()
+                    proc.pid = 77798
+                    proc.poll.return_value = None
+                    proc.wait.return_value = 0
+                    proc.stdin = io.StringIO()
+                    proc.stdout = io.StringIO(
+                        "SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\ntoken 11\nrequest-done\n"
+                    )
+                    return proc
+
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", side_effect=fake_popen):
+                    self.assertEqual(adapter.generate([1, 2, 3], 1), [11])
+
+                args = captured["args"]
+                self.assertEqual(int(args[args.index("--draft-bytes") + 1]), mtp_bytes)
+                self.assertIn(f"draft_bytes={mtp_bytes}", args[args.index("--cmdline") + 1].split())
+            finally:
+                adapter.close()
+
+            # 2. AIAH_METAL_DISABLE_DRAFT=true disables mtp.bin auto-detection.
+            with mock.patch.dict(os.environ, {"AIAH_METAL_DISABLE_DRAFT": "true"}):
+                with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                    disabled = metal.MetalAdapter(
+                        guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                    )
+                try:
+                    self.assertIsNone(disabled.draft_model_path)
+                finally:
+                    disabled.close()
+
+            # 3. Falls back to draft.gguf when mtp.bin is absent.
+            mtp_path.unlink()
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                fallback = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                self.assertEqual(fallback.draft_model_path, str(draft_path))
+            finally:
+                fallback.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
+    def test_persistent_ram_slot_deduplicates_slot0_prefix_and_prunes_stale_cache(self):
+        ctx = metal.DEFAULT_CONTEXT
+        guest_dir = tempfile.mkdtemp(prefix="aiah-dedup-guest-")
+        cache_dir = tempfile.mkdtemp(prefix="aiah-dedup-cache-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-dedup-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                # Call 1 (review): 560 tokens -> Slot 0 persists 544 tokens, static=496 is a prefix of Slot 0.
+                review_static = [100 + i for i in range(496)]
+                review_req = review_static + [9000 + i for i in range(64)]  # 560 -> full_save=544
+                # Call 3 (# Tools): 256 tokens -> static=240 is distinct from Slot 0.
+                tools_static = [5000 + i for i in range(240)]
+                tools_req = tools_static + [7000 + i for i in range(16)]  # 256 -> full_save=240
+
+                with mock.patch.object(adapter1, "_can_use_warm_guest", return_value=True):
+                    self.assertEqual(adapter1._prefix_plan(review_req, static_checkpoint=496), (0, 544))
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+
+                    # Slot 0 persisted 544 tokens; Call 1's 496-token static RAM slot MUST NOT be persisted!
+                    self.assertEqual(adapter1.persistent_checkpoint, 544)
+                    self.assertTrue((pathlib.Path(cache_dir) / "prefix-cache.bin").is_file())
+                    self.assertFalse((pathlib.Path(cache_dir) / "prefix-cache-slots.json").exists())
+                    self.assertEqual(list(pathlib.Path(cache_dir).glob("prefix-slot-*.bin")), [])
+
+                    # Distinct # Tools static template (240 tokens) IS persisted in 1 RAM slot.
+                    self.assertEqual(adapter1._prefix_plan(tools_req, static_checkpoint=240), (0, 240))
+                    tools_slot = adapter1._pending_static_ram_slot
+                    self.assertGreater(tools_slot, 0)
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+
+                    slot_files = list(pathlib.Path(cache_dir).glob("prefix-slot-*.bin"))
+                    self.assertEqual([p.name for p in slot_files], [f"prefix-slot-{tools_slot}.bin"])
+            finally:
+                adapter1.close()
+
+            # Simulate an older bloated cache containing BOTH a redundant Slot-0 prefix slot (slot 2)
+            # AND the distinct # Tools slot -> loading must skip slot 2, load # Tools, and prune slot 2!
+            slots_json_path = pathlib.Path(cache_dir) / "prefix-cache-slots.json"
+            existing = json.loads(slots_json_path.read_text(encoding="utf-8"))
+            redundant_slot_id = 2 if existing["slots"][0]["slot"] != 2 else 3
+            redundant_bin = pathlib.Path(cache_dir) / f"prefix-slot-{redundant_slot_id}.bin"
+            # Exact expected byte size for 496-token RAM slot.
+            redundant_size = 64 * (496 * 256 * 2) + metal.LOCAL_CHECKPOINT_BYTES
+            with open(redundant_bin, "wb") as f:
+                f.truncate(redundant_size)
+            existing["slots"].insert(0, {
+                "slot": redundant_slot_id,
+                "checkpoint": 496,
+                "tokens": review_static,
+            })
+            slots_json_path.write_text(json.dumps(existing), encoding="utf-8")
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
+                 mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
+                adapter2 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertEqual([item[0] for item in adapter2._deferred_ram_slot_bins], [tools_slot])
+                self.assertFalse(redundant_bin.exists())
+                pruned = json.loads(slots_json_path.read_text(encoding="utf-8"))
+                self.assertEqual([s["slot"] for s in pruned["slots"]], [tools_slot])
+            finally:
+                adapter2.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+            shutil.rmtree(cache_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
