@@ -37,6 +37,16 @@ export interface AnthropicTool {
   name: string
 }
 
+export type AnthropicToolChoice =
+  | { disable_parallel_tool_use?: boolean | undefined; type: 'auto' }
+  | { disable_parallel_tool_use?: boolean | undefined; type: 'any' }
+  | { type: 'none' }
+  | {
+      disable_parallel_tool_use?: boolean | undefined
+      name: string
+      type: 'tool'
+    }
+
 export interface AnthropicRequestMessage {
   content: unknown
   role: 'assistant' | 'system' | 'user'
@@ -50,6 +60,7 @@ export interface AnthropicMessagesRequest {
   stream?: boolean | undefined
   system?: unknown | undefined
   temperature?: number | undefined
+  tool_choice?: AnthropicToolChoice | null | undefined
   tools?: AnthropicTool[] | undefined
 }
 

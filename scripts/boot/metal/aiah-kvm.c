@@ -128,6 +128,100 @@ static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
   return done == len ? 0 : -1;
 }
 
+static int sync_stream_range(int fd, int is_out, uint64_t offset, uint64_t len) {
+  if (fd < 0 || g_cache_ptr == NULL ||
+      offset > g_cache_ram_bytes || len > g_cache_ram_bytes - offset) {
+    return -1;
+  }
+  uint8_t *buf = g_cache_ptr + offset;
+  uint64_t done = 0;
+  while (done < len) {
+    ssize_t n = is_out
+        ? write(fd, buf + done, (size_t)(len - done))
+        : read(fd, buf + done, (size_t)(len - done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) break;
+    done += (uint64_t)n;
+  }
+  return done == len ? 0 : -1;
+}
+
+static int is_batch_end(const char *s) {
+  return strcmp(s, "end\n") == 0 || strcmp(s, "end\r\n") == 0 || strcmp(s, "end") == 0;
+}
+
+static int handle_sync_batch(int is_out) {
+  char item[128];
+  while (fgets(item, sizeof(item), stdin) != NULL) {
+    if (is_batch_end(item)) {
+      return 0;
+    }
+    uint64_t off = 0, len = 0;
+    if (sscanf(item, "%" SCNu64 " %" SCNu64, &off, &len) != 2) {
+      return -1;
+    }
+    if (sync_high_ram_range(is_out, off, len) < 0) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+static int handle_sync_file(int is_out, char *args) {
+  if (args == NULL) return -1;
+  size_t alen = strlen(args);
+  while (alen > 0 && (args[alen - 1] == '\n' || args[alen - 1] == '\r')) {
+    args[--alen] = '\0';
+  }
+  uint64_t checkpoint = 0;
+  const char *path = args;
+  if (!is_out) {
+    errno = 0;
+    char *end = NULL;
+    unsigned long long cp = strtoull(args, &end, 10);
+    if (errno != 0 || end == args || *end != ' ') {
+      return -1;
+    }
+    checkpoint = (uint64_t)cp;
+    path = end + 1;
+  }
+  if (*path == '\0') return -1;
+  int fd = is_out
+      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+      : open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int ok = 0;
+  char item[128];
+  while (fgets(item, sizeof(item), stdin) != NULL) {
+    if (is_batch_end(item)) {
+      ok = 1;
+      break;
+    }
+    uint64_t off = 0, len = 0;
+    if (sscanf(item, "%" SCNu64 " %" SCNu64, &off, &len) != 2) {
+      break;
+    }
+    if (sync_stream_range(fd, is_out, off, len) < 0) {
+      break;
+    }
+  }
+  if (close(fd) != 0) {
+    ok = 0;
+  }
+  if (!ok) return -1;
+  if (!is_out && checkpoint > 0) {
+    if (checkpoint > UINT32_MAX || g_cache_ptr == NULL || g_cache_ram_bytes < sizeof(uint32_t)) {
+      return -1;
+    }
+    uint32_t marker = (uint32_t)checkpoint;
+    memcpy(g_cache_ptr, &marker, sizeof(marker));
+  }
+  return 0;
+}
+
 static void request_stop(const VcpuCtx *self, int code) {
   int expected = 0;
   if (atomic_compare_exchange_strong_explicit(
@@ -395,12 +489,36 @@ static void *vcpu_loop(void *arg) {
           sched_yield();
         } else {
           flush_stdout();
-          char line[128];
+          char line[4096];
           int cont = 0;
           while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
             if (strncmp(line, "go", 2) == 0) {
               cont = 1;
               break;
+            }
+            if (strncmp(line, "sync-in-batch", 13) == 0) {
+              if (handle_sync_batch(0) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-out-batch", 14) == 0) {
+              if (handle_sync_batch(1) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-file-in ", 13) == 0) {
+              if (handle_sync_file(0, line + 13) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-file-out ", 14) == 0) {
+              if (handle_sync_file(1, line + 14) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
             }
             uint64_t off = 0, len = 0;
             if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {

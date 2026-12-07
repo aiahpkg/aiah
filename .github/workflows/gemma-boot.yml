@@ -20,9 +20,16 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
+      - name: Fetch runtime sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
+            | tar -xz --strip-components=1 --wildcards \
+              '*/.github/actions/prepare-gemma' '*/.vowen' '*/scripts' '*/src' \
+              '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         env:
@@ -35,9 +42,7 @@ jobs:
       - name: Check Pullfrog reviews and Aiah streaming
         env:
           ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
-        run: |
-          node scripts/boot/metal/check/review.mts "$ENDPOINT"
-          node scripts/boot/metal/check/tools.mts "$ENDPOINT"
+        run: node scripts/boot/metal/check/review.mts "$ENDPOINT" --with-tools
 
   metal-check:
     if: inputs.sweep == 'metal'
@@ -64,33 +69,60 @@ jobs:
         shell: bash
         run: |
           metal_bin_dir="$RUNNER_TEMP/metal-bin"
-          bin_key="aiah-metal-bin-v1-$(sha256sum scripts/boot/metal/guest.pin scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/fuzz-kvm-elf.c | sha256sum | awk '{print $1}')"
-          bin_out=$(mktemp)
-          GITHUB_OUTPUT="$bin_out" node .vowen/scripts/cache/restore.mts --key "$bin_key" --path "$metal_bin_dir" || true
-          bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
-          rm -f "$bin_out"
-          mkdir -p "$metal_bin_dir"
+          metal_kvm_dir="$RUNNER_TEMP/metal-kvm"
+          bin_key="aiah-metal-guest-v1-$(cat scripts/boot/metal/guest.pin | sha256sum | awk '{print $1}')"
+          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
+          bin_hit_file="$RUNNER_TEMP/metal-bin.hit"
+          kvm_hit_file="$RUNNER_TEMP/metal-kvm.hit"
+          guest_cache_ready="$RUNNER_TEMP/metal-bin.ready"
+          rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready"
           weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
           echo "WEIGHTS_DIR=$weights" >> "$GITHUB_ENV"
           guest="$weights/metal"
           (
-            if [[ -x "$metal_bin_dir/aiah-kvm" && -x "$metal_bin_dir/fuzz-kvm-elf" ]]; then
+            bin_out=$(mktemp)
+            GITHUB_OUTPUT="$bin_out" node .vowen/scripts/cache/restore.mts --key "$bin_key" --path "$metal_bin_dir" || true
+            bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
+            rm -f "$bin_out"
+            mkdir -p "$metal_bin_dir"
+            echo "${bin_hit:-false}" > "$bin_hit_file"
+            : > "$guest_cache_ready"
+          ) &
+          bin_pid=$!
+          (
+            kvm_out=$(mktemp)
+            GITHUB_OUTPUT="$kvm_out" node .vowen/scripts/cache/restore.mts --key "$kvm_key" --path "$metal_kvm_dir" || true
+            kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
+            rm -f "$kvm_out"
+            mkdir -p "$metal_kvm_dir"
+            if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm_dir/aiah-kvm" ]]; then
+              echo true > "$kvm_hit_file"
               bash scripts/boot/metal/setup-kvm.sh --udev-only
             else
-              nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$metal_bin_dir/aiah-kvm"
-              nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$metal_bin_dir/fuzz-kvm-elf"
+              echo false > "$kvm_hit_file"
+              nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$metal_kvm_dir/aiah-kvm"
             fi
-            nice -n 19 "$metal_bin_dir/fuzz-kvm-elf"
+            nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
+            nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
-          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" node scripts/boot/metal/guest.mts fetch "$guest"
-          wait "$kvm_pid"
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_bin_dir/aiah-kvm" "$(command -v node)" \
+          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" node scripts/boot/metal/guest.mts fetch "$guest"
+          wait "$bin_pid" "$kvm_pid"
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
           diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
-          if [[ "${bin_hit:-false}" != "true" ]]; then
-            node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true
+          save_pids=()
+          if [[ "$(cat "$bin_hit_file" 2>/dev/null || echo false)" != "true" ]]; then
+            (node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true) &
+            save_pids+=($!)
           fi
+          if [[ "$(cat "$kvm_hit_file" 2>/dev/null || echo false)" != "true" && -x "$metal_kvm_dir/aiah-kvm" ]]; then
+            (node .vowen/scripts/cache/save.mts --key "$kvm_key" --path "$metal_kvm_dir" || true) &
+            save_pids+=($!)
+          fi
+          for spid in "${save_pids[@]+"${save_pids[@]}"}"; do
+            wait "$spid" || true
+          done
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''
         run: |
@@ -110,68 +142,175 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Prepare hardware virtualization
-        if: inputs.sweep == 'publish-metal'
-        run: |
-          packages=()
-          command -v gcc >/dev/null || packages+=(gcc)
-          command -v clang >/dev/null || packages+=(clang)
-          command -v ld.lld >/dev/null || packages+=(lld)
-          command -v llvm-objcopy >/dev/null || packages+=(llvm)
-          if (( ${#packages[@]} )); then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends "${packages[@]}"
-          fi
-          bash scripts/boot/metal/setup-kvm.sh "$RUNNER_TEMP/aiah-kvm"
-          echo "AIAH_METAL_KVM_BIN=$RUNNER_TEMP/aiah-kvm" >> "$GITHUB_ENV"
-          gcc -O2 -g -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
-          "$RUNNER_TEMP/fuzz-kvm-elf"
-          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
-          echo "WEIGHTS_DIR=$weights" >> "$GITHUB_ENV"
-          echo "GEMMA_GUEST=$weights/metal" >> "$GITHUB_ENV"
-      - name: Build the release guest and start its reference server
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Prepare virtualization, caches, release guest, and optional reference server
         if: inputs.sweep == 'publish-metal'
         env:
           TOKEN: ${{ github.token }}
           AIAH_DOWNLOAD_WORKERS: '32'
         run: |
           set -euo pipefail
-          model="$GEMMA_GUEST/model.gguf"
-          node scripts/boot/metal/build/release.mts "$GEMMA_GUEST" &
-          download=$!
-          runtime=$(awk '$1 == "runtime" {print $2}' scripts/smolmaxxing/images.pin)
-          root="$RUNNER_TEMP/runtime"
-          mkdir "$root"
-          source scripts/boot/ghcr.sh
-          ghcr_connect "$runtime"
-          cd "$root"
-          digest=${runtime##*@}
-          curl --retry 2 -fsS -H "Authorization: Bearer $auth" \
-            -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-            "$registry/manifests/$digest" -o manifest.json
-          echo "${digest#sha256:}  manifest.json" | sha256sum -c -
-          # The scratch runtime's first layer is the complete rootfs. The second adds license notices.
-          layer=$(jq -er '.layers[0].digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)
-          ghcr_extract_layer "$layer"
-          unset TOKEN auth
-          wait "$download"
-          GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.hugetlb=1}" \
-          ./lib64/ld-linux-x86-64.so.2 --library-path ./lib/x86_64-linux-gnu ./usr/local/bin/llama-server \
-            -m "$model" --host 127.0.0.1 --port 8402 -c 4096 --ubatch-size 128 -t "$(nproc)" -np 1 --jinja \
-            --reasoning-budget 256 --no-warmup \
-            >"$RUNNER_TEMP/direct.log" 2>&1 &
+          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+          guest="$weights/metal"
+          model="$guest/model.gguf"
+          kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
+          oracle_dir="$RUNNER_TEMP/metal-oracle"
+          prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
+          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
+          oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
+          digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
+          prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' scripts/boot/metal/serve.py | head -n 1)
+          abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
+          prefix_restore_key="metal-prefix-v3-${abi_sha}-${digest}-4096-"
+          prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
+          {
+            echo "WEIGHTS_DIR=$weights"
+            echo "GEMMA_GUEST=$guest"
+            echo "AIAH_METAL_KVM_BIN=$kvm_dir/aiah-kvm"
+            echo "KVM_DIR=$kvm_dir"
+            echo "KVM_KEY=$kvm_key"
+            echo "ORACLE_DIR=$oracle_dir"
+            echo "ORACLE_KEY=$oracle_key"
+            echo "PREFIX_CACHE_DIR=$prefix_dir"
+            echo "PREFIX_KEY=$prefix_key"
+          } >> "$GITHUB_ENV"
+
+          toolchain_ready="$RUNNER_TEMP/toolchain.ready"
+          kvm_hit_file="$RUNNER_TEMP/kvm.hit"
+          oracle_hit_file="$RUNNER_TEMP/oracle.hit"
+          rm -f "$toolchain_ready" "$kvm_hit_file" "$oracle_hit_file"
+
+          # 1. Install missing linker/toolchain packages in parallel with model download.
+          (
+            packages=()
+            command -v gcc >/dev/null || packages+=(gcc)
+            command -v clang >/dev/null || packages+=(clang)
+            command -v ld.lld >/dev/null || packages+=(lld)
+            command -v llvm-objcopy >/dev/null || packages+=(llvm)
+            if (( ${#packages[@]} )); then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            fi
+            : > "$toolchain_ready"
+          ) &
+          toolchain_pid=$!
+
+          # 2. Restore aiah-kvm-v1 (or compile on miss), configure udev, and fuzz ELF loader.
+          (
+            kvm_out=$(mktemp)
+            GITHUB_OUTPUT="$kvm_out" node .vowen/scripts/cache/restore.mts --key "$kvm_key" --path "$kvm_dir" || true
+            kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
+            rm -f "$kvm_out"
+            mkdir -p "$kvm_dir"
+            if [[ "${kvm_hit:-false}" == "true" && -x "$kvm_dir/aiah-kvm" ]]; then
+              echo true > "$kvm_hit_file"
+              bash scripts/boot/metal/setup-kvm.sh --udev-only
+            else
+              echo false > "$kvm_hit_file"
+              bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
+            fi
+            gcc -O2 -g -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
+            "$RUNNER_TEMP/fuzz-kvm-elf"
+          ) &
+          kvm_pid=$!
+
+          # 3. Restore minimal runtime deps (aiah-rt-v2) instead of full setup-project.
+          (
+            rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
+            rt_out=$(mktemp)
+            GITHUB_OUTPUT="$rt_out" node .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
+            rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
+            rm -f "$rt_out"
+            if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
+              tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
+              sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
+              npm install --no-save --ignore-scripts --no-audit --no-fund \
+                "@sinclair/typebox@${tb_ver:-0.34.52}" \
+                "@socketsecurity/lib@${sl_ver:-7.1.0}"
+              node .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
+            fi
+          ) &
+          rt_pid=$!
+
+          # 4. Restore deterministic llama-server temp=0 oracle cache.
+          (
+            oracle_out=$(mktemp)
+            GITHUB_OUTPUT="$oracle_out" node .vowen/scripts/cache/restore.mts --key "$oracle_key" --path "$oracle_dir" || true
+            oracle_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$oracle_out" | tail -n 1)
+            rm -f "$oracle_out"
+            echo "${oracle_hit:-false}" > "$oracle_hit_file"
+          ) &
+          oracle_pid=$!
+
+          # 5. Restore persistent metal prefix cache (seeds & accelerates standalone review check).
+          (node .vowen/scripts/cache/restore.mts --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$prefix_dir" || true) &
+          prefix_pid=$!
+
+          # 6. Start model download immediately while compilation waits for toolchain.ready.
+          AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" node scripts/boot/metal/build/release.mts "$guest" &
+          build_pid=$!
+
+          wait "$oracle_pid"
+          oracle_hit=$(cat "$oracle_hit_file" 2>/dev/null || echo false)
+          if [[ "$oracle_hit" == "true" && -f "$oracle_dir/oracle.json" ]]; then
+            echo "ORACLE_HIT=true" >> "$GITHUB_ENV"
+            echo "Cached llama-server oracle hit ($oracle_key); skipping llama-server pull & startup."
+          else
+            echo "ORACLE_HIT=false" >> "$GITHUB_ENV"
+            runtime=$(awk '$1 == "runtime" {print $2}' scripts/smolmaxxing/images.pin)
+            root="$RUNNER_TEMP/runtime"
+            mkdir -p "$root"
+            source scripts/boot/ghcr.sh
+            ghcr_connect "$runtime"
+            (
+              cd "$root"
+              digest_img=${runtime##*@}
+              curl --retry 2 -fsS -H "Authorization: Bearer $auth" \
+                -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+                "$registry/manifests/$digest_img" -o manifest.json
+              echo "${digest_img#sha256:}  manifest.json" | sha256sum -c -
+              # The scratch runtime's first layer is the complete rootfs. The second adds license notices.
+              layer=$(jq -er '.layers[0].digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)
+              ghcr_extract_layer "$layer"
+            )
+            unset TOKEN auth
+          fi
+
+          wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$prefix_pid" "$build_pid"
+          echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
+
+          if [[ "$oracle_hit" != "true" || ! -f "$oracle_dir/oracle.json" ]]; then
+            (
+              cd "$RUNNER_TEMP/runtime"
+              GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.hugetlb=1}" \
+              ./lib64/ld-linux-x86-64.so.2 --library-path ./lib/x86_64-linux-gnu ./usr/local/bin/llama-server \
+                -m "$model" --host 127.0.0.1 --port 8402 -c 4096 --ubatch-size 128 -t "$(nproc)" -np 1 --jinja \
+                --reasoning-budget 256 --no-warmup \
+                >"$RUNNER_TEMP/direct.log" 2>&1 &
+            )
+          fi
       - name: Compare bare-metal tokens with the pinned server
         if: inputs.sweep == 'publish-metal'
         env:
           AIAH_REQUIRE_KVM: 'true'
         run: |
-          curl -fsS --retry 20 --retry-all-errors --retry-delay 1 http://127.0.0.1:8402/health >/dev/null
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402
+          if [[ "${ORACLE_HIT:-false}" == "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
+            sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json"
+          else
+            ready=false
+            for ((i=0; i<400; i++)); do
+              if curl -fsS --max-time 1 http://127.0.0.1:8402/health >/dev/null 2>&1; then
+                ready=true
+                break
+              fi
+              sleep 0.05
+            done
+            [[ "$ready" == "true" ]]
+            sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json"
+          fi
       - if: failure() && inputs.sweep == 'publish-metal'
         run: if [[ -f "$RUNNER_TEMP/direct.log" ]]; then tail -30 "$RUNNER_TEMP/direct.log"; fi
 
-      - if: inputs.sweep == 'publish-metal'
-        uses: ./.github/actions/setup-project
       - if: inputs.sweep == 'publish-metal'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
@@ -183,17 +322,58 @@ jobs:
           chmod +x "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer"
           AIAH_METAL_TOKENIZER_BIN="$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" \
           AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
-            pnpm exec vitest run test/integration/metal/tokenizer.test.mts
+            node --test test/integration/metal/tokenizer.test.mts
+          pre_sig=''
+          if [[ -d "$PREFIX_CACHE_DIR" ]]; then
+            pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+          fi
           # The runner owns the log. Only the child needs the KVM group.
           # shellcheck disable=SC2024
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" \
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" \
             python3 scripts/boot/metal/serve.py --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
             --tokenizer-bin "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" --port 8403 >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8403/health
-          node scripts/boot/metal/check/review.mts http://127.0.0.1:8403/v1
-          node scripts/boot/metal/check/tools.mts http://127.0.0.1:8403/v1
+          stop_serve() {
+            if kill -0 "$pid" 2>/dev/null; then
+              kill -- -"$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+              for ((w=0; w<100; w++)); do
+                if ! kill -0 "$pid" 2>/dev/null; then break; fi
+                sleep 0.05
+              done
+            fi
+          }
+          trap stop_serve EXIT
+          serve_ready=false
+          for ((i=0; i<300; i++)); do
+            if curl -fsS --max-time 1 http://127.0.0.1:8403/health >/dev/null 2>&1; then
+              serve_ready=true
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then break; fi
+            sleep 0.05
+          done
+          [[ "$serve_ready" == "true" ]]
+          node scripts/boot/metal/check/review.mts http://127.0.0.1:8403/v1 --with-tools
+          stop_serve
+          save_pids=()
+          if [[ -d "$PREFIX_CACHE_DIR" ]]; then
+            post_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+            if [[ -n "$post_sig" && "$post_sig" != "$pre_sig" ]]; then
+              (node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+              save_pids+=($!)
+            fi
+          fi
+          if [[ "${ORACLE_HIT:-false}" != "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
+            (node .vowen/scripts/cache/save.mts --key "$ORACLE_KEY" --path "$ORACLE_DIR" || true) &
+            save_pids+=($!)
+          fi
+          if [[ "${KVM_HIT:-false}" != "true" && -x "$KVM_DIR/aiah-kvm" ]]; then
+            (node .vowen/scripts/cache/save.mts --key "$KVM_KEY" --path "$KVM_DIR" || true) &
+            save_pids+=($!)
+          fi
+          for spid in "${save_pids[@]+"${save_pids[@]}"}"; do
+            wait "$spid" || true
+          done
       - if: failure() && inputs.sweep == 'publish-metal'
         run: tail -30 "$RUNNER_TEMP/metal-serve.log" 2>/dev/null || true
       - name: Stage the tested guest

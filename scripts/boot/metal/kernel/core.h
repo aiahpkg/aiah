@@ -837,21 +837,47 @@ copy_checkpoint_bytes_avx512(void *dst, const void *src, size_t bytes) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
   size_t i = 0;
-  for (; i + 256 <= bytes; i += 256) {
-    __m512i v0 = _mm512_loadu_si512((const void *)(s + i + 0));
-    __m512i v1 = _mm512_loadu_si512((const void *)(s + i + 64));
-    __m512i v2 = _mm512_loadu_si512((const void *)(s + i + 128));
-    __m512i v3 = _mm512_loadu_si512((const void *)(s + i + 192));
-    _mm512_storeu_si512((void *)(d + i + 0), v0);
-    _mm512_storeu_si512((void *)(d + i + 64), v1);
-    _mm512_storeu_si512((void *)(d + i + 128), v2);
-    _mm512_storeu_si512((void *)(d + i + 192), v3);
+  if (bytes >= 65536u) {
+    uintptr_t mis = (uintptr_t)d & 63u;
+    if (mis) {
+      size_t pre = 64u - mis;
+      if (pre > bytes)
+        pre = bytes;
+      for (; i < pre; i++)
+        d[i] = s[i];
+    }
+    for (; i + 256u <= bytes; i += 256u) {
+      __m512i v0 = _mm512_loadu_si512((const void *)(s + i + 0));
+      __m512i v1 = _mm512_loadu_si512((const void *)(s + i + 64));
+      __m512i v2 = _mm512_loadu_si512((const void *)(s + i + 128));
+      __m512i v3 = _mm512_loadu_si512((const void *)(s + i + 192));
+      _mm512_stream_si512((__m512i *)(d + i + 0), v0);
+      _mm512_stream_si512((__m512i *)(d + i + 64), v1);
+      _mm512_stream_si512((__m512i *)(d + i + 128), v2);
+      _mm512_stream_si512((__m512i *)(d + i + 192), v3);
+    }
+    for (; i + 64u <= bytes; i += 64u) {
+      __m512i v = _mm512_loadu_si512((const void *)(s + i));
+      _mm512_stream_si512((__m512i *)(d + i), v);
+    }
+    _mm_sfence();
+  } else {
+    for (; i + 256u <= bytes; i += 256u) {
+      __m512i v0 = _mm512_loadu_si512((const void *)(s + i + 0));
+      __m512i v1 = _mm512_loadu_si512((const void *)(s + i + 64));
+      __m512i v2 = _mm512_loadu_si512((const void *)(s + i + 128));
+      __m512i v3 = _mm512_loadu_si512((const void *)(s + i + 192));
+      _mm512_storeu_si512((void *)(d + i + 0), v0);
+      _mm512_storeu_si512((void *)(d + i + 64), v1);
+      _mm512_storeu_si512((void *)(d + i + 128), v2);
+      _mm512_storeu_si512((void *)(d + i + 192), v3);
+    }
+    for (; i + 64u <= bytes; i += 64u) {
+      __m512i v = _mm512_loadu_si512((const void *)(s + i));
+      _mm512_storeu_si512((void *)(d + i), v);
+    }
   }
-  for (; i + 64 <= bytes; i += 64) {
-    __m512i v = _mm512_loadu_si512((const void *)(s + i));
-    _mm512_storeu_si512((void *)(d + i), v);
-  }
-  for (; i + 8 <= bytes; i += 8) {
+  for (; i + 8u <= bytes; i += 8u) {
     uint64_t v;
     __builtin_memcpy(&v, s + i, sizeof(v));
     __builtin_memcpy(d + i, &v, sizeof(v));
@@ -865,15 +891,35 @@ zero_bytes_avx512(void *dst, size_t bytes) {
   uint8_t *d = (uint8_t *)dst;
   __m512i z = _mm512_setzero_si512();
   size_t i = 0;
-  for (; i + 256 <= bytes; i += 256) {
-    _mm512_storeu_si512((void *)(d + i + 0), z);
-    _mm512_storeu_si512((void *)(d + i + 64), z);
-    _mm512_storeu_si512((void *)(d + i + 128), z);
-    _mm512_storeu_si512((void *)(d + i + 192), z);
+  if (bytes >= 65536u) {
+    uintptr_t mis = (uintptr_t)d & 63u;
+    if (mis) {
+      size_t pre = 64u - mis;
+      if (pre > bytes)
+        pre = bytes;
+      for (; i < pre; i++)
+        d[i] = 0;
+    }
+    for (; i + 256u <= bytes; i += 256u) {
+      _mm512_stream_si512((__m512i *)(d + i + 0), z);
+      _mm512_stream_si512((__m512i *)(d + i + 64), z);
+      _mm512_stream_si512((__m512i *)(d + i + 128), z);
+      _mm512_stream_si512((__m512i *)(d + i + 192), z);
+    }
+    for (; i + 64u <= bytes; i += 64u)
+      _mm512_stream_si512((__m512i *)(d + i), z);
+    _mm_sfence();
+  } else {
+    for (; i + 256u <= bytes; i += 256u) {
+      _mm512_storeu_si512((void *)(d + i + 0), z);
+      _mm512_storeu_si512((void *)(d + i + 64), z);
+      _mm512_storeu_si512((void *)(d + i + 128), z);
+      _mm512_storeu_si512((void *)(d + i + 192), z);
+    }
+    for (; i + 64u <= bytes; i += 64u)
+      _mm512_storeu_si512((void *)(d + i), z);
   }
-  for (; i + 64 <= bytes; i += 64)
-    _mm512_storeu_si512((void *)(d + i), z);
-  for (; i + 8 <= bytes; i += 8) {
+  for (; i + 8u <= bytes; i += 8u) {
     uint64_t zv = 0;
     __builtin_memcpy(d + i, &zv, sizeof(zv));
   }

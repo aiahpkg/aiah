@@ -2218,49 +2218,42 @@ class MetalAdapterTests(unittest.TestCase):
                     model=model_path,
                 )
             try:
-                toks_a = [100 + i for i in range(300)]
-                toks_b = [2000 + i for i in range(300)]
-                toks_c = [4000 + i for i in range(300)]
-                toks_d = [6000 + i for i in range(300)]
+                templates = [[(idx + 1) * 1000 + i for i in range(300)] for idx in range(9)]
                 with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True):
-                    # Template A -> cold miss, saves slot 0 + RAM slot 1.
-                    self.assertEqual(adapter._prefix_plan(toks_a), (0, 288))
-                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 1))
-                    adapter.prefix_machine.mark_started()
-                    adapter.prefix_machine.mark_saved()
-                    adapter._commit_prefix_cache()
+                    # Fill RAM slots 1..8 with 8 distinct templates.
+                    for idx in range(8):
+                        self.assertEqual(adapter._prefix_plan(templates[idx]), (0, 288))
+                        self.assertEqual(
+                            (adapter._pending_reuse_slot, adapter._pending_save_ram_slot),
+                            (0, idx + 1),
+                        )
+                        adapter.prefix_machine.mark_started()
+                        adapter.prefix_machine.mark_saved()
+                        adapter._commit_prefix_cache()
 
-                    # Template B -> misses slot 0 (A), saves slot 0 + RAM slot 2.
-                    self.assertEqual(adapter._prefix_plan(toks_b), (0, 288))
-                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
-                    adapter.prefix_machine.mark_started()
-                    adapter.prefix_machine.mark_saved()
-                    adapter._commit_prefix_cache()
-
-                    # Template A again -> slot 0 holds B, but RAM slot 1 hits A at 288!
-                    self.assertEqual(adapter._prefix_plan(toks_a[:288] + [999, 998]), (288, 288))
+                    # Touch template 0 again -> slot 0 holds template 7, RAM slot 1 hits template 0 at 288!
+                    self.assertEqual(adapter._prefix_plan(templates[0][:288] + [999, 998]), (288, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (1, 0))
+                    self.assertTrue(adapter._pending_skip_slot0_save)
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
-                    # Template C -> saves into empty RAM slot 3.
-                    self.assertEqual(adapter._prefix_plan(toks_c), (0, 288))
-                    self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 3))
-                    adapter.prefix_machine.mark_started()
-                    adapter.prefix_machine.mark_saved()
-                    adapter._commit_prefix_cache()
-
-                    # Template D -> evicts LRU RAM slot 2 (B was oldest; A was touched more recently!).
-                    self.assertEqual(adapter._prefix_plan(toks_d), (0, 288))
+                    # Template 8 -> evicts LRU RAM slot 2 (template 1 was oldest; slot 1 was touched more recently!).
+                    self.assertEqual(adapter._prefix_plan(templates[8]), (0, 288))
                     self.assertEqual((adapter._pending_reuse_slot, adapter._pending_save_ram_slot), (0, 2))
                     adapter.prefix_machine.mark_started()
                     adapter.prefix_machine.mark_saved()
                     adapter._commit_prefix_cache()
 
-                    # A (slot 1) and C (slot 3) still hit!
-                    self.assertEqual(adapter._prefix_plan(toks_a[:288] + [777]), (288, 288))
+                    # Template 0 (slot 1) and Template 7 (slot 8) still hit!
+                    self.assertEqual(adapter._prefix_plan(templates[0][:288] + [777]), (288, 288))
                     self.assertEqual(adapter._pending_reuse_slot, 1)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+                    self.assertEqual(adapter._prefix_plan(templates[7][:288] + [776]), (288, 288))
+                    self.assertEqual(adapter._pending_reuse_slot, 8)
             finally:
                 adapter.close()
         finally:
@@ -2481,6 +2474,285 @@ class MetalAdapterTests(unittest.TestCase):
         self.assertEqual("".join(chunks), expected)
         self.assertEqual(res[0], expected)
         self.assertTrue(any(l <= 5 for l in decode_lens))
+
+    def test_ram_slot_hit_skips_slot0_checkpoint_and_parses_spec_stats(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-skip-slot0-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-skip-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path
+                )
+            try:
+                toks_a = [100 + i for i in range(300)]
+                toks_b = [2000 + i for i in range(300)]
+                fake_stdout = io.StringIO(
+                    "SMP workers ready: 4\n"
+                    "ISA: avx512-vnni\n"
+                    "guest-ready\n"
+                    "cache restored: 288\n"
+                    "spec-stats 4 9\n"
+                    "token 11\n"
+                    "token 22\n"
+                    "request-done\n"
+                )
+                fake_proc = mock.MagicMock()
+                fake_proc.pid = 77779
+                fake_proc.poll.return_value = None
+                fake_proc.wait.return_value = 0
+                fake_proc.stdin = io.StringIO()
+                fake_proc.stdout = fake_stdout
+
+                with mock.patch.object(adapter, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc):
+                    # Populate RAM slot 1 with A, and slot 0 + RAM slot 2 with B.
+                    adapter._prefix_plan(toks_a)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+                    adapter._prefix_plan(toks_b)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+
+                    # Hit RAM slot 1 with exact aligned length (288) -> must pass save_checkpoint=0 to guest!
+                    reuse, save = adapter._prefix_plan(toks_a[:288] + [999, 998])
+                    self.assertEqual((reuse, save), (288, 288))
+                    self.assertEqual(adapter._pending_reuse_slot, 1)
+                    self.assertTrue(adapter._pending_skip_slot0_save)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        out = adapter.generate(
+                            toks_a[:288] + [999, 998],
+                            2,
+                            reuse_checkpoint=reuse,
+                            save_checkpoint=save,
+                        )
+                    self.assertEqual(out, [11, 22])
+                    req = metal.struct.unpack(
+                        "<13I",
+                        metal._pread_exact(adapter._warm_sampler_fd, 52, metal.PERSISTENT_REQ_BYTES),
+                    )
+                    # Field 3 is reuse_checkpoint (288), field 4 is guest_save_checkpoint (0!), field 6 is reuse_slot (1).
+                    self.assertEqual(req[3], 288)
+                    self.assertEqual(req[4], 0)
+                    self.assertEqual(req[6], 1)
+                    telemetry = json.loads(
+                        [l for l in buf.getvalue().splitlines() if l.startswith("metal-generation ")][0]
+                        .removeprefix("metal-generation ")
+                    )
+                    self.assertEqual(telemetry["saved_prefix_tokens"], 288)
+                    self.assertEqual(telemetry["spec_events"], 4)
+                    self.assertEqual(telemetry["spec_accepted_drafts"], 9)
+                    adapter.prefix_machine.mark_started()
+                    adapter.prefix_machine.mark_saved()
+                    adapter._commit_prefix_cache()
+                    # Slot 0 still holds B because guest skipped model_checkpoint(0).
+                    self.assertEqual(adapter.prefix_cache["tokens"], toks_b[:288])
+            finally:
+                adapter.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+
+    def test_unconstrained_draft_hints_extract_tool_protocol_and_receipts(self):
+        frags_protocol = metal.MetalAdapter._build_draft_hint_fragments(
+            None,
+            [],
+            "none",
+            messages=[
+                {"role": "system", "content": "# Tool protocol\n- lookup_receipt: Get receipt.\n"},
+                {"role": "user", "content": "Look up receipt"},
+            ],
+        )
+        self.assertTrue(any("lookup_receipt" in f for f in frags_protocol))
+
+        frags_tool = metal.MetalAdapter._build_draft_hint_fragments(
+            None,
+            [],
+            "none",
+            messages=[
+                {"role": "user", "content": "Return only the receipt number."},
+                {"role": "tool", "tool_call_id": "c1", "content": '{"receipt":"ab12cd34"}'},
+            ],
+        )
+        self.assertTrue(any("ab12cd34" in f for f in frags_tool))
+
+        frags_word = metal.MetalAdapter._build_draft_hint_fragments(
+            None,
+            [],
+            "none",
+            messages=[{"role": "user", "content": "Reply with only the word OK."}],
+        )
+        self.assertTrue(any("OK" in f for f in frags_word))
+
+    def test_batched_sync_file_in_sync_out_batch_async_persist_and_preboot(self):
+        guest_dir = tempfile.mkdtemp(prefix="aiah-batch-guest-")
+        cache_dir = tempfile.mkdtemp(prefix="aiah-batch-cache-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-batch-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            # First adapter saves a persistent cache via sync-out-batch + async persist thread.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                adapter1._async_persist = True
+                writes_out = []
+
+                class FakeStdinOut:
+                    def write(self, data):
+                        writes_out.append(data)
+                        return len(data)
+                    def flush(self):
+                        pass
+                    def close(self):
+                        pass
+
+                fake_proc_out = mock.MagicMock()
+                fake_proc_out.pid = 77781
+                fake_proc_out.poll.return_value = None
+                fake_proc_out.wait.return_value = 0
+                fake_proc_out.stdin = FakeStdinOut()
+                fake_proc_out.stdout = io.StringIO("synced\n")
+                adapter1._warm_proc = fake_proc_out
+
+                tokens = [100 + i for i in range(160)]
+                adapter1._prefix_plan(tokens)
+                adapter1.prefix_machine.mark_started()
+                adapter1.prefix_machine.mark_saved()
+                adapter1._commit_prefix_cache()
+                # Single batched sync-out-batch command instead of 66 round-trips!
+                self.assertEqual(len(writes_out), 1)
+                self.assertTrue(writes_out[0].startswith("sync-out-batch\n"))
+                self.assertTrue(writes_out[0].endswith("\nend\n"))
+            finally:
+                # close() must join the background flush thread before returning.
+                adapter1.close()
+
+            meta_path = pathlib.Path(cache_dir) / "prefix-cache.json"
+            bin_path = pathlib.Path(cache_dir) / "prefix-cache.bin"
+            self.assertTrue(meta_path.is_file())
+            self.assertTrue(bin_path.is_file())
+
+            # Second adapter defers binary load for warm guest and uses sync-file-in during background pre-boot!
+            writes_in = []
+
+            class FakeStdinIn:
+                def write(self, data):
+                    writes_in.append(data)
+                    return len(data)
+                def flush(self):
+                    pass
+                def close(self):
+                    pass
+
+            fake_proc_in = mock.MagicMock()
+            fake_proc_in.pid = 77782
+            fake_proc_in.poll.return_value = None
+            fake_proc_in.wait.return_value = 0
+            fake_proc_in.stdin = FakeStdinIn()
+            fake_proc_in.stdout = io.StringIO("SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\nsynced\n")
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
+                 mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
+                adapter2 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=metal.DEFAULT_CONTEXT, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                with mock.patch.object(adapter2, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc_in):
+                    self.assertIsNotNone(adapter2._deferred_prefix_bin)
+                    t = adapter2.start_warm_guest_background()
+                    self.assertIsNotNone(t)
+                    t.join(timeout=5)
+                    self.assertIs(adapter2._warm_proc, fake_proc_in)
+                    self.assertIsNone(adapter2._deferred_prefix_bin)
+                    self.assertEqual(len(writes_in), 1)
+                    self.assertTrue(writes_in[0].startswith(f"sync-file-in 144 {bin_path}\n"))
+                    self.assertTrue(writes_in[0].endswith("\nend\n"))
+            finally:
+                adapter2.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_tokenizer_process_dedupes_repeat_template_static_probe_and_batch_hints(self):
+        ops = []
+
+        class FakeTokProc(metal.TokenizerProcess):
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.child = None
+
+            def request(self, payload):
+                op = payload["op"]
+                ops.append(op)
+                if op == "apply-template":
+                    return {"prompt": "<|im_start|>assistant\n<think>\n"}
+                if op == "prompt-tokens":
+                    return {"tokens": [10, 20, 30, 40, 50]}
+                if op == "tokenize":
+                    # Return 2 fragments separated by ENDOFTEXT_TOKEN_ID (248044).
+                    parts = payload["content"].split("<|endoftext|>")
+                    out = []
+                    for idx, _ in enumerate(parts):
+                        if idx:
+                            out.append(metal.ENDOFTEXT_TOKEN_ID)
+                        out.extend([100 + idx, 200 + idx, 300 + idx])
+                    return {"tokens": out}
+                raise AssertionError(f"unexpected op {op}")
+
+            def close(self):
+                pass
+
+        adapter = metal.MetalAdapter("/tmp/guest", FakeTokProc())
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}]
+        # First prompt_tokens runs apply-template + prompt-tokens (2 IPCs).
+        t1 = adapter.prompt_tokens(msgs)
+        self.assertEqual(t1, [10, 20, 30, 40, 50])
+        self.assertEqual(ops, ["apply-template", "prompt-tokens"])
+        # Exact repeat (e.g. /input_tokens -> /chat/completions) runs 0 IPCs!
+        t2 = adapter.prompt_tokens(msgs)
+        self.assertEqual(t2, [10, 20, 30, 40, 50])
+        self.assertEqual(ops, ["apply-template", "prompt-tokens"])
+
+        # Static probe caches probe tokens so second call uses 0 IPCs.
+        ops.clear()
+        adapter.static_prefix_checkpoint(msgs, full_tokens=list(range(40)))
+        self.assertTrue(adapter._last_static_probe_used_ipc)
+        self.assertEqual(ops, ["apply-template", "prompt-tokens"])
+        ops.clear()
+        adapter.static_prefix_checkpoint(msgs, full_tokens=list(range(40)))
+        self.assertFalse(adapter._last_static_probe_used_ipc)
+        self.assertEqual(ops, [])
+
+        # Batch hint tokenization runs 1 tokenize IPC for multiple fragments!
+        ops.clear()
+        fmt = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "r",
+                "schema": {
+                    "type": "object",
+                    "properties": {"v": {"enum": ["a", "b"]}},
+                },
+            },
+        }
+        adapter._prepare_draft_hints(fmt, [], "auto")
+        self.assertEqual(ops, ["tokenize"])
+        self.assertGreaterEqual(len(adapter._active_draft_hints), 2)
 
 
 if __name__ == "__main__":

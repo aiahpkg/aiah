@@ -42,6 +42,7 @@ export async function buildGuest(
   const compile = [
     '--target=x86_64-none-elf',
     '-O3',
+    '-mtune=icelake-server',
     '-falign-loops=32',
     '-falign-functions=64',
     '-fno-math-errno',

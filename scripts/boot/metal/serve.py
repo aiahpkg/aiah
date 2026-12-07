@@ -42,6 +42,8 @@ CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
 LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
 PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v2"
 PREFIX_CHECKPOINT_TOKENS = 16
+RAM_PREFIX_SLOT_IDS = tuple(range(1, 9))
+ENDOFTEXT_TOKEN_ID = 248044
 MODEL_ID = "llama-server"
 
 
@@ -203,11 +205,18 @@ class PrefixCacheMachine(StateMachine):
         self.pending["checkpoint"] = acknowledged
         self.pending["confirmed_on_cancel"] = True
 
-    def commit(self, context, model_identity, abi):
+    def commit(self, context, model_identity, abi, keep_existing=False):
         if self.state not in (PrefixCacheState.IN_FLIGHT, PrefixCacheState.CANCELLED_CONFIRMED):
             raise StateTransitionError(
                 f"Cannot commit prefix cache from state {self.state.value}"
             )
+        if keep_existing:
+            if self.cache is not None:
+                self.transition(PrefixCacheState.READY)
+            else:
+                self.transition(PrefixCacheState.EMPTY)
+            self.pending = None
+            return
         pending = self.pending
         if pending and pending["checkpoint"] > 0:
             self.transition(PrefixCacheState.READY)
@@ -415,6 +424,12 @@ class MetalAdapter:
         self._warm_sampler_path = None
         self._warm_vcpus = None
         self._warm_isa = None
+        self._warm_boot_lock = threading.Lock()
+        self._warm_boot_thread = None
+        self._persist_lock = threading.Lock()
+        self._persist_thread = None
+        self._async_persist = False
+        self._deferred_prefix_bin = None
         self._ram_prefix_slots = {}
         self._ram_prefix_clock = 0
         self._ram_prefix_max_tokens = 1024
@@ -422,11 +437,17 @@ class MetalAdapter:
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_skip_slot0_save = False
         self._pending_hint_tokens = []
         self._pending_hint_key = None
         self._seeded_hint_keys = set()
         self._active_draft_hints = []
         self._hint_sequences_cache = {}
+        self._last_template_key = None
+        self._last_template_tokens = None
+        self._last_template_opens_think = False
+        self._static_probe_cache = {}
+        self._last_static_probe_used_ipc = False
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
@@ -437,7 +458,9 @@ class MetalAdapter:
                 global_cache_bytes + LOCAL_CHECKPOINT_BYTES * 2
                 <= cache_capacity(model_size)
             )
-            self.high_ram_fd, self.high_ram_path = tempfile.mkstemp(prefix="aiah-metal-high-")
+            self.high_ram_fd, self.high_ram_path = tempfile.mkstemp(
+                prefix="aiah-metal-high-", dir=self._sampler_temp_dir()
+            )
             os.fchmod(self.high_ram_fd, 0o600)
             os.ftruncate(self.high_ram_fd, self.high_ram_bytes)
             try:
@@ -484,11 +507,13 @@ class MetalAdapter:
         self.last_prefix_mismatch_at = None
         self._persist_next_commit = True
         self._pending_full_tokens = None
+        self._deferred_prefix_bin = None
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_skip_slot0_save = False
 
     def _best_ram_slot_hit(self, tokens):
         if not self._ram_prefix_slots or not self.prefix_cache_enabled or self.high_ram_path is None:
@@ -521,14 +546,14 @@ class MetalAdapter:
                 self._ram_prefix_clock += 1
                 entry["last_used"] = self._ram_prefix_clock
                 return 0
-        for slot_id in (1, 2, 3):
+        for slot_id in RAM_PREFIX_SLOT_IDS:
             if slot_id != exclude_slot and slot_id not in self._ram_prefix_slots:
                 return slot_id
         candidates = [
-            s for s in (1, 2, 3) if s != reuse_slot and s != exclude_slot
+            s for s in RAM_PREFIX_SLOT_IDS if s != reuse_slot and s != exclude_slot
         ]
         if not candidates:
-            candidates = [s for s in (1, 2, 3) if s != exclude_slot] or [1, 2, 3]
+            candidates = [s for s in RAM_PREFIX_SLOT_IDS if s != exclude_slot] or list(RAM_PREFIX_SLOT_IDS)
         return min(candidates, key=lambda s: self._ram_prefix_slots[s].get("last_used", 0))
 
     def _prefix_cache_hits(self, tokens):
@@ -560,6 +585,7 @@ class MetalAdapter:
         full_tokens=None,
     ):
         """Return the aligned checkpoint of the leading static system/developer + tools prefix."""
+        self._last_static_probe_used_ipc = False
         if not isinstance(messages, list) or not messages:
             return 0
         leading_messages = []
@@ -572,16 +598,40 @@ class MetalAdapter:
         # Chat templates such as Qwen3.5 require at least one user turn, so
         # always append an empty user message when probing the leading static prefix.
         probe_messages = [*leading_messages, {"role": "user", "content": ""}]
-        try:
-            static_tokens = self.prompt_tokens(
-                probe_messages,
-                response_format=response_format,
-                tools=tools,
-                tool_choice=tool_choice,
-                parallel_tool_calls=parallel_tool_calls,
-            )
-        except AdapterError:
-            return 0
+        probe_key = None
+        static_tokens = None
+        if isinstance(self.tokenizer, TokenizerProcess):
+            try:
+                probe_key = json.dumps(
+                    {
+                        "messages": probe_messages,
+                        "response_format": response_format,
+                        "tools": tools,
+                        "tool_choice": tool_choice,
+                        "parallel_tool_calls": parallel_tool_calls,
+                    },
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                static_tokens = self._static_probe_cache.get(probe_key)
+            except (TypeError, ValueError):
+                probe_key = None
+        if static_tokens is None:
+            self._last_static_probe_used_ipc = True
+            try:
+                static_tokens = self.prompt_tokens(
+                    probe_messages,
+                    response_format=response_format,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    parallel_tool_calls=parallel_tool_calls,
+                )
+            except AdapterError:
+                return 0
+            if probe_key is not None:
+                if len(self._static_probe_cache) >= 64:
+                    self._static_probe_cache.clear()
+                self._static_probe_cache[probe_key] = list(static_tokens)
         if full_tokens is None:
             full_tokens = self.prompt_tokens(
                 messages,
@@ -691,6 +741,14 @@ class MetalAdapter:
             if slot2 > 0:
                 self._pending_save_checkpoint_2 = aligned_static
                 self._pending_save_ram_slot_2 = slot2
+        self._pending_skip_slot0_save = bool(
+            reuse_slot > 0
+            and not self._persist_next_commit
+            and full_save == reuse
+            and save == reuse
+            and self._pending_save_ram_slot == 0
+            and self._pending_save_ram_slot_2 == 0
+        )
         self.prefix_machine.plan(tokens, save, reuse)
         return reuse, save
 
@@ -749,10 +807,40 @@ class MetalAdapter:
             segments_per_slice.append((size, segments))
         return segments_per_slice
 
+    def _materialize_deferred_prefix_bin(self):
+        deferred = self._deferred_prefix_bin
+        if deferred is None or self.high_ram_fd is None or self.checkpoint_marker_offset is None:
+            return
+        bin_path, checkpoint = deferred
+        slices = self._prefix_cache_slices(checkpoint)
+        if slices is None:
+            self._deferred_prefix_bin = None
+            return
+        with open(bin_path, "rb") as bin_file:
+            for _size, segments in slices:
+                for fd_offset, chunk_len in segments:
+                    remaining = chunk_len
+                    pos = fd_offset
+                    while remaining > 0:
+                        step = min(remaining, 4 * 1024 * 1024)
+                        chunk = bin_file.read(step)
+                        if len(chunk) != step:
+                            raise EOFError("Truncated prefix cache binary")
+                        _pwrite_all(self.high_ram_fd, chunk, pos)
+                        remaining -= step
+                        pos += step
+        _pwrite_all(
+            self.high_ram_fd,
+            checkpoint.to_bytes(4, "little"),
+            self.checkpoint_marker_offset,
+        )
+        self._deferred_prefix_bin = None
+
     def _load_persistent_prefix_cache(self):
         self.persistent_checkpoint = 0
         self.persistent_last_tokens = None
         self._allow_persistent_promotion = False
+        self._deferred_prefix_bin = None
         if (
             self.prefix_cache_dir is None
             or not self.prefix_cache_enabled
@@ -801,23 +889,29 @@ class MetalAdapter:
                 bin_stat = os.fstat(bin_file.fileno())
                 if not stat.S_ISREG(bin_stat.st_mode) or bin_stat.st_size != expected_bin_bytes:
                     return
-                for _size, segments in slices:
-                    for fd_offset, chunk_len in segments:
-                        remaining = chunk_len
-                        pos = fd_offset
-                        while remaining > 0:
-                            step = min(remaining, 4 * 1024 * 1024)
-                            chunk = bin_file.read(step)
-                            if len(chunk) != step:
-                                raise EOFError("Truncated prefix cache binary")
-                            _pwrite_all(self.high_ram_fd, chunk, pos)
-                            remaining -= step
-                            pos += step
-            _pwrite_all(
-                self.high_ram_fd,
-                checkpoint.to_bytes(4, "little"),
-                self.checkpoint_marker_offset,
-            )
+                if self._can_use_warm_guest():
+                    # Warm guest will load prefix-cache.bin directly via sync-file-in
+                    # during background pre-boot, avoiding a 50+ MiB copy through high_ram_fd.
+                    self._deferred_prefix_bin = (str(bin_path), checkpoint)
+                else:
+                    for _size, segments in slices:
+                        for fd_offset, chunk_len in segments:
+                            remaining = chunk_len
+                            pos = fd_offset
+                            while remaining > 0:
+                                step = min(remaining, 4 * 1024 * 1024)
+                                chunk = bin_file.read(step)
+                                if len(chunk) != step:
+                                    raise EOFError("Truncated prefix cache binary")
+                                _pwrite_all(self.high_ram_fd, chunk, pos)
+                                remaining -= step
+                                pos += step
+            if self._deferred_prefix_bin is None:
+                _pwrite_all(
+                    self.high_ram_fd,
+                    checkpoint.to_bytes(4, "little"),
+                    self.checkpoint_marker_offset,
+                )
             self.prefix_machine.set_cache({
                 "abi": PREFIX_CACHE_ABI,
                 "context": self.context,
@@ -833,6 +927,68 @@ class MetalAdapter:
             self.persistent_checkpoint = 0
             self.persistent_last_tokens = None
             self._allow_persistent_promotion = False
+            self._deferred_prefix_bin = None
+
+    def _join_persist_thread(self):
+        thread = self._persist_thread
+        if thread is not None:
+            thread.join()
+            if self._persist_thread is thread:
+                self._persist_thread = None
+
+    @staticmethod
+    def _write_persistent_files(prefix_cache_dir, high_ram_fd, slices, payload):
+        tmp_bin_path = None
+        tmp_json_path = None
+        try:
+            os.makedirs(prefix_cache_dir, mode=0o700, exist_ok=True)
+            bin_path = prefix_cache_dir / "prefix-cache.bin"
+            json_path = prefix_cache_dir / "prefix-cache.json"
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=prefix_cache_dir,
+                prefix=".prefix-cache.bin.",
+                delete=False,
+            ) as tmp_bin:
+                tmp_bin_path = tmp_bin.name
+                os.fchmod(tmp_bin.fileno(), 0o600)
+                for _size, segments in slices:
+                    for fd_offset, chunk_len in segments:
+                        remaining = chunk_len
+                        pos = fd_offset
+                        while remaining > 0:
+                            step = min(remaining, 4 * 1024 * 1024)
+                            tmp_bin.write(_pread_exact(high_ram_fd, step, pos))
+                            remaining -= step
+                            pos += step
+                tmp_bin.flush()
+            os.replace(tmp_bin_path, bin_path)
+            tmp_bin_path = None
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=prefix_cache_dir,
+                prefix=".prefix-cache.json.",
+                delete=False,
+            ) as tmp_json:
+                tmp_json_path = tmp_json.name
+                os.fchmod(tmp_json.fileno(), 0o600)
+                json.dump(payload, tmp_json, separators=(",", ":"))
+                tmp_json.flush()
+            os.replace(tmp_json_path, json_path)
+            tmp_json_path = None
+            return True
+        except (OSError, ValueError, TypeError, EOFError) as error:
+            print(f"metal-prefix-cache-save-failed error={error}", file=sys.stderr, flush=True)
+            return False
+        finally:
+            for leftover in (tmp_bin_path, tmp_json_path):
+                if leftover is not None:
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
 
     def _save_persistent_prefix_cache(self, last_tokens=None):
         cache = self.prefix_machine.cache
@@ -859,82 +1015,55 @@ class MetalAdapter:
         slices = self._prefix_cache_slices(checkpoint)
         if slices is None:
             return False
+        self._join_persist_thread()
         if self._warm_proc is not None and self._warm_proc.poll() is None:
-            for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
-                self._warm_proc.stdin.write(f"sync-out {fd_offset} {chunk_len}\n")
-                self._warm_proc.stdin.flush()
-                if self._warm_proc.stdout.readline().strip() != "synced":
-                    return False
+            ranges = [(0, 4)] + [seg for _size, segments in slices for seg in segments]
+            batch = ["sync-out-batch\n"]
+            batch.extend(f"{fd_offset} {chunk_len}\n" for fd_offset, chunk_len in ranges)
+            batch.append("end\n")
+            self._warm_proc.stdin.write("".join(batch))
+            self._warm_proc.stdin.flush()
+            if self._warm_proc.stdout.readline().strip() != "synced":
+                return False
         if last_tokens is None:
             last_tokens = getattr(self, "_last_full_tokens", None)
         model_size = self.prefix_model_identity[2]
-        tmp_bin_path = None
-        tmp_json_path = None
-        try:
-            os.makedirs(self.prefix_cache_dir, mode=0o700, exist_ok=True)
-            bin_path = self.prefix_cache_dir / "prefix-cache.bin"
-            json_path = self.prefix_cache_dir / "prefix-cache.json"
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=self.prefix_cache_dir,
-                prefix=".prefix-cache.bin.",
-                delete=False,
-            ) as tmp_bin:
-                tmp_bin_path = tmp_bin.name
-                os.fchmod(tmp_bin.fileno(), 0o600)
-                for _size, segments in slices:
-                    for fd_offset, chunk_len in segments:
-                        remaining = chunk_len
-                        pos = fd_offset
-                        while remaining > 0:
-                            step = min(remaining, 4 * 1024 * 1024)
-                            tmp_bin.write(_pread_exact(self.high_ram_fd, step, pos))
-                            remaining -= step
-                            pos += step
-                tmp_bin.flush()
-            os.replace(tmp_bin_path, bin_path)
-            tmp_bin_path = None
+        payload = {
+            "abi": PREFIX_CACHE_ABI,
+            "context": self.context,
+            "model_size": model_size,
+            "checkpoint": checkpoint,
+            "tokens": list(tokens),
+        }
+        if (
+            isinstance(last_tokens, list)
+            and len(last_tokens) >= checkpoint
+            and not any(type(t) is not int or not 0 <= t < VOCAB for t in last_tokens)
+        ):
+            payload["last_tokens"] = list(last_tokens)
+        if self._async_persist:
+            prefix_dir = self.prefix_cache_dir
+            high_fd = self.high_ram_fd
 
-            payload = {
-                "abi": PREFIX_CACHE_ABI,
-                "context": self.context,
-                "model_size": model_size,
-                "checkpoint": checkpoint,
-                "tokens": list(tokens),
-            }
-            if (
-                isinstance(last_tokens, list)
-                and len(last_tokens) >= checkpoint
-                and not any(type(t) is not int or not 0 <= t < VOCAB for t in last_tokens)
-            ):
-                payload["last_tokens"] = list(last_tokens)
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.prefix_cache_dir,
-                prefix=".prefix-cache.json.",
-                delete=False,
-            ) as tmp_json:
-                tmp_json_path = tmp_json.name
-                os.fchmod(tmp_json.fileno(), 0o600)
-                json.dump(payload, tmp_json, separators=(",", ":"))
-                tmp_json.flush()
-            os.replace(tmp_json_path, json_path)
-            tmp_json_path = None
+            def _flush_worker():
+                with self._persist_lock:
+                    self._write_persistent_files(prefix_dir, high_fd, slices, payload)
+
+            thread = threading.Thread(target=_flush_worker, name="metal-prefix-flush", daemon=True)
+            self._persist_thread = thread
+            thread.start()
             return True
-        except (OSError, ValueError, TypeError, EOFError) as error:
-            print(f"metal-prefix-cache-save-failed error={error}", file=sys.stderr, flush=True)
-            return False
-        finally:
-            for leftover in (tmp_bin_path, tmp_json_path):
-                if leftover is not None:
-                    try:
-                        os.unlink(leftover)
-                    except OSError:
-                        pass
+        return self._write_persistent_files(self.prefix_cache_dir, self.high_ram_fd, slices, payload)
 
     def _commit_prefix_cache(self):
-        self.prefix_machine.commit(self.context, self.prefix_model_identity, PREFIX_CACHE_ABI)
+        skip_slot0 = getattr(self, "_pending_skip_slot0_save", False)
+        self._pending_skip_slot0_save = False
+        self.prefix_machine.commit(
+            self.context,
+            self.prefix_model_identity,
+            PREFIX_CACHE_ABI,
+            keep_existing=skip_slot0,
+        )
         cache = self.prefix_machine.cache
         if self._pending_reuse_slot in self._ram_prefix_slots:
             self._ram_prefix_clock += 1
@@ -968,7 +1097,8 @@ class MetalAdapter:
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
         if (
-            self.prefix_cache_dir is not None
+            not skip_slot0
+            and self.prefix_cache_dir is not None
             and cache is not None
             and getattr(self, "_persist_next_commit", True)
         ):
@@ -1004,7 +1134,7 @@ class MetalAdapter:
                 pass
         return None
 
-    def _close_warm_guest(self):
+    def _close_warm_guest_locked(self):
         proc = self._warm_proc
         self._warm_proc = None
         self._warm_vcpus = None
@@ -1014,6 +1144,7 @@ class MetalAdapter:
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_skip_slot0_save = False
         self._pending_hint_tokens = []
         self._pending_hint_key = None
         self._seeded_hint_keys.clear()
@@ -1056,10 +1187,19 @@ class MetalAdapter:
                 pass
             self._warm_sampler_path = None
 
-    def _ensure_warm_guest(self):
+    def _close_warm_guest(self):
+        with self._warm_boot_lock:
+            self._close_warm_guest_locked()
+
+    def _ensure_warm_guest_locked(self):
         if self._warm_proc is not None and self._warm_proc.poll() is None:
             return self._warm_proc
-        self._close_warm_guest()
+        if (
+            self._warm_proc is not None
+            or self._warm_sampler_fd is not None
+            or self._warm_sampler_path is not None
+        ):
+            self._close_warm_guest_locked()
         kvm_bin = os.environ["AIAH_METAL_KVM_BIN"]
         model_fd = os.open(self.model_path, os.O_RDONLY)
         try:
@@ -1137,17 +1277,57 @@ class MetalAdapter:
                 ):
                     slices = self._prefix_cache_slices(cache["checkpoint"])
                     if slices is not None:
-                        for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
-                            proc.stdin.write(f"sync-in {fd_offset} {chunk_len}\n")
+                        deferred = self._deferred_prefix_bin
+                        if deferred is not None and deferred[1] == cache["checkpoint"]:
+                            bin_path, cp = deferred
+                            batch = [f"sync-file-in {cp} {bin_path}\n"]
+                            batch.extend(
+                                f"{fd_offset} {chunk_len}\n"
+                                for _size, segments in slices
+                                for fd_offset, chunk_len in segments
+                            )
+                            batch.append("end\n")
+                            proc.stdin.write("".join(batch))
                             proc.stdin.flush()
                             if proc.stdout.readline().strip() != "synced":
-                                self._close_warm_guest()
+                                self._close_warm_guest_locked()
+                                raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
+                            self._deferred_prefix_bin = None
+                        else:
+                            ranges = [(0, 4)] + [seg for _size, segments in slices for seg in segments]
+                            batch = ["sync-in-batch\n"]
+                            batch.extend(f"{fd_offset} {chunk_len}\n" for fd_offset, chunk_len in ranges)
+                            batch.append("end\n")
+                            proc.stdin.write("".join(batch))
+                            proc.stdin.flush()
+                            if proc.stdout.readline().strip() != "synced":
+                                self._close_warm_guest_locked()
                                 raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
                 return proc
-        self._close_warm_guest()
+        self._close_warm_guest_locked()
         raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
 
+    def _ensure_warm_guest(self):
+        with self._warm_boot_lock:
+            return self._ensure_warm_guest_locked()
+
+    def start_warm_guest_background(self):
+        if not self._can_use_warm_guest():
+            return None
+
+        def _boot():
+            try:
+                self._ensure_warm_guest()
+            except Exception as error:
+                print(f"metal-warm-preboot-failed error={error}", file=sys.stderr, flush=True)
+
+        thread = threading.Thread(target=_boot, name="metal-warm-preboot", daemon=True)
+        self._warm_boot_thread = thread
+        thread.start()
+        return thread
+
     def close(self):
+        self._join_persist_thread()
         self._close_warm_guest()
         child = self.child
         if child is not None and child.poll() is None:
@@ -1189,7 +1369,7 @@ class MetalAdapter:
             return "".join(parts)
         raise AdapterError("message content must be text")
 
-    def prompt_tokens(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True):
+    def _build_template_payload(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True):
         if isinstance(response_format, dict) and response_format.get("type") == "text":
             response_format = None
         if not isinstance(messages, list) or not messages:
@@ -1244,17 +1424,51 @@ class MetalAdapter:
         template_payload = {"messages": prepared, "tools": template_tools, "tool_choice": template_choice, "parallel_tool_calls": parallel_tool_calls}
         if response_format is not None:
             template_payload["response_format"] = response_format
+        return template_payload
+
+    def _restore_template_state(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True, tokens=None):
+        template_payload = self._build_template_payload(
+            messages, response_format, tools, tool_choice, parallel_tool_calls
+        )
+        template_key = json.dumps(template_payload, separators=(",", ":"), sort_keys=True)
         template = self.tokenizer_request("apply-template", template_payload)
         prompt = template.get("prompt") if isinstance(template, dict) else None
         if not isinstance(prompt, str):
             raise AdapterError("Tokenizer helper did not return a rendered prompt", 502, "tokenizer_error")
         last_think = prompt.rfind("<think>")
         last_end_think = prompt.rfind("</think>")
-        self.last_prompt_opens_think = last_think >= 0 and last_end_think < last_think
+        opens_think = last_think >= 0 and last_end_think < last_think
+        self.last_prompt_opens_think = opens_think
+        self._last_template_key = template_key
+        self._last_template_opens_think = opens_think
+        self._last_template_tokens = list(tokens) if tokens is not None else None
+
+    def prompt_tokens(self, messages, response_format=None, tools=None, tool_choice=None, parallel_tool_calls=True):
+        template_payload = self._build_template_payload(
+            messages, response_format, tools, tool_choice, parallel_tool_calls
+        )
+        template_key = None
+        if isinstance(self.tokenizer, TokenizerProcess):
+            template_key = json.dumps(template_payload, separators=(",", ":"), sort_keys=True)
+            if template_key == self._last_template_key and self._last_template_tokens is not None:
+                self.last_prompt_opens_think = self._last_template_opens_think
+                return list(self._last_template_tokens)
+        template = self.tokenizer_request("apply-template", template_payload)
+        prompt = template.get("prompt") if isinstance(template, dict) else None
+        if not isinstance(prompt, str):
+            raise AdapterError("Tokenizer helper did not return a rendered prompt", 502, "tokenizer_error")
+        last_think = prompt.rfind("<think>")
+        last_end_think = prompt.rfind("</think>")
+        opens_think = last_think >= 0 and last_end_think < last_think
+        self.last_prompt_opens_think = opens_think
         encoded = self.tokenizer_request("prompt-tokens", {})
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
             raise AdapterError("Tokenizer helper returned invalid token IDs", 502, "tokenizer_error")
+        if template_key is not None:
+            self._last_template_key = template_key
+            self._last_template_tokens = list(tokens)
+            self._last_template_opens_think = opens_think
         return tokens
 
     @staticmethod
@@ -1378,12 +1592,12 @@ class MetalAdapter:
         return variants
 
     @classmethod
-    def _build_draft_hint_fragments(cls, fmt, tools, choice):
+    def _build_draft_hint_fragments(cls, fmt, tools, choice, messages=None):
         fragments = []
         seen = set()
 
         def add_frag(text):
-            if text not in seen:
+            if text and text not in seen:
                 seen.add(text)
                 fragments.append(text)
 
@@ -1442,39 +1656,120 @@ class MetalAdapter:
                         add_frag(
                             f"<tool_call>\n<function={name}>\n{''.join(enum_parts)}</function>\n</tool_call>"
                         )
+        # Seed draft hints for unconstrained (!sampler_enabled) calls as well:
+        # prompt-injected tool protocols, short tool-result receipts/values, and
+        # explicit single-word reply directives.
+        if isinstance(messages, list) and not fragments:
+            protocol_names = []
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = msg.get("role")
+                raw_content = msg.get("content")
+                if not isinstance(raw_content, str) or not raw_content:
+                    continue
+                if role in ("system", "developer") and "# Tool protocol" in raw_content:
+                    for match in re.finditer(
+                        r'(?m)^[-*]\s+`?([A-Za-z0-9_-]{1,64})`?\s*[:(]|"name"\s*:\s*"([A-Za-z0-9_-]{1,64})"',
+                        raw_content,
+                    ):
+                        tname = match.group(1) or match.group(2)
+                        if tname and tname not in protocol_names:
+                            protocol_names.append(tname)
+                            if len(protocol_names) >= 6:
+                                break
+                elif role == "tool" and len(raw_content) <= 512:
+                    stripped = raw_content.strip()
+                    try:
+                        parsed_tool = json.loads(stripped)
+                    except (ValueError, json.JSONDecodeError):
+                        parsed_tool = None
+                    if isinstance(parsed_tool, dict):
+                        for val in list(parsed_tool.values())[:4]:
+                            if isinstance(val, (str, int, float)) and not isinstance(val, bool):
+                                text_val = str(val).strip()
+                                if 2 <= len(text_val) <= 64:
+                                    add_frag("</think>\n\n" + text_val)
+                    elif 2 <= len(stripped) <= 64:
+                        add_frag("</think>\n\n" + stripped)
+            for tname in protocol_names:
+                add_frag(f'</think>\n\n{{"tool_calls":[{{"name":"{tname}","arguments":{{}}}}]}}')
+                add_frag(f"</think>\n\n<tool_call>\n<function={tname}>\n</function>\n</tool_call>")
+            if not fragments:
+                for msg in reversed(messages):
+                    if isinstance(msg, dict) and msg.get("role") == "user" and isinstance(msg.get("content"), str):
+                        m = re.search(r"\bword\s+['\"`]?([A-Za-z0-9_-]{1,32})['\"`]?", msg["content"])
+                        if m:
+                            add_frag("</think>\n\n" + m.group(1))
+                        break
         return fragments
 
-    def _prepare_draft_hints(self, fmt, tools, choice):
+    def _prepare_draft_hints(self, fmt, tools, choice, messages=None):
         self._pending_hint_tokens = []
         self._pending_hint_key = None
         self._active_draft_hints = []
-        fragments = self._build_draft_hint_fragments(fmt, tools, choice)
+        fragments = self._build_draft_hint_fragments(fmt, tools, choice, messages=messages)
         if not fragments:
             return
         key = "\0".join(fragments)
         cached_seqs = self._hint_sequences_cache.get(key)
         if cached_seqs is None:
-            cached_seqs = []
-            for frag in fragments:
+            cached_seqs = None
+            if (
+                isinstance(self.tokenizer, TokenizerProcess)
+                and len(fragments) > 1
+                and all("<|endoftext|>" not in f for f in fragments)
+            ):
                 try:
                     encoded = self.tokenizer_request(
                         "tokenize",
-                        {"content": frag, "add_special": False, "parse_special": True},
+                        {
+                            "content": "<|endoftext|>".join(fragments),
+                            "add_special": False,
+                            "parse_special": True,
+                        },
                     )
+                    toks = encoded.get("tokens") if isinstance(encoded, dict) else None
+                    if isinstance(toks, list):
+                        groups = []
+                        cur = []
+                        for t in toks:
+                            if t == ENDOFTEXT_TOKEN_ID:
+                                groups.append(cur)
+                                cur = []
+                            elif type(t) is int and 0 <= t < VOCAB:
+                                cur.append(t)
+                        groups.append(cur)
+                        if len(groups) == len(fragments):
+                            cached_seqs = [g for g in groups if len(g) >= 3]
                 except Exception:
                     return
-                toks = encoded.get("tokens") if isinstance(encoded, dict) else None
-                if not isinstance(toks, list):
-                    continue
-                valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
-                if len(valid) >= 3:
-                    cached_seqs.append(valid)
+            if cached_seqs is None:
+                cached_seqs = []
+                for frag in fragments:
+                    try:
+                        encoded = self.tokenizer_request(
+                            "tokenize",
+                            {"content": frag, "add_special": False, "parse_special": True},
+                        )
+                    except Exception:
+                        return
+                    toks = encoded.get("tokens") if isinstance(encoded, dict) else None
+                    if not isinstance(toks, list):
+                        continue
+                    valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
+                    if len(valid) >= 3:
+                        cached_seqs.append(valid)
+            if len(self._hint_sequences_cache) >= 64:
+                self._hint_sequences_cache.clear()
             self._hint_sequences_cache[key] = cached_seqs
         if not cached_seqs:
             return
         self._active_draft_hints = cached_seqs
         if not self._can_use_warm_guest() or key in self._seeded_hint_keys:
             return
+        if len(self._seeded_hint_keys) >= 256:
+            self._seeded_hint_keys.clear()
         hint_tokens = []
         for valid in cached_seqs:
             if hint_tokens:
@@ -1521,6 +1816,8 @@ class MetalAdapter:
         last_saved = 0
         use_warm = False
         warm_completed = False
+        skip_slot0_save = False
+        guest_save_checkpoint = save_checkpoint
         run = GuestRunMachine()
 
         def stop_child():
@@ -1564,6 +1861,16 @@ class MetalAdapter:
             hint_key = self._pending_hint_key
             self._pending_hint_key = None
             use_warm = self._can_use_warm_guest()
+            skip_slot0_save = bool(
+                use_warm
+                and getattr(self, "_pending_skip_slot0_save", False)
+                and reuse_slot > 0
+                and save_checkpoint == reuse_checkpoint
+                and save_ram_slot == 0
+                and save_ram_slot_2 == 0
+                and not getattr(self, "_persist_next_commit", False)
+            )
+            guest_save_checkpoint = 0 if skip_slot0_save else save_checkpoint
             if use_warm:
                 token_csv = (",".join(map(str, tokens)) + "\0").encode("ascii")
                 if len(token_csv) > SAMPLER_BYTES - TOKEN_BASE_BYTES:
@@ -1602,7 +1909,7 @@ class MetalAdapter:
                         0,
                         1 if sampler is not None else 0,
                         reuse_checkpoint,
-                        save_checkpoint,
+                        guest_save_checkpoint,
                         0,
                         reuse_slot,
                         save_ram_slot,
@@ -1615,6 +1922,8 @@ class MetalAdapter:
                     PERSISTENT_REQ_BYTES,
                 )
             else:
+                if self._deferred_prefix_bin is not None:
+                    self._materialize_deferred_prefix_bin()
                 child_env = {**os.environ, "AIAH_CONTEXT": str(self.context)}
                 if self.high_ram_path is not None:
                     child_env["AIAH_METAL_HIGH_RAM_FILE"] = self.high_ram_path
@@ -1699,12 +2008,18 @@ class MetalAdapter:
                         if parsed:
                             profile = parsed
                         continue
+                    if line.startswith("spec-stats "):
+                        parts = line.split()
+                        if len(parts) == 3 and parts[1].isdecimal() and parts[2].isdecimal():
+                            spec_events += int(parts[1])
+                            spec_accepted_drafts += int(parts[2])
+                        continue
                     if line.startswith("cache restored: "):
                         cache_restored = line.strip() == f"cache restored: {reuse_checkpoint}"
                         continue
                     if line.startswith("cache saved: "):
                         position = line.removeprefix("cache saved: ").strip()
-                        if not position.isdecimal() or not last_saved < int(position) <= save_checkpoint:
+                        if not position.isdecimal() or not last_saved < int(position) <= guest_save_checkpoint:
                             raise AdapterError("Guest returned an invalid prefix checkpoint", 502, "guest_error")
                         last_saved = int(position)
                         continue
@@ -1829,7 +2144,7 @@ class MetalAdapter:
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")
             if reuse_checkpoint and not cache_restored:
                 raise AdapterError("Guest did not restore the requested prefix checkpoint", 502, "guest_error")
-            if save_checkpoint != last_saved:
+            if guest_save_checkpoint != last_saved:
                 raise AdapterError("Guest did not save the requested prefix checkpoint", 502, "guest_error")
             return generated
         except AdapterError as error:
@@ -1866,7 +2181,7 @@ class MetalAdapter:
                 "first_sample_ms": first_sample_ms, "sample_ms": round(sample_total_ms, 1),
                 "output_tokens": len(generated), "sample_events": sample_events,
                 "reused_prefix_tokens": reuse_checkpoint,
-                "saved_prefix_tokens": last_saved,
+                "saved_prefix_tokens": save_checkpoint if skip_slot0_save else last_saved,
                 "prefill_suffix_tokens": len(tokens) - reuse_checkpoint,
                 "total_ms": round((time.monotonic() - started_at) * 1000, 1),
                 "vcpus": vcpus,
@@ -2054,8 +2369,8 @@ class MetalAdapter:
                 )
                 # static_prefix_checkpoint invokes apply-template on the leading prefix;
                 # re-apply the full prompt when using TokenizerProcess so parser/grammar state matches.
-                if isinstance(self.tokenizer, TokenizerProcess):
-                    self.prompt_tokens(messages, fmt, tools, choice, parallel)
+                if isinstance(self.tokenizer, TokenizerProcess) and self._last_static_probe_used_ipc:
+                    self._restore_template_state(messages, fmt, tools, choice, parallel, tokens=tokens)
             reuse_checkpoint, save_checkpoint = self._prefix_plan(tokens, static_checkpoint=static_checkpoint)
         self.last_cached_tokens = reuse_checkpoint
         can_stream_text = on_text is not None and fmt is None and (not tools or choice == "none")
@@ -2227,7 +2542,7 @@ class MetalAdapter:
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
-        self._prepare_draft_hints(fmt, tools, choice)
+        self._prepare_draft_hints(fmt, tools, choice, messages=messages)
         self.prefix_machine.mark_started()
         self._pending_reasoning_budget = guest_reasoning_budget
         self._pending_end_think_token = 248069 if prompt_opens_think else 0
@@ -2693,6 +3008,7 @@ def main():
     if not loopback_host:
         parser.error("--host must be a loopback address")
     adapter = MetalAdapter(args.guest, args.tokenizer_bin, args.context, args.model)
+    adapter._async_persist = True
     def stop(signum, frame):
         adapter.close()
         raise SystemExit(0)
@@ -2701,6 +3017,7 @@ def main():
     with create_server(adapter, args.host, args.port) as server:
         host = f"[{args.host}]" if ":" in args.host else args.host
         print(f"metal-ready http://{host}:{server.server_port}", flush=True)
+        adapter.start_warm_guest_background()
         server.serve_forever(poll_interval=0.05)
 
 

@@ -99,7 +99,7 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
     }
   }
   if (!use_sampler) {
-    if (in_thinking && reasoning_budget > 0u && end_think_token > 0u) {
+    if (in_thinking && end_think_token > 0u) {
       if (reasoning_tokens >= reasoning_budget) {
         in_thinking = 0u;
         return end_think_token;
@@ -149,9 +149,13 @@ enum {
 static uint32_t token_hist[MODEL_CONTEXT];
 static uint32_t persist_hist[PERSIST_HIST_CAP];
 static unsigned persist_len;
-static uint32_t ngram_hist_next[4][NGRAM_HASH_SIZE];
+// O(1) linked hash-chains keyed on trailing 2-gram (a, b): stores start = idx + 1
+// (fits in uint16_t since MODEL_CONTEXT == 32768 and PERSIST_HIST_CAP == 16384).
+static uint32_t ngram_hist_head[NGRAM_HASH_SIZE];
+static uint16_t ngram_hist_prev[MODEL_CONTEXT];
 static uint32_t ngram_hist_gen[NGRAM_HASH_SIZE];
-static uint32_t ngram_persist_next[4][NGRAM_HASH_SIZE];
+static uint32_t ngram_persist_head[NGRAM_HASH_SIZE];
+static uint16_t ngram_persist_prev[PERSIST_HIST_CAP];
 static uint32_t ngram_cur_gen = 1u;
 
 static inline uint32_t ngram_hash2(uint32_t a, uint32_t b) {
@@ -178,16 +182,10 @@ static inline void token_hist_push(unsigned *hist_len_ptr, uint32_t tok) {
   token_hist[len] = tok;
   if (len >= 1u) {
     uint32_t h = ngram_hash2(token_hist[len - 1u], tok);
-    if (ngram_hist_gen[h] == ngram_cur_gen) {
-      ngram_hist_next[3][h] = ngram_hist_next[2][h];
-      ngram_hist_next[2][h] = ngram_hist_next[1][h];
-      ngram_hist_next[1][h] = ngram_hist_next[0][h];
-    } else {
-      ngram_hist_next[3][h] = 0u;
-      ngram_hist_next[2][h] = 0u;
-      ngram_hist_next[1][h] = 0u;
-    }
-    ngram_hist_next[0][h] = len + 1u;
+    uint32_t prev =
+        (ngram_hist_gen[h] == ngram_cur_gen) ? ngram_hist_head[h] : 0u;
+    ngram_hist_prev[len] = (uint16_t)prev;
+    ngram_hist_head[h] = len + 1u;
     ngram_hist_gen[h] = ngram_cur_gen;
   }
   *hist_len_ptr = len + 1u;
@@ -199,14 +197,13 @@ static inline void persist_hist_push(uint32_t tok) {
     for (unsigned i = 0; i < keep; i++)
       persist_hist[i] = persist_hist[i + PERSIST_HIST_TRIM];
     persist_len = keep;
-    memset(ngram_persist_next, 0, sizeof(ngram_persist_next));
+    memset(ngram_persist_head, 0, sizeof(ngram_persist_head));
     for (unsigned i = 1u; i < persist_len; i++) {
-      if (persist_hist[i - 1u] != 0xffffffffu && persist_hist[i] != 0xffffffffu) {
+      if (persist_hist[i - 1u] != 0xffffffffu &&
+          persist_hist[i] != 0xffffffffu) {
         uint32_t h = ngram_hash2(persist_hist[i - 1u], persist_hist[i]);
-        ngram_persist_next[3][h] = ngram_persist_next[2][h];
-        ngram_persist_next[2][h] = ngram_persist_next[1][h];
-        ngram_persist_next[1][h] = ngram_persist_next[0][h];
-        ngram_persist_next[0][h] = i + 1u;
+        ngram_persist_prev[i] = (uint16_t)ngram_persist_head[h];
+        ngram_persist_head[h] = i + 1u;
       }
     }
   }
@@ -214,59 +211,62 @@ static inline void persist_hist_push(uint32_t tok) {
   if (persist_len >= 1u && persist_hist[persist_len - 1u] != 0xffffffffu &&
       tok != 0xffffffffu) {
     uint32_t h = ngram_hash2(persist_hist[persist_len - 1u], tok);
-    ngram_persist_next[3][h] = ngram_persist_next[2][h];
-    ngram_persist_next[2][h] = ngram_persist_next[1][h];
-    ngram_persist_next[1][h] = ngram_persist_next[0][h];
-    ngram_persist_next[0][h] = persist_len + 1u;
+    ngram_persist_prev[persist_len] = (uint16_t)ngram_persist_head[h];
+    ngram_persist_head[h] = persist_len + 1u;
   }
   persist_len++;
 }
 
-static unsigned search_ngram_len(const uint32_t *pool, unsigned pool_len,
-                                 const uint32_t *query, unsigned query_len,
-                                 unsigned n, unsigned window, unsigned max_k,
-                                 unsigned min_k, unsigned *draft_out) {
-  if (query_len < n || pool_len < n + min_k || max_k < min_k)
+static unsigned search_ngram_chain(const uint32_t *pool, unsigned pool_len,
+                                   uint32_t head_start,
+                                   const uint16_t *prev_links,
+                                   const uint32_t *query, unsigned query_len,
+                                   unsigned n, unsigned window, unsigned max_k,
+                                   unsigned min_k, unsigned *draft_out) {
+  if (!head_start || query_len < n || pool_len < n + min_k || max_k < min_k)
     return 0;
   unsigned min_j = pool_len > window ? pool_len - window : 0u;
-  unsigned last_j = pool_len - (n + min_k);
-  if (last_j < min_j)
-    return 0;
   unsigned n_vocab = model_vocab_size();
   const uint32_t *pat = query + (query_len - n);
   unsigned best_start = 0;
   unsigned best_k = 0;
   unsigned checked = 0;
-  for (unsigned j = last_j;; j--) {
-    int match = 1;
-    for (unsigned i = 0; i < n; i++) {
-      if (pool[j + i] != pat[i]) {
-        match = 0;
+  unsigned hops = 0;
+  uint32_t start = head_start;
+  while (start >= n && hops < 32u) {
+    hops++;
+    if (start + min_k <= pool_len) {
+      unsigned j = start - n;
+      if (j < min_j)
         break;
+      int match = 1;
+      for (unsigned i = 0; i < n; i++) {
+        if (pool[j + i] != pat[i]) {
+          match = 0;
+          break;
+        }
+      }
+      if (match) {
+        unsigned k = 0;
+        while (k < max_k && start + k < pool_len) {
+          uint32_t tok = pool[start + k];
+          if (tok >= n_vocab)
+            break;
+          k++;
+          if (model_end_of_generation(tok))
+            break;
+        }
+        if (k > best_k) {
+          best_k = k;
+          best_start = start;
+          if (best_k >= max_k)
+            break;
+        }
+        if (++checked >= 6u)
+          break;
       }
     }
-    if (match) {
-      unsigned start = j + n;
-      unsigned k = 0;
-      while (k < max_k && start + k < pool_len) {
-        uint32_t tok = pool[start + k];
-        if (tok >= n_vocab)
-          break;
-        k++;
-        if (model_end_of_generation(tok))
-          break;
-      }
-      if (k > best_k) {
-        best_k = k;
-        best_start = start;
-        if (best_k >= max_k)
-          break;
-      }
-      if (++checked >= 6u)
-        break;
-    }
-    if (j == min_j)
-      break;
+    start = (uint32_t)prev_links[start - 1u];
   }
   if (best_k < min_k)
     return 0;
@@ -275,44 +275,67 @@ static unsigned search_ngram_len(const uint32_t *pool, unsigned pool_len,
   return best_k;
 }
 
-// Lossless n-gram prompt-lookup drafter: prefers longest matches across active
-// history + persistent output pool (5-gram -> 4-gram -> 3-gram, allowing
-// 1-token drafts with zero-cost k==1 rollback), plus 4-slot O(1) 2-gram hash.
+// Lossless O(1) hash-chain n-gram drafter calibrated by (source, match_len):
+// - 5-gram matches: immediately allow max_k_long (up to 12 tokens)
+// - 4-gram / active 3-gram matches: allow max_k
+// - persist_hist 3-gram matches: cap to cap_weak (2..3 tokens)
+// - 2-gram fallback: cap to 4 if repeated else cap_weak (2..3 tokens)
 static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
-                                   unsigned max_k, unsigned cap_2g_base,
-                                   unsigned *draft_out, int *from_2gram_out) {
-  *from_2gram_out = 0;
+                                   unsigned max_k, unsigned max_k_long,
+                                   unsigned cap_weak, unsigned *draft_out,
+                                   unsigned *match_len_out,
+                                   int *from_persist_out) {
+  *match_len_out = 0u;
+  *from_persist_out = 0;
   if (len < 2u || max_k < 1u)
     return 0;
+  uint32_t a = hist[len - 2u];
+  uint32_t b = hist[len - 1u];
+  uint32_t h = ngram_hash2(a, b);
+  uint32_t hist_head =
+      (ngram_hist_gen[h] == ngram_cur_gen) ? ngram_hist_head[h] : 0u;
+  uint32_t persist_head = ngram_persist_head[h];
   unsigned p_len = persist_len > 2u ? persist_len - 2u : 0u;
   unsigned k;
   for (unsigned n = 5u; n >= 3u; n--) {
     if (len >= n) {
-      k = search_ngram_len(hist, len, hist, len, n, 2052u, max_k, 1u,
-                           draft_out);
-      if (k >= 1u)
+      unsigned lim_active = (n >= 5u) ? max_k_long : max_k;
+      unsigned lim_persist = lim_active;
+      if (n == 3u && lim_persist > cap_weak)
+        lim_persist = cap_weak;
+      k = search_ngram_chain(hist, len, hist_head, ngram_hist_prev, hist, len,
+                             n, 2052u, lim_active, 1u, draft_out);
+      if (k >= 1u) {
+        *match_len_out = n;
+        *from_persist_out = 0;
         return k;
-      k = search_ngram_len(persist_hist, p_len, hist, len, n, PERSIST_HIST_CAP,
-                           max_k, 1u, draft_out);
-      if (k >= 1u)
-        return k;
+      }
+      if (lim_persist >= 1u) {
+        k = search_ngram_chain(persist_hist, p_len, persist_head,
+                               ngram_persist_prev, hist, len, n,
+                               PERSIST_HIST_CAP, lim_persist, 1u, draft_out);
+        if (k >= 1u) {
+          *match_len_out = n;
+          *from_persist_out = 1;
+          return k;
+        }
+      }
     }
   }
   if (max_k < 2u)
     return 0;
-  // O(1) 4-slot 2-gram hash fallback (active history first, then persistent).
-  uint32_t a = hist[len - 2u];
-  uint32_t b = hist[len - 1u];
-  uint32_t h = ngram_hash2(a, b);
+  // O(1) 2-gram hash-chain fallback (active history first, then persistent).
   unsigned n_vocab = model_vocab_size();
-  if (ngram_hist_gen[h] == ngram_cur_gen) {
+  if (hist_head) {
     uint32_t first_start = 0u;
     uint32_t first_tok = 0xffffffffu;
     int repeated = 0;
-    for (unsigned ci = 0; ci < 4u; ci++) {
-      uint32_t start = ngram_hist_next[ci][h];
-      if (start >= 2u && start + 1u < len && hist[start - 2u] == a &&
-          hist[start - 1u] == b && hist[start] < n_vocab) {
+    uint32_t start = hist_head;
+    unsigned hops = 0;
+    while (start >= 2u && hops < 8u) {
+      hops++;
+      if (start + 1u < len && hist[start - 2u] == a && hist[start - 1u] == b &&
+          hist[start] < n_vocab) {
         if (!first_start) {
           first_start = start;
           first_tok = hist[start];
@@ -321,9 +344,10 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
           break;
         }
       }
+      start = (uint32_t)ngram_hist_prev[start - 1u];
     }
     if (first_start) {
-      unsigned cap_2g = repeated ? 4u : cap_2g_base;
+      unsigned cap_2g = repeated ? 4u : cap_weak;
       unsigned cap = max_k > cap_2g ? cap_2g : max_k;
       unsigned dk = 0u;
       while (dk < cap && first_start + dk < len) {
@@ -335,20 +359,22 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
           break;
       }
       if (dk >= 2u) {
-        *from_2gram_out = 1;
+        *match_len_out = 2u;
+        *from_persist_out = 0;
         return dk;
       }
     }
   }
-  {
+  if (persist_head) {
     uint32_t first_start = 0u;
     uint32_t first_tok = 0xffffffffu;
     int repeated = 0;
-    for (unsigned ci = 0; ci < 4u; ci++) {
-      uint32_t pstart = ngram_persist_next[ci][h];
-      if (pstart >= 2u && pstart + 1u < p_len &&
-          persist_hist[pstart - 2u] == a && persist_hist[pstart - 1u] == b &&
-          persist_hist[pstart] < n_vocab) {
+    uint32_t pstart = persist_head;
+    unsigned hops = 0;
+    while (pstart >= 2u && hops < 8u) {
+      hops++;
+      if (pstart + 1u < p_len && persist_hist[pstart - 2u] == a &&
+          persist_hist[pstart - 1u] == b && persist_hist[pstart] < n_vocab) {
         if (!first_start) {
           first_start = pstart;
           first_tok = persist_hist[pstart];
@@ -357,9 +383,10 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
           break;
         }
       }
+      pstart = (uint32_t)ngram_persist_prev[pstart - 1u];
     }
     if (first_start) {
-      unsigned cap_2g = repeated ? 4u : cap_2g_base;
+      unsigned cap_2g = repeated ? 4u : cap_weak;
       unsigned cap = max_k > cap_2g ? cap_2g : max_k;
       unsigned dk = 0u;
       while (dk < cap && first_start + dk < p_len) {
@@ -371,7 +398,8 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
           break;
       }
       if (dk >= 2u) {
-        *from_2gram_out = 1;
+        *match_len_out = 2u;
+        *from_persist_out = 1;
         return dk;
       }
     }
@@ -466,6 +494,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
   unsigned prompt_count = 0;
   int checkpoint_saved = 0;
   int checkpoint2_saved = 1;
+  int cache_clean = 0;
+  int final_token_fused = 0;
   unsigned pos = 0;
   const unsigned checkpoint_stride = 1024;
   unsigned next_checkpoint = 0;
@@ -568,6 +598,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       start_aps(requested_vcpus);
       size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
       model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
+      cache_clean = 1;
       model_fault_weights();
       if (persistent_mode) {
         print("guest-ready\n");
@@ -580,8 +611,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
     case GUEST_PHASE_WAIT_REQUEST: {
 #ifndef AIAH_HOST_TEST
       if (ap_workers) {
-        __asm__ volatile("outl %0,%w1" ::"a"(2u), "d"(0xf5) : "memory");
         __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_IDLE, __ATOMIC_RELEASE);
+        __asm__ volatile("outl %0,%w1" ::"a"(2u), "d"(0xf5) : "memory");
       }
       __asm__ volatile("outl %0,%w1" ::"a"(0u), "d"(0xf5) : "memory");
       if (ap_workers)
@@ -642,14 +673,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (reuse_slot || save_ram_slot || save_checkpoint_2 || save_ram_slot_2)
         fail();
 #endif
-      if (reuse_checkpoint == 0) {
+      if (reuse_checkpoint == 0 && !cache_clean) {
         size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
         model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
+        cache_clean = 1;
       }
       phase = GUEST_PHASE_PREPARE_REQUEST;
       break;
     }
     case GUEST_PHASE_PREPARE_REQUEST: {
+      cache_clean = 0;
+      final_token_fused = 0;
       s = (const char *)(uintptr_t)TOKEN_BASE;
       prompt_count = 0;
       const char *scan = s;
@@ -743,19 +777,63 @@ void aiah_main(unsigned magic, const unsigned *info) {
     case GUEST_PHASE_PREFILL_PREFIX: {
       while (pos + 1u < prompt_count) {
 #if AIAH_ENABLE_BATCH_PREFILL
+        int need_cp1 = (save_checkpoint > 0u && !checkpoint_saved);
+        int need_cp2 = (save_checkpoint_2 > 0u && !checkpoint2_saved);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+        // A6: Fuse the final prompt token into the trailing model_forward_batch
+        // once all checkpoint boundaries have been passed.
+        if (!need_cp1 && !need_cp2) {
+          unsigned total_remain = prompt_count - pos;
+          if (total_remain >= 2u && total_remain <= AIAH_PREFILL_BATCH) {
+            unsigned batch_tokens[AIAH_PREFILL_BATCH];
+            for (unsigned bi = 0; bi < total_remain; bi++) {
+              unsigned tok = decimal(&s);
+              if (tok >= n_vocab)
+                fail();
+              if (bi + 1u < total_remain) {
+                if (*s != ',')
+                  fail();
+                s++;
+              } else if (*s) {
+                fail();
+              }
+              batch_tokens[bi] = tok;
+              token_hist_push(&hist_len, tok);
+            }
+            persist_hist_push(0xffffffffu);
+            model_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : 0;
+            model_argmax_ignore_eos = (int)ignore_eos;
+            model_argmax_valid = 0;
+            model_forward_batch_last_logits(batch_tokens, total_remain, pos);
+            pos += total_remain;
+            final_token_fused = 1;
+            break;
+          }
+        }
+#endif
         unsigned remain = (prompt_count - 1u) - pos;
-        if (!checkpoint_saved && next_checkpoint > pos) {
+        if (need_cp1 && next_checkpoint > pos) {
           unsigned to_cp = next_checkpoint - pos;
           if (to_cp < remain)
             remain = to_cp;
         }
-        if (!checkpoint2_saved && save_checkpoint_2 > pos) {
+        if (need_cp2 && save_checkpoint_2 > pos) {
           unsigned to_cp2 = save_checkpoint_2 - pos;
           if (to_cp2 < remain)
             remain = to_cp2;
         }
         if (remain > AIAH_PREFILL_BATCH)
           remain = AIAH_PREFILL_BATCH;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+        if (!need_cp1 && !need_cp2 &&
+            prompt_count - pos == AIAH_PREFILL_BATCH + 1u &&
+            remain == AIAH_PREFILL_BATCH) {
+          remain = AIAH_PREFILL_BATCH - 3u;
+        }
+#endif
         unsigned batch_tokens[AIAH_PREFILL_BATCH];
         for (unsigned bi = 0; bi < remain; bi++) {
           unsigned tok = decimal(&s);
@@ -803,37 +881,48 @@ void aiah_main(unsigned magic, const unsigned *info) {
           put('\n');
         }
       }
-      if (pos != prompt_count - 1u)
+      if (!final_token_fused && pos != prompt_count - 1u)
         fail();
       phase = GUEST_PHASE_DECODE;
       break;
     }
     case GUEST_PHASE_DECODE: {
-      if (!s || pos != prompt_count - 1u || pos >= MODEL_CONTEXT)
-        fail();
       if (save_checkpoint && !checkpoint_saved)
         fail();
       if (save_checkpoint_2 && !checkpoint2_saved)
         fail();
-      unsigned final_token = decimal(&s);
-      if (final_token >= n_vocab || *s)
-        fail();
+      if (!final_token_fused) {
+        if (!s || pos != prompt_count - 1u || pos >= MODEL_CONTEXT)
+          fail();
+        unsigned final_token = decimal(&s);
+        if (final_token >= n_vocab || *s)
+          fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
-      token_hist_push(&hist_len, final_token);
-      persist_hist_push(0xffffffffu);
+        token_hist_push(&hist_len, final_token);
+        persist_hist_push(0xffffffffu);
 #endif
-      model_logits_dst =
-          (sampler_enabled && (sampler_write_logits || !in_thinking))
-              ? SAMPLER_LOGITS
-              : 0;
-      model_argmax_ignore_eos = (int)ignore_eos;
-      model_argmax_valid = 0;
-      model_forward(final_token, pos++, 1);
+        model_logits_dst =
+            (sampler_enabled && (sampler_write_logits || !in_thinking))
+                ? SAMPLER_LOGITS
+                : 0;
+        model_argmax_ignore_eos = (int)ignore_eos;
+        model_argmax_valid = 0;
+        model_forward(final_token, pos++, 1);
+      } else {
+        if (pos != prompt_count || pos > MODEL_CONTEXT)
+          fail();
+      }
       if (count > MODEL_CONTEXT - pos + 1u)
         fail();
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       {
         unsigned cur_token = select_token(ignore_eos, sampler_enabled);
+        if (sampler_enabled && in_thinking && end_think_token > 0u) {
+          if (cur_token == end_think_token)
+            in_thinking = 0u;
+          else
+            reasoning_tokens++;
+        }
         print_token_line(cur_token);
         unsigned emitted = 1u;
         token_hist_push(&hist_len, cur_token);
@@ -841,6 +930,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
         unsigned spec_cooldown = 0;
         int last_grammar_miss = 0;
         unsigned spec_max_k = 7u;
+        unsigned guest_spec_events = 0u;
+        unsigned guest_spec_accepted = 0u;
         while (emitted < count && !model_end_of_generation(cur_token)) {
           if (persistent_mode &&
               __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE))
@@ -849,7 +940,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft[QWEN_SPEC_ROLLBACK_SLOTS];
           unsigned draft_k = 0;
           int from_grammar_draft = 0;
-          int from_2gram = 0;
+          unsigned match_len = 0u;
+          int from_persist = 0;
           int can_spec = remain >= 2u && pos + 2u <= active_context &&
                          (!sampler_enabled ||
                           (!ignore_eos &&
@@ -860,27 +952,22 @@ void aiah_main(unsigned magic, const unsigned *info) {
                reasoning_budget - reasoning_tokens <= 1u))
             can_spec = 0;
           if (can_spec) {
-            unsigned max_k = spec_max_k;
-            if (max_k > QWEN_SPEC_ROLLBACK_SLOTS)
-              max_k = QWEN_SPEC_ROLLBACK_SLOTS;
-            if (remain - 1u < max_k)
-              max_k = remain - 1u;
-            if (active_context - pos - 1u < max_k)
-              max_k = active_context - pos - 1u;
+            unsigned max_k_cap = QWEN_SPEC_ROLLBACK_SLOTS;
+            if (remain - 1u < max_k_cap)
+              max_k_cap = remain - 1u;
+            if (active_context - pos - 1u < max_k_cap)
+              max_k_cap = active_context - pos - 1u;
             if (!sampler_enabled && in_thinking && end_think_token > 0u) {
               unsigned r_rem = reasoning_budget - reasoning_tokens;
-              if (r_rem - 1u < max_k)
-                max_k = r_rem - 1u;
+              if (r_rem - 1u < max_k_cap)
+                max_k_cap = r_rem - 1u;
             }
+            unsigned max_k = spec_max_k < max_k_cap ? spec_max_k : max_k_cap;
             if (sampler_enabled && !last_grammar_miss) {
               unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
                                             __ATOMIC_ACQUIRE);
               if (gk >= 1u) {
-                unsigned g_cap = QWEN_SPEC_ROLLBACK_SLOTS;
-                if (remain - 1u < g_cap)
-                  g_cap = remain - 1u;
-                if (active_context - pos - 1u < g_cap)
-                  g_cap = active_context - pos - 1u;
+                unsigned g_cap = max_k_cap;
                 if (gk > g_cap)
                   gk = g_cap;
                 if (gk > SAMPLER_GRAMMAR_DRAFT_MAX)
@@ -894,13 +981,15 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                __ATOMIC_RELEASE);
             }
             if (draft_k == 0u && max_k >= 1u) {
-              unsigned cap_2g_base = spec_cooldown > 0u ? 2u : 3u;
+              unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
               draft_k = lookup_ngram_draft(token_hist, hist_len, max_k,
-                                           cap_2g_base, draft, &from_2gram);
-              if (from_2gram && spec_cooldown > 1u)
+                                           max_k_cap, cap_weak, draft,
+                                           &match_len, &from_persist);
+              if (match_len == 2u && spec_cooldown > 1u)
                 draft_k = 0u;
             }
           }
+          int from_2gram = (match_len == 2u);
           if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {
             unsigned batch_n = 1u + draft_k;
             unsigned verify_toks[QWEN_SPEC_MAX_BATCH];
@@ -909,26 +998,43 @@ void aiah_main(unsigned magic, const unsigned *info) {
               verify_toks[1u + d] = draft[d];
             unsigned argmax_out[QWEN_SPEC_MAX_BATCH];
             int nan_out[QWEN_SPEC_MAX_BATCH];
+            float *spec_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : (float *)0;
+            unsigned spec_prune_start =
+                (!sampler_enabled || in_thinking) ? 0u : 1u;
+            unsigned spec_prune_end = batch_n - 1u;
+            if (in_thinking && end_think_token > 0u) {
+              unsigned r_rem = reasoning_budget > reasoning_tokens
+                                   ? reasoning_budget - reasoning_tokens
+                                   : 0u;
+              if (r_rem < spec_prune_end)
+                spec_prune_end = r_rem;
+            }
             model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
-                                     nan_out,
-                                     sampler_enabled ? SAMPLER_LOGITS
-                                                     : (float *)0,
-                                     (int)ignore_eos);
+                                     nan_out, spec_logits_dst, (int)ignore_eos,
+                                     draft, spec_prune_start, spec_prune_end);
             unsigned accepted[QWEN_SPEC_MAX_BATCH];
             unsigned k = 0;
             if (!sampler_enabled) {
               accepted[0] = argmax_out[0];
               k = 1u;
-              while (k < batch_n && accepted[k - 1u] == draft[k - 1u] &&
+              while (k < batch_n && !nan_out[k] &&
+                     accepted[k - 1u] == draft[k - 1u] &&
                      !model_end_of_generation(accepted[k - 1u])) {
                 accepted[k] = argmax_out[k];
                 k++;
               }
+              guest_spec_events++;
+              guest_spec_accepted += k - 1u;
             } else {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
-            if (from_2gram && k == 1u)
+            int weak_draft =
+                (from_2gram || (from_persist && match_len == 3u));
+            if (weak_draft && k == 1u)
               spec_cooldown = spec_cooldown > 0u ? 2u : 1u;
             else if (k > 1u)
               spec_cooldown = 0u;
@@ -942,7 +1048,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             int hit_stop = 0;
             for (unsigned m = 0; m < k; m++) {
               cur_token = accepted[m];
-              if (!sampler_enabled && in_thinking && end_think_token > 0u) {
+              if (in_thinking && end_think_token > 0u) {
                 if (cur_token == end_think_token)
                   in_thinking = 0u;
                 else
@@ -971,14 +1077,31 @@ void aiah_main(unsigned magic, const unsigned *info) {
             if (spec_cooldown > 0u)
               spec_cooldown--;
             last_grammar_miss = 0;
+            model_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : 0;
             model_argmax_valid = 0;
             model_forward(cur_token, pos++, 1);
             cur_token = select_token(ignore_eos, sampler_enabled);
+            if (sampler_enabled && in_thinking && end_think_token > 0u) {
+              if (cur_token == end_think_token)
+                in_thinking = 0u;
+              else
+                reasoning_tokens++;
+            }
             print_token_line(cur_token);
             emitted++;
             token_hist_push(&hist_len, cur_token);
             persist_hist_push(cur_token);
           }
+        }
+        if (!sampler_enabled && guest_spec_events > 0u) {
+          print("spec-stats ");
+          number(guest_spec_events);
+          put(' ');
+          number(guest_spec_accepted);
+          put('\n');
         }
       }
 #else

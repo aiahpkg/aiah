@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
 import {
+  access,
   mkdir,
   open,
   readFile,
@@ -40,6 +41,18 @@ export function identity(stat: BigIntStats) {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(',')
 }
 export const modelDigest = pin[3]
+async function waitForReadyFile(path: string, timeoutMs = 60_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    try {
+      await access(path)
+      return
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 25))
+    }
+  }
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
@@ -57,7 +70,16 @@ export async function stageGuest(
   await mkdir(dir, { mode: 0o700 })
   try {
     const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')
-    const tasks: Array<Promise<unknown>> = [provision(dir)]
+    const readyFile =
+      process.env.AIAH_METAL_PROVISION_READY_FILE ||
+      process.env.AIAH_METAL_GUEST_CACHE_READY_FILE
+    const runProvision = async () => {
+      if (readyFile) {
+        await waitForReadyFile(readyFile)
+      }
+      await provision(dir)
+    }
+    const tasks: Array<Promise<unknown>> = [runProvision()]
     if (!input) {
       tasks.push(
         execute('python3', [
@@ -66,7 +88,7 @@ export async function stageGuest(
           ),
           modelPath,
           '--group-ranges',
-          '3',
+          '4',
         ]),
       )
     }
