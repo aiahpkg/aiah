@@ -25,6 +25,8 @@ jobs:
           persist-credentials: false
       - id: gemma
         uses: ./.github/actions/prepare-gemma
+        env:
+          AIAH_RESTORE_RUNTIME_DEPS: 'true'
         with:
           runtime: metal
           serve: 'true'
