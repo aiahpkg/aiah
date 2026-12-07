@@ -2927,6 +2927,433 @@ class MetalAdapterTests(unittest.TestCase):
             os.unlink(model_path)
             shutil.rmtree(guest_dir, ignore_errors=True)
 
+    def test_qwen_ram_slot_offsets_match_kernel_layout_and_persist_multi_slot_round_trip(self):
+        # Verify exact byte offsets against scripts/boot/metal/kernel/qwen35.c:
+        #   qwen_total_cache_bytes(ctx) =
+        #     8*2*ctx*1024*2 + 3*(48MiB + 2.25MiB) + 16*ctx*4 + 2*(24*12*8192*4)
+        #   ram_slot_kv[s] = CACHE_STORAGE_BASE + qwen_total_cache_bytes(ctx) + s * 86_245_376
+        #   ram_slot_dn[s] = ram_slot_kv[s] + 33_554_432
+        ctx = metal.DEFAULT_CONTEXT
+        expected_kv = 8 * 2 * ctx * 1024 * 2
+        expected_dn = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
+        expected_attn_scores = 16 * ctx * 4
+        expected_spec_qkv = 24 * 12 * 8192 * 4
+        expected_total = expected_kv + expected_dn * 3 + expected_attn_scores + expected_spec_qkv * 2
+        self.assertEqual(metal.LOCAL_CHECKPOINT_BYTES, expected_dn)
+        self.assertEqual(metal.QWEN_RAM_SLOT_KV_BYTES, 8 * 2 * 1024 * 1024 * 2)
+        self.assertEqual(metal.QWEN_RAM_SLOT_BYTES, 33_554_432 + expected_dn)
+        self.assertEqual(metal.qwen_total_cache_bytes(ctx), expected_total)
+        self.assertEqual(metal.qwen_ram_slot_storage_offset(ctx, 1), expected_total)
+        self.assertEqual(
+            metal.qwen_ram_slot_storage_offset(ctx, 2),
+            expected_total + metal.QWEN_RAM_SLOT_BYTES,
+        )
+        self.assertEqual(
+            metal.qwen_ram_slot_storage_offset(ctx, 8),
+            expected_total + 7 * metal.QWEN_RAM_SLOT_BYTES,
+        )
+        self.assertIsNone(metal.qwen_ram_slot_storage_offset(ctx, 0))
+        self.assertIsNone(metal.qwen_ram_slot_storage_offset(ctx, 9))
+        # Fits cleanly inside CACHE_ALIAS_BYTES even at max CONTEXT (32768).
+        self.assertIsNotNone(metal.qwen_ram_slot_storage_offset(metal.CONTEXT, 8))
+
+        guest_dir = tempfile.mkdtemp(prefix="aiah-multislot-guest-")
+        cache_dir = tempfile.mkdtemp(prefix="aiah-multislot-cache-")
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-multislot-model-")
+        os.ftruncate(model_fd, 8 * 1024 * 1024)
+        os.close(model_fd)
+        pathlib.Path(guest_dir, "aiah-metal.elf").write_bytes(b"\x7fELF")
+        try:
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter1 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                static_a = [100 + i for i in range(128)]
+                req_a = static_a + [2000 + i for i in range(96)]  # 224 -> full_save=208, static=128
+                static_b = [3000 + i for i in range(192)]
+                req_b = static_b + [4000 + i for i in range(80)]  # 272 -> full_save=256, static=192
+                static_c = [5000 + i for i in range(144)]
+                req_c = static_c + [6000 + i for i in range(80)]  # 224 -> full_save=208, static=144
+
+                storage_base = adapter1.checkpoint_marker_offset + metal.PAGE_BYTES
+                # Seed recognizable patterns in RAM slot 2 (static_a) and RAM slot 4 (static_b).
+                slot2_base = storage_base + metal.qwen_ram_slot_storage_offset(ctx, 2)
+                slot2_kv_pattern = bytes([0xA2]) * (128 * 256 * 2)
+                slot2_dn_pattern = b"SLOT2-DN-STATE!!" * (metal.LOCAL_CHECKPOINT_BYTES // 16)
+                for idx in range(64):
+                    metal._pwrite_all(adapter1.high_ram_fd, slot2_kv_pattern, slot2_base + idx * (1024 * 256 * 2))
+                metal._pwrite_all(adapter1.high_ram_fd, slot2_dn_pattern, slot2_base + metal.QWEN_RAM_SLOT_KV_BYTES)
+
+                slot4_base = storage_base + metal.qwen_ram_slot_storage_offset(ctx, 4)
+                slot4_kv_pattern = bytes([0xB4]) * (192 * 256 * 2)
+                slot4_dn_pattern = b"SLOT4-DN-STATE!!" * (metal.LOCAL_CHECKPOINT_BYTES // 16)
+                for idx in range(64):
+                    metal._pwrite_all(adapter1.high_ram_fd, slot4_kv_pattern, slot4_base + idx * (1024 * 256 * 2))
+                metal._pwrite_all(adapter1.high_ram_fd, slot4_dn_pattern, slot4_base + metal.QWEN_RAM_SLOT_KV_BYTES)
+
+                with mock.patch.object(adapter1, "_can_use_warm_guest", return_value=True):
+                    # Call 1 (no tools): persists Slot 0 (208) + static RAM slot 2 (128).
+                    self.assertEqual(adapter1._prefix_plan(req_a, static_checkpoint=128), (0, 208))
+                    self.assertEqual(adapter1._pending_save_ram_slot, 1)
+                    self.assertEqual(adapter1._pending_save_ram_slot_2, 2)
+                    self.assertEqual(adapter1._pending_static_ram_slot, 2)
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+
+                    # Call 3 (# Tools): persists static RAM slot 4 (192).
+                    self.assertEqual(adapter1._prefix_plan(req_b, static_checkpoint=192), (0, 256))
+                    self.assertEqual(adapter1._pending_save_ram_slot, 3)
+                    self.assertEqual(adapter1._pending_save_ram_slot_2, 4)
+                    self.assertEqual(adapter1._pending_static_ram_slot, 4)
+                    adapter1.prefix_machine.mark_started()
+                    adapter1.prefix_machine.mark_saved()
+                    adapter1._commit_prefix_cache()
+            finally:
+                adapter1.close()
+
+            slots_json = json.loads((pathlib.Path(cache_dir) / "prefix-cache-slots.json").read_text(encoding="utf-8"))
+            self.assertEqual(slots_json["abi"], metal.PREFIX_CACHE_ABI)
+            self.assertEqual([s["slot"] for s in slots_json["slots"]], [2, 4])
+            self.assertTrue((pathlib.Path(cache_dir) / "prefix-slot-2.bin").is_file())
+            self.assertTrue((pathlib.Path(cache_dir) / "prefix-slot-4.bin").is_file())
+
+            # Fresh warm adapter loads Slot 0 + both RAM slots via sync-file-in on warm boot!
+            writes_in = []
+
+            class FakeStdinIn:
+                def write(self, data):
+                    writes_in.append(data)
+                    return len(data)
+                def flush(self):
+                    pass
+                def close(self):
+                    pass
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 77795
+            fake_proc.poll.return_value = None
+            fake_proc.wait.return_value = 0
+            fake_proc.stdin = FakeStdinIn()
+            # 1 synced for Slot 0 + 2 synced for RAM slots 2 and 4.
+            fake_proc.stdout = io.StringIO("SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\nsynced\nsynced\nsynced\n")
+
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()), \
+                 mock.patch.object(metal.MetalAdapter, "_can_use_warm_guest", return_value=True):
+                adapter2 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                self.assertEqual([item[0] for item in adapter2._deferred_ram_slot_bins], [2, 4])
+                with mock.patch.object(adapter2, "_can_use_warm_guest", return_value=True), \
+                     mock.patch.dict(os.environ, {"AIAH_METAL_KVM_BIN": "/bin/true"}), \
+                     mock.patch.object(metal.subprocess, "Popen", return_value=fake_proc):
+                    adapter2._ensure_warm_guest()
+                    self.assertEqual(len(writes_in), 3)
+                    self.assertTrue(writes_in[0].startswith(f"sync-file-in 256 {pathlib.Path(cache_dir) / 'prefix-cache.bin'}\n"))
+                    self.assertTrue(writes_in[1].startswith(f"sync-file-in 0 {pathlib.Path(cache_dir) / 'prefix-slot-2.bin'}\n"))
+                    self.assertTrue(writes_in[2].startswith(f"sync-file-in 0 {pathlib.Path(cache_dir) / 'prefix-slot-4.bin'}\n"))
+                    self.assertEqual(adapter2._deferred_ram_slot_bins, [])
+
+                    # Instant warm RAM slot hit on Call 1 (new diff after static_a) and Call 3 (# Tools static_b)!
+                    self.assertEqual(adapter2._prefix_plan(static_a + [9991, 9992]), (128, 128))
+                    self.assertEqual(adapter2._pending_reuse_slot, 2)
+                    adapter2.prefix_machine.mark_started()
+                    adapter2.prefix_machine.mark_saved()
+                    adapter2._commit_prefix_cache()
+
+                    self.assertEqual(adapter2._prefix_plan(static_b + [8881, 8882]), (192, 192))
+                    self.assertEqual(adapter2._pending_reuse_slot, 4)
+                    adapter2.prefix_machine.mark_started()
+                    adapter2.prefix_machine.mark_saved()
+                    adapter2._commit_prefix_cache()
+
+                    # Persisting a 3rd static slot evicts the oldest persisted slot (slot 2) and removes its bin file.
+                    fake_proc.stdout = io.StringIO("synced\n")
+                    self.assertEqual(adapter2._prefix_plan(req_c, static_checkpoint=144), (0, 208))
+                    evict_slot = adapter2._pending_static_ram_slot
+                    self.assertGreater(evict_slot, 0)
+                    adapter2.prefix_machine.mark_started()
+                    adapter2.prefix_machine.mark_saved()
+                    adapter2._commit_prefix_cache()
+                    self.assertFalse((pathlib.Path(cache_dir) / "prefix-slot-2.bin").exists())
+                    slots_after = json.loads((pathlib.Path(cache_dir) / "prefix-cache-slots.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(slots_after["slots"]), metal.PERSISTENT_RAM_SLOT_LIMIT)
+                    self.assertEqual([s["slot"] for s in slots_after["slots"]], [4, evict_slot])
+            finally:
+                adapter2.close()
+
+            # Verify exact byte reload into high_ram_fd when non-warm adapter reads prefix-slot-4.bin.
+            with mock.patch.object(metal, "TokenizerProcess", return_value=mock.MagicMock()):
+                adapter3 = metal.MetalAdapter(
+                    guest_dir, "unused-tokenizer", context=ctx, model=model_path,
+                    prefix_cache_dir=cache_dir,
+                )
+            try:
+                storage_base3 = adapter3.checkpoint_marker_offset + metal.PAGE_BYTES
+                slot4_base3 = storage_base3 + metal.qwen_ram_slot_storage_offset(ctx, 4)
+                self.assertEqual(
+                    metal._pread_exact(adapter3.high_ram_fd, 192 * 256 * 2, slot4_base3),
+                    slot4_kv_pattern,
+                )
+                self.assertEqual(
+                    metal._pread_exact(
+                        adapter3.high_ram_fd,
+                        metal.LOCAL_CHECKPOINT_BYTES,
+                        slot4_base3 + metal.QWEN_RAM_SLOT_KV_BYTES,
+                    ),
+                    slot4_dn_pattern,
+                )
+            finally:
+                adapter3.close()
+        finally:
+            os.unlink(model_path)
+            shutil.rmtree(guest_dir, ignore_errors=True)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+
+    def test_start_warm_guest_overlaps_tokenizer_init(self):
+        model_fd, model_path = tempfile.mkstemp(prefix="aiah-overlap-model-")
+        os.ftruncate(model_fd, 4096)
+        os.close(model_fd)
+        events = []
+        try:
+            def fake_start_warm(self):
+                events.append("warm-start")
+                return None
+
+            def fake_tokenizer(executable, model):
+                events.append("tokenizer-init")
+                return mock.MagicMock()
+
+            with mock.patch.object(metal.MetalAdapter, "start_warm_guest_background", fake_start_warm), \
+                 mock.patch.object(metal, "TokenizerProcess", side_effect=fake_tokenizer):
+                adapter = metal.MetalAdapter(
+                    "unused",
+                    "unused-tokenizer",
+                    context=metal.DEFAULT_CONTEXT,
+                    model=model_path,
+                    start_warm_guest=True,
+                )
+            adapter.close()
+            self.assertEqual(events, ["warm-start", "tokenizer-init"])
+        finally:
+            os.unlink(model_path)
+
+    def test_download_model_keep_alive_also_and_range0_ready(self):
+        import hashlib
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        dl_spec = importlib.util.spec_from_file_location(
+            "download_model", ROOT / "scripts/smolmaxxing/download-model.py",
+        )
+        dl = importlib.util.module_from_spec(dl_spec)
+        dl_spec.loader.exec_module(dl)
+
+        data_a = b"A" * 64 + b"B" * 64 + b"C" * 30
+        data_b = b"X" * 64 + b"Y" * 20
+        files = {"/model-a.gguf": data_a, "/model-b.gguf": data_b}
+        conn_ids = set()
+        req_order = []
+        lock = threading.Lock()
+
+        class RangeHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_HEAD(self):
+                if self.path not in files:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(files[self.path])))
+                self.end_headers()
+
+            def do_GET(self):
+                path = self.path.split("?", 1)[0]
+                payload = files.get(path)
+                if payload is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range", "")
+                m = metal.re.fullmatch(r"bytes=(\d+)-(\d+)", rng)
+                start, end = int(m.group(1)), int(m.group(2))
+                chunk = payload[start:end + 1]
+                with lock:
+                    conn_ids.add(self.client_address)
+                    req_order.append((path, start))
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(chunk)
+
+        def write_pin(path, filename, data):
+            bounds = [(s, min(s + 64, len(data))) for s in range(0, len(data), 64)]
+            digests = [hashlib.sha256(data[s:e]).hexdigest() for s, e in bounds]
+            lines = [
+                "test/repo",
+                "a" * 40,
+                filename,
+                hashlib.sha256(data).hexdigest(),
+                str(len(data)),
+                "ranges 64 1",
+                *digests,
+            ]
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        work = pathlib.Path(tempfile.mkdtemp(prefix="aiah-dl-keepalive-"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), RangeHandler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            port = server.server_port
+            pin_a = work / "a.pin"
+            pin_b = work / "b.pin"
+            out_a = work / "a.gguf"
+            out_b = work / "b.gguf"
+            ready_file = work / "range0.ready"
+            write_pin(pin_a, "model-a.gguf", data_a)
+            write_pin(pin_b, "model-b.gguf", data_b)
+
+            def fake_resolve(url, pool=None):
+                name = url.rsplit("/", 1)[-1]
+                return f"http://127.0.0.1:{port}/{name}"
+
+            with mock.patch.object(dl, "resolve_download_url", side_effect=fake_resolve):
+                dl.download(
+                    pin_a,
+                    out_a,
+                    group_ranges=1,
+                    also=[(out_b, pin_b)],
+                    range0_ready=ready_file,
+                )
+            self.assertEqual(out_a.read_bytes(), data_a)
+            self.assertEqual(out_b.read_bytes(), data_b)
+            self.assertTrue(ready_file.is_file())
+            # Single worker reused ONE TCP keep-alive connection across all 5 HTTP range requests!
+            self.assertEqual(len(req_order), 5)
+            self.assertEqual(req_order[0], ("/model-a.gguf", 0))
+            self.assertEqual(len(conn_ids), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            shutil.rmtree(work, ignore_errors=True)
+
+    def test_publish_oci_deterministic_tar_manifest_and_layer1_head_skip(self):
+        work = pathlib.Path(tempfile.mkdtemp(prefix="aiah-publish-oci-"))
+        try:
+            (work / "aiah-metal.elf").write_bytes(b"\x7fELF" + b"\x01" * 128)
+            (work / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (work / "LICENSE-llama").write_text("MIT-llama\n", encoding="utf-8")
+            (work / "LICENSE-smolmaxxing").write_text("MIT-smol\n", encoding="utf-8")
+            model_sha = "a" * 64
+            (work / "model.sha256").write_text(model_sha + "\n", encoding="utf-8")
+            (work / "aiah-metal-tokenizer").write_bytes(b"#!/bin/sh\necho tok\n")
+
+            script = str(ROOT / "scripts/boot/metal/publish-oci.mts")
+            node_code = f"""
+import assert from 'node:assert/strict'
+import {{ gunzipSync }} from 'node:zlib'
+import {{ buildOciImageFromGuestDir, publishOciImage }} from {json.dumps(script)}
+
+const dir = {json.dumps(str(work))}
+const labels = {{
+  'org.opencontainers.image.source': 'https://github.com/aiahpkg/aiah',
+  'org.opencontainers.image.revision': 'deadbeef',
+}}
+const b1 = await buildOciImageFromGuestDir(dir, labels)
+const b2 = await buildOciImageFromGuestDir(dir, labels)
+// 100% deterministic gzip + tar + config + manifest digests.
+assert.equal(b1.manifestDigest, b2.manifestDigest)
+assert.equal(b1.layers.length, 2)
+assert.equal(b1.layers[0].descriptor.digest, b2.layers[0].descriptor.digest)
+assert.equal(b1.layers[1].descriptor.digest, b2.layers[1].descriptor.digest)
+// Verify ustar checksum on every header in both layers.
+for (const layer of b1.layers) {{
+  const tar = gunzipSync(layer.gzipBytes)
+  assert.equal(tar.length % 512, 0)
+  let off = 0
+  let entries = 0
+  while (off + 512 <= tar.length) {{
+    const hdr = tar.subarray(off, off + 512)
+    if (hdr.every(b => b === 0)) break
+    const stored = Number.parseInt(hdr.subarray(148, 154).toString('ascii'), 8)
+    let sum = 0
+    for (let i = 0; i < 512; i++) sum += (i >= 148 && i < 156) ? 0x20 : hdr[i]
+    assert.equal(sum, stored)
+    const size = Number.parseInt(hdr.subarray(124, 135).toString('ascii'), 8)
+    entries++
+    off += 512 + Math.ceil(size / 512) * 512
+  }}
+  assert.ok(entries > 0)
+}}
+
+// Mock GHCR fetch where Layer 1 already exists (HEAD 200) -> skipped!
+const seen = []
+const fakeFetch = async (url, init = {{}}) => {{
+  const method = init.method ?? 'GET'
+  seen.push([method, String(url)])
+  if (String(url).includes('/token?')) {{
+    return new Response(JSON.stringify({{ token: 'tok123' }}), {{ status: 200 }})
+  }}
+  if (method === 'HEAD') {{
+    const hitLayer1 = String(url).endsWith(b1.layers[1].descriptor.digest)
+    return new Response(null, {{ status: hitLayer1 ? 200 : 404 }})
+  }}
+  if (method === 'POST' && String(url).endsWith('/blobs/uploads/')) {{
+    return new Response(null, {{ status: 202, headers: {{ Location: '/v2/aiahpkg/aiah-llama/blobs/uploads/uuid-1' }} }})
+  }}
+  if (method === 'PUT' && String(url).includes('/blobs/uploads/')) {{
+    return new Response(null, {{ status: 201 }})
+  }}
+  if (method === 'PUT' && String(url).endsWith('/manifests/gemma-metal')) {{
+    return new Response(null, {{ status: 201, headers: {{ 'Docker-Content-Digest': b1.manifestDigest }} }})
+  }}
+  throw new Error('Unexpected fetch: ' + method + ' ' + url)
+}}
+
+const res = await publishOciImage({{
+  guestDir: dir,
+  repo: 'aiahpkg/aiah-llama',
+  tag: 'gemma-metal',
+  token: 'ghs_test',
+  actor: 'tester',
+  labels,
+  fetchImpl: fakeFetch,
+}})
+assert.deepEqual(res.skippedLayers, [1])
+assert.equal(res.digest, b1.manifestDigest)
+const fields = res.pin.split(' ')
+assert.equal(fields.length, 4)
+assert.equal(fields[0], 'ghcr.io/aiahpkg/aiah-llama@' + b1.manifestDigest)
+assert.equal(fields[2], {json.dumps(model_sha)})
+// Only config + Layer 0 should have been PUT to /blobs/uploads/ (Layer 1 skipped!).
+const blobPuts = seen.filter(([m, u]) => m === 'PUT' && u.includes('/blobs/uploads/'))
+assert.equal(blobPuts.length, 2)
+console.log('publish-oci-ok')
+"""
+            proc = metal.subprocess.run(
+                ["node", "--input-type=module", "-e", node_code],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("publish-oci-ok", proc.stdout)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,13 +65,14 @@ jobs:
       - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
         env:
           AIAH_GHCR_TOKEN: ${{ github.token }}
-          AIAH_DOWNLOAD_WORKERS: '32'
+          AIAH_DOWNLOAD_WORKERS: '16'
           AIAH_METAL_DISABLE_DRAFT: 'true'
         shell: bash
         run: |
           metal_bin_dir="$RUNNER_TEMP/metal-bin"
           metal_kvm_dir="$RUNNER_TEMP/metal-kvm"
-          bin_key="aiah-metal-guest-v1-$(cat scripts/boot/metal/guest.pin | sha256sum | awk '{print $1}')"
+          tok_sha=$(awk '{print $4}' scripts/boot/metal/guest.pin)
+          bin_key="aiah-metal-tok-v1-${tok_sha}"
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
           bin_hit_file="$RUNNER_TEMP/metal-bin.hit"
           kvm_hit_file="$RUNNER_TEMP/metal-kvm.hit"
@@ -107,7 +108,7 @@ jobs:
             nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
-          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" node scripts/boot/metal/guest.mts fetch "$guest"
+          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch "$guest"
           wait "$bin_pid" "$kvm_pid"
           sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
@@ -131,8 +132,7 @@ jobs:
           rm -rf -- "$WEIGHTS_DIR"
 
   metal:
-    needs: tokenizer
-    if: ${{ !cancelled() && inputs.sweep == 'publish-metal' && needs.tokenizer.result == 'success' }}
+    if: inputs.sweep == 'publish-metal'
     name: Build and verify bare-metal Gemma
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -148,7 +148,7 @@ jobs:
         if: inputs.sweep == 'publish-metal'
         env:
           TOKEN: ${{ github.token }}
-          AIAH_DOWNLOAD_WORKERS: '32'
+          AIAH_DOWNLOAD_WORKERS: '16'
         run: |
           set -euo pipefail
           weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
@@ -157,8 +157,10 @@ jobs:
           kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
           oracle_dir="$RUNNER_TEMP/metal-oracle"
           prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
+          tok_dir="$RUNNER_TEMP/tokenizer"
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h | sha256sum | awk '{print $1}')"
           oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
+          tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
           prefix_abi=$(sed -nE 's/^PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' scripts/boot/metal/serve.py | head -n 1)
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
@@ -173,7 +175,9 @@ jobs:
             echo "ORACLE_DIR=$oracle_dir"
             echo "ORACLE_KEY=$oracle_key"
             echo "PREFIX_CACHE_DIR=$prefix_dir"
+            echo "PREFIX_RESTORE_KEY=$prefix_restore_key"
             echo "PREFIX_KEY=$prefix_key"
+            echo "TOK_DIR=$tok_dir"
           } >> "$GITHUB_ENV"
 
           toolchain_ready="$RUNNER_TEMP/toolchain.ready"
@@ -181,13 +185,11 @@ jobs:
           oracle_hit_file="$RUNNER_TEMP/oracle.hit"
           rm -f "$toolchain_ready" "$kvm_hit_file" "$oracle_hit_file"
 
-          # 1. Install missing linker/toolchain packages in parallel with model download.
+          # 1. Verify preinstalled compiler toolchain (clang + GNU ld/objcopy are preinstalled on ubuntu-24.04).
           (
             packages=()
             command -v gcc >/dev/null || packages+=(gcc)
             command -v clang >/dev/null || packages+=(clang)
-            command -v ld.lld >/dev/null || packages+=(lld)
-            command -v llvm-objcopy >/dev/null || packages+=(llvm)
             if (( ${#packages[@]} )); then
               sudo apt-get update -qq
               sudo apt-get install -y --no-install-recommends "${packages[@]}"
@@ -208,10 +210,10 @@ jobs:
               bash scripts/boot/metal/setup-kvm.sh --udev-only
             else
               echo false > "$kvm_hit_file"
-              bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
+              nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
             fi
-            gcc -O2 -g -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
-            "$RUNNER_TEMP/fuzz-kvm-elf"
+            nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
+            nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
 
@@ -243,9 +245,22 @@ jobs:
           ) &
           oracle_pid=$!
 
-          # 5. Restore persistent metal prefix cache (seeds & accelerates standalone review check).
-          (node .vowen/scripts/cache/restore.mts --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$prefix_dir" || true) &
-          prefix_pid=$!
+          # 5. Restore pinned native tokenizer helper in parallel (build inline only on cache miss).
+          (
+            tok_out=$(mktemp)
+            GITHUB_OUTPUT="$tok_out" node .vowen/scripts/cache/restore.mts --key "$tok_key" --path "$tok_dir" || true
+            tok_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$tok_out" | tail -n 1)
+            rm -f "$tok_out"
+            if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" || ! -f "$tok_dir/LICENSE-llama" || ! -f "$tok_dir/LICENSE-smolmaxxing" ]]; then
+              mkdir -p "$tok_dir"
+              bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
+              node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$tok_dir/aiah-metal-tokenizer"
+              cp "$RUNNER_TEMP/llama/LICENSE" "$tok_dir/LICENSE-llama"
+              cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
+              node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+            fi
+          ) &
+          tok_pid=$!
 
           # 6. Start model download immediately while compilation waits for toolchain.ready.
           AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" node scripts/boot/metal/build/release.mts "$guest" &
@@ -277,7 +292,7 @@ jobs:
             unset TOKEN auth
           fi
 
-          wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$prefix_pid" "$build_pid"
+          wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
           echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
 
           if [[ "$oracle_hit" != "true" || ! -f "$oracle_dir/oracle.json" ]]; then
@@ -312,18 +327,21 @@ jobs:
       - if: failure() && inputs.sweep == 'publish-metal'
         run: if [[ -f "$RUNNER_TEMP/direct.log" ]]; then tail -30 "$RUNNER_TEMP/direct.log"; fi
 
-      - if: inputs.sweep == 'publish-metal'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: metal-tokenizer
-          path: ${{ runner.temp }}/tokenizer
       - name: Verify the standalone review and tool endpoints
         if: inputs.sweep == 'publish-metal'
         run: |
-          chmod +x "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer"
-          AIAH_METAL_TOKENIZER_BIN="$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" \
-          AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
-            node --test test/integration/metal/tokenizer.test.mts
+          chmod +x "$TOK_DIR/aiah-metal-tokenizer"
+          # Restore persistent prefix cache in parallel with tokenizer integration tests,
+          # then start serve.py in the background while tokenizer tests finish.
+          (node .vowen/scripts/cache/restore.mts --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+          prefix_restore_pid=$!
+          (
+            AIAH_METAL_TOKENIZER_BIN="$TOK_DIR/aiah-metal-tokenizer" \
+            AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
+              node --test test/integration/metal/tokenizer.test.mts
+          ) &
+          tok_test_pid=$!
+          wait "$prefix_restore_pid" || true
           pre_sig=''
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then
             pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
@@ -332,7 +350,7 @@ jobs:
           # shellcheck disable=SC2024
           setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" \
             python3 scripts/boot/metal/serve.py --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
-            --tokenizer-bin "$RUNNER_TEMP/tokenizer/aiah-metal-tokenizer" --port 8403 >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
+            --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
           stop_serve() {
             if kill -0 "$pid" 2>/dev/null; then
@@ -344,6 +362,7 @@ jobs:
             fi
           }
           trap stop_serve EXIT
+          wait "$tok_test_pid"
           serve_ready=false
           for ((i=0; i<300; i++)); do
             if curl -fsS --max-time 1 http://127.0.0.1:8403/health >/dev/null 2>&1; then
@@ -383,6 +402,7 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/guest-release"
           cp "$GEMMA_GUEST/aiah-metal.elf" LICENSE "$RUNNER_TEMP/guest-release/"
+          cp "$TOK_DIR/aiah-metal-tokenizer" "$TOK_DIR/LICENSE-llama" "$TOK_DIR/LICENSE-smolmaxxing" "$RUNNER_TEMP/guest-release/"
           sed -n '4p' scripts/smolmaxxing/model.pin > "$RUNNER_TEMP/guest-release/model.sha256"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.sweep == 'publish-metal'
@@ -396,42 +416,12 @@ jobs:
         run: |
           if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR"; fi
 
-  tokenizer:
-    if: inputs.sweep == 'publish-metal'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/vowen/expose-actions-runtime
-      - name: Build vocabulary and chat helper from pinned sources
-        run: |
-          tok_dir="$RUNNER_TEMP/tokenizer"
-          tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
-          tok_out=$(mktemp)
-          GITHUB_OUTPUT="$tok_out" node .vowen/scripts/cache/restore.mts --key "$tok_key" --path "$tok_dir" || true
-          tok_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$tok_out" | tail -n 1)
-          rm -f "$tok_out"
-          if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" ]]; then
-            mkdir -p "$tok_dir"
-            bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
-            node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$tok_dir/aiah-metal-tokenizer"
-            cp "$RUNNER_TEMP/llama/LICENSE" "$tok_dir/LICENSE-llama"
-            cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
-            node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: metal-tokenizer
-          path: ${{ runner.temp }}/tokenizer/
-          retention-days: 1
-
   publish:
-    needs: [metal, tokenizer]
+    needs: metal
     if: inputs.sweep == 'publish-metal'
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
     concurrency: gemma-metal-publication
     steps:
@@ -439,26 +429,13 @@ jobs:
         with:
           name: tested-guest
           path: guest
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: metal-tokenizer
-          path: guest
       - name: Publish the verified guest and emit its pin
         env:
           TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/aiah-llama"
-          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker buildx build --platform linux/amd64 --provenance=false --push \
-            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -t "$image:gemma-metal" --metadata-file "$RUNNER_TEMP/metadata.json" \
-            -f - guest <<'EOF'
-          FROM scratch
-          COPY aiah-metal.elf LICENSE LICENSE-llama LICENSE-smolmaxxing model.sha256 /
-          COPY --chmod=0755 aiah-metal-tokenizer /usr/local/bin/aiah-metal-tokenizer
-          EOF
-          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/metadata.json")
-          pin="$image@$digest $(sha256sum guest/aiah-metal.elf | cut -d' ' -f1) $(cat guest/model.sha256) $(sha256sum guest/aiah-metal-tokenizer | cut -d' ' -f1)"
-          echo "$pin" | tee -a "$GITHUB_STEP_SUMMARY"
+          curl -fsSL -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github.raw+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/scripts/boot/metal/publish-oci.mts?ref=$GITHUB_SHA" \
+            -o "$RUNNER_TEMP/publish-oci.mts"
+          node "$RUNNER_TEMP/publish-oci.mts" guest

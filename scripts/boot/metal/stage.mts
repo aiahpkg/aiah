@@ -93,22 +93,14 @@ export async function stageGuest(
       new URL('../../smolmaxxing/download-model.py', import.meta.url),
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
-    if (!input) {
-      tasks.push(
-        execute('python3', [
-          downloadScript,
-          modelPath,
-          '--group-ranges',
-          '4',
-        ]),
-      )
-    }
+    const needPrimary = !input
+    let needDraft = false
+    const draftPath = join(dir, 'draft.gguf')
     if (
       draftPin &&
       draftBytes > 0 &&
       process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
     ) {
-      const draftPath = join(dir, 'draft.gguf')
       let hasDraft = false
       try {
         const draftStat = await stat(draftPath, { bigint: true })
@@ -116,27 +108,59 @@ export async function stageGuest(
       } catch {
         hasDraft = false
       }
-      if (!hasDraft) {
-        tasks.push(
-          execute(
-            'python3',
-            [
-              downloadScript,
-              draftPath,
-              '--pin',
-              fileURLToPath(draftPinUrl),
-              '--group-ranges',
-              '2',
-            ],
-            {
-              env: {
-                ...process.env,
-                AIAH_DOWNLOAD_WORKERS: '16',
-              },
-            },
-          ),
-        )
-      }
+      needDraft = !hasDraft
+    }
+    const downloadEnv = {
+      ...process.env,
+      AIAH_DOWNLOAD_WORKERS: process.env.AIAH_DOWNLOAD_WORKERS || '16',
+    }
+    const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
+    if (needPrimary && needDraft) {
+      // Single keep-alive 16-worker pool downloading primary + draft concurrently.
+      tasks.push(
+        execute(
+          'python3',
+          [
+            downloadScript,
+            modelPath,
+            '--group-ranges',
+            '1',
+            '--also',
+            `${draftPath}:${fileURLToPath(draftPinUrl)}`,
+            ...(range0Ready ? ['--range0-ready', range0Ready] : []),
+          ],
+          { env: downloadEnv },
+        ),
+      )
+    } else if (needPrimary) {
+      tasks.push(
+        execute(
+          'python3',
+          [
+            downloadScript,
+            modelPath,
+            '--group-ranges',
+            '1',
+            ...(range0Ready ? ['--range0-ready', range0Ready] : []),
+          ],
+          { env: downloadEnv },
+        ),
+      )
+    } else if (needDraft) {
+      tasks.push(
+        execute(
+          'python3',
+          [
+            downloadScript,
+            draftPath,
+            '--pin',
+            fileURLToPath(draftPinUrl),
+            '--group-ranges',
+            '1',
+          ],
+          { env: downloadEnv },
+        ),
+      )
     }
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {

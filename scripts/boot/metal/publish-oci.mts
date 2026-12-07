@@ -1,0 +1,505 @@
+// Direct GHCR OCI v2 publisher for the bare-metal Aiah guest image.
+// Builds two deterministic gzipped tar layers (Layer 0: kernel + metadata ~90 KB;
+// Layer 1: /usr/local/bin/aiah-metal-tokenizer ~3 MB), skips uploading blobs
+// already present in GHCR via HEAD, pushes config + manifest, and emits guest.pin.
+// Uses only Node built-in modules so the publish job needs no repo checkout or Docker.
+import { createHash } from 'node:crypto'
+import { appendFile, readFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { gzipSync } from 'node:zlib'
+
+export interface TarEntryInput {
+  name: string
+  content?: Buffer
+  mode?: number
+  type?: 'file' | 'dir'
+}
+
+export interface OciDescriptor {
+  mediaType: string
+  digest: string
+  size: number
+}
+
+export interface BuiltOciImage {
+  configBytes: Buffer
+  configDescriptor: OciDescriptor
+  layers: Array<{
+    tarBytes: Buffer
+    gzipBytes: Buffer
+    diffId: string
+    descriptor: OciDescriptor
+  }>
+  manifestBytes: Buffer
+  manifestDigest: string
+  elfSha256: string
+  modelSha256: string
+  tokenizerSha256: string
+}
+
+export interface PublishOptions {
+  guestDir: string
+  repo: string
+  tag: string
+  token?: string
+  actor?: string
+  labels?: Record<string, string>
+  dryRun?: boolean
+  fetchImpl?: typeof fetch
+  registryBase?: string
+  tokenBase?: string
+}
+
+export function sha256Hex(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+function writeOctal(
+  buf: Buffer,
+  offset: number,
+  length: number,
+  value: number,
+) {
+  const digits = value.toString(8).padStart(length - 1, '0')
+  if (digits.length > length - 1) {
+    throw new Error(`Tar octal field overflow: ${value}`)
+  }
+  buf.write(digits, offset, length - 1, 'ascii')
+  buf[offset + length - 1] = 0
+}
+
+export function createTarEntry(entry: TarEntryInput): Buffer {
+  const isDir = entry.type === 'dir'
+  const content = isDir ? Buffer.alloc(0) : (entry.content ?? Buffer.alloc(0))
+  const mode = entry.mode ?? (isDir ? 0o755 : 0o644)
+  const name = entry.name.replace(/^\/+/, '')
+  const nameBytes = Buffer.from(name, 'utf8')
+  if (nameBytes.length === 0 || nameBytes.length > 100) {
+    throw new Error(`Tar entry name out of ustar bounds (1..100): ${name}`)
+  }
+
+  const header = Buffer.alloc(512)
+  nameBytes.copy(header, 0)
+  writeOctal(header, 100, 8, mode)
+  writeOctal(header, 108, 8, 0) // uid
+  writeOctal(header, 116, 8, 0) // gid
+  writeOctal(header, 124, 12, content.length)
+  writeOctal(header, 136, 12, 0) // mtime = epoch 0 for determinism
+  header.fill(0x20, 148, 156) // checksum placeholder (8 spaces)
+  header[156] = (isDir ? '5' : '0').charCodeAt(0)
+  header.write('ustar\0', 257, 6, 'ascii')
+  header.write('00', 263, 2, 'ascii')
+  header.write('root', 265, 4, 'ascii')
+  header.write('root', 297, 4, 'ascii')
+  writeOctal(header, 329, 8, 0) // devmajor
+  writeOctal(header, 337, 8, 0) // devminor
+
+  let checksum = 0
+  for (let i = 0; i < 512; i++) {
+    checksum += header[i]!
+  }
+  const cksumStr = checksum.toString(8).padStart(6, '0')
+  header.write(cksumStr, 148, 6, 'ascii')
+  header[154] = 0
+  header[155] = 0x20
+
+  const padLen = (512 - (content.length % 512)) % 512
+  return padLen > 0
+    ? Buffer.concat([header, content, Buffer.alloc(padLen)])
+    : Buffer.concat([header, content])
+}
+
+export function buildTar(entries: readonly TarEntryInput[]): Buffer {
+  const parts = entries.map(createTarEntry)
+  parts.push(Buffer.alloc(1024)) // two 512-byte zero EOF blocks
+  return Buffer.concat(parts)
+}
+
+export function buildDeterministicGzip(data: Buffer): Buffer {
+  const gz = Buffer.from(gzipSync(data, { level: 9 }))
+  // RFC 1952 header: zero MTIME (bytes 4..7) and set OS (byte 9) to Unix (3).
+  gz[4] = 0
+  gz[5] = 0
+  gz[6] = 0
+  gz[7] = 0
+  gz[9] = 3
+  return gz
+}
+
+export function buildOciConfig(
+  diffIds: readonly string[],
+  labels: Record<string, string> = {},
+): Buffer {
+  const sortedLabels = Object.fromEntries(
+    Object.entries(labels)
+      .filter(([, value]) => Boolean(value))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  )
+  const payload = {
+    architecture: 'amd64',
+    os: 'linux',
+    config: Object.keys(sortedLabels).length ? { Labels: sortedLabels } : {},
+    rootfs: {
+      type: 'layers',
+      diff_ids: [...diffIds],
+    },
+  }
+  return Buffer.from(JSON.stringify(payload), 'utf8')
+}
+
+export function buildOciManifest(
+  configDescriptor: OciDescriptor,
+  layerDescriptors: readonly OciDescriptor[],
+  annotations: Record<string, string> = {},
+): Buffer {
+  const sortedAnnotations = Object.fromEntries(
+    Object.entries(annotations)
+      .filter(([, value]) => Boolean(value))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  )
+  const payload: Record<string, unknown> = {
+    schemaVersion: 2,
+    mediaType: 'application/vnd.oci.image.manifest.v1+json',
+    config: configDescriptor,
+    layers: [...layerDescriptors],
+  }
+  if (Object.keys(sortedAnnotations).length) {
+    payload.annotations = sortedAnnotations
+  }
+  return Buffer.from(JSON.stringify(payload), 'utf8')
+}
+
+export async function buildOciImageFromGuestDir(
+  guestDir: string,
+  labels: Record<string, string> = {},
+): Promise<BuiltOciImage> {
+  const root = resolve(guestDir)
+  const [elf, license, licenseLlama, licenseSmol, modelShaRaw, tokenizer] =
+    await Promise.all([
+      readFile(join(root, 'aiah-metal.elf')),
+      readFile(join(root, 'LICENSE')),
+      readFile(join(root, 'LICENSE-llama')),
+      readFile(join(root, 'LICENSE-smolmaxxing')),
+      readFile(join(root, 'model.sha256')),
+      readFile(join(root, 'aiah-metal-tokenizer')),
+    ])
+  const modelSha256 = modelShaRaw.toString('utf8').trim()
+  if (!/^[a-f0-9]{64}$/.test(modelSha256)) {
+    throw new Error(`Invalid model.sha256 contents: ${modelSha256}`)
+  }
+  const elfSha256 = sha256Hex(elf)
+  const tokenizerSha256 = sha256Hex(tokenizer)
+
+  // Layer 0: kernel ELF + licenses + model.sha256 (~90 KB).
+  const layer0Tar = buildTar([
+    { name: 'LICENSE', content: license, mode: 0o644 },
+    { name: 'LICENSE-llama', content: licenseLlama, mode: 0o644 },
+    { name: 'LICENSE-smolmaxxing', content: licenseSmol, mode: 0o644 },
+    { name: 'aiah-metal.elf', content: elf, mode: 0o644 },
+    { name: 'model.sha256', content: modelShaRaw, mode: 0o644 },
+  ])
+  const layer0Gz = buildDeterministicGzip(layer0Tar)
+
+  // Layer 1: pinned native tokenizer binary (~3 MB, skipped on HEAD hit).
+  const layer1Tar = buildTar([
+    { name: 'usr/', type: 'dir', mode: 0o755 },
+    { name: 'usr/local/', type: 'dir', mode: 0o755 },
+    { name: 'usr/local/bin/', type: 'dir', mode: 0o755 },
+    {
+      name: 'usr/local/bin/aiah-metal-tokenizer',
+      content: tokenizer,
+      mode: 0o755,
+    },
+  ])
+  const layer1Gz = buildDeterministicGzip(layer1Tar)
+
+  const layers = [
+    {
+      tarBytes: layer0Tar,
+      gzipBytes: layer0Gz,
+      diffId: `sha256:${sha256Hex(layer0Tar)}`,
+      descriptor: {
+        mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+        digest: `sha256:${sha256Hex(layer0Gz)}`,
+        size: layer0Gz.length,
+      },
+    },
+    {
+      tarBytes: layer1Tar,
+      gzipBytes: layer1Gz,
+      diffId: `sha256:${sha256Hex(layer1Tar)}`,
+      descriptor: {
+        mediaType: 'application/vnd.oci.image.layer.v1.tar+gzip',
+        digest: `sha256:${sha256Hex(layer1Gz)}`,
+        size: layer1Gz.length,
+      },
+    },
+  ]
+
+  const configBytes = buildOciConfig(
+    layers.map(l => l.diffId),
+    labels,
+  )
+  const configDescriptor: OciDescriptor = {
+    mediaType: 'application/vnd.oci.image.config.v1+json',
+    digest: `sha256:${sha256Hex(configBytes)}`,
+    size: configBytes.length,
+  }
+  const manifestBytes = buildOciManifest(
+    configDescriptor,
+    layers.map(l => l.descriptor),
+    labels,
+  )
+  const manifestDigest = `sha256:${sha256Hex(manifestBytes)}`
+
+  return {
+    configBytes,
+    configDescriptor,
+    layers,
+    manifestBytes,
+    manifestDigest,
+    elfSha256,
+    modelSha256,
+    tokenizerSha256,
+  }
+}
+
+async function fetchPushToken(
+  repo: string,
+  actor: string,
+  token: string,
+  tokenBase: string,
+  fetchImpl: typeof fetch,
+): Promise<string> {
+  const url = `${tokenBase}/token?scope=${encodeURIComponent(`repository:${repo}:pull,push`)}&service=ghcr.io`
+  const basic = 'Basic ' + Buffer.from(`${actor}:${token}`).toString('base64')
+  const res = await fetchImpl(url, {
+    headers: { Authorization: basic },
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!res.ok) {
+    throw new Error(
+      `GHCR token exchange failed: HTTP ${res.status} ${await res.text()}`,
+    )
+  }
+  const body = (await res.json()) as { token?: string; access_token?: string }
+  const bearer = body.token ?? body.access_token
+  if (!bearer) {
+    throw new Error('GHCR token response missing token field')
+  }
+  return bearer
+}
+
+async function ensureBlobUploaded(
+  registryBase: string,
+  repo: string,
+  digest: string,
+  bytes: Buffer,
+  bearer: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const headRes = await fetchImpl(
+    `${registryBase}/v2/${repo}/blobs/${digest}`,
+    {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(30_000),
+    },
+  )
+  if (headRes.status === 200) {
+    return false // already present, skipped
+  }
+  if (headRes.status !== 404) {
+    throw new Error(
+      `GHCR blob HEAD failed for ${digest}: HTTP ${headRes.status}`,
+    )
+  }
+  const initRes = await fetchImpl(`${registryBase}/v2/${repo}/blobs/uploads/`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bearer}` },
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (initRes.status !== 202) {
+    throw new Error(
+      `GHCR upload init failed for ${digest}: HTTP ${initRes.status} ${await initRes.text()}`,
+    )
+  }
+  const loc = initRes.headers.get('location')
+  if (!loc) {
+    throw new Error(`GHCR upload init missing Location header for ${digest}`)
+  }
+  const uploadUrl = new URL(loc, registryBase)
+  uploadUrl.searchParams.set('digest', digest)
+  const putRes = await fetchImpl(uploadUrl.toString(), {
+    method: 'PUT',
+    headers: {
+      Authorization: `Bearer ${bearer}`,
+      'Content-Type': 'application/octet-stream',
+      'Content-Length': String(bytes.length),
+    },
+    body: new Uint8Array(bytes),
+    signal: AbortSignal.timeout(120_000),
+  })
+  if (putRes.status !== 201) {
+    throw new Error(
+      `GHCR blob upload failed for ${digest}: HTTP ${putRes.status} ${await putRes.text()}`,
+    )
+  }
+  return true
+}
+
+export async function publishOciImage(options: PublishOptions) {
+  const {
+    guestDir,
+    repo,
+    tag,
+    token,
+    actor = 'token',
+    labels = {},
+    dryRun = false,
+    fetchImpl = fetch,
+    registryBase = 'https://ghcr.io',
+    tokenBase = 'https://ghcr.io',
+  } = options
+  if (!/^[a-z0-9._/-]+$/.test(repo)) {
+    throw new Error(`Invalid OCI repository name: ${repo}`)
+  }
+  if (!/^[A-Za-z0-9_.-]+$/.test(tag)) {
+    throw new Error(`Invalid OCI tag: ${tag}`)
+  }
+  const built = await buildOciImageFromGuestDir(guestDir, labels)
+  const image = `ghcr.io/${repo}`
+  if (dryRun) {
+    const pin = `${image}@${built.manifestDigest} ${built.elfSha256} ${built.modelSha256} ${built.tokenizerSha256}`
+    return { digest: built.manifestDigest, pin, skippedLayers: [] as number[], built }
+  }
+  if (!token) {
+    throw new Error('GHCR publish requires TOKEN or GITHUB_TOKEN')
+  }
+  const bearer = await fetchPushToken(repo, actor, token, tokenBase, fetchImpl)
+  const skippedLayers: number[] = []
+
+  // Upload config + layers in parallel (Layer 1 skips via HEAD when unchanged).
+  const uploadResults = await Promise.all([
+    ensureBlobUploaded(
+      registryBase,
+      repo,
+      built.configDescriptor.digest,
+      built.configBytes,
+      bearer,
+      fetchImpl,
+    ),
+    ...built.layers.map((layer, idx) =>
+      ensureBlobUploaded(
+        registryBase,
+        repo,
+        layer.descriptor.digest,
+        layer.gzipBytes,
+        bearer,
+        fetchImpl,
+      ).then(uploaded => {
+        if (!uploaded) {
+          skippedLayers.push(idx)
+        }
+        return uploaded
+      }),
+    ),
+  ])
+  void uploadResults
+
+  const manifestRes = await fetchImpl(
+    `${registryBase}/v2/${repo}/manifests/${tag}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        'Content-Type': 'application/vnd.oci.image.manifest.v1+json',
+        'Content-Length': String(built.manifestBytes.length),
+      },
+      body: new Uint8Array(built.manifestBytes),
+      signal: AbortSignal.timeout(30_000),
+    },
+  )
+  if (manifestRes.status !== 201) {
+    throw new Error(
+      `GHCR manifest PUT failed: HTTP ${manifestRes.status} ${await manifestRes.text()}`,
+    )
+  }
+  const serverDigest =
+    manifestRes.headers.get('docker-content-digest') ?? built.manifestDigest
+  if (!/^sha256:[0-9a-f]{64}$/.test(serverDigest)) {
+    throw new Error(`Invalid Docker-Content-Digest header: ${serverDigest}`)
+  }
+  if (serverDigest !== built.manifestDigest) {
+    throw new Error(
+      `Manifest digest mismatch: registry returned ${serverDigest}, local computed ${built.manifestDigest}`,
+    )
+  }
+  const pin = `${image}@${serverDigest} ${built.elfSha256} ${built.modelSha256} ${built.tokenizerSha256}`
+  return { digest: serverDigest, pin, skippedLayers, built }
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  let guestDir: string | undefined
+  let repo = `${(process.env.GITHUB_REPOSITORY_OWNER || 'aiahpkg').toLowerCase()}/aiah-llama`
+  let tag = 'gemma-metal'
+  let dryRun = false
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    if (arg === '--dry-run') {
+      dryRun = true
+    } else if (arg === '--repo') {
+      repo = args[++i] ?? ''
+    } else if (arg === '--tag') {
+      tag = args[++i] ?? ''
+    } else if (!arg.startsWith('-') && !guestDir) {
+      guestDir = arg
+    } else {
+      throw new Error(`Unknown argument: ${arg}`)
+    }
+  }
+  if (!guestDir) {
+    throw new Error(
+      'Usage: publish-oci.mts GUEST_DIR [--repo OWNER/NAME] [--tag TAG] [--dry-run]',
+    )
+  }
+  const labels: Record<string, string> = {}
+  if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY) {
+    labels['org.opencontainers.image.source'] =
+      `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}`
+  }
+  if (process.env.GITHUB_SHA) {
+    labels['org.opencontainers.image.revision'] = process.env.GITHUB_SHA
+  }
+  const token =
+    process.env.TOKEN || process.env.GITHUB_TOKEN || process.env.AIAH_GHCR_TOKEN
+  const actor =
+    process.env.GITHUB_ACTOR || process.env.GITHUB_REPOSITORY_OWNER || 'token'
+  const result = await publishOciImage({
+    guestDir,
+    repo,
+    tag,
+    token,
+    actor,
+    labels,
+    dryRun,
+  })
+  console.log(result.pin)
+  if (!dryRun && process.env.GITHUB_STEP_SUMMARY) {
+    await appendFile(process.env.GITHUB_STEP_SUMMARY, result.pin + '\n', 'utf8')
+  }
+  if (result.skippedLayers.length) {
+    console.error(
+      `Skipped uploading unchanged OCI layer(s): ${result.skippedLayers.join(', ')}`,
+    )
+  }
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
+  await main()
+}

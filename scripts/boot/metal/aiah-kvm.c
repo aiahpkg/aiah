@@ -920,9 +920,6 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
     (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_HUGEPAGE);
 #endif
-#ifdef MADV_POPULATE_READ
-    (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_POPULATE_READ);
-#endif
     if (set_memory_region(vm_fd, 4, draft_base, draft_map_bytes, draft_ptr, KVM_MEM_READONLY) < 0)
       return 1;
 

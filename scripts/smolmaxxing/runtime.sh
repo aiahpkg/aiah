@@ -2,13 +2,13 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 sub=upstream/smolmaxxing
-pin=$(git -C "$root" rev-parse ":$sub")
 { read -r base; read -r patch; } < "$root/scripts/smolmaxxing/runtime.pin"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 case "${1:-}" in
   status)
+    pin=$(git -C "$root" rev-parse ":$sub")
     url=$(git -C "$root" config -f .gitmodules --get "submodule.$sub.url")
     head=$(git ls-remote --exit-code "$url" refs/heads/main | cut -f1)
     printf 'Pinned %s\nUpstream main %s\n' "$pin" "$head"
@@ -23,6 +23,7 @@ fi
 
 combined="$root/patches/smolmaxxing/aiah.patch"
 if [[ $1 != prepare && $1 != build ]]; then
+  pin=$(git -C "$root" rev-parse ":$sub")
   # Seed sparse patterns before the first checkout, including for older Git clients.
   mkdir -p "$tmp/template/info"
   printf '/*\n!/*/\n/patches/\n' > "$tmp/template/info/sparse-checkout"

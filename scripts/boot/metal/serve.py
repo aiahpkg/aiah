@@ -43,11 +43,45 @@ MODEL_MAPPING_ALIGNMENT = 8 * 1024 * 1024
 PAGE_BYTES = 4096
 CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
 LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
-PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v2"
+QWEN_FULL_LAYERS = 8
+QWEN_LIN_LAYERS = 24
+QWEN_HEADS = 16
+QWEN_KV_HEADS = 4
+QWEN_HEAD_DIM = 256
+QWEN_KV_DIM = QWEN_KV_HEADS * QWEN_HEAD_DIM
+QWEN_SSM_CONV_DIM = 8192
+QWEN_SPEC_ROLLBACK_SLOTS = 12
+QWEN_SPEC_QKV_BYTES = QWEN_LIN_LAYERS * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM * 4
+QWEN_RAM_CACHE_SLOTS = 8
+QWEN_RAM_CACHE_MAX_TOKENS = 1024
+QWEN_RAM_SLOT_KV_STRIDE = QWEN_RAM_CACHE_MAX_TOKENS * QWEN_KV_DIM * 2
+QWEN_RAM_SLOT_KV_BYTES = QWEN_FULL_LAYERS * 2 * QWEN_RAM_SLOT_KV_STRIDE
+QWEN_RAM_SLOT_BYTES = QWEN_RAM_SLOT_KV_BYTES + LOCAL_CHECKPOINT_BYTES
+PERSISTENT_RAM_SLOT_LIMIT = 2
+PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v3"
 PREFIX_CHECKPOINT_TOKENS = 16
-RAM_PREFIX_SLOT_IDS = tuple(range(1, 9))
+RAM_PREFIX_SLOT_IDS = tuple(range(1, QWEN_RAM_CACHE_SLOTS + 1))
 ENDOFTEXT_TOKEN_ID = 248044
 MODEL_ID = "llama-server"
+
+
+def qwen_total_cache_bytes(context):
+    kv_bytes = QWEN_FULL_LAYERS * 2 * context * QWEN_KV_DIM * 2
+    return (
+        kv_bytes
+        + LOCAL_CHECKPOINT_BYTES * 3
+        + QWEN_HEADS * context * 4
+        + QWEN_SPEC_QKV_BYTES * 2
+    )
+
+
+def qwen_ram_slot_storage_offset(context, slot_id):
+    if type(slot_id) is not int or not (1 <= slot_id <= QWEN_RAM_CACHE_SLOTS):
+        return None
+    base = qwen_total_cache_bytes(context)
+    if base + QWEN_RAM_CACHE_SLOTS * QWEN_RAM_SLOT_BYTES > CACHE_ALIAS_BYTES - PAGE_BYTES:
+        return None
+    return base + (slot_id - 1) * QWEN_RAM_SLOT_BYTES
 
 
 def checkpoint_marker_offset(model_size):
@@ -396,7 +430,7 @@ class TokenizerProcess:
 
 
 class MetalAdapter:
-    def __init__(self, guest, tokenizer, context=DEFAULT_CONTEXT, model=None, prefix_cache_dir=None, draft_model=None):
+    def __init__(self, guest, tokenizer, context=DEFAULT_CONTEXT, model=None, prefix_cache_dir=None, draft_model=None, start_warm_guest=False):
         self.guest, self.context = guest, context
         self.lock = threading.Lock()
         self.transaction_lock = threading.Lock()
@@ -443,13 +477,17 @@ class MetalAdapter:
         self._persist_thread = None
         self._async_persist = False
         self._deferred_prefix_bin = None
+        self._deferred_ram_slot_bins = []
+        self._persisted_ram_slots = {}
+        self._persisted_ram_slot_seq = 0
         self._ram_prefix_slots = {}
         self._ram_prefix_clock = 0
-        self._ram_prefix_max_tokens = 1024
+        self._ram_prefix_max_tokens = QWEN_RAM_CACHE_MAX_TOKENS
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_static_ram_slot = 0
         self._pending_skip_slot0_save = False
         self._pending_hint_tokens = []
         self._pending_hint_key = None
@@ -476,16 +514,22 @@ class MetalAdapter:
             )
             os.fchmod(self.high_ram_fd, 0o600)
             os.ftruncate(self.high_ram_fd, self.high_ram_bytes)
+            if self.prefix_cache_enabled and self.prefix_cache_dir is not None:
+                self._load_persistent_prefix_cache()
+            if start_warm_guest:
+                self.start_warm_guest_background()
             try:
                 self.tokenizer = TokenizerProcess(tokenizer, model)
             except Exception:
+                boot_thread = self._warm_boot_thread
+                if boot_thread is not None and boot_thread.is_alive():
+                    boot_thread.join(timeout=2.0)
+                self._close_warm_guest()
                 os.close(self.high_ram_fd)
                 self.high_ram_fd = None
                 os.unlink(self.high_ram_path)
                 self.high_ram_path = None
                 raise
-            if self.prefix_cache_enabled and self.prefix_cache_dir is not None:
-                self._load_persistent_prefix_cache()
 
     @property
     def prefix_cache(self):
@@ -521,11 +565,13 @@ class MetalAdapter:
         self._persist_next_commit = True
         self._pending_full_tokens = None
         self._deferred_prefix_bin = None
+        self._deferred_ram_slot_bins = []
         self._ram_prefix_slots.clear()
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_static_ram_slot = 0
         self._pending_skip_slot0_save = False
 
     def _best_ram_slot_hit(self, tokens):
@@ -740,6 +786,7 @@ class MetalAdapter:
         self._pending_save_ram_slot = self._choose_ram_save_slot(tokens, save, reuse_slot)
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_static_ram_slot = 0
         if (
             self._can_use_warm_guest()
             and reuse < aligned_static < save
@@ -754,6 +801,15 @@ class MetalAdapter:
             if slot2 > 0:
                 self._pending_save_checkpoint_2 = aligned_static
                 self._pending_save_ram_slot_2 = slot2
+                self._pending_static_ram_slot = slot2
+        elif (
+            self._can_use_warm_guest()
+            and aligned_static > 0
+            and aligned_static == save
+            and aligned_static <= self._ram_prefix_max_tokens
+            and self._pending_save_ram_slot > 0
+        ):
+            self._pending_static_ram_slot = self._pending_save_ram_slot
         self._pending_skip_slot0_save = bool(
             reuse_slot > 0
             and not self._persist_next_commit
@@ -812,6 +868,38 @@ class MetalAdapter:
         slice_bytes = checkpoint * head_row_bytes
         specs = [(index * head_stride, slice_bytes) for index in range(64)]
         specs.append((global_cache_bytes, LOCAL_CHECKPOINT_BYTES))
+        segments_per_slice = []
+        for storage_offset, size in specs:
+            segments = self._cache_storage_segments(storage_offset, size)
+            if segments is None:
+                return None
+            segments_per_slice.append((size, segments))
+        return segments_per_slice
+
+    def _ram_slot_cache_slices(self, slot_id, checkpoint):
+        if (
+            not self.prefix_cache_enabled
+            or self.prefix_model_identity is None
+            or type(slot_id) is not int
+            or not (1 <= slot_id <= QWEN_RAM_CACHE_SLOTS)
+            or type(checkpoint) is not int
+            or checkpoint <= 0
+            or checkpoint > self._ram_prefix_max_tokens
+            or checkpoint > self.context
+            or checkpoint % PREFIX_CHECKPOINT_TOKENS != 0
+        ):
+            return None
+        slot_base = qwen_ram_slot_storage_offset(self.context, slot_id)
+        if slot_base is None:
+            return None
+        # Head-major FP16 KV layout inside ram_slot_kv[slot_id - 1]:
+        # 64 contiguous head sub-arrays of stride (1024 * 256 * 2),
+        # followed immediately by LOCAL_CHECKPOINT_BYTES at slot_base + QWEN_RAM_SLOT_KV_BYTES.
+        head_row_bytes = QWEN_HEAD_DIM * 2
+        head_ram_stride = QWEN_RAM_CACHE_MAX_TOKENS * head_row_bytes
+        slice_bytes = checkpoint * head_row_bytes
+        specs = [(slot_base + index * head_ram_stride, slice_bytes) for index in range(64)]
+        specs.append((slot_base + QWEN_RAM_SLOT_KV_BYTES, LOCAL_CHECKPOINT_BYTES))
         segments_per_slice = []
         for storage_offset, size in specs:
             segments = self._cache_storage_segments(storage_offset, size)
@@ -941,6 +1029,103 @@ class MetalAdapter:
             self.persistent_last_tokens = None
             self._allow_persistent_promotion = False
             self._deferred_prefix_bin = None
+        self._load_persistent_ram_slots()
+
+    def _load_persistent_ram_slots(self):
+        self._deferred_ram_slot_bins = []
+        self._persisted_ram_slots = {}
+        self._persisted_ram_slot_seq = 0
+        if (
+            self.prefix_cache_dir is None
+            or not self.prefix_cache_enabled
+            or self.high_ram_fd is None
+            or self.checkpoint_marker_offset is None
+            or self.prefix_model_identity is None
+        ):
+            return
+        slots_json_path = self.prefix_cache_dir / "prefix-cache-slots.json"
+        try:
+            with open(slots_json_path, "r", encoding="utf-8") as json_file:
+                if not stat.S_ISREG(os.fstat(json_file.fileno()).st_mode):
+                    return
+                meta = json.load(json_file)
+            if not isinstance(meta, dict):
+                return
+            raw_slots = meta.get("slots")
+            if (
+                meta.get("abi") != PREFIX_CACHE_ABI
+                or type(meta.get("context")) is not int
+                or meta.get("context") != self.context
+                or type(meta.get("model_size")) is not int
+                or meta.get("model_size") != self.prefix_model_identity[2]
+                or not isinstance(raw_slots, list)
+            ):
+                return
+            seen_slots = set()
+            loaded = 0
+            for item in raw_slots:
+                if loaded >= PERSISTENT_RAM_SLOT_LIMIT:
+                    break
+                if not isinstance(item, dict):
+                    continue
+                slot_id = item.get("slot")
+                checkpoint = item.get("checkpoint")
+                tokens = item.get("tokens")
+                if (
+                    type(slot_id) is not int
+                    or not (1 <= slot_id <= QWEN_RAM_CACHE_SLOTS)
+                    or slot_id in seen_slots
+                    or type(checkpoint) is not int
+                    or not isinstance(tokens, list)
+                    or len(tokens) != checkpoint
+                    or any(type(t) is not int or not 0 <= t < VOCAB for t in tokens)
+                ):
+                    continue
+                slices = self._ram_slot_cache_slices(slot_id, checkpoint)
+                if slices is None:
+                    continue
+                expected_bin_bytes = sum(size for size, _ in slices)
+                bin_path = self.prefix_cache_dir / f"prefix-slot-{slot_id}.bin"
+                try:
+                    with open(bin_path, "rb") as bin_file:
+                        bin_stat = os.fstat(bin_file.fileno())
+                        if not stat.S_ISREG(bin_stat.st_mode) or bin_stat.st_size != expected_bin_bytes:
+                            continue
+                        if self._can_use_warm_guest():
+                            self._deferred_ram_slot_bins.append((slot_id, str(bin_path), checkpoint))
+                        else:
+                            for _size, segments in slices:
+                                for fd_offset, chunk_len in segments:
+                                    remaining = chunk_len
+                                    pos = fd_offset
+                                    while remaining > 0:
+                                        step = min(remaining, 4 * 1024 * 1024)
+                                        chunk = bin_file.read(step)
+                                        if len(chunk) != step:
+                                            raise EOFError("Truncated RAM slot prefix cache binary")
+                                        _pwrite_all(self.high_ram_fd, chunk, pos)
+                                        remaining -= step
+                                        pos += step
+                except (OSError, EOFError):
+                    continue
+                seen_slots.add(slot_id)
+                self._ram_prefix_clock += 1
+                self._ram_prefix_slots[slot_id] = {
+                    "checkpoint": checkpoint,
+                    "tokens": list(tokens),
+                    "last_used": self._ram_prefix_clock,
+                    "static": True,
+                }
+                self._persisted_ram_slot_seq += 1
+                self._persisted_ram_slots[slot_id] = {
+                    "checkpoint": checkpoint,
+                    "tokens": list(tokens),
+                    "order": self._persisted_ram_slot_seq,
+                }
+                loaded += 1
+        except (OSError, ValueError, TypeError):
+            self._deferred_ram_slot_bins = []
+            self._persisted_ram_slots = {}
 
     def _join_persist_thread(self):
         thread = self._persist_thread
@@ -1068,9 +1253,170 @@ class MetalAdapter:
             return True
         return self._write_persistent_files(self.prefix_cache_dir, self.high_ram_fd, slices, payload)
 
+    @staticmethod
+    def _write_persistent_ram_slot_files(
+        prefix_cache_dir, high_ram_fd, slot_id, slices, slots_payload, evicted_slots=(),
+    ):
+        tmp_bin_path = None
+        tmp_json_path = None
+        try:
+            os.makedirs(prefix_cache_dir, mode=0o700, exist_ok=True)
+            bin_path = prefix_cache_dir / f"prefix-slot-{slot_id}.bin"
+            json_path = prefix_cache_dir / "prefix-cache-slots.json"
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=prefix_cache_dir,
+                prefix=f".prefix-slot-{slot_id}.bin.",
+                delete=False,
+            ) as tmp_bin:
+                tmp_bin_path = tmp_bin.name
+                os.fchmod(tmp_bin.fileno(), 0o600)
+                for _size, segments in slices:
+                    for fd_offset, chunk_len in segments:
+                        remaining = chunk_len
+                        pos = fd_offset
+                        while remaining > 0:
+                            step = min(remaining, 4 * 1024 * 1024)
+                            tmp_bin.write(_pread_exact(high_ram_fd, step, pos))
+                            remaining -= step
+                            pos += step
+                tmp_bin.flush()
+            os.replace(tmp_bin_path, bin_path)
+            tmp_bin_path = None
+
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=prefix_cache_dir,
+                prefix=".prefix-cache-slots.json.",
+                delete=False,
+            ) as tmp_json:
+                tmp_json_path = tmp_json.name
+                os.fchmod(tmp_json.fileno(), 0o600)
+                json.dump(slots_payload, tmp_json, separators=(",", ":"))
+                tmp_json.flush()
+            os.replace(tmp_json_path, json_path)
+            tmp_json_path = None
+
+            for old_slot in evicted_slots:
+                try:
+                    os.unlink(prefix_cache_dir / f"prefix-slot-{old_slot}.bin")
+                except FileNotFoundError:
+                    pass
+            return True
+        except (OSError, ValueError, TypeError, EOFError) as error:
+            print(f"metal-prefix-slot-save-failed slot={slot_id} error={error}", file=sys.stderr, flush=True)
+            return False
+        finally:
+            for leftover in (tmp_bin_path, tmp_json_path):
+                if leftover is not None:
+                    try:
+                        os.unlink(leftover)
+                    except OSError:
+                        pass
+
+    def _save_persistent_ram_slot(self, slot_id):
+        if (
+            self.prefix_cache_dir is None
+            or not self.prefix_cache_enabled
+            or self.high_ram_fd is None
+            or self.checkpoint_marker_offset is None
+            or self.prefix_model_identity is None
+        ):
+            return False
+        entry = self._ram_prefix_slots.get(slot_id)
+        if not isinstance(entry, dict):
+            return False
+        checkpoint = entry.get("checkpoint")
+        tokens = entry.get("tokens")
+        if (
+            type(checkpoint) is not int
+            or not isinstance(tokens, list)
+            or len(tokens) != checkpoint
+        ):
+            return False
+        # Skip if Slot 0 already persisted the exact same prefix or another RAM slot already did.
+        slot0 = self.prefix_machine.cache
+        if (
+            slot0 is not None
+            and self.persistent_checkpoint == checkpoint
+            and slot0.get("checkpoint") == checkpoint
+            and slot0.get("tokens") == tokens
+        ):
+            return False
+        for existing_slot, existing in self._persisted_ram_slots.items():
+            if existing.get("checkpoint") == checkpoint and existing.get("tokens") == tokens:
+                return False
+        slices = self._ram_slot_cache_slices(slot_id, checkpoint)
+        if slices is None:
+            return False
+        self._join_persist_thread()
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            ranges = [seg for _size, segments in slices for seg in segments]
+            batch = ["sync-out-batch\n"]
+            batch.extend(f"{fd_offset} {chunk_len}\n" for fd_offset, chunk_len in ranges)
+            batch.append("end\n")
+            self._warm_proc.stdin.write("".join(batch))
+            self._warm_proc.stdin.flush()
+            if self._warm_proc.stdout.readline().strip() != "synced":
+                return False
+        self._persisted_ram_slot_seq += 1
+        self._persisted_ram_slots[slot_id] = {
+            "checkpoint": checkpoint,
+            "tokens": list(tokens),
+            "order": self._persisted_ram_slot_seq,
+        }
+        evicted_slots = []
+        while len(self._persisted_ram_slots) > PERSISTENT_RAM_SLOT_LIMIT:
+            oldest_slot = min(
+                self._persisted_ram_slots,
+                key=lambda s: self._persisted_ram_slots[s]["order"],
+            )
+            del self._persisted_ram_slots[oldest_slot]
+            if oldest_slot != slot_id:
+                evicted_slots.append(oldest_slot)
+        model_size = self.prefix_model_identity[2]
+        ordered_slots = sorted(
+            self._persisted_ram_slots.items(),
+            key=lambda kv: kv[1]["order"],
+        )
+        slots_payload = {
+            "abi": PREFIX_CACHE_ABI,
+            "context": self.context,
+            "model_size": model_size,
+            "slots": [
+                {
+                    "slot": s_id,
+                    "checkpoint": s_meta["checkpoint"],
+                    "tokens": list(s_meta["tokens"]),
+                }
+                for s_id, s_meta in ordered_slots
+            ],
+        }
+        if self._async_persist:
+            prefix_dir = self.prefix_cache_dir
+            high_fd = self.high_ram_fd
+            evicted = tuple(evicted_slots)
+
+            def _flush_slot_worker():
+                with self._persist_lock:
+                    self._write_persistent_ram_slot_files(
+                        prefix_dir, high_fd, slot_id, slices, slots_payload, evicted,
+                    )
+
+            thread = threading.Thread(target=_flush_slot_worker, name="metal-prefix-slot-flush", daemon=True)
+            self._persist_thread = thread
+            thread.start()
+            return True
+        return self._write_persistent_ram_slot_files(
+            self.prefix_cache_dir, self.high_ram_fd, slot_id, slices, slots_payload, evicted_slots,
+        )
+
     def _commit_prefix_cache(self):
         skip_slot0 = getattr(self, "_pending_skip_slot0_save", False)
         self._pending_skip_slot0_save = False
+        static_ram_slot = getattr(self, "_pending_static_ram_slot", 0)
+        self._pending_static_ram_slot = 0
         self.prefix_machine.commit(
             self.context,
             self.prefix_model_identity,
@@ -1104,6 +1450,7 @@ class MetalAdapter:
                 "checkpoint": self._pending_save_checkpoint_2,
                 "tokens": list(full_tokens[:self._pending_save_checkpoint_2]),
                 "last_used": self._ram_prefix_clock,
+                "static": True,
             }
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
@@ -1122,6 +1469,13 @@ class MetalAdapter:
                 self.persistent_checkpoint = cache["checkpoint"]
                 self.persistent_last_tokens = list(last_tokens) if last_tokens is not None else None
                 self._persist_next_commit = False
+        if (
+            static_ram_slot > 0
+            and static_ram_slot in self._ram_prefix_slots
+            and self.prefix_cache_dir is not None
+        ):
+            self._ram_prefix_slots[static_ram_slot]["static"] = True
+            self._save_persistent_ram_slot(static_ram_slot)
         self._pending_full_tokens = None
 
     def _can_use_warm_guest(self):
@@ -1153,10 +1507,12 @@ class MetalAdapter:
         self._warm_vcpus = None
         self._warm_isa = None
         self._ram_prefix_slots.clear()
+        self._deferred_ram_slot_bins = []
         self._pending_reuse_slot = 0
         self._pending_save_ram_slot = 0
         self._pending_save_checkpoint_2 = 0
         self._pending_save_ram_slot_2 = 0
+        self._pending_static_ram_slot = 0
         self._pending_skip_slot0_save = False
         self._pending_hint_tokens = []
         self._pending_hint_key = None
@@ -1339,6 +1695,28 @@ class MetalAdapter:
                             if proc.stdout.readline().strip() != "synced":
                                 self._close_warm_guest_locked()
                                 raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
+                if self.prefix_cache_dir is not None and self._deferred_ram_slot_bins:
+                    for slot_id, slot_bin_path, slot_cp in list(self._deferred_ram_slot_bins):
+                        slot_slices = self._ram_slot_cache_slices(slot_id, slot_cp)
+                        if slot_slices is None:
+                            continue
+                        batch = [f"sync-file-in 0 {slot_bin_path}\n"]
+                        batch.extend(
+                            f"{fd_offset} {chunk_len}\n"
+                            for _size, segments in slot_slices
+                            for fd_offset, chunk_len in segments
+                        )
+                        batch.append("end\n")
+                        proc.stdin.write("".join(batch))
+                        proc.stdin.flush()
+                        if proc.stdout.readline().strip() != "synced":
+                            self._close_warm_guest_locked()
+                            raise AdapterError(
+                                f"Failed to sync RAM slot {slot_id} prefix cache into warm guest",
+                                502,
+                                "guest_error",
+                            )
+                    self._deferred_ram_slot_bins = []
                 return proc
         self._close_warm_guest_locked()
         raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
@@ -1350,6 +1728,11 @@ class MetalAdapter:
     def start_warm_guest_background(self):
         if not self._can_use_warm_guest():
             return None
+        existing = self._warm_boot_thread
+        if existing is not None and existing.is_alive():
+            return existing
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            return existing
 
         def _boot():
             try:
@@ -1364,6 +1747,9 @@ class MetalAdapter:
 
     def close(self):
         self._join_persist_thread()
+        boot_thread = self._warm_boot_thread
+        if boot_thread is not None and boot_thread.is_alive():
+            boot_thread.join(timeout=2.0)
         self._close_warm_guest()
         child = self.child
         if child is not None and child.poll() is None:
@@ -3074,7 +3460,14 @@ def main():
         loopback_host = args.host == "localhost"
     if not loopback_host:
         parser.error("--host must be a loopback address")
-    adapter = MetalAdapter(args.guest, args.tokenizer_bin, args.context, args.model, draft_model=args.draft_model)
+    adapter = MetalAdapter(
+        args.guest,
+        args.tokenizer_bin,
+        args.context,
+        args.model,
+        draft_model=args.draft_model,
+        start_warm_guest=True,
+    )
     adapter._async_persist = True
     def stop(signum, frame):
         adapter.close()

@@ -3,7 +3,8 @@
 // (AIAH_MODEL_FAMILY=qwen35 by default; gemma4 optional) with section GC so
 // unused model families and quantizations emit zero bytes into the ELF.
 import { execFile } from 'node:child_process'
-import { join, resolve } from 'node:path'
+import { accessSync, constants } from 'node:fs'
+import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../../../../src/is-main-module.mts'
@@ -21,6 +22,21 @@ import {
 } from '../stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('..', import.meta.url))
+
+function findTool(candidates: readonly string[]): string {
+  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  for (const name of candidates) {
+    for (const dir of pathDirs) {
+      try {
+        accessSync(join(dir, name), constants.X_OK)
+        return name
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  return candidates[candidates.length - 1]!
+}
 
 export type MetalModelFamily = 'qwen35' | 'gemma4'
 
@@ -77,14 +93,19 @@ export async function buildGuest(
       {},
     )
   }
+  const linker = findTool(['ld.lld', 'ld'])
+  const objcopy = findTool(['llvm-objcopy', 'objcopy'])
   await execute(
-    'ld.lld',
+    linker,
     [
       '-m',
       'elf_x86_64',
       '-e',
       '_start',
       '--gc-sections',
+      ...(linker === 'ld'
+        ? ['-z', 'max-page-size=0x1000', '--build-id=none']
+        : []),
       '--defsym=model_base=' + modelBase,
       '--defsym=token_base=' + tokenBase,
       '--defsym=sampler_logits=' + samplerLogitsBase,
@@ -99,7 +120,7 @@ export async function buildGuest(
     { cwd: dir },
   )
   await execute(
-    'llvm-objcopy',
+    objcopy,
     ['-O', 'elf32-i386', 'aiah64.elf', 'aiah-metal.elf'],
     { cwd: dir },
   )

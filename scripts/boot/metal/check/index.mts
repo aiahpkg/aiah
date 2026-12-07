@@ -430,12 +430,12 @@ if (!endpoint && oracleFile) {
     content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
     add_special: true,
   })
-  const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 1153)
-  assert.equal(interruptedPrompt.length, 1153)
+  const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 321)
+  assert.equal(interruptedPrompt.length, 321)
   let uninterruptedTokens: number[] | undefined
   const cases: OracleCase[] = []
   for (const spec of caseSpecs) {
-    // Fetch the 1153-token fox reference while llama-server still holds the
+    // Fetch the 321-token fox reference while llama-server still holds the
     // 900-token fox prefix in its KV cache (before the short prompts evict it).
     if (!spec.long && !uninterruptedTokens) {
       const uninterrupted = await post('/completion', {
@@ -500,8 +500,8 @@ if (!endpoint && oracleFile) {
   }
 }
 
-const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 1153)
-assert.equal(interruptedPrompt.length, 1153)
+const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 321)
+assert.equal(interruptedPrompt.length, 321)
 const prefix = oracle.prefixSourceTokens.slice(0, 129)
 assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
 const checkpoint = 128
@@ -530,6 +530,7 @@ async function runWithPrefixCache(
   reuse: number,
   save: number,
   interruptAt?: number,
+  stride?: number,
 ) {
   const started = performance.now()
   const guest = spawn(
@@ -545,6 +546,9 @@ async function runWithPrefixCache(
         AIAH_METAL_HIGH_RAM_FILE: highRamPath,
         AIAH_METAL_REUSE_TOKENS: String(reuse),
         AIAH_METAL_SAVE_TOKENS: String(save),
+        ...(stride !== undefined
+          ? { AIAH_METAL_CHECKPOINT_STRIDE: String(stride) }
+          : {}),
       },
     },
   )
@@ -733,8 +737,14 @@ try {
   assert.deepEqual(changedCold.tokens, oracle.changedReferenceTokens)
 
   // Always verify cold SIGTERM crash-recovery on the sparse high-RAM file.
-  await runWithPrefixCache(interruptedPrompt, 0, 1152, 1024)
-  const resumed = await runWithPrefixCache(interruptedPrompt, 1024, 1152)
+  await runWithPrefixCache(interruptedPrompt, 0, 320, 256, 256)
+  const resumed = await runWithPrefixCache(
+    interruptedPrompt,
+    256,
+    320,
+    undefined,
+    256,
+  )
   assert.deepEqual(resumed.tokens, oracle.uninterruptedTokens)
 
   console.log(

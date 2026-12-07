@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { accessSync, constants, lstatSync } from 'node:fs'
 import {
+  chmod,
   copyFile,
   mkdir,
   mkdtemp,
@@ -14,6 +15,7 @@ import { join, resolve } from 'node:path'
 import { availableParallelism, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 import {
   cacheMapBytes,
   context as defaultContext,
@@ -44,48 +46,325 @@ if (
   )
 }
 const dir = resolve(directory)
-async function pullGuest(output: string) {
-  const [image, kernel, model, tokenizer] = (
-    await readFile(join(source, 'guest.pin'), 'utf8')
-  )
-    .trim()
-    .split(/\s+/)
-  if (
-    !/^ghcr\.io\/[\w./-]+@sha256:[a-f0-9]{64}$/.test(image) ||
-    !/^[a-f0-9]{64}$/.test(kernel) ||
-    !/^[a-f0-9]{64}$/.test(tokenizer) ||
-    model !== modelDigest
-  ) {
-    throw new Error('Invalid guest pin or incompatible Qwen3.5 model')
+class PinIntegrityError extends Error {}
+
+function sha256Hex(data: Buffer): string {
+  return createHash('sha256').update(data).digest('hex')
+}
+
+function normalizeTarPath(raw: string): string {
+  let p = raw.replaceAll('\\', '/')
+  while (p.startsWith('./') || p.startsWith('/')) {
+    p = p.startsWith('./') ? p.slice(2) : p.slice(1)
   }
-  const artifacts = [
-    ['/aiah-metal.elf', 'aiah-metal.elf', kernel],
-    ['/usr/local/bin/aiah-metal-tokenizer', 'aiah-metal-tokenizer', tokenizer],
-  ] as const
-  const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
-  if (guestCacheDir) {
-    try {
-      const verified = await Promise.all(
-        artifacts.map(async ([, name, expected]) => {
-          const cachedPath = join(guestCacheDir, name)
-          const actual = createHash('sha256')
-            .update(await readFile(cachedPath))
-            .digest('hex')
-          return actual === expected ? cachedPath : null
-        }),
-      )
-      if (verified.every(Boolean)) {
-        await Promise.all(
-          artifacts.map(async ([, name], i) => {
-            await copyFile(verified[i]!, join(output, name))
-          }),
-        )
-        return
-      }
-    } catch {
-      // Cache miss or incomplete cache entry — fall back to GHCR pull.
+  return p
+}
+
+function readTarString(buf: Buffer, start: number, len: number): string {
+  const slice = buf.subarray(start, start + len)
+  const nul = slice.indexOf(0)
+  return (nul >= 0 ? slice.subarray(0, nul) : slice).toString('utf8')
+}
+
+function parseTarSize(buf: Buffer, start: number, len: number): number {
+  const slice = buf.subarray(start, start + len)
+  if (slice[0] === 0x80) {
+    let val = 0n
+    for (let i = 1; i < slice.length; i++) {
+      val = (val << 8n) | BigInt(slice[i]!)
+    }
+    return Number(val)
+  }
+  const text = readTarString(buf, start, len).trim()
+  return text ? Number.parseInt(text, 8) : 0
+}
+
+function parsePaxPath(data: Buffer): string | undefined {
+  const text = data.toString('utf8')
+  let idx = 0
+  while (idx < text.length) {
+    const sp = text.indexOf(' ', idx)
+    if (sp < 0) {
+      break
+    }
+    const recLen = Number.parseInt(text.slice(idx, sp), 10)
+    if (!Number.isFinite(recLen) || recLen <= 0) {
+      break
+    }
+    const rec = text.slice(sp + 1, idx + recLen)
+    idx += recLen
+    if (rec.startsWith('path=')) {
+      return rec.slice(5).replace(/\n$/, '')
     }
   }
+  return undefined
+}
+
+function extractTarTargets(
+  rawLayer: Buffer,
+  wantedPaths: ReadonlySet<string>,
+): Map<string, Buffer> {
+  const tarBuf =
+    rawLayer.length >= 2 && rawLayer[0] === 0x1f && rawLayer[1] === 0x8b
+      ? gunzipSync(rawLayer)
+      : rawLayer
+  const found = new Map<string, Buffer>()
+  let offset = 0
+  let nextPaxPath: string | undefined
+  let nextLongPath: string | undefined
+  while (offset + 512 <= tarBuf.length) {
+    const hdr = tarBuf.subarray(offset, offset + 512)
+    let allZero = true
+    for (let i = 0; i < 512; i++) {
+      if (hdr[i] !== 0) {
+        allZero = false
+        break
+      }
+    }
+    if (allZero) {
+      break
+    }
+    const size = parseTarSize(hdr, 124, 12)
+    const typeFlag = String.fromCharCode(hdr[156]!)
+    const dataStart = offset + 512
+    const dataEnd = dataStart + size
+    if (dataEnd > tarBuf.length) {
+      throw new Error('Truncated tar layer entry')
+    }
+    const nextOffset = dataStart + Math.ceil(size / 512) * 512
+    if (typeFlag === 'x') {
+      nextPaxPath = parsePaxPath(tarBuf.subarray(dataStart, dataEnd))
+      offset = nextOffset
+      continue
+    }
+    if (typeFlag === 'L') {
+      nextLongPath = tarBuf
+        .subarray(dataStart, dataEnd)
+        .toString('utf8')
+        .replace(/\0+$/, '')
+      offset = nextOffset
+      continue
+    }
+    if (typeFlag === 'g') {
+      offset = nextOffset
+      continue
+    }
+    const rawName = readTarString(hdr, 0, 100)
+    const rawPrefix = readTarString(hdr, 345, 155)
+    const entryName =
+      nextPaxPath ??
+      nextLongPath ??
+      (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
+    nextPaxPath = undefined
+    nextLongPath = undefined
+    if (typeFlag === '0' || typeFlag === '\0') {
+      const normalized = normalizeTarPath(entryName)
+      if (wantedPaths.has(normalized)) {
+        found.set(normalized, Buffer.from(tarBuf.subarray(dataStart, dataEnd)))
+      }
+    }
+    offset = nextOffset
+  }
+  return found
+}
+
+interface OciDescriptor {
+  digest: string
+  mediaType?: string
+  size?: number
+  platform?: { os?: string; architecture?: string }
+}
+
+interface OciManifest {
+  layers?: OciDescriptor[]
+  manifests?: OciDescriptor[]
+}
+
+async function fetchGhcrToken(repo: string): Promise<string> {
+  const tokenUrl = `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${repo}:pull`)}`
+  const ghcrToken = process.env.AIAH_GHCR_TOKEN
+  const actor = process.env.GITHUB_ACTOR || 'token'
+  const tryFetch = async (authHeader?: string) => {
+    const res = await fetch(tokenUrl, {
+      headers: authHeader ? { Authorization: authHeader } : undefined,
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!res.ok) {
+      return null
+    }
+    const body = (await res.json()) as { token?: string; access_token?: string }
+    return body.token ?? body.access_token ?? null
+  }
+  if (ghcrToken) {
+    const basic =
+      'Basic ' + Buffer.from(`${actor}:${ghcrToken}`).toString('base64')
+    const authed = await tryFetch(basic)
+    if (authed) {
+      return authed
+    }
+  }
+  const anon = await tryFetch()
+  if (!anon) {
+    throw new Error(`Failed to obtain GHCR pull token for ${repo}`)
+  }
+  return anon
+}
+
+async function fetchGhcrManifest(
+  repo: string,
+  digest: string,
+  bearer: string,
+): Promise<OciManifest> {
+  const res = await fetch(`https://ghcr.io/v2/${repo}/manifests/${digest}`, {
+    headers: {
+      Authorization: `Bearer ${bearer}`,
+      Accept: [
+        'application/vnd.oci.image.manifest.v1+json',
+        'application/vnd.docker.distribution.manifest.v2+json',
+        'application/vnd.oci.image.index.v1+json',
+        'application/vnd.docker.distribution.manifest.list.v2+json',
+      ].join(', '),
+    },
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!res.ok) {
+    throw new Error(`GHCR manifest fetch failed: HTTP ${res.status}`)
+  }
+  const raw = Buffer.from(await res.arrayBuffer())
+  if (`sha256:${sha256Hex(raw)}` !== digest) {
+    throw new PinIntegrityError(`GHCR manifest digest mismatch for ${digest}`)
+  }
+  const parsed = JSON.parse(raw.toString('utf8')) as OciManifest
+  if (Array.isArray(parsed.manifests) && !Array.isArray(parsed.layers)) {
+    const match = parsed.manifests.find(
+      m => m.platform?.os === 'linux' && m.platform?.architecture === 'amd64',
+    )
+    if (!match?.digest) {
+      throw new Error('GHCR manifest index has no linux/amd64 entry')
+    }
+    return fetchGhcrManifest(repo, match.digest, bearer)
+  }
+  return parsed
+}
+
+async function fetchGhcrBlob(
+  repo: string,
+  digest: string,
+  bearer: string,
+): Promise<Buffer> {
+  const res = await fetch(`https://ghcr.io/v2/${repo}/blobs/${digest}`, {
+    headers: { Authorization: `Bearer ${bearer}` },
+    signal: AbortSignal.timeout(60_000),
+  })
+  if (!res.ok) {
+    throw new Error(`GHCR blob fetch failed (${digest}): HTTP ${res.status}`)
+  }
+  const raw = Buffer.from(await res.arrayBuffer())
+  if (`sha256:${sha256Hex(raw)}` !== digest) {
+    throw new PinIntegrityError(`GHCR blob digest mismatch for ${digest}`)
+  }
+  return raw
+}
+
+async function pullGuestDirectOci(
+  image: string,
+  output: string,
+  missing: ReadonlyArray<readonly [string, string, string]>,
+) {
+  const match = /^ghcr\.io\/([\w./-]+)@(sha256:[a-f0-9]{64})$/.exec(image)
+  if (!match) {
+    throw new Error(`Unsupported GHCR image reference: ${image}`)
+  }
+  const [, repo, manifestDigest] = match
+  const bearer = await fetchGhcrToken(repo!)
+  const manifest = await fetchGhcrManifest(repo!, manifestDigest!, bearer)
+  const layers = manifest.layers ?? []
+  if (!layers.length) {
+    throw new Error('GHCR manifest contains no layers')
+  }
+  const remaining = new Map<string, readonly [string, string]>()
+  for (const [imagePath, name, expected] of missing) {
+    remaining.set(normalizeTarPath(imagePath), [name, expected])
+  }
+  const extracted = new Map<string, Buffer>()
+  const inspectLayers = async (indices: number[]) => {
+    const blobs = await Promise.all(
+      indices.map(async idx => {
+        const layer = layers[idx]
+        if (!layer?.digest) {
+          throw new Error(`Missing digest on layer ${idx}`)
+        }
+        return fetchGhcrBlob(repo!, layer.digest, bearer)
+      }),
+    )
+    const wanted = new Set(remaining.keys())
+    for (const blob of blobs) {
+      const entries = extractTarTargets(blob, wanted)
+      for (const [pathKey, content] of entries) {
+        extracted.set(pathKey, content)
+      }
+    }
+    for (const pathKey of extracted.keys()) {
+      remaining.delete(pathKey)
+    }
+  }
+
+  // Pull ONLY the needed layer(s): Layer 0 (~90 KB) carries aiah-metal.elf,
+  // Layer 1 (~3 MB) carries usr/local/bin/aiah-metal-tokenizer.
+  const allIndices = layers.map((_, idx) => idx)
+  let primaryIndices: number[]
+  if (
+    remaining.size === 1 &&
+    remaining.has('aiah-metal.elf') &&
+    layers.length >= 1
+  ) {
+    primaryIndices = [0]
+  } else if (
+    remaining.size === 1 &&
+    remaining.has('usr/local/bin/aiah-metal-tokenizer') &&
+    layers.length >= 2
+  ) {
+    primaryIndices = [1]
+  } else {
+    primaryIndices = allIndices
+  }
+  await inspectLayers(primaryIndices)
+  if (remaining.size > 0) {
+    const primarySet = new Set(primaryIndices)
+    const fallbackIndices = allIndices.filter(idx => !primarySet.has(idx))
+    if (fallbackIndices.length) {
+      await inspectLayers(fallbackIndices)
+    }
+  }
+  if (remaining.size > 0) {
+    throw new Error(
+      `GHCR image missing expected artifact(s): ${[...remaining.keys()].join(', ')}`,
+    )
+  }
+  await Promise.all(
+    missing.map(async ([imagePath, name, expected]) => {
+      const content = extracted.get(normalizeTarPath(imagePath))
+      if (!content) {
+        throw new Error(`Missing extracted artifact ${name}`)
+      }
+      if (sha256Hex(content) !== expected) {
+        throw new PinIntegrityError(name + ' differs from guest.pin')
+      }
+      const outPath = join(output, name)
+      const mode = name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
+      await writeFile(outPath, content, { mode })
+      if (mode === 0o755) {
+        await chmod(outPath, mode)
+      }
+    }),
+  )
+}
+
+async function pullGuestDocker(
+  image: string,
+  output: string,
+  missing: ReadonlyArray<readonly [string, string, string]>,
+) {
   if (process.env.AIAH_GHCR_TOKEN && process.env.GITHUB_ACTOR) {
     await new Promise<void>((resolveLogin, rejectLogin) => {
       const login = spawn(
@@ -120,27 +399,96 @@ async function pullGuest(output: string) {
   const container = stdout.trim()
   try {
     await Promise.all(
-      artifacts.map(async ([imagePath, name, expected]) => {
+      missing.map(async ([imagePath, name, expected]) => {
         const path = join(output, name)
         await execute('docker', ['cp', container + ':' + imagePath, path])
-        const actual = createHash('sha256')
-          .update(await readFile(path))
-          .digest('hex')
+        const actual = sha256Hex(await readFile(path))
         if (actual !== expected) {
-          throw new Error(name + ' differs from guest.pin')
+          throw new PinIntegrityError(name + ' differs from guest.pin')
         }
       }),
     )
-    if (guestCacheDir) {
+  } finally {
+    await execute('docker', ['rm', container])
+  }
+}
+
+async function pullGuest(output: string) {
+  const [image, kernel, model, tokenizer] = (
+    await readFile(join(source, 'guest.pin'), 'utf8')
+  )
+    .trim()
+    .split(/\s+/)
+  if (
+    !/^ghcr\.io\/[\w./-]+@sha256:[a-f0-9]{64}$/.test(image) ||
+    !/^[a-f0-9]{64}$/.test(kernel) ||
+    !/^[a-f0-9]{64}$/.test(tokenizer) ||
+    model !== modelDigest
+  ) {
+    throw new Error('Invalid guest pin or incompatible Qwen3.5 model')
+  }
+  const artifacts = [
+    ['/aiah-metal.elf', 'aiah-metal.elf', kernel],
+    ['/usr/local/bin/aiah-metal-tokenizer', 'aiah-metal-tokenizer', tokenizer],
+  ] as const
+  const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
+  const tokenizerOnlyCache =
+    process.env.AIAH_METAL_CACHE_TOKENIZER_ONLY === 'true'
+  const cachedNames = new Set<string>()
+  const missing: Array<readonly [string, string, string]> = []
+  if (guestCacheDir) {
+    await Promise.all(
+      artifacts.map(async artifact => {
+        const [, name, expected] = artifact
+        try {
+          const cachedPath = join(guestCacheDir, name)
+          const actual = sha256Hex(await readFile(cachedPath))
+          if (actual === expected) {
+            await copyFile(cachedPath, join(output, name))
+            cachedNames.add(name)
+            return
+          }
+        } catch {
+          // Cache miss for this artifact.
+        }
+        missing.push(artifact)
+      }),
+    )
+  } else {
+    missing.push(...artifacts)
+  }
+  if (missing.length === 0) {
+    return
+  }
+  if (process.env.AIAH_USE_DOCKER_PULL === 'true') {
+    await pullGuestDocker(image, output, missing)
+  } else {
+    try {
+      await pullGuestDirectOci(image, output, missing)
+    } catch (error) {
+      if (error instanceof PinIntegrityError) {
+        throw error
+      }
+      console.error(
+        `Direct GHCR OCI fetch failed (${error instanceof Error ? error.message : String(error)}); falling back to docker`,
+      )
+      await pullGuestDocker(image, output, missing)
+    }
+  }
+  if (guestCacheDir) {
+    const toCache = missing.filter(
+      ([, name]) => !tokenizerOnlyCache || name === 'aiah-metal-tokenizer',
+    )
+    if (toCache.length) {
       await mkdir(guestCacheDir, { recursive: true })
       await Promise.all(
-        artifacts.map(async ([, name]) => {
-          await copyFile(join(output, name), join(guestCacheDir, name))
+        toCache.map(async ([, name]) => {
+          if (!cachedNames.has(name)) {
+            await copyFile(join(output, name), join(guestCacheDir, name))
+          }
         }),
       )
     }
-  } finally {
-    await execute('docker', ['rm', container])
   }
 }
 const descriptor = join(dir, modelDigest + '.json')
@@ -163,6 +511,21 @@ if (mode === 'fetch' || mode === 'prepare') {
   const highRamPath = process.env.AIAH_METAL_HIGH_RAM_FILE
   const reuseTokens = Number(process.env.AIAH_METAL_REUSE_TOKENS ?? 0)
   const saveTokens = Number(process.env.AIAH_METAL_SAVE_TOKENS ?? 0)
+  const configuredStride = process.env.AIAH_METAL_CHECKPOINT_STRIDE
+  const checkpointStride =
+    configuredStride === undefined || configuredStride === ''
+      ? undefined
+      : Number(configuredStride)
+  if (
+    checkpointStride !== undefined &&
+    (!Number.isInteger(checkpointStride) ||
+      checkpointStride < 64 ||
+      checkpointStride % 64 !== 0)
+  ) {
+    throw new Error(
+      'AIAH_METAL_CHECKPOINT_STRIDE must be a multiple of 64 and at least 64',
+    )
+  }
   if (
     !Number.isInteger(reuseTokens) ||
     !Number.isInteger(saveTokens) ||
@@ -290,7 +653,8 @@ if (mode === 'fetch' || mode === 'prepare') {
       ' reuse=' +
       reuseTokens +
       ' save=' +
-      saveTokens
+      saveTokens +
+      (checkpointStride !== undefined ? ' stride=' + checkpointStride : '')
     const useNativeKvm =
       kvm && kvmBin !== undefined && process.env.AIAH_METAL_VMM !== 'qemu'
     const vm = spawn(

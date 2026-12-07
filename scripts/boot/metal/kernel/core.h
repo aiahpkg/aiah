@@ -49,7 +49,7 @@ static const uint64_t model_total_bytes = (uint64_t)MODEL_BYTES;
 
 static const uint8_t *weights_base;
 static float half_value[65536];
-static int use_avx2, use_fma, use_f16c, use_avx512_vnni;
+static int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
 
 static inline float as_float(uint32_t bits) {
   union {
@@ -926,8 +926,9 @@ static void fault_tensor(Tensor t) {
     return;
   size_t bytes = (size_t)t.rows * tensor_row_bytes(t.width, t.type);
   const volatile uint8_t *p = weights_base + t.offset;
-  for (size_t i = 0; i < bytes; i += 4096)
+  for (size_t i = 0; i < bytes; i += 2097152u)
     (void)p[i];
+  (void)p[bytes - 1u];
 }
 
 // Fast SIMD checkpoint copy & zero for bare-metal RAM snapshots.
@@ -1109,6 +1110,73 @@ static void zero_bytes_single(void *dst, size_t bytes) {
 #endif
 }
 
+#ifndef AIAH_HOST_TEST
+// Micro-probe (< 2 us) distinguishing Intel server dual-512b FMA (Port 0 VNNI
+// + Port 5 512b FMA in parallel: ratio ~1.0x) from single-512b FMA CPUs
+// (Port 0 serialized: ratio ~2.0x). Only called on GenuineIntel + AVX512-VNNI.
+__attribute__((noinline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,fma"))) static int
+probe_avx512_dual_fma(void) {
+  __m512i u = _mm512_set1_epi8(1);
+  __m512i w = _mm512_set1_epi8(2);
+  __m512 fa = _mm512_set1_ps(1.0001f);
+  __m512 fb = _mm512_set1_ps(0.9999f);
+  uint64_t best_vnni = ~0ull;
+  uint64_t best_both = ~0ull;
+#define PROBE_RDTSC(out_u64)                                                   \
+  do {                                                                         \
+    uint32_t lo_, hi_;                                                         \
+    __asm__ volatile("lfence\n\trdtsc" : "=a"(lo_), "=d"(hi_) : : "memory");   \
+    (out_u64) = ((uint64_t)hi_ << 32) | (uint64_t)lo_;                         \
+  } while (0)
+  for (unsigned trial = 0; trial < 3u; trial++) {
+    __m512i a0 = u, a1 = u, a2 = u, a3 = u, a4 = u, a5 = u;
+    uint64_t t0, t1, t2, t3;
+    PROBE_RDTSC(t0);
+    for (unsigned i = 0; i < 64u; i++) {
+      a0 = _mm512_dpbusd_epi32(a0, u, w);
+      a1 = _mm512_dpbusd_epi32(a1, u, w);
+      a2 = _mm512_dpbusd_epi32(a2, u, w);
+      a3 = _mm512_dpbusd_epi32(a3, u, w);
+      a4 = _mm512_dpbusd_epi32(a4, u, w);
+      a5 = _mm512_dpbusd_epi32(a5, u, w);
+      __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(a4),
+                       "+v"(a5));
+    }
+    PROBE_RDTSC(t1);
+    uint64_t dt_v = t1 - t0;
+    if (dt_v < best_vnni)
+      best_vnni = dt_v;
+
+    __m512 f0 = fa, f1 = fa, f2 = fa, f3 = fa, f4 = fa, f5 = fa;
+    PROBE_RDTSC(t2);
+    for (unsigned i = 0; i < 64u; i++) {
+      a0 = _mm512_dpbusd_epi32(a0, u, w);
+      f0 = _mm512_fmadd_ps(f0, fb, fa);
+      a1 = _mm512_dpbusd_epi32(a1, u, w);
+      f1 = _mm512_fmadd_ps(f1, fb, fa);
+      a2 = _mm512_dpbusd_epi32(a2, u, w);
+      f2 = _mm512_fmadd_ps(f2, fb, fa);
+      a3 = _mm512_dpbusd_epi32(a3, u, w);
+      f3 = _mm512_fmadd_ps(f3, fb, fa);
+      a4 = _mm512_dpbusd_epi32(a4, u, w);
+      f4 = _mm512_fmadd_ps(f4, fb, fa);
+      a5 = _mm512_dpbusd_epi32(a5, u, w);
+      f5 = _mm512_fmadd_ps(f5, fb, fa);
+      __asm__ volatile("" : "+v"(a0), "+v"(a1), "+v"(a2), "+v"(a3), "+v"(a4),
+                       "+v"(a5), "+v"(f0), "+v"(f1), "+v"(f2), "+v"(f3),
+                       "+v"(f4), "+v"(f5));
+    }
+    PROBE_RDTSC(t3);
+    uint64_t dt_b = t3 - t2;
+    if (dt_b < best_both)
+      best_both = dt_b;
+  }
+#undef PROBE_RDTSC
+  return (best_vnni > 0ull && best_both * 10ull < best_vnni * 15ull) ? 1 : 0;
+}
+#endif
+
 // CPUID & SIMD enablement (bare-metal x86_64 only).
 static int enable_simd(void) {
 #ifdef AIAH_HOST_TEST
@@ -1116,9 +1184,13 @@ static int enable_simd(void) {
   use_fma = 0;
   use_f16c = 0;
   use_avx512_vnni = 0;
+  use_avx512_dual_fma = 0;
   return 0;
 #else
-  unsigned a = 1, b, c, d;
+  unsigned a = 0, b, c, d;
+  __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+  int is_intel = (b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu);
+  a = 1;
   __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
   if ((c & ((1u << 26) | (1u << 28))) != ((1u << 26) | (1u << 28)))
     return 0;
@@ -1142,9 +1214,11 @@ static int enable_simd(void) {
   if (avx512f && avx512bw && avx512vl && avx512_vnni && f16c && fma) {
     __asm__ volatile("xsetbv" ::"a"(a | 0xE7u), "d"(d), "c"(0) : "memory");
     use_avx512_vnni = 1;
+    use_avx512_dual_fma = is_intel ? probe_avx512_dual_fma() : 0;
   } else {
     __asm__ volatile("xsetbv" ::"a"(a | 7u), "d"(d), "c"(0) : "memory");
     use_avx512_vnni = 0;
+    use_avx512_dual_fma = 0;
   }
   use_fma = fma;
   use_f16c = f16c;

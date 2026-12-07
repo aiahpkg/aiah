@@ -122,8 +122,8 @@ pull_image() (
   timeout 180 docker pull "$INPUT_IMAGE"
 )
 if [[ ${INPUT_SERVE:-false} == true ]]; then
-  # Hosted container trials reached the first valid reply fastest with 32 workers.
-  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-32}
+  # Keep-alive ranged downloads share a 16-worker pool across primary and draft models.
+  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-16}
   if [[ -z ${INPUT_CONTEXT:-} ]]; then
     context=4096
   else
@@ -183,7 +183,8 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
   metal_kvm="$metal_kvm_dir/aiah-kvm"
-  bin_key="aiah-metal-guest-v1-$(cat "$AIAH_ROOT/scripts/boot/metal/guest.pin" | sha256sum | awk '{print $1}')"
+  tok_sha=$(awk '{print $4}' "$AIAH_ROOT/scripts/boot/metal/guest.pin")
+  bin_key="aiah-metal-tok-v1-${tok_sha}"
   kvm_key="aiah-kvm-v1-$(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" | sha256sum | awk '{print $1}')"
   bin_hit_file="$RUNNER_TEMP/aiah-metal-bin.hit"
   kvm_hit_file="$RUNNER_TEMP/aiah-kvm.hit"
@@ -233,7 +234,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
 fi
 if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
   # Fetch starts model download immediately while provisioning awaits binary cache restore.
-  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
+  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
   cached="$metal_dir/model.gguf"
 elif ! valid; then
   restored=false
@@ -258,7 +259,6 @@ elif ! valid; then
   fi
 fi
 if [[ -n $pull_pid ]]; then wait "$pull_pid"; fi
-if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
 echo "Gemma image and verified model prepared: $(( $(date +%s%3N) - prepare_start_ms )) ms"
 echo "model=$cached" >> "$GITHUB_OUTPUT"
 if [[ -n $metal_dir ]]; then
@@ -274,7 +274,7 @@ if [[ -n $metal_dir ]]; then
     echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
   fi
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
-    AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+    AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi
   if [[ "${bin_hit:-false}" != "true" ]]; then
     {
@@ -307,6 +307,7 @@ if [[ -n $metal_dir ]]; then
         echo 'Metal server announced readiness but failed its health check.' >&2
         exit 1
       fi
+      if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
       echo "endpoint=$metal_endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0
     fi
@@ -330,6 +331,7 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
       echo "Gemma container start to healthy: $(( $(date +%s%3N) - start_ms )) ms"
       echo "Gemma total setup to healthy: $(( $(date +%s%3N) - prepare_start_ms )) ms"
       docker logs "$id" 2>&1 | grep -F 'model loaded' || true
+      if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
       echo "endpoint=$endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0
     fi
@@ -339,3 +341,4 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
   docker logs --tail 20 "$id" >&2
   exit 1
 fi
+if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
