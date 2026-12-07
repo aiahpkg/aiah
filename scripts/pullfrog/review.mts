@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { createRequire } from 'node:module'
 
 import { isMainModule } from '../../src/is-main-module.mts'
 import { readJsonResponse } from '../../src/json/response.mts'
@@ -630,7 +631,7 @@ export function assess(
       detail: 'candidate changed the supplied caller contract',
     }
   }
-  const { verifyCounterexample } = await import('./review/verify.mts')
+  const { verifyCounterexample } = createRequire(import.meta.url)('./review/verify.mts')
   const observed = verifyCounterexample(unit.patch, unit.path, result.input)
   if (!observed) {
     return {
