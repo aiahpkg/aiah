@@ -27,6 +27,13 @@
 #define SAMPLER_SPEC_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 16u))
 #define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
 #define SAMPLER_DIRECT_IPC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 24u))
+#define SAMPLER_REASONING_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 28u))
+#define SAMPLER_THINK_BYPASS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 32u))
+#define SAMPLER_BYPASS_SAMPLE_EVENTS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 36u))
+#define SAMPLER_BYPASS_SPEC_EVENTS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 40u))
+#define SAMPLER_BYPASS_SPEC_ACCEPTED ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 44u))
+#define SAMPLER_THINK_BITMAP ((const uint8_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 65536u))
+#define SAMPLER_THINK_BITMAP_BITS (32768u * 8u)
 #define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
 #define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 192u))
 #define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 256u))
@@ -134,6 +141,11 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   *SAMPLER_ARGMAX_ID = best;
   *SAMPLER_ARGMAX_MAGIC =
       (!has_nan && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
+  if (in_thinking &&
+      __atomic_load_n(SAMPLER_THINK_BYPASS, __ATOMIC_ACQUIRE) == 1u) {
+    __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
+                     __ATOMIC_RELEASE);
+  }
   *SAMPLER_SYNC = 0xffffffffu;
 #ifndef AIAH_HOST_TEST
   __asm__ volatile("mfence" ::: "memory");
@@ -592,12 +604,68 @@ static unsigned verify_spec_nosampler(unsigned batch_n,
   return k;
 }
 
+static inline int token_in_safe_think_bitmap(uint32_t tok) {
+  return tok < SAMPLER_THINK_BITMAP_BITS &&
+         (SAMPLER_THINK_BITMAP[tok >> 3] & (uint8_t)(1u << (tok & 7u))) != 0u;
+}
+
 static unsigned verify_spec_sampler(unsigned batch_n,
                                     const unsigned *argmax_out,
                                     const unsigned *draft, const int *nan_out,
                                     unsigned ignore_eos,
                                     unsigned *accepted_out) {
   unsigned n_vocab = model_vocab_size();
+  // Safe-think guest-local bypass: resolve pure-greedy all-safe-ASCII <think>
+  // batches locally with 0 VM-exits / 0 socket roundtrips while strictly
+  // preserving r_rem == 1 (reasoning_tokens + cand_k < reasoning_budget - 1u)
+  // for tokenizer proactive </think> skeleton publication and state sync.
+  if (!ignore_eos && in_thinking && end_think_token > 0u &&
+      reasoning_budget > 1u &&
+      __atomic_load_n(SAMPLER_THINK_BYPASS, __ATOMIC_ACQUIRE) == 1u &&
+      __atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+    unsigned cand_k = 0u;
+    int bypass_ok = 1;
+    for (unsigned m = 0u; m < batch_n; m++) {
+      if (nan_out[m] != 0) {
+        bypass_ok = 0;
+        break;
+      }
+      unsigned tok = argmax_out[m];
+      if (tok >= n_vocab || tok == end_think_token ||
+          model_end_of_generation(tok) || !token_in_safe_think_bitmap(tok)) {
+        bypass_ok = 0;
+        break;
+      }
+      cand_k = m + 1u;
+      if (m + 1u == batch_n || tok != draft[m])
+        break;
+    }
+    if (bypass_ok && cand_k >= 1u &&
+        reasoning_tokens < reasoning_budget - 1u &&
+        cand_k < (reasoning_budget - 1u) - reasoning_tokens) {
+      for (unsigned m = 0u; m < cand_k; m++)
+        accepted_out[m] = argmax_out[m];
+      // Caller emit loop increments guest reasoning_tokens by cand_k; publish
+      // post-batch count in shared memory without double-incrementing here.
+      __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens + cand_k,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(
+          SAMPLER_BYPASS_SAMPLE_EVENTS,
+          __atomic_load_n(SAMPLER_BYPASS_SAMPLE_EVENTS, __ATOMIC_RELAXED) +
+              cand_k,
+          __ATOMIC_RELEASE);
+      __atomic_store_n(
+          SAMPLER_BYPASS_SPEC_EVENTS,
+          __atomic_load_n(SAMPLER_BYPASS_SPEC_EVENTS, __ATOMIC_RELAXED) + 1u,
+          __ATOMIC_RELEASE);
+      __atomic_store_n(
+          SAMPLER_BYPASS_SPEC_ACCEPTED,
+          __atomic_load_n(SAMPLER_BYPASS_SPEC_ACCEPTED, __ATOMIC_RELAXED) +
+              (cand_k - 1u),
+          __ATOMIC_RELEASE);
+      return cand_k;
+    }
+  }
   *SAMPLER_ARGMAX_ID = argmax_out[0];
   *SAMPLER_ARGMAX_MAGIC =
       (!nan_out[0] && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
@@ -611,6 +679,8 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   for (unsigned m = 0; m + 1u < batch_n; m++)
     SAMPLER_SPEC_DRAFT[m] = draft[m];
   *SAMPLER_SPEC_NAN_MASK = nan_mask;
+  __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
+                   __ATOMIC_RELEASE);
   *SAMPLER_SYNC = 0xffffffffu;
 #ifndef AIAH_HOST_TEST
   __asm__ volatile("mfence" ::: "memory");
@@ -1103,6 +1173,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
     case GUEST_PHASE_PREPARE_REQUEST: {
       cache_clean = 0;
       final_token_fused = 0;
+      __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(SAMPLER_BYPASS_SAMPLE_EVENTS, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(SAMPLER_BYPASS_SPEC_EVENTS, 0u, __ATOMIC_RELEASE);
+      __atomic_store_n(SAMPLER_BYPASS_SPEC_ACCEPTED, 0u, __ATOMIC_RELEASE);
       s = (const char *)(uintptr_t)TOKEN_BASE;
       prompt_count = 0;
       const char *scan = s;
@@ -1459,6 +1534,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft_k = 0;
           int from_grammar_draft = 0;
           int from_neural_draft = 0;
+          unsigned mtp_ext_prefix = 0u;
           int fused_r_rem1 = 0;
           unsigned match_len = 0u;
           int from_persist = 0;
@@ -1600,6 +1676,47 @@ void aiah_main(unsigned magic, const unsigned *info) {
                   draft_k = 0u;
                 }
               }
+              // Hybrid short Grammar (1..3) or N-gram (2..3) -> MTP tail
+              // extension: skip shortlist on the known prefix and extend with
+              // confidence-gated MTP up to neural_clamp_k (<= 15).
+              if (draft_k >= 1u && draft_k <= 3u && neural_draft_enabled() &&
+                  mtp_enabled) {
+                int from_forced_end_think =
+                    (at_r_rem0 && draft[0] == end_think_token);
+                int ext_from_grammar =
+                    (from_grammar_draft && !from_forced_end_think);
+                int ext_from_ngram =
+                    (!from_grammar_draft && !from_forced_end_think &&
+                     match_len >= 3u && draft_k >= 2u);
+                if ((ext_from_grammar || ext_from_ngram) &&
+                    !model_end_of_generation(draft[draft_k - 1u]) &&
+                    (end_think_token == 0u ||
+                     draft[draft_k - 1u] != end_think_token)) {
+                  unsigned ext_k = neural_clamp_k(
+                      MTP_SPEC_MAX_K, max_k_cap, in_thinking, end_think_token,
+                      reasoning_budget, reasoning_tokens);
+                  if (ext_k > draft_k) {
+                    if (pending_draft_save_slot2) {
+                      neural_checkpoint_slot(0, pending_draft_save_slot2,
+                                             pending_draft_save_cp2,
+                                             token_hist);
+                      pending_draft_save_slot2 = 0u;
+                    }
+                    if (pending_draft_save_slot1) {
+                      neural_checkpoint_slot(0, pending_draft_save_slot1,
+                                             pending_draft_save_cp1,
+                                             token_hist);
+                      pending_draft_save_slot1 = 0u;
+                    }
+                    unsigned orig_k = draft_k;
+                    draft_k = mtp_extend_draft(token_hist, pos, cur_token,
+                                               draft, orig_k, ext_k,
+                                               (int)ignore_eos);
+                    if (draft_k > orig_k)
+                      mtp_ext_prefix = orig_k;
+                  }
+                }
+              }
               // Priority 3: Neural draft (native 4B MTP head or companion 0.8B,
               // confidence-gated dynamic K up to 15; flush deferred A5 slots).
               if (neural_draft_enabled() && draft_k == 0u) {
@@ -1691,6 +1808,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
               draft_adaptive_k =
                   neural_update_adaptive_k(draft_adaptive_k, draft_k, k - 1u);
             } else {
+              if (mtp_ext_prefix > 0u) {
+                draft_events++;
+                draft_drafted += draft_k - mtp_ext_prefix;
+                if (k - 1u > mtp_ext_prefix)
+                  draft_accepted += (k - 1u) - mtp_ext_prefix;
+              }
               int weak_draft =
                   (from_2gram || (from_persist && match_len == 3u));
               if (weak_draft && k == 1u)
@@ -1734,7 +1857,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               } else if (!stopped) {
                 model_spec_rollback(k);
               }
-              if (from_neural_draft && !stopped)
+              if ((from_neural_draft || mtp_ext_prefix > 0u) && !stopped)
                 neural_sync_after_verify(k);
             }
           } else {

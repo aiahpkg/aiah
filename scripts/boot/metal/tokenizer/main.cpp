@@ -32,11 +32,19 @@ constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
 constexpr size_t kShortlistCountOffset = 4092;
 constexpr size_t kShortlistIdsOffset = 4096;
 constexpr uint32_t kMaxShortlistIds = 15344;
+constexpr size_t kThinkBitmapOffset = 65536;
+constexpr size_t kThinkBitmapBytes = 32768;
+constexpr uint32_t kThinkBitmapBits =
+    static_cast<uint32_t>(kThinkBitmapBytes * 8u);
 constexpr size_t kSamplerMinMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
-constexpr size_t kSamplerMapBytes =
+constexpr size_t kSamplerShortlistMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 65536;
+constexpr size_t kSamplerMapBytes =
+    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 98304;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
+constexpr size_t kReasoningTokensWords = 7;
+constexpr size_t kThinkBypassWords = 8;
 constexpr size_t kSpecArgmaxWords = 32;
 constexpr size_t kSpecDraftWords = 48;
 constexpr size_t kGrammarDraftCountWords = 64;
@@ -55,6 +63,20 @@ static_assert(kShortlistIdsOffset % alignof(uint32_t) == 0,
 static_assert(kShortlistIdsOffset + kMaxShortlistIds * sizeof(uint32_t) <=
                   65536,
               "shortlist region must fit within sampler map");
+static_assert(kThinkBitmapOffset % alignof(uint32_t) == 0,
+              "think bitmap offset must be naturally aligned");
+static_assert(kThinkBitmapOffset + kThinkBitmapBytes == 98304,
+              "think bitmap must occupy [+65536, +98304)");
+static_assert(kSamplerMapBytes ==
+                  static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) +
+                      kThinkBitmapOffset + kThinkBitmapBytes,
+              "sampler map size must cover safe-think bitmap");
+static_assert(kReasoningTokensWords * sizeof(uint32_t) == 28,
+              "reasoning_tokens_shm must sit at +28 B");
+static_assert(kThinkBypassWords * sizeof(uint32_t) == 32,
+              "think_bypass_flag must sit at +32 B");
+static_assert((kThinkBypassWords + 1u) * sizeof(uint32_t) <= 64,
+              "think bypass words must fit before PERSISTENT_REQ at +64 B");
 static_assert(kMaxShortlistIds <= kShortlistAckMask,
               "shortlist count must not collide with bit-31 guest ack flag");
 static_assert(kMaxSpecBatch <= kSpecDraftWords - kSpecArgmaxWords,
@@ -86,6 +108,8 @@ struct SamplerState {
   uint32_t *spec_argmax = nullptr;
   const uint32_t *spec_draft = nullptr;
   const uint32_t *spec_nan_mask = nullptr;
+  uint32_t *reasoning_tokens_shm = nullptr;
+  uint32_t *think_bypass_flag = nullptr;
   uint32_t *grammar_draft_count = nullptr;
   uint32_t *grammar_draft = nullptr;
   std::vector<llama_token_data> candidates;
@@ -93,6 +117,7 @@ struct SamplerState {
   std::vector<llama_token> structural_vocab;
   std::vector<uint32_t> emitted_tail;
   bool is_pure_greedy = false;
+  bool think_bypass_active = false;
   int32_t reasoning_budget = 0;
   int32_t reasoning_tokens = 0;
   bool in_thinking = false;
@@ -112,6 +137,7 @@ struct SamplerState {
     structural_vocab.clear();
     emitted_tail.clear();
     is_pure_greedy = false;
+    think_bypass_active = false;
     reasoning_budget = 0;
     reasoning_tokens = 0;
     in_thinking = false;
@@ -136,6 +162,8 @@ struct SamplerState {
     spec_argmax = nullptr;
     spec_draft = nullptr;
     spec_nan_mask = nullptr;
+    reasoning_tokens_shm = nullptr;
+    think_bypass_flag = nullptr;
     grammar_draft_count = nullptr;
     grammar_draft = nullptr;
   }
@@ -179,6 +207,15 @@ struct GrammarCache {
       }
     }
     entries.clear();
+  }
+
+  bool contains(const GrammarCacheKey &key) const {
+    for (const auto &entry : entries) {
+      if (entry.key == key) {
+        return true;
+      }
+    }
+    return false;
   }
 
   llama_sampler *acquire_clone(const GrammarCacheKey &key) {
@@ -492,9 +529,96 @@ std::vector<uint32_t> build_ascii_shortlist(const llama_vocab *vocab) {
   return ids;
 }
 
+struct SafeThinkBitmap {
+  std::vector<uint8_t> bits;
+  llama_token probe_letter = LLAMA_TOKEN_NULL;
+  llama_token probe_space = LLAMA_TOKEN_NULL;
+};
+
+bool is_safe_think_piece(const char *txt, size_t len) {
+  if (txt == nullptr || len == 0u) {
+    return false;
+  }
+  const auto *p = reinterpret_cast<const unsigned char *>(txt);
+  for (size_t i = 0; i < len; ++i) {
+    const unsigned char b = p[i];
+    if (b == '<') {
+      return false;
+    }
+    const bool ok =
+        (b >= 0x20u && b <= 0x7Eu) || b == 0x09u || b == 0x0Au || b == 0x0Du;
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool is_safe_think_token(const std::vector<uint8_t> &bits, llama_token tok) {
+  if (tok < 0) {
+    return false;
+  }
+  const uint32_t id = static_cast<uint32_t>(tok);
+  if (id >= kThinkBitmapBits || (id >> 3) >= bits.size()) {
+    return false;
+  }
+  return (bits[id >> 3] & static_cast<uint8_t>(1u << (id & 7u))) != 0u;
+}
+
+SafeThinkBitmap build_safe_think_bitmap(const llama_vocab *vocab) {
+  SafeThinkBitmap out;
+  out.bits.assign(kThinkBitmapBytes, 0u);
+  const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+  const int32_t scan_limit =
+      std::min<int32_t>(n_vocab, static_cast<int32_t>(kThinkBitmapBits));
+  const llama_token end_think_tok = find_exact_special_token(vocab, "</think>");
+  const llama_token start_think_tok =
+      find_exact_special_token(vocab, "<think>");
+  llama_token fallback_a = LLAMA_TOKEN_NULL;
+  llama_token fallback_b = LLAMA_TOKEN_NULL;
+  char buf[256];
+  for (llama_token id = 0; id < scan_limit; ++id) {
+    if (id == end_think_tok || id == start_think_tok ||
+        llama_vocab_is_control(vocab, id) || llama_vocab_is_eog(vocab, id)) {
+      continue;
+    }
+    const int32_t piece_len = llama_token_to_piece(
+        vocab, id, buf, static_cast<int32_t>(sizeof(buf)), 0, false);
+    if (piece_len <= 0 || static_cast<size_t>(piece_len) > sizeof(buf) ||
+        !is_safe_think_piece(buf, static_cast<size_t>(piece_len))) {
+      continue;
+    }
+    const uint32_t uid = static_cast<uint32_t>(id);
+    out.bits[uid >> 3] |= static_cast<uint8_t>(1u << (uid & 7u));
+    if (fallback_a == LLAMA_TOKEN_NULL) {
+      fallback_a = id;
+    } else if (fallback_b == LLAMA_TOKEN_NULL) {
+      fallback_b = id;
+    }
+    if (out.probe_letter == LLAMA_TOKEN_NULL && piece_len == 1 &&
+        std::isalpha(static_cast<unsigned char>(buf[0]))) {
+      out.probe_letter = id;
+    } else if (out.probe_space == LLAMA_TOKEN_NULL && piece_len == 1 &&
+               buf[0] == ' ') {
+      out.probe_space = id;
+    }
+  }
+  if (out.probe_letter == LLAMA_TOKEN_NULL) {
+    out.probe_letter = fallback_a;
+  }
+  if (out.probe_space == LLAMA_TOKEN_NULL) {
+    out.probe_space =
+        (fallback_b != LLAMA_TOKEN_NULL && fallback_b != out.probe_letter)
+            ? fallback_b
+            : fallback_a;
+  }
+  return out;
+}
+
 uint32_t write_shortlist_to_file(
     const std::string &logits_path,
     const std::vector<uint32_t> &ascii_shortlist_ids,
+    const std::vector<uint8_t> &safe_think_bitmap,
     SamplerState &sampler_state) {
   if (ascii_shortlist_ids.size() < 16u) {
     return 0u;
@@ -502,22 +626,26 @@ uint32_t write_shortlist_to_file(
   const uint32_t count = static_cast<uint32_t>(ascii_shortlist_ids.size());
   if (sampler_state.sampler_mapping != nullptr &&
       sampler_state.mapped_logits_path == logits_path) {
-    if (sampler_state.sampler_map_bytes < kSamplerMapBytes) {
+    if (sampler_state.sampler_map_bytes < kSamplerShortlistMapBytes) {
       return 0u;
     }
     auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
-    auto *shortlist_count = reinterpret_cast<uint32_t *>(
-        map_bytes + (kSampledTokenOffset - kLogitsOffset) +
-        kShortlistCountOffset);
-    auto *shortlist_ids = reinterpret_cast<uint32_t *>(
-        map_bytes + (kSampledTokenOffset - kLogitsOffset) +
-        kShortlistIdsOffset);
+    auto *sync_base = map_bytes + (kSampledTokenOffset - kLogitsOffset);
+    auto *shortlist_count =
+        reinterpret_cast<uint32_t *>(sync_base + kShortlistCountOffset);
+    auto *shortlist_ids =
+        reinterpret_cast<uint32_t *>(sync_base + kShortlistIdsOffset);
     const uint32_t existing =
         __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE);
     if (sampler_state.shortlist_written_path != logits_path ||
         (existing & kShortlistAckMask) != count) {
       std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
                   ascii_shortlist_ids.size() * sizeof(uint32_t));
+      if (sampler_state.sampler_map_bytes >= kSamplerMapBytes &&
+          safe_think_bitmap.size() == kThinkBitmapBytes) {
+        std::memcpy(sync_base + kThinkBitmapOffset, safe_think_bitmap.data(),
+                    kThinkBitmapBytes);
+      }
       __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
       sampler_state.shortlist_written_path = logits_path;
     }
@@ -537,8 +665,15 @@ uint32_t write_shortlist_to_file(
     close(fd);
     return 0u;
   }
-  void *region = mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
-                      kSampledTokenOffset);
+  const bool has_think_bitmap =
+      st.st_size >= kSampledTokenOffset +
+                        static_cast<off_t>(kThinkBitmapOffset +
+                                           kThinkBitmapBytes) &&
+      safe_think_bitmap.size() == kThinkBitmapBytes;
+  const size_t map_bytes =
+      has_think_bitmap ? (kThinkBitmapOffset + kThinkBitmapBytes) : 65536;
+  void *region = mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      fd, kSampledTokenOffset);
   close(fd);
   if (region == MAP_FAILED) {
     throw std::runtime_error("cannot map shared shortlist region");
@@ -553,11 +688,101 @@ uint32_t write_shortlist_to_file(
       (existing & kShortlistAckMask) != count) {
     std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
                 ascii_shortlist_ids.size() * sizeof(uint32_t));
+    if (has_think_bitmap) {
+      std::memcpy(region_bytes + kThinkBitmapOffset, safe_think_bitmap.data(),
+                  kThinkBitmapBytes);
+    }
     __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
     sampler_state.shortlist_written_path = logits_path;
   }
-  munmap(region, 65536);
+  munmap(region, map_bytes);
   return count;
+}
+
+llama_sampler *compile_grammar_sampler(
+    const llama_vocab *vocab, const std::string &grammar_str, bool grammar_lazy,
+    const std::vector<common_grammar_trigger> &triggers,
+    const std::string &prefill_prompt) {
+  llama_sampler *g = nullptr;
+  if (grammar_lazy) {
+    std::vector<std::string> patterns;
+    std::vector<llama_token> trigger_tokens;
+    for (const auto &trigger : triggers) {
+      if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD)
+        patterns.push_back(regex_escape(trigger.value));
+      else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN)
+        patterns.push_back(trigger.value);
+      else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) {
+        std::string pattern = trigger.value;
+        if (pattern.empty() || pattern.front() != '^')
+          pattern.insert(pattern.begin(), '^');
+        if (pattern.back() != '$')
+          pattern.push_back('$');
+        patterns.push_back(pattern);
+      } else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN)
+        trigger_tokens.push_back(trigger.token);
+      else
+        throw std::runtime_error("unsupported grammar trigger type");
+    }
+    std::vector<const char *> pattern_ptrs;
+    for (const auto &pattern : patterns)
+      pattern_ptrs.push_back(pattern.c_str());
+    g = llama_sampler_init_grammar_lazy_patterns(
+        vocab, grammar_str.c_str(), "root", pattern_ptrs.data(),
+        pattern_ptrs.size(), trigger_tokens.data(), trigger_tokens.size());
+  } else {
+    g = llama_sampler_init_grammar(vocab, grammar_str.c_str(), "root");
+  }
+  if (g == nullptr) {
+    throw std::runtime_error("failed to initialize output grammar");
+  }
+  if (!prefill_prompt.empty()) {
+    const auto prefill = common_tokenize(vocab, prefill_prompt, false, true);
+    for (size_t i = 0; i < prefill.size(); ++i) {
+      const std::string piece = common_token_to_piece(vocab, prefill[i], true);
+      if (i == 0 && !piece.empty() &&
+          std::isspace(static_cast<unsigned char>(piece[0])) &&
+          !std::isspace(static_cast<unsigned char>(prefill_prompt[0])))
+        continue;
+      llama_sampler_accept(g, prefill[i]);
+    }
+  }
+  return g;
+}
+
+bool prewarm_grammar_cache(
+    const llama_vocab *vocab, const std::string &grammar_str, bool grammar_lazy,
+    const std::vector<common_grammar_trigger> &triggers,
+    const std::string &prefill_prompt, GrammarCache &grammar_cache) {
+  if (grammar_str.empty()) {
+    return true;
+  }
+  GrammarCacheKey cache_key{
+      grammar_str,
+      grammar_lazy,
+      serialize_grammar_triggers(grammar_lazy, triggers),
+      prefill_prompt,
+  };
+  if (grammar_cache.contains(cache_key)) {
+    return true;
+  }
+  llama_sampler *compiled = compile_grammar_sampler(
+      vocab, grammar_str, grammar_lazy, triggers, prefill_prompt);
+  grammar_cache.insert(std::move(cache_key), compiled);
+  llama_sampler_free(compiled);
+  return false;
+}
+
+void sync_guest_reasoning_tokens(SamplerState &sampler_state) {
+  if (sampler_state.think_bypass_active &&
+      sampler_state.reasoning_tokens_shm != nullptr) {
+    const uint32_t guest_rt =
+        __atomic_load_n(sampler_state.reasoning_tokens_shm, __ATOMIC_ACQUIRE);
+    if (guest_rt <= static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) &&
+        guest_rt > static_cast<uint32_t>(sampler_state.reasoning_tokens)) {
+      sampler_state.reasoning_tokens = static_cast<int32_t>(guest_rt);
+    }
+  }
 }
 
 bool grammar_allows_token(const SamplerState &sampler_state, llama_token tok) {
@@ -569,7 +794,8 @@ bool grammar_allows_token(const SamplerState &sampler_state, llama_token tok) {
   return single.data[0].logit != -INFINITY;
 }
 
-uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
+uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state,
+                      const std::vector<uint8_t> &safe_think_bitmap) {
   const int32_t n_vocab = llama_vocab_n_tokens(vocab);
   const bool apply_grammar = sampler_state.grammar != nullptr;
   // Enforce bounded thinking (<= reasoning_budget tokens) by forcing the
@@ -596,7 +822,10 @@ uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
         __atomic_load_n(sampler_state.guest_argmax, __ATOMIC_ACQUIRE);
     if (gid < static_cast<uint32_t>(n_vocab) && !std::isnan(logits[gid])) {
       sampled = static_cast<llama_token>(gid);
-      if (grammar_allows_token(sampler_state, sampled)) {
+      const bool skip_grammar =
+          sampler_state.think_bypass_active && sampler_state.in_thinking &&
+          is_safe_think_token(safe_think_bitmap, sampled);
+      if (skip_grammar || grammar_allows_token(sampler_state, sampled)) {
         need_full_scan = false;
       }
     }
@@ -658,7 +887,10 @@ uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
     });
     for (int32_t k = 0; k < kTopN; ++k) {
       const llama_token cand = static_cast<llama_token>(top[k].id);
-      if (grammar_allows_token(sampler_state, cand)) {
+      const bool skip_grammar =
+          sampler_state.think_bypass_active && sampler_state.in_thinking &&
+          is_safe_think_token(safe_think_bitmap, cand);
+      if (skip_grammar || grammar_allows_token(sampler_state, cand)) {
         sampled = cand;
         need_full_scan = false;
         break;
@@ -683,7 +915,11 @@ uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
       throw std::runtime_error("native sampler selected no token");
     }
     sampled = candidates.data[candidates.selected].id;
-    if (apply_grammar && !grammar_allows_token(sampler_state, sampled)) {
+    const bool skip_grammar =
+        sampler_state.think_bypass_active && sampler_state.in_thinking &&
+        is_safe_think_token(safe_think_bitmap, sampled);
+    if (apply_grammar && !skip_grammar &&
+        !grammar_allows_token(sampler_state, sampled)) {
       for (int32_t i = 0; i < n_vocab; ++i) {
         data[static_cast<size_t>(i)] = {i, logits[i], 0.0f};
       }
@@ -697,6 +933,9 @@ uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
       sampled = candidates.data[candidates.selected].id;
     }
   }
+  const bool skip_grammar_accept =
+      sampler_state.think_bypass_active && sampler_state.in_thinking &&
+      is_safe_think_token(safe_think_bitmap, sampled);
   if (sampler_state.in_thinking) {
     sampler_state.reasoning_tokens += 1;
     if (sampled == sampler_state.end_think_token) {
@@ -704,7 +943,7 @@ uint32_t sample_slot0(const llama_vocab *vocab, SamplerState &sampler_state) {
     }
   }
   const uint32_t token = static_cast<uint32_t>(sampled);
-  if (apply_grammar)
+  if (apply_grammar && !skip_grammar_accept)
     llama_sampler_accept(sampler_state.grammar, sampled);
   llama_sampler_accept(sampler_state.chain, sampled);
   return token;
@@ -1038,12 +1277,14 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
   __atomic_store_n(sampler_state.grammar_draft_count, best_k, __ATOMIC_RELEASE);
 }
 
-uint32_t sample_once(const llama_vocab *vocab, SamplerState &sampler_state) {
+uint32_t sample_once(const llama_vocab *vocab, SamplerState &sampler_state,
+                     const std::vector<uint8_t> &safe_think_bitmap) {
   if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
       sampler_state.sampled_token == nullptr) {
     throw std::runtime_error("init-sampler must be called before sample");
   }
-  const uint32_t token = sample_slot0(vocab, sampler_state);
+  sync_guest_reasoning_tokens(sampler_state);
+  const uint32_t token = sample_slot0(vocab, sampler_state, safe_think_bitmap);
   record_tail_and_publish_draft(vocab, sampler_state, &token, 1u);
   // The guest polls this shared word while it waits for the sampled token.
   __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
@@ -1051,6 +1292,7 @@ uint32_t sample_once(const llama_vocab *vocab, SamplerState &sampler_state) {
 }
 
 void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
+                      const std::vector<uint8_t> &safe_think_bitmap,
                       std::vector<uint32_t> &accepted) {
   if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
       sampler_state.sampled_token == nullptr) {
@@ -1059,6 +1301,7 @@ void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
   if (!sampler_state.is_pure_greedy) {
     throw std::runtime_error("sample-spec requires pure greedy sampling");
   }
+  sync_guest_reasoning_tokens(sampler_state);
   const int32_t n_vocab = llama_vocab_n_tokens(vocab);
   const bool apply_grammar = sampler_state.grammar != nullptr;
   const uint32_t batch_n =
@@ -1078,7 +1321,7 @@ void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
 
   accepted.clear();
   accepted.reserve(batch_n);
-  const uint32_t tok0 = sample_slot0(vocab, sampler_state);
+  const uint32_t tok0 = sample_slot0(vocab, sampler_state, safe_think_bitmap);
   accepted.push_back(tok0);
   if (tok0 == draft[0] &&
       !llama_vocab_is_eog(vocab, static_cast<llama_token>(tok0))) {
@@ -1105,7 +1348,10 @@ void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
         break;
       }
       const llama_token cand = static_cast<llama_token>(argmax[m]);
-      if (!grammar_allows_token(sampler_state, cand)) {
+      const bool skip_grammar =
+          sampler_state.think_bypass_active && sampler_state.in_thinking &&
+          is_safe_think_token(safe_think_bitmap, cand);
+      if (!skip_grammar && !grammar_allows_token(sampler_state, cand)) {
         // Stop before slot m so the guest falls back to single-token full
         // logits sampling for slot m.
         break;
@@ -1116,7 +1362,7 @@ void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
           sampler_state.in_thinking = false;
         }
       }
-      if (apply_grammar)
+      if (apply_grammar && !skip_grammar)
         llama_sampler_accept(sampler_state.grammar, cand);
       llama_sampler_accept(sampler_state.chain, cand);
       accepted.push_back(argmax[m]);
@@ -1135,11 +1381,54 @@ void sample_spec_once(const llama_vocab *vocab, SamplerState &sampler_state,
   __atomic_store_n(sampler_state.sampled_token, k, __ATOMIC_RELEASE);
 }
 
+std::vector<common_grammar_trigger> parse_grammar_triggers_json(
+    const common_json &arr) {
+  std::vector<common_grammar_trigger> triggers;
+  if (!arr.is_array()) {
+    throw std::runtime_error("grammar_triggers must be an array");
+  }
+  triggers.reserve(arr.size());
+  for (size_t i = 0; i < arr.size(); ++i) {
+    const auto &item = arr.at(i);
+    if (!item.is_object() || !item.contains("type")) {
+      throw std::runtime_error("grammar_triggers entries must be objects");
+    }
+    common_grammar_trigger trig{};
+    const auto &t = item.at("type");
+    if (t.is_string()) {
+      const std::string ts = t.get<std::string>();
+      if (ts == "word")
+        trig.type = COMMON_GRAMMAR_TRIGGER_TYPE_WORD;
+      else if (ts == "pattern")
+        trig.type = COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN;
+      else if (ts == "pattern_full")
+        trig.type = COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL;
+      else if (ts == "token")
+        trig.type = COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN;
+      else
+        throw std::runtime_error("unsupported grammar trigger type");
+    } else if (t.is_number_integer()) {
+      trig.type = static_cast<common_grammar_trigger_type>(t.get<int64_t>());
+    } else {
+      throw std::runtime_error("grammar trigger type must be string or int");
+    }
+    if (item.contains("value") && item.at("value").is_string()) {
+      trig.value = item.at("value").get<std::string>();
+    }
+    if (item.contains("token") && item.at("token").is_number_integer()) {
+      trig.token = static_cast<llama_token>(item.at("token").get<int64_t>());
+    }
+    triggers.push_back(std::move(trig));
+  }
+  return triggers;
+}
+
 common_json handle(const common_json &request, const llama_model *model,
                    const llama_vocab *vocab,
                    const common_chat_templates *templates,
                    const common_json &model_info,
                    const std::vector<uint32_t> &ascii_shortlist_ids,
+                   const SafeThinkBitmap &safe_think_bitmap,
                    common_chat_parser_params &parser_state,
                    common_chat_prompt &prompt_state, std::string &grammar_state,
                    bool &grammar_lazy_state,
@@ -1308,18 +1597,45 @@ common_json handle(const common_json &request, const llama_model *model,
         !request.at("preserve_state").is_boolean()) {
       throw std::runtime_error("preserve_state must be boolean");
     }
+    if (request.contains("prewarm_grammar") &&
+        !request.at("prewarm_grammar").is_boolean()) {
+      throw std::runtime_error("prewarm_grammar must be boolean");
+    }
     const bool return_tokens = request.contains("return_tokens") &&
                                request.at("return_tokens").get<bool>();
     const bool preserve_state = request.contains("preserve_state") &&
                                 request.at("preserve_state").get<bool>();
+    const bool prewarm_grammar = request.contains("prewarm_grammar") &&
+                                 request.at("prewarm_grammar").get<bool>();
     common_chat_params rendered =
         common_chat_templates_apply(templates, inputs);
+    const bool wants_grammar_prefill =
+        !inputs.json_schema.empty() ||
+        (!inputs.tools.empty() &&
+         inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    bool grammar_prewarmed = false;
+    bool grammar_was_cached = false;
+    if (prewarm_grammar && !rendered.grammar.empty()) {
+      const std::string prefill_prompt =
+          (!rendered.grammar_lazy && wants_grammar_prefill &&
+           !rendered.generation_prompt.empty())
+              ? rendered.generation_prompt
+              : std::string();
+      grammar_was_cached = prewarm_grammar_cache(
+          vocab, rendered.grammar, rendered.grammar_lazy,
+          rendered.grammar_triggers, prefill_prompt, grammar_cache);
+      grammar_prewarmed = true;
+    }
     if (preserve_state) {
       common_json res = common_json::object(
           {{"prompt", rendered.prompt.str()}, {"state_preserved", true}});
       if (return_tokens) {
         res["tokens"] =
             token_ids_json(tokenize_chat_prompt(vocab, rendered.prompt));
+      }
+      if (grammar_prewarmed) {
+        res["grammar_prewarmed"] = true;
+        res["grammar_cached"] = grammar_was_cached;
       }
       return res;
     }
@@ -1331,10 +1647,7 @@ common_json handle(const common_json &request, const llama_model *model,
     grammar_lazy_state = rendered.grammar_lazy;
     grammar_triggers_state = std::move(rendered.grammar_triggers);
     generation_prompt_state = std::move(rendered.generation_prompt);
-    grammar_prefill_state =
-        !inputs.json_schema.empty() ||
-        (!inputs.tools.empty() &&
-         inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_NONE);
+    grammar_prefill_state = wants_grammar_prefill;
     prompt_state = std::move(rendered.prompt);
     has_parser_state = true;
     sampler_state.reset_request();
@@ -1343,7 +1656,44 @@ common_json handle(const common_json &request, const llama_model *model,
       res["tokens"] =
           token_ids_json(tokenize_chat_prompt(vocab, prompt_state));
     }
+    if (grammar_prewarmed) {
+      res["grammar_prewarmed"] = true;
+      res["grammar_cached"] = grammar_was_cached;
+    }
     return res;
+  }
+  if (op == "prewarm-grammar") {
+    std::string grammar_str;
+    bool grammar_lazy = false;
+    std::vector<common_grammar_trigger> triggers;
+    std::string prefill_prompt;
+    if (request.contains("grammar")) {
+      grammar_str = string_field(request, "grammar");
+      if (request.contains("grammar_lazy")) {
+        if (!request.at("grammar_lazy").is_boolean()) {
+          throw std::runtime_error("grammar_lazy must be boolean");
+        }
+        grammar_lazy = request.at("grammar_lazy").get<bool>();
+      }
+      if (request.contains("grammar_triggers")) {
+        triggers = parse_grammar_triggers_json(request.at("grammar_triggers"));
+      }
+      if (request.contains("grammar_prefill")) {
+        prefill_prompt = string_field(request, "grammar_prefill");
+      }
+    } else {
+      grammar_str = grammar_state;
+      grammar_lazy = grammar_lazy_state;
+      triggers = grammar_triggers_state;
+      if (!grammar_lazy_state && grammar_prefill_state &&
+          !generation_prompt_state.empty()) {
+        prefill_prompt = generation_prompt_state;
+      }
+    }
+    const bool cached = prewarm_grammar_cache(
+        vocab, grammar_str, grammar_lazy, triggers, prefill_prompt,
+        grammar_cache);
+    return common_json::object({{"ok", true}, {"cached", cached}});
   }
   if (op == "prompt-tokens") {
     if (!has_parser_state) {
@@ -1389,8 +1739,9 @@ common_json handle(const common_json &request, const llama_model *model,
   }
   if (op == "write-shortlist") {
     const std::string logits_path = string_field(request, "logits_path");
-    const uint32_t count =
-        write_shortlist_to_file(logits_path, ascii_shortlist_ids, sampler_state);
+    const uint32_t count = write_shortlist_to_file(
+        logits_path, ascii_shortlist_ids, safe_think_bitmap.bits,
+        sampler_state);
     return common_json::object({{"ok", true}, {"count", count}});
   }
   if (op == "init-sampler") {
@@ -1489,9 +1840,13 @@ common_json handle(const common_json &request, const llama_model *model,
             "shared logits file has an invalid size or type");
       }
       const size_t map_len =
-          st.st_size >= kSampledTokenOffset + 65536
+          st.st_size >= kSampledTokenOffset +
+                            static_cast<off_t>(kThinkBitmapOffset +
+                                               kThinkBitmapBytes)
               ? kSamplerMapBytes
-              : kSamplerMinMapBytes;
+              : (st.st_size >= kSampledTokenOffset + 65536
+                     ? kSamplerShortlistMapBytes
+                     : kSamplerMinMapBytes);
       sampler_state.sampler_mapping = mmap(
           nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
           sampler_state.logits_fd, kLogitsOffset);
@@ -1511,6 +1866,10 @@ common_json handle(const common_json &request, const llama_model *model,
       sampler_state.spec_cap = sampler_state.sampled_token + 3;
       sampler_state.spec_count = sampler_state.sampled_token + 4;
       sampler_state.spec_nan_mask = sampler_state.sampled_token + 5;
+      sampler_state.reasoning_tokens_shm =
+          sampler_state.sampled_token + kReasoningTokensWords;
+      sampler_state.think_bypass_flag =
+          sampler_state.sampled_token + kThinkBypassWords;
       sampler_state.spec_argmax =
           sampler_state.sampled_token + kSpecArgmaxWords;
       sampler_state.spec_draft = sampler_state.sampled_token + kSpecDraftWords;
@@ -1534,53 +1893,13 @@ common_json handle(const common_json &request, const llama_model *model,
       };
       sampler_state.grammar = grammar_cache.acquire_clone(cache_key);
       if (sampler_state.grammar == nullptr) {
-        if (grammar_lazy_state) {
-          std::vector<std::string> patterns;
-          std::vector<llama_token> trigger_tokens;
-          for (const auto &trigger : grammar_triggers_state) {
-            if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_WORD)
-              patterns.push_back(regex_escape(trigger.value));
-            else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN)
-              patterns.push_back(trigger.value);
-            else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL) {
-              std::string pattern = trigger.value;
-              if (pattern.empty() || pattern.front() != '^')
-                pattern.insert(pattern.begin(), '^');
-              if (pattern.back() != '$')
-                pattern.push_back('$');
-              patterns.push_back(pattern);
-            } else if (trigger.type == COMMON_GRAMMAR_TRIGGER_TYPE_TOKEN)
-              trigger_tokens.push_back(trigger.token);
-            else
-              throw std::runtime_error("unsupported grammar trigger type");
-          }
-          std::vector<const char *> pattern_ptrs;
-          for (const auto &pattern : patterns)
-            pattern_ptrs.push_back(pattern.c_str());
-          sampler_state.grammar = llama_sampler_init_grammar_lazy_patterns(
-              vocab, grammar_state.c_str(), "root", pattern_ptrs.data(),
-              pattern_ptrs.size(), trigger_tokens.data(),
-              trigger_tokens.size());
-        } else {
-          sampler_state.grammar =
-              llama_sampler_init_grammar(vocab, grammar_state.c_str(), "root");
-        }
-        if (sampler_state.grammar == nullptr) {
+        try {
+          sampler_state.grammar = compile_grammar_sampler(
+              vocab, grammar_state, grammar_lazy_state, grammar_triggers_state,
+              prefill_prompt);
+        } catch (...) {
           sampler_state.reset_request();
-          throw std::runtime_error("failed to initialize output grammar");
-        }
-        if (!prefill_prompt.empty()) {
-          const auto prefill =
-              common_tokenize(vocab, prefill_prompt, false, true);
-          for (size_t i = 0; i < prefill.size(); ++i) {
-            const std::string piece =
-                common_token_to_piece(vocab, prefill[i], true);
-            if (i == 0 && !piece.empty() &&
-                std::isspace(static_cast<unsigned char>(piece[0])) &&
-                !std::isspace(static_cast<unsigned char>(prefill_prompt[0])))
-              continue;
-            llama_sampler_accept(sampler_state.grammar, prefill[i]);
-          }
+          throw;
         }
         grammar_cache.insert(std::move(cache_key), sampler_state.grammar);
       }
@@ -1622,13 +1941,15 @@ common_json handle(const common_json &request, const llama_model *model,
         llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
       }
     }
-    write_shortlist_to_file(logits_path, ascii_shortlist_ids, sampler_state);
+    write_shortlist_to_file(logits_path, ascii_shortlist_ids,
+                            safe_think_bitmap.bits, sampler_state);
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;
     __atomic_store_n(sampler_state.spec_cap,
                      sampler_state.is_pure_greedy ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(sampler_state.grammar_draft_count, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(sampler_state.reasoning_tokens_shm, 0u, __ATOMIC_RELAXED);
     const auto end_think_seq = tokenize(vocab, "</think>", false, true);
     const llama_token end_think_tok =
         end_think_seq.empty() ? LLAMA_TOKEN_NULL : end_think_seq.front();
@@ -1647,6 +1968,24 @@ common_json handle(const common_json &request, const llama_model *model,
       sampler_state.in_thinking = true;
       sampler_state.end_think_token = end_think_tok;
     }
+    bool think_bypass_ok =
+        sampler_state.is_pure_greedy && sampler_state.in_thinking &&
+        sampler_state.reasoning_budget > 0 &&
+        sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+        sampler_state.grammar != nullptr && !grammar_lazy_state &&
+        grammar_prefill_state && !generation_prompt_state.empty() &&
+        generation_prompt_state.find("<think>") != std::string::npos &&
+        sampler_state.sampler_map_bytes >= kSamplerMapBytes &&
+        safe_think_bitmap.probe_letter != LLAMA_TOKEN_NULL &&
+        safe_think_bitmap.probe_space != LLAMA_TOKEN_NULL;
+    if (think_bypass_ok) {
+      think_bypass_ok =
+          grammar_allows_token(sampler_state, safe_think_bitmap.probe_letter) &&
+          grammar_allows_token(sampler_state, safe_think_bitmap.probe_space);
+    }
+    sampler_state.think_bypass_active = think_bypass_ok;
+    __atomic_store_n(sampler_state.think_bypass_flag,
+                     think_bypass_ok ? 1u : 0u, __ATOMIC_RELEASE);
     if (request.contains("draft_hints") &&
         request.at("draft_hints").is_array()) {
       const int32_t nv = llama_vocab_n_tokens(vocab);
@@ -1702,12 +2041,13 @@ common_json handle(const common_json &request, const llama_model *model,
     return common_json::object({{"ready", true}});
   }
   if (op == "sample") {
-    const uint32_t token = sample_once(vocab, sampler_state);
+    const uint32_t token =
+        sample_once(vocab, sampler_state, safe_think_bitmap.bits);
     return common_json::object({{"token", token}});
   }
   if (op == "sample-spec") {
     std::vector<uint32_t> accepted;
-    sample_spec_once(vocab, sampler_state, accepted);
+    sample_spec_once(vocab, sampler_state, safe_think_bitmap.bits, accepted);
     common_json tokens_json = common_json::array();
     for (const uint32_t tok : accepted) {
       tokens_json.push_back(common_json(tok));
@@ -1881,9 +2221,11 @@ int main(int argc, char **argv) {
   }
   common_json model_info;
   std::vector<uint32_t> ascii_shortlist_ids;
+  SafeThinkBitmap safe_think_bitmap;
   try {
     model_info = build_model_info(model, vocab);
     ascii_shortlist_ids = build_ascii_shortlist(vocab);
+    safe_think_bitmap = build_safe_think_bitmap(vocab);
   } catch (const std::exception &error) {
     std::cerr << "failed to inspect GGUF metadata: " << error.what() << '\n';
     templates.reset();
@@ -1926,13 +2268,15 @@ int main(int argc, char **argv) {
     }
     try {
       if (req_line == "S") {
-        const uint32_t token = sample_once(vocab, sampler_state);
+        const uint32_t token =
+            sample_once(vocab, sampler_state, safe_think_bitmap.bits);
         std::cout << token << '\n';
         std::cout.flush();
         return;
       }
       if (req_line == "P") {
-        sample_spec_once(vocab, sampler_state, spec_out);
+        sample_spec_once(vocab, sampler_state, safe_think_bitmap.bits,
+                         spec_out);
         for (size_t i = 0; i < spec_out.size(); ++i) {
           if (i > 0)
             std::cout << ',';
@@ -1944,8 +2288,8 @@ int main(int argc, char **argv) {
       }
       const common_json request = common_json::parse(req_line);
       std::cout << handle(request, model, vocab, templates.get(), model_info,
-                          ascii_shortlist_ids, parser_state, prompt_state,
-                          grammar_state, grammar_lazy_state,
+                          ascii_shortlist_ids, safe_think_bitmap, parser_state,
+                          prompt_state, grammar_state, grammar_lazy_state,
                           grammar_triggers_state, generation_prompt_state,
                           grammar_prefill_state, has_parser_state,
                           sampler_state, grammar_cache)
@@ -1981,9 +2325,10 @@ int main(int argc, char **argv) {
       char reply = 'K';
       try {
         if (cmd == 'S') {
-          (void)sample_once(vocab, sampler_state);
+          (void)sample_once(vocab, sampler_state, safe_think_bitmap.bits);
         } else if (cmd == 'P') {
-          sample_spec_once(vocab, sampler_state, spec_out);
+          sample_spec_once(vocab, sampler_state, safe_think_bitmap.bits,
+                           spec_out);
         } else {
           reply = 'E';
         }

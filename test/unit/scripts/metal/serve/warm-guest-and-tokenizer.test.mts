@@ -3511,4 +3511,132 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     })
     expect(detokenizeCalls).toEqual([])
   })
+
+  it('passes --sampler-ipc-sock unconditionally before socket exists and sets prewarm_grammar in promptTokens()', async () => {
+    const fixture = createGuestFixture('ipc-unconditional-and-prewarm', 4096)
+    const devKvmFake = join(fixture.guestDir, 'fake-dev-kvm')
+    writeFileSync(devKvmFake, 'ok')
+
+    let releaseTokenizerReady!: () => void
+    const kvmSpawnArgs: Array<readonly string[]> = []
+    const tokSpawnArgs: Array<readonly string[]> = []
+    let sockExistedAtKvmSpawn: boolean | null = null
+
+    const fakeSpawn: SpawnLike = (cmd, args) => {
+      if (cmd === '/fake/delayed-tokenizer') {
+        tokSpawnArgs.push(args)
+        const sockIdx = args.indexOf('--sampler-ipc-sock')
+        const sockPath = sockIdx >= 0 ? args[sockIdx + 1]! : null
+        return asChildProcess(
+          new FakeChildProcess({
+            onWrite: (data, proc) => {
+              if (data.includes('"ready"')) {
+                releaseTokenizerReady = () => {
+                  if (sockPath !== null) {
+                    writeFileSync(sockPath, '')
+                  }
+                  proc.pushStdout('{"ready":true}\n')
+                }
+              }
+            },
+          }),
+        )
+      }
+      kvmSpawnArgs.push(args)
+      const sockIdx = args.indexOf('--sampler-ipc-sock')
+      sockExistedAtKvmSpawn =
+        sockIdx >= 0 ? existsSync(args[sockIdx + 1]!) : null
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const createPromise = MetalAdapter.create({
+      guestDir: fixture.guestDir,
+      model: fixture.modelPath,
+      tokenizerBin: '/fake/delayed-tokenizer',
+      context: DEFAULT_CONTEXT,
+      kvmBin: process.execPath,
+      devKvmPath: devKvmFake,
+      startWarmGuest: true,
+      spawnImpl: fakeSpawn,
+      stdoutWrite: () => {},
+      env: {},
+    })
+
+    // Wait a tick for warm guest and tokenizer to spawn in parallel before tokenizer binds socket.
+    await new Promise(resolveWait => setTimeout(resolveWait, 20))
+    expect(kvmSpawnArgs).toHaveLength(1)
+    expect(tokSpawnArgs).toHaveLength(1)
+    expect(sockExistedAtKvmSpawn).toBe(false)
+    const kvmSockIdx = kvmSpawnArgs[0]!.indexOf('--sampler-ipc-sock')
+    const tokSockIdx = tokSpawnArgs[0]!.indexOf('--sampler-ipc-sock')
+    expect(kvmSockIdx).toBeGreaterThanOrEqual(0)
+    expect(tokSockIdx).toBeGreaterThanOrEqual(0)
+    expect(kvmSpawnArgs[0]![kvmSockIdx + 1]).toBe(
+      tokSpawnArgs[0]![tokSockIdx + 1],
+    )
+
+    releaseTokenizerReady()
+    const adapter = registerAdapter(await createPromise)
+    await adapter.close()
+
+    // promptTokens() passes prewarm_grammar: true when response_format or tools are present,
+    // and omits it for plain chat prompts.
+    const applyPayloads: Array<Record<string, unknown>> = []
+    const tokAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            applyPayloads.push({ ...payload })
+            return { prompt: 'rendered', tokens: [1, 2, 3, 4] }
+          }
+          throw new Error(`unexpected op ${op}`)
+        },
+      }),
+    )
+
+    expect(
+      await tokAdapter.promptTokens({
+        messages: [{ role: 'user', content: 'plain chat' }],
+      }),
+    ).toBe(4)
+    expect(applyPayloads[0]).not.toHaveProperty('prewarm_grammar')
+
+    expect(
+      await tokAdapter.promptTokens({
+        messages: [{ role: 'user', content: 'json schema' }],
+        response_format: {
+          type: 'json_schema',
+          json_schema: { name: 'a', schema: { type: 'object' } },
+        },
+      }),
+    ).toBe(4)
+    expect(applyPayloads[1]!['prewarm_grammar']).toBe(true)
+
+    expect(
+      await tokAdapter.promptTokens({
+        messages: [{ role: 'user', content: 'with tools' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'ping',
+              parameters: { type: 'object', properties: {} },
+            },
+          },
+        ],
+      }),
+    ).toBe(4)
+    expect(applyPayloads[2]!['prewarm_grammar']).toBe(true)
+  })
 })

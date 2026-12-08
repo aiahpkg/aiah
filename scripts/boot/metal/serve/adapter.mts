@@ -659,6 +659,24 @@ function resolveVcpus(env: NodeJS.ProcessEnv): number {
   return Math.max(1, Math.min(4, parsed))
 }
 
+function buildApplyTemplateRequestPayload(
+  templatePayload: Record<string, unknown>,
+  preserveState: boolean,
+  prewarmGrammar: boolean,
+): Record<string, unknown> {
+  const requestPayload: Record<string, unknown> = {
+    ...templatePayload,
+    return_tokens: true,
+  }
+  if (preserveState) {
+    requestPayload['preserve_state'] = true
+  }
+  if (prewarmGrammar) {
+    requestPayload['prewarm_grammar'] = true
+  }
+  return requestPayload
+}
+
 function buildWarmGuestArgs(params: {
   readonly guestDir: string
   readonly context: number
@@ -1871,6 +1889,7 @@ export class MetalAdapter {
     toolChoice: string | null = null,
     parallelToolCalls = true,
     preserveState = false,
+    prewarmGrammar = false,
   ): Promise<number[]> {
     this._lastTokenizeStatePreserved = false
     const templatePayload = buildTemplatePayload(
@@ -1888,11 +1907,11 @@ export class MetalAdapter {
     if (cached !== null) {
       return cached
     }
-    const requestPayload: Record<string, unknown> = {
-      ...(templatePayload as unknown as Record<string, unknown>),
-      return_tokens: true,
-      ...(preserveState ? { preserve_state: true } : {}),
-    }
+    const requestPayload = buildApplyTemplateRequestPayload(
+      templatePayload as unknown as Record<string, unknown>,
+      preserveState,
+      prewarmGrammar,
+    )
     const applied = await this._applyPromptTemplate(
       requestPayload,
       !preserveState,
@@ -1959,12 +1978,16 @@ export class MetalAdapter {
       if (typeof parallel !== 'boolean') {
         throw new AdapterError('parallel_tool_calls must be a boolean')
       }
+      const responseFormat = body['response_format'] ?? null
+      const prewarmGrammar = responseFormat !== null || tools.length > 0
       const tokens = await this.tokenizePrompt(
         messages,
-        body['response_format'] ?? null,
+        responseFormat,
         tools,
         choice,
         parallel,
+        false,
+        prewarmGrammar,
       )
       return tokens.length
     } finally {
@@ -2181,6 +2204,28 @@ export class MetalAdapter {
     }
   }
 
+  private _reserveSamplerIpcSockPath(): string | null {
+    if (this._samplerIpcSockPath !== null) {
+      return this._samplerIpcSockPath
+    }
+    if (
+      this._tokenizer !== null ||
+      this._tokenizerFactory !== undefined ||
+      this._tokenizerBin === null ||
+      this.modelPath === null ||
+      this._env['AIAH_METAL_DIRECT_SAMPLER_IPC'] === '0' ||
+      this._devKvmPath === null
+    ) {
+      return null
+    }
+    const sockPath = join(
+      samplerTempDir(),
+      `aiah-metal-tok-${process.pid}-${randomBytes(6).toString('hex')}.sock`,
+    )
+    this._samplerIpcSockPath = sockPath
+    return sockPath
+  }
+
   private async _initTokenizer(): Promise<void> {
     if (this._tokenizer !== null) {
       this._applyTokenizerModelInfo()
@@ -2197,21 +2242,14 @@ export class MetalAdapter {
       this._applyTokenizerModelInfo()
       return
     }
-    const useDirectIpc =
-      this._env['AIAH_METAL_DIRECT_SAMPLER_IPC'] !== '0' &&
-      this._devKvmPath !== null
-    if (useDirectIpc) {
-      const sockPath = join(
-        samplerTempDir(),
-        `aiah-metal-tok-${process.pid}-${randomBytes(6).toString('hex')}.sock`,
-      )
+    const sockPath = this._reserveSamplerIpcSockPath()
+    if (sockPath !== null) {
       try {
         this._tokenizer = await TokenizerProcess.spawn(
           this._tokenizerBin,
           this.modelPath,
           { spawnImpl: this._spawnImpl, samplerIpcSock: sockPath },
         )
-        this._samplerIpcSockPath = sockPath
         this._applyTokenizerModelInfo()
         return
       } catch {
@@ -2309,6 +2347,7 @@ export class MetalAdapter {
       resolveTokenizerInit = resolveDone
     })
     this._tokenizerInitPromise = tokenizerInitDone
+    this._reserveSamplerIpcSockPath()
     if (!deferWarmForCache && this._startWarmGuest) {
       this.startWarmGuestBackground()
     }
@@ -2560,11 +2599,7 @@ export class MetalAdapter {
           })
         } catch {}
       }
-      const samplerIpcSockPath =
-        this._samplerIpcSockPath !== null &&
-        existsSync(this._samplerIpcSockPath)
-          ? this._samplerIpcSockPath
-          : null
+      const samplerIpcSockPath = this._samplerIpcSockPath
       const args = buildWarmGuestArgs({
         guestDir: this.guestDir,
         context: this.context,

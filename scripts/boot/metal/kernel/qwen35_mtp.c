@@ -668,22 +668,63 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   if (de > dyn_n)
     de = dyn_n;
   unsigned r = ds;
-  for (; r + 3u < de; r += 4u) {
-    float b4[4];
-    const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
-    const uint8_t *np0 =
-        (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-    dot_q6_k_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                      p0 + row_bytes * 3u, MTP_HIDDEN, np0, row_bytes, &b4[0],
-                      &b4[1], &b4[2], &b4[3]);
-    for (unsigned k = 0u; k < 4u; k++) {
-      float v = b4[k];
-      unsigned tok_id = mtp_dyn_ids[r + k];
-      if (v != v)
-        continue;
-      if (ignore_eos && model_end_of_generation(tok_id))
-        continue;
-      quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+  if (use_avx512_vnni) {
+    for (; r + 3u < de; r += 4u) {
+      float b4[4];
+      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+      dot_q6_k_4rows_avx512_vnni(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                                 p0 + row_bytes * 3u, MTP_HIDDEN, np0,
+                                 row_bytes, &b4[0], &b4[1], &b4[2], &b4[3]);
+      for (unsigned k = 0u; k < 4u; k++) {
+        float v = b4[k];
+        unsigned tok_id = mtp_dyn_ids[r + k];
+        if (v != v)
+          continue;
+        if (ignore_eos && model_end_of_generation(tok_id))
+          continue;
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
+      }
+    }
+  } else if (use_avx2 && use_fma && use_f16c) {
+    for (; r + 3u < de; r += 4u) {
+      float b4[4];
+      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+      dot_q6_k_4rows_avx2(p0, row_bytes, MTP_HIDDEN, np0, row_bytes, b4);
+      for (unsigned k = 0u; k < 4u; k++) {
+        float v = b4[k];
+        unsigned tok_id = mtp_dyn_ids[r + k];
+        if (v != v)
+          continue;
+        if (ignore_eos && model_end_of_generation(tok_id))
+          continue;
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
+      }
+    }
+  } else
+#endif
+  {
+    for (; r + 3u < de; r += 4u) {
+      float b4[4];
+      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+      dot_q6_k_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                        p0 + row_bytes * 3u, MTP_HIDDEN, np0, row_bytes, &b4[0],
+                        &b4[1], &b4[2], &b4[3]);
+      for (unsigned k = 0u; k < 4u; k++) {
+        float v = b4[k];
+        unsigned tok_id = mtp_dyn_ids[r + k];
+        if (v != v)
+          continue;
+        if (ignore_eos && model_end_of_generation(tok_id))
+          continue;
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
+      }
     }
   }
   for (; r < de; r++) {
@@ -905,8 +946,11 @@ mtp_full_attn_1tok_worker(unsigned tid, unsigned pos, unsigned rope_slot,
 
 // ---------------------------------------------------------------------------
 // Single-epoch 1-token MTP forward worker
-// When compute_shortlist == 0, executes KV-only (fc + input_ln + k/v + store)
-// which is bit-exact for filling MTP's 1-layer KV cache at 6.6x less work.
+// - compute_shortlist == 0 && mt1_h_out == NULL: KV-only (fc + input_ln +
+//   k/v + store), bit-exact for filling MTP's 1-layer KV cache at 6.6x less work.
+// - compute_shortlist == 0 && mt1_h_out != NULL: full layer + final_norm into
+//   mt1_h_out while skipping the 32.22 MB shortlist LM head (used to propagate
+//   MTP hidden state across a short grammar/N-gram prefix before tail extension).
 // ---------------------------------------------------------------------------
 static unsigned mt1_token;
 static const float *mt1_h_in_f32;
@@ -919,6 +963,7 @@ static void mtp_forward_1tok_worker(unsigned tid) {
   unsigned token = mt1_token;
   unsigned pos = mt1_pos;
   int compute_shortlist = mt1_compute_shortlist;
+  int need_layer = compute_shortlist || (mt1_h_out != (float *)0);
   unsigned nw = ap_workers + 1u;
   unsigned sense = 0u;
 
@@ -958,7 +1003,7 @@ static void mtp_forward_1tok_worker(unsigned tid) {
     rms_norm(normed_buf, x_buf, tensor_f32(mtp_input_ln), MTP_HIDDEN,
              QWEN_RMS_EPS);
     prepare_q8_k(normed_buf, MTP_HIDDEN);
-    if (compute_shortlist) {
+    if (need_layer) {
       mv_multi_t[0] = mtp_q_proj;
       mv_multi_t[1] = mtp_k_proj;
       mv_multi_t[2] = mtp_v_proj;
@@ -986,7 +1031,7 @@ static void mtp_forward_1tok_worker(unsigned tid) {
   matvec_multi_worker(tid);
   smp_barrier_reset(&sense);
 
-  if (!compute_shortlist) {
+  if (!need_layer) {
     size_t head_stride = (size_t)mtp_active_context * MTP_HEAD_DIM;
     const float *kn = tensor_f32(mtp_k_norm);
     const float *cos_t = rope_cos_batch[0];
@@ -1028,8 +1073,11 @@ static void mtp_forward_1tok_worker(unsigned tid) {
                  MTP_HIDDEN, QWEN_RMS_EPS);
     if (mt1_h_out)
       copy_bytes_single(mt1_h_out, normed_buf, MTP_HIDDEN * sizeof(float));
-    prepare_q8_k(normed_buf, MTP_HIDDEN);
+    if (compute_shortlist)
+      prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
+  if (!compute_shortlist)
+    return;
   smp_barrier_reset(&sense);
 
   mtp_lm_head_shortlist_worker(tid);
@@ -1347,6 +1395,85 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       if (margin_d < 0.65f || cum_conf < 0.24f)
         break;
     }
+  }
+  for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
+    mv_lm_runner_up_count[d] = 0u;
+  return k_done;
+}
+
+// Hybrid short grammar / N-gram prefix -> MTP tail extension.
+// Preserves exact mtp_pos == pos invariant (never advances mtp_pos past pos
+// during speculative self-chaining), skips the 32.22 MB shortlist LM head on
+// the already-known prefix slots d = 0 .. prefix_k - 1, and continues with
+// confidence-gated MTP predictions for d = prefix_k .. max_k - 1 using a
+// 0.94^prefix_k initial cum_conf decay.
+static unsigned mtp_extend_draft(const uint32_t *hist, unsigned pos,
+                                 unsigned cur_token, uint32_t *draft_buf,
+                                 unsigned prefix_k, unsigned max_k,
+                                 int ignore_eos) {
+  if (!mtp_enabled || !prefix_k || prefix_k >= max_k || !pos ||
+      pos <= mtp_kv_start || pos >= mtp_active_context)
+    return prefix_k;
+  if (max_k > MTP_SPEC_MAX_K)
+    max_k = MTP_SPEC_MAX_K;
+  unsigned max_fit = mtp_active_context - pos;
+  if (max_k > max_fit)
+    max_k = max_fit;
+  if (prefix_k >= max_k)
+    return prefix_k;
+
+  if (mtp_pos > pos) {
+    mtp_pos = pos;
+    if (mtp_kv_start > mtp_pos)
+      mtp_kv_start = mtp_pos;
+  }
+  if (mtp_pos < mtp_kv_start)
+    mtp_pos = mtp_kv_start;
+
+  unsigned base_kv_pos = pos - 1u;
+  if (mtp_pos < base_kv_pos)
+    mtp_kv_fill_only(hist, base_kv_pos);
+
+  // Step d = 0: advance exact target-backed KV slot (pos - 1) and produce
+  // post-final_norm hidden state mtp_h_state without running the shortlist.
+  (void)mtp_forward_1tok(
+      cur_token, (const float *)0,
+      mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN, base_kv_pos, 0,
+      ignore_eos, (float *)0, mtp_h_state, (unsigned *)0, (uint8_t *)0);
+  mtp_pos = pos;
+  mtp_last_base_pos = pos;
+  mv_lm_runner_up_count[0] = 0u;
+
+  // Steps d = 1 .. prefix_k - 1: self-chain across prefix tokens without the
+  // shortlist LM head; temporary KV slots [pos .. base_kv_pos + prefix_k - 1]
+  // do not advance mtp_pos.
+  for (unsigned d = 1u; d < prefix_k; d++) {
+    (void)mtp_forward_1tok(draft_buf[d - 1u], mtp_h_state, (const uint16_t *)0,
+                           base_kv_pos + d, 0, ignore_eos, (float *)0,
+                           mtp_h_state, (unsigned *)0, (uint8_t *)0);
+    mv_lm_runner_up_count[d] = 0u;
+  }
+
+  float cum_conf = 1.0f;
+  for (unsigned i = 0u; i < prefix_k; i++)
+    cum_conf *= 0.94f;
+
+  unsigned k_done = prefix_k;
+  for (unsigned d = prefix_k; d < max_k; d++) {
+    float margin_d = 10.0f;
+    draft_buf[d] = mtp_forward_1tok(
+        draft_buf[d - 1u], mtp_h_state, (const uint16_t *)0, base_kv_pos + d, 1,
+        ignore_eos, &margin_d, mtp_h_state, mv_lm_runner_up[d],
+        &mv_lm_runner_up_count[d]);
+    k_done = d + 1u;
+    if (model_end_of_generation(draft_buf[d]))
+      break;
+    if (d == prefix_k)
+      cum_conf *= sigmoid_f(margin_d);
+    else
+      cum_conf *= 0.94f * sigmoid_f(margin_d);
+    if (margin_d < 0.65f || cum_conf < 0.24f)
+      break;
   }
   for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
     mv_lm_runner_up_count[d] = 0u;

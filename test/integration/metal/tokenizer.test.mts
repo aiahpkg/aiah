@@ -1507,6 +1507,263 @@ function defineSuite(
         }
       },
     )
+
+    testCase(
+      'publishes safe_think_bitmap at +65536, sets SAMPLER_THINK_BYPASS=1, and syncs SAMPLER_REASONING_TOKENS across sample-spec',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        if (typeof endThinkId !== 'number') {
+          return
+        }
+        const wordToks = (
+          await request({
+            op: 'tokenize',
+            content: 'hello',
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+        const ltToks = (
+          await request({
+            op: 'tokenize',
+            content: '<',
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+        assert.ok(wordToks.length >= 1)
+        assert.ok(ltToks.length >= 1)
+        const safeWordId = wordToks[0]!
+        const ltId = ltToks[0]!
+        const eogId = (readyInfo['eog_ids'] as number[])[0]!
+
+        const schema = {
+          type: 'object',
+          properties: {
+            verdict: { type: 'string', enum: ['ok', 'fail'] },
+          },
+          required: ['verdict'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Classify briefly.' }],
+          reasoning_budget: 16,
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'check', strict: true, schema },
+          },
+        })
+        const hintTokens = (
+          await request({
+            op: 'tokenize',
+            content: '</think>\n\n{"verdict":"ok"}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        assert.equal(hintTokens[0], endThinkId)
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-safe-think-bypass-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[safeWordId] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 16,
+            draft_hints: [hintTokens],
+          })
+
+          // Verify safe_think_bitmap (32 KiB) at tokenOffset + 65536.
+          const bitmap = Buffer.alloc(32_768)
+          readSync(fd, bitmap, 0, bitmap.length, tokenOffset + 65_536)
+          const bitOf = (id: number): number =>
+            (bitmap[id >>> 3]! >>> (id & 7)) & 1
+          assert.equal(bitOf(safeWordId), 1)
+          assert.equal(bitOf(ltId), 0)
+          assert.equal(bitOf(endThinkId), 0)
+          assert.equal(bitOf(eogId), 0)
+
+          // Verify SAMPLER_REASONING_TOKENS (+28) == 0 and SAMPLER_THINK_BYPASS (+32) == 1.
+          const bypassHeader = Buffer.alloc(8)
+          readSync(fd, bypassHeader, 0, bypassHeader.length, tokenOffset + 28)
+          assert.equal(bypassHeader.readUInt32LE(0), 0)
+          assert.equal(bypassHeader.readUInt32LE(4), 1)
+
+          // Simulate guest advancing SAMPLER_REASONING_TOKENS (+28) to 13 (budget - 3),
+          // then running sample-spec with 2 safe-think tokens -> reaches 15 (budget - 1)
+          // and must publish the proactive </think> draft at +256/+260!
+          const rtBuf = Buffer.alloc(4)
+          rtBuf.writeUInt32LE(13, 0)
+          writeSync(fd, rtBuf, 0, rtBuf.length, tokenOffset + 28)
+
+          const specMeta = Buffer.alloc(20)
+          specMeta.writeUInt32LE(safeWordId, 0) // guest_argmax (+4)
+          specMeta.writeUInt32LE(0x41_52_47_4d, 4) // guest_argmax_magic (+8)
+          specMeta.writeUInt32LE(1, 8) // spec_cap (+12)
+          specMeta.writeUInt32LE(2, 12) // spec_count (+16)
+          specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          const specSlots = Buffer.alloc(128)
+          specSlots.writeUInt32LE(safeWordId, 0) // spec_argmax[0]
+          specSlots.writeUInt32LE(safeWordId, 4) // spec_argmax[1]
+          specSlots.writeUInt32LE(safeWordId, 64) // spec_draft[0]
+          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+
+          assert.deepEqual(await request({ op: 'sample-spec' }), {
+            tokens: [safeWordId, safeWordId],
+          })
+
+          const draftCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            draftCountBuf,
+            0,
+            draftCountBuf.length,
+            tokenOffset + 256,
+          )
+          const draftCount = draftCountBuf.readUInt32LE(0)
+          assert.ok(
+            draftCount >= 2 && draftCount <= 14,
+            `Expected proactive </think> draft count in [2, 14], got ${draftCount}`,
+          )
+          const draftBuf = Buffer.alloc(draftCount * 4)
+          readSync(fd, draftBuf, 0, draftBuf.length, tokenOffset + 260)
+          assert.equal(draftBuf.readUInt32LE(0), endThinkId)
+
+          // One more safe-think token hits budget (16), then next sample forces </think>.
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: safeWordId,
+          })
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: endThinkId,
+          })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'prewarms grammar_cache via apply-template prewarm_grammar+preserve_state and prewarm-grammar without mutating sampler_state',
+      async () => {
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-prewarm-grammar-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          // Establish active prompt + sampler state (no grammar).
+          await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Keep this active state.' }],
+          })
+          const activePromptTokens = (await request({ op: 'prompt-tokens' }))[
+            'tokens'
+          ]
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+          })
+
+          const prewarmSchema = {
+            type: 'json_schema',
+            json_schema: {
+              name: 'prewarm_unique_schema',
+              strict: true,
+              schema: {
+                type: 'object',
+                properties: {
+                  prewarm_only_field: { type: 'integer' },
+                },
+                required: ['prewarm_only_field'],
+                additionalProperties: false,
+              },
+            },
+          }
+
+          // First prewarm compiles and inserts into grammar_cache while preserving state.
+          const first = await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Prewarm probe.' }],
+            response_format: prewarmSchema,
+            return_tokens: true,
+            preserve_state: true,
+            prewarm_grammar: true,
+          })
+          assert.equal(first['state_preserved'], true)
+          assert.equal(first['grammar_prewarmed'], true)
+          assert.equal(first['grammar_cached'], false)
+          assert.ok(Array.isArray(first['tokens']))
+
+          // Second identical prewarm hits grammar_cache immediately.
+          const second = await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Prewarm probe 2.' }],
+            response_format: prewarmSchema,
+            preserve_state: true,
+            prewarm_grammar: true,
+          })
+          assert.equal(second['state_preserved'], true)
+          assert.equal(second['grammar_prewarmed'], true)
+          assert.equal(second['grammar_cached'], true)
+
+          // Standalone prewarm-grammar op compiles/caches without touching sampler_state.
+          const standalone1 = await request({
+            op: 'prewarm-grammar',
+            grammar: 'root ::= "prewarm-ok"',
+          })
+          assert.deepEqual(standalone1, { ok: true, cached: false })
+          const standalone2 = await request({
+            op: 'prewarm-grammar',
+            grammar: 'root ::= "prewarm-ok"',
+          })
+          assert.deepEqual(standalone2, { ok: true, cached: true })
+
+          // Prior prompt_state and active sampler_state must remain completely untouched.
+          assert.deepEqual(
+            (await request({ op: 'prompt-tokens' }))['tokens'],
+            activePromptTokens,
+          )
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
   })
 }
 

@@ -25,7 +25,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          (cat /home/runner/runners/*/externals/node24/bin/node || true) </dev/null >/dev/null 2>&1 &
+          (cat /home/runner/runners/*/externals/node24/bin/node /home/runner/actions-runner/externals/node24/bin/node || true) </dev/null >/dev/null 2>&1 &
           curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
             | tar -xz --strip-components=1 --wildcards \
