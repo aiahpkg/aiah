@@ -596,6 +596,41 @@ static float mtp_lm_tid_top_val[MAX_WORKERS + 1u][4];
 static unsigned mtp_lm_tid_top_n[MAX_WORKERS + 1u];
 static int mtp_lm_ignore_eos;
 
+static inline void mtp_pass2_filter4(const float b4[4],
+                                     const uint32_t *dyn_ids_4, int ignore_eos,
+                                     unsigned local_top_id[4],
+                                     float local_top_val[4],
+                                     unsigned *local_top_n) {
+  if (__builtin_expect(*local_top_n == 4u, 1)) {
+    float cut = local_top_val[3];
+    // Branchless 4-way ordered >= check: NaN yields 0, < cut yields 0,
+    // == cut yields 1 (preserving exact lowest-ID tie-breaking).
+    unsigned any = (unsigned)(b4[0] >= cut) | (unsigned)(b4[1] >= cut) |
+                   (unsigned)(b4[2] >= cut) | (unsigned)(b4[3] >= cut);
+    if (__builtin_expect(!any, 1))
+      return;
+    for (unsigned k = 0u; k < 4u; k++) {
+      float v = b4[k];
+      if (!(v >= local_top_val[3]))
+        continue;
+      unsigned tok_id = dyn_ids_4[k];
+      if (ignore_eos && model_end_of_generation(tok_id))
+        continue;
+      quant_top4_insert(local_top_id, local_top_val, local_top_n, tok_id, v);
+    }
+    return;
+  }
+  for (unsigned k = 0u; k < 4u; k++) {
+    float v = b4[k];
+    if (v != v)
+      continue;
+    unsigned tok_id = dyn_ids_4[k];
+    if (ignore_eos && model_end_of_generation(tok_id))
+      continue;
+    quant_top4_insert(local_top_id, local_top_val, local_top_n, tok_id, v);
+  }
+}
+
 __attribute__((noinline)) static void
 mtp_lm_head_shortlist_worker(unsigned tid) {
   unsigned nw = ap_workers + 1u;
@@ -678,15 +713,8 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       dot_q6_k_4rows_avx512_vnni(p0, p0 + row_bytes, p0 + row_bytes * 2u,
                                  p0 + row_bytes * 3u, MTP_HIDDEN, np0,
                                  row_bytes, &b4[0], &b4[1], &b4[2], &b4[3]);
-      for (unsigned k = 0u; k < 4u; k++) {
-        float v = b4[k];
-        unsigned tok_id = mtp_dyn_ids[r + k];
-        if (v != v)
-          continue;
-        if (ignore_eos && model_end_of_generation(tok_id))
-          continue;
-        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
-      }
+      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
+                        local_top_val, &local_top_n);
     }
   } else if (use_avx2 && use_fma && use_f16c) {
     for (; r + 3u < de; r += 4u) {
@@ -695,15 +723,8 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       const uint8_t *np0 =
           (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
       dot_q6_k_4rows_avx2(p0, row_bytes, MTP_HIDDEN, np0, row_bytes, b4);
-      for (unsigned k = 0u; k < 4u; k++) {
-        float v = b4[k];
-        unsigned tok_id = mtp_dyn_ids[r + k];
-        if (v != v)
-          continue;
-        if (ignore_eos && model_end_of_generation(tok_id))
-          continue;
-        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
-      }
+      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
+                        local_top_val, &local_top_n);
     }
   } else
 #endif
@@ -716,22 +737,19 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       dot_q6_k_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
                         p0 + row_bytes * 3u, MTP_HIDDEN, np0, row_bytes, &b4[0],
                         &b4[1], &b4[2], &b4[3]);
-      for (unsigned k = 0u; k < 4u; k++) {
-        float v = b4[k];
-        unsigned tok_id = mtp_dyn_ids[r + k];
-        if (v != v)
-          continue;
-        if (ignore_eos && model_end_of_generation(tok_id))
-          continue;
-        quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
-      }
+      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
+                        local_top_val, &local_top_n);
     }
   }
   for (; r < de; r++) {
     float v = dot_q6_k(mtp_dyn_rows + (size_t)r * row_bytes, MTP_HIDDEN);
-    unsigned tok_id = mtp_dyn_ids[r];
-    if (v != v)
+    if (__builtin_expect(local_top_n == 4u, 1)) {
+      if (__builtin_expect(!(v >= local_top_val[3]), 1))
+        continue;
+    } else if (v != v) {
       continue;
+    }
+    unsigned tok_id = mtp_dyn_ids[r];
     if (ignore_eos && model_end_of_generation(tok_id))
       continue;
     quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
@@ -945,91 +963,114 @@ mtp_full_attn_1tok_worker(unsigned tid, unsigned pos, unsigned rope_slot,
 }
 
 // ---------------------------------------------------------------------------
-// Single-epoch 1-token MTP forward worker
-// - compute_shortlist == 0 && mt1_h_out == NULL: KV-only (fc + input_ln +
+// Parallel pre-fc preparation + 1-token MTP step helpers
+// - compute_shortlist == 0 && h_out == NULL: KV-only (fc + input_ln +
 //   k/v + store), bit-exact for filling MTP's 1-layer KV cache at 6.6x less work.
-// - compute_shortlist == 0 && mt1_h_out != NULL: full layer + final_norm into
-//   mt1_h_out while skipping the 32.22 MB shortlist LM head (used to propagate
+// - compute_shortlist == 0 && h_out != NULL: full layer + final_norm into
+//   h_out while skipping the 32.22 MB shortlist LM head (used to propagate
 //   MTP hidden state across a short grammar/N-gram prefix before tail extension).
 // ---------------------------------------------------------------------------
-static unsigned mt1_token;
-static const float *mt1_h_in_f32;
-static const uint16_t *mt1_h_in_f16;
-static unsigned mt1_pos;
-static int mt1_compute_shortlist;
-static float *mt1_h_out;
-
-static void mtp_forward_1tok_worker(unsigned tid) {
-  unsigned token = mt1_token;
-  unsigned pos = mt1_pos;
-  int compute_shortlist = mt1_compute_shortlist;
-  int need_layer = compute_shortlist || (mt1_h_out != (float *)0);
-  unsigned nw = ap_workers + 1u;
-  unsigned sense = 0u;
-
-  if (tid == 0u) {
-    for (unsigned d = 0u; d < MTP_ROPE_HALF; d++) {
-      sincos_f((double)pos * (double)rope_inv_freq[d], &rope_sin_batch[0][d],
-               &rope_cos_batch[0][d]);
-    }
-    float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
-    // First half of fc input [0..2559]: rms_norm(emb(input_tok), pre_fc_norm_emb)
-    dequant_row_q6_k(mtp_qwen_emb_base + (size_t)token * MTP_EMBD_ROW_BYTES,
-                     tmp, MTP_HIDDEN);
-    rms_norm(tmp, tmp, tensor_f32(mtp_pre_fc_norm_emb), MTP_HIDDEN,
-             QWEN_RMS_EPS);
-    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
-      prepare_q8_k_block(tmp + bi * 256u, &act_q8_k[bi]);
-
-    // Second half of fc input [2560..5119]: rms_norm(h_in, pre_fc_norm_hid)
-    if (mt1_h_in_f32) {
-      rms_norm(tmp, mt1_h_in_f32, tensor_f32(mtp_pre_fc_norm_hid), MTP_HIDDEN,
-               QWEN_RMS_EPS);
-    } else {
-      mtp_load_f16_to_f32(tmp, mt1_h_in_f16, MTP_HIDDEN);
-      rms_norm(tmp, tmp, tensor_f32(mtp_pre_fc_norm_hid), MTP_HIDDEN,
-               QWEN_RMS_EPS);
-    }
-    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
-      prepare_q8_k_block(tmp + bi * 256u, &act_q8_k[(MTP_HIDDEN / 256u) + bi]);
+static inline void mtp_setup_mv_multi_1tok(int need_layer) {
+  if (need_layer) {
+    mv_multi_t[0] = mtp_q_proj;
+    mv_multi_t[1] = mtp_k_proj;
+    mv_multi_t[2] = mtp_v_proj;
+    mv_multi_out[0] = q_full_buf;
+    mv_multi_out[1] = k_buf;
+    mv_multi_out[2] = v_buf;
+    mv_multi_offsets[0] = 0u;
+    mv_multi_offsets[1] = mtp_q_proj.rows;
+    mv_multi_offsets[2] = mtp_q_proj.rows + mtp_k_proj.rows;
+    mv_multi_offsets[3] = mtp_q_proj.rows + mtp_k_proj.rows + mtp_v_proj.rows;
+    mv_multi_count = 3u;
+  } else {
+    mv_multi_t[0] = mtp_k_proj;
+    mv_multi_t[1] = mtp_v_proj;
+    mv_multi_out[0] = k_buf;
+    mv_multi_out[1] = v_buf;
+    mv_multi_offsets[0] = 0u;
+    mv_multi_offsets[1] = mtp_k_proj.rows;
+    mv_multi_offsets[2] = mtp_k_proj.rows + mtp_v_proj.rows;
+    mv_multi_count = 2u;
   }
-  smp_barrier_reset(&sense);
+}
+
+static inline void mtp_prep_emb_half(unsigned token, float *tmp) {
+  // First half of fc input [0..2559]: rms_norm(emb(token), pre_fc_norm_emb)
+  dequant_row_q6_k(mtp_qwen_emb_base + (size_t)token * MTP_EMBD_ROW_BYTES, tmp,
+                   MTP_HIDDEN);
+  rms_norm(tmp, tmp, tensor_f32(mtp_pre_fc_norm_emb), MTP_HIDDEN, QWEN_RMS_EPS);
+  for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+    prepare_q8_k_block(tmp + bi * 256u, &act_q8_k[bi]);
+}
+
+static inline void mtp_prep_hid_half(const float *h_in_f32,
+                                     const uint16_t *h_in_f16, float *tmp) {
+  // Second half of fc input [2560..5119]: rms_norm(h_in, pre_fc_norm_hid)
+  if (h_in_f32) {
+    rms_norm(tmp, h_in_f32, tensor_f32(mtp_pre_fc_norm_hid), MTP_HIDDEN,
+             QWEN_RMS_EPS);
+  } else {
+    mtp_load_f16_to_f32(tmp, h_in_f16, MTP_HIDDEN);
+    rms_norm(tmp, tmp, tensor_f32(mtp_pre_fc_norm_hid), MTP_HIDDEN,
+             QWEN_RMS_EPS);
+  }
+  for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+    prepare_q8_k_block(tmp + bi * 256u, &act_q8_k[(MTP_HIDDEN / 256u) + bi]);
+}
+
+static inline void mtp_prep_rope_slot0(unsigned pos) {
+  for (unsigned d = 0u; d < MTP_ROPE_HALF; d++) {
+    sincos_f((double)pos * (double)rope_inv_freq[d], &rope_sin_batch[0][d],
+             &rope_cos_batch[0][d]);
+  }
+}
+
+static inline void mtp_prep_1tok_parallel(unsigned tid, unsigned nw,
+                                          unsigned token, const float *h_in_f32,
+                                          const uint16_t *h_in_f16,
+                                          unsigned pos, int need_layer,
+                                          float *tmp) {
+  if (nw == 1u) {
+    mtp_prep_rope_slot0(pos);
+    mtp_prep_emb_half(token, tmp);
+    mtp_prep_hid_half(h_in_f32, h_in_f16, tmp);
+    mtp_setup_mv_multi_1tok(need_layer);
+  } else if (tid == 0u) {
+    mtp_prep_emb_half(token, tmp);
+  } else if (tid == 1u) {
+    mtp_prep_hid_half(h_in_f32, h_in_f16, tmp);
+    if (nw == 2u) {
+      mtp_prep_rope_slot0(pos);
+      mtp_setup_mv_multi_1tok(need_layer);
+    }
+  } else if (tid == 2u) {
+    mtp_prep_rope_slot0(pos);
+    if (nw == 3u)
+      mtp_setup_mv_multi_1tok(need_layer);
+  } else if (tid == 3u) {
+    mtp_setup_mv_multi_1tok(need_layer);
+  }
+}
+
+static void mtp_step_1tok_after_prefc(unsigned tid, unsigned nw,
+                                      unsigned *sense, unsigned pos,
+                                      int compute_shortlist, float *h_out) {
+  int need_layer = compute_shortlist || (h_out != (float *)0);
 
   // x = fc([e_norm, h_norm]) -> x_buf[2560]
   matvec_worker_direct(tid, mtp_fc, x_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (tid == 0u) {
     rms_norm(normed_buf, x_buf, tensor_f32(mtp_input_ln), MTP_HIDDEN,
              QWEN_RMS_EPS);
     prepare_q8_k(normed_buf, MTP_HIDDEN);
-    if (need_layer) {
-      mv_multi_t[0] = mtp_q_proj;
-      mv_multi_t[1] = mtp_k_proj;
-      mv_multi_t[2] = mtp_v_proj;
-      mv_multi_out[0] = q_full_buf;
-      mv_multi_out[1] = k_buf;
-      mv_multi_out[2] = v_buf;
-      mv_multi_offsets[0] = 0u;
-      mv_multi_offsets[1] = mtp_q_proj.rows;
-      mv_multi_offsets[2] = mtp_q_proj.rows + mtp_k_proj.rows;
-      mv_multi_offsets[3] = mtp_q_proj.rows + mtp_k_proj.rows + mtp_v_proj.rows;
-      mv_multi_count = 3u;
-    } else {
-      mv_multi_t[0] = mtp_k_proj;
-      mv_multi_t[1] = mtp_v_proj;
-      mv_multi_out[0] = k_buf;
-      mv_multi_out[1] = v_buf;
-      mv_multi_offsets[0] = 0u;
-      mv_multi_offsets[1] = mtp_k_proj.rows;
-      mv_multi_offsets[2] = mtp_k_proj.rows + mtp_v_proj.rows;
-      mv_multi_count = 2u;
-    }
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_multi_worker(tid);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (!need_layer) {
     size_t head_stride = (size_t)mtp_active_context * MTP_HEAD_DIM;
@@ -1050,37 +1091,65 @@ static void mtp_forward_1tok_worker(unsigned tid) {
   }
 
   mtp_full_attn_1tok_worker(tid, pos, 0u, 1);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_worker_direct(tid, mtp_o_proj, tmp_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (tid == 0u) {
     add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(mtp_post_attn_ln),
                  MTP_HIDDEN, QWEN_RMS_EPS);
     prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_swiglu_worker_direct(tid, mtp_gate_proj, mtp_up_proj, ffn_gate_buf, 1);
-  smp_barrier_reset_swap_q8k(&sense);
+  smp_barrier_reset_swap_q8k(sense);
 
   matvec_worker_direct(tid, mtp_down_proj, tmp_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (tid == 0u) {
     add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(mtp_final_norm),
                  MTP_HIDDEN, QWEN_RMS_EPS);
-    if (mt1_h_out)
-      copy_bytes_single(mt1_h_out, normed_buf, MTP_HIDDEN * sizeof(float));
+    if (h_out)
+      copy_bytes_single(h_out, normed_buf, MTP_HIDDEN * sizeof(float));
     if (compute_shortlist)
       prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
   if (!compute_shortlist)
     return;
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   mtp_lm_head_shortlist_worker(tid);
+}
+
+static inline void mtp_step_1tok_body(unsigned tid, unsigned nw,
+                                      unsigned *sense, unsigned token,
+                                      const float *h_in_f32,
+                                      const uint16_t *h_in_f16, unsigned pos,
+                                      int compute_shortlist, float *h_out,
+                                      float *tmp) {
+  int need_layer = compute_shortlist || (h_out != (float *)0);
+  mtp_prep_1tok_parallel(tid, nw, token, h_in_f32, h_in_f16, pos, need_layer,
+                         tmp);
+  smp_barrier_reset(sense);
+  mtp_step_1tok_after_prefc(tid, nw, sense, pos, compute_shortlist, h_out);
+}
+
+static unsigned mt1_token;
+static const float *mt1_h_in_f32;
+static const uint16_t *mt1_h_in_f16;
+static unsigned mt1_pos;
+static int mt1_compute_shortlist;
+static float *mt1_h_out;
+
+static void mtp_forward_1tok_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned sense = 0u;
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+  mtp_step_1tok_body(tid, nw, &sense, mt1_token, mt1_h_in_f32, mt1_h_in_f16,
+                     mt1_pos, mt1_compute_shortlist, mt1_h_out, tmp);
 }
 
 static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
@@ -1114,29 +1183,17 @@ static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
 // For positions [start_pos .. start_pos + batch_n - 1], target 4B already
 // provides exact ground-truth (hist[q+1], mtp_target_h_f16[q]), so only
 // fc -> input_ln -> k/v -> KV store is needed for b = 0..batch_n-2 (bit-exact
-// to running the full layer at 6.6x less compute!). When with_last_1tok == 1,
+// to running the full layer at 6.6x less compute!). When with_last == 1,
 // b = batch_n - 1 immediately runs q_proj -> 1-tok GQA -> o_proj -> FFN ->
 // final_norm -> shortlist in the SAME parallel epoch.
 // ---------------------------------------------------------------------------
-static const uint32_t *mtb_hist;
-static unsigned mtb_start_pos;
-static unsigned mtb_batch_n;
-static int mtb_with_last_1tok;
-static unsigned mtb_last_tok;
-static float *mtb_h_out;
-
-static void mtp_kv_fill_batch_worker(unsigned tid) {
-  const uint32_t *hist = mtb_hist;
-  unsigned start_pos = mtb_start_pos;
-  unsigned batch_n = mtb_batch_n;
-  int with_last = mtb_with_last_1tok;
-  unsigned last_tok = mtb_last_tok;
-  unsigned nw = ap_workers + 1u;
-  unsigned sense = 0u;
-
+static void mtp_kv_fill_batch_body(unsigned tid, unsigned nw, unsigned *sense,
+                                   const uint32_t *hist, unsigned start_pos,
+                                   unsigned batch_n, int with_last,
+                                   unsigned last_tok, float *h_out,
+                                   float *tmp) {
   const float *emb_norm_w = tensor_f32(mtp_pre_fc_norm_emb);
   const float *hid_norm_w = tensor_f32(mtp_pre_fc_norm_hid);
-  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
 
   for (unsigned b = tid; b < batch_n; b += nw) {
     unsigned pos_b = start_pos + b;
@@ -1160,10 +1217,10 @@ static void mtp_kv_fill_batch_worker(unsigned tid) {
                &rope_cos_batch[b][d]);
     }
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_batch_worker_direct(tid, mtp_fc, &x_batch[0][0], MTP_HIDDEN, batch_n);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   const float *in_ln = tensor_f32(mtp_input_ln);
   unsigned last = batch_n - 1u;
@@ -1187,10 +1244,10 @@ static void mtp_kv_fill_batch_worker(unsigned tid) {
     mv_multi_offsets[2] = mtp_k_proj.rows + mtp_v_proj.rows;
     mv_multi_count = 2u;
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_batch_multi_worker(tid);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   // Store normalized + RoPE'd K and V for all batch_n positions into MTP KV.
   size_t head_stride = (size_t)mtp_active_context * MTP_HEAD_DIM;
@@ -1210,42 +1267,57 @@ static void mtp_kv_fill_batch_worker(unsigned tid) {
   }
   if (!with_last)
     return;
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   // Tail 1-token path for b = last (pos = start_pos + last):
   // act_q8_k already holds Q8_K(input_ln(x_batch[last])) from above.
   matvec_worker_direct(tid, mtp_q_proj, q_full_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   mtp_full_attn_1tok_worker(tid, start_pos + last, last, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_worker_direct(tid, mtp_o_proj, tmp_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (tid == 0u) {
     add_rms_norm(x_batch[last], tmp_buf, normed_buf,
                  tensor_f32(mtp_post_attn_ln), MTP_HIDDEN, QWEN_RMS_EPS);
     prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   matvec_swiglu_worker_direct(tid, mtp_gate_proj, mtp_up_proj, ffn_gate_buf, 1);
-  smp_barrier_reset_swap_q8k(&sense);
+  smp_barrier_reset_swap_q8k(sense);
 
   matvec_worker_direct(tid, mtp_down_proj, tmp_buf, 0);
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   if (tid == 0u) {
     add_rms_norm(x_batch[last], tmp_buf, normed_buf, tensor_f32(mtp_final_norm),
                  MTP_HIDDEN, QWEN_RMS_EPS);
-    if (mtb_h_out)
-      copy_bytes_single(mtb_h_out, normed_buf, MTP_HIDDEN * sizeof(float));
+    if (h_out)
+      copy_bytes_single(h_out, normed_buf, MTP_HIDDEN * sizeof(float));
     prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
-  smp_barrier_reset(&sense);
+  smp_barrier_reset(sense);
 
   mtp_lm_head_shortlist_worker(tid);
+}
+
+static const uint32_t *mtb_hist;
+static unsigned mtb_start_pos;
+static unsigned mtb_batch_n;
+static int mtb_with_last_1tok;
+static unsigned mtb_last_tok;
+static float *mtb_h_out;
+
+static void mtp_kv_fill_batch_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned sense = 0u;
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+  mtp_kv_fill_batch_body(tid, nw, &sense, mtb_hist, mtb_start_pos, mtb_batch_n,
+                         mtb_with_last_1tok, mtb_last_tok, mtb_h_out, tmp);
 }
 
 static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
@@ -1310,6 +1382,239 @@ static void mtp_kv_fill_only(const uint32_t *hist, unsigned target_pos) {
 }
 
 // ---------------------------------------------------------------------------
+// Persistent single-epoch draft chain worker (serves both mtp_generate and
+// mtp_extend_draft): executes any KV-fill catch-up chunks, prefix propagation,
+// step d = 0, and confidence-gated autoregressive steps d = 1..k_want-1 inside
+// ONE run_parallel_tid() epoch with fused argmax reduction + parallel pre-fc.
+// ---------------------------------------------------------------------------
+static const uint32_t *mtc_hist;
+static unsigned mtc_start_pos;
+static unsigned mtc_pos;
+static unsigned mtc_cur_token;
+static unsigned mtc_prefix_k;
+static unsigned mtc_k_want;
+static uint32_t *mtc_draft_out;
+static unsigned mtc_k_done;
+static int mtc_chain_stop;
+
+static void mtp_draft_epoch_worker(unsigned tid) {
+  const uint32_t *hist = mtc_hist;
+  unsigned cur_mtp_pos = mtc_start_pos;
+  unsigned pos = mtc_pos;
+  unsigned cur_token = mtc_cur_token;
+  unsigned prefix_k = mtc_prefix_k;
+  unsigned k_want = mtc_k_want;
+  uint32_t *draft_out = mtc_draft_out;
+  unsigned nw = ap_workers + 1u;
+  unsigned sense = 0u;
+  unsigned base_kv_pos = pos - 1u;
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+
+  float cum_conf = 1.0f;
+  unsigned k_done = prefix_k;
+  unsigned d_start = prefix_k;
+
+  if (prefix_k == 0u) {
+    // Catch up earlier target-backed positions if more than AIAH_PREFILL_BATCH
+    // positions remain before pos.
+    while (pos - cur_mtp_pos > AIAH_PREFILL_BATCH) {
+      unsigned chunk = base_kv_pos - cur_mtp_pos;
+      if (chunk > AIAH_PREFILL_BATCH)
+        chunk = AIAH_PREFILL_BATCH;
+      if (chunk == 1u) {
+        mtp_step_1tok_body(tid, nw, &sense, hist[cur_mtp_pos + 1u],
+                           (const float *)0,
+                           mtp_target_h_f16 + (size_t)cur_mtp_pos * MTP_HIDDEN,
+                           cur_mtp_pos, 0, (float *)0, tmp);
+      } else {
+        mtp_kv_fill_batch_body(tid, nw, &sense, hist, cur_mtp_pos, chunk, 0, 0u,
+                               (float *)0, tmp);
+      }
+      smp_barrier_reset(&sense);
+      cur_mtp_pos += chunk;
+    }
+
+    // Step d = 0: advance committed KV through slot (pos - 1) and predict
+    // draft_out[0] + mtp_h_state.
+    unsigned rem = pos - cur_mtp_pos;
+    if (rem <= 1u) {
+      mtp_step_1tok_body(tid, nw, &sense, cur_token, (const float *)0,
+                         mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN,
+                         base_kv_pos, 1, mtp_h_state, tmp);
+    } else {
+      mtp_kv_fill_batch_body(tid, nw, &sense, hist, cur_mtp_pos, rem, 1,
+                             cur_token, mtp_h_state, tmp);
+    }
+  } else {
+    // Catch up target-backed KV strictly before base_kv_pos.
+    while (cur_mtp_pos < base_kv_pos) {
+      unsigned chunk = base_kv_pos - cur_mtp_pos;
+      if (chunk > AIAH_PREFILL_BATCH)
+        chunk = AIAH_PREFILL_BATCH;
+      if (chunk == 1u) {
+        mtp_step_1tok_body(tid, nw, &sense, hist[cur_mtp_pos + 1u],
+                           (const float *)0,
+                           mtp_target_h_f16 + (size_t)cur_mtp_pos * MTP_HIDDEN,
+                           cur_mtp_pos, 0, (float *)0, tmp);
+      } else {
+        mtp_kv_fill_batch_body(tid, nw, &sense, hist, cur_mtp_pos, chunk, 0, 0u,
+                               (float *)0, tmp);
+      }
+      smp_barrier_reset(&sense);
+      cur_mtp_pos += chunk;
+    }
+
+    // Step d = 0: advance exact target-backed KV slot (pos - 1) and produce
+    // post-final_norm hidden state mtp_h_state without running the shortlist.
+    mtp_step_1tok_body(tid, nw, &sense, cur_token, (const float *)0,
+                       mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN,
+                       base_kv_pos, 0, mtp_h_state, tmp);
+    if (tid == 0u)
+      mv_lm_runner_up_count[0] = 0u;
+    smp_barrier_reset(&sense);
+
+    // Steps d = 1 .. prefix_k - 1: self-chain across prefix tokens without the
+    // shortlist LM head; temporary KV slots [pos .. base_kv_pos + prefix_k - 1]
+    // do not advance mtp_pos.
+    for (unsigned d = 1u; d < prefix_k; d++) {
+      mtp_step_1tok_body(tid, nw, &sense, draft_out[d - 1u], mtp_h_state,
+                         (const uint16_t *)0, base_kv_pos + d, 0, mtp_h_state,
+                         tmp);
+      if (tid == 0u)
+        mv_lm_runner_up_count[d] = 0u;
+      smp_barrier_reset(&sense);
+    }
+
+    if (tid == 0u) {
+      for (unsigned i = 0u; i < prefix_k; i++)
+        cum_conf *= 0.94f;
+    }
+
+    // First shortlist-bearing tail step d = prefix_k.
+    mtp_step_1tok_body(tid, nw, &sense, draft_out[prefix_k - 1u], mtp_h_state,
+                       (const uint16_t *)0, base_kv_pos + prefix_k, 1,
+                       mtp_h_state, tmp);
+  }
+
+  // Confidence-gated dynamic draft length K in [1, k_want] (up to 15).
+  // Verified U-curve optimum on real CI workloads:
+  //   - Tightening to 0.85/0.28 regressed +5.2% (+13 verifies on avx2-f16c).
+  //   - Relaxing to 0.35/0.14 regressed +4.5% (+121 drafts for only +2 accepted,
+  //     1.65% marginal acceptance due to self-chain drift).
+  // Keep margin >= 0.65f, cum_conf >= 0.24f with a 0.94f per-step factor.
+  //
+  // Fused reduction + speculative pre-fc: at Barrier A, mtp_h_state is already
+  // visible from before the shortlist barrier, so tid 1..3 prepare hid_norm,
+  // RoPE, and mv_multi for step d+1 in parallel while tid 0 reduces argmax,
+  // evaluates the stopping gate, and prepares emb_norm for step d+1.
+  for (unsigned d = d_start; d < k_want; d++) {
+    smp_barrier_reset(&sense);
+
+    if (d + 1u == k_want) {
+      if (tid == 0u) {
+        float margin_d = 10.0f;
+        draft_out[d] = mtp_lm_reduce_argmax(&margin_d, mv_lm_runner_up[d],
+                                            &mv_lm_runner_up_count[d]);
+        k_done = d + 1u;
+      }
+      break;
+    }
+
+    unsigned next_pos = base_kv_pos + d + 1u;
+    if (tid == 0u) {
+      float margin_d = 10.0f;
+      unsigned tok = mtp_lm_reduce_argmax(&margin_d, mv_lm_runner_up[d],
+                                          &mv_lm_runner_up_count[d]);
+      draft_out[d] = tok;
+      k_done = d + 1u;
+      int stop = 0;
+      if (model_end_of_generation(tok)) {
+        stop = 1;
+      } else if (d == 0u) {
+        cum_conf = sigmoid_f(margin_d);
+        if (!(margin_d >= 0.65f && cum_conf >= 0.24f))
+          stop = 1;
+      } else if (d == d_start) {
+        cum_conf *= sigmoid_f(margin_d);
+        if (margin_d < 0.65f || cum_conf < 0.24f)
+          stop = 1;
+      } else {
+        cum_conf *= 0.94f * sigmoid_f(margin_d);
+        if (margin_d < 0.65f || cum_conf < 0.24f)
+          stop = 1;
+      }
+      __atomic_store_n(&mtc_chain_stop, stop, __ATOMIC_RELAXED);
+      if (!stop) {
+        mtp_prep_emb_half(tok, tmp);
+        if (nw == 1u) {
+          mtp_prep_hid_half(mtp_h_state, (const uint16_t *)0, tmp);
+          mtp_prep_rope_slot0(next_pos);
+          mtp_setup_mv_multi_1tok(1);
+        }
+      }
+    } else if (tid == 1u) {
+      mtp_prep_hid_half(mtp_h_state, (const uint16_t *)0, tmp);
+      if (nw == 2u) {
+        mtp_prep_rope_slot0(next_pos);
+        mtp_setup_mv_multi_1tok(1);
+      }
+    } else if (tid == 2u) {
+      mtp_prep_rope_slot0(next_pos);
+      if (nw == 3u)
+        mtp_setup_mv_multi_1tok(1);
+    } else if (tid == 3u) {
+      mtp_setup_mv_multi_1tok(1);
+    }
+
+    smp_barrier_reset(&sense);
+    if (__atomic_load_n(&mtc_chain_stop, __ATOMIC_RELAXED))
+      break;
+
+    mtp_step_1tok_after_prefc(tid, nw, &sense, next_pos, 1, mtp_h_state);
+  }
+
+  if (tid == 0u)
+    mtc_k_done = k_done;
+}
+
+static unsigned mtp_run_draft_epoch(const uint32_t *hist, unsigned pos,
+                                    unsigned cur_token, unsigned prefix_k,
+                                    unsigned k_want, int ignore_eos,
+                                    uint32_t *draft_out) {
+  const uint8_t *saved_wb = weights_base;
+  int saved_u8 = quant_batch_u8_act;
+  mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
+  weights_base = mtp_weights_base;
+  quant_batch_u8_act =
+      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) &&
+       mtp_fc.type == GGML_TYPE_Q6_K && mtp_k_proj.type == GGML_TYPE_Q6_K &&
+       mtp_v_proj.type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
+  mtc_hist = hist;
+  mtc_start_pos = mtp_pos;
+  mtc_pos = pos;
+  mtc_cur_token = cur_token;
+  mtc_prefix_k = prefix_k;
+  mtc_k_want = k_want;
+  mtc_draft_out = draft_out;
+  mtc_k_done = prefix_k;
+  mtc_chain_stop = 0;
+  mtp_lm_ignore_eos = ignore_eos;
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(mtp_draft_epoch_worker);
+  quant_batch_u8_act = saved_u8;
+  weights_base = saved_wb;
+  mtp_pos = pos;
+  mtp_last_base_pos = pos;
+  unsigned k_done = mtc_k_done;
+  for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
+    mv_lm_runner_up_count[d] = 0u;
+  return k_done;
+}
+
+// ---------------------------------------------------------------------------
 // Public MTP draft generation + 0.000 ms rollback + RAM prefix cache slots
 // ---------------------------------------------------------------------------
 // Invariant on entry:
@@ -1342,63 +1647,9 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
   }
   if (mtp_pos < mtp_kv_start)
     mtp_pos = mtp_kv_start;
-  // Catch up earlier target-backed positions if more than AIAH_PREFILL_BATCH
-  // positions remain before pos.
-  while (pos - mtp_pos > AIAH_PREFILL_BATCH) {
-    unsigned chunk = (pos - 1u) - mtp_pos;
-    if (chunk > AIAH_PREFILL_BATCH)
-      chunk = AIAH_PREFILL_BATCH;
-    (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
-                            (float *)0, (unsigned *)0, (uint8_t *)0);
-    mtp_pos += chunk;
-  }
 
-  float margin = 10.0f;
-  unsigned rem = pos - mtp_pos;
-  if (rem == 0u) {
-    // Should never occur under normal decode progression, but safely recompute
-    // slot (pos - 1) from target hidden state.
-    draft_out[0] = mtp_forward_1tok(
-        cur_token, (const float *)0,
-        mtp_target_h_f16 + (size_t)(pos - 1u) * MTP_HIDDEN, pos - 1u, 1,
-        ignore_eos, &margin, mtp_h_state, mv_lm_runner_up[0],
-        &mv_lm_runner_up_count[0]);
-  } else {
-    draft_out[0] = mtp_kv_fill_batch(hist, mtp_pos, rem, 1, cur_token,
-                                     ignore_eos, &margin, mtp_h_state,
-                                     mv_lm_runner_up[0],
-                                     &mv_lm_runner_up_count[0]);
-  }
-  mtp_pos = pos;
-  mtp_last_base_pos = pos;
-
-  // Confidence-gated dynamic draft length K in [1, k_want] (up to 15).
-  // Verified U-curve optimum on real CI workloads:
-  //   - Tightening to 0.85/0.28 regressed +5.2% (+13 verifies on avx2-f16c).
-  //   - Relaxing to 0.35/0.14 regressed +4.5% (+121 drafts for only +2 accepted,
-  //     1.65% marginal acceptance due to self-chain drift).
-  // Keep margin >= 0.65f, cum_conf >= 0.24f with a 0.94f per-step factor.
-  float cum_conf = sigmoid_f(margin);
-  unsigned k_done = 1u;
-  if (!model_end_of_generation(draft_out[0]) && margin >= 0.65f &&
-      cum_conf >= 0.24f) {
-    for (unsigned d = 1u; d < k_want; d++) {
-      float margin_d = 10.0f;
-      draft_out[d] = mtp_forward_1tok(
-          draft_out[d - 1u], mtp_h_state, (const uint16_t *)0, (pos - 1u) + d,
-          1, ignore_eos, &margin_d, mtp_h_state, mv_lm_runner_up[d],
-          &mv_lm_runner_up_count[d]);
-      k_done = d + 1u;
-      if (model_end_of_generation(draft_out[d]))
-        break;
-      cum_conf *= 0.94f * sigmoid_f(margin_d);
-      if (margin_d < 0.65f || cum_conf < 0.24f)
-        break;
-    }
-  }
-  for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
-    mv_lm_runner_up_count[d] = 0u;
-  return k_done;
+  return mtp_run_draft_epoch(hist, pos, cur_token, 0u, k_want, ignore_eos,
+                             (uint32_t *)draft_out);
 }
 
 // Hybrid short grammar / N-gram prefix -> MTP tail extension.
@@ -1430,54 +1681,8 @@ static unsigned mtp_extend_draft(const uint32_t *hist, unsigned pos,
   if (mtp_pos < mtp_kv_start)
     mtp_pos = mtp_kv_start;
 
-  unsigned base_kv_pos = pos - 1u;
-  if (mtp_pos < base_kv_pos)
-    mtp_kv_fill_only(hist, base_kv_pos);
-
-  // Step d = 0: advance exact target-backed KV slot (pos - 1) and produce
-  // post-final_norm hidden state mtp_h_state without running the shortlist.
-  (void)mtp_forward_1tok(
-      cur_token, (const float *)0,
-      mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN, base_kv_pos, 0,
-      ignore_eos, (float *)0, mtp_h_state, (unsigned *)0, (uint8_t *)0);
-  mtp_pos = pos;
-  mtp_last_base_pos = pos;
-  mv_lm_runner_up_count[0] = 0u;
-
-  // Steps d = 1 .. prefix_k - 1: self-chain across prefix tokens without the
-  // shortlist LM head; temporary KV slots [pos .. base_kv_pos + prefix_k - 1]
-  // do not advance mtp_pos.
-  for (unsigned d = 1u; d < prefix_k; d++) {
-    (void)mtp_forward_1tok(draft_buf[d - 1u], mtp_h_state, (const uint16_t *)0,
-                           base_kv_pos + d, 0, ignore_eos, (float *)0,
-                           mtp_h_state, (unsigned *)0, (uint8_t *)0);
-    mv_lm_runner_up_count[d] = 0u;
-  }
-
-  float cum_conf = 1.0f;
-  for (unsigned i = 0u; i < prefix_k; i++)
-    cum_conf *= 0.94f;
-
-  unsigned k_done = prefix_k;
-  for (unsigned d = prefix_k; d < max_k; d++) {
-    float margin_d = 10.0f;
-    draft_buf[d] = mtp_forward_1tok(
-        draft_buf[d - 1u], mtp_h_state, (const uint16_t *)0, base_kv_pos + d, 1,
-        ignore_eos, &margin_d, mtp_h_state, mv_lm_runner_up[d],
-        &mv_lm_runner_up_count[d]);
-    k_done = d + 1u;
-    if (model_end_of_generation(draft_buf[d]))
-      break;
-    if (d == prefix_k)
-      cum_conf *= sigmoid_f(margin_d);
-    else
-      cum_conf *= 0.94f * sigmoid_f(margin_d);
-    if (margin_d < 0.65f || cum_conf < 0.24f)
-      break;
-  }
-  for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
-    mv_lm_runner_up_count[d] = 0u;
-  return k_done;
+  return mtp_run_draft_epoch(hist, pos, cur_token, prefix_k, max_k, ignore_eos,
+                             draft_buf);
 }
 
 static inline void mtp_sync_after_verify(unsigned accepted_k) {
