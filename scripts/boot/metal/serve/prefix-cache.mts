@@ -48,9 +48,16 @@ import type {
 } from './state.mts'
 
 const STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+const SHUFFLE_BLOCK_BYTES = 65_536
 const FIRST_PERSIST_MIN_TOKENS = 64
 
-export type ByteRange = readonly [offset: number, length: number]
+export type ShuffleStride = 0 | 2 | 4
+export type PrefixCacheEncoding = 'shuffle-v1'
+export type ByteRange = readonly [
+  offset: number,
+  length: number,
+  shuffle?: ShuffleStride,
+]
 
 export type StatModelIdentity = readonly [
   dev: bigint,
@@ -115,6 +122,7 @@ export interface PersistedRamSlotRecord {
   checkpoint: number
   tokens: number[]
   order: number
+  encoding?: PrefixCacheEncoding
   mtpFile?: string
   mtpBytes?: number
   mtpTokens?: number
@@ -123,12 +131,14 @@ export interface PersistedRamSlotRecord {
 export interface DeferredPrefixBin {
   readonly binPath: string
   readonly checkpoint: number
+  readonly encoding?: PrefixCacheEncoding
 }
 
 export interface DeferredRamSlotBin {
   readonly slotId: number
   readonly binPath: string
   readonly checkpoint: number
+  readonly encoding?: PrefixCacheEncoding
 }
 
 export interface DeferredMtpBin {
@@ -148,6 +158,7 @@ export interface PersistentPrefixMeta {
   model_size: number
   checkpoint: number
   tokens: number[]
+  encoding?: PrefixCacheEncoding
   mtp_file?: string
   mtp_bytes?: number
   mtp_tokens?: number
@@ -158,6 +169,7 @@ export interface PersistentRamSlotMetaEntry {
   slot: number
   checkpoint: number
   tokens: number[]
+  encoding?: PrefixCacheEncoding
   mtp_file?: string
   mtp_bytes?: number
   mtp_tokens?: number
@@ -199,6 +211,7 @@ interface ParsedSlot0Meta {
   readonly checkpoint: number
   readonly tokens: number[]
   readonly persistentLastTokens: number[] | null
+  readonly encoding: PrefixCacheEncoding | undefined
   readonly mtpFile: unknown
   readonly mtpBytes: unknown
   readonly mtpTokens: unknown
@@ -208,6 +221,7 @@ interface ParsedRamSlotItem {
   readonly slotId: number
   readonly checkpoint: number
   readonly tokens: number[]
+  readonly encoding: PrefixCacheEncoding | undefined
   readonly mtpFile: unknown
   readonly mtpBytes: unknown
   readonly mtpTokens: unknown
@@ -281,14 +295,107 @@ export function computePrefixCacheEnabled(
   return profileTotalCacheBytes(context, profile) <= cacheCapacity(modelSize)
 }
 
+export function shuffleBuffer64k(
+  buf: Uint8Array,
+  stride: ShuffleStride,
+): Buffer {
+  const len = buf.byteLength
+  const out = Buffer.allocUnsafe(len)
+  if (stride !== 2 && stride !== 4) {
+    out.set(buf)
+    return out
+  }
+  for (let start = 0; start < len; start += SHUFFLE_BLOCK_BYTES) {
+    const n = Math.min(SHUFFLE_BLOCK_BYTES, len - start)
+    const elems = Math.floor(n / stride)
+    if (stride === 4) {
+      const p0 = start
+      const p1 = start + elems
+      const p2 = start + 2 * elems
+      const p3 = start + 3 * elems
+      for (let i = 0; i < elems; i++) {
+        const s = start + 4 * i
+        out[p0 + i] = buf[s]!
+        out[p1 + i] = buf[s + 1]!
+        out[p2 + i] = buf[s + 2]!
+        out[p3 + i] = buf[s + 3]!
+      }
+    } else {
+      const p0 = start
+      const p1 = start + elems
+      for (let i = 0; i < elems; i++) {
+        const s = start + 2 * i
+        out[p0 + i] = buf[s]!
+        out[p1 + i] = buf[s + 1]!
+      }
+    }
+    for (let t = elems * stride; t < n; t++) {
+      out[start + t] = buf[start + t]!
+    }
+  }
+  return out
+}
+
+export function unshuffleBuffer64k(
+  buf: Uint8Array,
+  stride: ShuffleStride,
+): Buffer {
+  const len = buf.byteLength
+  const out = Buffer.allocUnsafe(len)
+  if (stride !== 2 && stride !== 4) {
+    out.set(buf)
+    return out
+  }
+  for (let start = 0; start < len; start += SHUFFLE_BLOCK_BYTES) {
+    const n = Math.min(SHUFFLE_BLOCK_BYTES, len - start)
+    const elems = Math.floor(n / stride)
+    if (stride === 4) {
+      const p0 = start
+      const p1 = start + elems
+      const p2 = start + 2 * elems
+      const p3 = start + 3 * elems
+      for (let i = 0; i < elems; i++) {
+        const d = start + 4 * i
+        out[d] = buf[p0 + i]!
+        out[d + 1] = buf[p1 + i]!
+        out[d + 2] = buf[p2 + i]!
+        out[d + 3] = buf[p3 + i]!
+      }
+    } else {
+      const p0 = start
+      const p1 = start + elems
+      for (let i = 0; i < elems; i++) {
+        const d = start + 2 * i
+        out[d] = buf[p0 + i]!
+        out[d + 1] = buf[p1 + i]!
+      }
+    }
+    for (let t = elems * stride; t < n; t++) {
+      out[start + t] = buf[start + t]!
+    }
+  }
+  return out
+}
+
+function formatSyncFileSliceLine(slice: ByteRange): string {
+  const [offset, length, shuffle] = slice
+  return shuffle === 2 || shuffle === 4
+    ? `${offset} ${length} ${shuffle}`
+    : `${offset} ${length}`
+}
+
+function stripSliceShuffle(slices: readonly ByteRange[]): ByteRange[] {
+  return slices.map(([offset, length]) => [offset, length])
+}
+
 export function formatSyncFileInCmd(
   checkpoint: number,
   filePath: string,
   slices: readonly ByteRange[],
 ): string {
   const lines: string[] = [`sync-file-in ${checkpoint} ${filePath}`]
-  for (const [offset, length] of slices) {
-    lines.push(`${offset} ${length}`)
+  for (const slice of slices) {
+    lines.push(formatSyncFileSliceLine(slice))
   }
   lines.push('end')
   return `${lines.join('\n')}\n`
@@ -299,8 +406,8 @@ export function formatSyncFileOutCmd(
   slices: readonly ByteRange[],
 ): string {
   const lines: string[] = [`sync-file-out ${filePath}`]
-  for (const [offset, length] of slices) {
-    lines.push(`${offset} ${length}`)
+  for (const slice of slices) {
+    lines.push(formatSyncFileSliceLine(slice))
   }
   lines.push('end')
   return `${lines.join('\n')}\n`
@@ -445,16 +552,20 @@ function copyBinFdToHighRamSync(
   highRamFd: number,
   slices: readonly CacheSliceSpec[],
   eofMessage: string,
+  shuffled = false,
 ): void {
   const chunkBuf = Buffer.allocUnsafe(STREAM_CHUNK_BYTES)
   for (const slice of slices) {
-    for (const [fdOffset, chunkLen] of slice.segments) {
+    for (const [fdOffset, chunkLen, shuffle] of slice.segments) {
+      const stride: ShuffleStride =
+        shuffled && (shuffle === 2 || shuffle === 4) ? shuffle : 0
       let remaining = chunkLen
       let pos = fdOffset
       while (remaining > 0) {
         const step = Math.min(remaining, STREAM_CHUNK_BYTES)
         const view = readSequentialExactSync(binFd, step, chunkBuf, eofMessage)
-        pwriteAllSync(highRamFd, view, pos)
+        const out = stride > 0 ? unshuffleBuffer64k(view, stride) : view
+        pwriteAllSync(highRamFd, out, pos)
         remaining -= step
         pos += step
       }
@@ -488,18 +599,23 @@ function streamSlicesToTempBinSync(
   prefix: string,
   highRamFd: number,
   slices: readonly CacheSliceSpec[],
+  shuffled = false,
 ): string {
   const tmpPath = makeTempPath(dir, prefix)
   let fd: number | null = openSync(tmpPath, 'wx', 0o600)
   try {
     fchmodSync(fd, 0o600)
     for (const slice of slices) {
-      for (const [fdOffset, chunkLen] of slice.segments) {
+      for (const [fdOffset, chunkLen, shuffle] of slice.segments) {
+        const stride: ShuffleStride =
+          shuffled && (shuffle === 2 || shuffle === 4) ? shuffle : 0
         let remaining = chunkLen
         let pos = fdOffset
         while (remaining > 0) {
           const step = Math.min(remaining, STREAM_CHUNK_BYTES)
-          writeAllSequentialSync(fd, preadExactSync(highRamFd, step, pos))
+          const raw = preadExactSync(highRamFd, step, pos)
+          const data = stride > 0 ? shuffleBuffer64k(raw, stride) : raw
+          writeAllSequentialSync(fd, data)
           remaining -= step
           pos += step
         }
@@ -606,6 +722,7 @@ async function streamSlicesToTempBinAsync(
   prefix: string,
   highRamFd: number,
   slices: readonly CacheSliceSpec[],
+  shuffled = false,
 ): Promise<string> {
   const tmpPath = makeTempPath(dir, prefix)
   const handle = await fsOpen(tmpPath, 'wx', 0o600)
@@ -613,12 +730,15 @@ async function streamSlicesToTempBinAsync(
   try {
     await handle.chmod(0o600)
     for (const slice of slices) {
-      for (const [fdOffset, chunkLen] of slice.segments) {
+      for (const [fdOffset, chunkLen, shuffle] of slice.segments) {
+        const stride: ShuffleStride =
+          shuffled && (shuffle === 2 || shuffle === 4) ? shuffle : 0
         let remaining = chunkLen
         let pos = fdOffset
         while (remaining > 0) {
           const step = Math.min(remaining, STREAM_CHUNK_BYTES)
-          const data = await preadChunkAsync(highRamFd, chunkBuf, step, pos)
+          const raw = await preadChunkAsync(highRamFd, chunkBuf, step, pos)
+          const data = stride > 0 ? shuffleBuffer64k(raw, stride) : raw
           await writeAllHandleAsync(handle, data)
           remaining -= step
           pos += step
@@ -784,6 +904,7 @@ export function writePersistentFilesSync(
         '.prefix-cache.bin.',
         highRamFd,
         slices,
+        payload.encoding === 'shuffle-v1',
       )
     }
     renameSync(tmpBinPath, binPath)
@@ -836,6 +957,7 @@ export async function writePersistentFilesAsync(
         '.prefix-cache.bin.',
         highRamFd,
         slices,
+        payload.encoding === 'shuffle-v1',
       )
     }
     await rename(tmpBinPath, binPath)
@@ -885,11 +1007,13 @@ export function writePersistentRamSlotFilesSync(
     const jsonPath = join(prefixCacheDir, 'prefix-cache-slots.json')
 
     if (tmpBinPath === null) {
+      const slotEntry = slotsPayload.slots.find(entry => entry.slot === slotId)
       tmpBinPath = streamSlicesToTempBinSync(
         prefixCacheDir,
         `.prefix-slot-${slotId}.bin.`,
         highRamFd,
         slices,
+        slotEntry?.encoding === 'shuffle-v1',
       )
     }
     renameSync(tmpBinPath, binPath)
@@ -948,11 +1072,13 @@ export async function writePersistentRamSlotFilesAsync(
     const jsonPath = join(prefixCacheDir, 'prefix-cache-slots.json')
 
     if (tmpBinPath === null) {
+      const slotEntry = slotsPayload.slots.find(entry => entry.slot === slotId)
       tmpBinPath = await streamSlicesToTempBinAsync(
         prefixCacheDir,
         `.prefix-slot-${slotId}.bin.`,
         highRamFd,
         slices,
+        slotEntry?.encoding === 'shuffle-v1',
       )
     }
     await rename(tmpBinPath, binPath)
@@ -990,6 +1116,10 @@ export async function writePersistentRamSlotFilesAsync(
     await safeUnlinkAsync(tmpBinPath)
     await safeUnlinkAsync(mtpTmp)
   }
+}
+
+function parsePrefixEncoding(value: unknown): PrefixCacheEncoding | undefined {
+  return value === 'shuffle-v1' ? 'shuffle-v1' : undefined
 }
 
 function parseSlot0Meta(
@@ -1031,6 +1161,7 @@ function parseSlot0Meta(
     checkpoint,
     tokens: [...tokens],
     persistentLastTokens,
+    encoding: parsePrefixEncoding(raw['encoding']),
     mtpFile: raw['mtp_file'],
     mtpBytes: raw['mtp_bytes'],
     mtpTokens: raw['mtp_tokens'],
@@ -1085,10 +1216,13 @@ function parseRamSlotItem(
   ) {
     return null
   }
+  const encoding: PrefixCacheEncoding | undefined =
+    item['encoding'] === 'shuffle-v1' ? 'shuffle-v1' : undefined
   return {
     slotId,
     checkpoint,
     tokens: [...tokens],
+    encoding,
     mtpFile: item['mtp_file'],
     mtpBytes: item['mtp_bytes'],
     mtpTokens: item['mtp_tokens'],
@@ -1104,6 +1238,9 @@ function buildSlotMetaEntries(
       slot: slotId,
       checkpoint: meta.checkpoint,
       tokens: [...meta.tokens],
+    }
+    if (meta.encoding !== undefined) {
+      entry.encoding = meta.encoding
     }
     if (
       meta.mtpFile !== undefined &&
@@ -1208,6 +1345,7 @@ export class PrefixCacheManager {
   private _warmBridge: WarmGuestSyncBridge | null
   private _persistTail: Promise<void> = Promise.resolve()
   private readonly _pendingJobs: PersistJob[] = []
+  private _slot0PersistGen = 0
 
   constructor(options: PrefixCacheManagerOptions) {
     this.machine = new PrefixCacheMachine()
@@ -1503,6 +1641,7 @@ export class PrefixCacheManager {
   cacheStorageSegments(
     storageOffset: number,
     size: number,
+    shuffle: ShuffleStride = 0,
   ): ByteRange[] | null {
     if (
       this.highRamFd === null ||
@@ -1517,7 +1656,8 @@ export class PrefixCacheManager {
     if (cacheOffset + size > this.highRamBytes) {
       return null
     }
-    return [[this.checkpointMarkerOffset + cacheOffset, size]]
+    const offset = this.checkpointMarkerOffset + cacheOffset
+    return [shuffle > 0 ? [offset, size, shuffle] : [offset, size]]
   }
 
   prefixCacheSlices(checkpoint: number): CacheSliceSpec[] | null {
@@ -1536,11 +1676,11 @@ export class PrefixCacheManager {
     const headStride = this.context * headRowBytes
     const globalCacheBytes = headStride * cache.headSliceCount
     const sliceBytes = checkpoint * headRowBytes
-    const specs: Array<readonly [number, number]> = []
+    const specs: Array<readonly [number, number, ShuffleStride]> = []
     for (let index = 0; index < cache.headSliceCount; index++) {
-      specs.push([index * headStride, sliceBytes])
+      specs.push([index * headStride, sliceBytes, 2])
     }
-    specs.push([globalCacheBytes, cache.localCheckpointBytes])
+    specs.push([globalCacheBytes, cache.localCheckpointBytes, 4])
     return this.mapStorageSpecsToSlices(specs)
   }
 
@@ -1575,11 +1715,11 @@ export class PrefixCacheManager {
     const headRowBytes = cache.headRowBytes
     const headRamStride = cache.ramCacheMaxTokens * headRowBytes
     const sliceBytes = checkpoint * headRowBytes
-    const specs: Array<readonly [number, number]> = []
+    const specs: Array<readonly [number, number, ShuffleStride]> = []
     for (let index = 0; index < cache.headSliceCount; index++) {
-      specs.push([slotBase + index * headRamStride, sliceBytes])
+      specs.push([slotBase + index * headRamStride, sliceBytes, 2])
     }
-    specs.push([slotBase + cache.ramSlotKvBytes, cache.localCheckpointBytes])
+    specs.push([slotBase + cache.ramSlotKvBytes, cache.localCheckpointBytes, 4])
     return this.mapStorageSpecsToSlices(specs)
   }
 
@@ -1604,6 +1744,7 @@ export class PrefixCacheManager {
         this.highRamFd,
         slices,
         'Truncated prefix cache binary',
+        deferred.encoding === 'shuffle-v1',
       )
     } finally {
       try {
@@ -1864,19 +2005,28 @@ export class PrefixCacheManager {
     )
     const cache = this.machine.cache
     this.updateRamSlotsOnCommit(cache)
+    const deferWarmSync = this.canDeferWarmSyncFileOut()
     if (
       !skipSlot0 &&
       this.prefixCacheDir !== null &&
       cache !== null &&
       this.persistNextCommit
     ) {
-      await this.persistSlot0AfterCommit(cache)
+      if (deferWarmSync) {
+        this.scheduleDeferredSlot0Persist(cache)
+      } else {
+        await this.persistSlot0AfterCommit(cache)
+      }
     }
     const staticEntry =
       staticRamSlot > 0 ? this.ramPrefixSlots.get(staticRamSlot) : undefined
     if (staticEntry !== undefined && this.prefixCacheDir !== null) {
       staticEntry.static = true
-      await this.savePersistentRamSlot(staticRamSlot)
+      if (deferWarmSync) {
+        this.scheduleDeferredRamSlotPersist(staticRamSlot)
+      } else {
+        await this.savePersistentRamSlot(staticRamSlot)
+      }
     }
     this.pendingFullTokens = null
   }
@@ -2066,11 +2216,15 @@ export class PrefixCacheManager {
   }
 
   private mapStorageSpecsToSlices(
-    specs: ReadonlyArray<readonly [number, number]>,
+    specs: ReadonlyArray<readonly [number, number, ShuffleStride?]>,
   ): CacheSliceSpec[] | null {
     const result: CacheSliceSpec[] = []
-    for (const [storageOffset, size] of specs) {
-      const segments = this.cacheStorageSegments(storageOffset, size)
+    for (const [storageOffset, size, shuffle] of specs) {
+      const segments = this.cacheStorageSegments(
+        storageOffset,
+        size,
+        shuffle ?? 0,
+      )
       if (segments === null) {
         return null
       }
@@ -2102,7 +2256,9 @@ export class PrefixCacheManager {
       if (slices === null) {
         return false
       }
-      if (!this.loadSlot0BinFile(binPath, meta.checkpoint, slices)) {
+      if (
+        !this.loadSlot0BinFile(binPath, meta.checkpoint, slices, meta.encoding)
+      ) {
         return false
       }
       this.maybeDeferSlot0MtpBin(cacheDir, meta)
@@ -2128,6 +2284,7 @@ export class PrefixCacheManager {
     binPath: string,
     checkpoint: number,
     slices: readonly CacheSliceSpec[],
+    encoding?: PrefixCacheEncoding,
   ): boolean {
     const expectedBytes = sumSliceSizes(slices)
     const binFd = openSync(binPath, 'r')
@@ -2137,13 +2294,17 @@ export class PrefixCacheManager {
         return false
       }
       if (this._canUseWarmGuest()) {
-        this.deferredPrefixBin = { binPath, checkpoint }
+        this.deferredPrefixBin =
+          encoding !== undefined
+            ? { binPath, checkpoint, encoding }
+            : { binPath, checkpoint }
       } else {
         copyBinFdToHighRamSync(
           binFd,
           this.highRamFd!,
           slices,
           'Truncated prefix cache binary',
+          encoding === 'shuffle-v1',
         )
         writeCheckpointMarkerSync(
           this.highRamFd!,
@@ -2230,7 +2391,13 @@ export class PrefixCacheManager {
     }
     const binPath = join(cacheDir, `prefix-slot-${item.slotId}.bin`)
     if (
-      !this.loadRamSlotBinFile(item.slotId, binPath, item.checkpoint, slices)
+      !this.loadRamSlotBinFile(
+        item.slotId,
+        binPath,
+        item.checkpoint,
+        slices,
+        item.encoding,
+      )
     ) {
       return false
     }
@@ -2247,6 +2414,7 @@ export class PrefixCacheManager {
       checkpoint: item.checkpoint,
       tokens: [...item.tokens],
       order: this.persistedRamSlotSeq,
+      ...(item.encoding !== undefined ? { encoding: item.encoding } : {}),
       ...mtpMeta,
     }
     this.persistedRamSlots.set(item.slotId, record)
@@ -2258,6 +2426,7 @@ export class PrefixCacheManager {
     binPath: string,
     checkpoint: number,
     slices: readonly CacheSliceSpec[],
+    encoding?: PrefixCacheEncoding,
   ): boolean {
     const expectedBytes = sumSliceSizes(slices)
     let binFd: number | null = null
@@ -2268,13 +2437,18 @@ export class PrefixCacheManager {
         return false
       }
       if (this._canUseWarmGuest()) {
-        this.deferredRamSlotBins.push({ slotId, binPath, checkpoint })
+        this.deferredRamSlotBins.push(
+          encoding !== undefined
+            ? { slotId, binPath, checkpoint, encoding }
+            : { slotId, binPath, checkpoint },
+        )
       } else {
         copyBinFdToHighRamSync(
           binFd,
           this.highRamFd!,
           slices,
           'Truncated RAM slot prefix cache binary',
+          encoding === 'shuffle-v1',
         )
       }
       return true
@@ -2349,9 +2523,12 @@ export class PrefixCacheManager {
     }
     const deferred = this.deferredPrefixBin
     if (deferred !== null && deferred.checkpoint === cache.checkpoint) {
+      const segs = flattenSliceSegments(slices)
+      const wireSlices =
+        deferred.encoding === 'shuffle-v1' ? segs : stripSliceShuffle(segs)
       const ok = await bridge.syncFileIn(
         deferred.binPath,
-        flattenSliceSegments(slices),
+        wireSlices,
         deferred.checkpoint,
       )
       if (!ok) {
@@ -2364,7 +2541,10 @@ export class PrefixCacheManager {
       this.deferredPrefixBin = null
       return
     }
-    const ranges: ByteRange[] = [[0, 4], ...flattenSliceSegments(slices)]
+    const ranges: ByteRange[] = [
+      [0, 4],
+      ...stripSliceShuffle(flattenSliceSegments(slices)),
+    ]
     const ok = await bridge.syncInBatch(ranges)
     if (!ok) {
       throw new AdapterError(
@@ -2387,11 +2567,10 @@ export class PrefixCacheManager {
       if (slotSlices === null) {
         continue
       }
-      const ok = await bridge.syncFileIn(
-        item.binPath,
-        flattenSliceSegments(slotSlices),
-        0,
-      )
+      const segs = flattenSliceSegments(slotSlices)
+      const wireSlices =
+        item.encoding === 'shuffle-v1' ? segs : stripSliceShuffle(segs)
+      const ok = await bridge.syncFileIn(item.binPath, wireSlices, 0)
       if (!ok) {
         throw new AdapterError(
           `Failed to sync RAM slot ${item.slotId} prefix cache into warm guest`,
@@ -2569,6 +2748,9 @@ export class PrefixCacheManager {
       checkpoint,
       tokens: [...tokens],
     }
+    if (stagedMtp.binTmpPath !== null && stagedMtp.binTmpPath !== undefined) {
+      payload.encoding = 'shuffle-v1'
+    }
     if (stagedMtp.tmpPath !== null && stagedMtp.bytes > 0) {
       payload.mtp_file = 'mtp-cache.bin'
       payload.mtp_bytes = stagedMtp.bytes
@@ -2692,6 +2874,9 @@ export class PrefixCacheManager {
       tokens: [...tokens],
       order: this.persistedRamSlotSeq,
     }
+    if (stagedMtp.binTmpPath !== null && stagedMtp.binTmpPath !== undefined) {
+      slotRecord.encoding = 'shuffle-v1'
+    }
     if (stagedMtp.tmpPath !== null && stagedMtp.bytes > 0) {
       slotRecord.mtpFile = `mtp-slot-${slotId}.bin`
       slotRecord.mtpBytes = stagedMtp.bytes
@@ -2788,20 +2973,16 @@ export class PrefixCacheManager {
     this.pendingSaveRamSlot2 = 0
   }
 
-  private async persistSlot0AfterCommit(
-    cache: PrefixCacheEntry,
-  ): Promise<void> {
-    const lastTokens = this.pendingFullTokens
-    this.lastFullTokens = lastTokens !== null ? [...lastTokens] : null
-    const saved = await this.savePersistentPrefixCache(lastTokens)
-    if (!saved) {
-      return
-    }
-    this.allowPersistentPromotion = false
-    this.persistentCheckpoint = cache.checkpoint
-    this.persistentSlot0Tokens = [...cache.tokens]
-    this.persistentLastTokens = lastTokens !== null ? [...lastTokens] : null
-    this.persistNextCommit = false
+  private canDeferWarmSyncFileOut(): boolean {
+    return (
+      this.asyncPersist &&
+      this._warmBridge !== null &&
+      this._warmBridge.isWarmAlive() &&
+      typeof this._warmBridge.syncFileOut === 'function'
+    )
+  }
+
+  private pruneRedundantPersistedRamSlots(): void {
     const redundantSlots: number[] = []
     for (const [slotId, slotMeta] of this.persistedRamSlots) {
       if (this.isPrefixOfPersistedSlot0(slotMeta.tokens)) {
@@ -2814,5 +2995,139 @@ export class PrefixCacheManager {
       }
       this.prunePersistentRamSlotFiles(new Set(this.persistedRamSlots.keys()))
     }
+  }
+
+  private scheduleDeferredSlot0Persist(cache: PrefixCacheEntry): void {
+    const validated = this.validateSlot0ForSave()
+    if (validated === null) {
+      return
+    }
+    const { cacheDir, highRamFd, modelSize, checkpoint, slices } = validated
+    const tokens = [...validated.tokens]
+    const lastTokens =
+      this.pendingFullTokens !== null ? [...this.pendingFullTokens] : null
+    this.lastFullTokens = lastTokens !== null ? [...lastTokens] : null
+
+    const prevCheckpoint = this.persistentCheckpoint
+    const prevSlot0Tokens = this.persistentSlot0Tokens
+    const prevLastTokens = this.persistentLastTokens
+    const prevAllowPromotion = this.allowPersistentPromotion
+    const gen = ++this._slot0PersistGen
+
+    this.allowPersistentPromotion = false
+    this.persistentCheckpoint = cache.checkpoint
+    this.persistentSlot0Tokens = [...cache.tokens]
+    this.persistentLastTokens = lastTokens !== null ? [...lastTokens] : null
+    this.persistNextCommit = false
+
+    const rollbackIfCurrent = (): void => {
+      if (this._slot0PersistGen === gen) {
+        this.persistentCheckpoint = prevCheckpoint
+        this.persistentSlot0Tokens = prevSlot0Tokens
+        this.persistentLastTokens = prevLastTokens
+        this.allowPersistentPromotion = prevAllowPromotion
+        this.persistNextCommit = true
+      }
+    }
+
+    this.enqueuePersist('slot0', async () => {
+      const syncResult = await this.syncSlot0OutFromWarmGuest(
+        cacheDir,
+        checkpoint,
+        slices,
+      )
+      if (syncResult === null) {
+        rollbackIfCurrent()
+        return false
+      }
+      const stagedBinTmp = syncResult.binTmpPath ?? null
+      const payload = this.buildSlot0PersistPayload(
+        modelSize,
+        checkpoint,
+        tokens,
+        lastTokens,
+        syncResult,
+      )
+      const ok = await writePersistentFilesAsync(
+        cacheDir,
+        highRamFd,
+        slices,
+        payload,
+        syncResult.tmpPath,
+        stagedBinTmp,
+      )
+      if (!ok) {
+        rollbackIfCurrent()
+        return false
+      }
+      this.pruneRedundantPersistedRamSlots()
+      return true
+    })
+  }
+
+  private scheduleDeferredRamSlotPersist(slotId: number): void {
+    const validated = this.validateRamSlotForSave(slotId)
+    if (validated === null) {
+      return
+    }
+    const { cacheDir, highRamFd, modelSize, checkpoint, slices } = validated
+    const tokens = [...validated.tokens]
+    this.enqueuePersist(
+      'ram_slot',
+      async () => {
+        if (
+          this.isPrefixOfPersistedSlot0(tokens) ||
+          this.hasPersistedRamSlotMatch(checkpoint, tokens)
+        ) {
+          return false
+        }
+        const syncResult = await this.syncRamSlotOutFromWarmGuest(
+          cacheDir,
+          slotId,
+          checkpoint,
+          slices,
+        )
+        if (syncResult === null) {
+          return false
+        }
+        const stagedBinTmp = syncResult.binTmpPath ?? null
+        const { slotsPayload, evictedSlots } = this.recordPersistedRamSlot(
+          slotId,
+          modelSize,
+          checkpoint,
+          tokens,
+          syncResult,
+        )
+        return writePersistentRamSlotFilesAsync(
+          cacheDir,
+          highRamFd,
+          slotId,
+          slices,
+          slotsPayload,
+          evictedSlots,
+          syncResult.tmpPath,
+          stagedBinTmp,
+        )
+      },
+      slotId,
+    )
+  }
+
+  private async persistSlot0AfterCommit(
+    cache: PrefixCacheEntry,
+  ): Promise<void> {
+    const lastTokens = this.pendingFullTokens
+    this.lastFullTokens = lastTokens !== null ? [...lastTokens] : null
+    const saved = await this.savePersistentPrefixCache(lastTokens)
+    if (!saved) {
+      return
+    }
+    this._slot0PersistGen += 1
+    this.allowPersistentPromotion = false
+    this.persistentCheckpoint = cache.checkpoint
+    this.persistentSlot0Tokens = [...cache.tokens]
+    this.persistentLastTokens = lastTokens !== null ? [...lastTokens] : null
+    this.persistNextCommit = false
+    this.pruneRedundantPersistedRamSlots()
   }
 }

@@ -656,6 +656,37 @@ export async function stageGuest(
   }
 }
 
+function shouldWriteTail(): boolean {
+  return (
+    process.env['AIAH_METAL_VMM'] === 'qemu' ||
+    process.env['AIAH_METAL_SKIP_TAIL'] !== 'true'
+  )
+}
+
+async function readModelTailAndHash(
+  file: Awaited<ReturnType<typeof open>>,
+  verifyFile: boolean,
+  needTail: boolean,
+): Promise<{ readonly digest: string | undefined; readonly tail: Buffer[] }> {
+  const hash = verifyFile ? createHash('sha256') : undefined
+  const tail: Buffer[] = []
+  if (hash !== undefined || needTail) {
+    let offset = hash ? 0 : mappedBytes
+    for await (const chunk of file.createReadStream({
+      autoClose: false,
+      start: offset,
+      highWaterMark: 1024 ** 2,
+    })) {
+      hash?.update(chunk)
+      if (needTail && offset + chunk.length > mappedBytes) {
+        tail.push(chunk.subarray(Math.max(0, mappedBytes - offset)))
+      }
+      offset += chunk.length
+    }
+  }
+  return { digest: hash?.digest('hex'), tail }
+}
+
 async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
   const file = await open(modelPath, 'r')
   try {
@@ -663,28 +694,20 @@ async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
     if (before.size !== BigInt(modelBytes)) {
       throw new Error('Pinned model size differs')
     }
-    const hash = verifyFile ? createHash('sha256') : undefined
+    const needTail = shouldWriteTail()
     // Fresh downloads already verified every pinned range before returning.
-    let offset = hash ? 0 : mappedBytes
-    const tail: Buffer[] = []
-    for await (const chunk of file.createReadStream({
-      autoClose: false,
-      start: offset,
-      highWaterMark: 1024 ** 2,
-    })) {
-      hash?.update(chunk)
-      if (offset + chunk.length > mappedBytes) {
-        tail.push(chunk.subarray(Math.max(0, mappedBytes - offset)))
-      }
-      offset += chunk.length
-    }
+    const { digest, tail } = await readModelTailAndHash(
+      file,
+      verifyFile,
+      needTail,
+    )
     if (
-      (hash && hash.digest('hex') !== pin[3]) ||
+      (digest !== undefined && digest !== pin[3]) ||
       identity(await file.stat({ bigint: true })) !== identity(before)
     ) {
       throw new Error('Pinned model verification failed')
     }
-    if (tail.length) {
+    if (needTail && tail.length) {
       await writeFile(join(dir, 'tail.bin'), Buffer.concat(tail), {
         mode: 0o600,
       })

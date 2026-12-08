@@ -220,7 +220,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   prefix_sig_file="$RUNNER_TEMP/aiah-prefix-sig"
   prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" "$AIAH_ROOT/scripts/boot/metal/serve/constants.mts" | head -n 1)
   abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-  prefix_restore_key="metal-prefix-v4-${abi_sha}-${digest}-${context}-"
+  prefix_restore_key="metal-prefix-v5-${abi_sha}-${digest}-${context}-"
   prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
@@ -364,7 +364,7 @@ if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIA
   early_watch_pid=$!
   # Fetch starts model download immediately while provisioning awaits binary cache restore.
   fetch_rc=0
-  AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" || fetch_rc=$?
+  AIAH_METAL_SKIP_TAIL=true AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" || fetch_rc=$?
   : > "$fetch_done_file"
   wait "$early_watch_pid" || true
   if (( fetch_rc != 0 )); then exit "$fetch_rc"; fi
@@ -406,7 +406,7 @@ if [[ -n $metal_dir ]]; then
   kvm_hit=$(cat "$kvm_hit_file" 2>/dev/null || echo false)
   rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$fetch_done_file"
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
-    AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+    AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi
   if [[ "${bin_hit:-false}" != "true" ]]; then
     {

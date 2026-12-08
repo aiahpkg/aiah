@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <immintrin.h>
 #include <inttypes.h>
 #include <linux/kvm.h>
 #include <pthread.h>
@@ -17,12 +18,17 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "elf32-loader.h"
 
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
+#define SAMPLER_SYNC_BASE (57ULL * 1024ULL * 1024ULL)
+#define SAMPLER_DIRECT_IPC_OFF 24ULL
 #define LOW_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
 #define LOW_ANON_BYTES (56ULL * 1024ULL * 1024ULL)
 #define LOW_MEM_LIMIT (2ULL << 30)
@@ -43,6 +49,9 @@
 #define IDENTITY_MAP_ADDR 0xfffbc000ULL
 #define MAX_VCPUS 4
 #define STDOUT_BUF_CAP 256U
+#define SHUFFLE_BLOCK_BYTES 65536ULL
+#define SYNC_FILE_SPLIT_THRESHOLD (4ULL * 1024ULL * 1024ULL)
+#define SYNC_FILE_THREADS 4
 
 typedef struct {
   int id;
@@ -108,10 +117,334 @@ static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
 static int g_idle_active = 0;
 static int g_persistent = 0;
 static int g_high_ram_fd = -1;
+static uint8_t *g_low_ram = NULL;
 static uint8_t *g_cache_ptr = NULL;
 static uint64_t g_cache_ram_bytes = 0;
 static uint8_t *g_draft_cache_ptr = NULL;
 static uint64_t g_draft_cache_bytes = 0;
+
+static int g_sampler_ipc_fd = -1;
+static uint64_t g_req_start_ns = 0;
+static uint64_t g_sample_total_ns = 0;
+static int64_t g_first_sample_ns = -1;
+static uint32_t g_sample_events = 0;
+static uint32_t g_spec_events = 0;
+static uint32_t g_spec_accepted = 0;
+
+static uint64_t monotonic_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void reset_sampler_stats(uint64_t now_ns) {
+  g_req_start_ns = now_ns;
+  g_sample_total_ns = 0;
+  g_first_sample_ns = -1;
+  g_sample_events = 0;
+  g_spec_events = 0;
+  g_spec_accepted = 0;
+}
+
+static int connect_sampler_ipc(const char *path) {
+  struct sockaddr_un addr;
+  size_t path_len = strlen(path);
+  if (path_len == 0 || path_len >= sizeof(addr.sun_path)) {
+    fprintf(stderr, "aiah-kvm: invalid --sampler-ipc-sock path: %s\n", path);
+    return -1;
+  }
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  memcpy(addr.sun_path, path, path_len + 1);
+
+  int last_err = 0;
+  for (int attempt = 0; attempt < 50; attempt++) {
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+      perror("socket --sampler-ipc-sock");
+      return -1;
+    }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+      return fd;
+    }
+    last_err = errno;
+    close(fd);
+    if (last_err != ENOENT && last_err != ECONNREFUSED && last_err != EAGAIN) {
+      break;
+    }
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000L};
+    (void)nanosleep(&ts, NULL);
+  }
+  fprintf(stderr,
+          "aiah-kvm: warning: cannot connect --sampler-ipc-sock %s (%s), "
+          "falling back to stdio sampler IPC\n",
+          path, strerror(last_err));
+  return -1;
+}
+
+static int sampler_ipc_roundtrip(char cmd) {
+  if (g_sampler_ipc_fd < 0)
+    return -1;
+  if (write_all(g_sampler_ipc_fd, &cmd, 1) < 0)
+    return -1;
+  char reply = 0;
+  for (;;) {
+    ssize_t n = read(g_sampler_ipc_fd, &reply, 1);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (n == 0)
+      return -1;
+    break;
+  }
+  return reply == 'K' ? 0 : -1;
+}
+
+static int pread_exact(int fd, void *buf, size_t len, off_t offset) {
+  uint8_t *dst = (uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = pread(fd, dst + off, len - off, offset + (off_t)off);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (n == 0) {
+      errno = EIO;
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  return 0;
+}
+
+static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
+  const uint8_t *src = (const uint8_t *)buf;
+  size_t off = 0;
+  while (off < len) {
+    ssize_t n = pwrite(fd, src + off, len - off, offset + (off_t)off);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (n == 0) {
+      errno = EIO;
+      return -1;
+    }
+    off += (size_t)n;
+  }
+  return 0;
+}
+
+static int host_supports_avx2(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    cached = __builtin_cpu_supports("avx2") ? 1 : 0;
+  }
+  return cached;
+}
+
+static void shuffle4_block_scalar(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 4u;
+  uint8_t *p0 = dst;
+  uint8_t *p1 = dst + m;
+  uint8_t *p2 = dst + 2u * m;
+  uint8_t *p3 = dst + 3u * m;
+  for (size_t i = 0; i < m; i++) {
+    p0[i] = src[4u * i + 0u];
+    p1[i] = src[4u * i + 1u];
+    p2[i] = src[4u * i + 2u];
+    p3[i] = src[4u * i + 3u];
+  }
+}
+
+static void unshuffle4_block_scalar(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 4u;
+  const uint8_t *p0 = src;
+  const uint8_t *p1 = src + m;
+  const uint8_t *p2 = src + 2u * m;
+  const uint8_t *p3 = src + 3u * m;
+  for (size_t i = 0; i < m; i++) {
+    dst[4u * i + 0u] = p0[i];
+    dst[4u * i + 1u] = p1[i];
+    dst[4u * i + 2u] = p2[i];
+    dst[4u * i + 3u] = p3[i];
+  }
+}
+
+static void shuffle2_block_scalar(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 2u;
+  uint8_t *p0 = dst;
+  uint8_t *p1 = dst + m;
+  for (size_t i = 0; i < m; i++) {
+    p0[i] = src[2u * i + 0u];
+    p1[i] = src[2u * i + 1u];
+  }
+}
+
+static void unshuffle2_block_scalar(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 2u;
+  const uint8_t *p0 = src;
+  const uint8_t *p1 = src + m;
+  for (size_t i = 0; i < m; i++) {
+    dst[2u * i + 0u] = p0[i];
+    dst[2u * i + 1u] = p1[i];
+  }
+}
+
+__attribute__((target("avx2")))
+static void shuffle4_block_avx2(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 4u;
+  uint8_t *p0 = dst;
+  uint8_t *p1 = dst + m;
+  uint8_t *p2 = dst + 2u * m;
+  uint8_t *p3 = dst + 3u * m;
+  const __m256i shuf = _mm256_setr_epi8(
+      0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15,
+      0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+  const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  size_t i = 0;
+  for (; i + 32u <= m; i += 32u) {
+    const uint8_t *s = src + 4u * i;
+    __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 0u)), shuf);
+    __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 32u)), shuf);
+    __m256i a2 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 64u)), shuf);
+    __m256i a3 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 96u)), shuf);
+    __m256i b0 = _mm256_unpacklo_epi32(a0, a1);
+    __m256i b1 = _mm256_unpackhi_epi32(a0, a1);
+    __m256i b2 = _mm256_unpacklo_epi32(a2, a3);
+    __m256i b3 = _mm256_unpackhi_epi32(a2, a3);
+    __m256i c0 = _mm256_unpacklo_epi64(b0, b2);
+    __m256i c1 = _mm256_unpackhi_epi64(b0, b2);
+    __m256i c2 = _mm256_unpacklo_epi64(b1, b3);
+    __m256i c3 = _mm256_unpackhi_epi64(b1, b3);
+    _mm256_storeu_si256((__m256i *)(void *)(p0 + i), _mm256_permutevar8x32_epi32(c0, perm));
+    _mm256_storeu_si256((__m256i *)(void *)(p1 + i), _mm256_permutevar8x32_epi32(c1, perm));
+    _mm256_storeu_si256((__m256i *)(void *)(p2 + i), _mm256_permutevar8x32_epi32(c2, perm));
+    _mm256_storeu_si256((__m256i *)(void *)(p3 + i), _mm256_permutevar8x32_epi32(c3, perm));
+  }
+  for (; i < m; i++) {
+    p0[i] = src[4u * i + 0u];
+    p1[i] = src[4u * i + 1u];
+    p2[i] = src[4u * i + 2u];
+    p3[i] = src[4u * i + 3u];
+  }
+}
+
+__attribute__((target("avx2")))
+static void unshuffle4_block_avx2(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 4u;
+  const uint8_t *p0 = src;
+  const uint8_t *p1 = src + m;
+  const uint8_t *p2 = src + 2u * m;
+  const uint8_t *p3 = src + 3u * m;
+  size_t i = 0;
+  for (; i + 32u <= m; i += 32u) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p0 + i));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p1 + i));
+    __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p2 + i));
+    __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p3 + i));
+    __m256i t0 = _mm256_unpacklo_epi8(v0, v1);
+    __m256i t1 = _mm256_unpackhi_epi8(v0, v1);
+    __m256i t2 = _mm256_unpacklo_epi8(v2, v3);
+    __m256i t3 = _mm256_unpackhi_epi8(v2, v3);
+    __m256i u0 = _mm256_unpacklo_epi16(t0, t2);
+    __m256i u1 = _mm256_unpackhi_epi16(t0, t2);
+    __m256i u2 = _mm256_unpacklo_epi16(t1, t3);
+    __m256i u3 = _mm256_unpackhi_epi16(t1, t3);
+    uint8_t *d = dst + 4u * i;
+    _mm256_storeu_si256((__m256i *)(void *)(d + 0u), _mm256_permute2x128_si256(u0, u1, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(d + 32u), _mm256_permute2x128_si256(u2, u3, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(d + 64u), _mm256_permute2x128_si256(u0, u1, 0x31));
+    _mm256_storeu_si256((__m256i *)(void *)(d + 96u), _mm256_permute2x128_si256(u2, u3, 0x31));
+  }
+  for (; i < m; i++) {
+    dst[4u * i + 0u] = p0[i];
+    dst[4u * i + 1u] = p1[i];
+    dst[4u * i + 2u] = p2[i];
+    dst[4u * i + 3u] = p3[i];
+  }
+}
+
+__attribute__((target("avx2")))
+static void shuffle2_block_avx2(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 2u;
+  uint8_t *p0 = dst;
+  uint8_t *p1 = dst + m;
+  const __m256i shuf = _mm256_setr_epi8(
+      0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15,
+      0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+  size_t i = 0;
+  for (; i + 32u <= m; i += 32u) {
+    const uint8_t *s = src + 2u * i;
+    __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 0u)), shuf);
+    __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i *)(const void *)(s + 32u)), shuf);
+    __m256i b0 = _mm256_unpacklo_epi64(a0, a1);
+    __m256i b1 = _mm256_unpackhi_epi64(a0, a1);
+    _mm256_storeu_si256((__m256i *)(void *)(p0 + i), _mm256_permute4x64_epi64(b0, 0xD8));
+    _mm256_storeu_si256((__m256i *)(void *)(p1 + i), _mm256_permute4x64_epi64(b1, 0xD8));
+  }
+  for (; i < m; i++) {
+    p0[i] = src[2u * i + 0u];
+    p1[i] = src[2u * i + 1u];
+  }
+}
+
+__attribute__((target("avx2")))
+static void unshuffle2_block_avx2(const uint8_t *src, uint8_t *dst, size_t n) {
+  size_t m = n / 2u;
+  const uint8_t *p0 = src;
+  const uint8_t *p1 = src + m;
+  size_t i = 0;
+  for (; i + 32u <= m; i += 32u) {
+    __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p0 + i));
+    __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p1 + i));
+    __m256i t0 = _mm256_unpacklo_epi8(v0, v1);
+    __m256i t1 = _mm256_unpackhi_epi8(v0, v1);
+    uint8_t *d = dst + 2u * i;
+    _mm256_storeu_si256((__m256i *)(void *)(d + 0u), _mm256_permute2x128_si256(t0, t1, 0x20));
+    _mm256_storeu_si256((__m256i *)(void *)(d + 32u), _mm256_permute2x128_si256(t0, t1, 0x31));
+  }
+  for (; i < m; i++) {
+    dst[2u * i + 0u] = p0[i];
+    dst[2u * i + 1u] = p1[i];
+  }
+}
+
+static void shuffle_block(const uint8_t *src, uint8_t *dst, size_t n,
+                          unsigned shuffle, int use_avx2) {
+  if (shuffle == 4u) {
+    if (use_avx2)
+      shuffle4_block_avx2(src, dst, n);
+    else
+      shuffle4_block_scalar(src, dst, n);
+  } else if (shuffle == 2u) {
+    if (use_avx2)
+      shuffle2_block_avx2(src, dst, n);
+    else
+      shuffle2_block_scalar(src, dst, n);
+  }
+}
+
+static void unshuffle_block(const uint8_t *src, uint8_t *dst, size_t n,
+                            unsigned shuffle, int use_avx2) {
+  if (shuffle == 4u) {
+    if (use_avx2)
+      unshuffle4_block_avx2(src, dst, n);
+    else
+      unshuffle4_block_scalar(src, dst, n);
+  } else if (shuffle == 2u) {
+    if (use_avx2)
+      unshuffle2_block_avx2(src, dst, n);
+    else
+      unshuffle2_block_scalar(src, dst, n);
+  }
+}
 
 static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
   if (g_high_ram_fd < 0 || g_cache_ptr == NULL ||
@@ -155,11 +488,6 @@ static int sync_buf_stream_range(int fd, int is_out, uint8_t *base,
   return done == len ? 0 : -1;
 }
 
-static int sync_stream_range(int fd, int is_out, uint64_t offset, uint64_t len) {
-  return sync_buf_stream_range(fd, is_out, g_cache_ptr, g_cache_ram_bytes,
-                               offset, len);
-}
-
 static int is_batch_end(const char *s) {
   return strcmp(s, "end\n") == 0 || strcmp(s, "end\r\n") == 0 || strcmp(s, "end") == 0;
 }
@@ -181,8 +509,105 @@ static int handle_sync_batch(int is_out) {
   return -1;
 }
 
+typedef struct {
+  uint64_t ram_off;
+  uint64_t file_off;
+  uint64_t len;
+  unsigned shuffle;
+} SyncFileTask;
+
+typedef struct {
+  int fd;
+  int is_out;
+  int use_avx2;
+  const SyncFileTask *tasks;
+  size_t num_tasks;
+  atomic_size_t next_idx;
+  atomic_int error;
+} SyncFileWorkCtx;
+
+static int push_sync_task(SyncFileTask **tasks, size_t *count, size_t *cap,
+                          uint64_t ram_off, uint64_t file_off, uint64_t len,
+                          unsigned shuffle) {
+  if (*count == *cap) {
+    size_t next_cap = *cap == 0 ? 64u : (*cap * 2u);
+    if (next_cap < *cap || next_cap > SIZE_MAX / sizeof(SyncFileTask))
+      return -1;
+    SyncFileTask *grown =
+        (SyncFileTask *)realloc(*tasks, next_cap * sizeof(SyncFileTask));
+    if (grown == NULL)
+      return -1;
+    *tasks = grown;
+    *cap = next_cap;
+  }
+  (*tasks)[*count] = (SyncFileTask){
+      .ram_off = ram_off,
+      .file_off = file_off,
+      .len = len,
+      .shuffle = shuffle,
+  };
+  (*count)++;
+  return 0;
+}
+
+static void *sync_file_worker(void *arg) {
+  SyncFileWorkCtx *ctx = (SyncFileWorkCtx *)arg;
+  uint8_t *scratch = NULL;
+  for (;;) {
+    if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
+      break;
+    size_t idx = atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+    if (idx >= ctx->num_tasks)
+      break;
+    const SyncFileTask *t = &ctx->tasks[idx];
+    if (t->shuffle == 0u) {
+      int rc = ctx->is_out
+          ? pwrite_exact(ctx->fd, g_cache_ptr + t->ram_off, (size_t)t->len,
+                         (off_t)t->file_off)
+          : pread_exact(ctx->fd, g_cache_ptr + t->ram_off, (size_t)t->len,
+                        (off_t)t->file_off);
+      if (rc < 0) {
+        atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+        break;
+      }
+    } else {
+      if (scratch == NULL) {
+        scratch = (uint8_t *)malloc((size_t)SHUFFLE_BLOCK_BYTES);
+        if (scratch == NULL) {
+          atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+          break;
+        }
+      }
+      uint64_t pos = 0;
+      while (pos < t->len) {
+        uint64_t rem = t->len - pos;
+        size_t blk = rem > SHUFFLE_BLOCK_BYTES ? (size_t)SHUFFLE_BLOCK_BYTES
+                                               : (size_t)rem;
+        if (ctx->is_out) {
+          shuffle_block(g_cache_ptr + t->ram_off + pos, scratch, blk,
+                        t->shuffle, ctx->use_avx2);
+          if (pwrite_exact(ctx->fd, scratch, blk, (off_t)(t->file_off + pos)) < 0) {
+            atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+            break;
+          }
+        } else {
+          if (pread_exact(ctx->fd, scratch, blk, (off_t)(t->file_off + pos)) < 0) {
+            atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+            break;
+          }
+          unshuffle_block(scratch, g_cache_ptr + t->ram_off + pos, blk,
+                          t->shuffle, ctx->use_avx2);
+        }
+        pos += (uint64_t)blk;
+      }
+    }
+  }
+  free(scratch);
+  return NULL;
+}
+
 static int handle_sync_file(int is_out, char *args) {
-  if (args == NULL) return -1;
+  if (args == NULL || g_cache_ptr == NULL) return -1;
   size_t alen = strlen(args);
   while (alen > 0 && (args[alen - 1] == '\n' || args[alen - 1] == '\r')) {
     args[--alen] = '\0';
@@ -200,31 +625,126 @@ static int handle_sync_file(int is_out, char *args) {
     path = end + 1;
   }
   if (*path == '\0') return -1;
-  int fd = is_out
-      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
-      : open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return -1;
-  int ok = 0;
+
+  SyncFileTask *tasks = NULL;
+  size_t num_tasks = 0;
+  size_t cap_tasks = 0;
+  uint64_t total_bytes = 0;
+  int parse_ok = 0;
   char item[128];
   while (fgets(item, sizeof(item), stdin) != NULL) {
     if (is_batch_end(item)) {
-      ok = 1;
+      parse_ok = 1;
       break;
     }
     uint64_t off = 0, len = 0;
-    if (sscanf(item, "%" SCNu64 " %" SCNu64, &off, &len) != 2) {
+    unsigned shuffle = 0;
+    int matched = sscanf(item, "%" SCNu64 " %" SCNu64 " %u", &off, &len, &shuffle);
+    if (matched < 2 || matched > 3) {
       break;
     }
-    if (sync_stream_range(fd, is_out, off, len) < 0) {
+    if (matched == 2) {
+      shuffle = 0u;
+    }
+    if (shuffle != 0u && shuffle != 2u && shuffle != 4u) {
+      break;
+    }
+    if (shuffle != 0u && (len % (uint64_t)shuffle) != 0u) {
+      break;
+    }
+    if (off > g_cache_ram_bytes || len > g_cache_ram_bytes - off ||
+        len > UINT64_MAX - total_bytes) {
+      break;
+    }
+    uint64_t slice_file_off = total_bytes;
+    total_bytes += len;
+    if (len == 0u) {
+      continue;
+    }
+    if (len > SYNC_FILE_SPLIT_THRESHOLD) {
+      uint64_t raw_chunk = len / (uint64_t)SYNC_FILE_THREADS;
+      uint64_t chunk =
+          (raw_chunk + SHUFFLE_BLOCK_BYTES - 1ULL) & ~(SHUFFLE_BLOCK_BYTES - 1ULL);
+      if (chunk < SHUFFLE_BLOCK_BYTES) {
+        chunk = SHUFFLE_BLOCK_BYTES;
+      }
+      int push_ok = 1;
+      for (uint64_t pos = 0; pos < len; pos += chunk) {
+        uint64_t take = (len - pos) > chunk ? chunk : (len - pos);
+        if (push_sync_task(&tasks, &num_tasks, &cap_tasks, off + pos,
+                           slice_file_off + pos, take, shuffle) < 0) {
+          push_ok = 0;
+          break;
+        }
+      }
+      if (!push_ok) {
+        break;
+      }
+    } else {
+      if (push_sync_task(&tasks, &num_tasks, &cap_tasks, off, slice_file_off,
+                         len, shuffle) < 0) {
+        break;
+      }
+    }
+  }
+  if (!parse_ok || total_bytes > (uint64_t)INT64_MAX) {
+    free(tasks);
+    return -1;
+  }
+
+  int fd = is_out
+      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+      : open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    free(tasks);
+    return -1;
+  }
+
+  int ok = 1;
+  if (is_out) {
+    while (ftruncate(fd, (off_t)total_bytes) < 0) {
+      if (errno == EINTR) continue;
+      ok = 0;
       break;
     }
   }
+
+  if (ok && num_tasks > 0u) {
+    SyncFileWorkCtx wctx;
+    wctx.fd = fd;
+    wctx.is_out = is_out;
+    wctx.use_avx2 = host_supports_avx2();
+    wctx.tasks = tasks;
+    wctx.num_tasks = num_tasks;
+    atomic_init(&wctx.next_idx, 0u);
+    atomic_init(&wctx.error, 0);
+
+    int n_threads = num_tasks < (size_t)SYNC_FILE_THREADS
+        ? (int)num_tasks
+        : SYNC_FILE_THREADS;
+    pthread_t workers[SYNC_FILE_THREADS];
+    int spawned = 0;
+    for (int t = 1; t < n_threads; t++) {
+      if (pthread_create(&workers[spawned], NULL, sync_file_worker, &wctx) == 0) {
+        spawned++;
+      }
+    }
+    (void)sync_file_worker(&wctx);
+    for (int t = 0; t < spawned; t++) {
+      pthread_join(workers[t], NULL);
+    }
+    if (atomic_load_explicit(&wctx.error, memory_order_relaxed) != 0) {
+      ok = 0;
+    }
+  }
+
+  free(tasks);
   if (close(fd) != 0) {
     ok = 0;
   }
   if (!ok) return -1;
   if (!is_out && checkpoint > 0) {
-    if (checkpoint > UINT32_MAX || g_cache_ptr == NULL || g_cache_ram_bytes < sizeof(uint32_t)) {
+    if (checkpoint > UINT32_MAX || g_cache_ram_bytes < sizeof(uint32_t)) {
       return -1;
     }
     uint32_t marker = (uint32_t)checkpoint;
@@ -361,25 +881,6 @@ static void request_stop(const VcpuCtx *self, int code) {
     }
     pthread_kill(g_vcpus[i].thread, SIGUSR1);
   }
-}
-
-static int pread_exact(int fd, void *buf, size_t len, off_t offset) {
-  uint8_t *dst = (uint8_t *)buf;
-  size_t off = 0;
-  while (off < len) {
-    ssize_t n = pread(fd, dst + off, len - off, offset + (off_t)off);
-    if (n < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    if (n == 0) {
-      errno = EIO;
-      return -1;
-    }
-    off += (size_t)n;
-  }
-  return 0;
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
@@ -607,12 +1108,72 @@ static void *vcpu_loop(void *arg) {
           pthread_mutex_unlock(&g_idle_lock);
         } else if (op == 3u) {
           sched_yield();
+        } else if (op == 4u) {
+          uint64_t t0 = monotonic_ns();
+          if (sampler_ipc_roundtrip('S') < 0) {
+            fprintf(stderr,
+                    "aiah-kvm: direct sampler IPC failed on sample (op=4)\n");
+            request_stop(ctx, 1);
+            return NULL;
+          }
+          uint64_t t1 = monotonic_ns();
+          if (g_first_sample_ns < 0) {
+            g_first_sample_ns =
+                (int64_t)(t1 >= g_req_start_ns ? t1 - g_req_start_ns : 0ULL);
+          }
+          if (t1 >= t0) {
+            g_sample_total_ns += t1 - t0;
+          }
+          g_sample_events += 1u;
+        } else if (op == 5u) {
+          uint64_t t0 = monotonic_ns();
+          if (sampler_ipc_roundtrip('P') < 0) {
+            fprintf(stderr,
+                    "aiah-kvm: direct sampler IPC failed on sample-spec (op=5)\n");
+            request_stop(ctx, 1);
+            return NULL;
+          }
+          uint64_t t1 = monotonic_ns();
+          uint32_t accepted_n = 0u;
+          if (g_low_ram != NULL) {
+            accepted_n = __atomic_load_n(
+                (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE),
+                __ATOMIC_ACQUIRE);
+          }
+          if (g_first_sample_ns < 0) {
+            g_first_sample_ns =
+                (int64_t)(t1 >= g_req_start_ns ? t1 - g_req_start_ns : 0ULL);
+          }
+          if (t1 >= t0) {
+            g_sample_total_ns += t1 - t0;
+          }
+          g_sample_events += accepted_n;
+          g_spec_events += 1u;
+          g_spec_accepted += (accepted_n > 0u ? accepted_n - 1u : 0u);
+        } else if (op == 6u) {
+          uint64_t sample_us = g_sample_total_ns / 1000ULL;
+          int64_t first_sample_us =
+              g_first_sample_ns >= 0 ? g_first_sample_ns / 1000LL : -1LL;
+          char stats_line[160];
+          int stats_len = snprintf(
+              stats_line, sizeof(stats_line),
+              "sampler-stats %u %u %u %" PRIu64 " %" PRId64 "\n",
+              g_sample_events, g_spec_events, g_spec_accepted,
+              sample_us, first_sample_us);
+          pthread_mutex_lock(&g_stdout_lock);
+          flush_stdout_locked();
+          if (stats_len > 0) {
+            (void)write_all(STDOUT_FILENO, stats_line, (size_t)stats_len);
+          }
+          pthread_mutex_unlock(&g_stdout_lock);
+          reset_sampler_stats(monotonic_ns());
         } else {
           flush_stdout();
           char line[4096];
           int cont = 0;
           while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
             if (strncmp(line, "go", 2) == 0) {
+              reset_sampler_stats(monotonic_ns());
               cont = 1;
               break;
             }
@@ -714,6 +1275,7 @@ int main(int argc, char **argv) {
   const char *tokens_path = NULL;
   const char *tail_path = NULL;
   const char *sampler_file = NULL;
+  const char *sampler_ipc_sock = NULL;
   const char *high_ram_file = NULL;
   const char *cmdline = "";
   uint64_t token_base = DEFAULT_TOKEN_BASE;
@@ -797,6 +1359,8 @@ int main(int argc, char **argv) {
       }
     } else if (strcmp(arg, "--sampler-file") == 0) {
       sampler_file = val;
+    } else if (strcmp(arg, "--sampler-ipc-sock") == 0) {
+      sampler_ipc_sock = val;
     } else if (strcmp(arg, "--high-ram-file") == 0) {
       high_ram_file = val;
     } else if (strcmp(arg, "--vcpus") == 0) {
@@ -966,6 +1530,7 @@ int main(int argc, char **argv) {
   }
   if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0)
     return 1;
+  g_low_ram = low_ram;
 
   uint8_t *cache_ptr = NULL;
   if (high_ram_file != NULL) {
@@ -1006,8 +1571,14 @@ int main(int argc, char **argv) {
     return 1;
 
   struct stat model_st;
-  if (fstat(model_fd, &model_st) < 0 || model_st.st_size < 0 ||
-      (uint64_t)model_st.st_size < mapped_bytes) {
+  if (fstat(model_fd, &model_st) < 0 || model_st.st_size <= 0 ||
+      (uint64_t)model_st.st_size > UINT64_MAX - 4095ULL) {
+    fprintf(stderr, "aiah-kvm: invalid model fd\n");
+    return 1;
+  }
+  uint64_t model_aligned_bytes =
+      ((uint64_t)model_st.st_size + 4095ULL) & ~4095ULL;
+  if (model_aligned_bytes < mapped_bytes) {
     fprintf(stderr, "aiah-kvm: model fd smaller than --mapped-bytes\n");
     return 1;
   }
@@ -1018,9 +1589,6 @@ int main(int argc, char **argv) {
   }
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
-#endif
-#ifdef MADV_POPULATE_READ
-  (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_POPULATE_READ);
 #endif
   if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
     return 1;
@@ -1236,6 +1804,15 @@ int main(int argc, char **argv) {
   free(vcpu_cpuid);
   free(supported_cpuid);
 
+  signal(SIGPIPE, SIG_IGN);
+  if (sampler_ipc_sock != NULL) {
+    g_sampler_ipc_fd = connect_sampler_ipc(sampler_ipc_sock);
+  }
+  __atomic_store_n(
+      (uint32_t *)(void *)(low_ram + SAMPLER_SYNC_BASE + SAMPLER_DIRECT_IPC_OFF),
+      g_sampler_ipc_fd >= 0 ? 1u : 0u, __ATOMIC_RELEASE);
+  reset_sampler_stats(monotonic_ns());
+
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = sigusr1_handler;
@@ -1302,6 +1879,10 @@ int main(int argc, char **argv) {
   }
   if (draft_fd >= 0) {
     (void)close(draft_fd);
+  }
+  if (g_sampler_ipc_fd >= 0) {
+    (void)close(g_sampler_ipc_fd);
+    g_sampler_ipc_fd = -1;
   }
   return atomic_load_explicit(&g_exit_code, memory_order_acquire);
 }

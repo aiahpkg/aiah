@@ -51,6 +51,8 @@ import {
   formatSyncOutBatchCmd,
   getModelIdentity,
   PrefixCacheManager,
+  shuffleBuffer64k,
+  unshuffleBuffer64k,
 } from '../../../../../scripts/boot/metal/serve/prefix-cache.mts'
 import type {
   ByteRange,
@@ -65,7 +67,7 @@ function makeRange(length: number, start = 0): number[] {
   return Array.from({ length }, (_, index) => start + index)
 }
 
-function sumRanges(ranges: ReadonlyArray<readonly [number, number]>): number {
+function sumRanges(ranges: readonly ByteRange[]): number {
   let total = 0
   for (const [, length] of ranges) {
     total += length
@@ -1243,8 +1245,8 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     f2.closeFd()
   })
 
-  it('verifies PREFIX_CACHE_ABI v4, MTP layout alignment, slices, command formatters, and MTP persist/hydrate/graceful skip', async () => {
-    expect(PREFIX_CACHE_ABI).toBe('qwen35-4b-q6_k-prefix-v4')
+  it('verifies PREFIX_CACHE_ABI v5, MTP layout alignment, slices, command formatters, and MTP persist/hydrate/graceful skip', async () => {
+    expect(PREFIX_CACHE_ABI).toBe('qwen35-4b-q6_k-prefix-v5')
 
     for (const ctx of [4096, 32_768]) {
       const layout = mtpCacheLayout(ctx)
@@ -1548,6 +1550,268 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
       name.startsWith('.prefix-'),
     )
     expect(leftoverTemps).toEqual([])
+
+    await fixture.manager.close()
+    fixture.closeFd()
+  })
+
+  it('supports metal-prefix-v5 shuffle-v1 encoding, wire shuffle column, 64 KiB round-trip, and non-warm unshuffle', async () => {
+    // 1. Wire command formatters emit optional 3rd shuffle column only for stride 2 or 4.
+    expect(
+      formatSyncFileInCmd(144, '/tmp/a.bin', [
+        [4096, 128],
+        [8192, 256, 0],
+        [16_384, 512, 2],
+        [32_768, 1024, 4],
+      ]),
+    ).toBe(
+      'sync-file-in 144 /tmp/a.bin\n4096 128\n8192 256\n16384 512 2\n32768 1024 4\nend\n',
+    )
+    expect(
+      formatSyncFileOutCmd('/tmp/out.bin', [
+        [4096, 128, 2],
+        [8192, 256, 4],
+        [12_288, 64, 0],
+      ]),
+    ).toBe(
+      'sync-file-out /tmp/out.bin\n4096 128 2\n8192 256 4\n12288 64\nend\n',
+    )
+
+    // 2. Exact 64 KiB block byte-shuffle layout + bit-exact round-trips across sizes.
+    const small4 = Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    const shuffled4 = shuffleBuffer64k(small4, 4)
+    expect([...shuffled4]).toEqual([1, 5, 9, 2, 6, 10, 3, 7, 11, 4, 8, 12])
+    expect(unshuffleBuffer64k(shuffled4, 4).equals(small4)).toBe(true)
+
+    const small2 = Buffer.from([10, 20, 30, 40, 50, 60])
+    const shuffled2 = shuffleBuffer64k(small2, 2)
+    expect([...shuffled2]).toEqual([10, 30, 50, 20, 40, 60])
+    expect(unshuffleBuffer64k(shuffled2, 2).equals(small2)).toBe(true)
+
+    // Multi-block (> 64 KiB) + partial tail block + unaligned tail bytes.
+    const bigLen = 65_536 * 2 + 13_379
+    const bigBuf = Buffer.allocUnsafe(bigLen)
+    for (let i = 0; i < bigLen; i++) {
+      bigBuf[i] = (i * 73 + 19) & 0xff
+    }
+    for (const stride of [0, 2, 4] as const) {
+      const enc = shuffleBuffer64k(bigBuf, stride)
+      expect(enc.byteLength).toBe(bigLen)
+      if (stride > 0) {
+        expect(enc.equals(bigBuf)).toBe(false)
+      } else {
+        expect(enc.equals(bigBuf)).toBe(true)
+      }
+      expect(unshuffleBuffer64k(enc, stride).equals(bigBuf)).toBe(true)
+    }
+
+    // 3. End-to-end warm shuffled syncFileOut -> encoding: 'shuffle-v1' -> warm syncFileIn & non-warm JS load.
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-shuffle-work-')
+    const cacheDir = makeTempDir('aiah-shuffle-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const checkpoint = 64
+    const tokens = makeRange(80, 300)
+    const headRowBytes = 256 * 2
+    const sliceBytes = checkpoint * headRowBytes
+    const arrayStride = ctx * headRowBytes
+    const globalCacheBytes = 64 * arrayStride
+
+    const kvPattern = repeatPattern(
+      Buffer.from([0x11, 0x22, 0x33, 0x44]),
+      sliceBytes,
+    )
+    const dnPattern = repeatPattern(
+      Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0x12, 0x34, 0x56, 0x78]),
+      LOCAL_CHECKPOINT_BYTES,
+    )
+
+    const syncOutSlices: Array<readonly ByteRange[]> = []
+    let writerHighRamFd = -1
+    const baseBridge = createWarmBridge()
+    const shuffleBridge: WarmGuestSyncBridge = {
+      ...baseBridge,
+      syncFileOut(filePath, slices) {
+        syncOutSlices.push(slices)
+        const parts: Buffer[] = []
+        for (const [offset, length, shuffle] of slices) {
+          const raw = preadExactSync(writerHighRamFd, length, offset)
+          parts.push(
+            shuffle === 2 || shuffle === 4
+              ? shuffleBuffer64k(raw, shuffle)
+              : raw,
+          )
+        }
+        writeFileSync(filePath, Buffer.concat(parts))
+        return true
+      },
+    }
+
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: shuffleBridge,
+      asyncPersist: false,
+    })
+    writerHighRamFd = f1.highRamFd
+    const base1 = f1.manager.checkpointMarkerOffset! + PAGE_BYTES
+    for (let idx = 0; idx < 64; idx++) {
+      pwriteAllSync(f1.highRamFd, kvPattern, base1 + idx * arrayStride)
+    }
+    pwriteAllSync(f1.highRamFd, dnPattern, base1 + globalCacheBytes)
+
+    f1.manager.plan(tokens)
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    // Verify 64 FP16 KV slices got shuffle=2 and 1 FP32 DeltaNet slice got shuffle=4.
+    expect(syncOutSlices).toHaveLength(1)
+    expect(syncOutSlices[0]).toHaveLength(65)
+    for (let idx = 0; idx < 64; idx++) {
+      expect(syncOutSlices[0]![idx]![2]).toBe(2)
+    }
+    expect(syncOutSlices[0]![64]![2]).toBe(4)
+
+    const meta = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache.json'), 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(meta.abi).toBe('qwen35-4b-q6_k-prefix-v5')
+    expect(meta.encoding).toBe('shuffle-v1')
+
+    // Warm hydrate passes shuffle strides when encoding === 'shuffle-v1'.
+    const warmBridge = createWarmBridge()
+    const fWarm = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge,
+      loadPersistent: true,
+    })
+    await fWarm.manager.hydrateWarmGuest(warmBridge)
+    expect(warmBridge.syncFileInCalls).toHaveLength(1)
+    expect(warmBridge.syncFileInCalls[0]!.slices[0]![2]).toBe(2)
+    expect(warmBridge.syncFileInCalls[0]!.slices[64]![2]).toBe(4)
+    await fWarm.manager.close()
+    fWarm.closeFd()
+
+    // Non-warm JS fallback unshuffles shuffle-v1 bytes back identically into highRamFd.
+    const fCold = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => false,
+      loadPersistent: true,
+    })
+    const baseCold = fCold.manager.checkpointMarkerOffset! + PAGE_BYTES
+    expect(
+      preadExactSync(fCold.highRamFd, sliceBytes, baseCold).equals(kvPattern),
+    ).toBe(true)
+    expect(
+      preadExactSync(
+        fCold.highRamFd,
+        LOCAL_CHECKPOINT_BYTES,
+        baseCold + globalCacheBytes,
+      ).equals(dnPattern),
+    ).toBe(true)
+    await fCold.manager.close()
+    fCold.closeFd()
+
+    // Legacy unencoded metadata omits shuffle strides on warm syncFileIn.
+    const legacyMeta = { ...meta }
+    delete legacyMeta.encoding
+    writeFileSync(
+      join(cacheDir, 'prefix-cache.json'),
+      JSON.stringify(legacyMeta),
+      'utf8',
+    )
+    const legacyBridge = createWarmBridge()
+    const fLegacy = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: legacyBridge,
+      loadPersistent: true,
+    })
+    await fLegacy.manager.hydrateWarmGuest(legacyBridge)
+    expect(legacyBridge.syncFileInCalls).toHaveLength(1)
+    expect(legacyBridge.syncFileInCalls[0]!.slices[0]![2]).toBeUndefined()
+    expect(legacyBridge.syncFileInCalls[0]!.slices[64]![2]).toBeUndefined()
+    await fLegacy.manager.close()
+    fLegacy.closeFd()
+  })
+
+  it('defers warm sync-file-out past commitPrefixCache() when asyncPersist is true and rolls back on failure', async () => {
+    const workDir = makeTempDir('aiah-defer-commit-work-')
+    const cacheDir = makeTempDir('aiah-defer-commit-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    let releaseSync!: (ok: boolean) => void
+    let syncStarted = false
+    const baseBridge = createWarmBridge()
+    const gatedBridge: WarmGuestSyncBridge = {
+      ...baseBridge,
+      syncFileOut(filePath, slices) {
+        syncStarted = true
+        return new Promise<boolean>(resolveSync => {
+          releaseSync = ok => {
+            if (ok) {
+              writeFileSync(filePath, Buffer.alloc(sumRanges(slices), 0x3c))
+            }
+            resolveSync(ok)
+          }
+        })
+      },
+    }
+
+    const fixture = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: gatedBridge,
+      asyncPersist: true,
+    })
+
+    const tokens = makeRange(160, 200)
+    fixture.manager.plan(tokens)
+    // commitPrefixCache() returns BEFORE gated syncFileOut finishes!
+    await commitPlanned(fixture.manager)
+    expect(fixture.manager.activePersistJobs).toHaveLength(1)
+    expect(existsSync(join(cacheDir, 'prefix-cache.json'))).toBe(false)
+    // Wait one microtask tick so the enqueued job enters syncFileOut.
+    await Promise.resolve()
+    expect(syncStarted).toBe(true)
+
+    releaseSync(true)
+    await fixture.manager.joinPersist()
+    expect(fixture.manager.activePersistJobs).toHaveLength(0)
+    expect(existsSync(join(cacheDir, 'prefix-cache.json'))).toBe(true)
+    expect(existsSync(join(cacheDir, 'prefix-cache.bin'))).toBe(true)
+    expect(fixture.manager.persistentCheckpoint).toBe(144)
+
+    // Rollback when a deferred Slot 0 promotion fails.
+    const longerTokens = makeRange(256, 200)
+    fixture.manager.plan(longerTokens)
+    fixture.manager.persistNextCommit = true
+    syncStarted = false
+    await commitPlanned(fixture.manager)
+    await Promise.resolve()
+    expect(syncStarted).toBe(true)
+    releaseSync(false)
+    await fixture.manager.joinPersist()
+    expect(fixture.manager.persistentCheckpoint).toBe(144)
+    expect(fixture.manager.persistNextCommit).toBe(true)
 
     await fixture.manager.close()
     fixture.closeFd()

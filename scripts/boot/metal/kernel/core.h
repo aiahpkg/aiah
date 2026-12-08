@@ -1411,6 +1411,7 @@ static void ap_worker(unsigned tid) {
   __atomic_add_fetch(&ap_ready, 1, __ATOMIC_RELEASE);
   for (;;) {
     unsigned current;
+    unsigned idle_spins = 0u;
     for (;;) {
       ApLifecycle state = __atomic_load_n(&ap_lifecycle, __ATOMIC_ACQUIRE);
       if (state == AP_LIFECYCLE_HALTING) {
@@ -1419,12 +1420,25 @@ static void ap_worker(unsigned tid) {
       }
       if (state == AP_LIFECYCLE_IDLE) {
         __asm__ volatile("outl %0,%w1" ::"a"(1u), "d"(0xf5));
+        idle_spins = 0u;
         continue;
       }
       current = __atomic_load_n(&ap_epoch, __ATOMIC_ACQUIRE);
       if (current != seen)
         break;
-      __asm__ volatile("pause");
+      if (idle_spins < 4096u) {
+        __asm__ volatile("pause");
+        idle_spins++;
+      } else {
+        if ((idle_spins & 255u) == 0u) {
+          __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                           "Nd"((uint16_t)0xf5u)
+                           : "memory");
+        } else {
+          __asm__ volatile("pause");
+        }
+        idle_spins = 4096u + ((idle_spins + 1u) & 255u);
+      }
     }
     seen = current;
     ApTidWorkFn tfn = __atomic_load_n(&ap_tid_work_fn, __ATOMIC_ACQUIRE);

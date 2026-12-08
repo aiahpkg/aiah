@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
   closeSync,
+  existsSync,
   ftruncateSync,
   mkdtempSync,
   openSync,
@@ -16,6 +17,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -1136,6 +1138,195 @@ function defineSuite(
           readSync(fd, draftTokBuf, 0, draftTokBuf.length, tokenOffset + 260)
           assert.equal(draftTokBuf.readUInt32LE(0), closeToolId)
         } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'services direct Unix-domain socket sampler IPC and survives client reconnect',
+      async () => {
+        const directory = mkdtempSync(path.join(tmpdir(), 'aiah-ipc-'))
+        const sockPath = path.join(directory, 'ipc.sock')
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        let ipcChild: ReturnType<typeof spawn> | undefined
+        let ipcLines: ReturnType<typeof createInterface> | undefined
+        let sock1: ReturnType<typeof createConnection> | undefined
+        let sock2: ReturnType<typeof createConnection> | undefined
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          ipcChild = spawn(
+            helper!,
+            ['--model', model!, '--sampler-ipc-sock', sockPath],
+            { stdio: ['pipe', 'pipe', 'inherit'] },
+          )
+          ipcLines = createInterface({ input: ipcChild.stdout! })
+          let pendingResolve: ((line: string) => void) | undefined
+          ipcLines.on('line', line => {
+            const resolve = pendingResolve
+            pendingResolve = undefined
+            resolve?.(line)
+          })
+          const ipcRequest = (
+            value: Record<string, unknown>,
+          ): Promise<Record<string, unknown>> =>
+            new Promise((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error('sampler-ipc helper timed out')),
+                10_000,
+              )
+              pendingResolve = line => {
+                clearTimeout(timer)
+                try {
+                  const parsed: unknown = JSON.parse(line)
+                  if (
+                    typeof parsed !== 'object' ||
+                    parsed === null ||
+                    Array.isArray(parsed)
+                  ) {
+                    reject(new Error('sampler-ipc helper returned non-object'))
+                  } else if ('error' in parsed) {
+                    reject(new Error(String(parsed['error'])))
+                  } else {
+                    resolve(parsed as Record<string, unknown>)
+                  }
+                } catch (error) {
+                  reject(error)
+                }
+              }
+              ipcChild!.stdin!.write(JSON.stringify(value) + '\n')
+            })
+
+          const ready = await ipcRequest({ op: 'ready' })
+          assert.equal(ready['ready'], true)
+          assert.equal(existsSync(sockPath), true)
+
+          await ipcRequest({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Direct IPC sample test.' }],
+          })
+          await ipcRequest({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+          })
+
+          const connectSocket = (): Promise<
+            ReturnType<typeof createConnection>
+          > =>
+            new Promise((resolve, reject) => {
+              const conn = createConnection(sockPath)
+              conn.once('connect', () => {
+                conn.removeListener('error', reject)
+                resolve(conn)
+              })
+              conn.once('error', reject)
+            })
+
+          const sendByte = (
+            conn: ReturnType<typeof createConnection>,
+            byte: string,
+          ): Promise<string> =>
+            new Promise((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error(`sampler-ipc timed out on ${byte}`)),
+                10_000,
+              )
+              const onError = (error: Error) => {
+                clearTimeout(timer)
+                conn.removeListener('data', onData)
+                reject(error)
+              }
+              const onData = (chunk: Buffer) => {
+                clearTimeout(timer)
+                conn.removeListener('error', onError)
+                resolve(chunk.toString('utf8'))
+              }
+              conn.once('error', onError)
+              conn.once('data', onData)
+              conn.write(byte)
+            })
+
+          sock1 = await connectSocket()
+          assert.equal(await sendByte(sock1, 'S'), 'K')
+          const tokenBuf = Buffer.alloc(4)
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 42)
+
+          // Verify 'P' (sample-spec) over direct IPC socket.
+          const specMeta = Buffer.alloc(20)
+          specMeta.writeUInt32LE(42, 0)
+          specMeta.writeUInt32LE(0x41_52_47_4d, 4)
+          specMeta.writeUInt32LE(1, 8)
+          specMeta.writeUInt32LE(4, 12)
+          specMeta.writeUInt32LE(0, 16)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          const specSlots = Buffer.alloc(128)
+          specSlots.writeUInt32LE(42, 0)
+          specSlots.writeUInt32LE(43, 4)
+          specSlots.writeUInt32LE(44, 8)
+          specSlots.writeUInt32LE(45, 12)
+          specSlots.writeUInt32LE(42, 64)
+          specSlots.writeUInt32LE(43, 68)
+          specSlots.writeUInt32LE(99, 72)
+          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+          assert.equal(await sendByte(sock1, 'P'), 'K')
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 3)
+
+          // Disconnect and reconnect to verify warm guest respawn resilience.
+          sock1.destroy()
+          sock1 = undefined
+
+          logits[42] = -100
+          logits[43] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          // Clear stale guest_argmax_magic so full logits are sampled.
+          const clearMagic = Buffer.alloc(4)
+          writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+
+          sock2 = await connectSocket()
+          assert.equal(await sendByte(sock2, 'S'), 'K')
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 43)
+
+          sock2.destroy()
+          sock2 = undefined
+
+          // Clean EOF shutdown must unlink the Unix socket file.
+          const exitCode = await new Promise<number | null>(resolve => {
+            ipcChild!.once('exit', code => resolve(code))
+            ipcChild!.stdin!.end()
+          })
+          assert.equal(exitCode, 0)
+          assert.equal(existsSync(sockPath), false)
+        } finally {
+          sock1?.destroy()
+          sock2?.destroy()
+          ipcLines?.close()
+          if (ipcChild && ipcChild.exitCode === null) {
+            ipcChild.kill('SIGTERM')
+          }
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })
         }

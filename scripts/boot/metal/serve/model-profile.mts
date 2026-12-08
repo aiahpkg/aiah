@@ -101,7 +101,7 @@ export const QWEN35_PROFILE: ModelFamilyProfile = Object.freeze({
   context: 32_768,
   defaultContext: 4096,
   vocabSize: QWEN35_VOCAB,
-  prefixCacheAbi: 'qwen35-4b-q6_k-prefix-v4',
+  prefixCacheAbi: 'qwen35-4b-q6_k-prefix-v5',
   prefixCheckpointTokens: 16,
   defaultStopTokenIds: new Set([1, 50, 106, 248_044, 248_046]),
   defaultEndoftextTokenId: 248_044,

@@ -554,6 +554,18 @@ export interface TokenizerSpawnOptions {
   maxResponseBytes?: number
   closeTimeoutMs?: number
   stdioStderr?: 'inherit' | 'ignore' | 'pipe'
+  samplerIpcSock?: string | null | undefined
+}
+
+function buildTokenizerArgs(
+  model: string,
+  samplerIpcSock: string | null | undefined,
+): string[] {
+  const args: string[] = ['--model', model]
+  if (typeof samplerIpcSock === 'string' && samplerIpcSock.length > 0) {
+    args.push('--sampler-ipc-sock', samplerIpcSock)
+  }
+  return args
 }
 
 function spawnChildProcess(
@@ -571,10 +583,11 @@ function spawnChildProcess(
   const maxResponseBytes = options?.maxResponseBytes ?? MAX_RESPONSE_BYTES
   const closeTimeoutMs = options?.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
   const stderrMode = options?.stdioStderr ?? 'inherit'
+  const args = buildTokenizerArgs(model, options?.samplerIpcSock)
 
   let child: TokenizerChildProcess
   try {
-    child = spawnFn(executable, ['--model', model], {
+    child = spawnFn(executable, args, {
       stdio: ['pipe', 'pipe', stderrMode],
     })
   } catch (error: unknown) {

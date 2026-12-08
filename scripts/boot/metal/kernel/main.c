@@ -26,6 +26,7 @@
 #define SAMPLER_SPEC_CAP ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 12u))
 #define SAMPLER_SPEC_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 16u))
 #define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
+#define SAMPLER_DIRECT_IPC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 24u))
 #define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
 #define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 192u))
 #define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 256u))
@@ -135,18 +136,37 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
       (!has_nan && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
   *SAMPLER_SYNC = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
-  print("sample\n");
-  unsigned id;
-  for (;;) {
-    for (unsigned spin = 0; spin < 64u; spin++) {
-      id = *SAMPLER_SYNC;
+  unsigned id = 0xffffffffu;
+#ifndef AIAH_HOST_TEST
+  if (__atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)4u), "Nd"((uint16_t)0xf5u)
+                     : "memory");
+    id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    while (id == 0xffffffffu) {
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+      id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    }
+  } else
+#endif
+  {
+    print("sample\n");
+    for (;;) {
+      for (unsigned spin = 0; spin < 64u; spin++) {
+        id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+        if (id != 0xffffffffu)
+          break;
+        __asm__ volatile("pause" ::: "memory");
+      }
       if (id != 0xffffffffu)
         break;
-      __asm__ volatile("pause" ::: "memory");
+#ifndef AIAH_HOST_TEST
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+#endif
     }
-    if (id != 0xffffffffu)
-      break;
-    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
   }
   if (id >= n_vocab || (ignore_eos && model_end_of_generation(id))) {
     print(id >= n_vocab ? "guest invalid sampler token id\n"
@@ -484,18 +504,37 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   *SAMPLER_SPEC_NAN_MASK = nan_mask;
   *SAMPLER_SYNC = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
-  print("sample-spec\n");
-  unsigned k;
-  for (;;) {
-    for (unsigned spin = 0; spin < 64u; spin++) {
-      k = *SAMPLER_SYNC;
+  unsigned k = 0xffffffffu;
+#ifndef AIAH_HOST_TEST
+  if (__atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)5u), "Nd"((uint16_t)0xf5u)
+                     : "memory");
+    k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    while (k == 0xffffffffu) {
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+      k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    }
+  } else
+#endif
+  {
+    print("sample-spec\n");
+    for (;;) {
+      for (unsigned spin = 0; spin < 64u; spin++) {
+        k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+        if (k != 0xffffffffu)
+          break;
+        __asm__ volatile("pause" ::: "memory");
+      }
       if (k != 0xffffffffu)
         break;
-      __asm__ volatile("pause" ::: "memory");
+#ifndef AIAH_HOST_TEST
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+#endif
     }
-    if (k != 0xffffffffu)
-      break;
-    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
   }
   if (!k || k > batch_n) {
     print("guest invalid sampler token id\n");
@@ -1581,6 +1620,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
       }
 #endif
       if (persistent_mode) {
+#ifndef AIAH_HOST_TEST
+        if (sampler_enabled &&
+            __atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+          __asm__ volatile("outl %0, %1" :: "a"((uint32_t)6u),
+                           "Nd"((uint16_t)0xf5u)
+                           : "memory");
+        }
+#endif
         print("request-done\n");
         phase = GUEST_PHASE_WAIT_REQUEST;
       } else {

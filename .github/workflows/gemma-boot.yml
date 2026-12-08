@@ -172,7 +172,7 @@ jobs:
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
           prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" scripts/boot/metal/serve/constants.mts | head -n 1)
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-          prefix_restore_key="metal-prefix-v4-${abi_sha}-${digest}-4096-"
+          prefix_restore_key="metal-prefix-v5-${abi_sha}-${digest}-4096-"
           prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
           {
             echo "WEIGHTS_DIR=$weights"

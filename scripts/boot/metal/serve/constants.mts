@@ -86,7 +86,7 @@ export const QWEN_RAM_SLOT_KV_STRIDE = QWEN35_PROFILE.cache.ramSlotKvStride
 export const QWEN_RAM_SLOT_KV_BYTES = QWEN35_PROFILE.cache.ramSlotKvBytes
 export const QWEN_RAM_SLOT_BYTES = QWEN35_PROFILE.cache.ramSlotBytes
 export const PERSISTENT_RAM_SLOT_LIMIT = 1
-export const PREFIX_CACHE_ABI = 'qwen35-4b-q6_k-prefix-v4'
+export const PREFIX_CACHE_ABI = 'qwen35-4b-q6_k-prefix-v5'
 export const PREFIX_CHECKPOINT_TOKENS = QWEN35_PROFILE.prefixCheckpointTokens
 export const RAM_PREFIX_SLOT_IDS: readonly number[] =
   QWEN35_PROFILE.cache.ramSlotIds
@@ -310,7 +310,7 @@ export function mtpRamSlotSlices(
 export function formatDraftSlicesCmd(
   op: string,
   filePath: string,
-  slices: ReadonlyArray<readonly [number, number]>,
+  slices: ReadonlyArray<readonly [number, number, (0 | 2 | 4)?]>,
 ): string {
   const parts: string[] = [op, filePath, String(slices.length)]
   for (const [off, length] of slices) {

@@ -5,17 +5,22 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
+#include <poll.h>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1615,23 +1620,143 @@ common_json handle(const common_json &request, const llama_model *model,
   throw std::runtime_error("unsupported operation");
 }
 
+bool set_fd_cloexec_nonblock(int fd, bool nonblock) {
+  const int fd_flags = fcntl(fd, F_GETFD);
+  if (fd_flags < 0 || fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC) < 0)
+    return false;
+  if (nonblock) {
+    const int status_flags = fcntl(fd, F_GETFL);
+    if (status_flags < 0 || fcntl(fd, F_SETFL, status_flags | O_NONBLOCK) < 0)
+      return false;
+  }
+  return true;
+}
+
+bool write_ipc_byte(int fd, char value) {
+  for (;;) {
+    const ssize_t n = write(fd, &value, 1);
+    if (n == 1)
+      return true;
+    if (n == 0)
+      return false;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      struct pollfd pfd {};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      const int prc = poll(&pfd, 1, 5000);
+      if (prc > 0 && (pfd.revents & POLLOUT) != 0)
+        continue;
+      if (prc < 0 && errno == EINTR)
+        continue;
+    }
+    return false;
+  }
+}
+
+struct SamplerIpcServer {
+  std::string path;
+  int listen_fd = -1;
+  int client_fd = -1;
+  bool bound = false;
+
+  ~SamplerIpcServer() { close_all(); }
+
+  void close_client() {
+    if (client_fd >= 0) {
+      close(client_fd);
+      client_fd = -1;
+    }
+  }
+
+  void close_all() {
+    close_client();
+    if (listen_fd >= 0) {
+      close(listen_fd);
+      listen_fd = -1;
+    }
+    if (bound && !path.empty()) {
+      unlink(path.c_str());
+      bound = false;
+    }
+  }
+
+  bool open_listening(const std::string &sock_path) {
+    struct sockaddr_un addr {};
+    if (sock_path.empty() || sock_path.size() >= sizeof(addr.sun_path)) {
+      std::cerr << "invalid --sampler-ipc-sock path: " << sock_path << '\n';
+      return false;
+    }
+    path = sock_path;
+    listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+      std::cerr << "failed to create sampler IPC socket: "
+                << std::strerror(errno) << '\n';
+      return false;
+    }
+    if (!set_fd_cloexec_nonblock(listen_fd, true)) {
+      std::cerr << "failed to configure sampler IPC socket: "
+                << std::strerror(errno) << '\n';
+      close_all();
+      return false;
+    }
+    if (unlink(path.c_str()) < 0 && errno != ENOENT) {
+      std::cerr << "failed to remove stale sampler IPC socket " << path << ": "
+                << std::strerror(errno) << '\n';
+      close_all();
+      return false;
+    }
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    if (bind(listen_fd, reinterpret_cast<struct sockaddr *>(&addr),
+             sizeof(addr)) < 0) {
+      std::cerr << "failed to bind sampler IPC socket " << path << ": "
+                << std::strerror(errno) << '\n';
+      close_all();
+      return false;
+    }
+    bound = true;
+    if (chmod(path.c_str(), 0600) < 0) {
+      std::cerr << "failed to chmod sampler IPC socket " << path << ": "
+                << std::strerror(errno) << '\n';
+      close_all();
+      return false;
+    }
+    if (listen(listen_fd, 4) < 0) {
+      std::cerr << "failed to listen on sampler IPC socket " << path << ": "
+                << std::strerror(errno) << '\n';
+      close_all();
+      return false;
+    }
+    return true;
+  }
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
   std::string model_path;
+  std::string sampler_ipc_sock;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--model" && i + 1 < argc) {
       model_path = argv[++i];
+    } else if (arg == "--sampler-ipc-sock" && i + 1 < argc) {
+      sampler_ipc_sock = argv[++i];
     } else {
-      std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf\n";
+      std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
+                   "[--sampler-ipc-sock PATH]\n";
       return 2;
     }
   }
   if (model_path.empty()) {
-    std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf\n";
+    std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
+                 "[--sampler-ipc-sock PATH]\n";
     return 2;
   }
+
+  std::signal(SIGPIPE, SIG_IGN);
 
   llama_log_set(log_to_stderr, nullptr);
   llama_backend_init();
@@ -1669,6 +1794,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  SamplerIpcServer ipc_server;
+  if (!sampler_ipc_sock.empty() &&
+      !ipc_server.open_listening(sampler_ipc_sock)) {
+    templates.reset();
+    llama_model_free(model);
+    llama_backend_free();
+    return 1;
+  }
+
   std::string line;
   common_chat_parser_params parser_state;
   common_chat_prompt prompt_state;
@@ -1682,22 +1816,24 @@ int main(int argc, char **argv) {
   bool has_parser_state = false;
   std::vector<uint32_t> spec_out;
   spec_out.reserve(kMaxSpecBatch);
-  while (std::getline(std::cin, line)) {
-    if (line.size() > kMaxLineBytes) {
+
+  auto process_stdin_line = [&](const std::string &req_line) {
+    if (req_line.size() > kMaxLineBytes) {
       std::cout << common_json::object(
                        {{"error", "request exceeds maximum line size"}})
                        .dump()
                 << '\n';
-      continue;
+      std::cout.flush();
+      return;
     }
     try {
-      if (line == "S") {
+      if (req_line == "S") {
         const uint32_t token = sample_once(vocab, sampler_state);
         std::cout << token << '\n';
         std::cout.flush();
-        continue;
+        return;
       }
-      if (line == "P") {
+      if (req_line == "P") {
         sample_spec_once(vocab, sampler_state, spec_out);
         for (size_t i = 0; i < spec_out.size(); ++i) {
           if (i > 0)
@@ -1706,9 +1842,9 @@ int main(int argc, char **argv) {
         }
         std::cout << '\n';
         std::cout.flush();
-        continue;
+        return;
       }
-      const common_json request = common_json::parse(line);
+      const common_json request = common_json::parse(req_line);
       std::cout << handle(request, model, vocab, templates.get(), model_info,
                           ascii_shortlist_ids, parser_state, prompt_state,
                           grammar_state, grammar_lazy_state,
@@ -1722,7 +1858,185 @@ int main(int argc, char **argv) {
                 << '\n';
     }
     std::cout.flush();
+  };
+
+  if (ipc_server.listen_fd < 0) {
+    while (std::getline(std::cin, line)) {
+      process_stdin_line(line);
+    }
+  } else {
+    auto handle_ipc_client_read = [&]() {
+      if (ipc_server.client_fd < 0)
+        return;
+      char cmd = 0;
+      const ssize_t n = read(ipc_server.client_fd, &cmd, 1);
+      if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+          return;
+        ipc_server.close_client();
+        return;
+      }
+      if (n == 0) {
+        ipc_server.close_client();
+        return;
+      }
+      char reply = 'K';
+      try {
+        if (cmd == 'S') {
+          (void)sample_once(vocab, sampler_state);
+        } else if (cmd == 'P') {
+          sample_spec_once(vocab, sampler_state, spec_out);
+        } else {
+          reply = 'E';
+        }
+      } catch (const std::exception &error) {
+        std::cerr << "sampler-ipc error: " << error.what() << '\n';
+        reply = 'E';
+      }
+      if (!write_ipc_byte(ipc_server.client_fd, reply)) {
+        ipc_server.close_client();
+      }
+    };
+
+    auto service_ipc_client_nonblocking = [&]() {
+      while (ipc_server.client_fd >= 0) {
+        struct pollfd cpfd {};
+        cpfd.fd = ipc_server.client_fd;
+        cpfd.events = POLLIN;
+        const int rc = poll(&cpfd, 1, 0);
+        if (rc <= 0)
+          break;
+        if ((cpfd.revents & POLLIN) != 0) {
+          handle_ipc_client_read();
+        } else if ((cpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          ipc_server.close_client();
+        } else {
+          break;
+        }
+      }
+    };
+
+    const int stdin_flags = fcntl(STDIN_FILENO, F_GETFL);
+    if (stdin_flags >= 0) {
+      (void)fcntl(STDIN_FILENO, F_SETFL, stdin_flags | O_NONBLOCK);
+    }
+
+    std::string stdin_buf;
+    bool stdin_eof = false;
+    char read_chunk[8192];
+
+    for (;;) {
+      if (stdin_eof)
+        break;
+      struct pollfd pfds[3] {};
+      nfds_t nfds = 0;
+      int client_idx = -1;
+      int listen_idx = -1;
+      int stdin_idx = -1;
+
+      if (ipc_server.client_fd >= 0) {
+        client_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = ipc_server.client_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+      }
+      listen_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = ipc_server.listen_fd;
+      pfds[nfds].events = POLLIN;
+      ++nfds;
+
+      stdin_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = STDIN_FILENO;
+      pfds[nfds].events = POLLIN;
+      ++nfds;
+
+      const int rc = poll(pfds, nfds, -1);
+      if (rc < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+
+      // Priority 1: active direct sampler IPC client.
+      if (client_idx >= 0 && pfds[client_idx].revents != 0) {
+        if ((pfds[client_idx].revents & POLLIN) != 0) {
+          handle_ipc_client_read();
+        } else if ((pfds[client_idx].revents &
+                    (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          ipc_server.close_client();
+        }
+        continue;
+      }
+
+      // Priority 2: accept new direct sampler IPC client (replacing any stale
+      // client so warm guest respawns reconnect cleanly).
+      if (listen_idx >= 0 && (pfds[listen_idx].revents & POLLIN) != 0) {
+        for (;;) {
+          const int new_fd = accept(ipc_server.listen_fd, nullptr, nullptr);
+          if (new_fd < 0) {
+            if (errno == EINTR)
+              continue;
+            break;
+          }
+          if (!set_fd_cloexec_nonblock(new_fd, true)) {
+            close(new_fd);
+            continue;
+          }
+          ipc_server.close_client();
+          ipc_server.client_fd = new_fd;
+        }
+      }
+
+      // Priority 3: JSON / text control requests on stdin.
+      if (stdin_idx >= 0 && pfds[stdin_idx].revents != 0) {
+        if ((pfds[stdin_idx].revents & (POLLIN | POLLHUP)) != 0) {
+          for (;;) {
+            const ssize_t n = read(STDIN_FILENO, read_chunk, sizeof(read_chunk));
+            if (n > 0) {
+              stdin_buf.append(read_chunk, static_cast<size_t>(n));
+              continue;
+            }
+            if (n == 0) {
+              stdin_eof = true;
+              break;
+            }
+            if (errno == EINTR)
+              continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+              break;
+            stdin_eof = true;
+            break;
+          }
+          size_t start = 0;
+          for (;;) {
+            const size_t nl = stdin_buf.find('\n', start);
+            if (nl == std::string::npos)
+              break;
+            line.assign(stdin_buf, start, nl - start);
+            start = nl + 1;
+            process_stdin_line(line);
+            if (start < stdin_buf.size()) {
+              service_ipc_client_nonblocking();
+            }
+          }
+          if (start > 0) {
+            stdin_buf.erase(0, start);
+          }
+          if (stdin_eof) {
+            if (!stdin_buf.empty()) {
+              process_stdin_line(stdin_buf);
+              stdin_buf.clear();
+            }
+            break;
+          }
+        } else if ((pfds[stdin_idx].revents & (POLLERR | POLLNVAL)) != 0) {
+          break;
+        }
+      }
+    }
   }
+
+  ipc_server.close_all();
   grammar_cache.clear();
   sampler_state.reset();
   templates.reset();

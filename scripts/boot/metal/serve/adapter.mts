@@ -30,7 +30,7 @@ import {
   formatDraftSlicesCmd,
   LOW_RAM_BELOW_4G,
   MODEL_BASE_BYTES,
-  MODEL_MAPPING_ALIGNMENT,
+  PAGE_BYTES,
   PERSISTENT_REQ_BYTES,
   pwriteAllSync,
   resolveModelFamilyProfile,
@@ -94,6 +94,7 @@ const WARM_CLOSE_GRACE_MS = 1500
 const WARM_BOOT_CLOSE_WAIT_MS = 2000
 const COLD_CLOSE_GRACE_MS = 1000
 const DECIMAL_RE = /^\d+$/
+const SIGNED_DECIMAL_RE = /^-?\d+$/
 
 const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
   'Invalid model or boot input',
@@ -612,6 +613,43 @@ function parseDraftStatsLine(
   return null
 }
 
+function parseSamplerStatsLine(
+  line: string,
+): readonly [number, number, number, number, number] | null {
+  const parts = line.trim().split(/\s+/)
+  if (
+    parts.length === 6 &&
+    DECIMAL_RE.test(parts[1]!) &&
+    DECIMAL_RE.test(parts[2]!) &&
+    DECIMAL_RE.test(parts[3]!) &&
+    DECIMAL_RE.test(parts[4]!) &&
+    SIGNED_DECIMAL_RE.test(parts[5]!)
+  ) {
+    return [
+      Number.parseInt(parts[1]!, 10),
+      Number.parseInt(parts[2]!, 10),
+      Number.parseInt(parts[3]!, 10),
+      Number.parseInt(parts[4]!, 10),
+      Number.parseInt(parts[5]!, 10),
+    ]
+  }
+  return null
+}
+
+function applySamplerStatsLine(ctx: GenerateRunContext, line: string): void {
+  const stats = parseSamplerStatsLine(line)
+  if (stats === null) {
+    return
+  }
+  ctx.sampleEvents += stats[0]
+  ctx.specEvents += stats[1]
+  ctx.specAcceptedDrafts += stats[2]
+  ctx.sampleTotalMs += stats[3] / 1000
+  if (ctx.firstSampleMs === null && stats[4] >= 0) {
+    ctx.firstSampleMs = round1(stats[4] / 1000)
+  }
+}
+
 function resolveVcpus(env: NodeJS.ProcessEnv): number {
   const raw = env['AIAH_METAL_VCPUS']
   const parsed =
@@ -630,6 +668,7 @@ function buildWarmGuestArgs(params: {
   readonly draftBytes: number
   readonly hasDraft: boolean
   readonly samplerPath: string
+  readonly samplerIpcSockPath: string | null
   readonly highRamPath: string | null
   readonly persistEnabled: boolean
   readonly vcpus: number
@@ -665,6 +704,9 @@ function buildWarmGuestArgs(params: {
     '--sampler-file',
     params.samplerPath,
   )
+  if (params.samplerIpcSockPath !== null) {
+    args.push('--sampler-ipc-sock', params.samplerIpcSockPath)
+  }
   // Only file-back high RAM when disk prefix persistence is enabled;
   // otherwise let aiah-kvm map 1.98 GiB anonymous 2 MiB THP (zero ext4
   // writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
@@ -1399,6 +1441,7 @@ export class MetalAdapter {
   private _warmReader: LineReader | null = null
   private _warmSamplerFd: number | null = null
   private _warmSamplerPath: string | null = null
+  private _samplerIpcSockPath: string | null = null
   private _warmVcpus: number | null = null
   private _warmIsa: string | null = null
   private readonly _warmBootLock = new AsyncLock()
@@ -1546,6 +1589,10 @@ export class MetalAdapter {
     return this._warmIsa
   }
 
+  get samplerIpcSockPath(): string | null {
+    return this._samplerIpcSockPath
+  }
+
   get lastCachedTokens(): number {
     return this.prefixCache.lastCachedTokens
   }
@@ -1675,6 +1722,8 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
+    safeUnlinkSync(this._samplerIpcSockPath)
+    this._samplerIpcSockPath = null
     this.prefixCache.invalidate()
     this._releaseHighRam()
   }
@@ -2029,6 +2078,28 @@ export class MetalAdapter {
       this._applyTokenizerModelInfo()
       return
     }
+    const useDirectIpc =
+      this._env['AIAH_METAL_DIRECT_SAMPLER_IPC'] !== '0' &&
+      this._devKvmPath !== null
+    if (useDirectIpc) {
+      const sockPath = join(
+        samplerTempDir(),
+        `aiah-metal-tok-${process.pid}-${randomBytes(6).toString('hex')}.sock`,
+      )
+      try {
+        this._tokenizer = await TokenizerProcess.spawn(
+          this._tokenizerBin,
+          this.modelPath,
+          { spawnImpl: this._spawnImpl, samplerIpcSock: sockPath },
+        )
+        this._samplerIpcSockPath = sockPath
+        this._applyTokenizerModelInfo()
+        return
+      } catch {
+        safeUnlinkSync(sockPath)
+        this._samplerIpcSockPath = null
+      }
+    }
     this._tokenizer = await TokenizerProcess.spawn(
       this._tokenizerBin,
       this.modelPath,
@@ -2154,6 +2225,8 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
+    safeUnlinkSync(this._samplerIpcSockPath)
+    this._samplerIpcSockPath = null
     this._releaseHighRam()
   }
 
@@ -2349,12 +2422,9 @@ export class MetalAdapter {
     let draftFd: number | null = null
     try {
       const modelSize = fstatSync(modelFd).size
-      const mappedBytes =
-        Math.floor(modelSize / MODEL_MAPPING_ALIGNMENT) *
-        MODEL_MAPPING_ALIGNMENT
-      const tailRamBytes =
-        modelSize === mappedBytes ? 0 : MODEL_MAPPING_ALIGNMENT
-      const ramSize = LOW_RAM_BELOW_4G + mappedBytes + tailRamBytes
+      const mappedBytes = Math.ceil(modelSize / PAGE_BYTES) * PAGE_BYTES
+      const tailRamBytes = 0
+      const ramSize = LOW_RAM_BELOW_4G + mappedBytes
       const draftInfo = this._openDraftFd()
       draftFd = draftInfo.draftFd
       const samplerFile = createTempFileSync(
@@ -2371,6 +2441,11 @@ export class MetalAdapter {
           })
         } catch {}
       }
+      const samplerIpcSockPath =
+        this._samplerIpcSockPath !== null &&
+        existsSync(this._samplerIpcSockPath)
+          ? this._samplerIpcSockPath
+          : null
       const args = buildWarmGuestArgs({
         guestDir: this.guestDir,
         context: this.context,
@@ -2380,6 +2455,7 @@ export class MetalAdapter {
         draftBytes: draftInfo.draftBytes,
         hasDraft: draftFd !== null,
         samplerPath: samplerFile.path,
+        samplerIpcSockPath,
         highRamPath: this.prefixCache.highRamPath,
         persistEnabled: this.prefixCache.prefixCacheDir !== null,
         vcpus: resolveVcpus(this._env),
@@ -2819,10 +2895,13 @@ export class MetalAdapter {
       initialSamplerPath !== null &&
       (this._warmProc === null || !isChildExited(this._warmProc))
     const warmWaitStarted = performance.now()
-    const warmPromise = this._ensureWarmGuest().then(res => {
-      ctx.warmWaitMs = performance.now() - warmWaitStarted
-      return res
-    })
+    const warmPromise = this.prefixCache
+      .joinPersist()
+      .then(() => this._ensureWarmGuest())
+      .then(res => {
+        ctx.warmWaitMs = performance.now() - warmWaitStarted
+        return res
+      })
     if (canOverlapInit) {
       let overlapInitError: unknown = null
       let overlapInitFailed = false
@@ -2933,6 +3012,7 @@ export class MetalAdapter {
     ctx: GenerateRunContext,
     activeHints: readonly number[][],
   ): Promise<void> {
+    await this.prefixCache.joinPersist()
     await this._ensurePersistentPrefixCacheLoaded()
     if (this.prefixCache.deferredPrefixBin !== null) {
       this.prefixCache.materializeDeferredPrefixBin()
@@ -3147,6 +3227,10 @@ export class MetalAdapter {
       }
       return true
     }
+    if (line.startsWith('sampler-stats ')) {
+      applySamplerStatsLine(ctx, line)
+      return true
+    }
     if (line.startsWith('cache restored: ')) {
       ctx.cacheRestored = trimmed === `cache restored: ${ctx.reuseCheckpoint}`
       return true
@@ -3338,6 +3422,8 @@ export class MetalAdapter {
           ctx.draftAccepted += stats[1]
           ctx.draftDrafted += stats[2]
         }
+      } else if (ds.startsWith('sampler-stats ')) {
+        applySamplerStatsLine(ctx, ds)
       }
     }
   }

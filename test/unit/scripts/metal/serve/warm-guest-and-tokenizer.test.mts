@@ -675,7 +675,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       }),
     )
     mismatchAdapter.prefixCache.machine.setCache({
-      abi: 'qwen35-4b-q6_k-prefix-v4',
+      abi: 'qwen35-4b-q6_k-prefix-v5',
       context: DEFAULT_CONTEXT,
       model: mismatchAdapter.prefixCache.prefixModelIdentity,
       checkpoint: 288,
@@ -2766,9 +2766,9 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     const jobs = parseRestoreCacheJobs([
       '--job',
       '--key',
-      'metal-prefix-v4-123',
+      'metal-prefix-v5-123',
       '--restore-key',
-      'metal-prefix-v4-',
+      'metal-prefix-v5-',
       '--path',
       prefixDir,
       '--sig-file',
@@ -2808,12 +2808,12 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     const runPromise = runRestoreCacheJobs(
       jobs,
       async (paths, key) => {
-        if (key === 'metal-prefix-v4-123') {
+        if (key === 'metal-prefix-v5-123') {
           await prefixGate
           const dir = paths[0]!
           mkdirSync(dir, { recursive: true })
           writeFileSync(join(dir, 'prefix-cache.bin'), 'bytes')
-          return 'metal-prefix-v4-100'
+          return 'metal-prefix-v5-100'
         }
         if (key === 'aiah-metal-tok-v1-abc') {
           return 'aiah-metal-tok-v1-abc'
@@ -2845,8 +2845,8 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     const results = await runPromise
     expect(results).toEqual([
       {
-        key: 'metal-prefix-v4-123',
-        matchedKey: 'metal-prefix-v4-100',
+        key: 'metal-prefix-v5-123',
+        matchedKey: 'metal-prefix-v5-100',
         exactHit: false,
       },
       {
@@ -2868,5 +2868,286 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(logs.some(line => line.includes('simulated cache timeout'))).toBe(
       true,
     )
+  })
+
+  it('wires --sampler-ipc-sock across tokenizer and aiah-kvm, parses sampler-stats, omits --tail, and falls back for legacy tokenizers', async () => {
+    const fixture = createGuestFixture('direct-sampler-ipc', 5000)
+    const devKvmFake = join(fixture.guestDir, 'fake-dev-kvm')
+    writeFileSync(devKvmFake, 'ok')
+
+    const tokSpawnArgs: Array<readonly string[]> = []
+    const kvmSpawnArgs: Array<readonly string[]> = []
+    const stdoutChunks: string[] = []
+
+    const fakeSpawn: SpawnLike = (cmd, args) => {
+      if (cmd === '/fake/aiah-metal-tokenizer') {
+        tokSpawnArgs.push(args)
+        const sockIdx = args.indexOf('--sampler-ipc-sock')
+        if (sockIdx >= 0) {
+          // Simulate tokenizer binding its Unix socket before reporting ready.
+          writeFileSync(args[sockIdx + 1]!, '')
+        }
+        return asChildProcess(
+          new FakeChildProcess({
+            onWrite: (data, proc) => {
+              for (const rawLine of data.split('\n')) {
+                if (!rawLine) {
+                  continue
+                }
+                const req = JSON.parse(rawLine) as Record<string, unknown>
+                if (req['op'] === 'ready') {
+                  proc.pushStdout('{"ready":true}\n')
+                } else if (req['op'] === 'init-sampler') {
+                  proc.pushStdout('{"ready":true}\n')
+                }
+              }
+            },
+          }),
+        )
+      }
+      kvmSpawnArgs.push(args)
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              // Direct IPC emits tokens + sampler-stats without UART sample/sample-spec lines!
+              proc.pushStdout(
+                'token 101\ntoken 102\ntoken 103\n' +
+                  'sampler-stats 3 1 2 4500 12300\n' +
+                  'request-done\n',
+              )
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: '/fake/aiah-metal-tokenizer',
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: devKvmFake,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: s => {
+          stdoutChunks.push(s)
+        },
+        env: {},
+      }),
+    )
+
+    expect(tokSpawnArgs).toHaveLength(1)
+    expect(tokSpawnArgs[0]).toContain('--sampler-ipc-sock')
+    const sockPath = adapter.samplerIpcSockPath
+    expect(sockPath).not.toBeNull()
+    expect(existsSync(sockPath!)).toBe(true)
+
+    const out = await adapter.generate([1, 2, 3], 3, {
+      sampler: { temperature: 0.7, top_p: 0.9, top_k: 40 },
+    })
+    expect(out).toEqual([101, 102, 103])
+
+    // Verify aiah-kvm received --sampler-ipc-sock, page-aligned --mapped-bytes (8192 for 5000B), and NO --tail!
+    expect(kvmSpawnArgs).toHaveLength(1)
+    const kArgs = kvmSpawnArgs[0]!
+    expect(kArgs).toContain('--sampler-ipc-sock')
+    expect(kArgs[kArgs.indexOf('--sampler-ipc-sock') + 1]).toBe(sockPath)
+    expect(kArgs).not.toContain('--tail')
+    expect(kArgs[kArgs.indexOf('--mapped-bytes') + 1]).toBe('8192')
+
+    const telemetry = parseTelemetryLines(stdoutChunks)
+    expect(telemetry).toHaveLength(1)
+    expect(telemetry[0]!['sample_events']).toBe(3)
+    expect(telemetry[0]!['spec_events']).toBe(1)
+    expect(telemetry[0]!['spec_accepted_drafts']).toBe(2)
+    expect(telemetry[0]!['sample_ms']).toBe(4.5)
+    expect(telemetry[0]!['first_sample_ms']).toBe(12.3)
+
+    // close() cleans up the Unix socket file.
+    await adapter.close()
+    expect(adapter.samplerIpcSockPath).toBeNull()
+    expect(existsSync(sockPath!)).toBe(false)
+
+    // Legacy tokenizer rejecting --sampler-ipc-sock falls back cleanly to plain --model spawn.
+    const legacyTokArgs: Array<readonly string[]> = []
+    const legacyAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: '/fake/legacy-tokenizer',
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: devKvmFake,
+        spawnImpl: (_cmd, args) => {
+          legacyTokArgs.push(args)
+          if (args.includes('--sampler-ipc-sock')) {
+            const failChild = new FakeChildProcess({})
+            failChild.finish(2)
+            return asChildProcess(failChild)
+          }
+          return asChildProcess(
+            new FakeChildProcess({
+              onWrite: (data, proc) => {
+                if (data.includes('"ready"')) {
+                  proc.pushStdout('{"ready":true}\n')
+                }
+              },
+            }),
+          )
+        },
+        env: {},
+      }),
+    )
+    expect(legacyTokArgs).toHaveLength(2)
+    expect(legacyTokArgs[0]).toContain('--sampler-ipc-sock')
+    expect(legacyTokArgs[1]).not.toContain('--sampler-ipc-sock')
+    expect(legacyAdapter.samplerIpcSockPath).toBeNull()
+    await legacyAdapter.close()
+
+    // AIAH_METAL_DIRECT_SAMPLER_IPC=0 disables direct IPC socket entirely.
+    const disabledTokArgs: Array<readonly string[]> = []
+    const disabledAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: '/fake/aiah-metal-tokenizer',
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: devKvmFake,
+        spawnImpl: (_cmd, args) => {
+          disabledTokArgs.push(args)
+          return asChildProcess(
+            new FakeChildProcess({
+              onWrite: (data, proc) => {
+                if (data.includes('"ready"')) {
+                  proc.pushStdout('{"ready":true}\n')
+                }
+              },
+            }),
+          )
+        },
+        env: { AIAH_METAL_DIRECT_SAMPLER_IPC: '0' },
+      }),
+    )
+    expect(disabledTokArgs).toHaveLength(1)
+    expect(disabledTokArgs[0]).not.toContain('--sampler-ipc-sock')
+    expect(disabledAdapter.samplerIpcSockPath).toBeNull()
+    await disabledAdapter.close()
+  })
+
+  it('defers warm sync-file-out past completion() and joins before next _prepareWarmRun() and on close()', async () => {
+    const fixture = createGuestFixture('defer-warm-commit', 8 * 1024 * 1024)
+    const prompt1 = makeRange(160, 100)
+    const prompt2 = makeRange(160, 100)
+    const kvmCommands: string[] = []
+    let releaseSyncOut!: () => void
+    let syncOutInFlight = false
+    let reqIndex = 0
+
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        if (op === 'apply-template') {
+          return {
+            prompt: 'user',
+            tokens: reqIndex === 0 ? prompt1 : prompt2,
+          }
+        }
+        if (op === 'detokenize') {
+          return { content: 'ok' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    const fakeSpawn: SpawnLike = () =>
+      asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            const firstLine = data.split('\n')[0]!
+            if (firstLine.startsWith('sync-file-out ')) {
+              kvmCommands.push('sync-file-out')
+              syncOutInFlight = true
+              const destPath = firstLine.slice('sync-file-out '.length)
+              releaseSyncOut = () => {
+                syncOutInFlight = false
+                writeFileSync(destPath, Buffer.alloc(64, 0x77))
+                proc.pushStdout('synced\n')
+              }
+            } else if (data === 'go\n') {
+              kvmCommands.push('go')
+              expect(syncOutInFlight).toBe(false)
+              reqIndex += 1
+              if (reqIndex === 1) {
+                proc.pushStdout(
+                  'cache saved: 144\ntoken 248046\nrequest-done\n',
+                )
+              } else {
+                proc.pushStdout(
+                  'cache restored: 144\ncache saved: 144\ntoken 248046\nrequest-done\n',
+                )
+              }
+            } else if (data === 'quit\n') {
+              kvmCommands.push('quit')
+              expect(syncOutInFlight).toBe(false)
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        tokenizer: fakeTok,
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        asyncPersist: true,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    // Completion 1 returns BEFORE sync-file-out finishes!
+    const res1 = await adapter.completion({
+      messages: [{ role: 'user', content: 'first' }],
+      max_tokens: 4,
+    })
+    expect(res1.text).toBe('ok')
+    await Promise.resolve()
+    expect(syncOutInFlight).toBe(true)
+    expect(kvmCommands).toEqual(['go', 'sync-file-out'])
+
+    // Completion 2 starts while sync-file-out is still in flight; _prepareWarmRun() MUST wait for it before sending 'go\n'!
+    const res2Promise = adapter.completion({
+      messages: [{ role: 'user', content: 'second' }],
+      max_tokens: 4,
+    })
+    await new Promise(resolveWait => setTimeout(resolveWait, 20))
+    expect(kvmCommands).toEqual(['go', 'sync-file-out'])
+
+    releaseSyncOut()
+    const res2 = await res2Promise
+    expect(res2.text).toBe('ok')
+    expect(res2.cachedTokens).toBe(144)
+    expect(kvmCommands).toEqual(['go', 'sync-file-out', 'go'])
+    expect(existsSync(join(fixture.cacheDir, 'prefix-cache.json'))).toBe(true)
+
+    await adapter.close()
+    expect(kvmCommands).toEqual(['go', 'sync-file-out', 'go', 'quit'])
   })
 })

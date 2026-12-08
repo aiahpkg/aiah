@@ -322,7 +322,7 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     )
       .split('\n')[0]!
       .trim()
-    expect(extracted).toBe('qwen35-4b-q6_k-prefix-v4')
+    expect(extracted).toBe('qwen35-4b-q6_k-prefix-v5')
     expect(extracted).toBe(PREFIX_CACHE_ABI)
     expect(extracted).toBe(QWEN35_PROFILE.prefixCacheAbi)
 
