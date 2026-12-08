@@ -47,26 +47,48 @@ typedef struct {
 // Double-buffered single-token Q8_K activation banks (2 x 15 KiB, L1d-resident)
 // so fused producers (e.g. matvec_swiglu_worker) can quantize their output into
 // the alternate bank while all vCPUs are still reading the active input bank.
+#if AIAH_ENABLE_BATCH_PREFILL
+// +1 token stagger breaks exact 32 KiB / 48 KiB / 4 KiB power-of-2 L1d set
+// aliasing across bi/pi blocks.
+enum {
+  AIAH_Q8K_QS_STRIDE = AIAH_PREFILL_BATCH + 1,
+  AIAH_Q8_0_T_STRIDE = AIAH_PREFILL_BATCH + 1
+};
+// Unified AVX-512 Quad-i8 MEM-bx batch activation slot (384 B, 64B-aligned):
+// stores quad-interleaved signed int8 activations qs[256] (clamped to [-127, 127])
+// followed immediately by precomputed -32*sum(x) bias vectors bx01[16] & bx23[16].
+// Overlaid in a union with act_q8_k_qs so AVX2/legacy-i8 u8/i8 paths stay untouched
+// while adding only +1.51 MiB to .bss.
+typedef struct __attribute__((aligned(64))) {
+  int8_t qs[256];
+  int32_t bx01[16];
+  int32_t bx23[16];
+} BlockQ8KQuadI8;
+_Static_assert(sizeof(BlockQ8KQuadI8) == 384u,
+               "BlockQ8KQuadI8 must be 384 bytes");
+typedef union __attribute__((aligned(64))) {
+  int8_t qs[QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256];
+  BlockQ8KQuadI8 i8q[QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE];
+} ActQ8KBatchBank;
+#endif
 #if AIAH_DEF_MAIN
 AIAH_API BlockQ8K act_q8_k_banks[2][QUANT_Q8K_BLOCKS]
     __attribute__((aligned(64)));
 AIAH_API BlockQ8K *act_q8_k = act_q8_k_banks[0];
 AIAH_API BlockQ8K *act_q8_k_alt = act_q8_k_banks[1];
 #if AIAH_ENABLE_BATCH_PREFILL
-// +1 token stagger (129 * 256 B = 33,024 B) breaks exact 32 KiB / 8 KiB
-// power-of-2 L1d 12-way set aliasing across bi/pi blocks.
-enum {
-  AIAH_Q8K_QS_STRIDE = AIAH_PREFILL_BATCH + 1,
-  AIAH_Q8_0_T_STRIDE = AIAH_PREFILL_BATCH + 1
-};
 // Double-buffered SoA transposed [block][token] batch Q8_K banks:
-// Splits qs[256] and bsums[16] (32 B stride, 2 tokens/cache line) from float d,
-// eliminating 32 B/token struct padding and L1d set conflicts.
-AIAH_API int8_t act_q8_k_qs_banks[2][QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256]
-    __attribute__((aligned(64)));
-AIAH_API int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs_banks[0];
+// Splits qs/i8q and bsums[16] (32 B stride, 2 tokens/cache line) from float d,
+// eliminating struct padding and L1d set conflicts.
+AIAH_API ActQ8KBatchBank act_q8_k_batch_banks[2] __attribute__((aligned(64)));
+AIAH_API int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256] =
+    act_q8_k_batch_banks[0].qs;
 AIAH_API int8_t (*act_q8_k_qs_alt)[AIAH_Q8K_QS_STRIDE][256] =
-    act_q8_k_qs_banks[1];
+    act_q8_k_batch_banks[1].qs;
+AIAH_API BlockQ8KQuadI8 (*act_q8_k_i8q)[AIAH_Q8K_QS_STRIDE] =
+    act_q8_k_batch_banks[0].i8q;
+AIAH_API BlockQ8KQuadI8 (*act_q8_k_i8q_alt)[AIAH_Q8K_QS_STRIDE] =
+    act_q8_k_batch_banks[1].i8q;
 AIAH_API int16_t act_q8_k_bsums_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH][16]
     __attribute__((aligned(64)));
 AIAH_API int16_t (*act_q8_k_bsums)[AIAH_PREFILL_BATCH][16] =
@@ -95,13 +117,11 @@ extern BlockQ8K act_q8_k_banks[2][QUANT_Q8K_BLOCKS];
 extern BlockQ8K *act_q8_k;
 extern BlockQ8K *act_q8_k_alt;
 #if AIAH_ENABLE_BATCH_PREFILL
-enum {
-  AIAH_Q8K_QS_STRIDE = AIAH_PREFILL_BATCH + 1,
-  AIAH_Q8_0_T_STRIDE = AIAH_PREFILL_BATCH + 1
-};
-extern int8_t act_q8_k_qs_banks[2][QUANT_Q8K_BLOCKS][AIAH_Q8K_QS_STRIDE][256];
+extern ActQ8KBatchBank act_q8_k_batch_banks[2];
 extern int8_t (*act_q8_k_qs)[AIAH_Q8K_QS_STRIDE][256];
 extern int8_t (*act_q8_k_qs_alt)[AIAH_Q8K_QS_STRIDE][256];
+extern BlockQ8KQuadI8 (*act_q8_k_i8q)[AIAH_Q8K_QS_STRIDE];
+extern BlockQ8KQuadI8 (*act_q8_k_i8q_alt)[AIAH_Q8K_QS_STRIDE];
 extern int16_t act_q8_k_bsums_banks[2][QUANT_Q8K_BLOCKS][AIAH_PREFILL_BATCH][16];
 extern int16_t (*act_q8_k_bsums)[AIAH_PREFILL_BATCH][16];
 extern int16_t (*act_q8_k_bsums_alt)[AIAH_PREFILL_BATCH][16];
@@ -674,10 +694,10 @@ extern int quant_batch_u8_act;
 #endif
 
 #ifndef AIAH_HOST_TEST
-__attribute__((target("avx512f,avx512bw,avx512vl"))) static void
-prepare_q8_k_block_u8_avx512(const float *__restrict__ x,
-                             int8_t *__restrict__ qs_dst,
-                             float *__restrict__ d_dst) {
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni"))) static void
+prepare_q8_k_block_i8_quad_avx512(const float *__restrict__ x,
+                                  BlockQ8KQuadI8 *__restrict__ dst,
+                                  float *__restrict__ d_dst) {
   __m512 vmax0 = _mm512_setzero_ps();
   __m512 vmin0 = _mm512_setzero_ps();
   for (unsigned i = 0; i < 256u; i += 32u) {
@@ -691,11 +711,13 @@ prepare_q8_k_block_u8_avx512(const float *__restrict__ x,
   float amax = max_pos > -min_neg ? max_pos : -min_neg;
   if (amax == 0.0f) {
     *d_dst = 0.0f;
-    __m512i z = _mm512_set1_epi8((char)0x80);
-    _mm512_store_si512((void *)(qs_dst + 0), z);
-    _mm512_store_si512((void *)(qs_dst + 64), z);
-    _mm512_store_si512((void *)(qs_dst + 128), z);
-    _mm512_store_si512((void *)(qs_dst + 192), z);
+    __m512i z = _mm512_setzero_si512();
+    _mm512_store_si512((void *)(dst->qs + 0), z);
+    _mm512_store_si512((void *)(dst->qs + 64), z);
+    _mm512_store_si512((void *)(dst->qs + 128), z);
+    _mm512_store_si512((void *)(dst->qs + 192), z);
+    _mm512_store_si512((void *)dst->bx01, z);
+    _mm512_store_si512((void *)dst->bx23, z);
     return;
   }
   float max = (max_pos > -min_neg) ? max_pos : min_neg;
@@ -717,10 +739,10 @@ prepare_q8_k_block_u8_avx512(const float *__restrict__ x,
   const float iscale = -127.0f / max;
   const __m512 viscale = _mm512_set1_ps(iscale);
   // Clamp to [-127, 127] (identical to [-128, 127] for all finite iscale since
-  // |(-127/max)*x[i]| <= 127.000015f) so quad-pair sums stay in [-32512, 32512].
+  // |(-127/max)*x[i]| <= 127.000015f) so quad-pair sums stay in [-32512, 32512]
+  // (0 vpackssdw saturation with raw unsigned u in [0, 63] and -32*sum(x) bias).
   const __m512i vmin = _mm512_set1_epi32(-127);
   const __m512i vmax = _mm512_set1_epi32(127);
-  const __m512i xor80 = _mm512_set1_epi8((char)0x80);
   __m512i a[4];
   for (unsigned g = 0; g < 4u; g++) {
     unsigned base = g * 64u;
@@ -746,19 +768,30 @@ prepare_q8_k_block_u8_avx512(const float *__restrict__ x,
     __m256i hi = _mm256_inserti128_si256(
         _mm256_zextsi128_si256(_mm512_cvtepi32_epi8(q2)),
         _mm512_cvtepi32_epi8(q3), 1);
-    a[g] = _mm512_xor_si512(
-        _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1), xor80);
+    a[g] = _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
   }
-  // 8-insn in-lane 4x4 dword transpose into quad-interleaved [z0, z1, z2, z3]:
+  // 8-insn in-lane 4x4 dword transpose into quad-interleaved signed [z0..z3]:
   // z_q holds quad q of all 16 sub-blocks in order {0,4,8,12 | 1,5,9,13 | 2,6,10,14 | 3,7,11,15}.
   __m512i t0 = _mm512_unpacklo_epi32(a[0], a[1]);
   __m512i t1 = _mm512_unpackhi_epi32(a[0], a[1]);
   __m512i t2 = _mm512_unpacklo_epi32(a[2], a[3]);
   __m512i t3 = _mm512_unpackhi_epi32(a[2], a[3]);
-  _mm512_store_si512((void *)(qs_dst + 0), _mm512_unpacklo_epi64(t0, t2));
-  _mm512_store_si512((void *)(qs_dst + 64), _mm512_unpackhi_epi64(t0, t2));
-  _mm512_store_si512((void *)(qs_dst + 128), _mm512_unpacklo_epi64(t1, t3));
-  _mm512_store_si512((void *)(qs_dst + 192), _mm512_unpackhi_epi64(t1, t3));
+  __m512i z0 = _mm512_unpacklo_epi64(t0, t2);
+  __m512i z1 = _mm512_unpackhi_epi64(t0, t2);
+  __m512i z2 = _mm512_unpacklo_epi64(t1, t3);
+  __m512i z3 = _mm512_unpackhi_epi64(t1, t3);
+  _mm512_store_si512((void *)(dst->qs + 0), z0);
+  _mm512_store_si512((void *)(dst->qs + 64), z1);
+  _mm512_store_si512((void *)(dst->qs + 128), z2);
+  _mm512_store_si512((void *)(dst->qs + 192), z3);
+  const __m512i c32 = _mm512_set1_epi8(32);
+  const __m512i z = _mm512_setzero_si512();
+  __m512i bx01 = _mm512_sub_epi32(
+      z, _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(z, c32, z0), c32, z1));
+  __m512i bx23 = _mm512_sub_epi32(
+      z, _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(z, c32, z2), c32, z3));
+  _mm512_store_si512((void *)dst->bx01, bx01);
+  _mm512_store_si512((void *)dst->bx23, bx23);
   *d_dst = 1.0f / iscale;
 }
 
@@ -835,8 +868,8 @@ prepare_q8_k_batch_block(const float *x, unsigned bi, unsigned b) {
   if (quant_batch_u8_act) {
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni)
-      prepare_q8_k_block_u8_avx512(x, act_q8_k_qs[bi][b],
-                                   &act_q8_k_batch_d[bi][b]);
+      prepare_q8_k_block_i8_quad_avx512(x, &act_q8_k_i8q[bi][b],
+                                        &act_q8_k_batch_d[bi][b]);
     else if (use_avx2 && use_fma)
       prepare_q8_k_block_u8_avx2(x, act_q8_k_qs[bi][b],
                                  &act_q8_k_batch_d[bi][b]);
@@ -861,8 +894,8 @@ static inline void prepare_q8_k_batch_block_alt(const float *x, unsigned bi,
   if (quant_batch_u8_act) {
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni)
-      prepare_q8_k_block_u8_avx512(x, act_q8_k_qs_alt[bi][b],
-                                   &act_q8_k_batch_d_alt[bi][b]);
+      prepare_q8_k_block_i8_quad_avx512(x, &act_q8_k_i8q_alt[bi][b],
+                                        &act_q8_k_batch_d_alt[bi][b]);
     else if (use_avx2 && use_fma)
       prepare_q8_k_block_u8_avx2(x, act_q8_k_qs_alt[bi][b],
                                  &act_q8_k_batch_d_alt[bi][b]);
@@ -892,8 +925,8 @@ static void prepare_q8_k_batch_slot(const float *in, unsigned b,
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       for (unsigned bi = 0u; bi < nb; bi++)
-        prepare_q8_k_block_u8_avx512(in + bi * 256u, act_q8_k_qs[bi][b],
-                                     &d_dst[bi]);
+        prepare_q8_k_block_i8_quad_avx512(in + bi * 256u, &act_q8_k_i8q[bi][b],
+                                          &d_dst[bi]);
       return;
     }
     if (use_avx2 && use_fma) {
@@ -3033,47 +3066,37 @@ dot_q6_k_4rows_strided_avx512_vnni(const uint8_t *__restrict__ base,
 
 #if AIAH_ENABLE_BATCH_PREFILL
 
-// Quad-interleaved [z0,z1,z2,z3] Q6_K block unpack for 5-VNNI-uop u8 dot:
-// Unpacks signed weights w = u - 32 in [-32, 31], transposes into quad-major
-// [wz0..wz3] via 8 single-cycle in-lane vpunpck, precomputes exact per-dword
-// bias neg_bw01 = -128*sum(w_q0+w_q1) and neg_bw23 = -128*sum(w_q2+w_q3), and
-// packs all 16 sub-block scales into ONE ZMM sq_all matching vpackssdw order.
+// Forces a dedicated L1d memory load (vmovdqa64 offset(%reg), %zmm) per row
+// on Load ports {P2, P3} so LLVM never hoists bx01/bx23 into a register and
+// copies it via vmovdqa64 %zmm, %zmm (which burns saturated {P0, P5} uops).
+__attribute__((always_inline, target("avx512f"))) static inline __m512i
+q6k_load512_mem(const void *p) {
+  return *(const volatile __m512i *)p;
+}
+
+// Quad-interleaved [uz0..uz3] unsigned Q6_K block unpack for 4-row MEM-bx dot:
+// Unpacks raw unsigned 6-bit weights u in [0, 63] directly (0 vpaddb -32,
+// 0 per-weight bias vpdpbusd, only 5 ZMMs live per row -> 4 rows in 20 ZMMs!),
+// transposes into quad-major [uz0..uz3] via 8 single-cycle in-lane vpunpck,
+// and expands all 16 sub-block scales into ONE ZMM sq_all matching vpackssdw.
 __attribute__((always_inline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
-q6k_vnni_unpack_quad_u8(const uint8_t *__restrict__ p, __m512i *wz0,
-                        __m512i *wz1, __m512i *wz2, __m512i *wz3,
-                        __m512i *neg_bw01, __m512i *neg_bw23, __m512i *sq_all,
-                        float *dw_out) {
+               target("avx512f,avx512bw,avx512vl,avx512vnni"))) static inline void
+q6k_vnni_unpack_quad_i8_nodw(const uint8_t *__restrict__ p, __m512i *uz0,
+                             __m512i *uz1, __m512i *uz2, __m512i *uz3,
+                             __m512i *sq_all) {
   const __m512i m4 = _mm512_set1_epi8(0x0f);
   const __m512i m30 = _mm512_set1_epi8(0x30);
-  const __m512i c32 = _mm512_set1_epi8(32);
-  const __m512i c128 = _mm512_set1_epi8((char)0x80);
-  const __m512i zero = _mm512_setzero_si512();
   __m512i u0, u1, u2, u3;
   q6k_vnni_unpack_half(p + 0, p + 128, m4, m30, &u0, &u1);
   q6k_vnni_unpack_half(p + 64, p + 160, m4, m30, &u2, &u3);
-  __m512i w0 = _mm512_sub_epi8(u0, c32);
-  __m512i w1 = _mm512_sub_epi8(u1, c32);
-  __m512i w2 = _mm512_sub_epi8(u2, c32);
-  __m512i w3 = _mm512_sub_epi8(u3, c32);
-  __m512i t0 = _mm512_unpacklo_epi32(w0, w1);
-  __m512i t1 = _mm512_unpackhi_epi32(w0, w1);
-  __m512i t2 = _mm512_unpacklo_epi32(w2, w3);
-  __m512i t3 = _mm512_unpackhi_epi32(w2, w3);
-  __m512i z0 = _mm512_unpacklo_epi64(t0, t2);
-  __m512i z1 = _mm512_unpackhi_epi64(t0, t2);
-  __m512i z2 = _mm512_unpacklo_epi64(t1, t3);
-  __m512i z3 = _mm512_unpackhi_epi64(t1, t3);
-  *wz0 = z0;
-  *wz1 = z1;
-  *wz2 = z2;
-  *wz3 = z3;
-  // A1 vpaddb 4->2 unpack: each w is in [-32, 31], so z0+z1 and z2+z3 stay
-  // strictly in [-64, 62] (0 int8 overflow), halving unpack vpdpbusd 4 -> 2.
-  __m512i s01 = _mm512_add_epi8(z0, z1);
-  __m512i s23 = _mm512_add_epi8(z2, z3);
-  *neg_bw01 = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, c128, s01));
-  *neg_bw23 = _mm512_sub_epi32(zero, _mm512_dpbusd_epi32(zero, c128, s23));
+  __m512i t0 = _mm512_unpacklo_epi32(u0, u1);
+  __m512i t1 = _mm512_unpackhi_epi32(u0, u1);
+  __m512i t2 = _mm512_unpacklo_epi32(u2, u3);
+  __m512i t3 = _mm512_unpackhi_epi32(u2, u3);
+  *uz0 = _mm512_unpacklo_epi64(t0, t2);
+  *uz1 = _mm512_unpackhi_epi64(t0, t2);
+  *uz2 = _mm512_unpacklo_epi64(t1, t3);
+  *uz3 = _mm512_unpackhi_epi64(t1, t3);
   // AVX-512 V2 scale expansion: vbroadcasti32x4 (0 P5) + vpshufb (1 P5) +
   // vpsraw $8 (1 P0) replaces vpmovsxbw + 2.0-P5 vpermw (-8 P5 per 4 rows).
   __m512i raw512 =
@@ -3083,6 +3106,14 @@ q6k_vnni_unpack_quad_u8(const uint8_t *__restrict__ p, __m512i *wz0,
       0x05800180, 0x0d800980, 0x06800280, 0x0e800a80, 0x06800280, 0x0e800a80,
       0x07800380, 0x0f800b80, 0x07800380, 0x0f800b80);
   *sq_all = _mm512_srai_epi16(_mm512_shuffle_epi8(raw512, shuf_sq), 8);
+}
+
+__attribute__((always_inline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) static inline void
+q6k_vnni_unpack_quad_i8(const uint8_t *__restrict__ p, __m512i *uz0,
+                        __m512i *uz1, __m512i *uz2, __m512i *uz3,
+                        __m512i *sq_all, float *dw_out) {
+  q6k_vnni_unpack_quad_i8_nodw(p, uz0, uz1, uz2, uz3, sq_all);
   uint16_t db;
   __builtin_memcpy(&db, p + 208, sizeof(db));
   *dw_out = f16_to_f32_f16c(db);
@@ -3156,73 +3187,21 @@ q6k_quad_u8_f5_dot_block(__m512i wz0, __m512i wz1, __m512i wz2, __m512i wz3,
 }
 #endif
 
-// Single-block 5-VNNI-uop quad-interleaved dot (returns 16 int32 lanes whose
+// Single-block 5-VNNI-uop quad-i8 MEM-bx dot (returns 16 int32 lanes whose
 // sum is the exact bias-free integer block dot product).
 __attribute__((always_inline,
                target("avx512f,avx512bw,avx512vl,avx512vnni"))) static inline __m512i
-q6k_quad_u8_dot_block(__m512i wz0, __m512i wz1, __m512i wz2, __m512i wz3,
-                      __m512i neg_bw01, __m512i neg_bw23, __m512i sq_all,
-                      __m512i x0, __m512i x1, __m512i x2, __m512i x3) {
-  __m512i acc01 =
-      _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(neg_bw01, x0, wz0), x1, wz1);
-  __m512i acc23 =
-      _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(neg_bw23, x2, wz2), x3, wz3);
+q6k_quad_i8_dot_block(__m512i uz0, __m512i uz1, __m512i uz2, __m512i uz3,
+                      __m512i sq_all, const BlockQ8KQuadI8 *__restrict__ slot) {
+  __m512i x0 = _mm512_load_si512((const void *)(slot->qs + 0));
+  __m512i x1 = _mm512_load_si512((const void *)(slot->qs + 64));
+  __m512i acc01 = _mm512_dpbusd_epi32(
+      _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx01), uz0, x0), uz1, x1);
+  __m512i x2 = _mm512_load_si512((const void *)(slot->qs + 128));
+  __m512i x3 = _mm512_load_si512((const void *)(slot->qs + 192));
+  __m512i acc23 = _mm512_dpbusd_epi32(
+      _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx23), uz2, x2), uz3, x3);
   return _mm512_madd_epi16(_mm512_packs_epi32(acc01, acc23), sq_all);
-}
-
-// Fast 1-token (slot 0) 4-row quad-u8 kernel used when B3 early-mismatch
-// pruning shrinks active_limit to 1: loads slot 0 x0..x3 ONCE across 4 rows.
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
-dot_q6_k_4rows_slot0_u8_avx512_vnni(const uint8_t *__restrict__ base,
-                                    size_t row_bytes, unsigned width,
-                                    const uint8_t *next_p0,
-                                    size_t next_row_bytes,
-                                    float *__restrict__ out4) {
-  unsigned nb = width / 256u;
-  const uint8_t *p0 = base;
-  const uint8_t *p1 = base + row_bytes;
-  const uint8_t *p2 = base + row_bytes * 2u;
-  const uint8_t *p3 = base + row_bytes * 3u;
-  __m128 totals = _mm_setzero_ps();
-  for (unsigned bi = 0; bi < nb; bi++) {
-    if (bi + 4u < nb) {
-      prefetch_q6k_block_l2(p0 + 210 * 4);
-      prefetch_q6k_block_l2(p1 + 210 * 4);
-      prefetch_q6k_block_l2(p2 + 210 * 4);
-      prefetch_q6k_block_l2(p3 + 210 * 4);
-    } else if (next_p0) {
-      size_t noff = (size_t)(bi + 4u - nb) * 210u;
-      prefetch_q6k_block_l2(next_p0 + noff);
-      prefetch_q6k_block_l2(next_p0 + next_row_bytes + noff);
-      prefetch_q6k_block_l2(next_p0 + next_row_bytes * 2u + noff);
-      prefetch_q6k_block_l2(next_p0 + next_row_bytes * 3u + noff);
-    }
-    const int8_t *qsb = act_q8_k_qs[bi][0];
-    __m512i x0 = _mm512_load_si512((const void *)(qsb + 0));
-    __m512i x1 = _mm512_load_si512((const void *)(qsb + 64));
-    __m512i x2 = _mm512_load_si512((const void *)(qsb + 128));
-    __m512i x3 = _mm512_load_si512((const void *)(qsb + 192));
-    __m128 d0_4 = _mm_set1_ps(q8k_batch_d_at(bi, 0u));
-    __m512i w0, w1, w2, w3, nb01, nb23, sq;
-    float dw0, dw1, dw2, dw3;
-    q6k_vnni_unpack_quad_u8(p0, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw0);
-    __m512i a0 = q6k_quad_u8_dot_block(w0, w1, w2, w3, nb01, nb23, sq, x0, x1, x2, x3);
-    q6k_vnni_unpack_quad_u8(p1, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw1);
-    __m512i a1 = q6k_quad_u8_dot_block(w0, w1, w2, w3, nb01, nb23, sq, x0, x1, x2, x3);
-    q6k_vnni_unpack_quad_u8(p2, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw2);
-    __m512i a2 = q6k_quad_u8_dot_block(w0, w1, w2, w3, nb01, nb23, sq, x0, x1, x2, x3);
-    q6k_vnni_unpack_quad_u8(p3, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw3);
-    __m512i a3 = q6k_quad_u8_dot_block(w0, w1, w2, w3, nb01, nb23, sq, x0, x1, x2, x3);
-    __m128i s4 = hsum4x16_512_epi32(a0, a1, a2, a3);
-    __m128 dw4 = _mm_setr_ps(dw0, dw1, dw2, dw3);
-    totals = _mm_fmadd_ps(_mm_mul_ps(dw4, d0_4), _mm_cvtepi32_ps(s4), totals);
-    p0 += 210;
-    p1 += 210;
-    p2 += 210;
-    p3 += 210;
-  }
-  _mm_storeu_ps(out4, totals);
 }
 
 #if AIAH_ENABLE_AVX512_DUAL_FMA
@@ -3331,16 +3310,11 @@ dot_q6_k_batch_slot_avx512_vnni(const uint8_t *__restrict__ p, unsigned width,
 #endif
     __m128 tot = _mm_setzero_ps();
     for (unsigned bi = 0; bi < nb; bi++) {
-      const int8_t *qsb = act_q8_k_qs[bi][b];
-      __m512i w0, w1, w2, w3, nb01, nb23, sq;
+      const BlockQ8KQuadI8 *slot = &act_q8_k_i8q[bi][b];
+      __m512i u0, u1, u2, u3, sq;
       float dw;
-      q6k_vnni_unpack_quad_u8(p, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw);
-      __m512i prod = q6k_quad_u8_dot_block(
-          w0, w1, w2, w3, nb01, nb23, sq,
-          _mm512_load_si512((const void *)(qsb + 0)),
-          _mm512_load_si512((const void *)(qsb + 64)),
-          _mm512_load_si512((const void *)(qsb + 128)),
-          _mm512_load_si512((const void *)(qsb + 192)));
+      q6k_vnni_unpack_quad_i8(p, &u0, &u1, &u2, &u3, &sq, &dw);
+      __m512i prod = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, slot);
       int32_t s = hsum4_lane_epi32_lo(fold512_to_128_epi32(prod));
       __m128 sc = _mm_mul_ss(_mm_set_ss(dw), _mm_set_ss(q8k_batch_d_at(bi, b)));
       tot = _mm_fmadd_ss(sc, _mm_cvtsi32_ss(_mm_setzero_ps(), s), tot);
@@ -3376,303 +3350,106 @@ dot_q6_k_batch_slot_avx512_vnni(const uint8_t *__restrict__ p, unsigned width,
   return _mm_cvtss_f32(tot);
 }
 
-// B1 + B2: Register-resident 2-row-outer AVX-512 VNNI quad-u8 speculative
-// verify step: processes (p0, p1) simultaneously reading act_q8_k_qs[bi] 2x
-// per 4 rows (instead of 4x), keeps tot0/tot1 in ZMMs (0 stack round-trip,
-// 0 vector spills), packs rem==2 into ONE 100%-full hsum4x16_512_epi32 and
-// rem==1 into ONE fused hsum2x16_512_epi32, and uses vpxord+vpaddd(neg_bw)
-// on Intel (offloading from {P0,P5}) vs acc=neg_bw on Zen 4 (0-cyc move-elim).
-__attribute__((always_inline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static inline void
-q6k_quad_2rows_u8_spec_step(const uint8_t *__restrict__ p0,
-                            const uint8_t *__restrict__ p1,
-                            const int8_t (*__restrict__ qs_row)[256],
-                            const float *__restrict__ d_row, __mmask16 bmask,
-                            unsigned batch_n, int use_vpxord, __m512 *tot0,
-                            __m512 *tot1) {
-  __m512i w0_0, w0_1, w0_2, w0_3, nb0_01, nb0_23, sq0;
-  __m512i w1_0, w1_1, w1_2, w1_3, nb1_01, nb1_23, sq1;
-  float dw0, dw1;
-  q6k_vnni_unpack_quad_u8(p0, &w0_0, &w0_1, &w0_2, &w0_3, &nb0_01, &nb0_23,
-                          &sq0, &dw0);
-  q6k_vnni_unpack_quad_u8(p1, &w1_0, &w1_1, &w1_2, &w1_3, &nb1_01, &nb1_23,
-                          &sq1, &dw1);
-
-#define Q6K_2R_DP2(nb_, xa_, wa_, xb_, wb_)                                    \
-  (use_vpxord                                                                  \
-       ? _mm512_add_epi32(                                                     \
-             _mm512_dpbusd_epi32(                                              \
-                 _mm512_dpbusd_epi32(_mm512_setzero_si512(), (xa_), (wa_)),    \
-                 (xb_), (wb_)),                                                \
-             (nb_))                                                            \
-       : _mm512_dpbusd_epi32(_mm512_dpbusd_epi32((nb_), (xa_), (wa_)), (xb_),  \
-                             (wb_)))
-
-#define Q6K_2R_1TOK_PAIR(tb_, p0_out_, p1_out_)                                \
-  do {                                                                         \
-    const int8_t *q_ = qs_row[(tb_)];                                          \
-    __m512i x0_ = _mm512_load_si512((const void *)(q_ + 0));                   \
-    __m512i x1_ = _mm512_load_si512((const void *)(q_ + 64));                  \
-    __m512i a0_01_ = Q6K_2R_DP2(nb0_01, x0_, w0_0, x1_, w0_1);                 \
-    __m512i a1_01_ = Q6K_2R_DP2(nb1_01, x0_, w1_0, x1_, w1_1);                 \
-    x0_ = _mm512_load_si512((const void *)(q_ + 128));                         \
-    x1_ = _mm512_load_si512((const void *)(q_ + 192));                         \
-    __m512i a0_23_ = Q6K_2R_DP2(nb0_23, x0_, w0_2, x1_, w0_3);                 \
-    (p0_out_) = _mm512_madd_epi16(_mm512_packs_epi32(a0_01_, a0_23_), sq0);    \
-    __m512i a1_23_ = Q6K_2R_DP2(nb1_23, x0_, w1_2, x1_, w1_3);                 \
-    (p1_out_) = _mm512_madd_epi16(_mm512_packs_epi32(a1_01_, a1_23_), sq1);    \
-  } while (0)
-
-#define Q6K_2R_2TOK_SUM(tb0_, tb1_, s4_out_)                                   \
-  do {                                                                         \
-    __m512i p00_, p10_, p01_, p11_;                                            \
-    Q6K_2R_1TOK_PAIR((tb0_), p00_, p10_);                                      \
-    Q6K_2R_1TOK_PAIR((tb1_), p01_, p11_);                                      \
-    (s4_out_) = hsum4x16_512_epi32(p00_, p01_, p10_, p11_);                    \
-  } while (0)
-
-#define Q6K_2R_1TOK_SUM(tb0_, s2_out_)                                         \
-  do {                                                                         \
-    __m512i p00_, p10_;                                                        \
-    Q6K_2R_1TOK_PAIR((tb0_), p00_, p10_);                                      \
-    (s2_out_) = hsum2x16_512_epi32(p00_, p10_);                                \
-  } while (0)
-
-#define Q6K_2R_GROUP4(b0_, sr0_out_, sr1_out_)                                 \
-  do {                                                                         \
-    unsigned rem_ = batch_n - (b0_);                                           \
-    if (rem_ >= 4u) {                                                          \
-      __m128i s01_, s23_;                                                      \
-      Q6K_2R_2TOK_SUM((b0_) + 0u, (b0_) + 1u, s01_);                           \
-      Q6K_2R_2TOK_SUM((b0_) + 2u, (b0_) + 3u, s23_);                           \
-      (sr0_out_) = _mm_unpacklo_epi64(s01_, s23_);                             \
-      (sr1_out_) = _mm_unpackhi_epi64(s01_, s23_);                             \
-    } else if (rem_ == 3u) {                                                   \
-      __m128i s01_, s2_;                                                       \
-      Q6K_2R_2TOK_SUM((b0_) + 0u, (b0_) + 1u, s01_);                           \
-      Q6K_2R_1TOK_SUM((b0_) + 2u, s2_);                                        \
-      (sr0_out_) = _mm_unpacklo_epi64(s01_, s2_);                              \
-      (sr1_out_) = _mm_unpackhi_epi64(s01_, _mm_shuffle_epi32(s2_, 0x55));     \
-    } else if (rem_ == 2u) {                                                   \
-      __m128i s01_;                                                            \
-      Q6K_2R_2TOK_SUM((b0_) + 0u, (b0_) + 1u, s01_);                           \
-      (sr0_out_) = s01_;                                                       \
-      (sr1_out_) = _mm_unpackhi_epi64(s01_, s01_);                             \
-    } else {                                                                   \
-      __m128i s0_;                                                             \
-      Q6K_2R_1TOK_SUM((b0_) + 0u, s0_);                                        \
-      (sr0_out_) = s0_;                                                        \
-      (sr1_out_) = _mm_shuffle_epi32(s0_, 0x55);                               \
-    }                                                                          \
-  } while (0)
-
-  __m128i sr0_0, sr1_0;
-  Q6K_2R_GROUP4(0u, sr0_0, sr1_0);
-  __m512i sum0 = _mm512_castsi128_si512(sr0_0);
-  __m512i sum1 = _mm512_castsi128_si512(sr1_0);
-  if (batch_n > 4u) {
-    __m128i sr0_1, sr1_1;
-    Q6K_2R_GROUP4(4u, sr0_1, sr1_1);
-    sum0 = _mm512_inserti32x4(sum0, sr0_1, 1);
-    sum1 = _mm512_inserti32x4(sum1, sr1_1, 1);
-    if (batch_n > 8u) {
-      __m128i sr0_2, sr1_2;
-      Q6K_2R_GROUP4(8u, sr0_2, sr1_2);
-      sum0 = _mm512_inserti32x4(sum0, sr0_2, 2);
-      sum1 = _mm512_inserti32x4(sum1, sr1_2, 2);
-      if (batch_n > 12u) {
-        __m128i sr0_3, sr1_3;
-        Q6K_2R_GROUP4(12u, sr0_3, sr1_3);
-        sum0 = _mm512_inserti32x4(sum0, sr0_3, 3);
-        sum1 = _mm512_inserti32x4(sum1, sr1_3, 3);
-      }
-    }
-  }
-#undef Q6K_2R_GROUP4
-#undef Q6K_2R_1TOK_SUM
-#undef Q6K_2R_2TOK_SUM
-#undef Q6K_2R_1TOK_PAIR
-#undef Q6K_2R_DP2
-
-  __m512 d16 = _mm512_maskz_loadu_ps(bmask, d_row);
-  *tot0 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(dw0), d16),
-                          _mm512_cvtepi32_ps(sum0), *tot0);
-  *tot1 = _mm512_fmadd_ps(_mm512_mul_ps(_mm512_set1_ps(dw1), d16),
-                          _mm512_cvtepi32_ps(sum1), *tot1);
-}
-
-__attribute__((always_inline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static inline void
-dot_q6_k_4rows_spec_u8_strided_impl(const uint8_t *__restrict__ base,
-                                    size_t row_bytes, unsigned width,
-                                    unsigned batch_n, const uint8_t *next_p0,
-                                    size_t next_row_bytes,
-                                    const float *__restrict__ d_base,
-                                    size_t d_stride,
-                                    float *__restrict__ out_base,
-                                    size_t out_stride, int use_vpxord) {
+// Unified 4-row simultaneous register-resident AVX-512 VNNI Quad-i8 MEM-bx
+// speculative verify microkernel (handles ANY batch_n in 1..16 on BOTH Intel
+// ICL/SPR and AMD Zen 4 with zero CPUID dispatch and zero 4x4 float transpose):
+// Unpacks 4 rows into 20 ZMMs (u0..u3, sq x 4, no -32 / no per-weight bias),
+// loads x0..x3 ONCE per token across all 4 rows, seeds each row's vpdpbusd
+// directly from L1d memory (slot->bx01/bx23 on Load ports {P2, P3}), and runs
+// ONE 100%-full hsum4x16_512_epi32 per token directly into tot[b][0..3].
+__attribute__((noinline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
+dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(const uint8_t *__restrict__ base,
+                                            size_t row_bytes, unsigned width,
+                                            unsigned batch_n,
+                                            const uint8_t *next_p0,
+                                            size_t next_row_bytes,
+                                            const float *__restrict__ d_base,
+                                            size_t d_stride,
+                                            float *__restrict__ out_base,
+                                            size_t out_stride) {
   unsigned nb = width / 256u;
-  const __mmask16 bmask =
-      (batch_n >= 16u) ? (__mmask16)0xffffu : (__mmask16)((1u << batch_n) - 1u);
-  __m512 tot_r0 = _mm512_setzero_ps();
-  __m512 tot_r1 = _mm512_setzero_ps();
-  __m512 tot_r2 = _mm512_setzero_ps();
-  __m512 tot_r3 = _mm512_setzero_ps();
+  const uint8_t *p0 = base;
+  const uint8_t *p1 = base + row_bytes;
+  const uint8_t *p2 = base + row_bytes * 2u;
+  const uint8_t *p3 = base + row_bytes * 3u;
+  float tot[16][4] __attribute__((aligned(64)));
+  {
+    __m512 z = _mm512_setzero_ps();
+    _mm512_store_ps(&tot[0][0], z);
+    _mm512_store_ps(&tot[4][0], z);
+    _mm512_store_ps(&tot[8][0], z);
+    _mm512_store_ps(&tot[12][0], z);
+  }
+  const float *d_cur = d_base;
+  for (unsigned bi = 0u; bi < nb; bi++) {
+    if (bi + 4u < nb) {
+      prefetch_q6k_block_l2(p0 + 210 * 4);
+      prefetch_q6k_block_l2(p1 + 210 * 4);
+      prefetch_q6k_block_l2(p2 + 210 * 4);
+      prefetch_q6k_block_l2(p3 + 210 * 4);
+    } else if (next_p0 && bi + 4u - nb < nb) {
+      size_t noff = (size_t)(bi + 4u - nb) * 210u;
+      prefetch_q6k_block_l2(next_p0 + noff);
+      prefetch_q6k_block_l2(next_p0 + next_row_bytes + noff);
+      prefetch_q6k_block_l2(next_p0 + next_row_bytes * 2u + noff);
+      prefetch_q6k_block_l2(next_p0 + next_row_bytes * 3u + noff);
+    }
+    __m512i u0_0, u0_1, u0_2, u0_3, sq0;
+    __m512i u1_0, u1_1, u1_2, u1_3, sq1;
+    __m512i u2_0, u2_1, u2_2, u2_3, sq2;
+    __m512i u3_0, u3_1, u3_2, u3_3, sq3;
+    q6k_vnni_unpack_quad_i8_nodw(p0, &u0_0, &u0_1, &u0_2, &u0_3, &sq0);
+    q6k_vnni_unpack_quad_i8_nodw(p1, &u1_0, &u1_1, &u1_2, &u1_3, &sq1);
+    q6k_vnni_unpack_quad_i8_nodw(p2, &u2_0, &u2_1, &u2_2, &u2_3, &sq2);
+    q6k_vnni_unpack_quad_i8_nodw(p3, &u3_0, &u3_1, &u3_2, &u3_3, &sq3);
+    uint16_t d0b, d1b, d2b, d3b;
+    __builtin_memcpy(&d0b, p0 + 208, sizeof(d0b));
+    __builtin_memcpy(&d1b, p1 + 208, sizeof(d1b));
+    __builtin_memcpy(&d2b, p2 + 208, sizeof(d2b));
+    __builtin_memcpy(&d3b, p3 + 208, sizeof(d3b));
+    __m128 dw4 = f16x4_to_ps_f16c(d0b, d1b, d2b, d3b);
+    const BlockQ8KQuadI8 *i8q_row = act_q8_k_i8q[bi];
 #pragma clang loop unroll(disable)
-  for (unsigned rr = 0u; rr < 4u; rr += 2u) {
-    const uint8_t *p0 = base + (size_t)rr * row_bytes;
-    const uint8_t *p1 = p0 + row_bytes;
-    const uint8_t *np0 = (rr == 0u) ? (base + row_bytes * 2u) : next_p0;
-    const uint8_t *np1 =
-        (rr == 0u)
-            ? (base + row_bytes * 3u)
-            : (next_p0 ? (next_p0 + next_row_bytes) : (const uint8_t *)0);
-    __m512 tot0 = _mm512_setzero_ps();
-    __m512 tot1 = _mm512_setzero_ps();
-    const float *d_cur = d_base;
-    for (unsigned bi = 0u; bi < nb; bi++) {
-      if (bi + 6u < nb) {
-        prefetch_q6k_block_l2(p0 + 210 * 6);
-        prefetch_q6k_block_l2(p1 + 210 * 6);
-      } else if (np0 && bi + 6u - nb < nb) {
-        size_t noff = (size_t)(bi + 6u - nb) * 210u;
-        prefetch_q6k_block_l2(np0 + noff);
-        prefetch_q6k_block_l2(np1 + noff);
-      }
-      q6k_quad_2rows_u8_spec_step(p0, p1, act_q8_k_qs[bi], d_cur, bmask,
-                                  batch_n, use_vpxord, &tot0, &tot1);
-      p0 += 210;
-      p1 += 210;
-      d_cur += d_stride;
+    for (unsigned b = 0u; b < batch_n; b++) {
+      const BlockQ8KQuadI8 *slot = &i8q_row[b];
+      __m512i x0 = _mm512_load_si512((const void *)(slot->qs + 0));
+      __m512i x1 = _mm512_load_si512((const void *)(slot->qs + 64));
+      __m512i a0_01 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx01), u0_0, x0), u0_1, x1);
+      __m512i a1_01 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx01), u1_0, x0), u1_1, x1);
+      __m512i a2_01 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx01), u2_0, x0), u2_1, x1);
+      __m512i a3_01 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx01), u3_0, x0), u3_1, x1);
+      __m512i x2 = _mm512_load_si512((const void *)(slot->qs + 128));
+      __m512i x3 = _mm512_load_si512((const void *)(slot->qs + 192));
+      __m512i a0_23 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx23), u0_2, x2), u0_3, x3);
+      __m512i r0 = _mm512_madd_epi16(_mm512_packs_epi32(a0_01, a0_23), sq0);
+      __m512i a1_23 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx23), u1_2, x2), u1_3, x3);
+      __m512i r1 = _mm512_madd_epi16(_mm512_packs_epi32(a1_01, a1_23), sq1);
+      __m512i a2_23 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx23), u2_2, x2), u2_3, x3);
+      __m512i r2 = _mm512_madd_epi16(_mm512_packs_epi32(a2_01, a2_23), sq2);
+      __m512i a3_23 = _mm512_dpbusd_epi32(
+          _mm512_dpbusd_epi32(q6k_load512_mem(slot->bx23), u3_2, x2), u3_3, x3);
+      __m512i r3 = _mm512_madd_epi16(_mm512_packs_epi32(a3_01, a3_23), sq3);
+      __m128i s4 = hsum4x16_512_epi32(r0, r1, r2, r3);
+      __m128 sc4 = _mm_mul_ps(dw4, _mm_set1_ps(d_cur[b]));
+      _mm_store_ps(tot[b],
+                   _mm_fmadd_ps(sc4, _mm_cvtepi32_ps(s4), _mm_load_ps(tot[b])));
     }
-    if (rr == 0u) {
-      tot_r0 = tot0;
-      tot_r1 = tot1;
-    } else {
-      tot_r2 = tot0;
-      tot_r3 = tot1;
-    }
+    p0 += 210;
+    p1 += 210;
+    p2 += 210;
+    p3 += 210;
+    d_cur += d_stride;
   }
-
-  // In-register 4x4 float transpose from row-major ZMMs [r0..r3][b0..15] to
-  // token-major strided stores out_base[b * out_stride + 0..3] with ZERO STLF.
-  __m512 t0 = _mm512_unpacklo_ps(tot_r0, tot_r1);
-  __m512 t1 = _mm512_unpackhi_ps(tot_r0, tot_r1);
-  __m512 t2 = _mm512_unpacklo_ps(tot_r2, tot_r3);
-  __m512 t3 = _mm512_unpackhi_ps(tot_r2, tot_r3);
-  __m512 c0 = _mm512_shuffle_ps(t0, t2, 0x44);
-  __m512 c1 = _mm512_shuffle_ps(t0, t2, 0xee);
-  __m512 c2 = _mm512_shuffle_ps(t1, t3, 0x44);
-  __m512 c3 = _mm512_shuffle_ps(t1, t3, 0xee);
-  _mm_storeu_ps(out_base + 0u * out_stride, _mm512_castps512_ps128(c0));
-  if (batch_n > 1u)
-    _mm_storeu_ps(out_base + 1u * out_stride, _mm512_castps512_ps128(c1));
-  if (batch_n > 2u)
-    _mm_storeu_ps(out_base + 2u * out_stride, _mm512_castps512_ps128(c2));
-  if (batch_n > 3u)
-    _mm_storeu_ps(out_base + 3u * out_stride, _mm512_castps512_ps128(c3));
-  if (batch_n > 4u) {
-    _mm_storeu_ps(out_base + 4u * out_stride, _mm512_extractf32x4_ps(c0, 1));
-    if (batch_n > 5u)
-      _mm_storeu_ps(out_base + 5u * out_stride, _mm512_extractf32x4_ps(c1, 1));
-    if (batch_n > 6u)
-      _mm_storeu_ps(out_base + 6u * out_stride, _mm512_extractf32x4_ps(c2, 1));
-    if (batch_n > 7u)
-      _mm_storeu_ps(out_base + 7u * out_stride, _mm512_extractf32x4_ps(c3, 1));
-  }
-  if (batch_n > 8u) {
-    _mm_storeu_ps(out_base + 8u * out_stride, _mm512_extractf32x4_ps(c0, 2));
-    if (batch_n > 9u)
-      _mm_storeu_ps(out_base + 9u * out_stride, _mm512_extractf32x4_ps(c1, 2));
-    if (batch_n > 10u)
-      _mm_storeu_ps(out_base + 10u * out_stride, _mm512_extractf32x4_ps(c2, 2));
-    if (batch_n > 11u)
-      _mm_storeu_ps(out_base + 11u * out_stride, _mm512_extractf32x4_ps(c3, 2));
-  }
-  if (batch_n > 12u) {
-    _mm_storeu_ps(out_base + 12u * out_stride, _mm512_extractf32x4_ps(c0, 3));
-    if (batch_n > 13u)
-      _mm_storeu_ps(out_base + 13u * out_stride, _mm512_extractf32x4_ps(c1, 3));
-    if (batch_n > 14u)
-      _mm_storeu_ps(out_base + 14u * out_stride, _mm512_extractf32x4_ps(c2, 3));
-    if (batch_n > 15u)
-      _mm_storeu_ps(out_base + 15u * out_stride, _mm512_extractf32x4_ps(c3, 3));
-  }
-}
-
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-dot_q6_k_4rows_spec_u8_intel_avx512_vnni(const uint8_t *__restrict__ base,
-                                         size_t row_bytes, unsigned width,
-                                         unsigned batch_n,
-                                         const uint8_t *next_p0,
-                                         size_t next_row_bytes,
-                                         const float *__restrict__ d_base,
-                                         size_t d_stride,
-                                         float *__restrict__ out_base,
-                                         size_t out_stride) {
-  dot_q6_k_4rows_spec_u8_strided_impl(base, row_bytes, width, batch_n, next_p0,
-                                      next_row_bytes, d_base, d_stride,
-                                      out_base, out_stride, 1);
-}
-
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-dot_q6_k_4rows_spec_u8_amd_avx512_vnni(const uint8_t *__restrict__ base,
-                                       size_t row_bytes, unsigned width,
-                                       unsigned batch_n,
-                                       const uint8_t *next_p0,
-                                       size_t next_row_bytes,
-                                       const float *__restrict__ d_base,
-                                       size_t d_stride,
-                                       float *__restrict__ out_base,
-                                       size_t out_stride) {
-  dot_q6_k_4rows_spec_u8_strided_impl(base, row_bytes, width, batch_n, next_p0,
-                                      next_row_bytes, d_base, d_stride,
-                                      out_base, out_stride, 0);
-}
-
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
-dot_q6_k_4rows_spec_u8_strided_avx512_vnni(const uint8_t *__restrict__ base,
-                                           size_t row_bytes, unsigned width,
-                                           unsigned batch_n,
-                                           const uint8_t *next_p0,
-                                           size_t next_row_bytes,
-                                           const float *__restrict__ d_base,
-                                           size_t d_stride,
-                                           float *__restrict__ out_base,
-                                           size_t out_stride) {
-  if (quant_is_intel())
-    dot_q6_k_4rows_spec_u8_intel_avx512_vnni(base, row_bytes, width, batch_n,
-                                             next_p0, next_row_bytes, d_base,
-                                             d_stride, out_base, out_stride);
-  else
-    dot_q6_k_4rows_spec_u8_amd_avx512_vnni(base, row_bytes, width, batch_n,
-                                           next_p0, next_row_bytes, d_base,
-                                           d_stride, out_base, out_stride);
-}
-
-// B1 Fused 0-spill, 0-STLF, 2-row-outer 4-row x (2..16)-token AVX-512 VNNI
-// quad-u8 speculative verify microkernel.
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
-dot_q6_k_4rows_spec_u8_avx512_vnni(const uint8_t *__restrict__ base,
-                                   size_t row_bytes, unsigned width,
-                                   unsigned batch_n, const uint8_t *next_p0,
-                                   size_t next_row_bytes,
-                                   float (*__restrict__ out_bx4)[4]) {
-  if (act_q8_k_d_is_tok) {
-    float d_blk[QUANT_Q8K_BLOCKS][16] __attribute__((aligned(64)));
-    q8k_batch_d_transpose_spec(width / 256u, batch_n, d_blk);
-    dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
-        base, row_bytes, width, batch_n, next_p0, next_row_bytes, &d_blk[0][0],
-        16u, &out_bx4[0][0], 4u);
-    return;
-  }
-  dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
-      base, row_bytes, width, batch_n, next_p0, next_row_bytes,
-      &act_q8_k_batch_d[0][0], AIAH_PREFILL_BATCH, &out_bx4[0][0], 4u);
+  for (unsigned b = 0u; b < batch_n; b++)
+    _mm_storeu_ps(out_base + (size_t)b * out_stride, _mm_load_ps(tot[b]));
 }
 
 #if AIAH_ENABLE_AVX512_DUAL_FMA
@@ -3984,62 +3761,217 @@ dot_q6_k_4rows_spec_i8_avx512_vnni(const uint8_t *base, size_t row_bytes,
     _mm_storeu_ps(out_bx4[b], _mm_load_ps(tot_mem[b]));
 }
 
-// Dedicated 5-VNNI-uop quad-interleaved 2-row x 4-token prefill microkernel:
-// Zero bsums loads, zero runtime branch, zero scalar B0 bias, __restrict__
-// pointers, 256-bit YMM FP32 epilogue, 0 stack spills.
-// B2: when use_vpxord != 0 (Intel ICL/SPR), seeds vpdpbusd with vpxord (0 uops)
-// and adds neg_bw via vpaddd (offloading from saturated {P0,P5}); when
-// use_vpxord == 0 (AMD Zen 4), seeds directly with neg_bw (0-cyc move-elim).
+// Unified 4-row x 4-token AVX-512 VNNI Quad-i8 MEM-bx prefill microkernel:
+// Unpacks 4 rows into 20 ZMMs (u0..u3, sq x 4, no -32 / no per-weight bias),
+// loads x0..x3 ONCE per token across all 4 rows, seeds vpdpbusd directly from
+// L1d memory (slot->bx01/bx23 on Load ports {P2, P3}), runs 100%-full
+// hsum4x16_512_epi32 per token, and transposes 4 tokens into 256-bit YMM FP32
+// updates into out_base + {0, 1, 2, 3} * AIAH_PREFILL_BATCH (6-reg ABI, 0 spills).
 __attribute__((always_inline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static inline void
-q6k_quad_2rows_u8_impl(const uint8_t *__restrict__ p0,
+q6k_quad_i8_4rows_impl(const uint8_t *__restrict__ p0, size_t row_bytes,
+                       const BlockQ8KQuadI8 *__restrict__ i8q_row,
+                       const float *__restrict__ d_row, unsigned n_tok,
+                       int first_bi, float *__restrict__ out_base) {
+  const uint8_t *p1 = p0 + row_bytes;
+  const uint8_t *p2 = p0 + row_bytes * 2u;
+  const uint8_t *p3 = p0 + row_bytes * 3u;
+  __m512i u0_0, u0_1, u0_2, u0_3, sq0;
+  __m512i u1_0, u1_1, u1_2, u1_3, sq1;
+  __m512i u2_0, u2_1, u2_2, u2_3, sq2;
+  __m512i u3_0, u3_1, u3_2, u3_3, sq3;
+  q6k_vnni_unpack_quad_i8_nodw(p0, &u0_0, &u0_1, &u0_2, &u0_3, &sq0);
+  q6k_vnni_unpack_quad_i8_nodw(p1, &u1_0, &u1_1, &u1_2, &u1_3, &sq1);
+  q6k_vnni_unpack_quad_i8_nodw(p2, &u2_0, &u2_1, &u2_2, &u2_3, &sq2);
+  q6k_vnni_unpack_quad_i8_nodw(p3, &u3_0, &u3_1, &u3_2, &u3_3, &sq3);
+  uint16_t d0b, d1b, d2b, d3b;
+  __builtin_memcpy(&d0b, p0 + 208, sizeof(d0b));
+  __builtin_memcpy(&d1b, p1 + 208, sizeof(d1b));
+  __builtin_memcpy(&d2b, p2 + 208, sizeof(d2b));
+  __builtin_memcpy(&d3b, p3 + 208, sizeof(d3b));
+  float dw_arr[4] __attribute__((aligned(16)));
+  _mm_store_ps(dw_arr, f16x4_to_ps_f16c(d0b, d1b, d2b, d3b));
+
+#define Q6K_4R_I8Q_1TOK(sl_ptr_, s4_out_)                                      \
+  do {                                                                         \
+    const BlockQ8KQuadI8 *sl_ = (sl_ptr_);                                     \
+    __m512i x0_ = _mm512_load_si512((const void *)(sl_->qs + 0));              \
+    __m512i x1_ = _mm512_load_si512((const void *)(sl_->qs + 64));             \
+    __m512i a0_01_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx01), u0_0, x0_), u0_1,      \
+        x1_);                                                                  \
+    __m512i a1_01_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx01), u1_0, x0_), u1_1,      \
+        x1_);                                                                  \
+    __m512i a2_01_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx01), u2_0, x0_), u2_1,      \
+        x1_);                                                                  \
+    __m512i a3_01_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx01), u3_0, x0_), u3_1,      \
+        x1_);                                                                  \
+    __m512i x2_ = _mm512_load_si512((const void *)(sl_->qs + 128));            \
+    __m512i x3_ = _mm512_load_si512((const void *)(sl_->qs + 192));            \
+    __m512i a0_23_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx23), u0_2, x2_), u0_3,      \
+        x3_);                                                                  \
+    __m512i r0_ = _mm512_madd_epi16(_mm512_packs_epi32(a0_01_, a0_23_), sq0);  \
+    __m512i a1_23_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx23), u1_2, x2_), u1_3,      \
+        x3_);                                                                  \
+    __m512i r1_ = _mm512_madd_epi16(_mm512_packs_epi32(a1_01_, a1_23_), sq1);  \
+    __m512i a2_23_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx23), u2_2, x2_), u2_3,      \
+        x3_);                                                                  \
+    __m512i r2_ = _mm512_madd_epi16(_mm512_packs_epi32(a2_01_, a2_23_), sq2);  \
+    __m512i a3_23_ = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl_->bx23), u3_2, x2_), u3_3,      \
+        x3_);                                                                  \
+    __m512i r3_ = _mm512_madd_epi16(_mm512_packs_epi32(a3_01_, a3_23_), sq3);  \
+    (s4_out_) = hsum4x16_512_epi32(r0_, r1_, r2_, r3_);                        \
+  } while (0)
+
+  float *out0 = out_base;
+  float *out1 = out_base + AIAH_PREFILL_BATCH;
+  float *out2 = out_base + AIAH_PREFILL_BATCH * 2u;
+  float *out3 = out_base + AIAH_PREFILL_BATCH * 3u;
+  const BlockQ8KQuadI8 *sl_cur = i8q_row;
+  unsigned b = 0u;
+#pragma clang loop unroll(disable)
+  for (; b + 3u < n_tok; b += 4u, sl_cur += 4u) {
+    __m128i s0, s1, s2, s3;
+    Q6K_4R_I8Q_1TOK(sl_cur + 0u, s0);
+    Q6K_4R_I8Q_1TOK(sl_cur + 1u, s1);
+    Q6K_4R_I8Q_1TOK(sl_cur + 2u, s2);
+    Q6K_4R_I8Q_1TOK(sl_cur + 3u, s3);
+    __m128i t0 = _mm_unpacklo_epi32(s0, s1);
+    __m128i t1 = _mm_unpackhi_epi32(s0, s1);
+    __m128i t2 = _mm_unpacklo_epi32(s2, s3);
+    __m128i t3 = _mm_unpackhi_epi32(s2, s3);
+    __m128i sr0 = _mm_unpacklo_epi64(t0, t2);
+    __m128i sr1 = _mm_unpackhi_epi64(t0, t2);
+    __m128i sr2 = _mm_unpacklo_epi64(t1, t3);
+    __m128i sr3 = _mm_unpackhi_epi64(t1, t3);
+    __m128 d4 = _mm_loadu_ps(d_row + b);
+    __m128 sc0 = _mm_mul_ps(_mm_broadcast_ss(&dw_arr[0]), d4);
+    __m128 sc1 = _mm_mul_ps(_mm_broadcast_ss(&dw_arr[1]), d4);
+    __m128 sc2 = _mm_mul_ps(_mm_broadcast_ss(&dw_arr[2]), d4);
+    __m128 sc3 = _mm_mul_ps(_mm_broadcast_ss(&dw_arr[3]), d4);
+    if (first_bi) {
+      _mm_storeu_ps(out0 + b, _mm_mul_ps(sc0, _mm_cvtepi32_ps(sr0)));
+      _mm_storeu_ps(out1 + b, _mm_mul_ps(sc1, _mm_cvtepi32_ps(sr1)));
+      _mm_storeu_ps(out2 + b, _mm_mul_ps(sc2, _mm_cvtepi32_ps(sr2)));
+      _mm_storeu_ps(out3 + b, _mm_mul_ps(sc3, _mm_cvtepi32_ps(sr3)));
+    } else {
+      _mm_storeu_ps(out0 + b,
+                    _mm_fmadd_ps(sc0, _mm_cvtepi32_ps(sr0), _mm_loadu_ps(out0 + b)));
+      _mm_storeu_ps(out1 + b,
+                    _mm_fmadd_ps(sc1, _mm_cvtepi32_ps(sr1), _mm_loadu_ps(out1 + b)));
+      _mm_storeu_ps(out2 + b,
+                    _mm_fmadd_ps(sc2, _mm_cvtepi32_ps(sr2), _mm_loadu_ps(out2 + b)));
+      _mm_storeu_ps(out3 + b,
+                    _mm_fmadd_ps(sc3, _mm_cvtepi32_ps(sr3), _mm_loadu_ps(out3 + b)));
+    }
+  }
+  if (b < n_tok) {
+    __m128 dw4 = _mm_load_ps(dw_arr);
+#pragma clang loop unroll(disable)
+    for (; b < n_tok; b++, sl_cur++) {
+      __m128i s4;
+      Q6K_4R_I8Q_1TOK(sl_cur, s4);
+      __m128 sc4 = _mm_mul_ps(dw4, _mm_set1_ps(d_row[b]));
+      __m128 fs4 = _mm_cvtepi32_ps(s4);
+      __m128 res4;
+      if (first_bi) {
+        res4 = _mm_mul_ps(sc4, fs4);
+      } else {
+        __m128 cur4 = _mm_setr_ps(out0[b], out1[b], out2[b], out3[b]);
+        res4 = _mm_fmadd_ps(sc4, fs4, cur4);
+      }
+      float tmp4[4] __attribute__((aligned(16)));
+      _mm_store_ps(tmp4, res4);
+      out0[b] = tmp4[0];
+      out1[b] = tmp4[1];
+      out2[b] = tmp4[2];
+      out3[b] = tmp4[3];
+    }
+  }
+#undef Q6K_4R_I8Q_1TOK
+}
+
+__attribute__((noinline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+q6k_quad_i8_4rows_first(const uint8_t *__restrict__ p0, size_t row_bytes,
+                        const BlockQ8KQuadI8 *__restrict__ i8q_row,
+                        const float *__restrict__ d_row, unsigned n_tok,
+                        float *__restrict__ out_base) {
+  q6k_quad_i8_4rows_impl(p0, row_bytes, i8q_row, d_row, n_tok, 1, out_base);
+}
+
+__attribute__((noinline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
+q6k_quad_i8_4rows_acc(const uint8_t *__restrict__ p0, size_t row_bytes,
+                      const BlockQ8KQuadI8 *__restrict__ i8q_row,
+                      const float *__restrict__ d_row, unsigned n_tok,
+                      float *__restrict__ out_base) {
+  q6k_quad_i8_4rows_impl(p0, row_bytes, i8q_row, d_row, n_tok, 0, out_base);
+}
+
+// 2-row Quad-i8 MEM-bx microkernel for 2-row tails (dot_q6_k_2rows_batch and
+// non-multiple-of-4 tile remainders).
+__attribute__((always_inline,
+               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static inline void
+q6k_quad_i8_2rows_impl(const uint8_t *__restrict__ p0,
                        const uint8_t *__restrict__ p1,
-                       const int8_t (*__restrict__ qs_row)[256],
+                       const BlockQ8KQuadI8 *__restrict__ i8q_row,
                        const float *__restrict__ d_row, unsigned b_start,
-                       unsigned b_end, int first_bi, int use_vpxord,
+                       unsigned b_end, int first_bi,
                        float *__restrict__ out0, float *__restrict__ out1) {
-  __m512i w0_0, w0_1, w0_2, w0_3, nb0_01, nb0_23, sq0;
-  __m512i w1_0, w1_1, w1_2, w1_3, nb1_01, nb1_23, sq1;
+  __m512i u0_0, u0_1, u0_2, u0_3, sq0;
+  __m512i u1_0, u1_1, u1_2, u1_3, sq1;
   float dw0, dw1;
-  q6k_vnni_unpack_quad_u8(p0, &w0_0, &w0_1, &w0_2, &w0_3, &nb0_01, &nb0_23,
-                          &sq0, &dw0);
-  q6k_vnni_unpack_quad_u8(p1, &w1_0, &w1_1, &w1_2, &w1_3, &nb1_01, &nb1_23,
-                          &sq1, &dw1);
+  q6k_vnni_unpack_quad_i8(p0, &u0_0, &u0_1, &u0_2, &u0_3, &sq0, &dw0);
+  q6k_vnni_unpack_quad_i8(p1, &u1_0, &u1_1, &u1_2, &u1_3, &sq1, &dw1);
   const __m256 dw8 = _mm256_setr_ps(dw0, dw0, dw0, dw0, dw1, dw1, dw1, dw1);
 
-#define Q6K_QUAD_DP2(nb_, xa_, wa_, xb_, wb_)                                  \
-  (use_vpxord                                                                  \
-       ? _mm512_add_epi32(                                                     \
-             _mm512_dpbusd_epi32(                                              \
-                 _mm512_dpbusd_epi32(_mm512_setzero_si512(), (xa_), (wa_)),    \
-                 (xb_), (wb_)),                                                \
-             (nb_))                                                            \
-       : _mm512_dpbusd_epi32(_mm512_dpbusd_epi32((nb_), (xa_), (wa_)), (xb_),  \
-                             (wb_)))
-
-#define Q6K_QUAD_2ROWS_2TOK_SUM(tb0, tb1, s4_out)                              \
+#define Q6K_2R_I8Q_2TOK_SUM(tb0, tb1, s4_out)                                  \
   do {                                                                         \
-    const int8_t *q0_ = qs_row[(tb0)];                                         \
-    const int8_t *q1_ = qs_row[(tb1)];                                         \
-    __m512i x0_ = _mm512_load_si512((const void *)(q0_ + 0));                  \
-    __m512i x1_ = _mm512_load_si512((const void *)(q0_ + 64));                 \
-    __m512i a00_01 = Q6K_QUAD_DP2(nb0_01, x0_, w0_0, x1_, w0_1);               \
-    __m512i a10_01 = Q6K_QUAD_DP2(nb1_01, x0_, w1_0, x1_, w1_1);               \
-    x0_ = _mm512_load_si512((const void *)(q0_ + 128));                        \
-    x1_ = _mm512_load_si512((const void *)(q0_ + 192));                        \
-    __m512i a00_23 = Q6K_QUAD_DP2(nb0_23, x0_, w0_2, x1_, w0_3);               \
+    const BlockQ8KQuadI8 *sl0_ = &i8q_row[(tb0)];                              \
+    const BlockQ8KQuadI8 *sl1_ = &i8q_row[(tb1)];                              \
+    __m512i x0_ = _mm512_load_si512((const void *)(sl0_->qs + 0));             \
+    __m512i x1_ = _mm512_load_si512((const void *)(sl0_->qs + 64));            \
+    __m512i a00_01 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl0_->bx01), u0_0, x0_), u0_1,     \
+        x1_);                                                                  \
+    __m512i a10_01 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl0_->bx01), u1_0, x0_), u1_1,     \
+        x1_);                                                                  \
+    x0_ = _mm512_load_si512((const void *)(sl0_->qs + 128));                   \
+    x1_ = _mm512_load_si512((const void *)(sl0_->qs + 192));                   \
+    __m512i a00_23 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl0_->bx23), u0_2, x0_), u0_3,     \
+        x1_);                                                                  \
     __m512i p00_ = _mm512_madd_epi16(_mm512_packs_epi32(a00_01, a00_23), sq0); \
-    __m512i a10_23 = Q6K_QUAD_DP2(nb1_23, x0_, w1_2, x1_, w1_3);               \
+    __m512i a10_23 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl0_->bx23), u1_2, x0_), u1_3,     \
+        x1_);                                                                  \
     __m512i p10_ = _mm512_madd_epi16(_mm512_packs_epi32(a10_01, a10_23), sq1); \
-    x0_ = _mm512_load_si512((const void *)(q1_ + 0));                          \
-    x1_ = _mm512_load_si512((const void *)(q1_ + 64));                         \
-    __m512i a01_01 = Q6K_QUAD_DP2(nb0_01, x0_, w0_0, x1_, w0_1);               \
-    __m512i a11_01 = Q6K_QUAD_DP2(nb1_01, x0_, w1_0, x1_, w1_1);               \
-    x0_ = _mm512_load_si512((const void *)(q1_ + 128));                        \
-    x1_ = _mm512_load_si512((const void *)(q1_ + 192));                        \
-    __m512i a01_23 = Q6K_QUAD_DP2(nb0_23, x0_, w0_2, x1_, w0_3);               \
+    x0_ = _mm512_load_si512((const void *)(sl1_->qs + 0));                     \
+    x1_ = _mm512_load_si512((const void *)(sl1_->qs + 64));                    \
+    __m512i a01_01 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl1_->bx01), u0_0, x0_), u0_1,     \
+        x1_);                                                                  \
+    __m512i a11_01 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl1_->bx01), u1_0, x0_), u1_1,     \
+        x1_);                                                                  \
+    x0_ = _mm512_load_si512((const void *)(sl1_->qs + 128));                   \
+    x1_ = _mm512_load_si512((const void *)(sl1_->qs + 192));                   \
+    __m512i a01_23 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl1_->bx23), u0_2, x0_), u0_3,     \
+        x1_);                                                                  \
     __m512i p01_ = _mm512_madd_epi16(_mm512_packs_epi32(a01_01, a01_23), sq0); \
-    __m512i a11_23 = Q6K_QUAD_DP2(nb1_23, x0_, w1_2, x1_, w1_3);               \
+    __m512i a11_23 = _mm512_dpbusd_epi32(                                      \
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl1_->bx23), u1_2, x0_), u1_3,     \
+        x1_);                                                                  \
     __m512i p11_ = _mm512_madd_epi16(_mm512_packs_epi32(a11_01, a11_23), sq1); \
     (s4_out) = hsum4x16_512_epi32(p00_, p01_, p10_, p11_);                     \
   } while (0)
@@ -4047,8 +3979,8 @@ q6k_quad_2rows_u8_impl(const uint8_t *__restrict__ p0,
   unsigned b = b_start;
   for (; b + 3u < b_end; b += 4u) {
     __m128i s01, s23;
-    Q6K_QUAD_2ROWS_2TOK_SUM(b + 0u, b + 1u, s01);
-    Q6K_QUAD_2ROWS_2TOK_SUM(b + 2u, b + 3u, s23);
+    Q6K_2R_I8Q_2TOK_SUM(b + 0u, b + 1u, s01);
+    Q6K_2R_I8Q_2TOK_SUM(b + 2u, b + 3u, s23);
     __m128i sr0 = _mm_unpacklo_epi64(s01, s23);
     __m128i sr1 = _mm_unpackhi_epi64(s01, s23);
     __m256 fs8 = _mm256_cvtepi32_ps(
@@ -4069,7 +4001,7 @@ q6k_quad_2rows_u8_impl(const uint8_t *__restrict__ p0,
   }
   for (; b + 1u < b_end; b += 2u) {
     __m128i s4;
-    Q6K_QUAD_2ROWS_2TOK_SUM(b + 0u, b + 1u, s4);
+    Q6K_2R_I8Q_2TOK_SUM(b + 0u, b + 1u, s4);
     __m128 fs4 = _mm_cvtepi32_ps(s4);
     __m128 d2 = _mm_castpd_ps(_mm_set1_pd(*(const double *)(d_row + b)));
     __m128 dw4 = _mm_setr_ps(dw0, dw0, dw1, dw1);
@@ -4086,17 +4018,21 @@ q6k_quad_2rows_u8_impl(const uint8_t *__restrict__ p0,
     _mm_storel_pi((__m64 *)(out0 + b), res);
     _mm_storeh_pi((__m64 *)(out1 + b), res);
   }
-#undef Q6K_QUAD_2ROWS_2TOK_SUM
+#undef Q6K_2R_I8Q_2TOK_SUM
   if (b < b_end) {
-    const int8_t *qsb = qs_row[b];
-    __m512i x0 = _mm512_load_si512((const void *)(qsb + 0));
-    __m512i x1 = _mm512_load_si512((const void *)(qsb + 64));
-    __m512i a0_01 = Q6K_QUAD_DP2(nb0_01, x0, w0_0, x1, w0_1);
-    __m512i a1_01 = Q6K_QUAD_DP2(nb1_01, x0, w1_0, x1, w1_1);
-    x0 = _mm512_load_si512((const void *)(qsb + 128));
-    x1 = _mm512_load_si512((const void *)(qsb + 192));
-    __m512i a0_23 = Q6K_QUAD_DP2(nb0_23, x0, w0_2, x1, w0_3);
-    __m512i a1_23 = Q6K_QUAD_DP2(nb1_23, x0, w1_2, x1, w1_3);
+    const BlockQ8KQuadI8 *sl = &i8q_row[b];
+    __m512i x0 = _mm512_load_si512((const void *)(sl->qs + 0));
+    __m512i x1 = _mm512_load_si512((const void *)(sl->qs + 64));
+    __m512i a0_01 = _mm512_dpbusd_epi32(
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl->bx01), u0_0, x0), u0_1, x1);
+    __m512i a1_01 = _mm512_dpbusd_epi32(
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl->bx01), u1_0, x0), u1_1, x1);
+    x0 = _mm512_load_si512((const void *)(sl->qs + 128));
+    x1 = _mm512_load_si512((const void *)(sl->qs + 192));
+    __m512i a0_23 = _mm512_dpbusd_epi32(
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl->bx23), u0_2, x0), u0_3, x1);
+    __m512i a1_23 = _mm512_dpbusd_epi32(
+        _mm512_dpbusd_epi32(q6k_load512_mem(sl->bx23), u1_2, x0), u1_3, x1);
     __m512i p0v = _mm512_madd_epi16(_mm512_packs_epi32(a0_01, a0_23), sq0);
     __m512i p1v = _mm512_madd_epi16(_mm512_packs_epi32(a1_01, a1_23), sq1);
     int32_t s0 = hsum4_lane_epi32_lo(fold512_to_128_epi32(p0v));
@@ -4114,81 +4050,28 @@ q6k_quad_2rows_u8_impl(const uint8_t *__restrict__ p0,
                                            _mm_set_ss(out1[b])));
     }
   }
-#undef Q6K_QUAD_DP2
 }
 
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-q6k_quad_2rows_u8_first_intel(const uint8_t *__restrict__ p0,
-                              const uint8_t *__restrict__ p1,
-                              const int8_t (*__restrict__ qs_row)[256],
-                              const float *__restrict__ d_row, unsigned b_start,
-                              unsigned b_end, float *__restrict__ out0,
-                              float *__restrict__ out1) {
-  q6k_quad_2rows_u8_impl(p0, p1, qs_row, d_row, b_start, b_end, 1, 1, out0,
-                         out1);
+q6k_quad_i8_2rows_first(const uint8_t *__restrict__ p0,
+                        const uint8_t *__restrict__ p1,
+                        const BlockQ8KQuadI8 *__restrict__ i8q_row,
+                        const float *__restrict__ d_row, unsigned b_start,
+                        unsigned b_end, float *__restrict__ out0,
+                        float *__restrict__ out1) {
+  q6k_quad_i8_2rows_impl(p0, p1, i8q_row, d_row, b_start, b_end, 1, out0, out1);
 }
 
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-q6k_quad_2rows_u8_acc_intel(const uint8_t *__restrict__ p0,
-                            const uint8_t *__restrict__ p1,
-                            const int8_t (*__restrict__ qs_row)[256],
-                            const float *__restrict__ d_row, unsigned b_start,
-                            unsigned b_end, float *__restrict__ out0,
-                            float *__restrict__ out1) {
-  q6k_quad_2rows_u8_impl(p0, p1, qs_row, d_row, b_start, b_end, 0, 1, out0,
-                         out1);
-}
-
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-q6k_quad_2rows_u8_first_amd(const uint8_t *__restrict__ p0,
-                            const uint8_t *__restrict__ p1,
-                            const int8_t (*__restrict__ qs_row)[256],
-                            const float *__restrict__ d_row, unsigned b_start,
-                            unsigned b_end, float *__restrict__ out0,
-                            float *__restrict__ out1) {
-  q6k_quad_2rows_u8_impl(p0, p1, qs_row, d_row, b_start, b_end, 1, 0, out0,
-                         out1);
-}
-
-__attribute__((noinline,
-               target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) static void
-q6k_quad_2rows_u8_acc_amd(const uint8_t *__restrict__ p0,
-                          const uint8_t *__restrict__ p1,
-                          const int8_t (*__restrict__ qs_row)[256],
-                          const float *__restrict__ d_row, unsigned b_start,
-                          unsigned b_end, float *__restrict__ out0,
-                          float *__restrict__ out1) {
-  q6k_quad_2rows_u8_impl(p0, p1, qs_row, d_row, b_start, b_end, 0, 0, out0,
-                         out1);
-}
-
-static inline void q6k_quad_2rows_u8_first(
-    const uint8_t *__restrict__ p0, const uint8_t *__restrict__ p1,
-    const int8_t (*__restrict__ qs_row)[256], const float *__restrict__ d_row,
-    unsigned b_start, unsigned b_end, float *__restrict__ out0,
-    float *__restrict__ out1) {
-  if (quant_is_intel())
-    q6k_quad_2rows_u8_first_intel(p0, p1, qs_row, d_row, b_start, b_end, out0,
-                                  out1);
-  else
-    q6k_quad_2rows_u8_first_amd(p0, p1, qs_row, d_row, b_start, b_end, out0,
-                                out1);
-}
-
-static inline void q6k_quad_2rows_u8_acc(
-    const uint8_t *__restrict__ p0, const uint8_t *__restrict__ p1,
-    const int8_t (*__restrict__ qs_row)[256], const float *__restrict__ d_row,
-    unsigned b_start, unsigned b_end, float *__restrict__ out0,
-    float *__restrict__ out1) {
-  if (quant_is_intel())
-    q6k_quad_2rows_u8_acc_intel(p0, p1, qs_row, d_row, b_start, b_end, out0,
-                                out1);
-  else
-    q6k_quad_2rows_u8_acc_amd(p0, p1, qs_row, d_row, b_start, b_end, out0,
-                              out1);
+q6k_quad_i8_2rows_acc(const uint8_t *__restrict__ p0,
+                      const uint8_t *__restrict__ p1,
+                      const BlockQ8KQuadI8 *__restrict__ i8q_row,
+                      const float *__restrict__ d_row, unsigned b_start,
+                      unsigned b_end, float *__restrict__ out0,
+                      float *__restrict__ out1) {
+  q6k_quad_i8_2rows_impl(p0, p1, i8q_row, d_row, b_start, b_end, 0, out0, out1);
 }
 
 #if AIAH_ENABLE_AVX512_DUAL_FMA
@@ -4559,39 +4442,19 @@ dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
   if (quant_batch_u8_act) {
     for (unsigned bi = 0; bi < nb; bi++) {
       prefetch_q6k_block_l2(p + 210 * 3);
-      __m512i w0, w1, w2, w3, nb01, nb23, sq;
+      __m512i u0, u1, u2, u3, sq;
       float dw;
-      q6k_vnni_unpack_quad_u8(p, &w0, &w1, &w2, &w3, &nb01, &nb23, &sq, &dw);
+      q6k_vnni_unpack_quad_i8(p, &u0, &u1, &u2, &u3, &sq, &dw);
       __m128 dw4 = _mm_set1_ps(dw);
-      const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
+      const BlockQ8KQuadI8 *i8q_row = act_q8_k_i8q[bi];
       float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
       const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
       unsigned b = 0;
       for (; b + 3u < batch_n; b += 4u) {
-        __m512i a0 = q6k_quad_u8_dot_block(
-            w0, w1, w2, w3, nb01, nb23, sq,
-            _mm512_load_si512((const void *)(qs_row[b + 0u] + 0)),
-            _mm512_load_si512((const void *)(qs_row[b + 0u] + 64)),
-            _mm512_load_si512((const void *)(qs_row[b + 0u] + 128)),
-            _mm512_load_si512((const void *)(qs_row[b + 0u] + 192)));
-        __m512i a1 = q6k_quad_u8_dot_block(
-            w0, w1, w2, w3, nb01, nb23, sq,
-            _mm512_load_si512((const void *)(qs_row[b + 1u] + 0)),
-            _mm512_load_si512((const void *)(qs_row[b + 1u] + 64)),
-            _mm512_load_si512((const void *)(qs_row[b + 1u] + 128)),
-            _mm512_load_si512((const void *)(qs_row[b + 1u] + 192)));
-        __m512i a2 = q6k_quad_u8_dot_block(
-            w0, w1, w2, w3, nb01, nb23, sq,
-            _mm512_load_si512((const void *)(qs_row[b + 2u] + 0)),
-            _mm512_load_si512((const void *)(qs_row[b + 2u] + 64)),
-            _mm512_load_si512((const void *)(qs_row[b + 2u] + 128)),
-            _mm512_load_si512((const void *)(qs_row[b + 2u] + 192)));
-        __m512i a3 = q6k_quad_u8_dot_block(
-            w0, w1, w2, w3, nb01, nb23, sq,
-            _mm512_load_si512((const void *)(qs_row[b + 3u] + 0)),
-            _mm512_load_si512((const void *)(qs_row[b + 3u] + 64)),
-            _mm512_load_si512((const void *)(qs_row[b + 3u] + 128)),
-            _mm512_load_si512((const void *)(qs_row[b + 3u] + 192)));
+        __m512i a0 = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, &i8q_row[b + 0u]);
+        __m512i a1 = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, &i8q_row[b + 1u]);
+        __m512i a2 = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, &i8q_row[b + 2u]);
+        __m512i a3 = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, &i8q_row[b + 3u]);
         __m128i sums4 = hsum4x16_512_epi32(a0, a1, a2, a3);
         __m128 d4 = _mm_mul_ps(dw4, _mm_load_ps(d_row + b));
         _mm_storeu_ps(out_vals + b,
@@ -4599,12 +4462,7 @@ dot_q6_k_batch_avx512_vnni(const uint8_t *p, unsigned width, unsigned batch_n,
                                    _mm_loadu_ps(out_vals + b)));
       }
       for (; b < batch_n; b++) {
-        __m512i a0 = q6k_quad_u8_dot_block(
-            w0, w1, w2, w3, nb01, nb23, sq,
-            _mm512_load_si512((const void *)(qs_row[b] + 0)),
-            _mm512_load_si512((const void *)(qs_row[b] + 64)),
-            _mm512_load_si512((const void *)(qs_row[b] + 128)),
-            _mm512_load_si512((const void *)(qs_row[b] + 192)));
+        __m512i a0 = q6k_quad_i8_dot_block(u0, u1, u2, u3, sq, &i8q_row[b]);
         int32_t s = hsum4_lane_epi32_lo(fold512_to_128_epi32(a0));
         out_vals[b] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw * d_row[b]),
                                                  _mm_set_ss((float)s),
@@ -4688,7 +4546,6 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
                                  float *out0, float *out1) {
   unsigned nb = width / 256u;
   if (quant_batch_u8_act) {
-    const int is_intel = quant_is_intel();
 #if AIAH_ENABLE_AVX512_DUAL_FMA
     if (use_avx512_dual_fma) {
       for (unsigned bi = 0; bi < nb; bi++) {
@@ -4713,21 +4570,12 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
       prefetch_q6k_block_l2(p1 + 210 * 3);
       float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
       const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
-      if (is_intel) {
-        if (bi == 0u)
-          q6k_quad_2rows_u8_first_intel(p0, p1, act_q8_k_qs[bi], d_row, 0u,
-                                        batch_n, out0, out1);
-        else
-          q6k_quad_2rows_u8_acc_intel(p0, p1, act_q8_k_qs[bi], d_row, 0u,
-                                      batch_n, out0, out1);
-      } else {
-        if (bi == 0u)
-          q6k_quad_2rows_u8_first_amd(p0, p1, act_q8_k_qs[bi], d_row, 0u,
-                                      batch_n, out0, out1);
-        else
-          q6k_quad_2rows_u8_acc_amd(p0, p1, act_q8_k_qs[bi], d_row, 0u, batch_n,
-                                    out0, out1);
-      }
+      if (bi == 0u)
+        q6k_quad_i8_2rows_first(p0, p1, act_q8_k_i8q[bi], d_row, 0u, batch_n,
+                                out0, out1);
+      else
+        q6k_quad_i8_2rows_acc(p0, p1, act_q8_k_i8q[bi], d_row, 0u, batch_n,
+                              out0, out1);
       p0 += 210;
       p1 += 210;
     }
@@ -4751,8 +4599,8 @@ dot_q6_k_2rows_batch_avx512_vnni(const uint8_t *p0, const uint8_t *p1,
 }
 
 // K-outer (bi-outer) Q6_K GEMM:
-// Hoists invariant strides/pointers and dispatches to B2 Port-5 FMA microkernel
-// on Intel dual-512b FMA CPUs, with L1d-staggered act_q8_k_qs_banks (A3).
+// Unified 4-row Quad-i8 MEM-bx prefill microkernel with b_step=64 (64 * 384 B
+// = 24 KiB <= 32 KiB L1d on Zen 4 and <= 48 KiB on ICL/SPR).
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
@@ -4761,14 +4609,41 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
                                 float out_tile[][AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
   if (quant_batch_u8_act) {
-    const size_t rb2 = row_bytes * 2u;
-    const int is_intel = quant_is_intel();
+    const size_t rb4 = row_bytes * 4u;
 #if AIAH_ENABLE_AVX512_DUAL_FMA
-    const int dual_fma = use_avx512_dual_fma;
+    if (use_avx512_dual_fma) {
+      const size_t rb2 = row_bytes * 2u;
+      const unsigned b_step_f5 = (batch_n <= 96u) ? batch_n : 64u;
+      for (unsigned bi = 0; bi < nb; bi++) {
+        const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
+        float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
+        const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
+        const uint8_t *b_base = base + (size_t)bi * 210u;
+        int first_bi = (bi == 0u);
+        for (unsigned b0 = 0; b0 < batch_n; b0 += b_step_f5) {
+          unsigned b_end = b0 + b_step_f5;
+          if (b_end > batch_n)
+            b_end = batch_n;
+          const uint8_t *p0 = b_base;
+          const uint8_t *p1 = b_base + row_bytes;
+          for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+            if (first_bi)
+              q6k_quad_2rows_u8_f5_first(p0, p1, qs_row, d_row, b0, b_end,
+                                         out_tile[rr + 0u], out_tile[rr + 1u]);
+            else
+              q6k_quad_2rows_u8_f5_acc(p0, p1, qs_row, d_row, b0, b_end,
+                                       out_tile[rr + 0u], out_tile[rr + 1u]);
+            p0 += rb2;
+            p1 += rb2;
+          }
+        }
+      }
+      return;
+    }
 #endif
-    const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
+    const unsigned b_step = 64u;
     for (unsigned bi = 0; bi < nb; bi++) {
-      const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
+      const BlockQ8KQuadI8 *i8q_row = act_q8_k_i8q[bi];
       float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
       const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
       const uint8_t *b_base = base + (size_t)bi * 210u;
@@ -4778,47 +4653,44 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
         unsigned b_end = b0 + b_step;
         if (b_end > batch_n)
           b_end = batch_n;
+        unsigned n_tok = b_end - b0;
+        const BlockQ8KQuadI8 *i8q_sub = i8q_row + b0;
+        const float *d_sub = d_row + b0;
         const uint8_t *p0 = b_base;
-        const uint8_t *p1 = b_base + row_bytes;
+        unsigned rr = 0u;
 #pragma clang loop unroll(disable)
-        for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+        for (; rr + 3u < n_rows; rr += 4u) {
           if (b0 == 0u) {
-            if (rr + 3u < n_rows) {
-              prefetch_q6k_block_l2(p0 + rb2);
-              prefetch_q6k_block_l2(p1 + rb2);
+            if (rr + 7u < n_rows) {
+              const uint8_t *np = p0 + rb4;
+              prefetch_q6k_block_l2(np);
+              prefetch_q6k_block_l2(np + row_bytes);
+              prefetch_q6k_block_l2(np + row_bytes * 2u);
+              prefetch_q6k_block_l2(np + row_bytes * 3u);
             } else if (bi + 1u < nb) {
               prefetch_q6k_block_l2(b_next);
               prefetch_q6k_block_l2(b_next + row_bytes);
+              prefetch_q6k_block_l2(b_next + row_bytes * 2u);
+              prefetch_q6k_block_l2(b_next + row_bytes * 3u);
             }
           }
-#if AIAH_ENABLE_AVX512_DUAL_FMA
-          if (dual_fma) {
-            if (first_bi)
-              q6k_quad_2rows_u8_f5_first(p0, p1, qs_row, d_row, b0, b_end,
-                                         out_tile[rr + 0u], out_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_f5_acc(p0, p1, qs_row, d_row, b0, b_end,
-                                       out_tile[rr + 0u], out_tile[rr + 1u]);
-          } else
-#endif
-          if (is_intel) {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_intel(p0, p1, qs_row, d_row, b0, b_end,
-                                            out_tile[rr + 0u],
-                                            out_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_intel(p0, p1, qs_row, d_row, b0, b_end,
-                                          out_tile[rr + 0u], out_tile[rr + 1u]);
-          } else {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_amd(p0, p1, qs_row, d_row, b0, b_end,
-                                          out_tile[rr + 0u], out_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_amd(p0, p1, qs_row, d_row, b0, b_end,
-                                        out_tile[rr + 0u], out_tile[rr + 1u]);
-          }
-          p0 += rb2;
-          p1 += rb2;
+          if (first_bi)
+            q6k_quad_i8_4rows_first(p0, row_bytes, i8q_sub, d_sub, n_tok,
+                                    &out_tile[rr][b0]);
+          else
+            q6k_quad_i8_4rows_acc(p0, row_bytes, i8q_sub, d_sub, n_tok,
+                                  &out_tile[rr][b0]);
+          p0 += rb4;
+        }
+        for (; rr + 1u < n_rows; rr += 2u) {
+          if (first_bi)
+            q6k_quad_i8_2rows_first(p0, p0 + row_bytes, i8q_row, d_row, b0,
+                                    b_end, out_tile[rr + 0u],
+                                    out_tile[rr + 1u]);
+          else
+            q6k_quad_i8_2rows_acc(p0, p0 + row_bytes, i8q_row, d_row, b0, b_end,
+                                  out_tile[rr + 0u], out_tile[rr + 1u]);
+          p0 += row_bytes * 2u;
         }
       }
     }
@@ -4872,15 +4744,56 @@ dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *__restrict__ bg,
                                        float u_tile[][AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
   if (quant_batch_u8_act) {
-    const size_t rbg2 = rbg * 2u;
-    const size_t rbu2 = rbu * 2u;
-    const int is_intel = quant_is_intel();
+    const size_t rbg4 = rbg * 4u;
+    const size_t rbu4 = rbu * 4u;
 #if AIAH_ENABLE_AVX512_DUAL_FMA
-    const int dual_fma = use_avx512_dual_fma;
+    if (use_avx512_dual_fma) {
+      const size_t rbg2 = rbg * 2u;
+      const size_t rbu2 = rbu * 2u;
+      const unsigned b_step_f5 = (batch_n <= 96u) ? batch_n : 64u;
+      for (unsigned bi = 0; bi < nb; bi++) {
+        const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
+        float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
+        const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
+        const uint8_t *bg_base = bg + (size_t)bi * 210u;
+        const uint8_t *bu_base = bu + (size_t)bi * 210u;
+        int first_bi = (bi == 0u);
+        for (unsigned b0 = 0; b0 < batch_n; b0 += b_step_f5) {
+          unsigned b_end = b0 + b_step_f5;
+          if (b_end > batch_n)
+            b_end = batch_n;
+          const uint8_t *pg0 = bg_base;
+          const uint8_t *pg1 = bg_base + rbg;
+          for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+            if (first_bi)
+              q6k_quad_2rows_u8_f5_first(pg0, pg1, qs_row, d_row, b0, b_end,
+                                         g_tile[rr + 0u], g_tile[rr + 1u]);
+            else
+              q6k_quad_2rows_u8_f5_acc(pg0, pg1, qs_row, d_row, b0, b_end,
+                                       g_tile[rr + 0u], g_tile[rr + 1u]);
+            pg0 += rbg2;
+            pg1 += rbg2;
+          }
+          const uint8_t *pu0 = bu_base;
+          const uint8_t *pu1 = bu_base + rbu;
+          for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+            if (first_bi)
+              q6k_quad_2rows_u8_f5_first(pu0, pu1, qs_row, d_row, b0, b_end,
+                                         u_tile[rr + 0u], u_tile[rr + 1u]);
+            else
+              q6k_quad_2rows_u8_f5_acc(pu0, pu1, qs_row, d_row, b0, b_end,
+                                       u_tile[rr + 0u], u_tile[rr + 1u]);
+            pu0 += rbu2;
+            pu1 += rbu2;
+          }
+        }
+      }
+      return;
+    }
 #endif
-    const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
+    const unsigned b_step = 64u;
     for (unsigned bi = 0; bi < nb; bi++) {
-      const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
+      const BlockQ8KQuadI8 *i8q_row = act_q8_k_i8q[bi];
       float d_buf[AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
       const float *d_row = q8k_batch_d_row(bi, batch_n, d_buf);
       const uint8_t *bg_base = bg + (size_t)bi * 210u;
@@ -4890,90 +4803,82 @@ dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *__restrict__ bg,
         unsigned b_end = b0 + b_step;
         if (b_end > batch_n)
           b_end = batch_n;
+        unsigned n_tok = b_end - b0;
+        const BlockQ8KQuadI8 *i8q_sub = i8q_row + b0;
+        const float *d_sub = d_row + b0;
         // Run all n_rows of bg (ffn_gate) first, then all n_rows of bu
-        // (ffn_up): cuts active weight streams 4 -> 2 while keeping 100% L1d
-        // qs_row[bi] reuse and 0-ULP identical math.
+        // (ffn_up): cuts active weight streams while keeping 100% L1d
+        // i8q_row[bi] reuse and 0-ULP identical math.
         const uint8_t *pg0 = bg_base;
-        const uint8_t *pg1 = bg_base + rbg;
+        unsigned rr = 0u;
 #pragma clang loop unroll(disable)
-        for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+        for (; rr + 3u < n_rows; rr += 4u) {
           if (b0 == 0u) {
-            if (rr + 3u < n_rows) {
-              prefetch_q6k_block_l2(pg0 + rbg2);
-              prefetch_q6k_block_l2(pg1 + rbg2);
+            if (rr + 7u < n_rows) {
+              const uint8_t *np = pg0 + rbg4;
+              prefetch_q6k_block_l2(np);
+              prefetch_q6k_block_l2(np + rbg);
+              prefetch_q6k_block_l2(np + rbg * 2u);
+              prefetch_q6k_block_l2(np + rbg * 3u);
             } else {
               prefetch_q6k_block_l2(bu_base);
               prefetch_q6k_block_l2(bu_base + rbu);
+              prefetch_q6k_block_l2(bu_base + rbu * 2u);
+              prefetch_q6k_block_l2(bu_base + rbu * 3u);
             }
           }
-#if AIAH_ENABLE_AVX512_DUAL_FMA
-          if (dual_fma) {
-            if (first_bi)
-              q6k_quad_2rows_u8_f5_first(pg0, pg1, qs_row, d_row, b0, b_end,
-                                         g_tile[rr + 0u], g_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_f5_acc(pg0, pg1, qs_row, d_row, b0, b_end,
-                                       g_tile[rr + 0u], g_tile[rr + 1u]);
-          } else
-#endif
-          if (is_intel) {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_intel(pg0, pg1, qs_row, d_row, b0, b_end,
-                                            g_tile[rr + 0u], g_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_intel(pg0, pg1, qs_row, d_row, b0, b_end,
-                                          g_tile[rr + 0u], g_tile[rr + 1u]);
-          } else {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_amd(pg0, pg1, qs_row, d_row, b0, b_end,
-                                          g_tile[rr + 0u], g_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_amd(pg0, pg1, qs_row, d_row, b0, b_end,
-                                        g_tile[rr + 0u], g_tile[rr + 1u]);
-          }
-          pg0 += rbg2;
-          pg1 += rbg2;
+          if (first_bi)
+            q6k_quad_i8_4rows_first(pg0, rbg, i8q_sub, d_sub, n_tok,
+                                    &g_tile[rr][b0]);
+          else
+            q6k_quad_i8_4rows_acc(pg0, rbg, i8q_sub, d_sub, n_tok,
+                                  &g_tile[rr][b0]);
+          pg0 += rbg4;
+        }
+        for (; rr + 1u < n_rows; rr += 2u) {
+          if (first_bi)
+            q6k_quad_i8_2rows_first(pg0, pg0 + rbg, i8q_row, d_row, b0, b_end,
+                                    g_tile[rr + 0u], g_tile[rr + 1u]);
+          else
+            q6k_quad_i8_2rows_acc(pg0, pg0 + rbg, i8q_row, d_row, b0, b_end,
+                                  g_tile[rr + 0u], g_tile[rr + 1u]);
+          pg0 += rbg * 2u;
         }
         const uint8_t *pu0 = bu_base;
-        const uint8_t *pu1 = bu_base + rbu;
+        rr = 0u;
 #pragma clang loop unroll(disable)
-        for (unsigned rr = 0; rr + 1u < n_rows; rr += 2u) {
+        for (; rr + 3u < n_rows; rr += 4u) {
           if (b0 == 0u) {
-            if (rr + 3u < n_rows) {
-              prefetch_q6k_block_l2(pu0 + rbu2);
-              prefetch_q6k_block_l2(pu1 + rbu2);
+            if (rr + 7u < n_rows) {
+              const uint8_t *np = pu0 + rbu4;
+              prefetch_q6k_block_l2(np);
+              prefetch_q6k_block_l2(np + rbu);
+              prefetch_q6k_block_l2(np + rbu * 2u);
+              prefetch_q6k_block_l2(np + rbu * 3u);
             } else if (bi + 1u < nb) {
-              prefetch_q6k_block_l2(bg_base + 210u);
-              prefetch_q6k_block_l2(bg_base + rbg + 210u);
+              const uint8_t *nbg = bg_base + 210u;
+              prefetch_q6k_block_l2(nbg);
+              prefetch_q6k_block_l2(nbg + rbg);
+              prefetch_q6k_block_l2(nbg + rbg * 2u);
+              prefetch_q6k_block_l2(nbg + rbg * 3u);
             }
           }
-#if AIAH_ENABLE_AVX512_DUAL_FMA
-          if (dual_fma) {
-            if (first_bi)
-              q6k_quad_2rows_u8_f5_first(pu0, pu1, qs_row, d_row, b0, b_end,
-                                         u_tile[rr + 0u], u_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_f5_acc(pu0, pu1, qs_row, d_row, b0, b_end,
-                                       u_tile[rr + 0u], u_tile[rr + 1u]);
-          } else
-#endif
-          if (is_intel) {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_intel(pu0, pu1, qs_row, d_row, b0, b_end,
-                                            u_tile[rr + 0u], u_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_intel(pu0, pu1, qs_row, d_row, b0, b_end,
-                                          u_tile[rr + 0u], u_tile[rr + 1u]);
-          } else {
-            if (first_bi)
-              q6k_quad_2rows_u8_first_amd(pu0, pu1, qs_row, d_row, b0, b_end,
-                                          u_tile[rr + 0u], u_tile[rr + 1u]);
-            else
-              q6k_quad_2rows_u8_acc_amd(pu0, pu1, qs_row, d_row, b0, b_end,
-                                        u_tile[rr + 0u], u_tile[rr + 1u]);
-          }
-          pu0 += rbu2;
-          pu1 += rbu2;
+          if (first_bi)
+            q6k_quad_i8_4rows_first(pu0, rbu, i8q_sub, d_sub, n_tok,
+                                    &u_tile[rr][b0]);
+          else
+            q6k_quad_i8_4rows_acc(pu0, rbu, i8q_sub, d_sub, n_tok,
+                                  &u_tile[rr][b0]);
+          pu0 += rbu4;
+        }
+        for (; rr + 1u < n_rows; rr += 2u) {
+          if (first_bi)
+            q6k_quad_i8_2rows_first(pu0, pu0 + rbu, i8q_row, d_row, b0, b_end,
+                                    u_tile[rr + 0u], u_tile[rr + 1u]);
+          else
+            q6k_quad_i8_2rows_acc(pu0, pu0 + rbu, i8q_row, d_row, b0, b_end,
+                                  u_tile[rr + 0u], u_tile[rr + 1u]);
+          pu0 += rbu * 2u;
         }
       }
     }
@@ -5038,9 +4943,6 @@ extern void dot_q6_k_4rows_strided_avx512_vnni(const uint8_t *__restrict__ base,
                                                size_t next_row_bytes,
                                                float out4[4]);
 #if AIAH_ENABLE_BATCH_PREFILL
-extern void dot_q6_k_4rows_slot0_u8_avx512_vnni(
-    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
-    const uint8_t *next_p0, size_t next_row_bytes, float *__restrict__ out4);
 #if AIAH_ENABLE_AVX512_DUAL_FMA
 extern void dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(
     const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
@@ -5048,15 +4950,11 @@ extern void dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(
 #endif
 extern float dot_q6_k_batch_slot_avx512_vnni(const uint8_t *__restrict__ p,
                                              unsigned width, unsigned b);
-extern void dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+extern void dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
     const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
     unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
     const float *__restrict__ d_base, size_t d_stride,
     float *__restrict__ out_base, size_t out_stride);
-extern void dot_q6_k_4rows_spec_u8_avx512_vnni(
-    const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
-    unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
-    float (*__restrict__ out_bx4)[4]);
 #if AIAH_ENABLE_AVX512_DUAL_FMA
 extern void dot_q6_k_4rows_spec_u8_f5_avx512_vnni(
     const uint8_t *__restrict__ base, size_t row_bytes, unsigned width,
@@ -7214,7 +7112,7 @@ dot_q8_0_4rows_spec_zen4_avx512_vnni(
     unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
     const float *__restrict__ s0_base, const float *__restrict__ s1_base,
     const int32_t *__restrict__ xs0_base, const int32_t *__restrict__ xs1_base,
-    size_t meta_stride, float (*__restrict__ out_bx4)[4]) {
+    size_t meta_stride, float *__restrict__ out_base, size_t out_stride) {
   unsigned np = width >> 6;
   const uint8_t *p0 = base;
   const uint8_t *p1 = base + row_bytes;
@@ -7267,27 +7165,27 @@ dot_q8_0_4rows_spec_zen4_avx512_vnni(
   __m512 c1 = _mm512_shuffle_ps(t0, t2, 0xee);
   __m512 c2 = _mm512_shuffle_ps(t1, t3, 0x44);
   __m512 c3 = _mm512_shuffle_ps(t1, t3, 0xee);
-  _mm_storeu_ps(out_bx4[0], _mm512_castps512_ps128(c0));
-  if (batch_n > 1u) _mm_storeu_ps(out_bx4[1], _mm512_castps512_ps128(c1));
-  if (batch_n > 2u) _mm_storeu_ps(out_bx4[2], _mm512_castps512_ps128(c2));
-  if (batch_n > 3u) _mm_storeu_ps(out_bx4[3], _mm512_castps512_ps128(c3));
+  _mm_storeu_ps(out_base + 0u * out_stride, _mm512_castps512_ps128(c0));
+  if (batch_n > 1u) _mm_storeu_ps(out_base + 1u * out_stride, _mm512_castps512_ps128(c1));
+  if (batch_n > 2u) _mm_storeu_ps(out_base + 2u * out_stride, _mm512_castps512_ps128(c2));
+  if (batch_n > 3u) _mm_storeu_ps(out_base + 3u * out_stride, _mm512_castps512_ps128(c3));
   if (batch_n > 4u) {
-    _mm_storeu_ps(out_bx4[4], _mm512_extractf32x4_ps(c0, 1));
-    if (batch_n > 5u) _mm_storeu_ps(out_bx4[5], _mm512_extractf32x4_ps(c1, 1));
-    if (batch_n > 6u) _mm_storeu_ps(out_bx4[6], _mm512_extractf32x4_ps(c2, 1));
-    if (batch_n > 7u) _mm_storeu_ps(out_bx4[7], _mm512_extractf32x4_ps(c3, 1));
+    _mm_storeu_ps(out_base + 4u * out_stride, _mm512_extractf32x4_ps(c0, 1));
+    if (batch_n > 5u) _mm_storeu_ps(out_base + 5u * out_stride, _mm512_extractf32x4_ps(c1, 1));
+    if (batch_n > 6u) _mm_storeu_ps(out_base + 6u * out_stride, _mm512_extractf32x4_ps(c2, 1));
+    if (batch_n > 7u) _mm_storeu_ps(out_base + 7u * out_stride, _mm512_extractf32x4_ps(c3, 1));
   }
   if (batch_n > 8u) {
-    _mm_storeu_ps(out_bx4[8], _mm512_extractf32x4_ps(c0, 2));
-    if (batch_n > 9u) _mm_storeu_ps(out_bx4[9], _mm512_extractf32x4_ps(c1, 2));
-    if (batch_n > 10u) _mm_storeu_ps(out_bx4[10], _mm512_extractf32x4_ps(c2, 2));
-    if (batch_n > 11u) _mm_storeu_ps(out_bx4[11], _mm512_extractf32x4_ps(c3, 2));
+    _mm_storeu_ps(out_base + 8u * out_stride, _mm512_extractf32x4_ps(c0, 2));
+    if (batch_n > 9u) _mm_storeu_ps(out_base + 9u * out_stride, _mm512_extractf32x4_ps(c1, 2));
+    if (batch_n > 10u) _mm_storeu_ps(out_base + 10u * out_stride, _mm512_extractf32x4_ps(c2, 2));
+    if (batch_n > 11u) _mm_storeu_ps(out_base + 11u * out_stride, _mm512_extractf32x4_ps(c3, 2));
   }
   if (batch_n > 12u) {
-    _mm_storeu_ps(out_bx4[12], _mm512_extractf32x4_ps(c0, 3));
-    if (batch_n > 13u) _mm_storeu_ps(out_bx4[13], _mm512_extractf32x4_ps(c1, 3));
-    if (batch_n > 14u) _mm_storeu_ps(out_bx4[14], _mm512_extractf32x4_ps(c2, 3));
-    if (batch_n > 15u) _mm_storeu_ps(out_bx4[15], _mm512_extractf32x4_ps(c3, 3));
+    _mm_storeu_ps(out_base + 12u * out_stride, _mm512_extractf32x4_ps(c0, 3));
+    if (batch_n > 13u) _mm_storeu_ps(out_base + 13u * out_stride, _mm512_extractf32x4_ps(c1, 3));
+    if (batch_n > 14u) _mm_storeu_ps(out_base + 14u * out_stride, _mm512_extractf32x4_ps(c2, 3));
+    if (batch_n > 15u) _mm_storeu_ps(out_base + 15u * out_stride, _mm512_extractf32x4_ps(c3, 3));
   }
 }
 
@@ -7300,12 +7198,12 @@ dot_q8_0_4rows_spec_with_meta_avx512_vnni(
     unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
     const float *__restrict__ s0_base, const float *__restrict__ s1_base,
     const int32_t *__restrict__ xs0_base, const int32_t *__restrict__ xs1_base,
-    size_t meta_stride, float (*__restrict__ out_bx4)[4]) {
+    size_t meta_stride, float *__restrict__ out_base, size_t out_stride) {
   if (!quant_is_intel()) {
     dot_q8_0_4rows_spec_zen4_avx512_vnni(base, row_bytes, width, batch_n,
                                          next_p0, next_row_bytes, s0_base,
                                          s1_base, xs0_base, xs1_base,
-                                         meta_stride, out_bx4);
+                                         meta_stride, out_base, out_stride);
     return;
   }
   unsigned np = width >> 6;
@@ -7599,13 +7497,17 @@ dot_q8_0_4rows_spec_with_meta_avx512_vnni(
     __m128 t1_ = _mm_unpackhi_ps(r0_, r1_);                                    \
     __m128 t2_ = _mm_unpacklo_ps(r2_, r3_);                                    \
     __m128 t3_ = _mm_unpackhi_ps(r2_, r3_);                                    \
-    _mm_storeu_ps(out_bx4[(b0_) + 0u], _mm_movelh_ps(t0_, t2_));               \
+    _mm_storeu_ps(out_base + (size_t)((b0_) + 0u) * out_stride,                \
+                  _mm_movelh_ps(t0_, t2_));                                    \
     if (batch_n > (b0_) + 1u)                                                  \
-      _mm_storeu_ps(out_bx4[(b0_) + 1u], _mm_movehl_ps(t2_, t0_));             \
+      _mm_storeu_ps(out_base + (size_t)((b0_) + 1u) * out_stride,              \
+                    _mm_movehl_ps(t2_, t0_));                                  \
     if (batch_n > (b0_) + 2u)                                                  \
-      _mm_storeu_ps(out_bx4[(b0_) + 2u], _mm_movelh_ps(t1_, t3_));             \
+      _mm_storeu_ps(out_base + (size_t)((b0_) + 2u) * out_stride,              \
+                    _mm_movelh_ps(t1_, t3_));                                  \
     if (batch_n > (b0_) + 3u)                                                  \
-      _mm_storeu_ps(out_bx4[(b0_) + 3u], _mm_movehl_ps(t3_, t1_));             \
+      _mm_storeu_ps(out_base + (size_t)((b0_) + 3u) * out_stride,              \
+                    _mm_movehl_ps(t3_, t1_));                                  \
   } while (0)
 
   Q8_0_SPEC_STORE4(0u, tot_g0);
@@ -7631,13 +7533,13 @@ dot_q8_0_4rows_spec_avx512_vnni(const uint8_t *__restrict__ base,
     dot_q8_0_4rows_spec_with_meta_avx512_vnni(
         base, row_bytes, width, batch_n, next_p0, next_row_bytes,
         &meta.s0[0][0], &meta.s1[0][0], &meta.xs0[0][0], &meta.xs1[0][0], 16u,
-        out_bx4);
+        &out_bx4[0][0], 4u);
     return;
   }
   dot_q8_0_4rows_spec_with_meta_avx512_vnni(
       base, row_bytes, width, batch_n, next_p0, next_row_bytes,
       &act_q8_0_t_s0[0][0], &act_q8_0_t_s1[0][0], &act_q8_0_t_xsum0[0][0],
-      &act_q8_0_t_xsum1[0][0], AIAH_PREFILL_BATCH, out_bx4);
+      &act_q8_0_t_xsum1[0][0], AIAH_PREFILL_BATCH, &out_bx4[0][0], 4u);
 }
 
 // K-outer 16-row + 32-token L1d-strip vpdpbusd Q8_0 GEMM.
@@ -7758,7 +7660,7 @@ extern void dot_q8_0_4rows_spec_with_meta_avx512_vnni(
     unsigned batch_n, const uint8_t *next_p0, size_t next_row_bytes,
     const float *__restrict__ s0_base, const float *__restrict__ s1_base,
     const int32_t *__restrict__ xs0_base, const int32_t *__restrict__ xs1_base,
-    size_t meta_stride, float (*__restrict__ out_bx4)[4]);
+    size_t meta_stride, float *__restrict__ out_base, size_t out_stride);
 extern void dot_q8_0_4rows_spec_avx512_vnni(const uint8_t *__restrict__ base,
                                             size_t row_bytes, unsigned width,
                                             unsigned batch_n,
@@ -8129,6 +8031,9 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
   int local_found = *found_io;
   int local_nan = *nan_io;
   int used_stream = 0;
+  const float *d_spec_base =
+      act_q8_k_d_is_tok ? act_q8_k_d_tok[0] : &act_q8_k_batch_d[0][0];
+  size_t d_spec_stride = act_q8_k_d_is_tok ? 1u : (size_t)AIAH_PREFILL_BATCH;
   for (; r + 15u < end; r += 16u) {
     float buf[16] __attribute__((aligned(64)));
     const uint8_t *p0 = base + (size_t)r * row_bytes;
@@ -8137,14 +8042,18 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
     const uint8_t *p12 = p0 + row_bytes * 12u;
     const uint8_t *p16 =
         (r + 19u < end) ? (p0 + row_bytes * 16u) : (const uint8_t *)0;
-    dot_q6_k_4rows_slot0_u8_avx512_vnni(p0, row_bytes, width, p4, row_bytes,
-                                        &buf[0]);
-    dot_q6_k_4rows_slot0_u8_avx512_vnni(p4, row_bytes, width, p8, row_bytes,
-                                        &buf[4]);
-    dot_q6_k_4rows_slot0_u8_avx512_vnni(p8, row_bytes, width, p12, row_bytes,
-                                        &buf[8]);
-    dot_q6_k_4rows_slot0_u8_avx512_vnni(p12, row_bytes, width, p16, row_bytes,
-                                        &buf[12]);
+    dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
+        p0, row_bytes, width, 1u, p4, row_bytes, d_spec_base, d_spec_stride,
+        &buf[0], 16u);
+    dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
+        p4, row_bytes, width, 1u, p8, row_bytes, d_spec_base, d_spec_stride,
+        &buf[4], 16u);
+    dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
+        p8, row_bytes, width, 1u, p12, row_bytes, d_spec_base, d_spec_stride,
+        &buf[8], 16u);
+    dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
+        p12, row_bytes, width, 1u, p16, row_bytes, d_spec_base, d_spec_stride,
+        &buf[12], 16u);
     __m512 vb = _mm512_load_ps(buf);
     if (out) {
       if ((((uintptr_t)(out + r)) & 63u) == 0u) {
@@ -9390,7 +9299,7 @@ matvec_batch_worker_direct(unsigned tid, Tensor t, float *out,
             const uint8_t *p0 = base + (size_t)r * row_bytes;
             const uint8_t *np0 =
                 (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p0, row_bytes, t.width, batch_n, np0, row_bytes, d_spec_base,
                 d_spec_stride, out + r, stride);
           }
@@ -9480,21 +9389,13 @@ matvec_batch_worker_direct(unsigned tid, Tensor t, float *out,
       if (use_avx512_vnni && t.width <= QUANT_Q8_0_T_MAX_WIDTH &&
           (t.width & 63u) == 0u) {
         if (batch_n >= 2u && batch_n <= 16u) {
-          float out4[16][4] __attribute__((aligned(16)));
           for (; r + 3u < end; r += 4u) {
             const uint8_t *p0 = base + (size_t)r * row_bytes;
             const uint8_t *np0 =
                 (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
             dot_q8_0_4rows_spec_with_meta_avx512_vnni(
                 p0, row_bytes, t.width, batch_n, np0, row_bytes, q8_0_s0,
-                q8_0_s1, q8_0_xs0, q8_0_xs1, q8_0_meta_stride, out4);
-            for (unsigned b = 0; b < batch_n; b++) {
-              float *dst = out + (size_t)b * stride + r;
-              dst[0] = out4[b][0];
-              dst[1] = out4[b][1];
-              dst[2] = out4[b][2];
-              dst[3] = out4[b][3];
-            }
+                q8_0_s1, q8_0_xs0, q8_0_xs1, q8_0_meta_stride, out + r, stride);
           }
         } else if (batch_n >= 17u) {
           float tile[16][AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
@@ -9665,7 +9566,7 @@ matvec_batch_multi_worker(unsigned tid) {
               const uint8_t *p0 = base + (size_t)r * row_bytes;
               const uint8_t *np0 =
                   (r + 7u < r_end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-              dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                   p0, row_bytes, t.width, batch_n, np0, row_bytes, d_spec_base,
                   d_spec_stride, out + r, stride);
             }
@@ -9766,21 +9667,14 @@ matvec_batch_multi_worker(unsigned tid) {
               q8_0_xs1 = &q8_0_meta.xs1[0][0];
               q8_0_meta_stride = 16u;
             }
-            float out4[16][4] __attribute__((aligned(16)));
             for (; r + 3u < r_end; r += 4u) {
               const uint8_t *p0 = base + (size_t)r * row_bytes;
               const uint8_t *np0 =
                   (r + 7u < r_end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
               dot_q8_0_4rows_spec_with_meta_avx512_vnni(
                   p0, row_bytes, t.width, batch_n, np0, row_bytes, q8_0_s0,
-                  q8_0_s1, q8_0_xs0, q8_0_xs1, q8_0_meta_stride, out4);
-              for (unsigned b = 0; b < batch_n; b++) {
-                float *dst = out + (size_t)b * stride + r;
-                dst[0] = out4[b][0];
-                dst[1] = out4[b][1];
-                dst[2] = out4[b][2];
-                dst[3] = out4[b][3];
-              }
+                  q8_0_s1, q8_0_xs0, q8_0_xs1, q8_0_meta_stride, out + r,
+                  stride);
             }
           } else if (batch_n >= 17u) {
             float tile[16][AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
@@ -9977,7 +9871,7 @@ matvec_batch_swiglu_worker_direct(unsigned tid, Tensor tg,
             } else
 #endif
             if (u8_act) {
-              dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                   pg, rbg, tg.width, batch_n, next_p, next_rb, d_spec_base,
                   d_spec_stride, local_blk[0] + loc, 256u);
             } else {
@@ -10007,7 +9901,7 @@ matvec_batch_swiglu_worker_direct(unsigned tid, Tensor tg,
             } else
 #endif
             if (u8_act) {
-              dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                   pu, rbu, tu.width, batch_n, next_p, next_rb, d_spec_base,
                   d_spec_stride, u_blk[0] + loc, 256u);
             } else {
@@ -10034,10 +9928,10 @@ matvec_batch_swiglu_worker_direct(unsigned tid, Tensor tg,
             } else
 #endif
             if (u8_act) {
-              dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                   pg, rbg, tg.width, batch_n, pu, rbu, d_spec_base,
                   d_spec_stride, &g4[0][0], 4u);
-              dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                   pu, rbu, tu.width, batch_n, next_pg, rbg, d_spec_base,
                   d_spec_stride, &u4[0][0], 4u);
             } else {
@@ -10226,6 +10120,9 @@ static inline void swap_q8k_batch_banks(void) {
   int8_t (*tmp_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs;
   act_q8_k_qs = act_q8_k_qs_alt;
   act_q8_k_qs_alt = tmp_qs;
+  BlockQ8KQuadI8 (*tmp_i8q)[AIAH_Q8K_QS_STRIDE] = act_q8_k_i8q;
+  act_q8_k_i8q = act_q8_k_i8q_alt;
+  act_q8_k_i8q_alt = tmp_i8q;
   int16_t (*tmp_bs)[AIAH_PREFILL_BATCH][16] = act_q8_k_bsums;
   act_q8_k_bsums = act_q8_k_bsums_alt;
   act_q8_k_bsums_alt = tmp_bs;
@@ -10290,6 +10187,9 @@ static inline void swap_q8k_batch_banks(void) {
   int8_t (*tmp_qs)[AIAH_Q8K_QS_STRIDE][256] = act_q8_k_qs;
   act_q8_k_qs = act_q8_k_qs_alt;
   act_q8_k_qs_alt = tmp_qs;
+  BlockQ8KQuadI8 (*tmp_i8q)[AIAH_Q8K_QS_STRIDE] = act_q8_k_i8q;
+  act_q8_k_i8q = act_q8_k_i8q_alt;
+  act_q8_k_i8q_alt = tmp_i8q;
   int16_t (*tmp_bs)[AIAH_PREFILL_BATCH][16] = act_q8_k_bsums;
   act_q8_k_bsums = act_q8_k_bsums_alt;
   act_q8_k_bsums_alt = tmp_bs;
@@ -10857,36 +10757,20 @@ matvec_batch_lm_head_worker(unsigned tid) {
                                                row_bytes, &t_buf[0][12]);
             lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
                                     local_val, local_found, local_nan);
-          } else if (cur_n == 1u && u8_act) {
-#if AIAH_ENABLE_AVX512_DUAL_FMA
-            if (dual_fma) {
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p0, row_bytes, t.width, p4,
-                                                     row_bytes, &t_buf[0][0]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p4, row_bytes, t.width, p8,
-                                                     row_bytes, &t_buf[0][4]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p8, row_bytes, t.width,
-                                                     p12, row_bytes,
-                                                     &t_buf[0][8]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p12, row_bytes, t.width,
-                                                     p16, row_bytes,
-                                                     &t_buf[0][12]);
-            } else
-#endif
-            {
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p0, row_bytes, t.width, p4,
-                                                  row_bytes, &t_buf[0][0]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p4, row_bytes, t.width, p8,
-                                                  row_bytes, &t_buf[0][4]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p8, row_bytes, t.width, p12,
-                                                  row_bytes, &t_buf[0][8]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p12, row_bytes, t.width, p16,
-                                                  row_bytes, &t_buf[0][12]);
-            }
-            lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
-                                    local_val, local_found, local_nan);
           }
 #if AIAH_ENABLE_AVX512_DUAL_FMA
-          else if (u8_act && dual_fma) {
+          else if (cur_n == 1u && u8_act && dual_fma) {
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p0, row_bytes, t.width, p4,
+                                                   row_bytes, &t_buf[0][0]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p4, row_bytes, t.width, p8,
+                                                   row_bytes, &t_buf[0][4]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p8, row_bytes, t.width, p12,
+                                                   row_bytes, &t_buf[0][8]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p12, row_bytes, t.width, p16,
+                                                   row_bytes, &t_buf[0][12]);
+            lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
+                                    local_val, local_found, local_nan);
+          } else if (u8_act && dual_fma) {
             dot_q6_k_4rows_spec_u8_f5_avx512_vnni(p0, row_bytes, t.width, cur_n,
                                                   p4, row_bytes, out4);
             for (unsigned b = 0; b < cur_n; b++)
@@ -10911,16 +10795,16 @@ matvec_batch_lm_head_worker(unsigned tid) {
           }
 #endif
           else if (u8_act) {
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p0, row_bytes, t.width, cur_n, p4, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][0], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p4, row_bytes, t.width, cur_n, p8, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][4], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p8, row_bytes, t.width, cur_n, p12, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][8], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p12, row_bytes, t.width, cur_n, p16, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][12], 16u);
             lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
@@ -10987,36 +10871,20 @@ matvec_batch_lm_head_worker(unsigned tid) {
                                                row_bytes, &t_buf[0][12]);
             lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
                                     local_val, local_found, local_nan);
-          } else if (cur_n == 1u && u8_act) {
-#if AIAH_ENABLE_AVX512_DUAL_FMA
-            if (dual_fma) {
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p0, row_bytes, t.width, p4,
-                                                     row_bytes, &t_buf[0][0]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p4, row_bytes, t.width, p8,
-                                                     row_bytes, &t_buf[0][4]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p8, row_bytes, t.width,
-                                                     p12, row_bytes,
-                                                     &t_buf[0][8]);
-              dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p12, row_bytes, t.width,
-                                                     p16, row_bytes,
-                                                     &t_buf[0][12]);
-            } else
-#endif
-            {
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p0, row_bytes, t.width, p4,
-                                                  row_bytes, &t_buf[0][0]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p4, row_bytes, t.width, p8,
-                                                  row_bytes, &t_buf[0][4]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p8, row_bytes, t.width, p12,
-                                                  row_bytes, &t_buf[0][8]);
-              dot_q6_k_4rows_slot0_u8_avx512_vnni(p12, row_bytes, t.width, p16,
-                                                  row_bytes, &t_buf[0][12]);
-            }
-            lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
-                                    local_val, local_found, local_nan);
           }
 #if AIAH_ENABLE_AVX512_DUAL_FMA
-          else if (cur_n <= 16u && u8_act && dual_fma) {
+          else if (cur_n == 1u && u8_act && dual_fma) {
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p0, row_bytes, t.width, p4,
+                                                   row_bytes, &t_buf[0][0]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p4, row_bytes, t.width, p8,
+                                                   row_bytes, &t_buf[0][4]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p8, row_bytes, t.width, p12,
+                                                   row_bytes, &t_buf[0][8]);
+            dot_q6_k_4rows_slot0_u8_f5_avx512_vnni(p12, row_bytes, t.width, p16,
+                                                   row_bytes, &t_buf[0][12]);
+            lm_update_tbuf16_avx512(r, t_buf, 1u, ignore_eos, slot0, local_id,
+                                    local_val, local_found, local_nan);
+          } else if (cur_n <= 16u && u8_act && dual_fma) {
             dot_q6_k_4rows_spec_u8_f5_avx512_vnni(p0, row_bytes, t.width, cur_n,
                                                   p4, row_bytes, out4);
             for (unsigned b = 0; b < cur_n; b++)
@@ -11041,16 +10909,16 @@ matvec_batch_lm_head_worker(unsigned tid) {
           }
 #endif
           else if (cur_n <= 16u && u8_act) {
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p0, row_bytes, t.width, cur_n, p4, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][0], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p4, row_bytes, t.width, cur_n, p8, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][4], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p8, row_bytes, t.width, cur_n, p12, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][8], 16u);
-            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            dot_q6_k_4rows_spec_i8q_strided_avx512_vnni(
                 p12, row_bytes, t.width, cur_n, p16, row_bytes, d_spec_base,
                 d_spec_stride, &t_buf[0][12], 16u);
             lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,

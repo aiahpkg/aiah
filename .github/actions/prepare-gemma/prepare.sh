@@ -636,7 +636,9 @@ if [[ -n $metal_dir ]]; then
       exit 0
     fi
     serve_pid=''
-    read -r serve_pid < "$metal_pidfile" 2>/dev/null || true
+    if [[ -s $metal_pidfile ]]; then
+      read -r serve_pid < "$metal_pidfile" || true
+    fi
     if [[ -n $serve_pid ]]; then
       if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
     elif [[ ! -d /proc/$metal_pid ]] && ! kill -0 "$metal_pid" 2>/dev/null; then
