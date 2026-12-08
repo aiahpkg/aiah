@@ -1018,6 +1018,20 @@ esac
     expect(jobs16).toHaveLength(8)
     expect(jobs16.every(j => j.count === 2)).toBe(true)
 
+    // Scaling tailSingleRanges = Math.max(16, workers): 24 workers on 106 ranges
+    // -> 41 paired (0..81) + 24 single (82..105) = 65 jobs.
+    const jobs106w24 = buildRangeJobs(
+      [['/tmp/a', makeSyntheticPin(106)]],
+      2,
+      24,
+    )
+    expect(jobs106w24).toHaveLength(65)
+    expect(jobs106w24.slice(0, 41).every(j => j.count === 2)).toBe(true)
+    expect(jobs106w24.slice(41).every(j => j.count === 1)).toBe(true)
+    expect(jobs106w24[40]).toEqual({ targetIdx: 0, first: 80, count: 2 })
+    expect(jobs106w24[41]).toEqual({ targetIdx: 0, first: 82, count: 1 })
+    expect(jobs106w24[64]).toEqual({ targetIdx: 0, first: 105, count: 1 })
+
     // End-to-end 20-range download with --group-ranges 2: 2 paired + 16 single = 18 HTTP GETs.
     const rangeCount = 20
     const payload = Buffer.alloc(rangeCount * SPAN)
@@ -1201,5 +1215,74 @@ esac
       await syncFh.close()
     }
     expect(await readFile(syncPath)).toEqual(payload)
+  })
+
+  it('hedges a stalled tail range across single-thread and main+worker modes and cancels the slower duplicate', async () => {
+    await runUpdate()
+    const lastStart = 3 * SPAN
+    for (const workerThreads of [1, 2] as const) {
+      let lastRangeHits = 0
+      let stalledClosed = false
+      const timers: Array<ReturnType<typeof setTimeout>> = []
+
+      local.setHandler((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Length': String(DATA.length) })
+          res.end()
+          return
+        }
+        const [start, end] = parseRangeHeader(req)
+        const slice = DATA.subarray(start, end + 1)
+        if (start === lastStart) {
+          lastRangeHits++
+          if (lastRangeHits === 1) {
+            // Stalled original sends 1 wrong byte (<50% progress) and hangs for 5s.
+            res.writeHead(206, {
+              'Content-Range': `bytes ${start}-${end}/${DATA.length}`,
+              'Content-Length': String(slice.length),
+            })
+            res.write(Buffer.from([slice[0]! ^ 0xff]))
+            const timer = setTimeout(() => {
+              if (!res.destroyed) {
+                res.end(slice.subarray(1))
+              }
+            }, 5000)
+            timers.push(timer)
+            res.once('close', () => {
+              stalledClosed = true
+              clearTimeout(timer)
+            })
+            return
+          }
+        }
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${DATA.length}`,
+          'Content-Length': String(slice.length),
+        })
+        res.end(slice)
+      })
+
+      const outFile = join(root, `hedged-t${workerThreads}`)
+      const started = performance.now()
+      try {
+        await download(pinPath, outFile, {
+          baseUrl: local.baseUrl,
+          workers: 2,
+          workerThreads,
+          hedgeDelayMs: 60,
+        })
+      } finally {
+        for (const timer of timers) {
+          clearTimeout(timer)
+        }
+      }
+
+      expect(performance.now() - started).toBeLessThan(2000)
+      expect(lastRangeHits).toBe(2)
+      expect(await readFile(outFile)).toEqual(DATA)
+      // Give the aborted TCP socket a moment to deliver FIN to the local server.
+      await new Promise(resolve => setTimeout(resolve, 40))
+      expect(stalledClosed).toBe(true)
+    }
   })
 })

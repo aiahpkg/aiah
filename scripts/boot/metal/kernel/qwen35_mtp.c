@@ -1298,11 +1298,13 @@ static void mtp_kv_fill_batch_body(unsigned tid, unsigned nw, unsigned *sense,
                  MTP_HIDDEN, QWEN_RMS_EPS);
     if (h_out)
       copy_bytes_single(h_out, normed_buf, MTP_HIDDEN * sizeof(float));
-    prepare_q8_k(normed_buf, MTP_HIDDEN);
+    if (with_last == 1)
+      prepare_q8_k(normed_buf, MTP_HIDDEN);
   }
-  smp_barrier_reset(sense);
-
-  mtp_lm_head_shortlist_worker(tid);
+  if (with_last == 1) {
+    smp_barrier_reset(sense);
+    mtp_lm_head_shortlist_worker(tid);
+  }
 }
 
 static const uint32_t *mtb_hist;
@@ -1396,6 +1398,11 @@ static unsigned mtc_k_want;
 static uint32_t *mtc_draft_out;
 static unsigned mtc_k_done;
 static int mtc_chain_stop;
+static unsigned mtp_end_think_token = 0u;
+
+static inline void mtp_set_end_think_token(unsigned tok) {
+  mtp_end_think_token = tok;
+}
 
 static void mtp_draft_epoch_worker(unsigned tid) {
   const uint32_t *hist = mtc_hist;
@@ -1446,8 +1453,9 @@ static void mtp_draft_epoch_worker(unsigned tid) {
                              cur_token, mtp_h_state, tmp);
     }
   } else {
-    // Catch up target-backed KV strictly before base_kv_pos.
-    while (cur_mtp_pos < base_kv_pos) {
+    // Catch up earlier target-backed positions if more than AIAH_PREFILL_BATCH
+    // positions remain before pos.
+    while (pos - cur_mtp_pos > AIAH_PREFILL_BATCH) {
       unsigned chunk = base_kv_pos - cur_mtp_pos;
       if (chunk > AIAH_PREFILL_BATCH)
         chunk = AIAH_PREFILL_BATCH;
@@ -1464,11 +1472,18 @@ static void mtp_draft_epoch_worker(unsigned tid) {
       cur_mtp_pos += chunk;
     }
 
-    // Step d = 0: advance exact target-backed KV slot (pos - 1) and produce
-    // post-final_norm hidden state mtp_h_state without running the shortlist.
-    mtp_step_1tok_body(tid, nw, &sense, cur_token, (const float *)0,
-                       mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN,
-                       base_kv_pos, 0, mtp_h_state, tmp);
+    // Step d = 0: fuse any remaining target-backed KV catch-up with slot
+    // (pos - 1) and produce post-final_norm hidden state mtp_h_state without
+    // running the shortlist.
+    unsigned rem = pos - cur_mtp_pos;
+    if (rem <= 1u) {
+      mtp_step_1tok_body(tid, nw, &sense, cur_token, (const float *)0,
+                         mtp_target_h_f16 + (size_t)base_kv_pos * MTP_HIDDEN,
+                         base_kv_pos, 0, mtp_h_state, tmp);
+    } else {
+      mtp_kv_fill_batch_body(tid, nw, &sense, hist, cur_mtp_pos, rem, 2,
+                             cur_token, mtp_h_state, tmp);
+    }
     if (tid == 0u)
       mv_lm_runner_up_count[0] = 0u;
     smp_barrier_reset(&sense);
@@ -1528,7 +1543,8 @@ static void mtp_draft_epoch_worker(unsigned tid) {
       draft_out[d] = tok;
       k_done = d + 1u;
       int stop = 0;
-      if (model_end_of_generation(tok)) {
+      if (model_end_of_generation(tok) ||
+          (mtp_end_think_token > 0u && tok == mtp_end_think_token)) {
         stop = 1;
       } else if (d == 0u) {
         cum_conf = sigmoid_f(margin_d);
@@ -1665,8 +1681,10 @@ static unsigned mtp_extend_draft(const uint32_t *hist, unsigned pos,
   if (!mtp_enabled || !prefix_k || prefix_k >= max_k || !pos ||
       pos <= mtp_kv_start || pos >= mtp_active_context)
     return prefix_k;
-  if (max_k > MTP_SPEC_MAX_K)
-    max_k = MTP_SPEC_MAX_K;
+  if (max_k > QWEN_SPEC_ROLLBACK_SLOTS)
+    max_k = QWEN_SPEC_ROLLBACK_SLOTS;
+  if (max_k > prefix_k + MTP_SPEC_MAX_K)
+    max_k = prefix_k + MTP_SPEC_MAX_K;
   unsigned max_fit = mtp_active_context - pos;
   if (max_k > max_fit)
     max_k = max_fit;

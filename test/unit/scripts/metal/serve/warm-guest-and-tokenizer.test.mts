@@ -1234,9 +1234,10 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     )
 
     const toksA = makeRange(300, 100)
-    const toksB = makeRange(300, 2000)
+    // > 1024 tokens so B lands in Slot 0 (not a RAM slot), letting us verify skipSlot0Save preserves Slot 0.
+    const toksB = makeRange(1056, 2000)
 
-    // Populate RAM slot 1 with A, and Slot 0 + RAM slot 2 with B.
+    // Populate RAM slot 1 with A, and Slot 0 with B.
     adapter.prefixCache.plan(toksA)
     adapter.prefixCache.machine.markStarted()
     adapter.prefixCache.machine.markSaved()
@@ -1254,6 +1255,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(plan.saveCheckpoint).toBe(288)
     expect(plan.reuseSlot).toBe(1)
     expect(plan.skipSlot0Save).toBe(true)
+    expect(plan.skipSlot0).toBe(false)
 
     const out = await adapter.generate(queryA, 2, {
       reuseCheckpoint: plan.reuseCheckpoint,
@@ -1261,11 +1263,12 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     })
     expect(out).toEqual([11, 22])
 
-    const req = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 13)
-    // Field 3: reuseCheckpoint (288), Field 4: guestSaveCheckpoint (0), Field 6: reuseSlot (1).
+    const req = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 14)
+    // Field 3: reuseCheckpoint (288), Field 4: guestSaveCheckpoint (0), Field 6: reuseSlot (1), Field 13: skipSlot0 (0).
     expect(req[3]).toBe(288)
     expect(req[4]).toBe(0)
     expect(req[6]).toBe(1)
+    expect(req[13]).toBe(0)
 
     const telemetry = parseTelemetryLines(stdoutChunks)
     expect(telemetry).toHaveLength(1)
@@ -1278,7 +1281,129 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     adapter.prefixCache.machine.markSaved()
     await adapter.prefixCache.commitPrefixCache()
     // Slot 0 still holds B because guest skipped model_checkpoint(0).
-    expect(adapter.prefixCache.cache?.tokens).toEqual(toksB.slice(0, 288))
+    expect(adapter.prefixCache.cache?.tokens).toEqual(toksB.slice(0, 1040))
+  })
+
+  it('packs skipSlot0=1 at PersistentRequest+52 for RAM-slot-only saves and invalidates Slot 0 on commit', async () => {
+    const fixture = createGuestFixture('skip-slot0-wire')
+    let samplerPath = ''
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              const req = readSamplerU32Array(
+                samplerPath,
+                PERSISTENT_REQ_BYTES,
+                14,
+              )
+              const reuse = req[3]!
+              const save = req[4]!
+              let out = ''
+              if (reuse > 0) {
+                out += `cache restored: ${reuse}\n`
+              }
+              if (save > 0) {
+                out += `cache saved: ${save}\n`
+              }
+              out += 'token 7\nrequest-done\n'
+              proc.pushStdout(out)
+            } else if (data.startsWith('sync-file-out ')) {
+              const lines = data.trimEnd().split('\n')
+              const outPath = lines[0]!.slice('sync-file-out '.length)
+              let totalBytes = 0
+              for (let i = 1; i < lines.length - 1; i++) {
+                const parts = lines[i]!.split(' ')
+                totalBytes += Number.parseInt(parts[1]!, 10)
+              }
+              writeFileSync(outPath, Buffer.alloc(totalBytes, 0x11))
+              proc.pushStdout('synced\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    // Seed Slot 0 at 544 tokens (persistNextCommit=true -> skipSlot0=0).
+    const reviewToks = makeRange(560, 100)
+    const pSeed = adapter.prefixCache.plan(reviewToks)
+    expect(pSeed.skipSlot0).toBe(false)
+    await adapter.generate(reviewToks, 1, {
+      reuseCheckpoint: pSeed.reuseCheckpoint,
+      saveCheckpoint: pSeed.saveCheckpoint,
+    })
+    const reqSeed = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 14)
+    expect(reqSeed[4]).toBe(544)
+    expect(reqSeed[13]).toBe(0)
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+
+    // Clear RAM slots to simulate fresh warm boot that hydrated Slot 0 from disk.
+    adapter.prefixCache.ramPrefixSlots.clear()
+
+    // Call 1: exact Slot 0 hit (reuse=544, save=544, reuseSlot=0) -> saveRamSlot=0, skipSlot0=0.
+    const pCall1 = adapter.prefixCache.plan([
+      ...reviewToks.slice(0, 544),
+      901,
+      902,
+    ])
+    expect(pCall1.reuseSlot).toBe(0)
+    expect(pCall1.saveRamSlot).toBe(0)
+    expect(pCall1.skipSlot0).toBe(false)
+    await adapter.generate([...reviewToks.slice(0, 544), 901, 902], 1, {
+      reuseCheckpoint: pCall1.reuseCheckpoint,
+      saveCheckpoint: pCall1.saveCheckpoint,
+    })
+    const reqCall1 = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 14)
+    expect(reqCall1[3]).toBe(544)
+    expect(reqCall1[4]).toBe(544)
+    expect(reqCall1[7]).toBe(0)
+    expect(reqCall1[13]).toBe(0)
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+    expect(adapter.prefixCache.cache?.checkpoint).toBe(544)
+
+    // Call 2: RAM-slot-only save (save=240, saveRamSlot=1, !persistNextCommit) -> guestSaveCheckpoint=240, skipSlot0=1.
+    const call2Toks = makeRange(250, 4000)
+    const pCall2 = adapter.prefixCache.plan(call2Toks)
+    expect(pCall2.saveCheckpoint).toBe(240)
+    expect(pCall2.saveRamSlot).toBe(1)
+    expect(pCall2.skipSlot0).toBe(true)
+    await adapter.generate(call2Toks, 1, {
+      reuseCheckpoint: pCall2.reuseCheckpoint,
+      saveCheckpoint: pCall2.saveCheckpoint,
+    })
+    const reqCall2 = readSamplerU32Array(samplerPath, PERSISTENT_REQ_BYTES, 14)
+    expect(reqCall2[4]).toBe(240)
+    expect(reqCall2[7]).toBe(1)
+    expect(reqCall2[13]).toBe(1)
+    adapter.prefixCache.machine.markStarted()
+    adapter.prefixCache.machine.markSaved()
+    await adapter.prefixCache.commitPrefixCache()
+    expect(adapter.prefixCache.cache).toBeNull()
+    expect(adapter.prefixCache.ramPrefixSlots.get(1)?.checkpoint).toBe(240)
   })
 
   it('streams sync-file-out with async persist, joins on close(), and hydrates sync-file-in on preboot', async () => {

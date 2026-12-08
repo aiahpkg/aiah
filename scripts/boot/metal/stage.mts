@@ -205,14 +205,18 @@ export function verifyWeightPinCoupling(
   return parsed
 }
 
-export async function waitForReadyFile(path: string, timeoutMs = 60_000) {
+export async function waitForReadyFile(
+  path: string,
+  timeoutMs = 60_000,
+  pollMs = 25,
+) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
       await access(path)
       return
     } catch {
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await new Promise(resolve => setTimeout(resolve, pollMs))
     }
   }
 }
@@ -593,6 +597,13 @@ async function shouldStageMtp(
   return !(await hasValidMtpBin(join(dir, 'mtp.bin')))
 }
 
+async function waitForWeightsMount(): Promise<void> {
+  const weightsReadyFile = process.env['AIAH_METAL_WEIGHTS_READY_FILE']
+  if (weightsReadyFile) {
+    await waitForReadyFile(weightsReadyFile, 60_000, 5)
+  }
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
@@ -608,6 +619,7 @@ export async function stageGuest(
       `Revalidate the bare-metal ${activeProfile.displayName} graph against the new model`,
     )
   }
+  await waitForWeightsMount()
   await mkdir(dir, { mode: 0o700 })
   try {
     const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')

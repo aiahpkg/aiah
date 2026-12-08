@@ -215,6 +215,7 @@ interface PersistentRequestFields {
   readonly reasoningBudget: number
   readonly endThinkToken: number
   readonly writeLogits: number
+  readonly skipSlot0: boolean
 }
 
 interface GenerateRunContext {
@@ -233,6 +234,7 @@ interface GenerateRunContext {
   readonly saveCheckpoint2: number
   readonly saveRamSlot2: number
   readonly skipSlot0Save: boolean
+  readonly skipSlot0: boolean
   readonly useWarm: boolean
   readonly startedAt: number
   readonly run: GuestRunMachine
@@ -537,7 +539,7 @@ function packUint32(value: number): Buffer {
 }
 
 function packPersistentRequest(req: PersistentRequestFields): Buffer {
-  const buf = Buffer.allocUnsafe(52)
+  const buf = Buffer.allocUnsafe(56)
   buf.writeUInt32LE(req.count >>> 0, 0)
   buf.writeUInt32LE(0, 4)
   buf.writeUInt32LE(req.samplerEnabled ? 1 : 0, 8)
@@ -551,6 +553,7 @@ function packPersistentRequest(req: PersistentRequestFields): Buffer {
   buf.writeUInt32LE(req.reasoningBudget >>> 0, 40)
   buf.writeUInt32LE(req.endThinkToken >>> 0, 44)
   buf.writeUInt32LE(req.writeLogits >>> 0, 48)
+  buf.writeUInt32LE(req.skipSlot0 ? 1 : 0, 52)
   return buf
 }
 
@@ -2980,6 +2983,9 @@ export class MetalAdapter {
       saveRamSlot,
       saveRamSlot2,
     )
+    const skipSlot0 =
+      !skipSlot0Save &&
+      this.prefixCache.shouldSkipSlot0(useWarm, saveCheckpoint, saveRamSlot)
     const guestSaveCheckpoint = skipSlot0Save ? 0 : saveCheckpoint
     return {
       tokens,
@@ -2995,6 +3001,7 @@ export class MetalAdapter {
       saveCheckpoint2,
       saveRamSlot2,
       skipSlot0Save,
+      skipSlot0,
       useWarm,
       startedAt: performance.now(),
       run: new GuestRunMachine(),
@@ -3171,6 +3178,7 @@ export class MetalAdapter {
       reasoningBudget: this._pendingReasoningBudget,
       endThinkToken: this._pendingEndThinkToken,
       writeLogits: computeWriteLogits(ctx.sampler),
+      skipSlot0: ctx.skipSlot0,
     })
     pwriteAllSync(samplerFd, reqBuf, PERSISTENT_REQ_BYTES)
   }

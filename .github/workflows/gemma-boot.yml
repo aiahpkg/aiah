@@ -155,7 +155,7 @@ jobs:
       - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
         env:
           AIAH_GHCR_TOKEN: ${{ github.token }}
-          AIAH_DOWNLOAD_WORKERS: '24'
+          AIAH_DOWNLOAD_WORKERS: '16'
           AIAH_METAL_DISABLE_DRAFT: 'true'
         shell: bash
         run: |
@@ -290,7 +290,7 @@ jobs:
         if: inputs.sweep == 'publish-metal'
         env:
           TOKEN: ${{ github.token }}
-          AIAH_DOWNLOAD_WORKERS: '24'
+          AIAH_DOWNLOAD_WORKERS: '16'
         run: |
           set -euo pipefail
           weights=$(AIAH_METAL_BUILD_RELEASE=true bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)

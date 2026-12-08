@@ -44,6 +44,11 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('prepare "$metal_dir" "$cached"')
     expect(script).toContain('fetch "$metal_dir"')
     expect(script).toContain('AIAH_NODE="$AIAH_NODE"')
+    expect(script).toContain('AIAH_DOWNLOAD_WORKERS:-16')
+    expect(script).toContain('AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready"')
+    expect(script).toContain(
+      'nice -n 19 bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --compile-only "$metal_kvm"',
+    )
   })
 
   it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {

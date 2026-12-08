@@ -8,7 +8,7 @@ if [[ -n ${GITHUB_PATH:-} && -n ${AIAH_NODE:-} ]]; then
     printf '.\n' >> "$GITHUB_PATH"
   fi
 fi
-{ read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
+{ read -r repo; read -r revision; read -r filename; read -r digest; read -r model_size; } < "$pin"
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
 key="aiah-gguf-v1-$digest"
 cache() {
@@ -182,8 +182,8 @@ pull_image() (
   timeout 180 docker pull "$INPUT_IMAGE"
 )
 if [[ ${INPUT_SERVE:-false} == true ]]; then
-  # Keep-alive ranged downloads share a 24-worker pool across primary and draft models.
-  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-24}
+  # Keep-alive ranged downloads share a 16-worker pool across primary and draft models.
+  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-16}
   if [[ -z ${INPUT_CONTEXT:-} ]]; then
     context=4096
   else
@@ -238,6 +238,8 @@ rt_restore_ready=''
 guest_cache_ready=''
 kvm_ready_file=''
 udev_ready=''
+weights_ready=''
+weights_mount_pid=''
 range0_ready=''
 stage_ready_file=''
 prefix_ready_file=''
@@ -261,33 +263,68 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
   guest_cache_ready="$RUNNER_TEMP/aiah-metal-bin.ready"
   kvm_ready_file="$RUNNER_TEMP/aiah-kvm.ready"
   udev_ready="$RUNNER_TEMP/aiah-udev.ready"
+  weights_ready="$RUNNER_TEMP/aiah-weights.ready"
   range0_ready="$RUNNER_TEMP/aiah-range0.ready"
   stage_ready_file="$RUNNER_TEMP/aiah-stage.ready"
   metal_pidfile="$RUNNER_TEMP/aiah-metal.pid"
   early_serve_flag="$RUNNER_TEMP/aiah-early-serve.pid"
   fetch_done_file="$RUNNER_TEMP/aiah-fetch.done"
-  rm -f "$prefix_ready_file" "$prefix_sig_file" "$prefix_restore_log" "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$stage_ready_file" "$metal_pidfile" "$early_serve_flag" "$fetch_done_file"
-  # Mount the private hugepage tmpfs FIRST before spawning Node cache restores
-  # or udev sudo so guest.mts fetch opens its HF sockets as early as possible.
-  metal_weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
-  metal_dir="$metal_weights/guest"
-  metal_docker_config="$RUNNER_TEMP/aiah-docker-config.$$"
-  mkdir -p "$metal_docker_config"
-  {
-    echo "metal_weights=$metal_weights"
-    echo "metal_docker_config=$metal_docker_config"
-  } >> "$GITHUB_STATE"
-  if [[ ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
-    # Start model download immediately while key hashing & cache restores run in parallel.
-    AIAH_METAL_SKIP_TAIL=true AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" &
-    fetch_pid=$!
-  fi
-  # Keep uncompressed prefix cache blobs and cache restore scratch in /dev/shm
-  # when writable with enough free space (eliminates EXDEV ext4 copies).
+  rm -f "$prefix_ready_file" "$prefix_sig_file" "$prefix_restore_log" "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$weights_ready" "$range0_ready" "$stage_ready_file" "$metal_pidfile" "$early_serve_flag" "$fetch_done_file"
+  # Read /dev/shm availability once (reused for weights mount and prefix cache).
   shm_avail_kb=''
   if [[ -d /dev/shm && -w /dev/shm ]]; then
     { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
   fi
+  if [[ ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+    weights_base="$RUNNER_TEMP"
+    if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb * 1024 >= model_size + 384 * 1048576 )); then
+      mem_avail_kb=0
+      if [[ -r /proc/meminfo ]]; then
+        while read -r _mk _mv _; do
+          if [[ $_mk == MemAvailable: ]]; then
+            mem_avail_kb=$_mv
+            break
+          fi
+        done < /proc/meminfo
+      fi
+      if (( mem_avail_kb * 1024 >= model_size + (384 + 2048) * 1048576 )); then
+        weights_base=/dev/shm
+      fi
+    fi
+    metal_weights=$(mktemp -d "$weights_base/aiah-weights.XXXXXXXX")
+    metal_dir="$metal_weights/guest"
+    metal_docker_config="$RUNNER_TEMP/aiah-docker-config.$$"
+    mkdir -p "$metal_docker_config"
+    {
+      echo "metal_weights=$metal_weights"
+      echo "metal_docker_config=$metal_docker_config"
+    } >> "$GITHUB_STATE"
+    # Overlap hugepage tmpfs mount (~50-65 ms) with guest.mts Node boot (~125 ms) + HEAD.
+    if [[ $weights_base == /dev/shm ]]; then
+      (
+        cd "$AIAH_ROOT"
+        bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal "$metal_weights" >/dev/null
+        : > "$weights_ready"
+      ) &
+      weights_mount_pid=$!
+    else
+      : > "$weights_ready"
+    fi
+    # Start model download immediately while mount, key hashing & cache restores run in parallel.
+    AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" &
+    fetch_pid=$!
+  else
+    metal_weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+    metal_dir="$metal_weights/guest"
+    metal_docker_config="$RUNNER_TEMP/aiah-docker-config.$$"
+    mkdir -p "$metal_docker_config"
+    {
+      echo "metal_weights=$metal_weights"
+      echo "metal_docker_config=$metal_docker_config"
+    } >> "$GITHUB_STATE"
+  fi
+  # Keep uncompressed prefix cache blobs and cache restore scratch in /dev/shm
+  # when writable with enough free space (eliminates EXDEV ext4 copies).
   if [[ -n ${AIAH_METAL_PREFIX_CACHE_DIR:-} ]]; then
     metal_prefix_cache="$AIAH_METAL_PREFIX_CACHE_DIR"
   elif [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 524288 )); then
@@ -365,7 +402,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     else
       echo false > "$kvm_hit_file"
       if command -v gcc >/dev/null && [[ -f $AIAH_ROOT/scripts/boot/metal/aiah-kvm.c ]]; then
-        bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --compile-only "$metal_kvm"
+        nice -n 19 bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --compile-only "$metal_kvm"
       elif ! command -v qemu-system-x86_64 >/dev/null; then
         sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends qemu-system-x86
       fi
@@ -444,6 +481,7 @@ if [[ -n $fetch_pid ]]; then
   early_watch_pid=$!
   fetch_rc=0
   wait "$fetch_pid" || fetch_rc=$?
+  if [[ -n $weights_mount_pid ]]; then wait "$weights_mount_pid" || true; fi
   : > "$fetch_done_file"
   wait "$early_watch_pid" || true
   if (( fetch_rc != 0 )); then exit "$fetch_rc"; fi
@@ -493,7 +531,7 @@ if [[ -n $metal_dir ]]; then
   read -r bin_hit < "$bin_hit_file" 2>/dev/null || bin_hit=false
   kvm_hit=false
   read -r kvm_hit < "$kvm_hit_file" 2>/dev/null || kvm_hit=false
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$fetch_done_file"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$weights_ready" "$range0_ready" "$fetch_done_file"
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
     AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi

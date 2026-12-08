@@ -28,6 +28,14 @@ const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
+const specArgmaxRel = 128
+const specDraftRel = 248
+const specSlotsBytes = 240
+const specDraftInSlots = specDraftRel - specArgmaxRel
+const grammarDraftCountRel = 368
+const grammarDraftRel = 372
+const maxSpecBatch = 30
+const maxGrammarDraft = 29
 
 function assertMatchesObject(
   actual: unknown,
@@ -429,15 +437,21 @@ function defineSuite(
           specMeta.writeUInt32LE(4, 12) // spec_count (+16)
           specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
-          const specSlots = Buffer.alloc(128)
+          const specSlots = Buffer.alloc(specSlotsBytes)
           specSlots.writeUInt32LE(42, 0) // spec_argmax[0] (+128)
           specSlots.writeUInt32LE(43, 4) // spec_argmax[1] (+132)
           specSlots.writeUInt32LE(44, 8) // spec_argmax[2] (+136)
           specSlots.writeUInt32LE(45, 12) // spec_argmax[3] (+140)
-          specSlots.writeUInt32LE(42, 64) // spec_draft[0] (+192)
-          specSlots.writeUInt32LE(43, 68) // spec_draft[1] (+196)
-          specSlots.writeUInt32LE(99, 72) // spec_draft[2] (+200)
-          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+          specSlots.writeUInt32LE(42, specDraftInSlots) // spec_draft[0] (+248)
+          specSlots.writeUInt32LE(43, specDraftInSlots + 4) // spec_draft[1] (+252)
+          specSlots.writeUInt32LE(99, specDraftInSlots + 8) // spec_draft[2] (+256)
+          writeSync(
+            fd,
+            specSlots,
+            0,
+            specSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
           assert.deepEqual(await request({ op: 'sample-spec' }), {
             tokens: [42, 43, 44],
           })
@@ -445,32 +459,38 @@ function defineSuite(
           readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
           assert.equal(specCountOut.readUInt32LE(0), 3)
 
-          // Verify kMaxSpecBatch = 16 accepts a full 16-token speculative batch
-          // (15 draft tokens + 1 bonus token) and rejects batch_n = 17.
-          const maxBatchTokens = Array.from({ length: 16 }, (_, i) => 42 + i)
-          specMeta.writeUInt32LE(16, 12) // spec_count (+16)
+          // Verify kMaxSpecBatch = 30 accepts a full 30-token speculative batch
+          // (29 draft tokens + 1 bonus token) and rejects batch_n = 31.
+          const maxBatchTokens = Array.from(
+            { length: maxSpecBatch },
+            (_, i) => 42 + i,
+          )
+          specMeta.writeUInt32LE(maxSpecBatch, 12) // spec_count (+16)
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
-          const fullSpecSlots = Buffer.alloc(128)
-          for (let i = 0; i < 16; i++) {
+          const fullSpecSlots = Buffer.alloc(specSlotsBytes)
+          for (let i = 0; i < maxSpecBatch; i++) {
             fullSpecSlots.writeUInt32LE(maxBatchTokens[i]!, i * 4)
           }
-          for (let i = 0; i < 15; i++) {
-            fullSpecSlots.writeUInt32LE(maxBatchTokens[i]!, 64 + i * 4)
+          for (let i = 0; i < maxGrammarDraft; i++) {
+            fullSpecSlots.writeUInt32LE(
+              maxBatchTokens[i]!,
+              specDraftInSlots + i * 4,
+            )
           }
           writeSync(
             fd,
             fullSpecSlots,
             0,
             fullSpecSlots.length,
-            tokenOffset + 128,
+            tokenOffset + specArgmaxRel,
           )
           assert.deepEqual(await request({ op: 'sample-spec' }), {
             tokens: maxBatchTokens,
           })
           readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
-          assert.equal(specCountOut.readUInt32LE(0), 16)
+          assert.equal(specCountOut.readUInt32LE(0), maxSpecBatch)
 
-          specMeta.writeUInt32LE(17, 12) // spec_count (+16) > kMaxSpecBatch
+          specMeta.writeUInt32LE(maxSpecBatch + 1, 12) // spec_count (+16) > kMaxSpecBatch
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
           await assert.rejects(
             request({ op: 'sample-spec' }),
@@ -757,7 +777,7 @@ function defineSuite(
           await request({
             op: 'tokenize',
             content:
-              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra tokens for testing length tie breaking."}',
+              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra distinct words and detailed diagnostic context so the tokenized hint reliably exceeds thirty tokens for testing exact grammar draft caps."}',
             add_special: false,
             parse_special: true,
           })
@@ -826,7 +846,7 @@ function defineSuite(
             forcedCountBuf,
             0,
             forcedCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
           const forcedCount = forcedCountBuf.readUInt32LE(0)
           assert.ok(
@@ -839,7 +859,7 @@ function defineSuite(
             forcedDraftBuf,
             0,
             forcedDraftBuf.length,
-            tokenOffset + 260,
+            tokenOffset + grammarDraftRel,
           )
           const forcedDraft = Array.from({ length: forcedCount }, (_, i) =>
             forcedDraftBuf.readUInt32LE(i * 4),
@@ -848,8 +868,8 @@ function defineSuite(
 
           // Proactive </think> at r_rem == 1 (reasoning_tokens == reasoning_budget - 1):
           // budget=2; after sampling 1 thinking token, publish the shortest-with-slack
-          // </think> skeleton capped at kMaxGrammarDraft - 1 (14) so the guest can
-          // prepend a 1-step MTP token within K_MAX = 15.
+          // </think> skeleton capped at kMaxGrammarDraft - 1 (28) so the guest can
+          // prepend a 1-step MTP token within K_MAX = 29.
           await request({
             op: 'init-sampler',
             logits_path: logitsPath,
@@ -866,12 +886,12 @@ function defineSuite(
             proactiveCountBuf,
             0,
             proactiveCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
           const proactiveCount = proactiveCountBuf.readUInt32LE(0)
           assert.ok(
-            proactiveCount >= 2 && proactiveCount <= 14,
-            `Expected proactive </think> draft count in [2, 14], got ${proactiveCount}`,
+            proactiveCount >= 2 && proactiveCount <= maxGrammarDraft - 1,
+            `Expected proactive </think> draft count in [2, ${maxGrammarDraft - 1}], got ${proactiveCount}`,
           )
           const proactiveDraftBuf = Buffer.alloc(proactiveCount * 4)
           readSync(
@@ -879,7 +899,7 @@ function defineSuite(
             proactiveDraftBuf,
             0,
             proactiveDraftBuf.length,
-            tokenOffset + 260,
+            tokenOffset + grammarDraftRel,
           )
           const proactiveDraft = Array.from(
             { length: proactiveCount },
@@ -888,11 +908,11 @@ function defineSuite(
           assert.equal(proactiveDraft[0], endThinkId)
           assert.deepEqual(proactiveDraft, enum0Hint.slice(0, proactiveCount))
 
-          // Verify exact draft caps on a long valid </think> hint (>= 16 tokens):
-          // r_rem == 1 caps at 14 (kMaxGrammarDraft - 1); r_rem == 0 caps at 15 (kMaxGrammarDraft).
+          // Verify exact draft caps on a long valid </think> hint (>= 30 tokens):
+          // r_rem == 1 caps at 28 (kMaxGrammarDraft - 1); r_rem == 0 caps at 29 (kMaxGrammarDraft).
           assert.ok(
-            longHint.length >= 16,
-            `Expected longHint length >= 16, got ${longHint.length}`,
+            longHint.length >= maxSpecBatch,
+            `Expected longHint length >= ${maxSpecBatch}, got ${longHint.length}`,
           )
           await request({
             op: 'init-sampler',
@@ -909,22 +929,22 @@ function defineSuite(
             proactiveCountBuf,
             0,
             proactiveCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
-          assert.equal(proactiveCountBuf.readUInt32LE(0), 14)
-          const proactiveLongBuf = Buffer.alloc(14 * 4)
+          assert.equal(proactiveCountBuf.readUInt32LE(0), maxGrammarDraft - 1)
+          const proactiveLongBuf = Buffer.alloc((maxGrammarDraft - 1) * 4)
           readSync(
             fd,
             proactiveLongBuf,
             0,
             proactiveLongBuf.length,
-            tokenOffset + 260,
+            tokenOffset + grammarDraftRel,
           )
           assert.deepEqual(
-            Array.from({ length: 14 }, (_, i) =>
+            Array.from({ length: maxGrammarDraft - 1 }, (_, i) =>
               proactiveLongBuf.readUInt32LE(i * 4),
             ),
-            longHint.slice(0, 14),
+            longHint.slice(0, maxGrammarDraft - 1),
           )
           assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
           readSync(
@@ -932,22 +952,22 @@ function defineSuite(
             forcedCountBuf,
             0,
             forcedCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
-          assert.equal(forcedCountBuf.readUInt32LE(0), 15)
-          const forcedLongBuf = Buffer.alloc(15 * 4)
+          assert.equal(forcedCountBuf.readUInt32LE(0), maxGrammarDraft)
+          const forcedLongBuf = Buffer.alloc(maxGrammarDraft * 4)
           readSync(
             fd,
             forcedLongBuf,
             0,
             forcedLongBuf.length,
-            tokenOffset + 260,
+            tokenOffset + grammarDraftRel,
           )
           assert.deepEqual(
-            Array.from({ length: 15 }, (_, i) =>
+            Array.from({ length: maxGrammarDraft }, (_, i) =>
               forcedLongBuf.readUInt32LE(i * 4),
             ),
-            longHint.slice(0, 15),
+            longHint.slice(0, maxGrammarDraft),
           )
 
           // Natural </think>: emitting </think> before budget exhaustion must apply
@@ -979,7 +999,7 @@ function defineSuite(
             naturalCountBuf,
             0,
             naturalCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
           const naturalCount = naturalCountBuf.readUInt32LE(0)
           assert.ok(
@@ -992,7 +1012,7 @@ function defineSuite(
             naturalDraftBuf,
             0,
             naturalDraftBuf.length,
-            tokenOffset + 260,
+            tokenOffset + grammarDraftRel,
           )
           const naturalDraft = Array.from({ length: naturalCount }, (_, i) =>
             naturalDraftBuf.readUInt32LE(i * 4),
@@ -1302,7 +1322,7 @@ function defineSuite(
             draftCountBuf,
             0,
             draftCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
           const draftCount = draftCountBuf.readUInt32LE(0)
           assert.ok(
@@ -1310,7 +1330,13 @@ function defineSuite(
             `Expected structural_vocab to draft </tool_call>, got count=${draftCount}`,
           )
           const draftTokBuf = Buffer.alloc(4)
-          readSync(fd, draftTokBuf, 0, draftTokBuf.length, tokenOffset + 260)
+          readSync(
+            fd,
+            draftTokBuf,
+            0,
+            draftTokBuf.length,
+            tokenOffset + grammarDraftRel,
+          )
           assert.equal(draftTokBuf.readUInt32LE(0), closeToolId)
         } finally {
           closeSync(fd)
@@ -1450,15 +1476,21 @@ function defineSuite(
           specMeta.writeUInt32LE(4, 12)
           specMeta.writeUInt32LE(0, 16)
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
-          const specSlots = Buffer.alloc(128)
+          const specSlots = Buffer.alloc(specSlotsBytes)
           specSlots.writeUInt32LE(42, 0)
           specSlots.writeUInt32LE(43, 4)
           specSlots.writeUInt32LE(44, 8)
           specSlots.writeUInt32LE(45, 12)
-          specSlots.writeUInt32LE(42, 64)
-          specSlots.writeUInt32LE(43, 68)
-          specSlots.writeUInt32LE(99, 72)
-          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+          specSlots.writeUInt32LE(42, specDraftInSlots)
+          specSlots.writeUInt32LE(43, specDraftInSlots + 4)
+          specSlots.writeUInt32LE(99, specDraftInSlots + 8)
+          writeSync(
+            fd,
+            specSlots,
+            0,
+            specSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
           assert.equal(await sendByte(sock1, 'P'), 'K')
           readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
           assert.equal(tokenBuf.readUInt32LE(0), 3)
@@ -1601,6 +1633,62 @@ function defineSuite(
           assert.equal(bitOf(endThinkId), 0)
           assert.equal(bitOf(eogId), 0)
 
+          // Verify complete valid UTF-8 prose tokens (—, ’, ≤, →) are marked safe
+          // in safe_think_bitmap while incomplete UTF-8 byte tokens are NOT.
+          let checkedUtf8Safe = 0
+          for (const ch of ['—', '’', '≤', '→']) {
+            const toks = (
+              await request({
+                op: 'tokenize',
+                content: ch,
+                add_special: false,
+                parse_special: false,
+              })
+            )['tokens'] as number[]
+            if (toks.length === 1) {
+              assert.equal(
+                bitOf(toks[0]!),
+                1,
+                `Expected valid UTF-8 token ${JSON.stringify(ch)} (id=${toks[0]}) to be in safe_think_bitmap`,
+              )
+              checkedUtf8Safe += 1
+            } else {
+              for (const tok of toks) {
+                const piece = (
+                  await request({ op: 'detokenize', tokens: [tok] })
+                )['content'] as string
+                if (piece.includes('\uFFFD')) {
+                  assert.equal(
+                    bitOf(tok),
+                    0,
+                    `Expected incomplete UTF-8 byte token id=${tok} from ${JSON.stringify(ch)} to be excluded from safe_think_bitmap`,
+                  )
+                }
+              }
+            }
+          }
+          assert.ok(
+            checkedUtf8Safe >= 1,
+            'Expected at least one complete multi-byte UTF-8 prose token (—, ’, ≤, →) in vocab',
+          )
+          const splitUtf8Toks = (
+            await request({
+              op: 'tokenize',
+              content: '\u{10437}',
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+          assert.ok(
+            splitUtf8Toks.length >= 2,
+            `Expected U+10437 to split into partial UTF-8 byte tokens, got ${splitUtf8Toks.length}`,
+          )
+          assert.equal(
+            bitOf(splitUtf8Toks[0]!),
+            0,
+            `Expected incomplete UTF-8 lead byte token id=${splitUtf8Toks[0]} to be excluded from safe_think_bitmap`,
+          )
+
           // Verify SAMPLER_REASONING_TOKENS (+28) == 0 and SAMPLER_THINK_BYPASS (+32) == 1.
           const bypassHeader = Buffer.alloc(8)
           readSync(fd, bypassHeader, 0, bypassHeader.length, tokenOffset + 28)
@@ -1609,7 +1697,7 @@ function defineSuite(
 
           // Simulate guest advancing SAMPLER_REASONING_TOKENS (+28) to 13 (budget - 3),
           // then running sample-spec with 2 safe-think tokens -> reaches 15 (budget - 1)
-          // and must publish the proactive </think> draft at +256/+260!
+          // and must publish the proactive </think> draft at +368/+372!
           const rtBuf = Buffer.alloc(4)
           rtBuf.writeUInt32LE(13, 0)
           writeSync(fd, rtBuf, 0, rtBuf.length, tokenOffset + 28)
@@ -1621,11 +1709,17 @@ function defineSuite(
           specMeta.writeUInt32LE(2, 12) // spec_count (+16)
           specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
-          const specSlots = Buffer.alloc(128)
+          const specSlots = Buffer.alloc(specSlotsBytes)
           specSlots.writeUInt32LE(safeWordId, 0) // spec_argmax[0]
           specSlots.writeUInt32LE(safeWordId, 4) // spec_argmax[1]
-          specSlots.writeUInt32LE(safeWordId, 64) // spec_draft[0]
-          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+          specSlots.writeUInt32LE(safeWordId, specDraftInSlots) // spec_draft[0]
+          writeSync(
+            fd,
+            specSlots,
+            0,
+            specSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
 
           assert.deepEqual(await request({ op: 'sample-spec' }), {
             tokens: [safeWordId, safeWordId],
@@ -1637,15 +1731,21 @@ function defineSuite(
             draftCountBuf,
             0,
             draftCountBuf.length,
-            tokenOffset + 256,
+            tokenOffset + grammarDraftCountRel,
           )
           const draftCount = draftCountBuf.readUInt32LE(0)
           assert.ok(
-            draftCount >= 2 && draftCount <= 14,
-            `Expected proactive </think> draft count in [2, 14], got ${draftCount}`,
+            draftCount >= 2 && draftCount <= maxGrammarDraft - 1,
+            `Expected proactive </think> draft count in [2, ${maxGrammarDraft - 1}], got ${draftCount}`,
           )
           const draftBuf = Buffer.alloc(draftCount * 4)
-          readSync(fd, draftBuf, 0, draftBuf.length, tokenOffset + 260)
+          readSync(
+            fd,
+            draftBuf,
+            0,
+            draftBuf.length,
+            tokenOffset + grammarDraftRel,
+          )
           assert.equal(draftBuf.readUInt32LE(0), endThinkId)
 
           // One more safe-think token hits budget (16), then next sample forces </think>.
@@ -1655,6 +1755,165 @@ function defineSuite(
           assert.deepEqual(await request({ op: 'sample' }), {
             token: endThinkId,
           })
+          // Once thinking ends, SAMPLER_THINK_BYPASS (+32) must flip to 0.
+          const afterThinkBypass = Buffer.alloc(4)
+          readSync(
+            fd,
+            afterThinkBypass,
+            0,
+            afterThinkBypass.length,
+            tokenOffset + 32,
+          )
+          assert.equal(afterThinkBypass.readUInt32LE(0), 0)
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'keeps grammar synchronized across partial "<" sequences inside <think> and forces </think> on the exact budget token',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        if (typeof endThinkId !== 'number') {
+          return
+        }
+        const tokOf = async (text: string): Promise<number[]> =>
+          (
+            await request({
+              op: 'tokenize',
+              content: text,
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+        const ltToks = await tokOf('<')
+        const spaceZeroToks = await tokOf(' 0')
+        const slashToks = await tokOf('/')
+        const tToks = await tokOf('t')
+        const xToks = await tokOf('x')
+        assert.equal(ltToks.length, 1)
+        assert.ok(spaceZeroToks.length >= 1)
+        assert.equal(slashToks.length, 1)
+        assert.equal(tToks.length, 1)
+        assert.equal(xToks.length, 1)
+        const ltId = ltToks[0]!
+        const spaceZeroId = spaceZeroToks[0]!
+        const slashId = slashToks[0]!
+        const tId = tToks[0]!
+        const xId = xToks[0]!
+
+        const schema = {
+          type: 'object',
+          properties: {
+            verdict: { type: 'string', enum: ['ok', 'fail'] },
+          },
+          required: ['verdict'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Check comparison x < 0.' }],
+          reasoning_budget: 6,
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'check', strict: true, schema },
+          },
+        })
+        const jsonReplyToks = (
+          await request({
+            op: 'tokenize',
+            content: '\n\n{"verdict":"ok"}',
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+        assert.ok(jsonReplyToks.length >= 2)
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-partial-lt-sync-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          const setHotLogit = (id: number) => {
+            logits.fill(-100)
+            logits[id] = 100
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            // Clear guest_argmax_magic so sample_slot0 reads logits directly.
+            const clearMagic = Buffer.alloc(4)
+            writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          }
+          const readBypassFlag = (): number => {
+            const buf = Buffer.alloc(4)
+            readSync(fd, buf, 0, buf.length, tokenOffset + 32)
+            return buf.readUInt32LE(0)
+          }
+
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 6,
+            draft_hints: [[endThinkId, ...jsonReplyToks]],
+          })
+          assert.equal(readBypassFlag(), 1)
+
+          // Token 1/6: "<" -> enters partial delimiter state; SAMPLER_THINK_BYPASS must flip to 0.
+          setHotLogit(ltId)
+          assert.deepEqual(await request({ op: 'sample' }), { token: ltId })
+          assert.equal(readBypassFlag(), 0)
+
+          // Token 2/6: " 0" (safe-think token!) -> MUST be accepted by grammar (returning DFA to
+          // state_0) and flip SAMPLER_THINK_BYPASS back to 1.
+          setHotLogit(spaceZeroId)
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: spaceZeroId,
+          })
+          assert.equal(readBypassFlag(), 1)
+
+          // Tokens 3..6/6: multi-token partial prefix "<" -> "/" -> "t" -> "x".
+          // SAMPLER_THINK_BYPASS must stay 0 across "<", "/", "t" and return to 1 on "x".
+          setHotLogit(ltId)
+          assert.deepEqual(await request({ op: 'sample' }), { token: ltId })
+          assert.equal(readBypassFlag(), 0)
+
+          setHotLogit(slashId)
+          assert.deepEqual(await request({ op: 'sample' }), { token: slashId })
+          assert.equal(readBypassFlag(), 0)
+
+          setHotLogit(tId)
+          assert.deepEqual(await request({ op: 'sample' }), { token: tId })
+          assert.equal(readBypassFlag(), 0)
+
+          setHotLogit(xId)
+          assert.deepEqual(await request({ op: 'sample' }), { token: xId })
+          assert.equal(readBypassFlag(), 1)
+
+          // Reasoning budget (6) is now exhausted: the very next sample MUST immediately
+          // force </think> (0 extra wasted tokens!) and flip SAMPLER_THINK_BYPASS to 0.
+          setHotLogit(xId)
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: endThinkId,
+          })
+          assert.equal(readBypassFlag(), 0)
+
+          // Valid JSON matching the strict schema must be accepted cleanly after </think>.
+          for (const tok of jsonReplyToks) {
+            setHotLogit(tok)
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })

@@ -898,23 +898,26 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
       makeRange(300, (idx + 1) * 1000),
     )
 
-    // Fill RAM slots 1..8 with 8 distinct templates.
+    // Fill RAM slots 1..8 with 8 distinct templates (each saves directly to RAM slot with skipSlot0=true).
     for (let idx = 0; idx < 8; idx++) {
       const plan = manager.plan(templates[idx]!)
       expect(plan.reuseCheckpoint).toBe(0)
       expect(plan.saveCheckpoint).toBe(288)
       expect(plan.reuseSlot).toBe(0)
       expect(plan.saveRamSlot).toBe(idx + 1)
+      expect(plan.skipSlot0).toBe(true)
       await commitPlanned(manager)
+      expect(manager.cache).toBeNull()
     }
 
-    // Touch template 0 again -> Slot 0 holds template 7, RAM slot 1 hits template 0 at 288.
+    // Touch template 0 again -> RAM slot 1 hits template 0 at 288.
     const hit0 = manager.plan([...templates[0]!.slice(0, 288), 999, 998])
     expect(hit0.reuseCheckpoint).toBe(288)
     expect(hit0.saveCheckpoint).toBe(288)
     expect(hit0.reuseSlot).toBe(1)
     expect(hit0.saveRamSlot).toBe(0)
     expect(hit0.skipSlot0Save).toBe(true)
+    expect(hit0.skipSlot0).toBe(false)
     expect(
       manager.shouldSkipSlot0Save(
         true,
@@ -926,8 +929,7 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
       ),
     ).toBe(true)
     await commitPlanned(manager)
-    // Slot 0 preserved template 7 because skipSlot0Save was true.
-    expect(manager.cache?.tokens).toEqual(templates[7]!.slice(0, 288))
+    expect(manager.cache).toBeNull()
 
     // Template 8 evicts LRU RAM slot 2 (slot 1 was touched more recently).
     const plan8 = manager.plan(templates[8]!)
@@ -1815,5 +1817,100 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
 
     await fixture.manager.close()
     fixture.closeFd()
+  })
+
+  it('skips Call 1 RAM slot copy on Slot 0 exact hit and skips Slot 0 writes on Calls 2-4 RAM slot saves', async () => {
+    const workDir = makeTempDir('aiah-a1-skip-slot0-work-')
+    const cacheDir = makeTempDir('aiah-a1-skip-slot0-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    // Seed persistent Slot 0 at 544 tokens (simulating hydrated disk cache).
+    const reviewTokens = makeRange(560, 100)
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+    })
+    const pSeed = fSeed.manager.plan(reviewTokens)
+    expect(pSeed.saveCheckpoint).toBe(544)
+    expect(pSeed.skipSlot0).toBe(false) // persistNextCommit=true -> must write Slot 0
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    // Fresh warm session hydrates Slot 0 from disk.
+    const f = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+
+    // Call 1: exact Slot 0 hit (reuseSlot=0, reuse===save===544, !persistNextCommit).
+    // Must skip copying 67.25 MiB into RAM slot 1 (saveRamSlot=0) and keep Slot 0 intact.
+    const call1 = f.manager.plan([...reviewTokens.slice(0, 544), 9001, 9002])
+    expect(call1.reuseSlot).toBe(0)
+    expect(call1.reuseCheckpoint).toBe(544)
+    expect(call1.saveCheckpoint).toBe(544)
+    expect(call1.saveRamSlot).toBe(0)
+    expect(call1.skipSlot0).toBe(false)
+    await commitPlanned(f.manager)
+    expect(f.manager.cache?.checkpoint).toBe(544)
+    expect(f.manager.ramPrefixSlots.size).toBe(0)
+
+    // Call 2: short streaming prompt (miss, !persistNextCommit, save=32 -> RAM slot 1).
+    // Must set skipSlot0=true and invalidate Slot 0 on commit while recording RAM slot 1.
+    const call2Tokens = makeRange(40, 2000)
+    const call2 = f.manager.plan(call2Tokens)
+    expect(call2.reuseCheckpoint).toBe(0)
+    expect(call2.saveCheckpoint).toBe(32)
+    expect(call2.saveRamSlot).toBe(1)
+    expect(call2.skipSlot0).toBe(true)
+    await commitPlanned(f.manager)
+    expect(f.manager.cache).toBeNull()
+    expect(f.manager.ramPrefixSlots.get(1)?.checkpoint).toBe(32)
+
+    // Call 3: tools prompt (miss -> save=240 into RAM slot 2 with skipSlot0=true).
+    const toolsPrefix = makeRange(240, 3000)
+    const call3 = f.manager.plan([...toolsPrefix, 4001, 4002], 240)
+    expect(call3.saveCheckpoint).toBe(240)
+    expect(call3.saveRamSlot).toBe(2)
+    expect(call3.skipSlot0).toBe(true)
+    await commitPlanned(f.manager)
+    expect(f.manager.cache).toBeNull()
+    expect(f.manager.ramPrefixSlots.get(2)?.checkpoint).toBe(240)
+
+    // Call 4: extends tools prompt from RAM slot 2 (reuse=240 -> save=384 into RAM slot 3, skipSlot0=true).
+    const call4Tokens = [...toolsPrefix, ...makeRange(150, 5000)]
+    const call4 = f.manager.plan(call4Tokens)
+    expect(call4.reuseSlot).toBe(2)
+    expect(call4.reuseCheckpoint).toBe(240)
+    expect(call4.saveCheckpoint).toBe(384)
+    expect(call4.saveRamSlot).toBe(3)
+    expect(call4.skipSlot0).toBe(true)
+    await commitPlanned(f.manager)
+    expect(f.manager.cache).toBeNull()
+    expect(f.manager.ramPrefixSlots.get(3)?.checkpoint).toBe(384)
+
+    // Call 5: follow-up hits RAM slot 3 cleanly despite Slot 0 being invalidated!
+    const call5 = f.manager.plan([...call4Tokens.slice(0, 384), 8001, 8002])
+    expect(call5.reuseSlot).toBe(3)
+    expect(call5.reuseCheckpoint).toBe(384)
+    expect(call5.saveCheckpoint).toBe(384)
+    expect(call5.saveRamSlot).toBe(0)
+    expect(call5.skipSlot0Save).toBe(true)
+    expect(call5.skipSlot0).toBe(false)
+    await commitPlanned(f.manager)
+
+    // Review prompt now sees Slot 0 invalidated (miss instead of stale KV).
+    const retryReview = f.manager.plan(reviewTokens)
+    expect(retryReview.reuseCheckpoint).toBe(0)
+
+    await f.manager.close()
+    f.closeFd()
   })
 })

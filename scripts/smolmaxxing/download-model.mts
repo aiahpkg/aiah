@@ -45,6 +45,7 @@ export const COALESCE_BUFFER_SIZE = 512 * 1024
 const MAX_WRITEV_IOVS = 256
 export const RANGE_SIZE = 32 * MIB
 const TAIL_SINGLE_RANGES = 16
+const DEFAULT_HEDGE_DELAY_MS = 400
 export const WORKERS = 16
 export const SEED_LIMIT = 8
 export const SEED_BYTES = SEED_LIMIT * RANGE_SIZE
@@ -511,12 +512,26 @@ export interface RangeSegment {
   expected: string | null
 }
 
+export interface MemoryRangeSink {
+  buf: Buffer
+  baseOffset: number
+}
+
 export interface CopySegmentsOptions {
   cancel?: AbortSignal
   network?: boolean
   copyBufferSize?: number
   timeoutMs?: number
   onSegmentVerified?: (segmentIndex: number) => void
+  onProgress?: (bytesWritten: number) => void
+  memorySink?: MemoryRangeSink
+}
+
+interface CopySegmentHooks {
+  cancel?: AbortSignal
+  onSegmentVerified?: (segmentIndex: number) => void
+  onProgress?: (bytesWritten: number) => void
+  memorySink?: MemoryRangeSink
 }
 
 function writeFullSync(fd: number, chunk: Buffer, position: number): void {
@@ -533,6 +548,31 @@ function writeFullSync(fd: number, chunk: Buffer, position: number): void {
       throw new Error('incomplete local GGUF write')
     }
     written += bytesWritten
+  }
+}
+
+function writeSinkChunk(
+  sink: MemoryRangeSink,
+  chunk: Buffer,
+  position: number,
+): void {
+  const destOffset = position - sink.baseOffset
+  if (destOffset < 0 || destOffset + chunk.length > sink.buf.length) {
+    throw new PermanentRangeError('GGUF range returned too many bytes')
+  }
+  chunk.copy(sink.buf, destOffset)
+}
+
+function writeSinkChunks(
+  sink: MemoryRangeSink,
+  chunks: readonly Buffer[],
+  position: number,
+): void {
+  let offset = position
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!
+    writeSinkChunk(sink, chunk, offset)
+    offset += chunk.length
   }
 }
 
@@ -560,6 +600,7 @@ interface SegmentCursor {
   index: number
   pos: number
   remaining: number
+  totalWritten: number
   hash: ReturnType<typeof createHash>
 }
 
@@ -567,13 +608,14 @@ function advanceSegmentCursor(
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
   take: number,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): void {
   cursor.pos += take
   cursor.remaining -= take
+  cursor.totalWritten += take
+  hooks?.onProgress?.(cursor.totalWritten)
   if (cursor.remaining === 0) {
-    if (cancel?.aborted) {
+    if (hooks?.cancel?.aborted) {
       throw new DownloadCancelled('range download cancelled')
     }
     const verifiedIndex = cursor.index
@@ -581,7 +623,7 @@ function advanceSegmentCursor(
     if (seg.expected !== null && cursor.hash.digest('hex') !== seg.expected) {
       throw new PermanentRangeError('GGUF range failed verification')
     }
-    onSegmentVerified?.(verifiedIndex)
+    hooks?.onSegmentVerified?.(verifiedIndex)
     cursor.index++
     const next = segments[cursor.index]
     if (next) {
@@ -702,8 +744,7 @@ function flushStageSync(
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
   stage: SegmentStage,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): void {
   const totalLen = stage.len
   if (totalLen === 0) {
@@ -711,19 +752,23 @@ function flushStageSync(
   }
   const { chunks } = stage
   stage.len = 0
-  if (cancel?.aborted) {
+  if (hooks?.cancel?.aborted) {
     chunks.length = 0
     throw new DownloadCancelled('range download cancelled')
   }
   try {
-    writevFullSync(fd, chunks, totalLen, cursor.pos)
+    if (hooks?.memorySink) {
+      writeSinkChunks(hooks.memorySink, chunks, cursor.pos)
+    } else {
+      writevFullSync(fd, chunks, totalLen, cursor.pos)
+    }
     for (let i = 0; i < chunks.length; i++) {
       cursor.hash.update(chunks[i]!)
     }
   } finally {
     chunks.length = 0
   }
-  advanceSegmentCursor(segments, cursor, totalLen, cancel, onSegmentVerified)
+  advanceSegmentCursor(segments, cursor, totalLen, hooks)
 }
 
 async function flushStage(
@@ -731,8 +776,7 @@ async function flushStage(
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
   stage: SegmentStage,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): Promise<void> {
   const totalLen = stage.len
   if (totalLen === 0) {
@@ -740,7 +784,7 @@ async function flushStage(
   }
   const { chunks } = stage
   stage.len = 0
-  if (cancel?.aborted) {
+  if (hooks?.cancel?.aborted) {
     chunks.length = 0
     throw new DownloadCancelled('range download cancelled')
   }
@@ -752,7 +796,43 @@ async function flushStage(
   } finally {
     chunks.length = 0
   }
-  advanceSegmentCursor(segments, cursor, totalLen, cancel, onSegmentVerified)
+  advanceSegmentCursor(segments, cursor, totalLen, hooks)
+}
+
+function sliceChunk(chunk: Buffer, offset: number, take: number): Buffer {
+  return offset === 0 && take === chunk.length
+    ? chunk
+    : chunk.subarray(offset, offset + take)
+}
+
+function writeDirectSync(
+  fd: number,
+  slice: Buffer,
+  pos: number,
+  hooks?: CopySegmentHooks,
+): void {
+  if (hooks?.memorySink) {
+    writeSinkChunk(hooks.memorySink, slice, pos)
+  } else {
+    writeFullSync(fd, slice, pos)
+  }
+}
+
+function buildCopySegmentHooks(options: CopySegmentsOptions): CopySegmentHooks {
+  const hooks: CopySegmentHooks = {}
+  if (options.cancel !== undefined) {
+    hooks.cancel = options.cancel
+  }
+  if (options.onSegmentVerified !== undefined) {
+    hooks.onSegmentVerified = options.onSegmentVerified
+  }
+  if (options.onProgress !== undefined) {
+    hooks.onProgress = options.onProgress
+  }
+  if (options.memorySink !== undefined) {
+    hooks.memorySink = options.memorySink
+  }
+  return hooks
 }
 
 function consumeChunkSync(
@@ -761,12 +841,11 @@ function consumeChunkSync(
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
   stage: SegmentStage,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): void {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
-    if (cancel?.aborted) {
+    if (hooks?.cancel?.aborted) {
       clearStage(stage)
       throw new DownloadCancelled('range download cancelled')
     }
@@ -781,22 +860,15 @@ function consumeChunkSync(
       (availInChunk >= stage.cap || availInChunk >= segRemaining)
     ) {
       const take = Math.min(segRemaining, availInChunk, stage.cap)
-      const slice =
-        offsetInChunk === 0 && take === chunk.length
-          ? chunk
-          : chunk.subarray(offsetInChunk, offsetInChunk + take)
-      writeFullSync(fd, slice, cursor.pos)
+      const slice = sliceChunk(chunk, offsetInChunk, take)
+      writeDirectSync(fd, slice, cursor.pos, hooks)
       cursor.hash.update(slice)
-      advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
+      advanceSegmentCursor(segments, cursor, take, hooks)
       offsetInChunk += take
       continue
     }
     const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
-    const slice =
-      offsetInChunk === 0 && take === chunk.length
-        ? chunk
-        : chunk.subarray(offsetInChunk, offsetInChunk + take)
-    stage.chunks.push(slice)
+    stage.chunks.push(sliceChunk(chunk, offsetInChunk, take))
     stage.len += take
     offsetInChunk += take
     if (
@@ -804,7 +876,7 @@ function consumeChunkSync(
       stage.len === cursor.remaining ||
       stage.chunks.length >= MAX_WRITEV_IOVS
     ) {
-      flushStageSync(fd, segments, cursor, stage, cancel, onSegmentVerified)
+      flushStageSync(fd, segments, cursor, stage, hooks)
     }
   }
 }
@@ -815,12 +887,11 @@ async function consumeChunk(
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
   stage: SegmentStage,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): Promise<void> {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
-    if (cancel?.aborted) {
+    if (hooks?.cancel?.aborted) {
       clearStage(stage)
       throw new DownloadCancelled('range download cancelled')
     }
@@ -835,22 +906,15 @@ async function consumeChunk(
       (availInChunk >= stage.cap || availInChunk >= segRemaining)
     ) {
       const take = Math.min(segRemaining, availInChunk, stage.cap)
-      const slice =
-        offsetInChunk === 0 && take === chunk.length
-          ? chunk
-          : chunk.subarray(offsetInChunk, offsetInChunk + take)
+      const slice = sliceChunk(chunk, offsetInChunk, take)
       await writeFull(fh, slice, cursor.pos)
       cursor.hash.update(slice)
-      advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
+      advanceSegmentCursor(segments, cursor, take, hooks)
       offsetInChunk += take
       continue
     }
     const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
-    const slice =
-      offsetInChunk === 0 && take === chunk.length
-        ? chunk
-        : chunk.subarray(offsetInChunk, offsetInChunk + take)
-    stage.chunks.push(slice)
+    stage.chunks.push(sliceChunk(chunk, offsetInChunk, take))
     stage.len += take
     offsetInChunk += take
     if (
@@ -858,7 +922,7 @@ async function consumeChunk(
       stage.len === cursor.remaining ||
       stage.chunks.length >= MAX_WRITEV_IOVS
     ) {
-      await flushStage(fh, segments, cursor, stage, cancel, onSegmentVerified)
+      await flushStage(fh, segments, cursor, stage, hooks)
     }
   }
 }
@@ -889,8 +953,7 @@ async function drainStreamToSegments(
   cursor: SegmentCursor,
   copyBufferSize: number,
   network: boolean,
-  cancel?: AbortSignal,
-  onSegmentVerified?: (segmentIndex: number) => void,
+  hooks?: CopySegmentHooks,
 ): Promise<void> {
   const flushCap = Math.max(1, Math.min(COALESCE_BUFFER_SIZE, copyBufferSize))
   const stage: SegmentStage = {
@@ -907,25 +970,9 @@ async function drainStreamToSegments(
         : Buffer.from(rawChunk as Uint8Array)
       try {
         if (typeof fh === 'number') {
-          consumeChunkSync(
-            chunk,
-            fh,
-            segments,
-            cursor,
-            stage,
-            cancel,
-            onSegmentVerified,
-          )
+          consumeChunkSync(chunk, fh, segments, cursor, stage, hooks)
         } else {
-          await consumeChunk(
-            chunk,
-            fh,
-            segments,
-            cursor,
-            stage,
-            cancel,
-            onSegmentVerified,
-          )
+          await consumeChunk(chunk, fh, segments, cursor, stage, hooks)
         }
       } catch (error) {
         clearStage(stage)
@@ -938,16 +985,9 @@ async function drainStreamToSegments(
     if (stage.len > 0) {
       try {
         if (typeof fh === 'number') {
-          flushStageSync(fh, segments, cursor, stage, cancel, onSegmentVerified)
+          flushStageSync(fh, segments, cursor, stage, hooks)
         } else {
-          await flushStage(
-            fh,
-            segments,
-            cursor,
-            stage,
-            cancel,
-            onSegmentVerified,
-          )
+          await flushStage(fh, segments, cursor, stage, hooks)
         }
       } catch (error) {
         clearStage(stage)
@@ -961,7 +1001,7 @@ async function drainStreamToSegments(
     if (hasWriteError) {
       throw writeError
     }
-    throw mapCopyError(error, network, cancel)
+    throw mapCopyError(error, network, hooks?.cancel)
   }
 }
 
@@ -971,12 +1011,7 @@ export async function copySegments(
   segments: readonly RangeSegment[],
   options: CopySegmentsOptions = {},
 ): Promise<void> {
-  const {
-    cancel,
-    network = false,
-    copyBufferSize = COPY_BUFFER_SIZE,
-    onSegmentVerified,
-  } = options
+  const { cancel, network = false, copyBufferSize = COPY_BUFFER_SIZE } = options
   const first = segments[0]
   if (!first) {
     return
@@ -985,8 +1020,10 @@ export async function copySegments(
     index: 0,
     pos: first.offset,
     remaining: first.length,
+    totalWritten: 0,
     hash: createHash('sha256'),
   }
+  const hooks = buildCopySegmentHooks(options)
   const onAbort = () => {
     stream.destroy(new DownloadCancelled('range download cancelled'))
   }
@@ -1003,8 +1040,7 @@ export async function copySegments(
       cursor,
       copyBufferSize,
       network,
-      cancel,
-      onSegmentVerified,
+      hooks,
     )
   } finally {
     cancel?.removeEventListener('abort', onAbort)
@@ -1068,6 +1104,8 @@ export interface FetchRangeOptions {
   copyBufferSize?: number
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
   onSegmentVerified?: (segmentIndex: number) => void
+  onProgress?: (bytesWritten: number) => void
+  memorySink?: MemoryRangeSink
 }
 
 function validateRangeResponse(
@@ -1100,7 +1138,11 @@ async function streamRangeToTarget(
 ): Promise<void> {
   let localFd: number | undefined
   try {
-    const activeFh = options.fh ?? (localFd = openSync(target, 'r+'))
+    options.onProgress?.(0)
+    const activeFh =
+      options.memorySink !== undefined
+        ? -1
+        : (options.fh ?? (localFd = openSync(target, 'r+')))
     const copyOptions: CopySegmentsOptions = { network: true }
     if (options.cancel) {
       copyOptions.cancel = options.cancel
@@ -1110,6 +1152,12 @@ async function streamRangeToTarget(
     }
     if (options.onSegmentVerified !== undefined) {
       copyOptions.onSegmentVerified = options.onSegmentVerified
+    }
+    if (options.onProgress !== undefined) {
+      copyOptions.onProgress = options.onProgress
+    }
+    if (options.memorySink !== undefined) {
+      copyOptions.memorySink = options.memorySink
     }
     await copySegments(response, activeFh, segments, copyOptions)
   } catch (error) {
@@ -1355,6 +1403,7 @@ export interface DownloadOptions {
   copyBufferSize?: number
   timeoutMs?: number
   maxAttempts?: number
+  hedgeDelayMs?: number
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
@@ -1369,6 +1418,19 @@ const SHARED_NEXT_JOB = 0
 const SHARED_ABORT = 1
 const SHARED_RETRIES = 2
 const SHARED_RANGE0_NOTIFIED = 3
+const SHARED_COMPLETED = 4
+const SHARED_HEADER_INTS = 5
+
+const JOB_STRIDE = 5
+const JOB_STATE = 0
+const JOB_START_MS = 1
+const JOB_BYTES_DONE = 2
+const JOB_ORIG_ACTIVE = 3
+const JOB_ACTIVE_COUNT = 4
+
+const JOB_IN_FLIGHT = 1
+const JOB_HEDGED = 2
+const JOB_DONE = 3
 
 interface SerializedTargetSpec {
   outPath: string
@@ -1385,9 +1447,12 @@ interface SerializedTargetSpec {
 interface DownloadWorkerData {
   kind: typeof WORKER_DATA_KIND
   sharedBuffer: SharedArrayBuffer
+  epochMs: number
   specs: readonly SerializedTargetSpec[]
   jobs: readonly RangeJob[]
   perWorkerConcurrency: number
+  totalWorkers: number
+  hedgeDelayMs: number
   range0Ready: string | undefined
   copyBufferSize: number | undefined
   timeoutMs: number | undefined
@@ -1404,11 +1469,11 @@ interface SerializedWorkerError {
 type MainToWorkerMessage =
   | { type: 'start'; directUrls: readonly string[] }
   | { type: 'abort' }
+  | { type: 'job-done'; jobIdx: number }
 
-interface WorkerToMainMessage {
-  type: 'error'
-  error: SerializedWorkerError
-}
+type WorkerToMainMessage =
+  | { type: 'error'; error: SerializedWorkerError }
+  | { type: 'job-done'; jobIdx: number }
 
 function isDownloadWorkerData(value: unknown): value is DownloadWorkerData {
   return (
@@ -1419,12 +1484,25 @@ function isDownloadWorkerData(value: unknown): value is DownloadWorkerData {
   )
 }
 
-function isWorkerErrorMessage(value: unknown): value is WorkerToMainMessage {
+function isWorkerErrorMessage(
+  value: unknown,
+): value is { type: 'error'; error: SerializedWorkerError } {
   return (
     typeof value === 'object' &&
     value !== null &&
     (value as { type?: unknown }).type === 'error' &&
     'error' in value
+  )
+}
+
+function isJobDoneMessage(
+  value: unknown,
+): value is { type: 'job-done'; jobIdx: number } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'job-done' &&
+    typeof (value as { jobIdx?: unknown }).jobIdx === 'number'
   )
 }
 
@@ -1544,15 +1622,17 @@ function resolveWorkerThreadCount(
 export function buildRangeJobs(
   specs: ReadonlyArray<readonly [string, Pin]>,
   groupRanges: number,
+  workers = TAIL_SINGLE_RANGES,
 ): RangeJob[] {
   // Queue Range 0 of the primary model FIRST so header/metadata is ready earliest.
-  // Under --group-ranges 2 with >16 ranges, leave the final 16 ranges as single
-  // 32 MiB jobs so all 16 sockets stay busy on the tail wave instead of straggling.
+  // Under --group-ranges 2 with >tailSingleRanges ranges, leave the final wave of
+  // ranges as single 32 MiB jobs so every socket stays busy on the tail wave.
+  const tailSingleRanges = Math.max(TAIL_SINGLE_RANGES, workers)
   const jobs: RangeJob[] = []
   for (let targetIdx = 0; targetIdx < specs.length; targetIdx++) {
     const total = specs[targetIdx]![1].bounds.length
-    if (groupRanges === 2 && total > TAIL_SINGLE_RANGES) {
-      const pairedEnd = total - TAIL_SINGLE_RANGES
+    if (groupRanges === 2 && total > tailSingleRanges) {
+      const pairedEnd = total - tailSingleRanges
       for (let first = 0; first < pairedEnd; first += 2) {
         jobs.push({
           targetIdx,
@@ -1605,6 +1685,8 @@ function buildFetchRangeOptions(
     maxAttempts: number | undefined
     sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined
     onSegmentVerified?: ((segmentIndex: number) => void) | undefined
+    onProgress?: ((bytesWritten: number) => void) | undefined
+    memorySink?: MemoryRangeSink | undefined
   },
 ): FetchRangeOptions {
   const fetchOpts: FetchRangeOptions = {
@@ -1629,6 +1711,12 @@ function buildFetchRangeOptions(
   if (extra.onSegmentVerified !== undefined) {
     fetchOpts.onSegmentVerified = extra.onSegmentVerified
   }
+  if (extra.onProgress !== undefined) {
+    fetchOpts.onProgress = extra.onProgress
+  }
+  if (extra.memorySink !== undefined) {
+    fetchOpts.memorySink = extra.memorySink
+  }
   return fetchOpts
 }
 
@@ -1648,17 +1736,144 @@ function serializeSpecs(
   }))
 }
 
-async function executeWorkerJob(
-  job: RangeJob,
-  data: DownloadWorkerData,
-  directUrls: readonly string[],
-  models: readonly Model[],
-  fds: readonly number[],
-  connPool: KeepAlivePool,
-  signal: AbortSignal,
-  shared: Int32Array,
-): Promise<number> {
-  const spec = data.specs[job.targetIdx]!
+function createSharedStateBuffer(jobCount: number): SharedArrayBuffer {
+  return new SharedArrayBuffer((SHARED_HEADER_INTS + jobCount * JOB_STRIDE) * 4)
+}
+
+function jobBaseOffset(jobIdx: number): number {
+  return SHARED_HEADER_INTS + jobIdx * JOB_STRIDE
+}
+
+function computeJobSizes(
+  specs: readonly SerializedTargetSpec[],
+  jobs: readonly RangeJob[],
+): number[] {
+  return jobs.map(job => {
+    const bounds = specs[job.targetIdx]!.bounds
+    const start = bounds[job.first]![0]
+    const stop = bounds[job.first + job.count - 1]![1]
+    return stop - start
+  })
+}
+
+class JobAbortRegistry {
+  private readonly controllers = new Map<number, Set<AbortController>>()
+
+  register(
+    jobIdx: number,
+    globalSignal: AbortSignal,
+  ): { ac: AbortController; dispose: () => void } {
+    const ac = new AbortController()
+    const onGlobalAbort = () => ac.abort()
+    if (globalSignal.aborted) {
+      ac.abort()
+    } else {
+      globalSignal.addEventListener('abort', onGlobalAbort, { once: true })
+    }
+    let set = this.controllers.get(jobIdx)
+    if (!set) {
+      set = new Set()
+      this.controllers.set(jobIdx, set)
+    }
+    set.add(ac)
+    return {
+      ac,
+      dispose: () => {
+        globalSignal.removeEventListener('abort', onGlobalAbort)
+        const current = this.controllers.get(jobIdx)
+        if (current) {
+          current.delete(ac)
+          if (current.size === 0) {
+            this.controllers.delete(jobIdx)
+          }
+        }
+      },
+    }
+  }
+
+  abortJob(jobIdx: number): void {
+    const set = this.controllers.get(jobIdx)
+    if (!set) {
+      return
+    }
+    for (const ac of set) {
+      ac.abort()
+    }
+  }
+}
+
+interface PullerRuntime {
+  shared: Int32Array
+  epochMs: number
+  specs: readonly SerializedTargetSpec[]
+  jobs: readonly RangeJob[]
+  jobSizes: readonly number[]
+  directUrls: readonly string[]
+  models: readonly Model[]
+  fds: readonly number[]
+  connPool: KeepAlivePool
+  globalSignal: AbortSignal
+  aborts: JobAbortRegistry
+  concurrency: number
+  totalWorkers: number
+  hedgeDelayMs: number
+  range0Ready: string | undefined
+  copyBufferSize: number | undefined
+  timeoutMs: number | undefined
+  maxAttempts: number | undefined
+  sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined
+  notifyJobDone: (jobIdx: number) => void
+  reportFatalError: (error: unknown) => void
+}
+
+function nowElapsedMs(epochMs: number): number {
+  return Math.max(0, Math.trunc(Date.now() - epochMs))
+}
+
+function maybeNotifyRange0(rt: PullerRuntime, signal: AbortSignal): void {
+  if (
+    rt.range0Ready &&
+    !signal.aborted &&
+    Atomics.load(rt.shared, SHARED_ABORT) === 0 &&
+    Atomics.compareExchange(rt.shared, SHARED_RANGE0_NOTIFIED, 0, 1) === 0
+  ) {
+    touchAtomicallySync(rt.range0Ready)
+  }
+}
+
+function handleAttemptError(
+  rt: PullerRuntime,
+  base: number,
+  error: unknown,
+): void {
+  if (Atomics.load(rt.shared, base + JOB_STATE) === JOB_DONE) {
+    return
+  }
+  if (
+    error instanceof DownloadCancelled &&
+    (rt.globalSignal.aborted || Atomics.load(rt.shared, SHARED_ABORT) !== 0)
+  ) {
+    return
+  }
+  if (error instanceof TransientRangeError) {
+    const prevActive = Atomics.sub(rt.shared, base + JOB_ACTIVE_COUNT, 1)
+    if (
+      prevActive > 1 &&
+      Atomics.load(rt.shared, base + JOB_STATE) !== JOB_DONE
+    ) {
+      return
+    }
+  }
+  rt.reportFatalError(error)
+}
+
+async function executeOriginalAttempt(
+  rt: PullerRuntime,
+  idx: number,
+): Promise<void> {
+  const base = jobBaseOffset(idx)
+  const job = rt.jobs[idx]!
+  const spec = rt.specs[job.targetIdx]!
   const { parts, start, stop } = buildJobParts(
     spec.bounds,
     spec.digests,
@@ -1666,56 +1881,272 @@ async function executeWorkerJob(
     job.count,
   )
   const isRange0Job =
-    job.targetIdx === 0 && job.first === 0 && Boolean(data.range0Ready)
+    job.targetIdx === 0 && job.first === 0 && Boolean(rt.range0Ready)
+  Atomics.store(rt.shared, base + JOB_START_MS, nowElapsedMs(rt.epochMs))
+  Atomics.store(rt.shared, base + JOB_BYTES_DONE, 0)
+  Atomics.store(rt.shared, base + JOB_ORIG_ACTIVE, 1)
+  Atomics.store(rt.shared, base + JOB_ACTIVE_COUNT, 1)
+  Atomics.store(rt.shared, base + JOB_STATE, JOB_IN_FLIGHT)
+
+  const { ac, dispose } = rt.aborts.register(idx, rt.globalSignal)
   let range0Touched = false
-  const notifyRange0 = () => {
-    if (
-      !range0Touched &&
-      data.range0Ready &&
-      !signal.aborted &&
-      Atomics.load(shared, SHARED_ABORT) === 0 &&
-      Atomics.compareExchange(shared, SHARED_RANGE0_NOTIFIED, 0, 1) === 0
-    ) {
+  const touchRange0 = () => {
+    if (!range0Touched) {
       range0Touched = true
-      touchAtomicallySync(data.range0Ready)
+      maybeNotifyRange0(rt, ac.signal)
     }
   }
-  const fetchOpts = buildFetchRangeOptions(
-    parts,
-    directUrls[job.targetIdx]!,
-    fds[job.targetIdx]!,
-    connPool,
-    signal,
-    {
-      copyBufferSize: data.copyBufferSize,
-      timeoutMs: data.timeoutMs,
-      maxAttempts: data.maxAttempts,
-      onSegmentVerified: isRange0Job
-        ? segmentIndex => {
-            if (segmentIndex === 0) {
-              notifyRange0()
+  try {
+    const fetchOpts = buildFetchRangeOptions(
+      parts,
+      rt.directUrls[job.targetIdx]!,
+      rt.fds[job.targetIdx]!,
+      rt.connPool,
+      ac.signal,
+      {
+        copyBufferSize: rt.copyBufferSize,
+        timeoutMs: rt.timeoutMs,
+        maxAttempts: rt.maxAttempts,
+        sleep: rt.sleep,
+        onProgress: bytesWritten => {
+          Atomics.store(rt.shared, base + JOB_BYTES_DONE, bytesWritten)
+        },
+        onSegmentVerified: isRange0Job
+          ? segmentIndex => {
+              if (segmentIndex === 0) {
+                touchRange0()
+              }
             }
-          }
-        : undefined,
-    },
-  )
-  const retries = await fetchRange(
-    models[job.targetIdx]!,
-    [start, stop],
-    spec.outPath,
-    start,
-    null,
-    fetchOpts,
-  )
-  if (isRange0Job && !range0Touched) {
-    notifyRange0()
+          : undefined,
+      },
+    )
+    const retries = await fetchRange(
+      rt.models[job.targetIdx]!,
+      [start, stop],
+      spec.outPath,
+      start,
+      null,
+      fetchOpts,
+    )
+    const prev = Atomics.exchange(rt.shared, base + JOB_STATE, JOB_DONE)
+    if (prev !== JOB_DONE) {
+      if (isRange0Job && !range0Touched) {
+        touchRange0()
+      }
+      Atomics.add(rt.shared, SHARED_COMPLETED, 1)
+      if (prev === JOB_HEDGED) {
+        rt.notifyJobDone(idx)
+      }
+    }
+    if (retries > 0) {
+      Atomics.add(rt.shared, SHARED_RETRIES, retries)
+    }
+  } catch (error) {
+    handleAttemptError(rt, base, error)
+  } finally {
+    dispose()
+    Atomics.store(rt.shared, base + JOB_ORIG_ACTIVE, 0)
   }
-  return retries
+}
+
+async function waitForOriginalDrain(
+  rt: PullerRuntime,
+  base: number,
+): Promise<boolean> {
+  while (Atomics.load(rt.shared, base + JOB_ORIG_ACTIVE) !== 0) {
+    if (
+      rt.globalSignal.aborted ||
+      Atomics.load(rt.shared, SHARED_ABORT) !== 0
+    ) {
+      return false
+    }
+    try {
+      await sleepAbortable(2, rt.globalSignal)
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+async function executeHedgedAttempt(
+  rt: PullerRuntime,
+  idx: number,
+): Promise<void> {
+  const base = jobBaseOffset(idx)
+  const job = rt.jobs[idx]!
+  const spec = rt.specs[job.targetIdx]!
+  const { parts, start, stop } = buildJobParts(
+    spec.bounds,
+    spec.digests,
+    job.first,
+    job.count,
+  )
+  const isRange0Job =
+    job.targetIdx === 0 && job.first === 0 && Boolean(rt.range0Ready)
+  const memorySink: MemoryRangeSink = {
+    buf: Buffer.allocUnsafe(stop - start),
+    baseOffset: start,
+  }
+  const { ac, dispose } = rt.aborts.register(idx, rt.globalSignal)
+  try {
+    if (Atomics.load(rt.shared, base + JOB_STATE) === JOB_DONE) {
+      return
+    }
+    const fetchOpts = buildFetchRangeOptions(
+      parts,
+      rt.directUrls[job.targetIdx]!,
+      -1,
+      rt.connPool,
+      ac.signal,
+      {
+        copyBufferSize: rt.copyBufferSize,
+        timeoutMs: rt.timeoutMs,
+        maxAttempts: rt.maxAttempts,
+        sleep: rt.sleep,
+        memorySink,
+      },
+    )
+    const retries = await fetchRange(
+      rt.models[job.targetIdx]!,
+      [start, stop],
+      spec.outPath,
+      start,
+      null,
+      fetchOpts,
+    )
+    if (
+      Atomics.compareExchange(
+        rt.shared,
+        base + JOB_STATE,
+        JOB_HEDGED,
+        JOB_DONE,
+      ) === JOB_HEDGED
+    ) {
+      rt.notifyJobDone(idx)
+      const drained = await waitForOriginalDrain(rt, base)
+      if (!drained) {
+        return
+      }
+      writeFullSync(rt.fds[job.targetIdx]!, memorySink.buf, start)
+      if (isRange0Job) {
+        maybeNotifyRange0(rt, rt.globalSignal)
+      }
+      Atomics.add(rt.shared, SHARED_COMPLETED, 1)
+      if (retries > 0) {
+        Atomics.add(rt.shared, SHARED_RETRIES, retries)
+      }
+    }
+  } catch (error) {
+    handleAttemptError(rt, base, error)
+  } finally {
+    dispose()
+  }
+}
+
+function findStragglerCandidate(
+  shared: Int32Array,
+  jobSizes: readonly number[],
+  nowMs: number,
+  hedgeDelayMs: number,
+): { candidateIdx: number; earliestWaitMs: number; hasInFlight: boolean } {
+  let candidateIdx = -1
+  let oldestElapsed = -1
+  let earliestWaitMs = hedgeDelayMs
+  let hasInFlight = false
+  for (let j = 0; j < jobSizes.length; j++) {
+    const base = jobBaseOffset(j)
+    if (Atomics.load(shared, base + JOB_STATE) !== JOB_IN_FLIGHT) {
+      continue
+    }
+    hasInFlight = true
+    const elapsed = nowMs - Atomics.load(shared, base + JOB_START_MS)
+    const done = Atomics.load(shared, base + JOB_BYTES_DONE)
+    if (done * 2 >= jobSizes[j]!) {
+      continue
+    }
+    if (elapsed >= hedgeDelayMs) {
+      if (elapsed > oldestElapsed) {
+        oldestElapsed = elapsed
+        candidateIdx = j
+      }
+    } else {
+      const remain = hedgeDelayMs - elapsed
+      if (remain < earliestWaitMs) {
+        earliestWaitMs = remain
+      }
+    }
+  }
+  return { candidateIdx, earliestWaitMs, hasInFlight }
+}
+
+async function runTailHedgeLoop(rt: PullerRuntime): Promise<void> {
+  if (rt.hedgeDelayMs <= 0 || rt.totalWorkers <= 1) {
+    return
+  }
+  while (
+    !rt.globalSignal.aborted &&
+    Atomics.load(rt.shared, SHARED_ABORT) === 0 &&
+    Atomics.load(rt.shared, SHARED_COMPLETED) < rt.jobs.length
+  ) {
+    const { candidateIdx, earliestWaitMs, hasInFlight } =
+      findStragglerCandidate(
+        rt.shared,
+        rt.jobSizes,
+        nowElapsedMs(rt.epochMs),
+        rt.hedgeDelayMs,
+      )
+    if (candidateIdx >= 0) {
+      const base = jobBaseOffset(candidateIdx)
+      Atomics.add(rt.shared, base + JOB_ACTIVE_COUNT, 1)
+      if (
+        Atomics.compareExchange(
+          rt.shared,
+          base + JOB_STATE,
+          JOB_IN_FLIGHT,
+          JOB_HEDGED,
+        ) === JOB_IN_FLIGHT
+      ) {
+        await executeHedgedAttempt(rt, candidateIdx)
+      } else {
+        Atomics.sub(rt.shared, base + JOB_ACTIVE_COUNT, 1)
+      }
+      continue
+    }
+    if (!hasInFlight) {
+      return
+    }
+    const waitMs = Math.min(50, Math.max(5, earliestWaitMs))
+    try {
+      await sleepAbortable(waitMs, rt.globalSignal)
+    } catch {
+      return
+    }
+  }
+}
+
+async function runPullerGroup(rt: PullerRuntime): Promise<void> {
+  const runPuller = async (): Promise<void> => {
+    while (
+      !rt.globalSignal.aborted &&
+      Atomics.load(rt.shared, SHARED_ABORT) === 0
+    ) {
+      const idx = Atomics.add(rt.shared, SHARED_NEXT_JOB, 1)
+      if (idx >= rt.jobs.length) {
+        await runTailHedgeLoop(rt)
+        return
+      }
+      await executeOriginalAttempt(rt, idx)
+    }
+  }
+  const activePullers = Math.min(rt.concurrency, Math.max(1, rt.jobs.length))
+  await Promise.all(Array.from({ length: activePullers }, runPuller))
 }
 
 async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
   const shared = new Int32Array(data.sharedBuffer)
   const abortController = new AbortController()
+  const aborts = new JobAbortRegistry()
   let resolveStart!: (urls: readonly string[] | null) => void
   let startSettled = false
   const startPromise = new Promise<readonly string[] | null>(resolvePromise => {
@@ -1732,6 +2163,8 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
     } else if (isAbortMessage(msg)) {
       abortController.abort()
       resolveStart(null)
+    } else if (isJobDoneMessage(msg)) {
+      aborts.abortJob(msg.jobIdx)
     }
   }
   parentPort?.on('message', onMessage)
@@ -1787,40 +2220,33 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
     for (const spec of data.specs) {
       fds.push(openSync(spec.outPath, 'r+'))
     }
-
-    const runPuller = async (): Promise<void> => {
-      while (
-        !abortController.signal.aborted &&
-        Atomics.load(shared, SHARED_ABORT) === 0
-      ) {
-        const idx = Atomics.add(shared, SHARED_NEXT_JOB, 1)
-        if (idx >= data.jobs.length) {
-          return
-        }
-        try {
-          const retries = await executeWorkerJob(
-            data.jobs[idx]!,
-            data,
-            directUrls,
-            models,
-            fds,
-            connPool,
-            abortController.signal,
-            shared,
-          )
-          if (retries > 0) {
-            Atomics.add(shared, SHARED_RETRIES, retries)
-          }
-        } catch (error) {
-          reportFatalError(error)
-          return
-        }
-      }
-    }
-
-    await Promise.all(
-      Array.from({ length: data.perWorkerConcurrency }, runPuller),
-    )
+    await runPullerGroup({
+      shared,
+      epochMs: data.epochMs,
+      specs: data.specs,
+      jobs: data.jobs,
+      jobSizes: computeJobSizes(data.specs, data.jobs),
+      directUrls,
+      models,
+      fds,
+      connPool,
+      globalSignal: abortController.signal,
+      aborts,
+      concurrency: data.perWorkerConcurrency,
+      totalWorkers: data.totalWorkers,
+      hedgeDelayMs: data.hedgeDelayMs,
+      range0Ready: data.range0Ready,
+      copyBufferSize: data.copyBufferSize,
+      timeoutMs: data.timeoutMs,
+      maxAttempts: data.maxAttempts,
+      notifyJobDone: jobIdx => {
+        aborts.abortJob(jobIdx)
+        const msg: WorkerToMainMessage = { type: 'job-done', jobIdx }
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads parentPort has no targetOrigin
+        parentPort?.postMessage(msg)
+      },
+      reportFatalError,
+    })
   } catch (error) {
     reportFatalError(error)
   } finally {
@@ -1871,90 +2297,54 @@ async function runSingleThreadDownload(
     for (const [outPath] of specs) {
       fds.push(openSync(outPath, 'r+'))
     }
+    const serializedSpecs = serializeSpecs(specs)
+    const shared = new Int32Array(createSharedStateBuffer(jobs.length))
+    const abortController = new AbortController()
+    const aborts = new JobAbortRegistry()
+    let firstError: unknown
+    let hasError = false
 
-    const prepareGroup = async (
-      job: RangeJob,
-      signal: AbortSignal,
-    ): Promise<number> => {
-      const [outPath, specPin] = specs[job.targetIdx]!
-      const { parts, start, stop } = buildJobParts(
-        specPin.bounds,
-        specPin.digests,
-        job.first,
-        job.count,
-      )
-      const isRange0Job =
-        job.targetIdx === 0 && job.first === 0 && Boolean(options.range0Ready)
-      let range0Touched = false
-      const notifyRange0 = () => {
-        if (!range0Touched && options.range0Ready && !signal.aborted) {
-          range0Touched = true
-          touchAtomicallySync(options.range0Ready)
+    await runPullerGroup({
+      shared,
+      epochMs: Date.now(),
+      specs: serializedSpecs,
+      jobs,
+      jobSizes: computeJobSizes(serializedSpecs, jobs),
+      directUrls,
+      models: specs.map(([, specPin]) => specPin.model),
+      fds,
+      connPool,
+      globalSignal: abortController.signal,
+      aborts,
+      concurrency: workers,
+      totalWorkers: workers,
+      hedgeDelayMs: options.hedgeDelayMs ?? DEFAULT_HEDGE_DELAY_MS,
+      range0Ready: options.range0Ready,
+      copyBufferSize: options.copyBufferSize,
+      timeoutMs: options.timeoutMs,
+      maxAttempts: options.maxAttempts,
+      sleep: options.sleep,
+      notifyJobDone: jobIdx => {
+        aborts.abortJob(jobIdx)
+      },
+      reportFatalError: error => {
+        if (!hasError) {
+          hasError = true
+          firstError = error
+          Atomics.store(shared, SHARED_ABORT, 1)
+          abortController.abort()
         }
-      }
-      const fetchOpts = buildFetchRangeOptions(
-        parts,
-        directUrls[job.targetIdx]!,
-        fds[job.targetIdx]!,
-        connPool,
-        signal,
-        {
-          copyBufferSize: options.copyBufferSize,
-          timeoutMs: options.timeoutMs,
-          maxAttempts: options.maxAttempts,
-          sleep: options.sleep,
-          onSegmentVerified: isRange0Job
-            ? segmentIndex => {
-                if (segmentIndex === 0) {
-                  notifyRange0()
-                }
-              }
-            : undefined,
-        },
-      )
-      const retries = await fetchRange(
-        specPin.model,
-        [start, stop],
-        outPath,
-        start,
-        null,
-        fetchOpts,
-      )
-      if (isRange0Job && !range0Touched) {
-        notifyRange0()
-      }
-      return retries
+      },
+    })
+    if (hasError) {
+      throw firstError
     }
-
-    const results = await runBoundedJobs(jobs, prepareGroup, workers)
-    return results.reduce((acc, n) => acc + n, 0)
+    return Atomics.load(shared, SHARED_RETRIES)
   } finally {
     connPool.closeAll()
     for (const fd of fds) {
       closeSync(fd)
     }
-  }
-}
-
-async function resolveDirectUrlsOnce(
-  specs: ReadonlyArray<readonly [string, Pin]>,
-  timeoutMs: number | undefined,
-): Promise<string[]> {
-  const poolOptions: KeepAlivePoolOptions = {
-    maxSockets: Math.max(specs.length * 2, 4),
-  }
-  if (timeoutMs !== undefined) {
-    poolOptions.timeoutMs = timeoutMs
-  }
-  const connPool = new KeepAlivePool(poolOptions)
-  try {
-    return await Promise.all(
-      specs.map(([, specPin]) =>
-        resolveDownloadUrl(specPin.model.url, connPool),
-      ),
-    )
-  } finally {
-    connPool.closeAll()
   }
 }
 
@@ -1966,30 +2356,57 @@ async function runThreadedDownload(
   options: DownloadOptions,
   allocOptions: AllocateOptions,
 ): Promise<number> {
-  // Overlap target allocation, HEAD redirect resolution, and V8 worker isolate boot.
+  const baseConcurrency = Math.floor(workers / numThreads)
+  const remainder = workers % numThreads
+  const mainConcurrency = Math.max(1, baseConcurrency + (remainder > 0 ? 1 : 0))
+  const mainPoolOptions: KeepAlivePoolOptions = {
+    maxSockets: Math.max(mainConcurrency * 2, specs.length * 2, 4),
+  }
+  if (options.timeoutMs !== undefined) {
+    mainPoolOptions.timeoutMs = options.timeoutMs
+  }
+  const mainConnPool = new KeepAlivePool(mainPoolOptions)
+  const mainFds: number[] = []
+  const mainAbortController = new AbortController()
+  const mainAborts = new JobAbortRegistry()
+
+  // Overlap target allocation, HEAD redirect resolution (on the main thread's
+  // reusable pool), and V8 isolate boot for the remaining (numThreads - 1) workers.
   const prepPromise = Promise.all([
     allocateSpecs(specs, allocOptions),
-    resolveDirectUrlsOnce(specs, options.timeoutMs),
+    Promise.all(
+      specs.map(([, specPin]) =>
+        resolveDownloadUrl(specPin.model.url, mainConnPool),
+      ),
+    ),
   ])
-  const sharedBuffer = new SharedArrayBuffer(16)
+  const sharedBuffer = createSharedStateBuffer(jobs.length)
   const shared = new Int32Array(sharedBuffer)
-  const perWorkerConcurrency = Math.max(1, Math.ceil(workers / numThreads))
-  const workerDataPayload: DownloadWorkerData = {
-    kind: WORKER_DATA_KIND,
-    sharedBuffer,
-    specs: serializeSpecs(specs),
-    jobs,
-    perWorkerConcurrency,
-    range0Ready: options.range0Ready,
-    copyBufferSize: options.copyBufferSize,
-    timeoutMs: options.timeoutMs,
-    maxAttempts: options.maxAttempts,
-  }
+  const epochMs = Date.now()
+  const serializedSpecs = serializeSpecs(specs)
+  const hedgeDelayMs = options.hedgeDelayMs ?? DEFAULT_HEDGE_DELAY_MS
 
   const workerUrl = new URL(import.meta.url)
   const spawned: Worker[] = []
   let firstError: Error | undefined
   let abortBroadcast = false
+
+  const broadcastToWorkers = (
+    msg: MainToWorkerMessage,
+    excludeWorker?: Worker,
+  ): void => {
+    for (const worker of spawned) {
+      if (worker === excludeWorker) {
+        continue
+      }
+      try {
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads Worker has no targetOrigin
+        worker.postMessage(msg)
+      } catch {
+        // Worker may have already exited.
+      }
+    }
+  }
 
   const triggerAbort = (error: Error): void => {
     if (!firstError) {
@@ -2000,20 +2417,31 @@ async function runThreadedDownload(
     }
     abortBroadcast = true
     Atomics.store(shared, SHARED_ABORT, 1)
-    const abortMsg: MainToWorkerMessage = { type: 'abort' }
-    for (const worker of spawned) {
-      try {
-        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads Worker has no targetOrigin
-        worker.postMessage(abortMsg)
-      } catch {
-        // Worker may have already exited.
-      }
-    }
+    mainAbortController.abort()
+    broadcastToWorkers({ type: 'abort' })
   }
 
   const exitPromises: Array<Promise<void>> = []
   try {
-    for (let i = 0; i < numThreads; i++) {
+    for (let i = 1; i < numThreads; i++) {
+      const workerConcurrency = Math.max(
+        1,
+        baseConcurrency + (i < remainder ? 1 : 0),
+      )
+      const workerDataPayload: DownloadWorkerData = {
+        kind: WORKER_DATA_KIND,
+        sharedBuffer,
+        epochMs,
+        specs: serializedSpecs,
+        jobs,
+        perWorkerConcurrency: workerConcurrency,
+        totalWorkers: workers,
+        hedgeDelayMs,
+        range0Ready: options.range0Ready,
+        copyBufferSize: options.copyBufferSize,
+        timeoutMs: options.timeoutMs,
+        maxAttempts: options.maxAttempts,
+      }
       const worker = new Worker(workerUrl, { workerData: workerDataPayload })
       spawned.push(worker)
       exitPromises.push(
@@ -2021,6 +2449,12 @@ async function runThreadedDownload(
           worker.on('message', (msg: unknown) => {
             if (isWorkerErrorMessage(msg)) {
               triggerAbort(deserializeWorkerError(msg.error))
+            } else if (isJobDoneMessage(msg)) {
+              mainAborts.abortJob(msg.jobIdx)
+              broadcastToWorkers(
+                { type: 'job-done', jobIdx: msg.jobIdx },
+                worker,
+              )
             }
           })
           worker.once('error', error => {
@@ -2041,18 +2475,47 @@ async function runThreadedDownload(
     }
     const [, directUrls] = await prepPromise
     if (!abortBroadcast) {
-      const startMsg: MainToWorkerMessage = { type: 'start', directUrls }
-      for (const worker of spawned) {
-        try {
-          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads Worker has no targetOrigin
-          worker.postMessage(startMsg)
-        } catch {
-          // Worker may have already exited.
-        }
+      broadcastToWorkers({ type: 'start', directUrls })
+      for (const spec of serializedSpecs) {
+        mainFds.push(openSync(spec.outPath, 'r+'))
       }
+      await runPullerGroup({
+        shared,
+        epochMs,
+        specs: serializedSpecs,
+        jobs,
+        jobSizes: computeJobSizes(serializedSpecs, jobs),
+        directUrls,
+        models: specs.map(([, specPin]) => specPin.model),
+        fds: mainFds,
+        connPool: mainConnPool,
+        globalSignal: mainAbortController.signal,
+        aborts: mainAborts,
+        concurrency: mainConcurrency,
+        totalWorkers: workers,
+        hedgeDelayMs,
+        range0Ready: options.range0Ready,
+        copyBufferSize: options.copyBufferSize,
+        timeoutMs: options.timeoutMs,
+        maxAttempts: options.maxAttempts,
+        notifyJobDone: jobIdx => {
+          mainAborts.abortJob(jobIdx)
+          broadcastToWorkers({ type: 'job-done', jobIdx })
+        },
+        reportFatalError: error => {
+          triggerAbort(
+            error instanceof Error ? error : new Error(String(error)),
+          )
+        },
+      })
     }
   } catch (error) {
     triggerAbort(error instanceof Error ? error : new Error(String(error)))
+  } finally {
+    mainConnPool.closeAll()
+    for (const fd of mainFds) {
+      closeSync(fd)
+    }
   }
 
   await Promise.all(exitPromises)
@@ -2086,7 +2549,7 @@ export async function download(
   }
 
   const totalBytes = specs.reduce((acc, [, p]) => acc + p.model.size, 0)
-  const jobs = buildRangeJobs(specs, groupRanges)
+  const jobs = buildRangeJobs(specs, groupRanges, workers)
   const numThreads = resolveWorkerThreadCount(
     options.workerThreads,
     totalBytes,

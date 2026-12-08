@@ -104,6 +104,7 @@ export interface PrefixCachePlan {
   readonly saveRamSlot2: number
   readonly staticRamSlot: number
   readonly skipSlot0Save: boolean
+  readonly skipSlot0: boolean
 }
 
 export interface RamSlotEntry {
@@ -1280,6 +1281,7 @@ function emptyPlan(): PrefixCachePlan {
     saveRamSlot2: 0,
     staticRamSlot: 0,
     skipSlot0Save: false,
+    skipSlot0: false,
   }
 }
 
@@ -1338,6 +1340,7 @@ export class PrefixCacheManager {
   pendingSaveRamSlot2 = 0
   pendingStaticRamSlot = 0
   pendingSkipSlot0Save = false
+  pendingSkipSlot0 = false
 
   private readonly _hasExplicitRamPrefixMaxTokens: boolean
   private readonly _canUseWarmGuest: () => boolean
@@ -1433,6 +1436,7 @@ export class PrefixCacheManager {
     this.ramPrefixSlots.clear()
     this.resetPendingSlots()
     this.pendingSkipSlot0Save = false
+    this.pendingSkipSlot0 = false
   }
 
   onWarmGuestClosed(wasRunning: boolean): void {
@@ -1442,6 +1446,7 @@ export class PrefixCacheManager {
     this.deferredMtpSlotBins = []
     this.resetPendingSlots()
     this.pendingSkipSlot0Save = false
+    this.pendingSkipSlot0 = false
     if (wasRunning && this.prefixCacheDir === null) {
       this.machine.invalidate()
     }
@@ -1472,6 +1477,20 @@ export class PrefixCacheManager {
       saveRamSlot === 0 &&
       saveRamSlot2 === 0 &&
       !this.persistNextCommit
+    )
+  }
+
+  shouldSkipSlot0(
+    useWarm: boolean,
+    saveCheckpoint: number,
+    saveRamSlot: number,
+  ): boolean {
+    return (
+      useWarm &&
+      !this.persistNextCommit &&
+      saveRamSlot > 0 &&
+      saveCheckpoint > 0 &&
+      saveCheckpoint <= this.ramPrefixMaxTokens
     )
   }
 
@@ -1593,6 +1612,13 @@ export class PrefixCacheManager {
       save === reuse &&
       this.pendingSaveRamSlot === 0 &&
       this.pendingSaveRamSlot2 === 0
+    this.pendingSkipSlot0 =
+      !this.pendingSkipSlot0Save &&
+      this.shouldSkipSlot0(
+        this._canUseWarmGuest(),
+        save,
+        this.pendingSaveRamSlot,
+      )
     this.machine.plan(tokens, save, reuse)
     return {
       reuseCheckpoint: reuse,
@@ -1603,12 +1629,14 @@ export class PrefixCacheManager {
       saveRamSlot2: this.pendingSaveRamSlot2,
       staticRamSlot: this.pendingStaticRamSlot,
       skipSlot0Save: this.pendingSkipSlot0Save,
+      skipSlot0: this.pendingSkipSlot0,
     }
   }
 
   confirmCancelledPrefix(acknowledged: number, target: number): boolean {
     const pending = this.machine.pending
     if (
+      this.pendingSkipSlot0 ||
       this.machine.state !== PrefixCacheState.IN_FLIGHT ||
       pending === null ||
       this.highRamFd === null ||
@@ -1992,21 +2020,44 @@ export class PrefixCacheManager {
     )
   }
 
-  async commitPrefixCache(): Promise<void> {
-    const skipSlot0 = this.pendingSkipSlot0Save
-    this.pendingSkipSlot0Save = false
-    const staticRamSlot = this.pendingStaticRamSlot
-    this.pendingStaticRamSlot = 0
+  private commitSlot0Machine(
+    skipSlot0Save: boolean,
+    skipSlot0: boolean,
+  ): {
+    readonly checkpoint: number
+    readonly tokens: readonly number[]
+  } | null {
+    if (skipSlot0) {
+      const pending = this.machine.pending
+      const ramSaveEntry =
+        pending !== null && pending.checkpoint > 0
+          ? { checkpoint: pending.checkpoint, tokens: pending.tokens }
+          : null
+      this.machine.invalidate()
+      return ramSaveEntry
+    }
     this.machine.commit(
       this.context,
       this.prefixModelIdentity,
       this.profile.prefixCacheAbi,
-      skipSlot0,
+      skipSlot0Save,
     )
+    return this.machine.cache
+  }
+
+  async commitPrefixCache(): Promise<void> {
+    const skipSlot0Save = this.pendingSkipSlot0Save
+    this.pendingSkipSlot0Save = false
+    const skipSlot0 = this.pendingSkipSlot0 && !this.persistNextCommit
+    this.pendingSkipSlot0 = false
+    const staticRamSlot = this.pendingStaticRamSlot
+    this.pendingStaticRamSlot = 0
+    const ramSaveEntry = this.commitSlot0Machine(skipSlot0Save, skipSlot0)
     const cache = this.machine.cache
-    this.updateRamSlotsOnCommit(cache)
+    this.updateRamSlotsOnCommit(ramSaveEntry)
     const deferWarmSync = this.canDeferWarmSyncFileOut()
     if (
+      !skipSlot0Save &&
       !skipSlot0 &&
       this.prefixCacheDir !== null &&
       cache !== null &&
@@ -2180,7 +2231,10 @@ export class PrefixCacheManager {
     alignedStatic: number,
   ): void {
     this.pendingReuseSlot = reuseSlot
-    this.pendingSaveRamSlot = this.chooseRamSaveSlot(tokens, save, reuseSlot)
+    this.pendingSaveRamSlot =
+      reuseSlot === 0 && reuse > 0 && reuse === save && !this.persistNextCommit
+        ? 0
+        : this.chooseRamSaveSlot(tokens, save, reuseSlot)
     this.pendingSaveCheckpoint2 = 0
     this.pendingSaveRamSlot2 = 0
     this.pendingStaticRamSlot = 0
@@ -2932,7 +2986,12 @@ export class PrefixCacheManager {
     return job
   }
 
-  private updateRamSlotsOnCommit(cache: PrefixCacheEntry | null): void {
+  private updateRamSlotsOnCommit(
+    cache: {
+      readonly checkpoint: number
+      readonly tokens: readonly number[]
+    } | null,
+  ): void {
     const reusedEntry = this.ramPrefixSlots.get(this.pendingReuseSlot)
     if (reusedEntry !== undefined) {
       this.ramPrefixClock += 1
