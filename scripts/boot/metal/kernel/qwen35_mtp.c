@@ -65,7 +65,7 @@ enum {
   MTP_ROPE_HALF = QWEN_ROPE_HALF,                           // 32
   MTP_VOCAB = QWEN_VOCAB,                                   // 248320
   MTP_SHORTLIST_BASE = 15344,
-  MTP_PACKED_SL_MAX = 8192,
+  MTP_PACKED_SL_MAX = 15344,
   MTP_SPECIAL_COUNT = 9,
   MTP_DYN_CAP = 1024,
   MTP_DYN_TOTAL_MAX = MTP_SPECIAL_COUNT + MTP_DYN_CAP,      // 1033
@@ -142,7 +142,7 @@ static float *mtp_attn_scores;     // [16][active_context] F32
 static uint8_t *mtp_dyn_rows;      // [1040][2100 B] Q6_K (copied from 4B embd)
 static uint32_t *mtp_dyn_ids;      // [1040]
 static uint8_t *mtp_dyn_bitmap;    // [31040 B]
-static uint8_t *mtp_packed_sl_rows; // [8192][2100 B] Q6_K packed shortlist
+static uint8_t *mtp_packed_sl_rows; // [15344][2100 B] Q6_K packed shortlist
 static uint32_t mtp_packed_sl_ids[MTP_PACKED_SL_MAX];
 static uint8_t mtp_packed_sl_bitmap[MTP_BITMAP_BYTES];
 static unsigned mtp_packed_sl_count;
@@ -155,6 +155,7 @@ static int mtp_ram_cache_ready;
 
 static unsigned mtp_active_context;
 static unsigned mtp_dyn_count;
+static unsigned mtp_dyn_evict_idx;
 // MTP KV window [mtp_kv_start .. mtp_pos - 1] holds exact target-backed K/V.
 static unsigned mtp_kv_start;
 static unsigned mtp_pos;
@@ -336,26 +337,40 @@ static void mtp_dyn_reset(void) {
     mtp_dyn_bitmap[tok >> 3] |= (uint8_t)(1u << (tok & 7u));
   }
   mtp_dyn_count = mtp_special_dyn_count;
+  mtp_dyn_evict_idx = mtp_special_dyn_count;
 }
 
 static inline void mtp_dyn_add_token(uint32_t tok) {
-  if (!mtp_enabled || tok >= MTP_VOCAB)
+  if (!mtp_enabled || !mtp_dyn_bitmap || tok >= MTP_VOCAB)
     return;
   if (!mtp_packed_sl_count && tok < MTP_SHORTLIST_BASE)
-    return;
-  if (mtp_dyn_count >= MTP_DYN_TOTAL_MAX)
     return;
   uint32_t byte_i = tok >> 3;
   uint8_t bit = (uint8_t)(1u << (tok & 7u));
   if (mtp_dyn_bitmap[byte_i] & bit)
     return;
+  unsigned slot;
+  if (mtp_dyn_count < MTP_DYN_TOTAL_MAX) {
+    slot = mtp_dyn_count++;
+  } else {
+    if (mtp_special_dyn_count >= MTP_DYN_TOTAL_MAX)
+      return;
+    if (mtp_dyn_evict_idx < mtp_special_dyn_count ||
+        mtp_dyn_evict_idx >= MTP_DYN_TOTAL_MAX)
+      mtp_dyn_evict_idx = mtp_special_dyn_count;
+    slot = mtp_dyn_evict_idx++;
+    if (mtp_dyn_evict_idx >= MTP_DYN_TOTAL_MAX)
+      mtp_dyn_evict_idx = mtp_special_dyn_count;
+    uint32_t old_tok = mtp_dyn_ids[slot];
+    if (old_tok < MTP_VOCAB)
+      mtp_dyn_bitmap[old_tok >> 3] &= (uint8_t)~(1u << (old_tok & 7u));
+  }
   mtp_dyn_bitmap[byte_i] |= bit;
   const uint8_t *src =
       mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
-  uint8_t *dst = mtp_dyn_rows + (size_t)mtp_dyn_count * MTP_EMBD_ROW_BYTES;
+  uint8_t *dst = mtp_dyn_rows + (size_t)slot * MTP_EMBD_ROW_BYTES;
   copy_bytes_single(dst, src, MTP_EMBD_ROW_BYTES);
-  mtp_dyn_ids[mtp_dyn_count] = tok;
-  mtp_dyn_count++;
+  mtp_dyn_ids[slot] = tok;
 }
 
 static unsigned mtp_pack_count;
@@ -483,7 +498,7 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
     mtp_ram_cache_ready = 0;
   }
 
-  // Optional packed ASCII/English shortlist rows (8,192 * 2,100 B = 16.41 MiB),
+  // Optional packed ASCII/English shortlist rows (15,344 * 2,100 B = 30.73 MiB),
   // placed strictly AFTER all persistent/RAM-slot buffers so zero mtpCacheLayout
   // offsets change.
   size_t packed_sl_bytes = (size_t)MTP_PACKED_SL_MAX * MTP_EMBD_ROW_BYTES;
@@ -593,7 +608,7 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   float local_top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
   unsigned local_top_n = 0u;
 
-  // Pass 1: packed ASCII/English shortlist (up to 8,192 rows) or fallback
+  // Pass 1: packed ASCII/English shortlist (up to 15,344 rows) or fallback
   // contiguous base shortlist 0..15,343 directly in-place on 4B embeddings.
   int did_static = 0;
   unsigned start, end;

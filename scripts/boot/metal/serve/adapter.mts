@@ -35,6 +35,7 @@ import {
   pwriteAllSync,
   resolveModelFamilyProfile,
   SAMPLER_BYTES,
+  SAMPLER_HINT_CLEAR_SENTINEL,
   SAMPLER_HINT_COUNT_BYTES,
   SAMPLER_HINT_MAX_TOKENS,
   SAMPLER_HINT_TOKENS_BYTES,
@@ -236,6 +237,8 @@ interface GenerateRunContext {
   generated: number[]
   firstTokenMs: number | null
   firstSampleMs: number | null
+  warmWaitMs: number | null
+  initSamplerMs: number | null
   sampleTotalMs: number
   sampleEvents: number
   specEvents: number
@@ -250,6 +253,13 @@ interface GenerateRunContext {
   lastSaved: number
   warmCompleted: boolean
   errorCode: string
+}
+
+interface PendingDraftHints {
+  readonly activeHints: readonly number[][]
+  readonly hintTokens: readonly number[]
+  readonly hintKey: string | null
+  readonly clearHints: boolean
 }
 
 interface StreamedToolState {
@@ -1396,7 +1406,8 @@ export class MetalAdapter {
 
   private _pendingHintTokens: number[] = []
   private _pendingHintKey: string | null = null
-  private _lastSentHintKey: string | null = null
+  private _pendingClearHints = false
+  private _lastSentHintKey = ''
   private _activeDraftHints: number[][] = []
   private readonly _hintSequencesCache = new Map<string, number[][]>()
 
@@ -1874,12 +1885,7 @@ export class MetalAdapter {
     try {
       const hints = this._consumePendingHints()
       if (ctx.useWarm) {
-        await this._prepareWarmRun(
-          ctx,
-          hints.activeHints,
-          hints.hintTokens,
-          hints.hintKey,
-        )
+        await this._prepareWarmRun(ctx, hints)
       } else {
         await this._prepareColdRun(ctx, hints.activeHints)
       }
@@ -2221,7 +2227,8 @@ export class MetalAdapter {
     this._warmIsa = null
     this._pendingHintTokens = []
     this._pendingHintKey = null
-    this._lastSentHintKey = null
+    this._pendingClearHints = false
+    this._lastSentHintKey = ''
     this._activeDraftHints = []
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
@@ -2284,7 +2291,7 @@ export class MetalAdapter {
     ) {
       await this._closeWarmGuestLocked()
     }
-    const { proc, reader } = this._spawnWarmGuest()
+    const { proc, reader } = await this._spawnWarmGuest()
     this._warmProc = proc
     this._warmReader = reader
     const ready = await this._readUntilGuestReady(reader)
@@ -2326,10 +2333,10 @@ export class MetalAdapter {
     return { draftFd: fd, draftBytes: size }
   }
 
-  private _spawnWarmGuest(): {
+  private async _spawnWarmGuest(): Promise<{
     readonly proc: ChildProcess
     readonly reader: LineReader
-  } {
+  }> {
     const kvmBin = this._resolveKvmBin()
     if (kvmBin === null || this.modelPath === null) {
       throw new AdapterError(
@@ -2357,6 +2364,13 @@ export class MetalAdapter {
       )
       this._warmSamplerFd = samplerFile.fd
       this._warmSamplerPath = samplerFile.path
+      if (this._tokenizer !== null && this.isMtpActive()) {
+        try {
+          await this.tokenizerRequest('write-shortlist', {
+            logits_path: samplerFile.path,
+          })
+        } catch {}
+      }
       const args = buildWarmGuestArgs({
         guestDir: this.guestDir,
         context: this.context,
@@ -2550,6 +2564,7 @@ export class MetalAdapter {
   ): Promise<void> {
     this._pendingHintTokens = []
     this._pendingHintKey = null
+    this._pendingClearHints = false
     this._activeDraftHints = []
     const fragments = buildDraftHintFragments(
       fmt,
@@ -2559,13 +2574,13 @@ export class MetalAdapter {
       this._profile.thinkEndTag,
     )
     if (fragments.length === 0) {
-      this._lastSentHintKey = null
+      this._pendingClearHints = this._lastSentHintKey !== ''
       return
     }
     const key = fragments.join('\0')
     const cachedSeqs = await this._resolveHintSequences(key, fragments)
     if (cachedSeqs === null || cachedSeqs.length === 0) {
-      this._lastSentHintKey = null
+      this._pendingClearHints = this._lastSentHintKey !== ''
       return
     }
     this._activeDraftHints = cachedSeqs
@@ -2577,7 +2592,7 @@ export class MetalAdapter {
       this._pendingHintTokens = hintTokens
       this._pendingHintKey = key
     } else {
-      this._lastSentHintKey = null
+      this._pendingClearHints = this._lastSentHintKey !== ''
     }
   }
 
@@ -2687,18 +2702,16 @@ export class MetalAdapter {
     return hintTokens
   }
 
-  private _consumePendingHints(): {
-    readonly activeHints: number[][]
-    readonly hintTokens: number[]
-    readonly hintKey: string | null
-  } {
+  private _consumePendingHints(): PendingDraftHints {
     const activeHints = this._activeDraftHints
     this._activeDraftHints = []
     const hintTokens = this._pendingHintTokens.slice(0, SAMPLER_HINT_MAX_TOKENS)
     this._pendingHintTokens = []
     const hintKey = this._pendingHintKey
     this._pendingHintKey = null
-    return { activeHints, hintTokens, hintKey }
+    const clearHints = this._pendingClearHints
+    this._pendingClearHints = false
+    return { activeHints, hintTokens, hintKey, clearHints }
   }
 
   private _createGenerateContext(
@@ -2749,6 +2762,8 @@ export class MetalAdapter {
       generated: [],
       firstTokenMs: null,
       firstSampleMs: null,
+      warmWaitMs: null,
+      initSamplerMs: null,
       sampleTotalMs: 0,
       sampleEvents: 0,
       specEvents: 0,
@@ -2766,11 +2781,29 @@ export class MetalAdapter {
     }
   }
 
+  private async _initSamplerForPath(
+    ctx: GenerateRunContext,
+    logitsPath: string,
+    activeHints: readonly number[][],
+  ): Promise<void> {
+    if (ctx.sampler === null) {
+      return
+    }
+    const started = performance.now()
+    const initPayload: Record<string, unknown> = {
+      logits_path: logitsPath,
+      ...ctx.sampler,
+    }
+    if (activeHints.length > 0) {
+      initPayload['draft_hints'] = activeHints
+    }
+    await this.tokenizerRequest('init-sampler', initPayload)
+    ctx.initSamplerMs = (ctx.initSamplerMs ?? 0) + (performance.now() - started)
+  }
+
   private async _prepareWarmRun(
     ctx: GenerateRunContext,
-    activeHints: readonly number[][],
-    hintTokens: readonly number[],
-    hintKey: string | null,
+    hints: PendingDraftHints,
   ): Promise<void> {
     const tokenCsv = Buffer.from(`${ctx.tokens.join(',')}\0`, 'ascii')
     if (tokenCsv.byteLength > SAMPLER_BYTES - TOKEN_BASE_BYTES) {
@@ -2780,23 +2813,66 @@ export class MetalAdapter {
         'context_length_exceeded',
       )
     }
-    const { proc, reader } = await this._ensureWarmGuest()
-    ctx.proc = proc
-    ctx.reader = reader
-    ctx.vcpus = this._warmVcpus
-    ctx.isa = this._warmIsa
-    if (ctx.sampler !== null && this._warmSamplerPath !== null) {
-      const initPayload: Record<string, unknown> = {
-        logits_path: this._warmSamplerPath,
-        ...ctx.sampler,
+    const initialSamplerPath = this._warmSamplerPath
+    const canOverlapInit =
+      ctx.sampler !== null &&
+      initialSamplerPath !== null &&
+      (this._warmProc === null || !isChildExited(this._warmProc))
+    const warmWaitStarted = performance.now()
+    const warmPromise = this._ensureWarmGuest().then(res => {
+      ctx.warmWaitMs = performance.now() - warmWaitStarted
+      return res
+    })
+    if (canOverlapInit) {
+      let overlapInitError: unknown = null
+      let overlapInitFailed = false
+      const initPromise = this._initSamplerForPath(
+        ctx,
+        initialSamplerPath,
+        hints.activeHints,
+      ).catch((error: unknown) => {
+        overlapInitError = error
+        overlapInitFailed = true
+      })
+      const [warmResult] = await Promise.all([warmPromise, initPromise])
+      ctx.proc = warmResult.proc
+      ctx.reader = warmResult.reader
+      ctx.vcpus = this._warmVcpus
+      ctx.isa = this._warmIsa
+      if (
+        this._warmSamplerPath !== null &&
+        this._warmSamplerPath !== initialSamplerPath
+      ) {
+        await this._initSamplerForPath(
+          ctx,
+          this._warmSamplerPath,
+          hints.activeHints,
+        )
+      } else if (overlapInitFailed) {
+        throw overlapInitError
       }
-      if (activeHints.length > 0) {
-        initPayload['draft_hints'] = activeHints
+    } else {
+      const { proc, reader } = await warmPromise
+      ctx.proc = proc
+      ctx.reader = reader
+      ctx.vcpus = this._warmVcpus
+      ctx.isa = this._warmIsa
+      if (ctx.sampler !== null && this._warmSamplerPath !== null) {
+        await this._initSamplerForPath(
+          ctx,
+          this._warmSamplerPath,
+          hints.activeHints,
+        )
       }
-      await this.tokenizerRequest('init-sampler', initPayload)
     }
     this.prefixCache.evictRamSlotsForWrite(ctx.saveRamSlot, ctx.saveRamSlot2)
-    this._writeWarmSharedRequest(ctx, tokenCsv, hintTokens, hintKey)
+    this._writeWarmSharedRequest(
+      ctx,
+      tokenCsv,
+      hints.hintTokens,
+      hints.hintKey,
+      hints.clearHints,
+    )
   }
 
   private _writeWarmSharedRequest(
@@ -2804,6 +2880,7 @@ export class MetalAdapter {
     tokenCsv: Buffer,
     hintTokens: readonly number[],
     hintKey: string | null,
+    clearHints = false,
   ): void {
     const samplerFd = this._warmSamplerFd
     if (samplerFd === null) {
@@ -2819,13 +2896,22 @@ export class MetalAdapter {
         packUint32Array(hintTokens),
         SAMPLER_HINT_TOKENS_BYTES,
       )
-      this._lastSentHintKey = hintKey
+      this._lastSentHintKey = hintKey ?? ''
+      pwriteAllSync(
+        samplerFd,
+        packUint32(hintTokens.length),
+        SAMPLER_HINT_COUNT_BYTES,
+      )
+    } else if (clearHints && this._lastSentHintKey !== '') {
+      this._lastSentHintKey = ''
+      pwriteAllSync(
+        samplerFd,
+        packUint32(SAMPLER_HINT_CLEAR_SENTINEL),
+        SAMPLER_HINT_COUNT_BYTES,
+      )
+    } else {
+      pwriteAllSync(samplerFd, packUint32(0), SAMPLER_HINT_COUNT_BYTES)
     }
-    pwriteAllSync(
-      samplerFd,
-      packUint32(hintTokens.length),
-      SAMPLER_HINT_COUNT_BYTES,
-    )
     pwriteAllSync(samplerFd, tokenCsv, TOKEN_BASE_BYTES)
     const reqBuf = packPersistentRequest({
       count: ctx.count,
@@ -2875,14 +2961,7 @@ export class MetalAdapter {
       safeCloseFd(samplerFile.fd)
       ctx.samplerPath = samplerFile.path
       childEnv['AIAH_METAL_SAMPLER_FILE'] = samplerFile.path
-      const initPayload: Record<string, unknown> = {
-        logits_path: samplerFile.path,
-        ...ctx.sampler,
-      }
-      if (activeHints.length > 0) {
-        initPayload['draft_hints'] = activeHints
-      }
-      await this.tokenizerRequest('init-sampler', initPayload)
+      await this._initSamplerForPath(ctx, samplerFile.path, activeHints)
     }
     const proc = this._spawnImpl(
       this._nodeBin,
@@ -3455,6 +3534,12 @@ export class MetalAdapter {
     }
     if (ctx.reuseSlot > 0) {
       telemetry['reuse_slot'] = ctx.reuseSlot
+    }
+    if (ctx.warmWaitMs !== null) {
+      telemetry['warm_wait_ms'] = round1(ctx.warmWaitMs)
+    }
+    if (ctx.initSamplerMs !== null) {
+      telemetry['init_sampler_ms'] = round1(ctx.initSamplerMs)
     }
     if (this.prefixCache.lastPrefixMismatchAt !== null) {
       telemetry['prefix_mismatch_at'] = this.prefixCache.lastPrefixMismatchAt

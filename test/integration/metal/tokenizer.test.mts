@@ -396,9 +396,9 @@ function defineSuite(
           const shortlistCount = shortlistCountBuf.readUInt32LE(0)
           assert.ok(
             shortlistCount >= 16 &&
-              shortlistCount <= 8192 &&
+              shortlistCount <= 15_344 &&
               shortlistCount % 16 === 0,
-            `Expected 16-aligned shortlist count in [16, 8192], got ${shortlistCount}`,
+            `Expected 16-aligned shortlist count in [16, 15344], got ${shortlistCount}`,
           )
           const shortlistBuf = Buffer.alloc(shortlistCount * 4)
           readSync(fd, shortlistBuf, 0, shortlistBuf.length, tokenOffset + 4096)
@@ -520,7 +520,7 @@ function defineSuite(
             'number',
           )
 
-          // Verify smaller sampler files (< tokenOffset + 40960) gracefully fall back to the 4 KiB mapping.
+          // Verify smaller sampler files (< tokenOffset + 65536) gracefully fall back to the 4 KiB mapping.
           const smallPath = path.join(directory, 'sampler-small.bin')
           const smallFd = openSync(smallPath, 'w+')
           try {
@@ -531,6 +531,13 @@ function defineSuite(
               0,
               logits.byteLength,
               logitsOffset,
+            )
+            assert.deepEqual(
+              await request({
+                op: 'write-shortlist',
+                logits_path: smallPath,
+              }),
+              { ok: true, count: 0 },
             )
             await request({
               op: 'apply-template',
@@ -550,6 +557,375 @@ function defineSuite(
           } finally {
             closeSync(smallFd)
           }
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'publishes shortlist via write-shortlist and skips redundant rewrite in init-sampler',
+      async () => {
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-shortlist-op-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          const published = await request({
+            op: 'write-shortlist',
+            logits_path: logitsPath,
+          })
+          assert.equal(published['ok'], true)
+          const count = published['count']
+          assert.ok(
+            typeof count === 'number' &&
+              Number.isInteger(count) &&
+              count >= 16 &&
+              count <= 15_344 &&
+              count % 16 === 0,
+            `Expected 16-aligned shortlist count in [16, 15344], got ${String(count)}`,
+          )
+
+          const countBuf = Buffer.alloc(4)
+          readSync(fd, countBuf, 0, countBuf.length, tokenOffset + 4092)
+          assert.equal(countBuf.readUInt32LE(0), count)
+
+          const idsBuf = Buffer.alloc(count * 4)
+          readSync(fd, idsBuf, 0, idsBuf.length, tokenOffset + 4096)
+          let prevId = -1
+          for (let i = 0; i < count; i++) {
+            const id = idsBuf.readUInt32LE(i * 4)
+            assert.ok(
+              id > prevId && id < vocab,
+              `Expected strictly ascending shortlist ID < ${vocab} at index ${i}, got ${id} after ${prevId}`,
+            )
+            prevId = id
+          }
+
+          // Mark slot 0 with a sentinel; subsequent init-sampler on the same path
+          // must skip re-writing because shortlist_written_path already matches.
+          const sentinel = Buffer.alloc(4)
+          sentinel.writeUInt32LE(0xde_ad_be_ef, 0)
+          writeSync(fd, sentinel, 0, sentinel.length, tokenOffset + 4096)
+
+          await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Reuse prewritten shortlist.' }],
+          })
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+            }),
+            { ready: true },
+          )
+          const checkBuf = Buffer.alloc(4)
+          readSync(fd, checkBuf, 0, checkBuf.length, tokenOffset + 4096)
+          assert.equal(checkBuf.readUInt32LE(0), 0xde_ad_be_ef)
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'selects shortest-with-slack </think> hint at both forced and natural </think>',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        if (typeof endThinkId !== 'number') {
+          return
+        }
+        const schema = {
+          type: 'object',
+          properties: {
+            verdict: {
+              type: 'string',
+              enum: ['regression', 'no finding', 'unknown'],
+            },
+            summary: { type: 'string' },
+          },
+          required: ['verdict'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Classify this change.' }],
+          reasoning_budget: 16,
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'review',
+              strict: true,
+              schema,
+            },
+          },
+        })
+        const longHint = (
+          await request({
+            op: 'tokenize',
+            content:
+              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra tokens for testing length tie breaking."}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const enum0Hint = (
+          await request({
+            op: 'tokenize',
+            content: '</think>\n\n{"verdict":"no finding"}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const enum1Hint = (
+          await request({
+            op: 'tokenize',
+            content: '</think>\n\n{"verdict":"unknown"}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        assert.equal(longHint[0], endThinkId)
+        assert.equal(enum0Hint[0], endThinkId)
+        assert.equal(enum1Hint[0], endThinkId)
+        assert.ok(
+          enum0Hint.length + 2 < longHint.length,
+          `Expected enum0Hint (${enum0Hint.length}) + 2 < longHint (${longHint.length})`,
+        )
+        assert.ok(
+          enum1Hint.length < enum0Hint.length &&
+            enum1Hint.length + 2 >= enum0Hint.length,
+          `Expected enum1Hint (${enum1Hint.length}) within 2 tokens of enum0Hint (${enum0Hint.length})`,
+        )
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-end-think-tiebreak-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          // Forced </think>: budget=1; after sampling 1 thinking token, draft must
+          // choose enum0Hint over longHint and NOT let 1-token-shorter enum1Hint override it.
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 1,
+            draft_hints: [longHint, enum0Hint, enum1Hint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          const forcedCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            forcedCountBuf,
+            0,
+            forcedCountBuf.length,
+            tokenOffset + 256,
+          )
+          const forcedCount = forcedCountBuf.readUInt32LE(0)
+          assert.ok(
+            forcedCount >= 2,
+            `Expected forced </think> draft count >= 2, got ${forcedCount}`,
+          )
+          const forcedDraftBuf = Buffer.alloc(forcedCount * 4)
+          readSync(
+            fd,
+            forcedDraftBuf,
+            0,
+            forcedDraftBuf.length,
+            tokenOffset + 260,
+          )
+          const forcedDraft = Array.from({ length: forcedCount }, (_, i) =>
+            forcedDraftBuf.readUInt32LE(i * 4),
+          )
+          assert.deepEqual(forcedDraft, enum0Hint.slice(0, forcedCount))
+
+          // Natural </think>: emitting </think> before budget exhaustion must apply
+          // the same shortest-with-slack rule across seq[0] == endThinkId hints.
+          logits[42] = -100
+          logits[endThinkId] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 16,
+            draft_hints: [longHint, enum0Hint, enum1Hint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: endThinkId,
+          })
+          const naturalCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            naturalCountBuf,
+            0,
+            naturalCountBuf.length,
+            tokenOffset + 256,
+          )
+          const naturalCount = naturalCountBuf.readUInt32LE(0)
+          assert.ok(
+            naturalCount >= 2,
+            `Expected natural </think> draft count >= 2, got ${naturalCount}`,
+          )
+          const naturalDraftBuf = Buffer.alloc(naturalCount * 4)
+          readSync(
+            fd,
+            naturalDraftBuf,
+            0,
+            naturalDraftBuf.length,
+            tokenOffset + 260,
+          )
+          const naturalDraft = Array.from({ length: naturalCount }, (_, i) =>
+            naturalDraftBuf.readUInt32LE(i * 4),
+          )
+          assert.deepEqual(naturalDraft, enum0Hint.slice(1, 1 + naturalCount))
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'preserves high-ID special tokens in structural_vocab when draft_hints exceed cap',
+      async () => {
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Use the lookup tool.' }],
+          reasoning_budget: 0,
+          tools: [
+            {
+              type: 'function',
+              function: {
+                name: 'lookup',
+                parameters: {
+                  type: 'object',
+                  properties: { receipt: { type: 'string' } },
+                  required: ['receipt'],
+                },
+              },
+            },
+          ],
+          tool_choice: 'required',
+          parallel_tool_calls: false,
+        })
+        const prefixTokens = (
+          await request({
+            op: 'tokenize',
+            content:
+              '<tool_call>\n<function=lookup>\n<parameter=receipt>\nA\n</parameter>\n</function>\n',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const closeToolTokens = (
+          await request({
+            op: 'tokenize',
+            content: '</tool_call>',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        if (closeToolTokens.length !== 1) {
+          return
+        }
+        const closeToolId = closeToolTokens[0]!
+        const eogIds = readyInfo['eog_ids'] as number[]
+        const endTok = eogIds[0]!
+
+        // Pack > 140 distinct low-ID tokens before closeToolId so a naive sort+truncate
+        // would drop high-ID special tokens like </tool_call> and <|im_end|>.
+        const fillerHints: number[][] = []
+        for (let base = 10; base < 160; base += 5) {
+          fillerHints.push([base, base + 1, base + 2, base + 3, base + 4])
+        }
+        fillerHints.push([165, 166, closeToolId, endTok])
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-structural-vocab-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 0,
+            draft_hints: fillerHints,
+          })
+          const logits = new Float32Array(vocab).fill(-100)
+          for (const tok of prefixTokens) {
+            logits.fill(-100)
+            logits[tok] = 100
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          const draftCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            draftCountBuf,
+            0,
+            draftCountBuf.length,
+            tokenOffset + 256,
+          )
+          const draftCount = draftCountBuf.readUInt32LE(0)
+          assert.ok(
+            draftCount >= 1,
+            `Expected structural_vocab to draft </tool_call>, got count=${draftCount}`,
+          )
+          const draftTokBuf = Buffer.alloc(4)
+          readSync(fd, draftTokBuf, 0, draftTokBuf.length, tokenOffset + 260)
+          assert.equal(draftTokBuf.readUInt32LE(0), closeToolId)
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })

@@ -5,6 +5,7 @@ import {
   existsSync,
   fstatSync,
   ftruncateSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
   readdirSync,
@@ -19,6 +20,10 @@ import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  parseRestoreCacheJobs,
+  runRestoreCacheJobs,
+} from '../../../../../scripts/boot/metal/restore-caches.mts'
 import { writePidfile } from '../../../../../scripts/boot/metal/serve.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import type { SpawnLike } from '../../../../../scripts/boot/metal/serve/adapter.mts'
@@ -27,6 +32,7 @@ import {
   ENDOFTEXT_TOKEN_ID,
   PERSISTENT_REQ_BYTES,
   preadExactSync,
+  SAMPLER_HINT_CLEAR_SENTINEL,
   SAMPLER_HINT_COUNT_BYTES,
   SAMPLER_HINT_TOKENS_BYTES,
   SAMPLER_SYNC_BYTES,
@@ -1095,7 +1101,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(observedHintCounts[3]).toBeGreaterThan(0)
     expect(observedHintStarts[3]).toEqual([101, 102, 103, 104])
 
-    // Call 5: Empty hints (plain chat) -> clears _lastSentHintKey and sends count=0.
+    // Call 5: Empty hints (plain chat) after hinted request -> writes SAMPLER_HINT_CLEAR_SENTINEL to clear kernel draft_hint_count.
     activeOutput = 'hello'
     emitSampleLine = false
     await adapter.completion({
@@ -1103,19 +1109,27 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       max_tokens: 4,
     })
     expect(tokenizeCalls).toBe(callsAfterB)
-    expect(observedHintCounts[4]).toBe(0)
+    expect(observedHintCounts[4]).toBe(SAMPLER_HINT_CLEAR_SENTINEL)
 
-    // Call 6: Schema A again after empty hints -> re-writes cached A with 0 extra tokenize IPC!
+    // Call 6: Consecutive empty hints -> already cleared, writes 0 (no redundant clear).
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'another plain chat' }],
+      max_tokens: 4,
+    })
+    expect(tokenizeCalls).toBe(callsAfterB)
+    expect(observedHintCounts[5]).toBe(0)
+
+    // Call 7: Schema A again after empty hints -> re-writes cached A with 0 extra tokenize IPC!
     activeOutput = '{"alpha":"yes"}'
     emitSampleLine = true
     await adapter.completion({
-      messages: [{ role: 'user', content: 'req 6' }],
+      messages: [{ role: 'user', content: 'req 7' }],
       response_format: fmtA,
       max_tokens: 4,
     })
     expect(tokenizeCalls).toBe(callsAfterB)
-    expect(observedHintCounts[5]).toBeGreaterThan(0)
-    expect(observedHintStarts[5]).toEqual([101, 102, 103, 104])
+    expect(observedHintCounts[6]).toBeGreaterThan(0)
+    expect(observedHintStarts[6]).toEqual([101, 102, 103, 104])
   })
 
   it('skips Slot 0 checkpoint on RAM slot hit (guestSaveCheckpoint=0) and parses spec-stats', async () => {
@@ -2436,5 +2450,423 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     // 1 partial batch parse-chat + 1 final parse-chat = 2 (would be 6+ without batch drain!).
     expect(parseChatCalls).toHaveLength(2)
     expect(parseChatCalls[0]).toEqual([10, 11, 12, 13, 14])
+  })
+
+  it('overlaps init-sampler with _ensureWarmGuest(), records warm_wait_ms/init_sampler_ms, and re-runs on respawn', async () => {
+    // 1. Overlap case: background preboot spawns warm guest and stalls before guest-ready.
+    // Call 1 must launch init-sampler concurrently BEFORE guest-ready arrives.
+    const fixture = createGuestFixture('overlap-init-sampler')
+    const events: string[] = []
+    const initPaths: string[] = []
+    const stdoutChunks: string[] = []
+    let warmProcRef: FakeChildProcess | null = null
+    let samplerPath1 = ''
+
+    const spawnStalled: SpawnLike = (_cmd, args) => {
+      samplerPath1 = args[args.indexOf('--sampler-file') + 1]!
+      const proc = new FakeChildProcess({
+        onWrite: (data, p) => {
+          if (data === 'go\n') {
+            p.pushStdout('sample\ntoken 42\nrequest-done\n')
+          } else if (data === 'quit\n') {
+            p.finish(0)
+          }
+        },
+      })
+      warmProcRef = proc
+      return asChildProcess(proc)
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: {
+          request: async payload => {
+            if (payload['op'] === 'init-sampler') {
+              events.push('init-sampler-start')
+              initPaths.push(String(payload['logits_path']))
+              // Release guest-ready ONLY after init-sampler has already started!
+              // If _prepareWarmRun awaited _ensureWarmGuest() first, this would deadlock.
+              warmProcRef?.pushStdout(
+                'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+              )
+              events.push('guest-ready-pushed')
+              return { ready: true }
+            }
+            return { ready: true }
+          },
+          sampleFast: async () => 42,
+          sampleSpecFast: async () => [42],
+          close: async () => {},
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnStalled,
+        stdoutWrite: s => {
+          stdoutChunks.push(s)
+        },
+      }),
+    )
+
+    const preboot = adapter.startWarmGuestBackground()
+    expect(preboot).not.toBeNull()
+    await new Promise(resolveTick => setImmediate(resolveTick))
+    expect(warmProcRef).not.toBeNull()
+
+    try {
+      const out = await adapter.generate([1, 2, 3], 1, {
+        sampler: { temperature: 0.5, top_p: 1, top_k: 40 },
+      })
+      expect(out).toEqual([42])
+      expect(events).toEqual(['init-sampler-start', 'guest-ready-pushed'])
+      expect(initPaths).toEqual([samplerPath1])
+
+      const telemetry = parseTelemetryLines(stdoutChunks)
+      expect(telemetry).toHaveLength(1)
+      expect(typeof telemetry[0]!['warm_wait_ms']).toBe('number')
+      expect(typeof telemetry[0]!['init_sampler_ms']).toBe('number')
+      expect(telemetry[0]!['warm_wait_ms'] as number).toBeGreaterThanOrEqual(0)
+      expect(telemetry[0]!['init_sampler_ms'] as number).toBeGreaterThanOrEqual(
+        0,
+      )
+    } finally {
+      warmProcRef?.finish(0)
+      await adapter.close()
+    }
+
+    // 2. Respawn fallback: first prebooted guest fails mid-boot after init-sampler started on
+    // its sampler path; _ensureWarmGuest() respawns a second VM with a new sampler path, and
+    // _prepareWarmRun() must re-run init-sampler on the new path!
+    const respawnFixture = createGuestFixture('overlap-init-respawn')
+    const respawnInitPaths: string[] = []
+    const spawnedSamplerPaths: string[] = []
+    let firstProc: FakeChildProcess | null = null
+    let spawnCount = 0
+
+    const spawnRespawn: SpawnLike = (_cmd, args) => {
+      spawnCount += 1
+      const pathArg = args[args.indexOf('--sampler-file') + 1]!
+      spawnedSamplerPaths.push(pathArg)
+      if (spawnCount === 1) {
+        firstProc = new FakeChildProcess()
+        return asChildProcess(firstProc)
+      }
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, p) => {
+            if (data === 'go\n') {
+              p.pushStdout('sample\ntoken 77\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              p.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const respawnAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: respawnFixture.guestDir,
+        model: respawnFixture.modelPath,
+        tokenizer: {
+          request: async payload => {
+            if (payload['op'] === 'init-sampler') {
+              const logitsPath = String(payload['logits_path'])
+              respawnInitPaths.push(logitsPath)
+              if (respawnInitPaths.length === 1) {
+                // Crash the first prebooting VM so _ensureWarmGuest() closes it and respawns #2!
+                firstProc?.finish(1)
+              }
+              return { ready: true }
+            }
+            return { ready: true }
+          },
+          sampleFast: async () => 77,
+          sampleSpecFast: async () => [77],
+          close: async () => {},
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnRespawn,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+      }),
+    )
+
+    respawnAdapter.startWarmGuestBackground()
+    await new Promise(resolveTick => setImmediate(resolveTick))
+    expect(spawnCount).toBe(1)
+
+    try {
+      const respawnOut = await respawnAdapter.generate([1, 2, 3], 1, {
+        sampler: { temperature: 0.5, top_p: 1, top_k: 40 },
+      })
+      expect(respawnOut).toEqual([77])
+      expect(spawnCount).toBe(2)
+      expect(spawnedSamplerPaths).toHaveLength(2)
+      expect(spawnedSamplerPaths[0]).not.toBe(spawnedSamplerPaths[1])
+      expect(respawnInitPaths).toEqual([
+        spawnedSamplerPaths[0],
+        spawnedSamplerPaths[1],
+      ])
+    } finally {
+      firstProc?.finish(1)
+      await respawnAdapter.close()
+    }
+  })
+
+  it('pre-loads MTP shortlist via write-shortlist before warm guest spawn with silent fallback on older tokenizers', async () => {
+    const fixture = createGuestFixture('warm-shortlist')
+    const mtpPath = join(fixture.guestDir, 'mtp.bin')
+    writeFileSync(
+      mtpPath,
+      Buffer.concat([Buffer.from('MTP1'), Buffer.alloc(65_532)]),
+    )
+
+    // 1. When MTP is active, write-shortlist runs BEFORE aiah-kvm spawn with exact sampler path.
+    const order: string[] = []
+    const shortlistPayloads: Array<Record<string, unknown>> = []
+    let spawnedSamplerPath = ''
+
+    const spawnMtp: SpawnLike = (_cmd, args) => {
+      spawnedSamplerPath = args[args.indexOf('--sampler-file') + 1]!
+      order.push('spawn-kvm')
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              proc.pushStdout('token 11\nrequest-done\n')
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: {
+          request: async payload => {
+            if (payload['op'] === 'write-shortlist') {
+              order.push('write-shortlist')
+              shortlistPayloads.push(payload)
+              return { ok: true }
+            }
+            return { ready: true }
+          },
+          sampleFast: async () => 11,
+          sampleSpecFast: async () => [11],
+          close: async () => {},
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnMtp,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+
+    expect(adapter.isMtpActive()).toBe(true)
+    expect(await adapter.generate([1, 2, 3], 1)).toEqual([11])
+    expect(order).toEqual(['write-shortlist', 'spawn-kvm'])
+    expect(shortlistPayloads).toEqual([
+      { op: 'write-shortlist', logits_path: spawnedSamplerPath },
+    ])
+    await adapter.close()
+
+    // 2. Older tokenizer rejecting write-shortlist falls back silently without blocking spawn.
+    const fallbackOps: string[] = []
+    const fallbackAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: {
+          request: async payload => {
+            const op = String(payload['op'])
+            fallbackOps.push(op)
+            if (op === 'write-shortlist') {
+              throw new AdapterError(
+                'unknown op: write-shortlist',
+                502,
+                'tokenizer_error',
+              )
+            }
+            return { ready: true }
+          },
+          sampleFast: async () => 11,
+          sampleSpecFast: async () => [11],
+          close: async () => {},
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnMtp,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+    expect(await fallbackAdapter.generate([1, 2, 3], 1)).toEqual([11])
+    expect(fallbackOps).toContain('write-shortlist')
+    await fallbackAdapter.close()
+
+    // 3. When MTP is inactive (disabled), write-shortlist is NOT called.
+    const disabledOps: string[] = []
+    const disabledAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: {
+          request: async payload => {
+            disabledOps.push(String(payload['op']))
+            return { ready: true }
+          },
+          sampleFast: async () => 11,
+          sampleSpecFast: async () => [11],
+          close: async () => {},
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: spawnMtp,
+        stdoutWrite: () => {},
+        env: { AIAH_METAL_DISABLE_DRAFT: 'true' },
+      }),
+    )
+    expect(disabledAdapter.isMtpActive()).toBe(false)
+    expect(await disabledAdapter.generate([1, 2, 3], 1)).toEqual([11])
+    expect(disabledOps).not.toContain('write-shortlist')
+    await disabledAdapter.close()
+  })
+
+  it('restores multiple caches concurrently in restore-caches.mts, touching ready files immediately per job', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'aiah-restore-caches-'))
+    cleanupPaths.push(root)
+
+    const prefixDir = join(root, 'prefix')
+    const tokDir = join(root, 'tok')
+    const errDir = join(root, 'err')
+    const prefixReady = join(root, 'prefix.ready')
+    const prefixSig = join(root, 'prefix.sig')
+    const tokReady = join(root, 'tok.ready')
+    const tokHit = join(root, 'tok.hit')
+    const errReady = join(root, 'err.ready')
+    const errHit = join(root, 'err.hit')
+
+    const jobs = parseRestoreCacheJobs([
+      '--job',
+      '--key',
+      'metal-prefix-v4-123',
+      '--restore-key',
+      'metal-prefix-v4-',
+      '--path',
+      prefixDir,
+      '--sig-file',
+      prefixSig,
+      '--ready-file',
+      prefixReady,
+      '--job',
+      '--key',
+      'aiah-metal-tok-v1-abc',
+      '--path',
+      tokDir,
+      '--ensure-dir',
+      '--hit-file',
+      tokHit,
+      '--ready-file',
+      tokReady,
+      '--job',
+      '--key',
+      'aiah-kvm-v1-xyz',
+      '--path',
+      errDir,
+      '--ensure-dir',
+      '--hit-file',
+      errHit,
+      '--ready-file',
+      errReady,
+    ])
+    expect(jobs).toHaveLength(3)
+
+    let releasePrefix!: () => void
+    const prefixGate = new Promise<void>(resolveGate => {
+      releasePrefix = resolveGate
+    })
+    let tokReadyWhilePrefixBlocked = false
+
+    const logs: string[] = []
+    const runPromise = runRestoreCacheJobs(
+      jobs,
+      async (paths, key) => {
+        if (key === 'metal-prefix-v4-123') {
+          await prefixGate
+          const dir = paths[0]!
+          mkdirSync(dir, { recursive: true })
+          writeFileSync(join(dir, 'prefix-cache.bin'), 'bytes')
+          return 'metal-prefix-v4-100'
+        }
+        if (key === 'aiah-metal-tok-v1-abc') {
+          return 'aiah-metal-tok-v1-abc'
+        }
+        throw new Error('simulated cache timeout')
+      },
+      line => {
+        logs.push(line)
+      },
+    )
+
+    // Wait for fast jobs (tok & err) to complete while prefix is still blocked!
+    for (
+      let i = 0;
+      i < 50 && (!existsSync(tokReady) || !existsSync(errReady));
+      i++
+    ) {
+      await new Promise(resolveWait => setTimeout(resolveWait, 5))
+    }
+    tokReadyWhilePrefixBlocked =
+      existsSync(tokReady) && existsSync(errReady) && !existsSync(prefixReady)
+    expect(tokReadyWhilePrefixBlocked).toBe(true)
+    expect(readFileSync(tokHit, 'utf8').trim()).toBe('true')
+    expect(readFileSync(errHit, 'utf8').trim()).toBe('false')
+    expect(existsSync(tokDir)).toBe(true)
+    expect(existsSync(errDir)).toBe(true)
+
+    releasePrefix()
+    const results = await runPromise
+    expect(results).toEqual([
+      {
+        key: 'metal-prefix-v4-123',
+        matchedKey: 'metal-prefix-v4-100',
+        exactHit: false,
+      },
+      {
+        key: 'aiah-metal-tok-v1-abc',
+        matchedKey: 'aiah-metal-tok-v1-abc',
+        exactHit: true,
+      },
+      {
+        key: 'aiah-kvm-v1-xyz',
+        matchedKey: undefined,
+        exactHit: false,
+      },
+    ])
+    expect(existsSync(prefixReady)).toBe(true)
+    // On Linux with GNU find, prefixSig has a 64-hex sha256; on BSD find, empty/skipped safely.
+    if (existsSync(prefixSig)) {
+      expect(readFileSync(prefixSig, 'utf8').trim()).toMatch(/^[0-9a-f]{64}$/)
+    }
+    expect(logs.some(line => line.includes('simulated cache timeout'))).toBe(
+      true,
+    )
   })
 })

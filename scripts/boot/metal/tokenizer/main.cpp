@@ -26,11 +26,11 @@ constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
 constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
 constexpr size_t kShortlistCountOffset = 4092;
 constexpr size_t kShortlistIdsOffset = 4096;
-constexpr uint32_t kMaxShortlistIds = 8192;
+constexpr uint32_t kMaxShortlistIds = 15344;
 constexpr size_t kSamplerMinMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
 constexpr size_t kSamplerMapBytes =
-    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 40960;
+    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 65536;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
 constexpr uint32_t kMaxSpecBatch = 13;
 constexpr uint32_t kMaxGrammarDraft = 12;
@@ -42,7 +42,7 @@ static_assert(kShortlistCountOffset % alignof(uint32_t) == 0,
 static_assert(kShortlistIdsOffset % alignof(uint32_t) == 0,
               "shortlist ids offset must be naturally aligned");
 static_assert(kShortlistIdsOffset + kMaxShortlistIds * sizeof(uint32_t) <=
-                  40960,
+                  65536,
               "shortlist region must fit within sampler map");
 
 struct SamplerState {
@@ -103,7 +103,6 @@ struct SamplerState {
     sampler_mapping = nullptr;
     sampler_map_bytes = 0;
     mapped_logits_path.clear();
-    shortlist_written_path.clear();
     logits_map = nullptr;
     sampled_token = nullptr;
     guest_argmax = nullptr;
@@ -120,6 +119,7 @@ struct SamplerState {
   void reset() {
     reset_request();
     reset_mapping();
+    shortlist_written_path.clear();
   }
 };
 
@@ -364,19 +364,81 @@ common_json build_model_info(const llama_model *model,
   return info;
 }
 
-bool is_ascii_shortlist_piece(const char *txt) {
-  if (txt == nullptr || txt[0] == '\0') {
+bool is_allowed_shortlist_codepoint(uint32_t cp) {
+  if ((cp >= 0x20u && cp <= 0x7Eu) || cp == 0x09u || cp == 0x0Au ||
+      cp == 0x0Du) {
+    return true;
+  }
+  switch (cp) {
+  case 0x2013u: // EN DASH (–)
+  case 0x2014u: // EM DASH (—)
+  case 0x2018u: // LEFT SINGLE QUOTATION MARK (‘)
+  case 0x2019u: // RIGHT SINGLE QUOTATION MARK (’)
+  case 0x201Cu: // LEFT DOUBLE QUOTATION MARK (“)
+  case 0x201Du: // RIGHT DOUBLE QUOTATION MARK (”)
+  case 0x2022u: // BULLET (•)
+  case 0x2026u: // HORIZONTAL ELLIPSIS (…)
+  case 0x2192u: // RIGHTWARDS ARROW (→)
+  case 0x2260u: // NOT EQUAL TO (≠)
+  case 0x2264u: // LESS-THAN OR EQUAL TO (≤)
+  case 0x2265u: // GREATER-THAN OR EQUAL TO (≥)
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool is_ascii_shortlist_piece(const char *txt, size_t len) {
+  if (txt == nullptr || len == 0u) {
     return false;
   }
   const auto *p = reinterpret_cast<const unsigned char *>(txt);
-  while (*p != '\0') {
-    const unsigned char c = *p;
-    if ((c >= 0x20u && c <= 0x7Eu) || c == '\t' || c == '\n' || c == '\r') {
-      ++p;
-    } else if (c == 0xC4u &&
-               (p[1] == 0xA0u || p[1] == 0x8Au || p[1] == 0x89u)) {
-      p += 2;
+  size_t i = 0;
+  while (i < len) {
+    const unsigned char b0 = p[i];
+    uint32_t cp = 0;
+    if (b0 < 0x80u) {
+      cp = b0;
+      i += 1u;
+    } else if ((b0 & 0xE0u) == 0xC0u) {
+      if (i + 1u >= len || (p[i + 1u] & 0xC0u) != 0x80u) {
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
+           static_cast<uint32_t>(p[i + 1u] & 0x3Fu);
+      if (cp < 0x80u) {
+        return false;
+      }
+      i += 2u;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      if (i + 2u >= len || (p[i + 1u] & 0xC0u) != 0x80u ||
+          (p[i + 2u] & 0xC0u) != 0x80u) {
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+           (static_cast<uint32_t>(p[i + 1u] & 0x3Fu) << 6) |
+           static_cast<uint32_t>(p[i + 2u] & 0x3Fu);
+      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+        return false;
+      }
+      i += 3u;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      if (i + 3u >= len || (p[i + 1u] & 0xC0u) != 0x80u ||
+          (p[i + 2u] & 0xC0u) != 0x80u || (p[i + 3u] & 0xC0u) != 0x80u) {
+        return false;
+      }
+      cp = (static_cast<uint32_t>(b0 & 0x07u) << 18) |
+           (static_cast<uint32_t>(p[i + 1u] & 0x3Fu) << 12) |
+           (static_cast<uint32_t>(p[i + 2u] & 0x3Fu) << 6) |
+           static_cast<uint32_t>(p[i + 3u] & 0x3Fu);
+      if (cp < 0x10000u || cp > 0x10FFFFu) {
+        return false;
+      }
+      i += 4u;
     } else {
+      return false;
+    }
+    if (!is_allowed_shortlist_codepoint(cp)) {
       return false;
     }
   }
@@ -387,19 +449,88 @@ std::vector<uint32_t> build_ascii_shortlist(const llama_vocab *vocab) {
   std::vector<uint32_t> ids;
   ids.reserve(kMaxShortlistIds);
   const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-  const int32_t scan_limit = std::min<int32_t>(n_vocab, 65536);
+  const llama_token scan_limit = std::min<llama_token>(n_vocab, 65536);
+  char buf[256];
   for (llama_token id = 0; id < scan_limit && ids.size() < kMaxShortlistIds;
        ++id) {
     if (llama_vocab_is_eog(vocab, id) || llama_vocab_is_control(vocab, id)) {
       continue;
     }
-    if (!is_ascii_shortlist_piece(llama_vocab_get_text(vocab, id))) {
+    const int32_t piece_len = llama_token_to_piece(
+        vocab, id, buf, static_cast<int32_t>(sizeof(buf)), 0, false);
+    if (piece_len <= 0 || static_cast<size_t>(piece_len) > sizeof(buf) ||
+        !is_ascii_shortlist_piece(buf, static_cast<size_t>(piece_len))) {
       continue;
     }
     ids.push_back(static_cast<uint32_t>(id));
   }
-  ids.resize(ids.size() & ~static_cast<size_t>(15u));
+  ids.resize(ids.size() & ~size_t{15});
   return ids;
+}
+
+uint32_t write_shortlist_to_file(
+    const std::string &logits_path,
+    const std::vector<uint32_t> &ascii_shortlist_ids,
+    SamplerState &sampler_state) {
+  if (ascii_shortlist_ids.size() < 16u) {
+    return 0u;
+  }
+  const uint32_t count = static_cast<uint32_t>(ascii_shortlist_ids.size());
+  if (sampler_state.sampler_mapping != nullptr &&
+      sampler_state.mapped_logits_path == logits_path) {
+    if (sampler_state.sampler_map_bytes < kSamplerMapBytes) {
+      return 0u;
+    }
+    auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
+    auto *shortlist_count = reinterpret_cast<uint32_t *>(
+        map_bytes + (kSampledTokenOffset - kLogitsOffset) +
+        kShortlistCountOffset);
+    auto *shortlist_ids = reinterpret_cast<uint32_t *>(
+        map_bytes + (kSampledTokenOffset - kLogitsOffset) +
+        kShortlistIdsOffset);
+    if (sampler_state.shortlist_written_path != logits_path ||
+        __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
+      std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
+                  ascii_shortlist_ids.size() * sizeof(uint32_t));
+      __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
+      sampler_state.shortlist_written_path = logits_path;
+    }
+    return count;
+  }
+  const int fd = open(logits_path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) {
+    throw std::runtime_error("cannot open shared logits file");
+  }
+  struct stat st {};
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+      st.st_size < kSampledTokenOffset + static_cast<off_t>(sizeof(uint32_t))) {
+    close(fd);
+    throw std::runtime_error("shared logits file has an invalid size or type");
+  }
+  if (st.st_size < kSampledTokenOffset + 65536) {
+    close(fd);
+    return 0u;
+  }
+  void *region = mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+                      kSampledTokenOffset);
+  close(fd);
+  if (region == MAP_FAILED) {
+    throw std::runtime_error("cannot map shared shortlist region");
+  }
+  auto *region_bytes = static_cast<uint8_t *>(region);
+  auto *shortlist_count =
+      reinterpret_cast<uint32_t *>(region_bytes + kShortlistCountOffset);
+  auto *shortlist_ids =
+      reinterpret_cast<uint32_t *>(region_bytes + kShortlistIdsOffset);
+  if (sampler_state.shortlist_written_path != logits_path ||
+      __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
+    std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
+                ascii_shortlist_ids.size() * sizeof(uint32_t));
+    __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
+    sampler_state.shortlist_written_path = logits_path;
+  }
+  munmap(region, 65536);
+  return count;
 }
 
 bool grammar_allows_token(const SamplerState &sampler_state, llama_token tok) {
@@ -579,7 +710,8 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
     for (const auto &seq : sampler_state.grammar_hints) {
       if (seq.size() < 2u || seq[0] != et)
         continue;
-      if (best_k >= 2u && seq.size() > best_seq_len)
+      if (best_k >= 2u && seq.size() != best_seq_len &&
+          seq.size() + 2u >= best_seq_len)
         continue;
       uint32_t cand_draft[kMaxGrammarDraft];
       cand_draft[0] = et;
@@ -615,7 +747,7 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
         }
       }
       if (k >= 2u &&
-          (best_k < 2u || seq.size() < best_seq_len ||
+          (best_k < 2u || seq.size() + 2u < best_seq_len ||
            (seq.size() == best_seq_len && k > best_k))) {
         best_k = k;
         best_seq_len = seq.size();
@@ -632,10 +764,19 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
     const auto &tail = sampler_state.emitted_tail;
     const size_t max_m = std::min<size_t>(4u, tail.size());
     for (size_t m = max_m; m >= 1u && best_k == 0u; --m) {
+      const bool natural_end_think =
+          m == 1u && sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+          tail.back() == static_cast<uint32_t>(sampler_state.end_think_token);
+      size_t best_seq_len = std::numeric_limits<size_t>::max();
       for (const auto &seq : sampler_state.grammar_hints) {
         if (seq.size() < m + 2u)
           continue;
-        for (size_t pos = 0; pos + m + 2u <= seq.size(); ++pos) {
+        if (natural_end_think && best_k >= 2u && seq.size() != best_seq_len &&
+            seq.size() + 2u >= best_seq_len)
+          continue;
+        const size_t pos_limit =
+            natural_end_think ? 1u : (seq.size() - m - 1u);
+        for (size_t pos = 0; pos < pos_limit; ++pos) {
           bool eq = true;
           for (size_t i = 0; i < m; ++i) {
             if (seq[pos + i] != tail[tail.size() - m + i]) {
@@ -678,10 +819,20 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
                 break;
             }
           }
-          if (k >= 2u && k > best_k) {
-            best_k = k;
-            for (uint32_t i = 0; i < k; ++i)
-              best_draft[i] = seq[start + i];
+          if (k >= 2u) {
+            if (natural_end_think) {
+              if (best_k < 2u || seq.size() + 2u < best_seq_len ||
+                  (seq.size() == best_seq_len && k > best_k)) {
+                best_k = k;
+                best_seq_len = seq.size();
+                for (uint32_t i = 0; i < k; ++i)
+                  best_draft[i] = seq[start + i];
+              }
+            } else if (k > best_k) {
+              best_k = k;
+              for (uint32_t i = 0; i < k; ++i)
+                best_draft[i] = seq[start + i];
+            }
           }
         }
       }
@@ -1136,6 +1287,12 @@ common_json handle(const common_json &request, const llama_model *model,
         common_chat_parse(input, partial, parser_state);
     return common_json::object({{"message", parsed.to_json_oaicompat()}});
   }
+  if (op == "write-shortlist") {
+    const std::string logits_path = string_field(request, "logits_path");
+    const uint32_t count =
+        write_shortlist_to_file(logits_path, ascii_shortlist_ids, sampler_state);
+    return common_json::object({{"ok", true}, {"count", count}});
+  }
   if (op == "init-sampler") {
     sampler_state.reset_request();
     const std::string logits_path = string_field(request, "logits_path");
@@ -1232,7 +1389,7 @@ common_json handle(const common_json &request, const llama_model *model,
             "shared logits file has an invalid size or type");
       }
       const size_t map_len =
-          st.st_size >= kSampledTokenOffset + 40960
+          st.st_size >= kSampledTokenOffset + 65536
               ? kSamplerMapBytes
               : kSamplerMinMapBytes;
       sampler_state.sampler_mapping = mmap(
@@ -1362,32 +1519,31 @@ common_json handle(const common_json &request, const llama_model *model,
         llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
       }
     }
-    auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
-    if (sampler_state.sampler_map_bytes >=
-            static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 40960 &&
-        ascii_shortlist_ids.size() >= 16u) {
-      auto *shortlist_count = reinterpret_cast<uint32_t *>(
-          map_bytes + (kSampledTokenOffset - kLogitsOffset) +
-          kShortlistCountOffset);
-      auto *shortlist_ids = reinterpret_cast<uint32_t *>(
-          map_bytes + (kSampledTokenOffset - kLogitsOffset) +
-          kShortlistIdsOffset);
-      if (sampler_state.shortlist_written_path != logits_path ||
-          __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
-        std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
-                    ascii_shortlist_ids.size() * sizeof(uint32_t));
-        __atomic_store_n(shortlist_count,
-                         static_cast<uint32_t>(ascii_shortlist_ids.size()),
-                         __ATOMIC_RELEASE);
-        sampler_state.shortlist_written_path = logits_path;
-      }
-    }
+    write_shortlist_to_file(logits_path, ascii_shortlist_ids, sampler_state);
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;
     __atomic_store_n(sampler_state.spec_cap,
                      sampler_state.is_pure_greedy ? 1u : 0u, __ATOMIC_RELEASE);
     __atomic_store_n(sampler_state.grammar_draft_count, 0u, __ATOMIC_RELEASE);
+    const auto end_think_seq = tokenize(vocab, "</think>", false, true);
+    const llama_token end_think_tok =
+        end_think_seq.empty() ? LLAMA_TOKEN_NULL : end_think_seq.front();
+    const bool prompt_opens_think =
+        !generation_prompt_state.empty() &&
+        generation_prompt_state.find("<think>") != std::string::npos &&
+        generation_prompt_state.find("</think>") == std::string::npos;
+    if (request.contains("reasoning_budget") &&
+        request.at("reasoning_budget").is_number_integer()) {
+      sampler_state.reasoning_budget =
+          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
+    } else if (prompt_opens_think) {
+      sampler_state.reasoning_budget = kDefaultReasoningBudget;
+    }
+    if (prompt_opens_think && end_think_tok != LLAMA_TOKEN_NULL) {
+      sampler_state.in_thinking = true;
+      sampler_state.end_think_token = end_think_tok;
+    }
     if (request.contains("draft_hints") &&
         request.at("draft_hints").is_array()) {
       const int32_t nv = llama_vocab_n_tokens(vocab);
@@ -1414,8 +1570,16 @@ common_json handle(const common_json &request, const llama_model *model,
         }
         std::sort(uniq.begin(), uniq.end());
         uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
-        if (uniq.size() > 96u)
-          uniq.resize(96u);
+        std::stable_partition(uniq.begin(), uniq.end(), [&](llama_token tok) {
+          return llama_vocab_is_control(vocab, tok) ||
+                 llama_vocab_is_eog(vocab, tok) ||
+                 (llama_vocab_get_attr(vocab, tok) &
+                  LLAMA_TOKEN_ATTR_USER_DEFINED) != 0 ||
+                 tok == end_think_tok ||
+                 tok == sampler_state.end_think_token;
+        });
+        if (uniq.size() > 128u)
+          uniq.resize(128u);
         sampler_state.structural_vocab = std::move(uniq);
       }
     }
@@ -1426,22 +1590,6 @@ common_json handle(const common_json &request, const llama_model *model,
       sampler_state.reset();
       throw std::runtime_error(
           "sampled-token rendezvous does not support aligned atomic stores");
-    }
-    const auto end_think_seq = tokenize(vocab, "</think>", false, true);
-    const bool prompt_opens_think =
-        !generation_prompt_state.empty() &&
-        generation_prompt_state.find("<think>") != std::string::npos &&
-        generation_prompt_state.find("</think>") == std::string::npos;
-    if (request.contains("reasoning_budget") &&
-        request.at("reasoning_budget").is_number_integer()) {
-      sampler_state.reasoning_budget =
-          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
-    } else if (prompt_opens_think) {
-      sampler_state.reasoning_budget = kDefaultReasoningBudget;
-    }
-    if (prompt_opens_think && !end_think_seq.empty()) {
-      sampler_state.in_thinking = true;
-      sampler_state.end_think_token = end_think_seq.front();
     }
     return common_json::object({{"ready", true}});
   }

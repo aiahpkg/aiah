@@ -4506,6 +4506,7 @@ static const unsigned *mfb_tokens;
 static unsigned mfb_batch_n;
 static unsigned mfb_start_pos;
 static int mfb_compute_lm_head;
+static int mfb_skip_slot0_lm;
 
 // Persistent single-epoch batched forward worker: executes parallel embedding
 // dequant + RoPE sincos precompute + all 32 layers + optional speculative LM
@@ -4725,6 +4726,7 @@ static void model_forward_batch_worker(unsigned tid) {
     matvec_worker_direct(tid, qwen_embeddings, logits_out, lm_u8 ? 2 : 1);
   } else if (compute_lm == 1) {
     const float *on = tensor_f32(qwen_output_norm);
+    int skip0 = mfb_skip_slot0_lm;
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
     for (unsigned b = tid; b < batch_n; b += nw) {
       add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, on, QWEN_HIDDEN,
@@ -4734,7 +4736,11 @@ static void model_forward_batch_worker(unsigned tid) {
             qwen_capture_h_f16 + (size_t)(start_pos + b) * QWEN_HIDDEN,
             norm_tmp, QWEN_HIDDEN);
       }
-      prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+      if (!skip0) {
+        prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+      } else if (b > 0u) {
+        prepare_q8_k_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
+      }
     }
     smp_barrier_reset(&sense);
     matvec_batch_lm_head_prep_draft(tid);
@@ -5076,6 +5082,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
                                        int ignore_eos,
                                        const unsigned *draft_tokens,
                                        unsigned prune_start, unsigned prune_end,
+                                       int skip_slot0_lm,
                                        float *slot0_best_val_out) {
   if (batch_n < 2u || batch_n > QWEN_SPEC_MAX_BATCH)
     fail();
@@ -5093,12 +5100,61 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   mfb_cp_save_slot0 = 0;
   mfb_cp_save_ram_slot = 0u;
   qwen_spec_record = 1;
+  mfb_tokens = tokens;
+  mfb_batch_n = batch_n;
+  dn_spec_last_batch_n = batch_n;
+  mfb_start_pos = start_pos;
+  int skip0 = (skip_slot0_lm && draft_tokens != (const unsigned *)0);
+  if (skip0 && batch_n == 2u) {
+    float *saved_logits_dst = model_logits_dst;
+    int saved_ignore_eos = model_argmax_ignore_eos;
+    model_logits_dst = (float *)0;
+    model_argmax_ignore_eos = ignore_eos;
+    mfb_skip_slot0_lm = 0;
+    mfb_compute_lm_head = 2;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(model_forward_batch_worker);
+    model_logits_dst = saved_logits_dst;
+    model_argmax_ignore_eos = saved_ignore_eos;
+    dn_pending_replay_steps = 0u;
+    dn_restore_state_src = (const float *)0;
+    dn_restore_conv_src = (const float *)0;
+    qwen_spec_record = 0;
+    argmax_out[0] = draft_tokens[0];
+    nan_out[0] = 0;
+    argmax_out[1] = model_argmax_valid ? model_argmax_id : 0u;
+    nan_out[1] = model_argmax_has_nan;
+    if (model_argmax_valid)
+      mv_lm_record_recent(model_argmax_id);
+    if (slot0_best_val_out)
+      *slot0_best_val_out = 0.0f;
+    return;
+  }
+  unsigned lm_n = skip0 ? (batch_n - 1u) : batch_n;
   mv_tensor = qwen_embeddings;
-  mv_lm_batch_n = batch_n;
+  mv_lm_batch_n = lm_n;
   mv_lm_ignore_eos = ignore_eos;
-  mv_lm_slot0_logits = slot0_logits;
-  mv_lm_active_limit = batch_n;
-  if (draft_tokens && prune_start < prune_end) {
+  mv_lm_slot0_logits = skip0 ? (float *)0 : slot0_logits;
+  mv_lm_active_limit = lm_n;
+  if (skip0) {
+    mv_lm_clear_runner_ups(QWEN_SPEC_MAX_BATCH);
+    unsigned ps = prune_start > 0u ? prune_start - 1u : 0u;
+    unsigned pe = prune_end > 0u ? prune_end - 1u : 0u;
+    if (pe > lm_n - 1u)
+      pe = lm_n - 1u;
+    if (ps < pe) {
+      mv_lm_prune_start = ps;
+      mv_lm_prune_end = pe;
+      for (unsigned s = 0u; s + 1u < lm_n; s++) {
+        mv_lm_draft_tok[s] = draft_tokens[s + 1u];
+        mv_lm_draft_valid[s] = 0;
+      }
+    } else {
+      mv_lm_prune_start = 0u;
+      mv_lm_prune_end = 0u;
+    }
+  } else if (draft_tokens && prune_start < prune_end) {
     unsigned pe = prune_end;
     if (pe > batch_n - 1u)
       pe = batch_n - 1u;
@@ -5112,39 +5168,47 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     mv_lm_prune_start = 0u;
     mv_lm_prune_end = 0u;
   }
-  for (unsigned b = 0; b < batch_n; b++) {
+  for (unsigned b = 0; b < lm_n; b++) {
     mv_lm_best_id[b] = 0u;
     mv_lm_best_val[b] = -1e30f;
     mv_lm_found[b] = 0;
     mv_lm_nan[b] = 0;
   }
   mv_argmax_lock = 0u;
-  mfb_tokens = tokens;
-  mfb_batch_n = batch_n;
-  dn_spec_last_batch_n = batch_n;
-  mfb_start_pos = start_pos;
+  mfb_skip_slot0_lm = skip0;
   mfb_compute_lm_head = 1;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
+  mfb_skip_slot0_lm = 0;
   dn_pending_replay_steps = 0u;
   dn_restore_state_src = (const float *)0;
   dn_restore_conv_src = (const float *)0;
   qwen_spec_record = 0;
-  for (unsigned b = 0; b < batch_n; b++) {
-    argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
-    nan_out[b] = mv_lm_nan[b];
+  if (skip0) {
+    argmax_out[0] = draft_tokens[0];
+    nan_out[0] = 0;
+    for (unsigned s = 0u; s < lm_n; s++) {
+      argmax_out[s + 1u] = mv_lm_found[s] ? mv_lm_best_id[s] : 0u;
+      nan_out[s + 1u] = mv_lm_nan[s];
+    }
+  } else {
+    for (unsigned b = 0; b < batch_n; b++) {
+      argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
+      nan_out[b] = mv_lm_nan[b];
+    }
   }
   unsigned active_lim =
       __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-  if (active_lim > batch_n)
-    active_lim = batch_n;
+  if (active_lim > lm_n)
+    active_lim = lm_n;
   for (unsigned b = 0; b < active_lim; b++) {
     if (mv_lm_found[b])
       mv_lm_record_recent(mv_lm_best_id[b]);
   }
   if (slot0_best_val_out)
-    *slot0_best_val_out = mv_lm_found[0] ? mv_lm_best_val[0] : 0.0f;
+    *slot0_best_val_out =
+        (!skip0 && mv_lm_found[0]) ? mv_lm_best_val[0] : 0.0f;
 }
 #endif // AIAH_ENABLE_BATCH_PREFILL
 
@@ -5250,6 +5314,7 @@ extern void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
                                      int ignore_eos,
                                      const unsigned *draft_tokens,
                                      unsigned prune_start, unsigned prune_end,
+                                     int skip_slot0_lm,
                                      float *slot0_best_val_out);
 #endif
 
