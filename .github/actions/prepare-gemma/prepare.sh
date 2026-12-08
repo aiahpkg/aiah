@@ -2,7 +2,11 @@
 set -euo pipefail
 pin="$AIAH_ROOT/scripts/smolmaxxing/model.pin"
 if [[ -n ${GITHUB_PATH:-} && -n ${AIAH_NODE:-} ]]; then
-  echo "$(dirname "$AIAH_NODE")" >> "$GITHUB_PATH"
+  if [[ $AIAH_NODE == */* ]]; then
+    printf '%s\n' "${AIAH_NODE%/*}" >> "$GITHUB_PATH"
+  else
+    printf '.\n' >> "$GITHUB_PATH"
+  fi
 fi
 { read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
@@ -14,7 +18,7 @@ if [[ ${1:-} == save ]]; then
   if [[ -n ${STATE_metal_pidfile:-} || -n ${STATE_metal_pid:-} ]]; then
     stop_pid=''
     if [[ -n ${STATE_metal_pidfile:-} && -f ${STATE_metal_pidfile:-} ]]; then
-      stop_pid=$(cat "$STATE_metal_pidfile" 2>/dev/null || true)
+      read -r stop_pid < "$STATE_metal_pidfile" 2>/dev/null || true
     fi
     if [[ -n $stop_pid ]]; then
       kill "$stop_pid" >/dev/null 2>&1 || true
@@ -34,6 +38,19 @@ if [[ ${1:-} == save ]]; then
     # Include timings and token counts for diagnosing client deadlines.
     grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
   fi
+  if [[ -n ${STATE_metal_prefix_restore_pid:-} ]] && kill -0 "$STATE_metal_prefix_restore_pid" 2>/dev/null; then
+    for ((w=0; w<100; w++)); do
+      if ! kill -0 "$STATE_metal_prefix_restore_pid" 2>/dev/null; then break; fi
+      sleep 0.05
+    done
+    if kill -0 "$STATE_metal_prefix_restore_pid" 2>/dev/null; then
+      kill "$STATE_metal_prefix_restore_pid" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -n ${STATE_metal_prefix_restore_log:-} ]]; then
+    cat "$STATE_metal_prefix_restore_log" 2>/dev/null || true
+    rm -f -- "$STATE_metal_prefix_restore_log"
+  fi
   shm_tmp=''
   trap 'if [[ -n ${shm_tmp:-} ]]; then rm -rf -- "$shm_tmp" 2>/dev/null || true; fi' EXIT
   save_pids=()
@@ -46,11 +63,16 @@ if [[ ${1:-} == save ]]; then
     save_pids+=($!)
   fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -n ${STATE_metal_prefix_key:-} && -d ${STATE_metal_prefix_cache:-} ]]; then
-    post_sig=$(find "$STATE_metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
-    if [[ -n $post_sig && $post_sig != "${STATE_metal_prefix_sig:-}" ]]; then
+    read -r post_sig _ < <(find "$STATE_metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum) || post_sig=''
+    pre_sig=${STATE_metal_prefix_sig:-}
+    if [[ -z $pre_sig && -n ${STATE_metal_prefix_sig_file:-} && -s ${STATE_metal_prefix_sig_file:-} ]]; then
+      read -r pre_sig < "$STATE_metal_prefix_sig_file" 2>/dev/null || true
+    fi
+    if [[ -n $post_sig && $post_sig != "$pre_sig" ]]; then
       prefix_save_runner_temp="$RUNNER_TEMP"
       if [[ -d /dev/shm && -w /dev/shm ]]; then
-        shm_avail_kb=$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }')
+        shm_avail_kb=''
+        { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
         if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 1048576 )); then
           shm_tmp="/dev/shm/aiah-prefix-tmp"
           mkdir -p "$shm_tmp"
@@ -69,6 +91,8 @@ if [[ ${1:-} == save ]]; then
     wait "$spid" || true
   done
   if [[ -n $shm_tmp && -d $shm_tmp ]]; then rm -rf -- "$shm_tmp"; fi
+  if [[ -n ${STATE_metal_prefix_shm_tmp:-} && -d ${STATE_metal_prefix_shm_tmp:-} ]]; then rm -rf -- "$STATE_metal_prefix_shm_tmp"; fi
+  if [[ -n ${STATE_metal_prefix_sig_file:-} ]]; then rm -f -- "$STATE_metal_prefix_sig_file"; fi
   if [[ -n ${STATE_metal_bin_save_dir:-} && -d ${STATE_metal_bin_save_dir:-} ]]; then rm -rf -- "$STATE_metal_bin_save_dir"; fi
   if [[ -n ${STATE_metal_kvm_save_dir:-} && -d ${STATE_metal_kvm_save_dir:-} ]]; then rm -rf -- "$STATE_metal_kvm_save_dir"; fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -d ${STATE_metal_prefix_cache:-} ]]; then rm -rf -- "$STATE_metal_prefix_cache"; fi
@@ -88,11 +112,21 @@ if [[ ${1:-} == save ]]; then
   exit 0
 fi
 
-INPUT_IMAGE=${INPUT_IMAGE:-$(awk '$1 == "runtime" { print $2 }' "$AIAH_ROOT/scripts/smolmaxxing/images.pin")}
-[[ ${INPUT_RUNTIME:-llama-server} == metal || $INPUT_IMAGE =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
-if [[ ${INPUT_RUNTIME:-llama-server} != llama-server && ${INPUT_RUNTIME:-llama-server} != metal ]]; then
+runtime=${INPUT_RUNTIME:-llama-server}
+if [[ $runtime != llama-server && $runtime != metal ]]; then
   echo 'runtime must be llama-server or metal.' >&2
   exit 1
+fi
+if [[ $runtime != metal ]]; then
+  if [[ -z ${INPUT_IMAGE:-} ]]; then
+    while read -r pin_key pin_val _; do
+      if [[ $pin_key == runtime ]]; then
+        INPUT_IMAGE=$pin_val
+        break
+      fi
+    done < "$AIAH_ROOT/scripts/smolmaxxing/images.pin"
+  fi
+  [[ ${INPUT_IMAGE:-} =~ ^ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$ ]]
 fi
 if [[ ${INPUT_CACHE:-false} == true ]]; then
   hosted_tier=''
@@ -148,8 +182,8 @@ pull_image() (
   timeout 180 docker pull "$INPUT_IMAGE"
 )
 if [[ ${INPUT_SERVE:-false} == true ]]; then
-  # Keep-alive ranged downloads share a 16-worker pool across primary and draft models.
-  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-16}
+  # Keep-alive ranged downloads share a 24-worker pool across primary and draft models.
+  export AIAH_DOWNLOAD_WORKERS=${AIAH_DOWNLOAD_WORKERS:-24}
   if [[ -z ${INPUT_CONTEXT:-} ]]; then
     context=4096
   else
@@ -159,18 +193,28 @@ fi
 tmp=''
 shm_tmp=''
 prefix_sig_file=''
-trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi; if [[ -n $shm_tmp ]]; then rm -rf -- "$shm_tmp" 2>/dev/null || true; fi; if [[ -n $prefix_sig_file ]]; then rm -f -- "$prefix_sig_file"; fi' EXIT
+prefix_restore_pid=''
+prefix_restore_log=''
+cleanup_prepare() {
+  if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi
+  if [[ -n $prefix_restore_pid ]] && kill -0 "$prefix_restore_pid" 2>/dev/null; then
+    kill "$prefix_restore_pid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $shm_tmp ]]; then rm -rf -- "$shm_tmp" 2>/dev/null || true; fi
+  if [[ -n $prefix_sig_file ]]; then rm -f -- "$prefix_sig_file"; fi
+  if [[ -n $prefix_restore_log ]]; then rm -f -- "$prefix_restore_log"; fi
+}
+trap cleanup_prepare EXIT
 prepare_start_ms=$(date +%s%3N)
 prepare_index_to_sh_ms=''
 if [[ ${AIAH_PREPARE_INDEX_START_MS:-} =~ ^[0-9]+$ && $prepare_start_ms =~ ^[0-9]+$ ]]; then
   prepare_index_to_sh_ms=$(( prepare_start_ms - AIAH_PREPARE_INDEX_START_MS ))
 fi
 pull_pid=''
-if [[ ${INPUT_RUNTIME:-llama-server} != metal ]]; then
+if [[ $runtime != metal ]]; then
   pull_image &
   pull_pid=$!
 fi
-mkdir -p "$(dirname "$cached")"
 valid() { [[ -f $cached ]] && echo "$digest  $cached" | sha256sum --check --status; }
 metal_dir=''
 metal_kvm=''
@@ -178,11 +222,11 @@ metal_kvm_dir=''
 metal_mtp_pack=''
 metal_bin_dir=''
 metal_prefix_cache=''
-prefix_restore_pid=''
 ext4_caches_restore_pid=''
 kvm_build_pid=''
 udev_pid=''
 rt_restore_pid=''
+fetch_pid=''
 kvm_key=''
 bin_key=''
 bin_hit_file=''
@@ -201,12 +245,48 @@ metal_pidfile=''
 early_serve_flag=''
 fetch_done_file=''
 early_watch_pid=''
-if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]]; then
+if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
+  metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
+  metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
+  metal_kvm="$metal_kvm_dir/aiah-kvm"
+  metal_mtp_pack="$metal_kvm_dir/aiah-mtp-pack"
+  export AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack"
+  prefix_ready_file="$RUNNER_TEMP/aiah-metal-prefix.ready"
+  prefix_sig_file="$RUNNER_TEMP/aiah-prefix-sig"
+  prefix_restore_log="$RUNNER_TEMP/aiah-metal-prefix-restore.log"
+  bin_hit_file="$RUNNER_TEMP/aiah-metal-bin.hit"
+  kvm_hit_file="$RUNNER_TEMP/aiah-kvm.hit"
+  kvm_restore_hit_file="$RUNNER_TEMP/aiah-kvm-restore.hit"
+  kvm_restore_ready="$RUNNER_TEMP/aiah-kvm-restore.ready"
+  guest_cache_ready="$RUNNER_TEMP/aiah-metal-bin.ready"
+  kvm_ready_file="$RUNNER_TEMP/aiah-kvm.ready"
+  udev_ready="$RUNNER_TEMP/aiah-udev.ready"
+  range0_ready="$RUNNER_TEMP/aiah-range0.ready"
+  stage_ready_file="$RUNNER_TEMP/aiah-stage.ready"
+  metal_pidfile="$RUNNER_TEMP/aiah-metal.pid"
+  early_serve_flag="$RUNNER_TEMP/aiah-early-serve.pid"
+  fetch_done_file="$RUNNER_TEMP/aiah-fetch.done"
+  rm -f "$prefix_ready_file" "$prefix_sig_file" "$prefix_restore_log" "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$stage_ready_file" "$metal_pidfile" "$early_serve_flag" "$fetch_done_file"
+  # Mount the private hugepage tmpfs FIRST before spawning Node cache restores
+  # or udev sudo so guest.mts fetch opens its HF sockets as early as possible.
+  metal_weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+  metal_dir="$metal_weights/guest"
+  metal_docker_config="$RUNNER_TEMP/aiah-docker-config.$$"
+  mkdir -p "$metal_docker_config"
+  {
+    echo "metal_weights=$metal_weights"
+    echo "metal_docker_config=$metal_docker_config"
+  } >> "$GITHUB_STATE"
+  if [[ ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+    # Start model download immediately while key hashing & cache restores run in parallel.
+    AIAH_METAL_SKIP_TAIL=true AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" &
+    fetch_pid=$!
+  fi
   # Keep uncompressed prefix cache blobs and cache restore scratch in /dev/shm
   # when writable with enough free space (eliminates EXDEV ext4 copies).
   shm_avail_kb=''
   if [[ -d /dev/shm && -w /dev/shm ]]; then
-    shm_avail_kb=$(df -Pk /dev/shm 2>/dev/null | awk 'NR == 2 { print $4 }')
+    { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
   fi
   if [[ -n ${AIAH_METAL_PREFIX_CACHE_DIR:-} ]]; then
     metal_prefix_cache="$AIAH_METAL_PREFIX_CACHE_DIR"
@@ -221,33 +301,21 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     mkdir -p "$shm_tmp"
     prefix_cache_runner_temp="$shm_tmp"
   fi
-  prefix_ready_file="$RUNNER_TEMP/aiah-metal-prefix.ready"
-  prefix_sig_file="$RUNNER_TEMP/aiah-prefix-sig"
-  prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" "$AIAH_ROOT/scripts/boot/metal/serve/constants.mts" | head -n 1)
-  abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
+  prefix_abi=''
+  prefix_abi_re="^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"]"
+  while IFS= read -r const_line; do
+    if [[ $const_line =~ $prefix_abi_re ]]; then
+      prefix_abi=${BASH_REMATCH[2]}
+      break
+    fi
+  done < "$AIAH_ROOT/scripts/boot/metal/serve/constants.mts"
+  read -r abi_sha _ < <(printf '%s' "${prefix_abi:-unknown}" | sha256sum)
   prefix_restore_key="metal-prefix-v5-${abi_sha}-${digest}-${context}-"
   prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
-  metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
-  metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
-  metal_kvm="$metal_kvm_dir/aiah-kvm"
-  metal_mtp_pack="$metal_kvm_dir/aiah-mtp-pack"
-  export AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack"
-  tok_sha=$(awk '{print $4}' "$AIAH_ROOT/scripts/boot/metal/guest.pin")
+  read -r _ _ _ tok_sha _ < "$AIAH_ROOT/scripts/boot/metal/guest.pin"
   bin_key="aiah-metal-tok-v1-${tok_sha}"
-  kvm_key="aiah-kvm-v1-$(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/build/mtp-pack.c" | sha256sum | awk '{print $1}')"
-  bin_hit_file="$RUNNER_TEMP/aiah-metal-bin.hit"
-  kvm_hit_file="$RUNNER_TEMP/aiah-kvm.hit"
-  kvm_restore_hit_file="$RUNNER_TEMP/aiah-kvm-restore.hit"
-  kvm_restore_ready="$RUNNER_TEMP/aiah-kvm-restore.ready"
-  guest_cache_ready="$RUNNER_TEMP/aiah-metal-bin.ready"
-  kvm_ready_file="$RUNNER_TEMP/aiah-kvm.ready"
-  udev_ready="$RUNNER_TEMP/aiah-udev.ready"
-  range0_ready="$RUNNER_TEMP/aiah-range0.ready"
-  stage_ready_file="$RUNNER_TEMP/aiah-stage.ready"
-  metal_pidfile="$RUNNER_TEMP/aiah-metal.pid"
-  early_serve_flag="$RUNNER_TEMP/aiah-early-serve.pid"
-  fetch_done_file="$RUNNER_TEMP/aiah-fetch.done"
-  rm -f "$prefix_ready_file" "$prefix_sig_file" "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$stage_ready_file" "$metal_pidfile" "$early_serve_flag" "$fetch_done_file"
+  read -r kvm_sha _ < <(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/build/mtp-pack.c" | sha256sum)
+  kvm_key="aiah-kvm-v1-${kvm_sha}"
   {
     echo "metal_prefix_cache=$metal_prefix_cache"
     echo "metal_prefix_key=$prefix_key"
@@ -256,11 +324,12 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   } >> "$GITHUB_STATE"
   # Process 1: restore prefix cache in its own Node process using matching tmpfs
   # RUNNER_TEMP so large prefix blobs stay 100% on /dev/shm (zero EXDEV, isolated event loop).
+  # Redirect stdio so prepare.sh can exit without blocking on prefix restore completion.
   (
     cd "$AIAH_ROOT"
     RUNNER_TEMP="$prefix_cache_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" \
       --job --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" --sig-file "$prefix_sig_file" --ready-file "$prefix_ready_file" || true
-  ) &
+  ) </dev/null >"$prefix_restore_log" 2>&1 &
   prefix_restore_pid=$!
   ext4_restore_args=(
     --job --key "$bin_key" --path "$metal_bin_dir" --ensure-dir --hit-file "$bin_hit_file" --ready-file "$guest_cache_ready"
@@ -268,7 +337,8 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   )
   rt_key=''
   if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
-    rt_key="aiah-rt-v2-$(sha256sum "$AIAH_ROOT/pnpm-lock.yaml" | awk '{print $1}')"
+    read -r rt_sha _ < <(sha256sum "$AIAH_ROOT/pnpm-lock.yaml")
+    rt_key="aiah-rt-v2-${rt_sha}"
     rt_hit_file="$RUNNER_TEMP/aiah-rt.hit"
     rt_restore_ready="$RUNNER_TEMP/aiah-rt.ready"
     rm -f "$rt_hit_file" "$rt_restore_ready"
@@ -287,7 +357,8 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     while [[ ! -f $kvm_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
       sleep 0.01
     done
-    kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
+    kvm_hit=false
+    read -r kvm_hit < "$kvm_restore_hit_file" 2>/dev/null || kvm_hit=false
     mkdir -p "$metal_kvm_dir"
     if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm" && -x "$metal_mtp_pack" ]]; then
       echo true > "$kvm_hit_file"
@@ -308,7 +379,8 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
       while [[ ! -f $rt_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
         sleep 0.01
       done
-      rt_hit=$(cat "$rt_hit_file" 2>/dev/null || echo false)
+      rt_hit=false
+      read -r rt_hit < "$rt_hit_file" 2>/dev/null || rt_hit=false
       if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
         tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
         sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
@@ -329,15 +401,11 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     : > "$udev_ready"
   ) &
   udev_pid=$!
-  metal_weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
-  echo "metal_weights=$metal_weights" >> "$GITHUB_STATE"
-  metal_dir="$metal_weights/guest"
-  metal_docker_config=$(mktemp -d "$RUNNER_TEMP/aiah-docker-config.XXXXXXXX")
-  echo "metal_docker_config=$metal_docker_config" >> "$GITHUB_STATE"
 elif [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
   (
     cd "$AIAH_ROOT"
-    rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
+    read -r rt_sha _ < <(sha256sum pnpm-lock.yaml)
+    rt_key="aiah-rt-v2-${rt_sha}"
     rt_out=$(mktemp)
     GITHUB_OUTPUT="$rt_out" "$AIAH_NODE" .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
     rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
@@ -357,7 +425,7 @@ elif [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modu
   ) &
   rt_restore_pid=$!
 fi
-if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+if [[ -n $fetch_pid ]]; then
   # Pre-boot serve.mts as soon as Range 0 + cached tokenizer + udev are ready so
   # TokenizerProcess initializes while the remaining GGUF ranges finish downloading.
   (
@@ -365,42 +433,44 @@ if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIA
       if [[ -f $range0_ready && -f $guest_cache_ready && -f $udev_ready && -f $metal_dir/model.gguf ]]; then
         if [[ -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
           chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer"
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/serve.mts" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/serve.mts" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
           echo "$!" > "$early_serve_flag"
         fi
         exit 0
       fi
-      sleep 0.02
+      sleep 0.01
     done
   ) &
   early_watch_pid=$!
-  # Fetch starts model download immediately while provisioning awaits binary cache restore.
   fetch_rc=0
-  AIAH_METAL_SKIP_TAIL=true AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" || fetch_rc=$?
+  wait "$fetch_pid" || fetch_rc=$?
   : > "$fetch_done_file"
   wait "$early_watch_pid" || true
   if (( fetch_rc != 0 )); then exit "$fetch_rc"; fi
   cached="$metal_dir/model.gguf"
-elif ! valid; then
-  restored=false
-  if [[ ${INPUT_CACHE:-false} == true ]]; then
-    cache restore
-    if valid; then restored=true; fi
-  fi
-  if [[ $restored == false ]]; then
-    if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux &&
-          ${INPUT_CACHE:-false} != true &&
-          -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
-      weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096)
-      cached="$weights/$digest.gguf"
-      echo "job_model=$cached" >> "$GITHUB_STATE"
+else
+  mkdir -p "${cached%/*}"
+  if ! valid; then
+    restored=false
+    if [[ ${INPUT_CACHE:-false} == true ]]; then
+      cache restore
+      if valid; then restored=true; fi
     fi
-    tmp=$(mktemp "$(dirname "$cached")/.download.XXXXXXXX")
-    "$AIAH_NODE" "$AIAH_ROOT/scripts/smolmaxxing/download-model.mts" "$tmp" --group-ranges 4
-    chmod 444 "$tmp"
-    mv -f "$tmp" "$cached"
-    tmp=''
-    if [[ ${INPUT_CACHE:-false} == true ]]; then echo 'save=true' >> "$GITHUB_STATE"; fi
+    if [[ $restored == false ]]; then
+      if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux &&
+            ${INPUT_CACHE:-false} != true &&
+            -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+        weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096)
+        cached="$weights/$digest.gguf"
+        echo "job_model=$cached" >> "$GITHUB_STATE"
+      fi
+      tmp=$(mktemp "${cached%/*}/.download.XXXXXXXX")
+      "$AIAH_NODE" "$AIAH_ROOT/scripts/smolmaxxing/download-model.mts" "$tmp" --group-ranges 4
+      chmod 444 "$tmp"
+      mv -f "$tmp" "$cached"
+      tmp=''
+      if [[ ${INPUT_CACHE:-false} == true ]]; then echo 'save=true' >> "$GITHUB_STATE"; fi
+    fi
   fi
 fi
 if [[ -n $pull_pid ]]; then wait "$pull_pid"; fi
@@ -419,8 +489,10 @@ if [[ -n $metal_dir ]]; then
   fi
   if [[ -n $kvm_build_pid ]]; then wait "$kvm_build_pid"; fi
   if [[ -n $udev_pid ]]; then wait "$udev_pid"; fi
-  bin_hit=$(cat "$bin_hit_file" 2>/dev/null || echo false)
-  kvm_hit=$(cat "$kvm_hit_file" 2>/dev/null || echo false)
+  bin_hit=false
+  read -r bin_hit < "$bin_hit_file" 2>/dev/null || bin_hit=false
+  kvm_hit=false
+  read -r kvm_hit < "$kvm_hit_file" 2>/dev/null || kvm_hit=false
   rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$kvm_ready_file" "$udev_ready" "$range0_ready" "$fetch_done_file"
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
     AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
@@ -442,7 +514,7 @@ if [[ -n $metal_dir ]]; then
   # parallel and signals prefix_ready_file upon completion.
   : > "$stage_ready_file"
   if [[ -s $early_serve_flag ]]; then
-    metal_pid=$(cat "$early_serve_flag")
+    read -r metal_pid < "$early_serve_flag"
     rm -f "$early_serve_flag"
   else
     rm -f "$early_serve_flag"
@@ -455,45 +527,84 @@ if [[ -n $metal_dir ]]; then
       echo "metal_bin=$metal_bin" >> "$GITHUB_STATE"
       install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
     fi
-    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/serve.mts" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" --pidfile "$metal_pidfile" >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/serve.mts" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --context "$context" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
     metal_pid=$!
   fi
   echo "metal_pid=$metal_pid" >> "$GITHUB_STATE"
-  for ((j=0; j<2250; j++)); do
-    if grep -q '^metal-ready ' "$RUNNER_TEMP/aiah-metal.log"; then
+  metal_endpoint=''
+  for ((j=0; j<9000; j++)); do
+    if [[ -s $RUNNER_TEMP/aiah-metal.log ]]; then
+      while IFS= read -r log_line; do
+        if [[ $log_line == 'metal-ready '* ]]; then
+          metal_endpoint=${log_line#'metal-ready '}
+          metal_endpoint=${metal_endpoint%%[[:space:]]*}
+          if [[ -z $metal_endpoint ]]; then
+            echo 'Metal server announced readiness without an endpoint URL.' >&2
+            rm -f "$stage_ready_file"
+            exit 1
+          fi
+          break
+        fi
+      done < "$RUNNER_TEMP/aiah-metal.log"
+    fi
+    if [[ -n $metal_endpoint ]]; then
       rm -f "$stage_ready_file"
-      metal_endpoint=$(awk '/^metal-ready / {print $2; exit}' "$RUNNER_TEMP/aiah-metal.log")
-      if ! curl --fail --silent --show-error --max-time 2 "$metal_endpoint/health" >/dev/null; then
-        echo 'Metal server announced readiness but failed its health check.' >&2
-        exit 1
-      fi
-      if [[ -n $prefix_restore_pid ]]; then
-        wait "$prefix_restore_pid" || true
-      fi
       if [[ -n $ext4_caches_restore_pid ]]; then
         wait "$ext4_caches_restore_pid" || true
-      fi
-      if [[ -n $prefix_sig_file && -s $prefix_sig_file ]]; then
-        pre_sig=$(cat "$prefix_sig_file")
-        echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
-      elif [[ -d $metal_prefix_cache ]]; then
-        pre_sig=$(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
-        echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
       fi
       if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
       if [[ -n $rt_hit_file ]]; then rm -f -- "$rt_hit_file"; fi
       if [[ -n $rt_restore_ready ]]; then rm -f -- "$rt_restore_ready"; fi
-      if [[ -n $prefix_sig_file ]]; then rm -f -- "$prefix_sig_file"; prefix_sig_file=''; fi
+      if [[ -n $prefix_restore_pid ]] && kill -0 "$prefix_restore_pid" 2>/dev/null; then
+        # Let prefix_restore_pid finish asynchronously in the background; save reads
+        # STATE_metal_prefix_sig_file and owns cleanup of the temp files.
+        {
+          echo "metal_prefix_sig_file=$prefix_sig_file"
+          echo "metal_prefix_restore_pid=$prefix_restore_pid"
+          echo "metal_prefix_restore_log=$prefix_restore_log"
+          if [[ -n $shm_tmp ]]; then
+            echo "metal_prefix_shm_tmp=$shm_tmp"
+          fi
+        } >> "$GITHUB_STATE"
+        disown "$prefix_restore_pid" 2>/dev/null || true
+        prefix_restore_pid=''
+        prefix_sig_file=''
+        prefix_restore_log=''
+        shm_tmp=''
+      else
+        if [[ -n $prefix_restore_pid ]]; then
+          wait "$prefix_restore_pid" || true
+          prefix_restore_pid=''
+        fi
+        if [[ -n $prefix_restore_log && -f $prefix_restore_log ]]; then
+          cat "$prefix_restore_log" 2>/dev/null || true
+          rm -f -- "$prefix_restore_log"
+          prefix_restore_log=''
+        fi
+        if [[ -n $prefix_sig_file && -s $prefix_sig_file ]]; then
+          read -r pre_sig < "$prefix_sig_file" 2>/dev/null || pre_sig=''
+          if [[ -n $pre_sig ]]; then
+            echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
+          fi
+        elif [[ -d $metal_prefix_cache ]]; then
+          read -r pre_sig _ < <(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum) || pre_sig=''
+          if [[ -n $pre_sig ]]; then
+            echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
+          fi
+        fi
+        if [[ -n $prefix_sig_file ]]; then rm -f -- "$prefix_sig_file"; prefix_sig_file=''; fi
+      fi
       echo "endpoint=$metal_endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0
     fi
-    serve_pid=$(cat "$metal_pidfile" 2>/dev/null || true)
+    serve_pid=''
+    read -r serve_pid < "$metal_pidfile" 2>/dev/null || true
     if [[ -n $serve_pid ]]; then
       if ! kill -0 "$serve_pid" 2>/dev/null; then break; fi
     elif [[ ! -d /proc/$metal_pid ]] && ! kill -0 "$metal_pid" 2>/dev/null; then
       break
     fi
-    sleep 0.02
+    sleep 0.005
   done
   rm -f "$stage_ready_file"
   cat "$RUNNER_TEMP/aiah-metal.log" >&2

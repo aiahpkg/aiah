@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
   writeSync,
+  writevSync,
 } from 'node:fs'
 import type { FileHandle } from 'node:fs/promises'
 import { open, realpath, truncate } from 'node:fs/promises'
@@ -40,6 +41,8 @@ const execFileAsync = promisify(execFile)
 export const MIB = 1024 * 1024
 export const COPY_BUFFER_SIZE = 1024 * 1024
 export const COALESCE_BUFFER_SIZE = 512 * 1024
+// Keep each pwritev(2) batch well below POSIX IOV_MAX (1024 on Linux/macOS).
+const MAX_WRITEV_IOVS = 256
 export const RANGE_SIZE = 32 * MIB
 const TAIL_SINGLE_RANGES = 16
 export const WORKERS = 16
@@ -589,10 +592,109 @@ function advanceSegmentCursor(
   }
 }
 
+function writevFullSync(
+  fd: number,
+  chunks: readonly Buffer[],
+  totalLen: number,
+  position: number,
+): void {
+  if (chunks.length === 1) {
+    writeFullSync(fd, chunks[0]!, position)
+    return
+  }
+  let written = 0
+  let chunkIdx = 0
+  let chunkOff = 0
+  while (written < totalLen) {
+    let views: readonly Buffer[]
+    if (chunkIdx === 0 && chunkOff === 0) {
+      views = chunks
+    } else if (chunkOff === 0) {
+      views = chunks.slice(chunkIdx)
+    } else {
+      views = [
+        chunks[chunkIdx]!.subarray(chunkOff),
+        ...chunks.slice(chunkIdx + 1),
+      ]
+    }
+    const bytesWritten = writevSync(fd, views, position + written)
+    if (bytesWritten <= 0) {
+      throw new Error('incomplete local GGUF write')
+    }
+    written += bytesWritten
+    if (written < totalLen) {
+      let rem = bytesWritten
+      while (rem > 0 && chunkIdx < chunks.length) {
+        const avail = chunks[chunkIdx]!.length - chunkOff
+        if (rem < avail) {
+          chunkOff += rem
+          rem = 0
+        } else {
+          rem -= avail
+          chunkIdx++
+          chunkOff = 0
+        }
+      }
+    }
+  }
+}
+
+async function writevFull(
+  fh: FileHandle,
+  chunks: readonly Buffer[],
+  totalLen: number,
+  position: number,
+): Promise<void> {
+  if (chunks.length === 1) {
+    await writeFull(fh, chunks[0]!, position)
+    return
+  }
+  let written = 0
+  let chunkIdx = 0
+  let chunkOff = 0
+  while (written < totalLen) {
+    let views: readonly Buffer[]
+    if (chunkIdx === 0 && chunkOff === 0) {
+      views = chunks
+    } else if (chunkOff === 0) {
+      views = chunks.slice(chunkIdx)
+    } else {
+      views = [
+        chunks[chunkIdx]!.subarray(chunkOff),
+        ...chunks.slice(chunkIdx + 1),
+      ]
+    }
+    const { bytesWritten } = await fh.writev(views, position + written)
+    if (bytesWritten <= 0) {
+      throw new Error('incomplete local GGUF write')
+    }
+    written += bytesWritten
+    if (written < totalLen) {
+      let rem = bytesWritten
+      while (rem > 0 && chunkIdx < chunks.length) {
+        const avail = chunks[chunkIdx]!.length - chunkOff
+        if (rem < avail) {
+          chunkOff += rem
+          rem = 0
+        } else {
+          rem -= avail
+          chunkIdx++
+          chunkOff = 0
+        }
+      }
+    }
+  }
+}
+
 interface SegmentStage {
-  buf: Buffer
+  chunks: Buffer[]
   len: number
   cap: number
+}
+
+function clearStage(stage: SegmentStage): void {
+  stage.len = 0
+  stage.chunks.length = 0
 }
 
 function flushStageSync(
@@ -603,18 +705,25 @@ function flushStageSync(
   cancel?: AbortSignal,
   onSegmentVerified?: (segmentIndex: number) => void,
 ): void {
-  if (stage.len === 0) {
+  const totalLen = stage.len
+  if (totalLen === 0) {
     return
   }
+  const { chunks } = stage
+  stage.len = 0
   if (cancel?.aborted) {
-    stage.len = 0
+    chunks.length = 0
     throw new DownloadCancelled('range download cancelled')
   }
-  const view = stage.buf.subarray(0, stage.len)
-  stage.len = 0
-  writeFullSync(fd, view, cursor.pos)
-  cursor.hash.update(view)
-  advanceSegmentCursor(segments, cursor, view.length, cancel, onSegmentVerified)
+  try {
+    writevFullSync(fd, chunks, totalLen, cursor.pos)
+    for (let i = 0; i < chunks.length; i++) {
+      cursor.hash.update(chunks[i]!)
+    }
+  } finally {
+    chunks.length = 0
+  }
+  advanceSegmentCursor(segments, cursor, totalLen, cancel, onSegmentVerified)
 }
 
 async function flushStage(
@@ -625,18 +734,25 @@ async function flushStage(
   cancel?: AbortSignal,
   onSegmentVerified?: (segmentIndex: number) => void,
 ): Promise<void> {
-  if (stage.len === 0) {
+  const totalLen = stage.len
+  if (totalLen === 0) {
     return
   }
+  const { chunks } = stage
+  stage.len = 0
   if (cancel?.aborted) {
-    stage.len = 0
+    chunks.length = 0
     throw new DownloadCancelled('range download cancelled')
   }
-  const view = stage.buf.subarray(0, stage.len)
-  stage.len = 0
-  await writeFull(fh, view, cursor.pos)
-  cursor.hash.update(view)
-  advanceSegmentCursor(segments, cursor, view.length, cancel, onSegmentVerified)
+  try {
+    await writevFull(fh, chunks, totalLen, cursor.pos)
+    for (let i = 0; i < chunks.length; i++) {
+      cursor.hash.update(chunks[i]!)
+    }
+  } finally {
+    chunks.length = 0
+  }
+  advanceSegmentCursor(segments, cursor, totalLen, cancel, onSegmentVerified)
 }
 
 function consumeChunkSync(
@@ -651,11 +767,11 @@ function consumeChunkSync(
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
     if (cancel?.aborted) {
-      stage.len = 0
+      clearStage(stage)
       throw new DownloadCancelled('range download cancelled')
     }
     if (cursor.index >= segments.length) {
-      stage.len = 0
+      clearStage(stage)
       throw new PermanentRangeError('GGUF range returned too many bytes')
     }
     const segRemaining = cursor.remaining - stage.len
@@ -665,7 +781,10 @@ function consumeChunkSync(
       (availInChunk >= stage.cap || availInChunk >= segRemaining)
     ) {
       const take = Math.min(segRemaining, availInChunk, stage.cap)
-      const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
+      const slice =
+        offsetInChunk === 0 && take === chunk.length
+          ? chunk
+          : chunk.subarray(offsetInChunk, offsetInChunk + take)
       writeFullSync(fd, slice, cursor.pos)
       cursor.hash.update(slice)
       advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
@@ -673,10 +792,18 @@ function consumeChunkSync(
       continue
     }
     const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
-    chunk.copy(stage.buf, stage.len, offsetInChunk, offsetInChunk + take)
+    const slice =
+      offsetInChunk === 0 && take === chunk.length
+        ? chunk
+        : chunk.subarray(offsetInChunk, offsetInChunk + take)
+    stage.chunks.push(slice)
     stage.len += take
     offsetInChunk += take
-    if (stage.len === stage.cap || stage.len === cursor.remaining) {
+    if (
+      stage.len === stage.cap ||
+      stage.len === cursor.remaining ||
+      stage.chunks.length >= MAX_WRITEV_IOVS
+    ) {
       flushStageSync(fd, segments, cursor, stage, cancel, onSegmentVerified)
     }
   }
@@ -694,11 +821,11 @@ async function consumeChunk(
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
     if (cancel?.aborted) {
-      stage.len = 0
+      clearStage(stage)
       throw new DownloadCancelled('range download cancelled')
     }
     if (cursor.index >= segments.length) {
-      stage.len = 0
+      clearStage(stage)
       throw new PermanentRangeError('GGUF range returned too many bytes')
     }
     const segRemaining = cursor.remaining - stage.len
@@ -708,7 +835,10 @@ async function consumeChunk(
       (availInChunk >= stage.cap || availInChunk >= segRemaining)
     ) {
       const take = Math.min(segRemaining, availInChunk, stage.cap)
-      const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
+      const slice =
+        offsetInChunk === 0 && take === chunk.length
+          ? chunk
+          : chunk.subarray(offsetInChunk, offsetInChunk + take)
       await writeFull(fh, slice, cursor.pos)
       cursor.hash.update(slice)
       advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
@@ -716,10 +846,18 @@ async function consumeChunk(
       continue
     }
     const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
-    chunk.copy(stage.buf, stage.len, offsetInChunk, offsetInChunk + take)
+    const slice =
+      offsetInChunk === 0 && take === chunk.length
+        ? chunk
+        : chunk.subarray(offsetInChunk, offsetInChunk + take)
+    stage.chunks.push(slice)
     stage.len += take
     offsetInChunk += take
-    if (stage.len === stage.cap || stage.len === cursor.remaining) {
+    if (
+      stage.len === stage.cap ||
+      stage.len === cursor.remaining ||
+      stage.chunks.length >= MAX_WRITEV_IOVS
+    ) {
       await flushStage(fh, segments, cursor, stage, cancel, onSegmentVerified)
     }
   }
@@ -756,7 +894,7 @@ async function drainStreamToSegments(
 ): Promise<void> {
   const flushCap = Math.max(1, Math.min(COALESCE_BUFFER_SIZE, copyBufferSize))
   const stage: SegmentStage = {
-    buf: Buffer.allocUnsafe(flushCap),
+    chunks: [],
     len: 0,
     cap: flushCap,
   }
@@ -790,7 +928,7 @@ async function drainStreamToSegments(
           )
         }
       } catch (error) {
-        stage.len = 0
+        clearStage(stage)
         writeError = error
         hasWriteError = true
         stream.destroy()
@@ -812,14 +950,14 @@ async function drainStreamToSegments(
           )
         }
       } catch (error) {
-        stage.len = 0
+        clearStage(stage)
         writeError = error
         hasWriteError = true
         throw error
       }
     }
   } catch (error) {
-    stage.len = 0
+    clearStage(stage)
     if (hasWriteError) {
       throw writeError
     }

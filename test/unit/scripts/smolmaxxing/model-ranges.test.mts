@@ -4,6 +4,7 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   realpath,
   rm,
@@ -15,6 +16,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -30,6 +32,7 @@ import {
   TransientRangeError,
   allocate,
   buildRangeJobs,
+  copySegments,
   download,
   fetchRange,
   parseAlsoArg,
@@ -1151,5 +1154,52 @@ esac
         workerThreads: 1,
       }),
     ).rejects.toThrow(PermanentRangeError)
+  })
+
+  it('zero-copy writev batches >256 small chunks across both FileHandle and sync fd paths', async () => {
+    const chunkCount = 300
+    const chunkSize = 13
+    const seg0Len = 1900
+    const seg1Len = chunkCount * chunkSize - seg0Len
+    const payload = Buffer.alloc(chunkCount * chunkSize)
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = (i * 29 + 11) & 0xff
+    }
+    const seg0Sha = createHash('sha256')
+      .update(payload.subarray(0, seg0Len))
+      .digest('hex')
+    const seg1Sha = createHash('sha256')
+      .update(payload.subarray(seg0Len))
+      .digest('hex')
+    const chunks = Array.from({ length: chunkCount }, (_, idx) =>
+      payload.subarray(idx * chunkSize, (idx + 1) * chunkSize),
+    )
+
+    // FileHandle (async writev) path.
+    await allocate(targetPath, payload.length)
+    const fh = await open(targetPath, 'r+')
+    try {
+      await copySegments(Readable.from(chunks), fh, [
+        { offset: 0, length: seg0Len, expected: seg0Sha },
+        { offset: seg0Len, length: seg1Len, expected: seg1Sha },
+      ])
+    } finally {
+      await fh.close()
+    }
+    expect(await readFile(targetPath)).toEqual(payload)
+
+    // Sync fd (writevSync) path.
+    const syncPath = join(root, 'writev-sync-target')
+    await allocate(syncPath, payload.length)
+    const syncFh = await open(syncPath, 'r+')
+    try {
+      await copySegments(Readable.from(chunks), syncFh.fd, [
+        { offset: 0, length: seg0Len, expected: seg0Sha },
+        { offset: seg0Len, length: seg1Len, expected: seg1Sha },
+      ])
+    } finally {
+      await syncFh.close()
+    }
+    expect(await readFile(syncPath)).toEqual(payload)
   })
 })

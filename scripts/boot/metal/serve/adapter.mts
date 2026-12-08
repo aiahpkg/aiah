@@ -89,7 +89,7 @@ import type { TokenizerClient, TokenizerFn } from './tokenizer.mts'
 const DEFAULT_LOCK_TIMEOUT_MS = 2000
 const DEFAULT_STAGE_WAIT_TIMEOUT_MS = 120_000
 const DEFAULT_DEADLINE_MS = 300_000
-const STAGE_POLL_INTERVAL_MS = 10
+const STAGE_POLL_INTERVAL_MS = 2
 const WARM_CLOSE_GRACE_MS = 1500
 const WARM_BOOT_CLOSE_WAIT_MS = 2000
 const COLD_CLOSE_GRACE_MS = 1000
@@ -183,6 +183,7 @@ export interface MetalAdapterOptions {
   lockTimeoutMs?: number | undefined
   asyncPersist?: boolean | undefined
   startWarmGuest?: boolean | undefined
+  deferWarmGuest?: boolean | undefined
   guestLauncherPath?: string | undefined
   devKvmPath?: string | null | undefined
   deadlineMs?: number | undefined
@@ -196,6 +197,10 @@ export interface MetalAdapterOptions {
   stderrWrite?: ((s: string) => void) | undefined
   nodeBin?: string | undefined
   kvmBin?: string | null | undefined
+}
+
+export interface MetalAdapterInitOptions {
+  readonly deferWarmGuest?: boolean | undefined
 }
 
 interface PersistentRequestFields {
@@ -1546,6 +1551,7 @@ export class MetalAdapter {
   private readonly _prefixReadyFilePath: string | null
   private readonly _stageWaitTimeoutMs: number
   private readonly _startWarmGuest: boolean
+  private readonly _deferWarmGuest: boolean
   private readonly _guestLauncherPath: string
   private readonly _devKvmPath: string | null
   private readonly _deadlineMs: number
@@ -1651,6 +1657,7 @@ export class MetalAdapter {
     this._waitForStageFilePath = options.waitForStageFile ?? null
     this._prefixReadyFilePath = resolvePrefixReadyFile(options, this._env)
     this._startWarmGuest = options.startWarmGuest ?? false
+    this._deferWarmGuest = options.deferWarmGuest ?? false
     const timing = resolveTimingConfig(options)
     this._stageWaitTimeoutMs = timing.stageWaitTimeoutMs
     this.lockTimeoutMs = timing.lockTimeoutMs
@@ -1746,7 +1753,7 @@ export class MetalAdapter {
     return this.prefixCache.highRamFd
   }
 
-  async init(): Promise<void> {
+  async init(options?: MetalAdapterInitOptions): Promise<void> {
     if (this._initialized) {
       return
     }
@@ -1754,6 +1761,8 @@ export class MetalAdapter {
       this._initialized = true
       return
     }
+    const startWarmDuringInit =
+      this._startWarmGuest && !(options?.deferWarmGuest ?? this._deferWarmGuest)
     this._refreshModelMetadata(this.modelPath)
     this._allocateHighRam()
     try {
@@ -1764,9 +1773,10 @@ export class MetalAdapter {
         await this._initWithStageWait(
           this.modelPath,
           this._waitForStageFilePath,
+          startWarmDuringInit,
         )
       } else {
-        await this._initWithoutStageWait()
+        await this._initWithoutStageWait(startWarmDuringInit)
       }
       this._initialized = true
     } catch (error: unknown) {
@@ -1815,7 +1825,7 @@ export class MetalAdapter {
   }
 
   startWarmGuestBackground(): Promise<void> | null {
-    if (!this.canUseWarmGuest()) {
+    if (this._closing || !this.canUseWarmGuest()) {
       return null
     }
     if (this._warmBootPromise !== null) {
@@ -2311,6 +2321,7 @@ export class MetalAdapter {
   private async _initWithStageWait(
     modelPath: string,
     stageFilePath: string,
+    startWarmDuringInit: boolean,
   ): Promise<void> {
     // Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
     // up in parallel while guest ELF / MTP staging finishes.
@@ -2333,12 +2344,14 @@ export class MetalAdapter {
       }
       this._persistentPrefixLoaded = true
     }
-    if (this._startWarmGuest) {
+    if (startWarmDuringInit) {
       this.startWarmGuestBackground()
     }
   }
 
-  private async _initWithoutStageWait(): Promise<void> {
+  private async _initWithoutStageWait(
+    startWarmDuringInit: boolean,
+  ): Promise<void> {
     const deferWarmForCache =
       this.prefixCache.prefixCacheDir !== null &&
       this._prefixReadyFilePath === null
@@ -2348,7 +2361,7 @@ export class MetalAdapter {
     })
     this._tokenizerInitPromise = tokenizerInitDone
     this._reserveSamplerIpcSockPath()
-    if (!deferWarmForCache && this._startWarmGuest) {
+    if (!deferWarmForCache && startWarmDuringInit) {
       this.startWarmGuestBackground()
     }
     try {
@@ -2368,7 +2381,7 @@ export class MetalAdapter {
       }
       this._persistentPrefixLoaded = true
     }
-    if (deferWarmForCache && this._startWarmGuest) {
+    if (deferWarmForCache && startWarmDuringInit) {
       this.startWarmGuestBackground()
     }
   }

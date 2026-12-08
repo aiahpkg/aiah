@@ -3639,4 +3639,103 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     ).toBe(4)
     expect(applyPayloads[2]!['prewarm_grammar']).toBe(true)
   })
+
+  it('defers warm guest spawn during init() when deferWarmGuest is true until startWarmGuestBackground() is invoked', async () => {
+    // 1. With waitForStageFile + MetalAdapter.create({ deferWarmGuest: true }).
+    const stageFixture = createGuestFixture('defer-warm-stage', 4096)
+    const stageFile = join(stageFixture.guestDir, '.stage-ready')
+    writeFileSync(stageFile, 'ok\n', 'utf8')
+    const stageSpawns: string[] = []
+    const stageSpawn: SpawnLike = (cmd, _args) => {
+      stageSpawns.push(cmd)
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const stageAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: stageFixture.guestDir,
+        model: stageFixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        deferWarmGuest: true,
+        waitForStageFile: stageFile,
+        spawnImpl: stageSpawn,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+
+    expect(stageSpawns).toEqual([])
+    expect(stageAdapter.warmGuestAlive).toBe(false)
+
+    const stageBoot = stageAdapter.startWarmGuestBackground()
+    expect(stageBoot).not.toBeNull()
+    await stageBoot
+    expect(stageSpawns).toHaveLength(1)
+    expect(stageAdapter.warmGuestAlive).toBe(true)
+    await stageAdapter.close()
+
+    // 2. Without stage file via direct adapter.init({ deferWarmGuest: true }).
+    const directFixture = createGuestFixture('defer-warm-direct', 4096)
+    const directSpawns: string[] = []
+    const directSpawn: SpawnLike = (cmd, _args) => {
+      directSpawns.push(cmd)
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const directAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: directFixture.guestDir,
+        model: directFixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        spawnImpl: directSpawn,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+
+    await directAdapter.init({ deferWarmGuest: true })
+    expect(directSpawns).toEqual([])
+    expect(directAdapter.warmGuestAlive).toBe(false)
+
+    const directBoot = directAdapter.startWarmGuestBackground()
+    expect(directBoot).not.toBeNull()
+    await directBoot
+    expect(directSpawns).toHaveLength(1)
+    expect(directAdapter.warmGuestAlive).toBe(true)
+
+    // 3. After close(), startWarmGuestBackground() is a no-op.
+    await directAdapter.close()
+    expect(directAdapter.startWarmGuestBackground()).toBeNull()
+    expect(directSpawns).toHaveLength(1)
+  })
 })

@@ -33,8 +33,10 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('--tokenizer-bin "$metal_bin"')
     expect(script).not.toContain('--helper-url')
     expect(script).toContain('--port 0')
-    expect(script).toContain("grep -q '^metal-ready '")
-    expect(script).toContain('"$metal_endpoint/health"')
+    expect(script).toContain("log_line == 'metal-ready '*")
+    expect(script).not.toContain('"$metal_endpoint/health"')
+    expect(script).toContain('metal_prefix_sig_file=$prefix_sig_file')
+    expect(script).toContain('STATE_metal_prefix_sig_file')
     expect(script).toContain('kill -- -"$STATE_metal_pid"')
     expect(script).toContain('STATE_metal_docker_config')
     expect(script).toContain('STATE_metal_weights')
@@ -42,6 +44,23 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('prepare "$metal_dir" "$cached"')
     expect(script).toContain('fetch "$metal_dir"')
     expect(script).toContain('AIAH_NODE="$AIAH_NODE"')
+  })
+
+  it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {
+    const gemmaBoot = await readFile(
+      new URL('../../../../.github/workflows/gemma-boot.yml', import.meta.url),
+      'utf8',
+    )
+    expect(gemmaBoot).toContain('readlink -f "/proc/$p/exe"')
+    expect(gemmaBoot).toContain('Runner.Worker')
+    expect(gemmaBoot).toContain('dd if="$node24" of=/dev/null bs=4M')
+    expect(gemmaBoot).toContain('iflag=fullblock </dev/null >/dev/null 2>&1 &')
+    expect(gemmaBoot).toContain(
+      'https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA',
+    )
+    expect(gemmaBoot).toContain(
+      'https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA',
+    )
   })
 
   it('defaults repair proposals to metal while keeping Pullfrog selectable', async () => {

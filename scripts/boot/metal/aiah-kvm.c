@@ -66,6 +66,10 @@ typedef struct {
 
 static VcpuCtx g_vcpus[MAX_VCPUS];
 static int g_num_vcpus = 1;
+#ifdef __linux__
+static int g_cpu_ids[MAX_VCPUS];
+static size_t g_avail_cpus = 0;
+#endif
 static atomic_int g_stop_flag = 0;
 static atomic_int g_exit_code = 1;
 
@@ -775,7 +779,22 @@ static int handle_sync_file(int is_out, char *args) {
     pthread_t workers[SYNC_FILE_THREADS];
     int spawned = 0;
     for (int t = 1; t < n_threads; t++) {
-      if (pthread_create(&workers[spawned], NULL, sync_file_worker, &wctx) == 0) {
+      pthread_attr_t attr;
+      int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+      if (attr_ready && g_avail_cpus > 0u) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(g_cpu_ids[(size_t)t % g_avail_cpus], &cpuset);
+        (void)pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
+      }
+#endif
+      int rc = pthread_create(&workers[spawned], attr_ready ? &attr : NULL,
+                              sync_file_worker, &wctx);
+      if (attr_ready) {
+        (void)pthread_attr_destroy(&attr);
+      }
+      if (rc == 0) {
         spawned++;
       }
     }
@@ -1514,19 +1533,20 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  int cpu_ids[MAX_VCPUS];
-  int avail_cpus = 0;
+#ifdef __linux__
+  g_avail_cpus = 0;
   {
     cpu_set_t base_set;
     CPU_ZERO(&base_set);
     if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
-      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
+      for (int c = 0; c < CPU_SETSIZE && g_avail_cpus < (size_t)MAX_VCPUS; c++) {
         if (CPU_ISSET(c, &base_set)) {
-          cpu_ids[avail_cpus++] = c;
+          g_cpu_ids[g_avail_cpus++] = c;
         }
       }
     }
   }
+#endif
 
   int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
   if (vm_fd < 0) {
@@ -1535,7 +1555,7 @@ int main(int argc, char **argv) {
   }
 
 #if defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
-  if (vcpus > 1 && avail_cpus >= vcpus) {
+  if (vcpus > 1 && g_avail_cpus >= (size_t)vcpus) {
     int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
     if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
       struct kvm_enable_cap cap;
@@ -1908,15 +1928,31 @@ int main(int argc, char **argv) {
   }
 
   g_vcpus[0].thread = pthread_self();
-  if (avail_cpus >= vcpus) {
+#ifdef __linux__
+  if (g_avail_cpus >= (size_t)vcpus) {
     cpu_set_t set0;
     CPU_ZERO(&set0);
-    CPU_SET(cpu_ids[0], &set0);
+    CPU_SET(g_cpu_ids[0], &set0);
     (void)pthread_setaffinity_np(g_vcpus[0].thread, sizeof(set0), &set0);
   }
+#endif
   int started_aps = 0;
   for (int i = 1; i < vcpus; i++) {
-    int rc = pthread_create(&g_vcpus[i].thread, NULL, vcpu_loop, &g_vcpus[i]);
+    pthread_attr_t attr;
+    int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+    if (attr_ready && g_avail_cpus >= (size_t)vcpus) {
+      cpu_set_t seti;
+      CPU_ZERO(&seti);
+      CPU_SET(g_cpu_ids[i], &seti);
+      (void)pthread_attr_setaffinity_np(&attr, sizeof(seti), &seti);
+    }
+#endif
+    int rc = pthread_create(&g_vcpus[i].thread, attr_ready ? &attr : NULL,
+                            vcpu_loop, &g_vcpus[i]);
+    if (attr_ready) {
+      (void)pthread_attr_destroy(&attr);
+    }
     if (rc != 0) {
       errno = rc;
       perror("pthread_create");
@@ -1930,12 +1966,14 @@ int main(int argc, char **argv) {
       }
       return 1;
     }
-    if (avail_cpus >= vcpus) {
+#ifdef __linux__
+    if (!attr_ready && g_avail_cpus >= (size_t)vcpus) {
       cpu_set_t seti;
       CPU_ZERO(&seti);
-      CPU_SET(cpu_ids[i], &seti);
+      CPU_SET(g_cpu_ids[i], &seti);
       (void)pthread_setaffinity_np(g_vcpus[i].thread, sizeof(seti), &seti);
     }
+#endif
     started_aps++;
   }
 
