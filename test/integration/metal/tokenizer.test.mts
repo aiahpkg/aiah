@@ -882,7 +882,7 @@ function defineSuite(
         const fillerIds: number[] = []
         for (let id = 33; id < 400 && fillerIds.length < 150; id += 1) {
           const piece = (await request({ op: 'detokenize', tokens: [id] }))[
-            'text'
+            'content'
           ] as string
           if (piece.length > 0 && !piece.startsWith('<')) {
             fillerIds.push(id)
