@@ -623,7 +623,9 @@ function defineSuite(
 
           await request({
             op: 'apply-template',
-            messages: [{ role: 'user', content: 'Reuse prewritten shortlist.' }],
+            messages: [
+              { role: 'user', content: 'Reuse prewritten shortlist.' },
+            ],
           })
           assert.deepEqual(
             await request({
@@ -873,13 +875,24 @@ function defineSuite(
         const eogIds = readyInfo['eog_ids'] as number[]
         const endTok = eogIds[0]!
 
-        // Pack > 140 distinct low-ID tokens before closeToolId so a naive sort+truncate
-        // would drop high-ID special tokens like </tool_call> and <|im_end|>.
-        const fillerHints: number[][] = []
-        for (let base = 10; base < 160; base += 5) {
-          fillerHints.push([base, base + 1, base + 2, base + 3, base + 4])
+        // Pack > 140 distinct low-ID non-'<' tokens before closeToolId so a naive
+        // sort+truncate would drop high-ID special tokens like </tool_call> and
+        // <|im_end|>, without injecting single-byte '<' (which is also a valid
+        // grammar prefix of "</tool_call>").
+        const fillerIds: number[] = []
+        for (let id = 33; id < 400 && fillerIds.length < 150; id += 1) {
+          const piece = (await request({ op: 'detokenize', tokens: [id] }))[
+            'text'
+          ] as string
+          if (piece.length > 0 && !piece.startsWith('<')) {
+            fillerIds.push(id)
+          }
         }
-        fillerHints.push([165, 166, closeToolId, endTok])
+        const fillerHints: number[][] = []
+        for (let i = 0; i + 4 < fillerIds.length; i += 5) {
+          fillerHints.push(fillerIds.slice(i, i + 5))
+        }
+        fillerHints.push([fillerIds[0]!, fillerIds[1]!, closeToolId, endTok])
 
         const directory = mkdtempSync(
           path.join(tmpdir(), 'aiah-metal-structural-vocab-test-'),

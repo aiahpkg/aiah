@@ -1571,10 +1571,15 @@ common_json handle(const common_json &request, const llama_model *model,
         std::sort(uniq.begin(), uniq.end());
         uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
         std::stable_partition(uniq.begin(), uniq.end(), [&](llama_token tok) {
+          const char *txt = llama_vocab_get_text(vocab, tok);
+          const size_t tlen = txt != nullptr ? std::strlen(txt) : 0u;
+          const bool is_tag_tok =
+              tlen >= 3u && txt[0] == '<' && txt[tlen - 1u] == '>';
           return llama_vocab_is_control(vocab, tok) ||
                  llama_vocab_is_eog(vocab, tok) ||
                  (llama_vocab_get_attr(vocab, tok) &
                   LLAMA_TOKEN_ATTR_USER_DEFINED) != 0 ||
+                 is_tag_tok ||
                  tok == end_think_tok ||
                  tok == sampler_state.end_think_token;
         });
