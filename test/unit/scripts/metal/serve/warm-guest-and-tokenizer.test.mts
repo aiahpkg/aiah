@@ -1205,7 +1205,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(adapter.prefixCache.cache?.tokens).toEqual(toksB.slice(0, 288))
   })
 
-  it('batches sync-out-batch with async persist, joins on close(), and hydrates sync-file-in on preboot', async () => {
+  it('streams sync-file-out with async persist, joins on close(), and hydrates sync-file-in on preboot', async () => {
     const fixture = createGuestFixture('batch-sync')
     const writesOut: string[] = []
 
@@ -1220,7 +1220,15 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
               return
             }
             writesOut.push(data)
-            if (data.startsWith('sync-out-batch\n')) {
+            if (data.startsWith('sync-file-out ')) {
+              const lines = data.trimEnd().split('\n')
+              const outPath = lines[0]!.slice('sync-file-out '.length)
+              let totalBytes = 0
+              for (let i = 1; i < lines.length - 1; i++) {
+                const parts = lines[i]!.split(' ')
+                totalBytes += Number.parseInt(parts[1]!, 10)
+              }
+              writeFileSync(outPath, Buffer.alloc(totalBytes, 0x33))
               proc.pushStdout('synced\n')
             }
           },
@@ -1241,7 +1249,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       }),
     )
 
-    // Boot warm guest so sync-out-batch runs against live warm proc.
+    // Boot warm guest so sync-file-out runs against live warm proc.
     const preboot1 = adapter1.startWarmGuestBackground()
     expect(preboot1).not.toBeNull()
     await preboot1
@@ -1253,9 +1261,10 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     adapter1.prefixCache.machine.markSaved()
     await adapter1.prefixCache.commitPrefixCache()
 
-    // Single batched sync-out-batch command instead of per-slice round trips.
+    // Single direct sync-file-out command into a temp file (skipping high-ram double copy).
     expect(writesOut).toHaveLength(1)
-    expect(writesOut[0]!.startsWith('sync-out-batch\n')).toBe(true)
+    expect(writesOut[0]!.startsWith('sync-file-out ')).toBe(true)
+    expect(writesOut[0]!.includes('.prefix-cache.bin.')).toBe(true)
     expect(writesOut[0]!.endsWith('\nend\n')).toBe(true)
 
     // close() must join the background flush promise before returning.
@@ -1973,5 +1982,459 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(metaAfter['checkpoint']).toBe(288)
     expect(metaAfter['tokens']).toEqual(run1Tokens.slice(0, 288))
     expect(statSync(binPath, { bigint: true }).mtimeNs).toBe(binMtimeBefore)
+  })
+
+  it('decouples warm guest boot from AIAH_METAL_PREFIX_READY_FILE and waits right before hydration', async () => {
+    const fixture = createGuestFixture('prefix-ready')
+    const prefixReadyFile = join(fixture.cacheDir, '.prefix-ready')
+
+    // First persist a valid prefix-cache.bin + prefix-cache.json to fixture.cacheDir.
+    const seedAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+      }),
+    )
+    const cachedTokens = makeRange(160, 100)
+    seedAdapter.prefixCache.plan(cachedTokens)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    await seedAdapter.close()
+
+    const events: string[] = []
+    const syncWrites: string[] = []
+    let releaseTimer: ReturnType<typeof setTimeout> | null = null
+
+    const spawnWarm: SpawnLike = () => {
+      events.push(`warm-spawned:ready=${existsSync(prefixReadyFile)}`)
+      releaseTimer = setTimeout(() => {
+        events.push('prefix-ready-written')
+        writeFileSync(prefixReadyFile, 'ok\n', 'utf8')
+      }, 45)
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+              return
+            }
+            syncWrites.push(data)
+            if (data.startsWith('sync-file-in ')) {
+              events.push(`sync-file-in:ready=${existsSync(prefixReadyFile)}`)
+              proc.pushStdout('synced\n')
+            }
+          },
+        }),
+      )
+    }
+
+    try {
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          tokenizer: makeNoopTokenizer(),
+          context: DEFAULT_CONTEXT,
+          prefixCacheDir: fixture.cacheDir,
+          startWarmGuest: true,
+          stageWaitTimeoutMs: 5000,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: spawnWarm,
+          env: { AIAH_METAL_PREFIX_READY_FILE: prefixReadyFile },
+        }),
+      )
+
+      // Warm guest started BEFORE prefixReadyFile appeared!
+      expect(events[0]).toBe('warm-spawned:ready=false')
+
+      const bootPromise = adapter.startWarmGuestBackground()
+      if (bootPromise !== null) {
+        await bootPromise
+      }
+
+      expect(events).toEqual([
+        'warm-spawned:ready=false',
+        'prefix-ready-written',
+        'sync-file-in:ready=true',
+      ])
+      expect(syncWrites).toHaveLength(1)
+      expect(
+        syncWrites[0]!.startsWith(
+          `sync-file-in 144 ${join(fixture.cacheDir, 'prefix-cache.bin')}\n`,
+        ),
+      ).toBe(true)
+      expect(adapter.prefixCache.persistentCheckpoint).toBe(144)
+      expect(adapter.prefixCache.deferredPrefixBin).toBeNull()
+      await adapter.close()
+    } finally {
+      if (releaseTimer !== null) {
+        clearTimeout(releaseTimer)
+      }
+    }
+
+    // Timeout path rejects cleanly when prefixReadyFile never appears.
+    const missingReady = join(fixture.cacheDir, '.never-ready')
+    const stderrLogs: string[] = []
+    const timeoutAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        prefixReadyFile: missingReady,
+        stageWaitTimeoutMs: 50,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        stderrWrite: s => {
+          stderrLogs.push(s)
+        },
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              initialStdout: 'guest-ready\n',
+              onWrite: (data, proc) => {
+                if (data === 'quit\n') {
+                  proc.finish(0)
+                }
+              },
+            }),
+          ),
+      }),
+    )
+    const failedBoot = timeoutAdapter.startWarmGuestBackground()
+    expect(failedBoot).not.toBeNull()
+    await failedBoot
+    expect(stderrLogs.join('')).toContain('Timed out waiting for prefix ready')
+    await timeoutAdapter.close()
+  })
+
+  it('uses combined apply-template return_tokens + preserve_state to skip prompt-tokens and restore, with legacy fallback', async () => {
+    const fixture = createGuestFixture('combined-template', 4096)
+    const calls: Array<{
+      op: string
+      returnTokens?: unknown
+      preserveState?: unknown
+    }> = []
+
+    const combinedTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        calls.push({
+          op,
+          returnTokens: payload['return_tokens'],
+          preserveState: payload['preserve_state'],
+        })
+        if (op === 'apply-template') {
+          const msgs = payload['messages'] as Array<Record<string, unknown>>
+          const isProbe =
+            msgs.length > 0 &&
+            msgs[msgs.length - 1]!['role'] === 'user' &&
+            msgs[msgs.length - 1]!['content'] === ''
+          const tokens = isProbe
+            ? [...makeRange(160), 9999]
+            : [...makeRange(160), ...makeRange(40, 5000)]
+          const res: Record<string, unknown> = {
+            prompt: isProbe ? 'probe-no-think' : '<think>\n',
+          }
+          if (payload['return_tokens'] === true) {
+            res['tokens'] = tokens
+          }
+          if (payload['preserve_state'] === true) {
+            res['state_preserved'] = true
+          }
+          return res
+        }
+        if (op === 'detokenize') {
+          return { content: '</think>\n\nok' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        tokenizer: combinedTok,
+        context: DEFAULT_CONTEXT,
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout('cache saved: 160\ntoken 7\ntoken 248046\n')
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+
+    const result = await adapter.completion({
+      messages: [
+        { role: 'system', content: 'static system' },
+        { role: 'user', content: 'hello' },
+      ],
+      max_tokens: 4,
+    })
+    expect(result.text).toBe('ok')
+    // Preserved lastPromptOpensThink from full prompt despite probe returning 'probe-no-think'.
+    expect(adapter.lastPromptOpensThink).toBe(true)
+    // Only 2 apply-template IPCs (full + stateless probe), ZERO prompt-tokens, ZERO 3rd restore apply-template!
+    const templateCalls = calls.filter(
+      c => c.op === 'apply-template' || c.op === 'prompt-tokens',
+    )
+    expect(templateCalls).toEqual([
+      { op: 'apply-template', returnTokens: true, preserveState: undefined },
+      { op: 'apply-template', returnTokens: true, preserveState: true },
+    ])
+    await adapter.close()
+
+    // Legacy tokenizer omitting `tokens` and `state_preserved` falls back cleanly to prompt-tokens + restore.
+    const legacyOps: string[] = []
+    let lastWasProbe = false
+    const legacyTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        legacyOps.push(op)
+        if (op === 'apply-template') {
+          const msgs = payload['messages'] as Array<Record<string, unknown>>
+          lastWasProbe =
+            msgs.length > 0 &&
+            msgs[msgs.length - 1]!['role'] === 'user' &&
+            msgs[msgs.length - 1]!['content'] === ''
+          return { prompt: lastWasProbe ? 'probe' : '<think>\n' }
+        }
+        if (op === 'prompt-tokens') {
+          return {
+            tokens: lastWasProbe
+              ? [...makeRange(160), 9999]
+              : [...makeRange(160), ...makeRange(40, 5000)],
+          }
+        }
+        if (op === 'detokenize') {
+          return { content: '</think>\n\nok' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    const fixture2 = createGuestFixture('legacy-template', 4096)
+    const legacyAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture2.guestDir,
+        model: fixture2.modelPath,
+        prefixCacheDir: fixture2.cacheDir,
+        tokenizer: legacyTok,
+        context: DEFAULT_CONTEXT,
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout('cache saved: 160\ntoken 7\ntoken 248046\n')
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+
+    const legacyResult = await legacyAdapter.completion({
+      messages: [
+        { role: 'system', content: 'static system' },
+        { role: 'user', content: 'hello' },
+      ],
+      max_tokens: 4,
+    })
+    expect(legacyResult.text).toBe('ok')
+    expect(
+      legacyOps.filter(op => op === 'apply-template' || op === 'prompt-tokens'),
+    ).toEqual([
+      'apply-template',
+      'prompt-tokens',
+      'apply-template',
+      'prompt-tokens',
+      'apply-template',
+    ])
+    await legacyAdapter.close()
+  })
+
+  it('batch-drains consecutive buffered token lines in completion streaming without per-token detokenize/parse-chat', async () => {
+    const pieceMap: Record<number, string> = {
+      10: 'hel',
+      11: 'lo ',
+      12: 'wor',
+      13: 'ld',
+      14: '!',
+      15: 'STOP',
+      16: 'ignored',
+    }
+    const decodeCalls: number[][] = []
+    const parseChatCalls: number[][] = []
+
+    const batchTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        if (op === 'apply-template') {
+          return { prompt: 'user:', tokens: [1, 2, 3], state_preserved: true }
+        }
+        if (op === 'detokenize') {
+          const toks = payload['tokens'] as number[]
+          decodeCalls.push([...toks])
+          return { content: toks.map(id => pieceMap[id] ?? '').join('') }
+        }
+        if (op === 'parse-chat') {
+          const toks = (payload['tokens'] as number[] | undefined) ?? []
+          parseChatCalls.push([...toks])
+          const raw = toks.map(id => pieceMap[id] ?? '').join('')
+          return {
+            message: {
+              role: 'assistant',
+              content: raw,
+              tool_calls: [],
+            },
+          }
+        }
+        if (op === 'init-sampler') {
+          return { ready: true }
+        }
+        if (op === 'tokenize') {
+          return { tokens: [10, 11, 12] }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [10, 11, 12, 13, 14, 248_046],
+      close: async () => {},
+    }
+
+    // 1. Streaming text burst of 5 tokens in one stdout chunk -> 1 streaming detokenize (not 5!).
+    const streamedDeltas: string[] = []
+    const adapterText = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: batchTok,
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout(
+                  'token 10\ntoken 11\ntoken 12\ntoken 13\ntoken 14\ntoken 248046\n',
+                )
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+
+    const textRes = await adapterText.completion(
+      { messages: [{ role: 'user', content: 'hi' }], max_tokens: 10 },
+      {
+        onText: delta => {
+          streamedDeltas.push(delta)
+        },
+      },
+    )
+    expect(textRes.text).toBe('hello world!')
+    expect(streamedDeltas.join('')).toBe('hello world!')
+    // 1 streaming batch decode + 1 final assemble decode = 2 total (would be 6+ without batch drain!).
+    expect(decodeCalls).toHaveLength(2)
+    expect(decodeCalls[0]).toEqual([10, 11, 12, 13, 14])
+
+    // 2. Stop sequence inside a multi-token burst truncates cleanly and never emits post-stop text.
+    decodeCalls.length = 0
+    const stopDeltas: string[] = []
+    const adapterStop = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: batchTok,
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout('token 10\ntoken 11\ntoken 15\ntoken 16\n')
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+    const stopRes = await adapterStop.completion(
+      {
+        messages: [{ role: 'user', content: 'hi' }],
+        stop: ['STOP'],
+        max_tokens: 10,
+      },
+      {
+        onText: delta => {
+          stopDeltas.push(delta)
+        },
+      },
+    )
+    expect(stopRes.text).toBe('hello ')
+    expect(stopRes.finishReason).toBe('stop')
+    expect(stopDeltas.join('')).toBe('hello ')
+    expect(decodeCalls).toHaveLength(2)
+
+    // 3. Tool streaming burst invokes parse-chat once for the 5-token batch (plus 1 final parse-chat).
+    parseChatCalls.length = 0
+    const adapterTool = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        tokenizer: batchTok,
+        stdoutWrite: () => {},
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              onStdinEnd: proc => {
+                proc.pushStdout(
+                  'sample-spec\ntoken 10\ntoken 11\ntoken 12\ntoken 13\ntoken 14\ntoken 248046\n',
+                )
+                proc.finish(0)
+              },
+            }),
+          ),
+      }),
+    )
+    const toolRes = await adapterTool.completion(
+      {
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'ping',
+              parameters: { type: 'object', properties: {} },
+            },
+          },
+        ],
+        tool_choice: 'auto',
+        max_tokens: 10,
+      },
+      { onTool: () => {} },
+    )
+    expect(toolRes.text).toBe('hello world!')
+    // 1 partial batch parse-chat + 1 final parse-chat = 2 (would be 6+ without batch drain!).
+    expect(parseChatCalls).toHaveLength(2)
+    expect(parseChatCalls[0]).toEqual([10, 11, 12, 13, 14])
   })
 })

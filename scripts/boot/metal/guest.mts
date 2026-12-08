@@ -1,6 +1,13 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { accessSync, constants, lstatSync } from 'node:fs'
+import {
+  accessSync,
+  closeSync,
+  constants,
+  lstatSync,
+  openSync,
+  writeSync,
+} from 'node:fs'
 import {
   chmod,
   copyFile,
@@ -8,7 +15,9 @@ import {
   mkdtemp,
   open,
   readFile,
+  rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
@@ -33,6 +42,7 @@ import {
   tokenBase,
   verifyWeightPinCoupling,
   vocab,
+  waitForReadyFile,
 } from './stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('.', import.meta.url))
@@ -102,6 +112,31 @@ function parsePaxPath(data: Buffer): string | undefined {
   return undefined
 }
 
+function isAllZeroBytes(buf: Buffer): boolean {
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] !== 0) {
+      return false
+    }
+  }
+  return true
+}
+
+function resolveTarEntryName(
+  hdr: Buffer,
+  nextPaxPath: string | undefined,
+  nextLongPath: string | undefined,
+): string {
+  if (nextPaxPath !== undefined) {
+    return nextPaxPath
+  }
+  if (nextLongPath !== undefined) {
+    return nextLongPath
+  }
+  const rawName = readTarString(hdr, 0, 100)
+  const rawPrefix = readTarString(hdr, 345, 155)
+  return rawPrefix ? `${rawPrefix}/${rawName}` : rawName
+}
+
 function extractTarTargets(
   rawLayer: Buffer,
   wantedPaths: ReadonlySet<string>,
@@ -116,14 +151,7 @@ function extractTarTargets(
   let nextLongPath: string | undefined
   while (offset + 512 <= tarBuf.length) {
     const hdr = tarBuf.subarray(offset, offset + 512)
-    let allZero = true
-    for (let i = 0; i < 512; i++) {
-      if (hdr[i] !== 0) {
-        allZero = false
-        break
-      }
-    }
-    if (allZero) {
+    if (isAllZeroBytes(hdr)) {
       break
     }
     const size = parseTarSize(hdr, 124, 12)
@@ -136,33 +164,20 @@ function extractTarTargets(
     const nextOffset = dataStart + Math.ceil(size / 512) * 512
     if (typeFlag === 'x') {
       nextPaxPath = parsePaxPath(tarBuf.subarray(dataStart, dataEnd))
-      offset = nextOffset
-      continue
-    }
-    if (typeFlag === 'L') {
+    } else if (typeFlag === 'L') {
       nextLongPath = tarBuf
         .subarray(dataStart, dataEnd)
         .toString('utf8')
         .replace(/\0+$/, '')
-      offset = nextOffset
-      continue
-    }
-    if (typeFlag === 'g') {
-      offset = nextOffset
-      continue
-    }
-    const rawName = readTarString(hdr, 0, 100)
-    const rawPrefix = readTarString(hdr, 345, 155)
-    const entryName =
-      nextPaxPath ??
-      nextLongPath ??
-      (rawPrefix ? `${rawPrefix}/${rawName}` : rawName)
-    nextPaxPath = undefined
-    nextLongPath = undefined
-    if (typeFlag === '0' || typeFlag === '\0') {
-      const normalized = normalizeTarPath(entryName)
-      if (wantedPaths.has(normalized)) {
-        found.set(normalized, tarBuf.subarray(dataStart, dataEnd))
+    } else if (typeFlag !== 'g') {
+      const entryName = resolveTarEntryName(hdr, nextPaxPath, nextLongPath)
+      nextPaxPath = undefined
+      nextLongPath = undefined
+      if (typeFlag === '0' || typeFlag === '\0') {
+        const normalized = normalizeTarPath(entryName)
+        if (wantedPaths.has(normalized)) {
+          found.set(normalized, tarBuf.subarray(dataStart, dataEnd))
+        }
       }
     }
     offset = nextOffset
@@ -297,11 +312,253 @@ const DIRECT_OCI_LAYER_HINTS: Record<string, number> = {
   'mtp.bin': 2,
 }
 
-async function pullGuestDirectOci(
-  image: string,
+const STREAM_STAGE_BYTES = 512 * 1024
+const OCI_TAR_MEDIA_TYPE = 'application/vnd.oci.image.layer.v1.tar'
+
+function writeAllFdSync(fd: number, buf: Buffer): void {
+  let written = 0
+  while (written < buf.length) {
+    const n = writeSync(fd, buf, written, buf.length - written)
+    if (n <= 0) {
+      throw new Error('Short write while streaming GHCR layer artifact')
+    }
+    written += n
+  }
+}
+
+function verifySingleFileUstarHeader(
+  hdr: Buffer,
+  expectedTarPath: string,
+): number {
+  if (hdr[0] === 0x1f && hdr[1] === 0x8b) {
+    throw new Error('Unexpected gzip stream in uncompressed tar layer')
+  }
+  const storedText = readTarString(hdr, 148, 8).trim()
+  const storedSum = Number.parseInt(storedText, 8)
+  let sum = 0
+  for (let i = 0; i < 512; i++) {
+    sum += i >= 148 && i < 156 ? 0x20 : hdr[i]!
+  }
+  if (!Number.isFinite(storedSum) || sum !== storedSum) {
+    throw new Error('Invalid ustar header checksum in GHCR tar layer')
+  }
+  const typeFlag = String.fromCharCode(hdr[156]!)
+  if (typeFlag !== '0' && typeFlag !== '\0') {
+    throw new Error(`Unexpected tar entry typeFlag ${JSON.stringify(typeFlag)}`)
+  }
+  const entryName = resolveTarEntryName(hdr, undefined, undefined)
+  if (normalizeTarPath(entryName) !== expectedTarPath) {
+    throw new Error(
+      `Unexpected tar entry ${entryName} (expected ${expectedTarPath})`,
+    )
+  }
+  const fileSize = parseTarSize(hdr, 124, 12)
+  if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
+    throw new Error(`Invalid tar entry size: ${fileSize}`)
+  }
+  return fileSize
+}
+
+interface TarPayloadWriter {
+  fd: number
+  stageBuf: Buffer
+  stageLen: number
+  fileHash: ReturnType<typeof createHash>
+}
+
+function flushTarPayloadWriter(writer: TarPayloadWriter): void {
+  if (writer.stageLen === 0) {
+    return
+  }
+  const view = writer.stageBuf.subarray(0, writer.stageLen)
+  writer.stageLen = 0
+  writeAllFdSync(writer.fd, view)
+  writer.fileHash.update(view)
+}
+
+function writeTarPayloadSlice(
+  writer: TarPayloadWriter,
+  chunk: Buffer,
+  startOff: number,
+  length: number,
+): void {
+  let off = startOff
+  let rem = length
+  const cap = writer.stageBuf.length
+  while (rem > 0) {
+    if (writer.stageLen === 0 && rem >= cap) {
+      const direct = chunk.subarray(off, off + cap)
+      writeAllFdSync(writer.fd, direct)
+      writer.fileHash.update(direct)
+      off += cap
+      rem -= cap
+    } else {
+      const copyLen = Math.min(rem, cap - writer.stageLen)
+      chunk.copy(writer.stageBuf, writer.stageLen, off, off + copyLen)
+      writer.stageLen += copyLen
+      off += copyLen
+      rem -= copyLen
+      if (writer.stageLen === cap) {
+        flushTarPayloadWriter(writer)
+      }
+    }
+  }
+}
+
+function verifyStreamedTarOutcome(
+  layer: OciDescriptor,
+  artifact: GuestArtifact,
+  fileSize: number,
+  payloadWritten: number,
+  totalReceived: number,
+  trailingNonZero: boolean,
+  fileHash: ReturnType<typeof createHash>,
+): void {
+  if (fileSize < 0 || payloadWritten !== fileSize) {
+    throw new Error(`Truncated GHCR tar layer (${layer.digest})`)
+  }
+  const expectedTarBytes = 512 + Math.ceil(fileSize / 512) * 512 + 1024
+  if (
+    trailingNonZero ||
+    totalReceived !== expectedTarBytes ||
+    (layer.size !== undefined && totalReceived !== layer.size)
+  ) {
+    throw new Error(`Invalid GHCR tar layer framing (${layer.digest})`)
+  }
+  if (fileHash.digest('hex') !== artifact.expected) {
+    throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
+  }
+}
+
+interface StreamedTarState {
+  expectedTarPath: string
+  partPath: string
+  headerBuf: Buffer
+  headerLen: number
+  fileSize: number
+  payloadWritten: number
+  totalReceived: number
+  trailingNonZero: boolean
+  fileHash: ReturnType<typeof createHash>
+  writer: TarPayloadWriter | undefined
+}
+
+function processStreamedTarChunk(state: StreamedTarState, chunk: Buffer): void {
+  state.totalReceived += chunk.length
+  let off = 0
+  if (state.fileSize < 0) {
+    const need = Math.min(512 - state.headerLen, chunk.length)
+    chunk.copy(state.headerBuf, state.headerLen, 0, need)
+    state.headerLen += need
+    off = need
+    if (state.headerLen === 512) {
+      state.fileSize = verifySingleFileUstarHeader(
+        state.headerBuf,
+        state.expectedTarPath,
+      )
+      state.writer = {
+        fd: openSync(state.partPath, 'w', 0o644),
+        stageBuf: Buffer.allocUnsafe(STREAM_STAGE_BYTES),
+        stageLen: 0,
+        fileHash: state.fileHash,
+      }
+    }
+  }
+  if (
+    state.writer &&
+    state.payloadWritten < state.fileSize &&
+    off < chunk.length
+  ) {
+    const take = Math.min(
+      state.fileSize - state.payloadWritten,
+      chunk.length - off,
+    )
+    writeTarPayloadSlice(state.writer, chunk, off, take)
+    off += take
+    state.payloadWritten += take
+  }
+  if (
+    state.fileSize >= 0 &&
+    state.payloadWritten === state.fileSize &&
+    off < chunk.length &&
+    !isAllZeroBytes(chunk.subarray(off))
+  ) {
+    state.trailingNonZero = true
+  }
+}
+
+async function streamUncompressedSingleFileLayer(
+  repo: string,
+  layer: OciDescriptor,
+  bearer: string,
+  artifact: GuestArtifact,
   output: string,
-  missing: readonly GuestArtifact[],
-) {
+): Promise<void> {
+  const res = await fetch(`https://ghcr.io/v2/${repo}/blobs/${layer.digest}`, {
+    headers: { Authorization: `Bearer ${bearer}` },
+    signal: AbortSignal.timeout(120_000),
+  })
+  if (!res.ok || !res.body) {
+    throw new Error(
+      `GHCR blob fetch failed (${layer.digest}): HTTP ${res.status}`,
+    )
+  }
+  const partPath = join(output, `.${artifact.name}.part`)
+  const finalPath = join(output, artifact.name)
+  const state: StreamedTarState = {
+    expectedTarPath: normalizeTarPath(artifact.imagePath),
+    partPath,
+    headerBuf: Buffer.alloc(512),
+    headerLen: 0,
+    fileSize: -1,
+    payloadWritten: 0,
+    totalReceived: 0,
+    trailingNonZero: false,
+    fileHash: createHash('sha256'),
+    writer: undefined,
+  }
+  let committed = false
+
+  try {
+    for await (const rawChunk of res.body) {
+      const chunk = Buffer.isBuffer(rawChunk)
+        ? rawChunk
+        : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+      processStreamedTarChunk(state, chunk)
+    }
+    if (state.writer) {
+      flushTarPayloadWriter(state.writer)
+    }
+    verifyStreamedTarOutcome(
+      layer,
+      artifact,
+      state.fileSize,
+      state.payloadWritten,
+      state.totalReceived,
+      state.trailingNonZero,
+      state.fileHash,
+    )
+    closeSync(state.writer!.fd)
+    state.writer = undefined
+    await rename(partPath, finalPath)
+    committed = true
+  } finally {
+    if (state.writer !== undefined) {
+      closeSync(state.writer.fd)
+    }
+    if (!committed) {
+      await rm(partPath, { force: true })
+    }
+  }
+}
+
+interface GhcrPullSession {
+  repo: string
+  bearer: string
+  layers: readonly OciDescriptor[]
+}
+
+async function openGhcrPullSession(image: string): Promise<GhcrPullSession> {
   const match = /^ghcr\.io\/([\w./-]+)@(sha256:[a-f0-9]{64})$/.exec(image)
   if (!match) {
     throw new Error(`Unsupported GHCR image reference: ${image}`)
@@ -313,55 +570,126 @@ async function pullGuestDirectOci(
   if (!layers.length) {
     throw new Error('GHCR manifest contains no layers')
   }
+  return { repo: repo!, bearer, layers }
+}
+
+function selectPrimaryLayerIndices(
+  remainingKeys: Iterable<string>,
+  layerCount: number,
+): number[] {
+  const allIndices = Array.from({ length: layerCount }, (_, idx) => idx)
+  const hintedIndices = new Set<number>()
+  let hasAny = false
+  for (const pathKey of remainingKeys) {
+    hasAny = true
+    const hinted = DIRECT_OCI_LAYER_HINTS[pathKey]
+    if (hinted === undefined || hinted >= layerCount) {
+      return allIndices
+    }
+    hintedIndices.add(hinted)
+  }
+  return hasAny ? [...hintedIndices].toSorted((a, b) => a - b) : allIndices
+}
+
+function findSingleStreamableArtifact(
+  idx: number,
+  layer: OciDescriptor,
+  remaining: ReadonlyMap<string, GuestArtifact>,
+): GuestArtifact | undefined {
+  if (layer.mediaType !== OCI_TAR_MEDIA_TYPE) {
+    return undefined
+  }
+  let matched: GuestArtifact | undefined
+  for (const [pathKey, artifact] of remaining) {
+    if (DIRECT_OCI_LAYER_HINTS[pathKey] !== idx) {
+      continue
+    }
+    if (matched || artifact.verify !== 'sha256') {
+      return undefined
+    }
+    matched = artifact
+  }
+  return matched
+}
+
+async function pullArtifactsFromSession(
+  session: GhcrPullSession,
+  output: string,
+  missing: readonly GuestArtifact[],
+): Promise<void> {
+  if (missing.length === 0) {
+    return
+  }
+  const { repo, bearer, layers } = session
   const remaining = new Map<string, GuestArtifact>()
   for (const artifact of missing) {
     remaining.set(normalizeTarPath(artifact.imagePath), artifact)
   }
   const extracted = new Map<string, Buffer>()
+  const streamed = new Set<string>()
+
   const inspectLayers = async (indices: number[]) => {
+    const streamedPaths: string[] = []
     const blobs = await Promise.all(
       indices.map(async idx => {
         const layer = layers[idx]
         if (!layer?.digest) {
           throw new Error(`Missing digest on layer ${idx}`)
         }
-        return fetchGhcrBlob(repo!, layer.digest, bearer)
+        const directArtifact = findSingleStreamableArtifact(
+          idx,
+          layer,
+          remaining,
+        )
+        if (directArtifact) {
+          await streamUncompressedSingleFileLayer(
+            repo,
+            layer,
+            bearer,
+            directArtifact,
+            output,
+          )
+          streamedPaths.push(normalizeTarPath(directArtifact.imagePath))
+          streamed.add(directArtifact.name)
+          return undefined
+        }
+        return fetchGhcrBlob(repo, layer.digest, bearer)
       }),
     )
-    const wanted = new Set(remaining.keys())
-    for (const blob of blobs) {
-      const entries = extractTarTargets(blob, wanted)
-      for (const [pathKey, content] of entries) {
-        extracted.set(pathKey, content)
-      }
-    }
-    for (const pathKey of extracted.keys()) {
+    for (const pathKey of streamedPaths) {
       remaining.delete(pathKey)
+    }
+    const wanted = new Set(remaining.keys())
+    if (wanted.size > 0) {
+      for (const blob of blobs) {
+        if (!blob) {
+          continue
+        }
+        const entries = extractTarTargets(blob, wanted)
+        for (const [pathKey, content] of entries) {
+          extracted.set(pathKey, content)
+        }
+      }
+      for (const pathKey of extracted.keys()) {
+        remaining.delete(pathKey)
+      }
     }
   }
 
   // Pull ONLY the needed layer(s):
   //   Layer 0 (~90 KB, gzip): aiah-metal.elf, mtp.pin.sha256
   //   Layer 1 (~3 MB, gzip): usr/local/bin/aiah-metal-tokenizer
-  //   Layer 2 (~98.98 MB, uncompressed tar): mtp.bin
-  const allIndices = layers.map((_, idx) => idx)
-  const hintedIndices = new Set<number>()
-  let allHinted = remaining.size > 0
-  for (const pathKey of remaining.keys()) {
-    const hinted = DIRECT_OCI_LAYER_HINTS[pathKey]
-    if (hinted === undefined || hinted >= layers.length) {
-      allHinted = false
-      break
-    }
-    hintedIndices.add(hinted)
-  }
-  const primaryIndices = allHinted
-    ? [...hintedIndices].toSorted((a, b) => a - b)
-    : allIndices
+  //   Layer 2 (~98.98 MB, uncompressed tar): mtp.bin (streamed in single pass)
+  const primaryIndices = selectPrimaryLayerIndices(
+    remaining.keys(),
+    layers.length,
+  )
   await inspectLayers(primaryIndices)
   if (remaining.size > 0) {
     const primarySet = new Set(primaryIndices)
-    const fallbackIndices = allIndices.filter(idx => !primarySet.has(idx))
+    const fallbackIndices = layers
+      .map((_, idx) => idx)
+      .filter(idx => !primarySet.has(idx))
     if (fallbackIndices.length) {
       await inspectLayers(fallbackIndices)
     }
@@ -372,19 +700,22 @@ async function pullGuestDirectOci(
     )
   }
   await Promise.all(
-    missing.map(async artifact => {
-      const content = extracted.get(normalizeTarPath(artifact.imagePath))
-      if (!content) {
-        throw new Error(`Missing extracted artifact ${artifact.name}`)
-      }
-      verifyArtifactContent(artifact, content)
-      const outPath = join(output, artifact.name)
-      const fileMode = artifact.name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
-      await writeFile(outPath, content, { mode: fileMode })
-      if (fileMode === 0o755) {
-        await chmod(outPath, fileMode)
-      }
-    }),
+    missing
+      .filter(artifact => !streamed.has(artifact.name))
+      .map(async artifact => {
+        const content = extracted.get(normalizeTarPath(artifact.imagePath))
+        if (!content) {
+          throw new Error(`Missing extracted artifact ${artifact.name}`)
+        }
+        verifyArtifactContent(artifact, content)
+        const outPath = join(output, artifact.name)
+        const fileMode =
+          artifact.name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
+        await writeFile(outPath, content, { mode: fileMode })
+        if (fileMode === 0o755) {
+          await chmod(outPath, fileMode)
+        }
+      }),
   )
 }
 
@@ -442,14 +773,45 @@ async function pullGuestDocker(
   }
 }
 
-async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
-  const parsedPin =
-    preverifiedPin ??
-    verifyWeightPinCoupling(await readFile(join(source, 'guest.pin'), 'utf8'))
+async function resolveCachedArtifacts(
+  cacheable: readonly GuestArtifact[],
+  output: string,
+  guestCacheDir: string,
+  guestCacheReadyFile: string | undefined,
+  tokenizerOnlyCache: boolean,
+): Promise<{ missingCacheable: GuestArtifact[]; cachedNames: Set<string> }> {
+  if (guestCacheReadyFile) {
+    await waitForReadyFile(guestCacheReadyFile)
+  }
+  const cachedNames = new Set<string>()
+  const missingCacheable: GuestArtifact[] = []
+  await Promise.all(
+    cacheable.map(async artifact => {
+      try {
+        const cachedPath = join(guestCacheDir, artifact.name)
+        const content = await readFile(cachedPath)
+        verifyArtifactContent(artifact, content)
+        if (tokenizerOnlyCache && artifact.name === 'aiah-metal-tokenizer') {
+          await symlink(cachedPath, join(output, artifact.name))
+        } else {
+          await copyFile(cachedPath, join(output, artifact.name))
+        }
+        cachedNames.add(artifact.name)
+        return
+      } catch {
+        // Cache miss for this artifact.
+      }
+      missingCacheable.push(artifact)
+    }),
+  )
+  return { missingCacheable, cachedNames }
+}
+
+function buildGuestArtifacts(parsedPin: ParsedGuestPin): GuestArtifact[] {
   const pullMtpFromOci =
     Boolean(parsedPin.mtpSha256 && parsedPin.mtpPinSha256) &&
     process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
-  const artifacts: GuestArtifact[] = [
+  return [
     {
       imagePath: '/aiah-metal.elf',
       name: 'aiah-metal.elf',
@@ -479,69 +841,138 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
         ]
       : []),
   ]
+}
+
+async function pullWithDirectOciOrFallback(
+  image: string,
+  output: string,
+  uncacheable: readonly GuestArtifact[],
+  cachePromise: Promise<{
+    missingCacheable: GuestArtifact[]
+    cachedNames: Set<string>
+  }>,
+): Promise<{ missingCacheable: GuestArtifact[]; cachedNames: Set<string> }> {
+  let sessionPromise: Promise<GhcrPullSession> | undefined
+  const getSession = () => {
+    if (!sessionPromise) {
+      sessionPromise = openGhcrPullSession(image)
+    }
+    return sessionPromise
+  }
+  // Start GHCR token + manifest + Layer 0 & Layer 2 immediately at t=0
+  // without blocking on guestCacheReadyFile.
+  const uncacheablePull =
+    uncacheable.length > 0
+      ? getSession().then(s => pullArtifactsFromSession(s, output, uncacheable))
+      : Promise.resolve()
+  const cacheablePull = cachePromise.then(async res => {
+    if (res.missingCacheable.length > 0) {
+      const s = await getSession()
+      await pullArtifactsFromSession(s, output, res.missingCacheable)
+    }
+    return res
+  })
+  try {
+    const [uncacheableRes, cacheableRes] = await Promise.allSettled([
+      uncacheablePull,
+      cacheablePull,
+    ])
+    if (uncacheableRes.status === 'rejected') {
+      throw uncacheableRes.reason
+    }
+    if (cacheableRes.status === 'rejected') {
+      throw cacheableRes.reason
+    }
+    return cacheableRes.value
+  } catch (error) {
+    if (error instanceof PinIntegrityError) {
+      throw error
+    }
+    console.error(
+      `Direct GHCR OCI fetch failed (${error instanceof Error ? error.message : String(error)}); falling back to docker`,
+    )
+    const resolved = await cachePromise
+    const missing = [...uncacheable, ...resolved.missingCacheable]
+    if (missing.length > 0) {
+      await pullGuestDocker(image, output, missing)
+    }
+    return resolved
+  }
+}
+
+async function populateGuestCache(
+  guestCacheDir: string,
+  output: string,
+  missingCacheable: readonly GuestArtifact[],
+  cachedNames: ReadonlySet<string>,
+): Promise<void> {
+  await mkdir(guestCacheDir, { recursive: true })
+  await Promise.all(
+    missingCacheable.map(async artifact => {
+      if (!cachedNames.has(artifact.name)) {
+        await copyFile(
+          join(output, artifact.name),
+          join(guestCacheDir, artifact.name),
+        )
+      }
+    }),
+  )
+}
+
+async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
+  const parsedPin =
+    preverifiedPin ??
+    verifyWeightPinCoupling(await readFile(join(source, 'guest.pin'), 'utf8'))
+  const artifacts = buildGuestArtifacts(parsedPin)
   const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
+  const guestCacheReadyFile = process.env.AIAH_METAL_GUEST_CACHE_READY_FILE
   const tokenizerOnlyCache =
     process.env.AIAH_METAL_CACHE_TOKENIZER_ONLY === 'true'
   const isCacheable = (name: string) =>
-    tokenizerOnlyCache
+    Boolean(guestCacheDir) &&
+    (tokenizerOnlyCache
       ? name === 'aiah-metal-tokenizer'
-      : name !== 'mtp.bin' && name !== 'mtp.pin.sha256'
-  const cachedNames = new Set<string>()
-  const missing: GuestArtifact[] = []
-  if (guestCacheDir) {
-    await Promise.all(
-      artifacts.map(async artifact => {
-        if (isCacheable(artifact.name)) {
-          try {
-            const cachedPath = join(guestCacheDir, artifact.name)
-            const content = await readFile(cachedPath)
-            verifyArtifactContent(artifact, content)
-            await copyFile(cachedPath, join(output, artifact.name))
-            cachedNames.add(artifact.name)
-            return
-          } catch {
-            // Cache miss for this artifact.
-          }
-        }
-        missing.push(artifact)
-      }),
-    )
-  } else {
-    missing.push(...artifacts)
-  }
-  if (missing.length === 0) {
-    return
-  }
+      : name !== 'mtp.bin' && name !== 'mtp.pin.sha256')
+  const cacheable = artifacts.filter(a => isCacheable(a.name))
+  const uncacheable = artifacts.filter(a => !isCacheable(a.name))
+
+  const cachePromise =
+    guestCacheDir && cacheable.length > 0
+      ? resolveCachedArtifacts(
+          cacheable,
+          output,
+          guestCacheDir,
+          guestCacheReadyFile,
+          tokenizerOnlyCache,
+        )
+      : Promise.resolve({
+          missingCacheable: cacheable,
+          cachedNames: new Set<string>(),
+        })
+
+  let resolved: { missingCacheable: GuestArtifact[]; cachedNames: Set<string> }
   if (process.env.AIAH_USE_DOCKER_PULL === 'true') {
+    resolved = await cachePromise
+    const missing = [...uncacheable, ...resolved.missingCacheable]
+    if (missing.length === 0) {
+      return
+    }
     await pullGuestDocker(parsedPin.image, output, missing)
   } else {
-    try {
-      await pullGuestDirectOci(parsedPin.image, output, missing)
-    } catch (error) {
-      if (error instanceof PinIntegrityError) {
-        throw error
-      }
-      console.error(
-        `Direct GHCR OCI fetch failed (${error instanceof Error ? error.message : String(error)}); falling back to docker`,
-      )
-      await pullGuestDocker(parsedPin.image, output, missing)
-    }
+    resolved = await pullWithDirectOciOrFallback(
+      parsedPin.image,
+      output,
+      uncacheable,
+      cachePromise,
+    )
   }
-  if (guestCacheDir) {
-    const toCache = missing.filter(artifact => isCacheable(artifact.name))
-    if (toCache.length) {
-      await mkdir(guestCacheDir, { recursive: true })
-      await Promise.all(
-        toCache.map(async artifact => {
-          if (!cachedNames.has(artifact.name)) {
-            await copyFile(
-              join(output, artifact.name),
-              join(guestCacheDir, artifact.name),
-            )
-          }
-        }),
-      )
-    }
+  if (guestCacheDir && resolved.missingCacheable.length > 0) {
+    await populateGuestCache(
+      guestCacheDir,
+      output,
+      resolved.missingCacheable,
+      resolved.cachedNames,
+    )
   }
 }
 const descriptor = join(dir, modelDigest + '.json')

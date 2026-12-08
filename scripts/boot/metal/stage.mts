@@ -18,6 +18,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
+import { download } from '../../smolmaxxing/download-model.mts'
 import { resolveModelFamilyProfile } from './serve/model-profile.mts'
 
 const execute = promisify(execFile)
@@ -204,7 +205,7 @@ export function verifyWeightPinCoupling(
   return parsed
 }
 
-async function waitForReadyFile(path: string, timeoutMs = 60_000) {
+export async function waitForReadyFile(path: string, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
@@ -610,39 +611,34 @@ export async function stageGuest(
   await mkdir(dir, { mode: 0o700 })
   try {
     const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')
-    const readyFile =
-      process.env.AIAH_METAL_PROVISION_READY_FILE ||
-      process.env.AIAH_METAL_GUEST_CACHE_READY_FILE
+    const readyFile = process.env.AIAH_METAL_PROVISION_READY_FILE
     const runProvision = async () => {
       if (readyFile) {
         await waitForReadyFile(readyFile)
       }
       await provision(dir)
     }
-    const downloadScript = fileURLToPath(
-      new URL('../../smolmaxxing/download-model.mts', import.meta.url),
+    const pinPath = fileURLToPath(
+      new URL('../../smolmaxxing/model.pin', import.meta.url),
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     const needPrimary = !input
     const needMtp = await shouldStageMtp(dir, options)
-    const downloadEnv = {
-      ...process.env,
-      AIAH_DOWNLOAD_WORKERS: process.env.AIAH_DOWNLOAD_WORKERS || '16',
-    }
+    const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
+    const workers =
+      rawWorkers === undefined || rawWorkers === ''
+        ? 16
+        : rawWorkers === 'pin'
+          ? undefined
+          : Number(rawWorkers)
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
     if (needPrimary) {
       tasks.push(
-        execute(
-          process.execPath,
-          [
-            downloadScript,
-            modelPath,
-            '--group-ranges',
-            '2',
-            ...(range0Ready ? ['--range0-ready', range0Ready] : []),
-          ],
-          { env: downloadEnv },
-        ),
+        download(pinPath, modelPath, {
+          groupRanges: 2,
+          ...(workers !== undefined ? { workers } : {}),
+          ...(range0Ready ? { range0Ready } : {}),
+        }),
       )
     }
     if (needMtp && mtpPin) {

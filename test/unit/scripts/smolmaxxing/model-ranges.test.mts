@@ -21,11 +21,15 @@ import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  COALESCE_BUFFER_SIZE,
   KeepAlivePool,
   MAX_ATTEMPTS,
+  Model,
   PermanentRangeError,
+  Pin,
   TransientRangeError,
   allocate,
+  buildRangeJobs,
   download,
   fetchRange,
   parseAlsoArg,
@@ -972,5 +976,180 @@ esac
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(await readFile(targetPath)).toEqual(snapshot)
     expect(calls.toSorted((a, b) => a - b)).toEqual([0, SPAN])
+  })
+
+  it('splits the final 16 ranges into single jobs under --group-ranges 2', async () => {
+    const makeSyntheticPin = (rangeCount: number, span = 64): Pin => {
+      const totalBytes = rangeCount * span
+      const bounds = Array.from(
+        { length: rangeCount },
+        (_, i) => [i * span, (i + 1) * span] as const,
+      )
+      const digests = Array.from({ length: rangeCount }, () => '0'.repeat(64))
+      const model = new Model(
+        'test/repo',
+        REVISION,
+        'synthetic.gguf',
+        '1'.repeat(64),
+        totalBytes,
+      )
+      return new Pin(model, 16, bounds, digests)
+    }
+
+    // 106 ranges -> 45 paired (0..89) + 16 single (90..105) = 61 jobs.
+    const jobs106 = buildRangeJobs([['/tmp/a', makeSyntheticPin(106)]], 2)
+    expect(jobs106).toHaveLength(61)
+    expect(jobs106.slice(0, 45).every(j => j.count === 2)).toBe(true)
+    expect(jobs106.slice(45).every(j => j.count === 1)).toBe(true)
+    expect(jobs106[44]).toEqual({ targetIdx: 0, first: 88, count: 2 })
+    expect(jobs106[45]).toEqual({ targetIdx: 0, first: 90, count: 1 })
+    expect(jobs106[60]).toEqual({ targetIdx: 0, first: 105, count: 1 })
+
+    // 107 ranges (odd > 16) -> 45 paired + 17 single = 62 jobs covering all 107 ranges.
+    const jobs107 = buildRangeJobs([['/tmp/a', makeSyntheticPin(107)]], 2)
+    expect(jobs107).toHaveLength(62)
+    expect(jobs107.reduce((acc, j) => acc + j.count, 0)).toBe(107)
+
+    // <= 16 ranges stays paired (8 jobs).
+    const jobs16 = buildRangeJobs([['/tmp/a', makeSyntheticPin(16)]], 2)
+    expect(jobs16).toHaveLength(8)
+    expect(jobs16.every(j => j.count === 2)).toBe(true)
+
+    // End-to-end 20-range download with --group-ranges 2: 2 paired + 16 single = 18 HTTP GETs.
+    const rangeCount = 20
+    const payload = Buffer.alloc(rangeCount * SPAN)
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = (i * 31 + 7) & 0xff
+    }
+    const payloadSha = createHash('sha256').update(payload).digest('hex')
+    const digests = Array.from({ length: rangeCount }, (_, i) =>
+      createHash('sha256')
+        .update(payload.subarray(i * SPAN, (i + 1) * SPAN))
+        .digest('hex'),
+    )
+    const twentyPin = join(root, 'twenty.pin')
+    await writeFile(
+      twentyPin,
+      `${[
+        'test/repo',
+        REVISION,
+        'twenty.gguf',
+        payloadSha,
+        String(payload.length),
+        `ranges ${SPAN} 16`,
+        ...digests,
+      ].join('\n')}\n`,
+      'utf8',
+    )
+    const seenRanges: Array<readonly [number, number]> = []
+    local.setHandler((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Length': String(payload.length) })
+        res.end()
+        return
+      }
+      const [start, end] = parseRangeHeader(req)
+      seenRanges.push([start, end])
+      const slice = payload.subarray(start, end + 1)
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+        'Content-Length': String(slice.length),
+      })
+      res.end(slice)
+    })
+
+    await download(twentyPin, targetPath, {
+      baseUrl: local.baseUrl,
+      groupRanges: 2,
+      workers: 4,
+      workerThreads: 2,
+    })
+
+    expect(await readFile(targetPath)).toEqual(payload)
+    expect(seenRanges).toHaveLength(18)
+    const sortedRanges = seenRanges.toSorted((a, b) => a[0] - b[0])
+    expect(sortedRanges.slice(0, 2)).toEqual([
+      [0, 2 * SPAN - 1],
+      [2 * SPAN, 4 * SPAN - 1],
+    ])
+    for (let i = 0; i < 16; i++) {
+      const r = 4 + i
+      expect(sortedRanges[2 + i]).toEqual([r * SPAN, (r + 1) * SPAN - 1])
+    }
+  })
+
+  it('coalesces 16 KiB stream chunks up to 512 KiB and flushes tail remainders accurately', async () => {
+    const seg0Len = COALESCE_BUFFER_SIZE + 24 * 1024 // 536 KiB (> 512 KiB cap)
+    const seg1Len = 300 * 1024 // 300 KiB (< 512 KiB cap, tests remainder flush)
+    const payload = Buffer.alloc(seg0Len + seg1Len)
+    for (let i = 0; i < payload.length; i++) {
+      payload[i] = (i * 17 + 3) & 0xff
+    }
+    const seg0Sha = createHash('sha256')
+      .update(payload.subarray(0, seg0Len))
+      .digest('hex')
+    const seg1Sha = createHash('sha256')
+      .update(payload.subarray(seg0Len))
+      .digest('hex')
+    const fullSha = createHash('sha256').update(payload).digest('hex')
+    const bigPin = join(root, 'coalesce.pin')
+    await writeFile(
+      bigPin,
+      `${[
+        'test/repo',
+        REVISION,
+        'coalesce.gguf',
+        fullSha,
+        String(payload.length),
+        `ranges ${seg0Len} 2`,
+        seg0Sha,
+        seg1Sha,
+      ].join('\n')}\n`,
+      'utf8',
+    )
+
+    const streamChunked = (data: Buffer) => {
+      local.setHandler((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, { 'Content-Length': String(data.length) })
+          res.end()
+          return
+        }
+        const [start, end] = parseRangeHeader(req)
+        const slice = data.subarray(start, end + 1)
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${data.length}`,
+          'Content-Length': String(slice.length),
+        })
+        const chunkSize = 16 * 1024
+        for (let off = 0; off < slice.length; off += chunkSize) {
+          res.write(
+            slice.subarray(off, Math.min(off + chunkSize, slice.length)),
+          )
+        }
+        res.end()
+      })
+    }
+
+    streamChunked(payload)
+    await download(bigPin, targetPath, {
+      baseUrl: local.baseUrl,
+      groupRanges: 2,
+      workers: 1,
+      workerThreads: 1,
+    })
+    expect(await readFile(targetPath)).toEqual(payload)
+
+    const corrupted = Buffer.from(payload)
+    corrupted[corrupted.length - 1] ^= 0x01
+    streamChunked(corrupted)
+    await expect(
+      download(bigPin, targetPath, {
+        baseUrl: local.baseUrl,
+        groupRanges: 2,
+        workers: 1,
+        workerThreads: 1,
+      }),
+    ).rejects.toThrow(PermanentRangeError)
   })
 })

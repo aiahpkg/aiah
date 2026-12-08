@@ -72,6 +72,10 @@ export interface WarmGuestSyncBridge {
     slices: readonly ByteRange[],
     checkpoint?: number,
   ): Promise<boolean> | boolean
+  syncFileOut?(
+    filePath: string,
+    slices: readonly ByteRange[],
+  ): Promise<boolean> | boolean
   syncInBatch(slices: readonly ByteRange[]): Promise<boolean> | boolean
   syncOutBatch(slices: readonly ByteRange[]): Promise<boolean> | boolean
   syncDraftInSlices(
@@ -212,6 +216,7 @@ interface ParsedRamSlotItem {
 interface StagedMtpResult {
   readonly tmpPath: string | null
   readonly bytes: number
+  readonly binTmpPath?: string | null
 }
 
 interface ReuseSelection {
@@ -282,6 +287,18 @@ export function formatSyncFileInCmd(
   slices: readonly ByteRange[],
 ): string {
   const lines: string[] = [`sync-file-in ${checkpoint} ${filePath}`]
+  for (const [offset, length] of slices) {
+    lines.push(`${offset} ${length}`)
+  }
+  lines.push('end')
+  return `${lines.join('\n')}\n`
+}
+
+export function formatSyncFileOutCmd(
+  filePath: string,
+  slices: readonly ByteRange[],
+): string {
+  const lines: string[] = [`sync-file-out ${filePath}`]
   for (const [offset, length] of slices) {
     lines.push(`${offset} ${length}`)
   }
@@ -720,14 +737,40 @@ async function cleanupStaleSlotBinsAsync(
   } catch {}
 }
 
+async function stageBinViaSyncFileOut(
+  cacheDir: string,
+  tmpPrefix: string,
+  slices: readonly CacheSliceSpec[],
+  syncFileOut: NonNullable<WarmGuestSyncBridge['syncFileOut']>,
+): Promise<string | null> {
+  let tmpPath: string | null = null
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    tmpPath = makeTempPath(cacheDir, tmpPrefix)
+    const fd = openSync(tmpPath, 'wx', 0o600)
+    try {
+      fchmodSync(fd, 0o600)
+    } finally {
+      closeSync(fd)
+    }
+    const ok = await syncFileOut(tmpPath, flattenSliceSegments(slices))
+    if (ok) {
+      return tmpPath
+    }
+  } catch {}
+  safeUnlinkSync(tmpPath)
+  return null
+}
+
 export function writePersistentFilesSync(
   prefixCacheDir: string,
   highRamFd: number,
   slices: readonly CacheSliceSpec[],
   payload: PersistentPrefixMeta,
   stagedMtpTmp: string | null = null,
+  stagedBinTmp: string | null = null,
 ): boolean {
-  let tmpBinPath: string | null = null
+  let tmpBinPath: string | null = stagedBinTmp
   let mtpTmp = stagedMtpTmp
   try {
     mkdirSync(prefixCacheDir, { recursive: true, mode: 0o700 })
@@ -735,12 +778,14 @@ export function writePersistentFilesSync(
     const jsonPath = join(prefixCacheDir, 'prefix-cache.json')
     const mtpPath = join(prefixCacheDir, 'mtp-cache.bin')
 
-    tmpBinPath = streamSlicesToTempBinSync(
-      prefixCacheDir,
-      '.prefix-cache.bin.',
-      highRamFd,
-      slices,
-    )
+    if (tmpBinPath === null) {
+      tmpBinPath = streamSlicesToTempBinSync(
+        prefixCacheDir,
+        '.prefix-cache.bin.',
+        highRamFd,
+        slices,
+      )
+    }
     renameSync(tmpBinPath, binPath)
     tmpBinPath = null
 
@@ -775,8 +820,9 @@ export async function writePersistentFilesAsync(
   slices: readonly CacheSliceSpec[],
   payload: PersistentPrefixMeta,
   stagedMtpTmp: string | null = null,
+  stagedBinTmp: string | null = null,
 ): Promise<boolean> {
-  let tmpBinPath: string | null = null
+  let tmpBinPath: string | null = stagedBinTmp
   let mtpTmp = stagedMtpTmp
   try {
     await mkdir(prefixCacheDir, { recursive: true, mode: 0o700 })
@@ -784,12 +830,14 @@ export async function writePersistentFilesAsync(
     const jsonPath = join(prefixCacheDir, 'prefix-cache.json')
     const mtpPath = join(prefixCacheDir, 'mtp-cache.bin')
 
-    tmpBinPath = await streamSlicesToTempBinAsync(
-      prefixCacheDir,
-      '.prefix-cache.bin.',
-      highRamFd,
-      slices,
-    )
+    if (tmpBinPath === null) {
+      tmpBinPath = await streamSlicesToTempBinAsync(
+        prefixCacheDir,
+        '.prefix-cache.bin.',
+        highRamFd,
+        slices,
+      )
+    }
     await rename(tmpBinPath, binPath)
     tmpBinPath = null
 
@@ -826,8 +874,9 @@ export function writePersistentRamSlotFilesSync(
   slotsPayload: PersistentRamSlotsMeta,
   evictedSlots: readonly number[] = [],
   stagedMtpTmp: string | null = null,
+  stagedBinTmp: string | null = null,
 ): boolean {
-  let tmpBinPath: string | null = null
+  let tmpBinPath: string | null = stagedBinTmp
   let mtpTmp = stagedMtpTmp
   try {
     mkdirSync(prefixCacheDir, { recursive: true, mode: 0o700 })
@@ -835,12 +884,14 @@ export function writePersistentRamSlotFilesSync(
     const mtpPath = join(prefixCacheDir, `mtp-slot-${slotId}.bin`)
     const jsonPath = join(prefixCacheDir, 'prefix-cache-slots.json')
 
-    tmpBinPath = streamSlicesToTempBinSync(
-      prefixCacheDir,
-      `.prefix-slot-${slotId}.bin.`,
-      highRamFd,
-      slices,
-    )
+    if (tmpBinPath === null) {
+      tmpBinPath = streamSlicesToTempBinSync(
+        prefixCacheDir,
+        `.prefix-slot-${slotId}.bin.`,
+        highRamFd,
+        slices,
+      )
+    }
     renameSync(tmpBinPath, binPath)
     tmpBinPath = null
 
@@ -886,8 +937,9 @@ export async function writePersistentRamSlotFilesAsync(
   slotsPayload: PersistentRamSlotsMeta,
   evictedSlots: readonly number[] = [],
   stagedMtpTmp: string | null = null,
+  stagedBinTmp: string | null = null,
 ): Promise<boolean> {
-  let tmpBinPath: string | null = null
+  let tmpBinPath: string | null = stagedBinTmp
   let mtpTmp = stagedMtpTmp
   try {
     await mkdir(prefixCacheDir, { recursive: true, mode: 0o700 })
@@ -895,12 +947,14 @@ export async function writePersistentRamSlotFilesAsync(
     const mtpPath = join(prefixCacheDir, `mtp-slot-${slotId}.bin`)
     const jsonPath = join(prefixCacheDir, 'prefix-cache-slots.json')
 
-    tmpBinPath = await streamSlicesToTempBinAsync(
-      prefixCacheDir,
-      `.prefix-slot-${slotId}.bin.`,
-      highRamFd,
-      slices,
-    )
+    if (tmpBinPath === null) {
+      tmpBinPath = await streamSlicesToTempBinAsync(
+        prefixCacheDir,
+        `.prefix-slot-${slotId}.bin.`,
+        highRamFd,
+        slices,
+      )
+    }
     await rename(tmpBinPath, binPath)
     tmpBinPath = null
 
@@ -1703,10 +1757,15 @@ export class PrefixCacheManager {
     const { cacheDir, highRamFd, modelSize, checkpoint, tokens, slices } =
       validated
     await this.joinPersist()
-    const syncResult = await this.syncSlot0OutFromWarmGuest(checkpoint, slices)
+    const syncResult = await this.syncSlot0OutFromWarmGuest(
+      cacheDir,
+      checkpoint,
+      slices,
+    )
     if (syncResult === null) {
       return false
     }
+    const stagedBinTmp = syncResult.binTmpPath ?? null
     const payload = this.buildSlot0PersistPayload(
       modelSize,
       checkpoint,
@@ -1722,6 +1781,7 @@ export class PrefixCacheManager {
           slices,
           payload,
           syncResult.tmpPath,
+          stagedBinTmp,
         ),
       )
       return true
@@ -1732,6 +1792,7 @@ export class PrefixCacheManager {
       slices,
       payload,
       syncResult.tmpPath,
+      stagedBinTmp,
     )
   }
 
@@ -1744,6 +1805,7 @@ export class PrefixCacheManager {
       validated
     await this.joinPersist()
     const syncResult = await this.syncRamSlotOutFromWarmGuest(
+      cacheDir,
       slotId,
       checkpoint,
       slices,
@@ -1751,6 +1813,7 @@ export class PrefixCacheManager {
     if (syncResult === null) {
       return false
     }
+    const stagedBinTmp = syncResult.binTmpPath ?? null
     const { slotsPayload, evictedSlots } = this.recordPersistedRamSlot(
       slotId,
       modelSize,
@@ -1770,6 +1833,7 @@ export class PrefixCacheManager {
             slotsPayload,
             evictedSlots,
             syncResult.tmpPath,
+            stagedBinTmp,
           ),
         slotId,
       )
@@ -1783,6 +1847,7 @@ export class PrefixCacheManager {
       slotsPayload,
       evictedSlots,
       syncResult.tmpPath,
+      stagedBinTmp,
     )
   }
 
@@ -2453,26 +2518,41 @@ export class PrefixCacheManager {
   }
 
   private async syncSlot0OutFromWarmGuest(
+    cacheDir: string,
     checkpoint: number,
     slices: readonly CacheSliceSpec[],
   ): Promise<StagedMtpResult | null> {
     const bridge = this._warmBridge
     if (bridge === null || !bridge.isWarmAlive()) {
-      return { tmpPath: null, bytes: 0 }
+      return { tmpPath: null, bytes: 0, binTmpPath: null }
     }
-    const ranges: ByteRange[] = [[0, 4], ...flattenSliceSegments(slices)]
-    const synced = await bridge.syncOutBatch(ranges)
-    if (!synced) {
-      return null
+    let binTmpPath: string | null = null
+    if (typeof bridge.syncFileOut === 'function') {
+      binTmpPath = await stageBinViaSyncFileOut(
+        cacheDir,
+        '.prefix-cache.bin.',
+        slices,
+        bridge.syncFileOut.bind(bridge),
+      )
+      if (binTmpPath === null) {
+        return null
+      }
+    } else {
+      const ranges: ByteRange[] = [[0, 4], ...flattenSliceSegments(slices)]
+      const synced = await bridge.syncOutBatch(ranges)
+      if (!synced) {
+        return null
+      }
     }
     if (!this._isMtpActive()) {
-      return { tmpPath: null, bytes: 0 }
+      return { tmpPath: null, bytes: 0, binTmpPath }
     }
-    return this.stageMtpSlicesOut(
+    const mtp = await this.stageMtpSlicesOut(
       'mtp-cache.bin',
       mtpSlot0Slices(this.context, checkpoint, this.profile),
       checkpoint,
     )
+    return { ...mtp, binTmpPath }
   }
 
   private buildSlot0PersistPayload(
@@ -2562,26 +2642,41 @@ export class PrefixCacheManager {
   }
 
   private async syncRamSlotOutFromWarmGuest(
+    cacheDir: string,
     slotId: number,
     checkpoint: number,
     slices: readonly CacheSliceSpec[],
   ): Promise<StagedMtpResult | null> {
     const bridge = this._warmBridge
     if (bridge === null || !bridge.isWarmAlive()) {
-      return { tmpPath: null, bytes: 0 }
+      return { tmpPath: null, bytes: 0, binTmpPath: null }
     }
-    const synced = await bridge.syncOutBatch(flattenSliceSegments(slices))
-    if (!synced) {
-      return null
+    let binTmpPath: string | null = null
+    if (typeof bridge.syncFileOut === 'function') {
+      binTmpPath = await stageBinViaSyncFileOut(
+        cacheDir,
+        `.prefix-slot-${slotId}.bin.`,
+        slices,
+        bridge.syncFileOut.bind(bridge),
+      )
+      if (binTmpPath === null) {
+        return null
+      }
+    } else {
+      const synced = await bridge.syncOutBatch(flattenSliceSegments(slices))
+      if (!synced) {
+        return null
+      }
     }
     if (!this._isMtpActive()) {
-      return { tmpPath: null, bytes: 0 }
+      return { tmpPath: null, bytes: 0, binTmpPath }
     }
-    return this.stageMtpSlicesOut(
+    const mtp = await this.stageMtpSlicesOut(
       `mtp-slot-${slotId}.bin`,
       mtpRamSlotSlices(this.context, slotId, checkpoint, this.profile),
       checkpoint,
     )
+    return { ...mtp, binTmpPath }
   }
 
   private recordPersistedRamSlot(

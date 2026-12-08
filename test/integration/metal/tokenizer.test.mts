@@ -210,6 +210,37 @@ function defineSuite(
           role: 'assistant',
           content: 'A short reply.',
         })
+
+        // Combined apply-template with return_tokens: true matches prompt-tokens exactly.
+        const combined = await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content }],
+          return_tokens: true,
+        })
+        assert.equal(combined['prompt'], rendered['prompt'])
+        assert.deepEqual(combined['tokens'], encoded['tokens'])
+
+        // Stateless probe with preserve_state: true + return_tokens: true leaves prior state intact.
+        const probed = await request({
+          op: 'apply-template',
+          messages: [
+            { role: 'system', content: 'Probe system prompt.' },
+            { role: 'user', content: '' },
+          ],
+          return_tokens: true,
+          preserve_state: true,
+        })
+        assert.equal(probed['state_preserved'], true)
+        assert.ok(
+          typeof probed['prompt'] === 'string' &&
+            probed['prompt'].includes('Probe system prompt.'),
+        )
+        assert.ok(
+          Array.isArray(probed['tokens']) &&
+            (probed['tokens'] as unknown[]).length > 0,
+        )
+        const afterProbe = await request({ op: 'prompt-tokens' })
+        assert.deepEqual(afterProbe['tokens'], encoded['tokens'])
       },
     )
 
@@ -455,6 +486,24 @@ function defineSuite(
             parse_special: true,
           })
           const hintTokens = hintRes['tokens'] as number[]
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+              draft_hints: [hintTokens],
+            }),
+            { ready: true },
+          )
+          assert.equal(
+            typeof (await request({ op: 'sample' }))['token'],
+            'number',
+          )
+
+          // Re-initializing with the same grammar and logits_path hits the LRU grammar cache
+          // (via llama_sampler_clone) and reuses the persistent mmap cleanly.
           assert.deepEqual(
             await request({
               op: 'init-sampler',

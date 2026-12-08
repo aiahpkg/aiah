@@ -37,10 +37,21 @@ if [[ $mode == all || $mode == compile ]]; then
   fi
 fi
 
-if [[ $mode == all || $mode == udev ]]; then
-  sudo install -d /run/udev/rules.d
-  echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660"' | sudo tee /run/udev/rules.d/99-aiah-kvm.rules >/dev/null
-  sudo udevadm control --reload-rules
-  sudo udevadm trigger --name-match=kvm --action=change
-  sudo udevadm settle
+if [[ $mode == udev ]]; then
+  if [[ "$(stat -c '%G:%a' /dev/kvm 2>/dev/null || true)" == "kvm:660" ]]; then
+    exit 0
+  fi
+  if [[ -e /dev/kvm ]]; then
+    sudo sh -c 'chgrp kvm /dev/kvm && chmod 0660 /dev/kvm'
+  fi
+elif [[ $mode == all ]]; then
+  if [[ "$(stat -c '%G:%a' /dev/kvm 2>/dev/null || true)" != "kvm:660" ]]; then
+    sudo sh -c '
+      install -d /run/udev/rules.d
+      printf "%s\n" '\''KERNEL=="kvm", GROUP="kvm", MODE="0660"'\'' >/run/udev/rules.d/99-aiah-kvm.rules
+      if [ -e /dev/kvm ]; then
+        chgrp kvm /dev/kvm && chmod 0660 /dev/kvm
+      fi
+    '
+  fi
 fi

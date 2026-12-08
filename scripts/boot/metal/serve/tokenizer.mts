@@ -183,6 +183,41 @@ export class LineReader {
     return this._enqueueWaiter(maxBytes, signal)
   }
 
+  tryReadBufferedLineWithPrefix(
+    prefix: string,
+    maxBytes?: number,
+  ): string | null {
+    if (this._waiters.length > 0 || this._error !== null || this._closed) {
+      return null
+    }
+    const unread = this._end - this._start
+    if (unread < prefix.length) {
+      return null
+    }
+    const relNl = this._buf.subarray(this._start, this._end).indexOf(LF_BYTE)
+    if (relNl === -1) {
+      return null
+    }
+    const nlPos = this._start + relNl
+    const hasCr = relNl > 0 && this._buf[nlPos - 1] === CR_BYTE
+    const lineEnd = hasCr ? nlPos - 1 : nlPos
+    const lineLen = lineEnd - this._start
+    if (lineLen < prefix.length) {
+      return null
+    }
+    if (maxBytes !== undefined && lineLen > maxBytes) {
+      return null
+    }
+    for (let i = 0; i < prefix.length; i++) {
+      if (this._buf[this._start + i] !== prefix.charCodeAt(i)) {
+        return null
+      }
+    }
+    const value = this._buf.toString('utf8', this._start, lineEnd)
+    this._consume(nlPos + 1)
+    return value
+  }
+
   close(): void {
     if (this._closed) {
       return
@@ -478,6 +513,9 @@ export type TokenizerFn = (
 export interface TokenizerClient {
   readonly modelInfo?: TokenizerModelInfo | null
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>>
+  applyTemplate?(
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>
   sampleFast(): Promise<number>
   sampleSpecFast(): Promise<number[]>
   close(): Promise<void> | void
@@ -662,6 +700,12 @@ export class TokenizerProcess implements TokenizerClient {
       const line = await this._sendAndReadLine(wireLine)
       return this._parseJsonResponse(line)
     })
+  }
+
+  applyTemplate(
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({ op: 'apply-template', ...payload })
   }
 
   sampleFast(): Promise<number> {

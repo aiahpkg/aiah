@@ -46,6 +46,7 @@ import {
 import {
   computePrefixCacheEnabled,
   formatSyncFileInCmd,
+  formatSyncFileOutCmd,
   formatSyncInBatchCmd,
   formatSyncOutBatchCmd,
   getModelIdentity,
@@ -1287,6 +1288,9 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(formatSyncFileInCmd(144, '/tmp/a.bin', [[4096, 128]])).toBe(
       'sync-file-in 144 /tmp/a.bin\n4096 128\nend\n',
     )
+    expect(formatSyncFileOutCmd('/tmp/out.bin', [[4096, 128]])).toBe(
+      'sync-file-out /tmp/out.bin\n4096 128\nend\n',
+    )
     expect(formatSyncInBatchCmd([[0, 4]])).toBe('sync-in-batch\n0 4\nend\n')
     expect(formatSyncOutBatchCmd([[0, 4]])).toBe('sync-out-batch\n0 4\nend\n')
     expect(
@@ -1466,6 +1470,86 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(fixture.manager.cache).toBeNull()
     expect(existsSync(join(cacheDir, 'prefix-cache-slots.json'))).toBe(true)
     expect(existsSync(join(cacheDir, `prefix-slot-${slotId}.bin`))).toBe(true)
+    fixture.closeFd()
+  })
+
+  it('streams Slot 0 and RAM slots directly via bridge.syncFileOut in one copy and cleans up on failure', async () => {
+    const workDir = makeTempDir('aiah-sync-file-out-work-')
+    const cacheDir = makeTempDir('aiah-sync-file-out-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const syncFileOutCalls: Array<{
+      filePath: string
+      slices: readonly ByteRange[]
+    }> = []
+    let failNextSyncFileOut = false
+    const baseBridge = createWarmBridge()
+    const directBridge: WarmGuestSyncBridge = {
+      ...baseBridge,
+      syncFileOut(filePath, slices) {
+        syncFileOutCalls.push({ filePath, slices })
+        if (failNextSyncFileOut) {
+          failNextSyncFileOut = false
+          return false
+        }
+        writeFileSync(filePath, Buffer.alloc(sumRanges(slices), 0x5a))
+        return true
+      },
+    }
+
+    const fixture = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: directBridge,
+      asyncPersist: true,
+    })
+
+    // Slot 0 single-copy persist via syncFileOut (no syncOutBatch fallback).
+    const tokens = makeRange(160, 100)
+    fixture.manager.plan(tokens)
+    await commitPlanned(fixture.manager)
+    await fixture.manager.joinPersist()
+
+    expect(baseBridge.syncOutBatchCalls).toHaveLength(0)
+    expect(syncFileOutCalls).toHaveLength(1)
+    expect(syncFileOutCalls[0]!.filePath).toContain('.prefix-cache.bin.')
+    const binPath = join(cacheDir, 'prefix-cache.bin')
+    expect(existsSync(binPath)).toBe(true)
+    expect(statSync(binPath).size).toBe(sumRanges(syncFileOutCalls[0]!.slices))
+    expect(readFileSync(binPath)[0]).toBe(0x5a)
+
+    // Distinct RAM slot single-copy persist via syncFileOut.
+    const otherTokens = makeRange(144, 5000)
+    const otherPlan = fixture.manager.plan(otherTokens, 128)
+    const slotId = otherPlan.staticRamSlot
+    expect(slotId).toBeGreaterThan(0)
+    await commitPlanned(fixture.manager)
+    await fixture.manager.joinPersist()
+
+    expect(baseBridge.syncOutBatchCalls).toHaveLength(0)
+    expect(syncFileOutCalls).toHaveLength(2)
+    expect(syncFileOutCalls[1]!.filePath).toContain(
+      `.prefix-slot-${slotId}.bin.`,
+    )
+    const slotBinPath = join(cacheDir, `prefix-slot-${slotId}.bin`)
+    expect(existsSync(slotBinPath)).toBe(true)
+    expect(statSync(slotBinPath).size).toBe(
+      sumRanges(syncFileOutCalls[1]!.slices),
+    )
+
+    // Failed syncFileOut returns false and unlinks the temp file cleanly.
+    failNextSyncFileOut = true
+    const failedSaved = await fixture.manager.savePersistentPrefixCache(tokens)
+    expect(failedSaved).toBe(false)
+    const leftoverTemps = readdirSync(cacheDir).filter(name =>
+      name.startsWith('.prefix-'),
+    )
+    expect(leftoverTemps).toEqual([])
+
+    await fixture.manager.close()
     fixture.closeFd()
   })
 })

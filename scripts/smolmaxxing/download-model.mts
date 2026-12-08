@@ -38,7 +38,9 @@ const execFileAsync = promisify(execFile)
 
 export const MIB = 1024 * 1024
 export const COPY_BUFFER_SIZE = 1024 * 1024
+export const COALESCE_BUFFER_SIZE = 512 * 1024
 export const RANGE_SIZE = 32 * MIB
+const TAIL_SINGLE_RANGES = 16
 export const WORKERS = 16
 export const SEED_LIMIT = 8
 export const SEED_BYTES = SEED_LIMIT * RANGE_SIZE
@@ -568,32 +570,93 @@ function advanceSegmentCursor(
   }
 }
 
+interface SegmentStage {
+  buf: Buffer
+  len: number
+  cap: number
+}
+
+function flushStageSync(
+  fd: number,
+  segments: readonly RangeSegment[],
+  cursor: SegmentCursor,
+  stage: SegmentStage,
+  cancel?: AbortSignal,
+): void {
+  if (stage.len === 0) {
+    return
+  }
+  if (cancel?.aborted) {
+    stage.len = 0
+    throw new DownloadCancelled('range download cancelled')
+  }
+  const view = stage.buf.subarray(0, stage.len)
+  stage.len = 0
+  writeFullSync(fd, view, cursor.pos)
+  cursor.hash.update(view)
+  advanceSegmentCursor(segments, cursor, view.length, cancel)
+}
+
+async function flushStage(
+  fh: FileHandle,
+  segments: readonly RangeSegment[],
+  cursor: SegmentCursor,
+  stage: SegmentStage,
+  cancel?: AbortSignal,
+): Promise<void> {
+  if (stage.len === 0) {
+    return
+  }
+  if (cancel?.aborted) {
+    stage.len = 0
+    throw new DownloadCancelled('range download cancelled')
+  }
+  const view = stage.buf.subarray(0, stage.len)
+  stage.len = 0
+  await writeFull(fh, view, cursor.pos)
+  cursor.hash.update(view)
+  advanceSegmentCursor(segments, cursor, view.length, cancel)
+}
+
 function consumeChunkSync(
   chunk: Buffer,
   fd: number,
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
-  copyBufferSize: number,
+  stage: SegmentStage,
   cancel?: AbortSignal,
 ): void {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
     if (cancel?.aborted) {
+      stage.len = 0
       throw new DownloadCancelled('range download cancelled')
     }
     if (cursor.index >= segments.length) {
+      stage.len = 0
       throw new PermanentRangeError('GGUF range returned too many bytes')
     }
-    const take = Math.min(
-      cursor.remaining,
-      chunk.length - offsetInChunk,
-      copyBufferSize,
-    )
-    const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
-    writeFullSync(fd, slice, cursor.pos)
-    cursor.hash.update(slice)
-    advanceSegmentCursor(segments, cursor, take, cancel)
+    const segRemaining = cursor.remaining - stage.len
+    const availInChunk = chunk.length - offsetInChunk
+    if (
+      stage.len === 0 &&
+      (availInChunk >= stage.cap || availInChunk >= segRemaining)
+    ) {
+      const take = Math.min(segRemaining, availInChunk, stage.cap)
+      const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
+      writeFullSync(fd, slice, cursor.pos)
+      cursor.hash.update(slice)
+      advanceSegmentCursor(segments, cursor, take, cancel)
+      offsetInChunk += take
+      continue
+    }
+    const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
+    chunk.copy(stage.buf, stage.len, offsetInChunk, offsetInChunk + take)
+    stage.len += take
     offsetInChunk += take
+    if (stage.len === stage.cap || stage.len === cursor.remaining) {
+      flushStageSync(fd, segments, cursor, stage, cancel)
+    }
   }
 }
 
@@ -602,27 +665,40 @@ async function consumeChunk(
   fh: FileHandle,
   segments: readonly RangeSegment[],
   cursor: SegmentCursor,
-  copyBufferSize: number,
+  stage: SegmentStage,
   cancel?: AbortSignal,
 ): Promise<void> {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
     if (cancel?.aborted) {
+      stage.len = 0
       throw new DownloadCancelled('range download cancelled')
     }
     if (cursor.index >= segments.length) {
+      stage.len = 0
       throw new PermanentRangeError('GGUF range returned too many bytes')
     }
-    const take = Math.min(
-      cursor.remaining,
-      chunk.length - offsetInChunk,
-      copyBufferSize,
-    )
-    const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
-    await writeFull(fh, slice, cursor.pos)
-    cursor.hash.update(slice)
-    advanceSegmentCursor(segments, cursor, take, cancel)
+    const segRemaining = cursor.remaining - stage.len
+    const availInChunk = chunk.length - offsetInChunk
+    if (
+      stage.len === 0 &&
+      (availInChunk >= stage.cap || availInChunk >= segRemaining)
+    ) {
+      const take = Math.min(segRemaining, availInChunk, stage.cap)
+      const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
+      await writeFull(fh, slice, cursor.pos)
+      cursor.hash.update(slice)
+      advanceSegmentCursor(segments, cursor, take, cancel)
+      offsetInChunk += take
+      continue
+    }
+    const take = Math.min(segRemaining, availInChunk, stage.cap - stage.len)
+    chunk.copy(stage.buf, stage.len, offsetInChunk, offsetInChunk + take)
+    stage.len += take
     offsetInChunk += take
+    if (stage.len === stage.cap || stage.len === cursor.remaining) {
+      await flushStage(fh, segments, cursor, stage, cancel)
+    }
   }
 }
 
@@ -654,6 +730,12 @@ async function drainStreamToSegments(
   network: boolean,
   cancel?: AbortSignal,
 ): Promise<void> {
+  const flushCap = Math.max(1, Math.min(COALESCE_BUFFER_SIZE, copyBufferSize))
+  const stage: SegmentStage = {
+    buf: Buffer.allocUnsafe(flushCap),
+    len: 0,
+    cap: flushCap,
+  }
   let writeError: unknown
   let hasWriteError = false
   try {
@@ -663,25 +745,34 @@ async function drainStreamToSegments(
         : Buffer.from(rawChunk as Uint8Array)
       try {
         if (typeof fh === 'number') {
-          consumeChunkSync(chunk, fh, segments, cursor, copyBufferSize, cancel)
+          consumeChunkSync(chunk, fh, segments, cursor, stage, cancel)
         } else {
-          await consumeChunk(
-            chunk,
-            fh,
-            segments,
-            cursor,
-            copyBufferSize,
-            cancel,
-          )
+          await consumeChunk(chunk, fh, segments, cursor, stage, cancel)
         }
       } catch (error) {
+        stage.len = 0
         writeError = error
         hasWriteError = true
         stream.destroy()
         throw error
       }
     }
+    if (stage.len > 0) {
+      try {
+        if (typeof fh === 'number') {
+          flushStageSync(fh, segments, cursor, stage, cancel)
+        } else {
+          await flushStage(fh, segments, cursor, stage, cancel)
+        }
+      } catch (error) {
+        stage.len = 0
+        writeError = error
+        hasWriteError = true
+        throw error
+      }
+    }
   } catch (error) {
+    stage.len = 0
     if (hasWriteError) {
       throw writeError
     }
@@ -1072,9 +1163,10 @@ export interface DownloadOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
-interface RangeJob {
+export interface RangeJob {
   targetIdx: number
   first: number
+  count: number
 }
 
 const WORKER_DATA_KIND = 'aiah-download-model-worker' as const
@@ -1093,7 +1185,6 @@ interface SerializedTargetSpec {
   baseUrl: string | undefined
   bounds: ReadonlyArray<readonly [number, number]>
   digests: readonly string[]
-  directUrl: string
 }
 
 interface DownloadWorkerData {
@@ -1101,7 +1192,6 @@ interface DownloadWorkerData {
   sharedBuffer: SharedArrayBuffer
   specs: readonly SerializedTargetSpec[]
   jobs: readonly RangeJob[]
-  groupRanges: number
   perWorkerConcurrency: number
   range0Ready: string | undefined
   copyBufferSize: number | undefined
@@ -1116,9 +1206,9 @@ interface SerializedWorkerError {
   code?: string
 }
 
-interface MainToWorkerMessage {
-  type: 'abort'
-}
+type MainToWorkerMessage =
+  | { type: 'start'; directUrls: readonly string[] }
+  | { type: 'abort' }
 
 interface WorkerToMainMessage {
   type: 'error'
@@ -1143,7 +1233,18 @@ function isWorkerErrorMessage(value: unknown): value is WorkerToMainMessage {
   )
 }
 
-function isAbortMessage(value: unknown): value is MainToWorkerMessage {
+function isStartMessage(
+  value: unknown,
+): value is { type: 'start'; directUrls: readonly string[] } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'start' &&
+    Array.isArray((value as { directUrls?: unknown }).directUrls)
+  )
+}
+
+function isAbortMessage(value: unknown): value is { type: 'abort' } {
   return (
     typeof value === 'object' &&
     value !== null &&
@@ -1245,16 +1346,36 @@ function resolveWorkerThreadCount(
   return 1
 }
 
-function buildRangeJobs(
+export function buildRangeJobs(
   specs: ReadonlyArray<readonly [string, Pin]>,
   groupRanges: number,
 ): RangeJob[] {
   // Queue Range 0 of the primary model FIRST so header/metadata is ready earliest.
+  // Under --group-ranges 2 with >16 ranges, leave the final 16 ranges as single
+  // 32 MiB jobs so all 16 sockets stay busy on the tail wave instead of straggling.
   const jobs: RangeJob[] = []
   for (let targetIdx = 0; targetIdx < specs.length; targetIdx++) {
-    const specPin = specs[targetIdx]![1]
-    for (let first = 0; first < specPin.bounds.length; first += groupRanges) {
-      jobs.push({ targetIdx, first })
+    const total = specs[targetIdx]![1].bounds.length
+    if (groupRanges === 2 && total > TAIL_SINGLE_RANGES) {
+      const pairedEnd = total - TAIL_SINGLE_RANGES
+      for (let first = 0; first < pairedEnd; first += 2) {
+        jobs.push({
+          targetIdx,
+          first,
+          count: Math.min(2, pairedEnd - first),
+        })
+      }
+      for (let first = pairedEnd; first < total; first++) {
+        jobs.push({ targetIdx, first, count: 1 })
+      }
+    } else {
+      for (let first = 0; first < total; first += groupRanges) {
+        jobs.push({
+          targetIdx,
+          first,
+          count: Math.min(groupRanges, total - first),
+        })
+      }
     }
   }
   return jobs
@@ -1264,9 +1385,9 @@ function buildJobParts(
   bounds: ReadonlyArray<readonly [number, number]>,
   digests: readonly string[],
   first: number,
-  groupRanges: number,
+  count: number,
 ): { parts: RangeSegment[]; start: number; stop: number } {
-  const sliceBounds = bounds.slice(first, first + groupRanges)
+  const sliceBounds = bounds.slice(first, first + count)
   const parts: RangeSegment[] = sliceBounds.map(([s, e], offsetIdx) => ({
     offset: s,
     length: e - s,
@@ -1314,9 +1435,8 @@ function buildFetchRangeOptions(
 
 function serializeSpecs(
   specs: ReadonlyArray<readonly [string, Pin]>,
-  directUrls: readonly string[],
 ): SerializedTargetSpec[] {
-  return specs.map(([outPath, specPin], index) => ({
+  return specs.map(([outPath, specPin]) => ({
     outPath,
     repo: specPin.model.repo,
     revision: specPin.model.revision,
@@ -1326,13 +1446,13 @@ function serializeSpecs(
     baseUrl: specPin.model.baseUrl,
     bounds: specPin.bounds,
     digests: specPin.digests,
-    directUrl: directUrls[index]!,
   }))
 }
 
 async function executeWorkerJob(
   job: RangeJob,
   data: DownloadWorkerData,
+  directUrls: readonly string[],
   models: readonly Model[],
   fds: readonly number[],
   connPool: KeepAlivePool,
@@ -1344,11 +1464,11 @@ async function executeWorkerJob(
     spec.bounds,
     spec.digests,
     job.first,
-    data.groupRanges,
+    job.count,
   )
   const fetchOpts = buildFetchRangeOptions(
     parts,
-    spec.directUrl,
+    directUrls[job.targetIdx]!,
     fds[job.targetIdx]!,
     connPool,
     signal,
@@ -1382,9 +1502,22 @@ async function executeWorkerJob(
 async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
   const shared = new Int32Array(data.sharedBuffer)
   const abortController = new AbortController()
+  let resolveStart!: (urls: readonly string[] | null) => void
+  let startSettled = false
+  const startPromise = new Promise<readonly string[] | null>(resolvePromise => {
+    resolveStart = urls => {
+      if (!startSettled) {
+        startSettled = true
+        resolvePromise(urls)
+      }
+    }
+  })
   const onMessage = (msg: unknown) => {
-    if (isAbortMessage(msg)) {
+    if (isStartMessage(msg)) {
+      resolveStart(msg.directUrls)
+    } else if (isAbortMessage(msg)) {
       abortController.abort()
+      resolveStart(null)
     }
   }
   parentPort?.on('message', onMessage)
@@ -1422,6 +1555,10 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
     if (Atomics.load(shared, SHARED_ABORT) !== 0) {
       return
     }
+    const directUrls = await startPromise
+    if (directUrls === null || Atomics.load(shared, SHARED_ABORT) !== 0) {
+      return
+    }
     const models = data.specs.map(
       spec =>
         new Model(
@@ -1450,6 +1587,7 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
           const retries = await executeWorkerJob(
             data.jobs[idx]!,
             data,
+            directUrls,
             models,
             fds,
             connPool,
@@ -1481,12 +1619,23 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
   }
 }
 
+async function allocateSpecs(
+  specs: ReadonlyArray<readonly [string, Pin]>,
+  allocOptions: AllocateOptions,
+): Promise<void> {
+  await Promise.all(
+    specs.map(([outPath, specPin]) =>
+      allocate(outPath, specPin.model.size, allocOptions),
+    ),
+  )
+}
+
 async function runSingleThreadDownload(
   specs: ReadonlyArray<readonly [string, Pin]>,
   jobs: readonly RangeJob[],
-  groupRanges: number,
   workers: number,
   options: DownloadOptions,
+  allocOptions: AllocateOptions,
 ): Promise<number> {
   const fds: number[] = []
   const poolOptions: KeepAlivePoolOptions = {
@@ -1497,11 +1646,14 @@ async function runSingleThreadDownload(
   }
   const connPool = new KeepAlivePool(poolOptions)
   try {
-    const directUrls = await Promise.all(
-      specs.map(([, specPin]) =>
-        resolveDownloadUrl(specPin.model.url, connPool),
+    const [, directUrls] = await Promise.all([
+      allocateSpecs(specs, allocOptions),
+      Promise.all(
+        specs.map(([, specPin]) =>
+          resolveDownloadUrl(specPin.model.url, connPool),
+        ),
       ),
-    )
+    ])
     for (const [outPath] of specs) {
       fds.push(openSync(outPath, 'r+'))
     }
@@ -1515,7 +1667,7 @@ async function runSingleThreadDownload(
         specPin.bounds,
         specPin.digests,
         job.first,
-        groupRanges,
+        job.count,
       )
       const fetchOpts = buildFetchRangeOptions(
         parts,
@@ -1579,21 +1731,24 @@ async function resolveDirectUrlsOnce(
 async function runThreadedDownload(
   specs: ReadonlyArray<readonly [string, Pin]>,
   jobs: readonly RangeJob[],
-  groupRanges: number,
   workers: number,
   numThreads: number,
   options: DownloadOptions,
+  allocOptions: AllocateOptions,
 ): Promise<number> {
-  const directUrls = await resolveDirectUrlsOnce(specs, options.timeoutMs)
+  // Overlap target allocation, HEAD redirect resolution, and V8 worker isolate boot.
+  const prepPromise = Promise.all([
+    allocateSpecs(specs, allocOptions),
+    resolveDirectUrlsOnce(specs, options.timeoutMs),
+  ])
   const sharedBuffer = new SharedArrayBuffer(16)
   const shared = new Int32Array(sharedBuffer)
   const perWorkerConcurrency = Math.max(1, Math.ceil(workers / numThreads))
   const workerDataPayload: DownloadWorkerData = {
     kind: WORKER_DATA_KIND,
     sharedBuffer,
-    specs: serializeSpecs(specs, directUrls),
+    specs: serializeSpecs(specs),
     jobs,
-    groupRanges,
     perWorkerConcurrency,
     range0Ready: options.range0Ready,
     copyBufferSize: options.copyBufferSize,
@@ -1654,6 +1809,18 @@ async function runThreadedDownload(
         }),
       )
     }
+    const [, directUrls] = await prepPromise
+    if (!abortBroadcast) {
+      const startMsg: MainToWorkerMessage = { type: 'start', directUrls }
+      for (const worker of spawned) {
+        try {
+          // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads Worker has no targetOrigin
+          worker.postMessage(startMsg)
+        } catch {
+          // Worker may have already exited.
+        }
+      }
+    }
   } catch (error) {
     triggerAbort(error instanceof Error ? error : new Error(String(error)))
   }
@@ -1687,9 +1854,6 @@ export async function download(
   if (options.sharedMemory !== undefined) {
     allocOptions.sharedMemory = options.sharedMemory
   }
-  for (const [outPath, specPin] of specs) {
-    await allocate(outPath, specPin.model.size, allocOptions)
-  }
 
   const totalBytes = specs.reduce((acc, [, p]) => acc + p.model.size, 0)
   const jobs = buildRangeJobs(specs, groupRanges)
@@ -1706,17 +1870,17 @@ export async function download(
       ? await runThreadedDownload(
           specs,
           jobs,
-          groupRanges,
           workers,
           numThreads,
           options,
+          allocOptions,
         )
       : await runSingleThreadDownload(
           specs,
           jobs,
-          groupRanges,
           workers,
           options,
+          allocOptions,
         )
 
   const totalRanges = specs.reduce((acc, [, p]) => acc + p.bounds.length, 0)

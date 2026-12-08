@@ -49,6 +49,7 @@ import type { ModelFamilyProfile } from './constants.mts'
 import {
   computePrefixCacheEnabled,
   formatSyncFileInCmd,
+  formatSyncFileOutCmd,
   formatSyncInBatchCmd,
   formatSyncOutBatchCmd,
   getModelIdentity,
@@ -148,6 +149,7 @@ export interface GenerateOptions {
   onToken?:
     | ((tokens: readonly number[]) => Promise<boolean> | boolean)
     | undefined
+  batchTokenDrain?: boolean | undefined
   sampler?: Record<string, unknown> | null | undefined
   signal?: AbortSignal | undefined
   reuseCheckpoint?: number | undefined
@@ -173,6 +175,7 @@ export interface MetalAdapterOptions {
   modelFamily?: string | null | undefined
   modelProfile?: ModelFamilyProfile | undefined
   waitForStageFile?: string | null | undefined
+  prefixReadyFile?: string | null | undefined
   stageWaitTimeoutMs?: number | undefined
   prefixCacheDir?: string | null | undefined
   lockTimeoutMs?: number | undefined
@@ -214,6 +217,7 @@ interface GenerateRunContext {
   readonly onToken:
     | ((tokens: readonly number[]) => Promise<boolean> | boolean)
     | undefined
+  readonly batchTokenDrain: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
   readonly guestSaveCheckpoint: number
@@ -761,6 +765,30 @@ function resolvePrefixCacheDir(
       ? options.prefixCacheDir
       : (env['AIAH_METAL_PREFIX_CACHE_DIR'] ?? null)
   return raw !== null && raw.length > 0 ? raw : null
+}
+
+function resolvePrefixReadyFile(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw =
+    options.prefixReadyFile !== undefined
+      ? options.prefixReadyFile
+      : (env['AIAH_METAL_PREFIX_READY_FILE'] ?? null)
+  return raw !== null && raw.length > 0 ? raw : null
+}
+
+function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
+  if (
+    !Array.isArray(rawTokens) ||
+    rawTokens.length === 0 ||
+    rawTokens.some(
+      (t): boolean => typeof t !== 'number' || !Number.isInteger(t) || t < 0,
+    )
+  ) {
+    return null
+  }
+  return rawTokens as number[]
 }
 
 function resolveRuntimeIo(
@@ -1326,6 +1354,7 @@ export class MetalAdapter {
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
   private readonly _waitForStageFilePath: string | null
+  private readonly _prefixReadyFilePath: string | null
   private readonly _stageWaitTimeoutMs: number
   private readonly _startWarmGuest: boolean
   private readonly _guestLauncherPath: string
@@ -1351,6 +1380,10 @@ export class MetalAdapter {
 
   private _tokenizer: TokenizerClient | TokenizerFn | null
   private _initialized = false
+  private _closing = false
+  private _persistentPrefixLoaded = false
+  private _prefixLoadPromise: Promise<void> | null = null
+  private _tokenizerInitPromise: Promise<void> | null = null
   private _activeChild: ChildProcess | null = null
   private _warmProc: ChildProcess | null = null
   private _warmReader: LineReader | null = null
@@ -1370,8 +1403,9 @@ export class MetalAdapter {
   private _lastTemplateKey: string | null = null
   private _lastTemplateTokens: number[] | null = null
   private _lastTemplateOpensThink = false
+  private _lastTokenizeStatePreserved = false
   private readonly _staticProbeCache = new Map<string, number[]>()
-  private _lastStaticProbeUsedIpc = false
+  private _lastStaticProbeClobberedState = false
 
   private _pendingReasoningBudget = 0
   private _pendingEndThinkToken = 0
@@ -1424,6 +1458,7 @@ export class MetalAdapter {
     this._tokenizer = options.tokenizer ?? null
     this._tokenizerFactory = options.tokenizerFactory
     this._waitForStageFilePath = options.waitForStageFile ?? null
+    this._prefixReadyFilePath = resolvePrefixReadyFile(options, this._env)
     this._startWarmGuest = options.startWarmGuest ?? false
     const timing = resolveTimingConfig(options)
     this._stageWaitTimeoutMs = timing.stageWaitTimeoutMs
@@ -1615,6 +1650,7 @@ export class MetalAdapter {
   }
 
   async close(): Promise<void> {
+    this._closing = true
     await this.prefixCache.joinPersist()
     await this._awaitWarmBootTimeout()
     await this._closeWarmGuest()
@@ -1655,7 +1691,9 @@ export class MetalAdapter {
     tools: readonly NormalizedTool[] | null = null,
     toolChoice: string | null = null,
     parallelToolCalls = true,
+    preserveState = false,
   ): Promise<number[]> {
+    this._lastTokenizeStatePreserved = false
     const templatePayload = buildTemplatePayload(
       messages,
       responseFormat,
@@ -1663,42 +1701,59 @@ export class MetalAdapter {
       toolChoice,
       parallelToolCalls,
     )
-    let templateKey: string | null = null
-    if (isTokenizerClient(this._tokenizer)) {
-      templateKey = stableStringify(templatePayload)
-      if (
-        templateKey === this._lastTemplateKey &&
-        this._lastTemplateTokens !== null
-      ) {
-        this.lastPromptOpensThink = this._lastTemplateOpensThink
-        return [...this._lastTemplateTokens]
-      }
+    const templateKey =
+      !preserveState && isTokenizerClient(this._tokenizer)
+        ? stableStringify(templatePayload)
+        : null
+    const cached = this._lookupCachedTemplateTokens(templateKey)
+    if (cached !== null) {
+      return cached
     }
-    const opensThink = await this._applyPromptTemplate(
-      templatePayload as unknown as Record<string, unknown>,
+    const requestPayload: Record<string, unknown> = {
+      ...(templatePayload as unknown as Record<string, unknown>),
+      return_tokens: true,
+      ...(preserveState ? { preserve_state: true } : {}),
+    }
+    const applied = await this._applyPromptTemplate(
+      requestPayload,
+      !preserveState,
     )
-    const encoded = await this.tokenizerRequest('prompt-tokens', {})
-    const rawTokens = encoded['tokens']
+    const tokens = applied.tokens ?? (await this._fetchFallbackPromptTokens())
+    if (templateKey !== null) {
+      this._lastTemplateKey = templateKey
+      this._lastTemplateTokens = [...tokens]
+      this._lastTemplateOpensThink = applied.opensThink
+    }
+    this._lastTokenizeStatePreserved =
+      preserveState && (applied.statePreserved || applied.tokens !== null)
+    return tokens
+  }
+
+  private _lookupCachedTemplateTokens(
+    templateKey: string | null,
+  ): number[] | null {
     if (
-      !Array.isArray(rawTokens) ||
-      rawTokens.length === 0 ||
-      rawTokens.some(
-        (t): boolean => typeof t !== 'number' || !Number.isInteger(t) || t < 0,
-      )
+      templateKey === null ||
+      templateKey !== this._lastTemplateKey ||
+      this._lastTemplateTokens === null
     ) {
+      return null
+    }
+    this.lastPromptOpensThink = this._lastTemplateOpensThink
+    return [...this._lastTemplateTokens]
+  }
+
+  private async _fetchFallbackPromptTokens(): Promise<number[]> {
+    const encoded = await this.tokenizerRequest('prompt-tokens', {})
+    const parsed = parseOptionalPromptTokens(encoded['tokens'])
+    if (parsed === null) {
       throw new AdapterError(
         'Tokenizer helper returned invalid token IDs',
         502,
         'tokenizer_error',
       )
     }
-    const tokens = rawTokens as number[]
-    if (templateKey !== null) {
-      this._lastTemplateKey = templateKey
-      this._lastTemplateTokens = [...tokens]
-      this._lastTemplateOpensThink = opensThink
-    }
-    return tokens
+    return parsed
   }
 
   async promptTokens(body: unknown): Promise<number> {
@@ -1761,7 +1816,7 @@ export class MetalAdapter {
     parallelToolCalls = true,
     fullTokens: readonly number[] | null = null,
   ): Promise<number> {
-    this._lastStaticProbeUsedIpc = false
+    this._lastStaticProbeClobberedState = false
     if (!Array.isArray(messages) || messages.length === 0) {
       return 0
     }
@@ -1976,14 +2031,47 @@ export class MetalAdapter {
     this._applyTokenizerModelInfo()
   }
 
-  private async _waitForStageFile(stageFilePath: string): Promise<void> {
+  private async _waitForFile(filePath: string, label: string): Promise<void> {
     const deadline = performance.now() + this._stageWaitTimeoutMs
-    while (!existsSync(stageFilePath)) {
+    while (!existsSync(filePath)) {
+      if (this._closing) {
+        throw new Error(`Aborted waiting for ${label}: ${filePath}`)
+      }
       if (performance.now() >= deadline) {
-        throw new Error(`Timed out waiting for stage file: ${stageFilePath}`)
+        throw new Error(`Timed out waiting for ${label}: ${filePath}`)
       }
       await delay(STAGE_POLL_INTERVAL_MS)
     }
+  }
+
+  private async _ensurePersistentPrefixCacheLoaded(): Promise<void> {
+    if (this._persistentPrefixLoaded || this._prefixReadyFilePath === null) {
+      return
+    }
+    if (this._prefixLoadPromise !== null) {
+      return this._prefixLoadPromise
+    }
+    const readyFilePath = this._prefixReadyFilePath
+    const promise = (async () => {
+      if (this._tokenizerInitPromise !== null) {
+        await this._tokenizerInitPromise
+      }
+      await this._waitForFile(readyFilePath, 'prefix ready file')
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
+    })().catch((error: unknown) => {
+      if (this._prefixLoadPromise === promise) {
+        this._prefixLoadPromise = null
+      }
+      throw error
+    })
+    this._prefixLoadPromise = promise
+    return promise
   }
 
   private async _initWithStageWait(
@@ -1993,7 +2081,7 @@ export class MetalAdapter {
     // Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
     // up in parallel while guest ELF / MTP staging finishes.
     await this._initTokenizer()
-    await this._waitForStageFile(stageFilePath)
+    await this._waitForFile(stageFilePath, 'stage file')
     // Refresh model stat identity AFTER staging/download finishes, since
     // download-model updates model.gguf mtime while writing ranges 1..N.
     this._refreshModelMetadata(modelPath)
@@ -2002,11 +2090,14 @@ export class MetalAdapter {
       this._explicitDraftModel,
       this._env,
     )
-    if (
-      this.prefixCache.prefixCacheEnabled &&
-      this.prefixCache.prefixCacheDir !== null
-    ) {
-      this.prefixCache.loadPersistentPrefixCache()
+    if (this._prefixReadyFilePath === null) {
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
     }
     if (this._startWarmGuest) {
       this.startWarmGuestBackground()
@@ -2014,16 +2105,33 @@ export class MetalAdapter {
   }
 
   private async _initWithoutStageWait(): Promise<void> {
-    const deferWarmForCache = this.prefixCache.prefixCacheDir !== null
+    const deferWarmForCache =
+      this.prefixCache.prefixCacheDir !== null &&
+      this._prefixReadyFilePath === null
+    let resolveTokenizerInit!: () => void
+    const tokenizerInitDone = new Promise<void>(resolveDone => {
+      resolveTokenizerInit = resolveDone
+    })
+    this._tokenizerInitPromise = tokenizerInitDone
     if (!deferWarmForCache && this._startWarmGuest) {
       this.startWarmGuestBackground()
     }
-    await this._initTokenizer()
-    if (
-      this.prefixCache.prefixCacheEnabled &&
-      this.prefixCache.prefixCacheDir !== null
-    ) {
-      this.prefixCache.loadPersistentPrefixCache()
+    try {
+      await this._initTokenizer()
+    } finally {
+      if (this._tokenizerInitPromise === tokenizerInitDone) {
+        this._tokenizerInitPromise = null
+      }
+      resolveTokenizerInit()
+    }
+    if (this._prefixReadyFilePath === null) {
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
     }
     if (deferWarmForCache && this._startWarmGuest) {
       this.startWarmGuestBackground()
@@ -2031,6 +2139,7 @@ export class MetalAdapter {
   }
 
   private async _cleanupFailedInit(): Promise<void> {
+    this._closing = true
     await this._awaitWarmBootTimeout()
     await this._closeWarmGuest()
     if (isTokenizerClient(this._tokenizer)) {
@@ -2057,6 +2166,8 @@ export class MetalAdapter {
         this._warmSyncCommand(
           formatSyncFileInCmd(checkpoint, filePath, slices),
         ),
+      syncFileOut: (filePath, slices) =>
+        this._warmSyncCommand(formatSyncFileOutCmd(filePath, slices)),
       syncInBatch: slices =>
         this._warmSyncCommand(formatSyncInBatchCmd(slices)),
       syncOutBatch: slices =>
@@ -2186,6 +2297,7 @@ export class MetalAdapter {
       )
     }
     try {
+      await this._ensurePersistentPrefixCacheLoaded()
       await this.prefixCache.hydrateWarmGuest()
     } catch (error: unknown) {
       await this._closeWarmGuestLocked()
@@ -2307,11 +2419,17 @@ export class MetalAdapter {
 
   private async _applyPromptTemplate(
     templatePayload: Record<string, unknown>,
-  ): Promise<boolean> {
-    const template = await this.tokenizerRequest(
-      'apply-template',
-      templatePayload,
-    )
+    updateThinkState = true,
+  ): Promise<{
+    readonly opensThink: boolean
+    readonly tokens: number[] | null
+    readonly statePreserved: boolean
+  }> {
+    const template =
+      isTokenizerClient(this._tokenizer) &&
+      typeof this._tokenizer.applyTemplate === 'function'
+        ? await this._tokenizer.applyTemplate(templatePayload)
+        : await this.tokenizerRequest('apply-template', templatePayload)
     const prompt = template['prompt']
     if (typeof prompt !== 'string') {
       throw new AdapterError(
@@ -2325,8 +2443,14 @@ export class MetalAdapter {
       this._profile.thinkStartTag,
       this._profile.thinkEndTag,
     )
-    this.lastPromptOpensThink = opensThink
-    return opensThink
+    if (updateThinkState) {
+      this.lastPromptOpensThink = opensThink
+    }
+    return {
+      opensThink,
+      tokens: parseOptionalPromptTokens(template['tokens']),
+      statePreserved: template['state_preserved'] === true,
+    }
   }
 
   private async _restoreTemplateState(
@@ -2345,11 +2469,11 @@ export class MetalAdapter {
       parallelToolCalls,
     )
     const templateKey = stableStringify(templatePayload)
-    const opensThink = await this._applyPromptTemplate(
+    const applied = await this._applyPromptTemplate(
       templatePayload as unknown as Record<string, unknown>,
     )
     this._lastTemplateKey = templateKey
-    this._lastTemplateOpensThink = opensThink
+    this._lastTemplateOpensThink = applied.opensThink
     this._lastTemplateTokens = tokens !== null ? [...tokens] : null
   }
 
@@ -2390,7 +2514,8 @@ export class MetalAdapter {
         return cached
       }
     }
-    this._lastStaticProbeUsedIpc = true
+    this._lastTokenizeStatePreserved = false
+    this._lastStaticProbeClobberedState = true
     let staticTokens: number[]
     try {
       staticTokens = await this.tokenizePrompt(
@@ -2399,7 +2524,9 @@ export class MetalAdapter {
         tools,
         toolChoice,
         parallelToolCalls,
+        true,
       )
+      this._lastStaticProbeClobberedState = !this._lastTokenizeStatePreserved
     } catch (error: unknown) {
       if (error instanceof AdapterError) {
         return null
@@ -2603,6 +2730,7 @@ export class MetalAdapter {
       count,
       sampler: options.sampler ?? null,
       onToken: options.onToken,
+      batchTokenDrain: options.batchTokenDrain ?? false,
       reuseCheckpoint,
       saveCheckpoint,
       guestSaveCheckpoint,
@@ -2719,6 +2847,7 @@ export class MetalAdapter {
     ctx: GenerateRunContext,
     activeHints: readonly number[][],
   ): Promise<void> {
+    await this._ensurePersistentPrefixCacheLoaded()
     if (this.prefixCache.deferredPrefixBin !== null) {
       this.prefixCache.materializeDeferredPrefixBin()
     }
@@ -3035,10 +3164,10 @@ export class MetalAdapter {
     return !ctx.run.transition(GuestRunState.RUNNING)
   }
 
-  private async _handleTokenEvent(
+  private _parseAndRecordTokenLine(
     ctx: GenerateRunContext,
     line: string,
-  ): Promise<boolean> {
+  ): number {
     const value = line.slice(6).trim()
     if (!DECIMAL_RE.test(value)) {
       throw new AdapterError(
@@ -3047,9 +3176,36 @@ export class MetalAdapter {
         'guest_error',
       )
     }
-    ctx.generated.push(Number.parseInt(value, 10))
+    const tokenId = Number.parseInt(value, 10)
+    ctx.generated.push(tokenId)
     if (ctx.firstTokenMs === null) {
       ctx.firstTokenMs = round1(performance.now() - ctx.startedAt)
+    }
+    return tokenId
+  }
+
+  private async _handleTokenEvent(
+    ctx: GenerateRunContext,
+    line: string,
+  ): Promise<boolean> {
+    const firstToken = this._parseAndRecordTokenLine(ctx, line)
+    let hitStopToken = this._stopTokenIds.has(firstToken)
+    if (
+      ctx.reader !== null &&
+      (ctx.batchTokenDrain || ctx.onToken === undefined) &&
+      !hitStopToken
+    ) {
+      while (!ctx.run.isTerminal) {
+        const nextLine = ctx.reader.tryReadBufferedLineWithPrefix('token ')
+        if (nextLine === null) {
+          break
+        }
+        const nextToken = this._parseAndRecordTokenLine(ctx, nextLine)
+        if (this._stopTokenIds.has(nextToken)) {
+          hitStopToken = true
+          break
+        }
+      }
     }
     if (ctx.onToken === undefined) {
       return false
@@ -3357,6 +3513,7 @@ export class MetalAdapter {
       this.invalidatePrefixCache()
       return { reuseCheckpoint: 0, saveCheckpoint: 0 }
     }
+    await this._ensurePersistentPrefixCacheLoaded()
     let staticCheckpoint = 0
     if (
       (this.prefixCache.prefixCacheDir !== null || this.canUseWarmGuest()) &&
@@ -3378,7 +3535,10 @@ export class MetalAdapter {
         validated.parallelToolCalls,
         tokens,
       )
-      if (isTokenizerClient(this._tokenizer) && this._lastStaticProbeUsedIpc) {
+      if (
+        isTokenizerClient(this._tokenizer) &&
+        this._lastStaticProbeClobberedState
+      ) {
         await this._restoreTemplateState(
           validated.messages,
           validated.responseFormat,
@@ -3457,6 +3617,7 @@ export class MetalAdapter {
       onToken: inspectEachToken
         ? current => tracker.emitProgress(current)
         : undefined,
+      batchTokenDrain: true,
       sampler,
       signal: req.signal,
       reuseCheckpoint: req.reuseCheckpoint,
