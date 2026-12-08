@@ -2369,8 +2369,8 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     )
     expect(textRes.text).toBe('hello world!')
     expect(streamedDeltas.join('')).toBe('hello world!')
-    // 1 streaming batch decode + 1 final assemble decode = 2 total (would be 6+ without batch drain!).
-    expect(decodeCalls).toHaveLength(2)
+    // 1 streaming batch decode + cached final assemble reuse = 1 total (would be 6+ without batch drain!).
+    expect(decodeCalls).toHaveLength(1)
     expect(decodeCalls[0]).toEqual([10, 11, 12, 13, 14])
 
     // 2. Stop sequence inside a multi-token burst truncates cleanly and never emits post-stop text.
@@ -2407,9 +2407,10 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(stopRes.text).toBe('hello ')
     expect(stopRes.finishReason).toBe('stop')
     expect(stopDeltas.join('')).toBe('hello ')
-    expect(decodeCalls).toHaveLength(2)
+    expect(decodeCalls).toHaveLength(1)
 
-    // 3. Tool streaming burst invokes parse-chat once for the 5-token batch (plus 1 final parse-chat).
+    // 3. Tool streaming burst invokes parse-chat once for the 5-token batch (plus 1 final parse-chat) and 0 detokenize IPCs.
+    decodeCalls.length = 0
     parseChatCalls.length = 0
     const adapterTool = registerAdapter(
       new MetalAdapter({
@@ -2447,9 +2448,10 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       { onTool: () => {} },
     )
     expect(toolRes.text).toBe('hello world!')
-    // 1 partial batch parse-chat + 1 final parse-chat = 2 (would be 6+ without batch drain!).
+    // 1 partial batch parse-chat + 1 final parse-chat = 2 (would be 6+ without batch drain!), and 0 detokenize IPCs.
     expect(parseChatCalls).toHaveLength(2)
     expect(parseChatCalls[0]).toEqual([10, 11, 12, 13, 14])
+    expect(decodeCalls).toEqual([])
   })
 
   it('overlaps init-sampler with _ensureWarmGuest(), records warm_wait_ms/init_sampler_ms, and re-runs on respawn', async () => {
@@ -3149,5 +3151,302 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
 
     await adapter.close()
     expect(kvmCommands).toEqual(['go', 'sync-file-out', 'go', 'quit'])
+  })
+
+  it('uses 1 detokenize IPC per steady-state token in _incrementalDecode and preserves BPE leading-space and UTF-8 boundaries', async () => {
+    // 1. Steady-state rolling window: 48 tokens arriving 1-by-1 use 1 IPC per step
+    // (only 1 extra IPC when sliding the window at token 33) and 0 duplicate final decode IPC.
+    const vocab = new Map<number, Buffer>()
+    for (let i = 1000; i <= 1080; i++) {
+      vocab.set(i, Buffer.from(` t${i}`, 'utf8'))
+    }
+    // Special tokens: pure space token (BPE add_space_prefix torture test) and 4-byte emoji UTF-8 byte tokens.
+    const SPACE_TOK = 2000
+    const EMOJI_B0 = 2001
+    const EMOJI_B1 = 2002
+    const EMOJI_B2 = 2003
+    const EMOJI_B3 = 2004
+    vocab.set(SPACE_TOK, Buffer.from(' ', 'utf8'))
+    vocab.set(EMOJI_B0, Buffer.from([0xf0]))
+    vocab.set(EMOJI_B1, Buffer.from([0x9f]))
+    vocab.set(EMOJI_B2, Buffer.from([0x98]))
+    vocab.set(EMOJI_B3, Buffer.from([0x80]))
+
+    // Simulate llama_detokenize with add_space_prefix=true: strip one leading ASCII space on tokens[0].
+    const decodeLikeLlama = (toks: readonly number[]): string => {
+      const pieces: Buffer[] = []
+      for (let i = 0; i < toks.length; i++) {
+        let piece = vocab.get(toks[i]!) ?? Buffer.alloc(0)
+        if (i === 0 && piece.length > 0 && piece[0] === 0x20) {
+          piece = piece.subarray(1)
+        }
+        pieces.push(piece)
+      }
+      return Buffer.concat(pieces).toString('utf8')
+    }
+
+    const decodeCalls: number[][] = []
+    const makeStreamAdapter = (outToks: readonly number[]): MetalAdapter => {
+      const adapter = registerAdapter(
+        new MetalAdapter({
+          guestDir: '/tmp/guest',
+          tokenizer: (op, payload) => {
+            if (op === 'apply-template') {
+              return { prompt: 'user' }
+            }
+            if (op === 'prompt-tokens') {
+              return { tokens: [1, 2, 3] }
+            }
+            if (op === 'detokenize') {
+              const toks = payload['tokens'] as number[]
+              decodeCalls.push([...toks])
+              return { content: decodeLikeLlama(toks) }
+            }
+            throw new Error(`unexpected op ${op}`)
+          },
+        }),
+      )
+      vi.spyOn(adapter, 'generate').mockImplementation(
+        async (_tokens, _count, options) => {
+          for (let i = 0; i < outToks.length; i++) {
+            await options?.onToken?.(outToks.slice(0, i + 1))
+          }
+          return [...outToks]
+        },
+      )
+      return adapter
+    }
+
+    // 48 tokens with consecutive SPACE_TOK right across the window-slide boundary (indices 28..33).
+    const steadyToks = [
+      ...makeRange(28, 1000),
+      SPACE_TOK,
+      SPACE_TOK,
+      SPACE_TOK,
+      SPACE_TOK,
+      SPACE_TOK,
+      SPACE_TOK,
+      ...makeRange(14, 1040),
+    ]
+    const adapterSteady = makeStreamAdapter(steadyToks)
+    const steadyChunks: string[] = []
+    const steadyRes = await adapterSteady.completion(
+      { messages: [{ role: 'user', content: 'hi' }], stream: true },
+      {
+        onText: delta => {
+          steadyChunks.push(delta)
+        },
+      },
+    )
+    const expectedSteady = decodeLikeLlama(steadyToks)
+    expect(steadyChunks.join('')).toBe(expectedSteady)
+    expect(steadyRes.text).toBe(expectedSteady)
+    // 32 steps (1 IPC each) + 1 re-anchor at token 33 (2 IPCs) + 15 steady-state steps (1 IPC each) + 0 final dup = 49 IPCs
+    // (previously 8 + 40*2 + 1 = 89 IPCs!).
+    expect(decodeCalls).toHaveLength(49)
+    expect(
+      Math.max(...decodeCalls.map(call => call.length)),
+    ).toBeLessThanOrEqual(32)
+
+    // 2. Multi-byte UTF-8 split across 4 byte-fallback tokens BOTH inside initial window (indices 10..13)
+    // and after sliding window (indices 38..41): never emits U+FFFD, emits exact emoji on final byte.
+    decodeCalls.length = 0
+    const utf8Toks = [
+      ...makeRange(10, 1000),
+      EMOJI_B0,
+      EMOJI_B1,
+      EMOJI_B2,
+      EMOJI_B3,
+      ...makeRange(24, 1020),
+      EMOJI_B0,
+      EMOJI_B1,
+      EMOJI_B2,
+      EMOJI_B3,
+      ...makeRange(5, 1050),
+    ]
+    const adapterUtf8 = makeStreamAdapter(utf8Toks)
+    const utf8Chunks: string[] = []
+    const utf8Res = await adapterUtf8.completion(
+      { messages: [{ role: 'user', content: 'emoji' }], stream: true },
+      {
+        onText: delta => {
+          expect(delta).not.toContain('\ufffd')
+          utf8Chunks.push(delta)
+        },
+      },
+    )
+    const expectedUtf8 = decodeLikeLlama(utf8Toks)
+    expect(expectedUtf8).toContain('😀')
+    expect(utf8Chunks.join('')).toBe(expectedUtf8)
+    expect(utf8Res.text).toBe(expectedUtf8)
+
+    // 3. Trailing incomplete UTF-8 at end of stream still fails closed even when cached decode is reused.
+    decodeCalls.length = 0
+    const truncatedUtf8Toks = [...makeRange(10, 1000), EMOJI_B0, EMOJI_B1]
+    const adapterTruncated = makeStreamAdapter(truncatedUtf8Toks)
+    await expect(
+      adapterTruncated.completion(
+        { messages: [{ role: 'user', content: 'cut' }], stream: true },
+        { onText: () => {} },
+      ),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: 'invalid_model_output',
+      message: 'Guest output contains an incomplete UTF-8 sequence',
+    })
+    // Reused cached decode from streaming without a duplicate final detokenize IPC.
+    expect(decodeCalls).toHaveLength(truncatedUtf8Toks.length)
+  })
+
+  it('skips redundant detokenize IPC on tool completions without stop sequences and reuses cached decode otherwise', async () => {
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          parameters: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          },
+        },
+      },
+    ]
+
+    const detokenizeCalls: number[][] = []
+    const parseChatRequests: Array<Record<string, unknown>> = []
+    let parseChatResponse: Record<string, unknown> = {
+      message: {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'get_weather', arguments: '{"city":"NYC"}' },
+          },
+        ],
+      },
+    }
+
+    const makeToolAdapter = (outToks: readonly number[]): MetalAdapter => {
+      const adapter = registerAdapter(
+        new MetalAdapter({
+          guestDir: '/tmp/guest',
+          tokenizer: (op, payload) => {
+            if (op === 'apply-template') {
+              return { prompt: 'user' }
+            }
+            if (op === 'prompt-tokens') {
+              return { tokens: [1, 2, 3] }
+            }
+            if (op === 'detokenize') {
+              const toks = payload['tokens'] as number[]
+              detokenizeCalls.push([...toks])
+              return { content: toks.map(id => `tok${id}`).join(' ') }
+            }
+            if (op === 'parse-chat') {
+              parseChatRequests.push({ ...payload })
+              return parseChatResponse
+            }
+            throw new Error(`unexpected op ${op}`)
+          },
+        }),
+      )
+      vi.spyOn(adapter, 'generate').mockImplementation(
+        async (_tokens, _count, options) => {
+          if (options?.onToken !== undefined) {
+            await options.onToken([...outToks])
+          }
+          return [...outToks]
+        },
+      )
+      return adapter
+    }
+
+    // 1. Non-streaming tool call without stop sequences: 0 detokenize IPCs, parse-chat receives tokens directly.
+    const adapter1 = makeToolAdapter([10, 11, 12, 248_046])
+    const res1 = await adapter1.completion({
+      messages: [{ role: 'user', content: 'weather?' }],
+      tools,
+      tool_choice: 'auto',
+    })
+    expect(detokenizeCalls).toEqual([])
+    expect(parseChatRequests).toEqual([{ tokens: [10, 11, 12] }])
+    expect(res1.finishReason).toBe('tool_calls')
+    expect(res1.toolCalls).toHaveLength(1)
+    expect(res1.toolCalls[0]!.name).toBe('get_weather')
+    expect(res1.toolCalls[0]!.arguments).toEqual({ city: 'NYC' })
+
+    // 2. Tool call WITH stop sequence still detokenizes, trims at stop sequence, and passes content to parse-chat.
+    detokenizeCalls.length = 0
+    parseChatRequests.length = 0
+    parseChatResponse = {
+      message: { role: 'assistant', content: 'tok10 ', tool_calls: [] },
+    }
+    const adapter2 = makeToolAdapter([10, 11, 12, 248_046])
+    const res2 = await adapter2.completion({
+      messages: [{ role: 'user', content: 'weather?' }],
+      tools,
+      tool_choice: 'auto',
+      stop: ['tok11'],
+    })
+    expect(detokenizeCalls).toEqual([[10, 11, 12]])
+    expect(parseChatRequests).toEqual([
+      { tokens: [10, 11, 12], partial: true },
+      { content: 'tok10 ' },
+    ])
+    expect(res2.text).toBe('tok10 ')
+    expect(res2.finishReason).toBe('stop')
+
+    // 3. tool_choice='none' with streaming onText reuses cached streaming decode (1 detokenize IPC total, not 2).
+    detokenizeCalls.length = 0
+    parseChatRequests.length = 0
+    parseChatResponse = {
+      message: {
+        role: 'assistant',
+        content: 'tok10 tok11 tok12',
+        tool_calls: [],
+      },
+    }
+    const streamedNone: string[] = []
+    const adapter3 = makeToolAdapter([10, 11, 12, 248_046])
+    const res3 = await adapter3.completion(
+      {
+        messages: [{ role: 'user', content: 'plain text' }],
+        tools,
+        tool_choice: 'none',
+        stream: true,
+      },
+      {
+        onText: delta => {
+          streamedNone.push(delta)
+        },
+      },
+    )
+    expect(detokenizeCalls).toEqual([[10, 11, 12]])
+    expect(parseChatRequests).toEqual([{ tokens: [10, 11, 12] }])
+    expect(streamedNone.join('')).toBe('tok10 tok11 tok12')
+    expect(res3.text).toBe('tok10 tok11 tok12')
+
+    // 4. Incomplete UTF-8 returned by parse-chat when skipping detokenize still fails closed.
+    detokenizeCalls.length = 0
+    parseChatRequests.length = 0
+    parseChatResponse = {
+      message: { role: 'assistant', content: 'broken\ufffd', tool_calls: [] },
+    }
+    const adapter4 = makeToolAdapter([10, 11, 248_046])
+    await expect(
+      adapter4.completion({
+        messages: [{ role: 'user', content: 'bad utf8' }],
+        tools,
+        tool_choice: 'auto',
+      }),
+    ).rejects.toMatchObject({
+      status: 502,
+      code: 'invalid_model_output',
+      message: 'Guest output contains an incomplete UTF-8 sequence',
+    })
+    expect(detokenizeCalls).toEqual([])
   })
 })

@@ -659,7 +659,7 @@ export async function stageGuest(
 function shouldWriteTail(): boolean {
   return (
     process.env['AIAH_METAL_VMM'] === 'qemu' ||
-    process.env['AIAH_METAL_SKIP_TAIL'] !== 'true'
+    process.env['AIAH_METAL_SKIP_TAIL'] === 'false'
   )
 }
 

@@ -161,6 +161,10 @@ shm_tmp=''
 prefix_sig_file=''
 trap 'if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi; if [[ -n $shm_tmp ]]; then rm -rf -- "$shm_tmp" 2>/dev/null || true; fi; if [[ -n $prefix_sig_file ]]; then rm -f -- "$prefix_sig_file"; fi' EXIT
 prepare_start_ms=$(date +%s%3N)
+prepare_index_to_sh_ms=''
+if [[ ${AIAH_PREPARE_INDEX_START_MS:-} =~ ^[0-9]+$ && $prepare_start_ms =~ ^[0-9]+$ ]]; then
+  prepare_index_to_sh_ms=$(( prepare_start_ms - AIAH_PREPARE_INDEX_START_MS ))
+fi
 pull_pid=''
 if [[ ${INPUT_RUNTIME:-llama-server} != metal ]]; then
   pull_image &
@@ -174,7 +178,8 @@ metal_kvm_dir=''
 metal_mtp_pack=''
 metal_bin_dir=''
 metal_prefix_cache=''
-caches_restore_pid=''
+prefix_restore_pid=''
+ext4_caches_restore_pid=''
 kvm_build_pid=''
 udev_pid=''
 rt_restore_pid=''
@@ -210,11 +215,11 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   else
     metal_prefix_cache="$RUNNER_TEMP/aiah-metal-prefix-cache"
   fi
-  metal_cache_runner_temp="$RUNNER_TEMP"
-  if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 1048576 )); then
+  prefix_cache_runner_temp="$RUNNER_TEMP"
+  if [[ $metal_prefix_cache == /dev/shm/* && -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 1048576 )); then
     shm_tmp="/dev/shm/aiah-prefix-tmp"
     mkdir -p "$shm_tmp"
-    metal_cache_runner_temp="$shm_tmp"
+    prefix_cache_runner_temp="$shm_tmp"
   fi
   prefix_ready_file="$RUNNER_TEMP/aiah-metal-prefix.ready"
   prefix_sig_file="$RUNNER_TEMP/aiah-prefix-sig"
@@ -249,8 +254,15 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     echo "metal_prefix_ready_file=$prefix_ready_file"
     echo "metal_pidfile=$metal_pidfile"
   } >> "$GITHUB_STATE"
-  restore_args=(
-    --job --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" --sig-file "$prefix_sig_file" --ready-file "$prefix_ready_file"
+  # Process 1: restore prefix cache in its own Node process using matching tmpfs
+  # RUNNER_TEMP so large prefix blobs stay 100% on /dev/shm (zero EXDEV, isolated event loop).
+  (
+    cd "$AIAH_ROOT"
+    RUNNER_TEMP="$prefix_cache_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" \
+      --job --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" --sig-file "$prefix_sig_file" --ready-file "$prefix_ready_file" || true
+  ) &
+  prefix_restore_pid=$!
+  ext4_restore_args=(
     --job --key "$bin_key" --path "$metal_bin_dir" --ensure-dir --hit-file "$bin_hit_file" --ready-file "$guest_cache_ready"
     --job --key "$kvm_key" --path "$metal_kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready"
   )
@@ -260,19 +272,19 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
     rt_hit_file="$RUNNER_TEMP/aiah-rt.hit"
     rt_restore_ready="$RUNNER_TEMP/aiah-rt.ready"
     rm -f "$rt_hit_file" "$rt_restore_ready"
-    restore_args+=(
+    ext4_restore_args+=(
       --job --key "$rt_key" --path node_modules --hit-file "$rt_hit_file" --ready-file "$rt_restore_ready"
     )
   fi
-  # Restore all metal caches concurrently in one Node process; each job
-  # touches its own ready-file the instant it finishes.
+  # Process 2: restore all ext4-targeted caches concurrently in one Node process
+  # using real ext4 RUNNER_TEMP (zero EXDEV copies across node_modules / tokenizer / kvm).
   (
     cd "$AIAH_ROOT"
-    RUNNER_TEMP="$metal_cache_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" "${restore_args[@]}" || true
+    "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" "${ext4_restore_args[@]}" || true
   ) &
-  caches_restore_pid=$!
+  ext4_caches_restore_pid=$!
   (
-    while [[ ! -f $kvm_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+    while [[ ! -f $kvm_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
       sleep 0.01
     done
     kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
@@ -293,7 +305,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   if [[ -n $rt_key ]]; then
     (
       cd "$AIAH_ROOT"
-      while [[ ! -f $rt_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+      while [[ ! -f $rt_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
         sleep 0.01
       done
       rt_hit=$(cat "$rt_hit_file" 2>/dev/null || echo false)
@@ -392,11 +404,16 @@ elif ! valid; then
   fi
 fi
 if [[ -n $pull_pid ]]; then wait "$pull_pid"; fi
-echo "Gemma image and verified model prepared: $(( $(date +%s%3N) - prepare_start_ms )) ms"
+prepare_elapsed_ms=$(( $(date +%s%3N) - prepare_start_ms ))
+if [[ -n $prepare_index_to_sh_ms ]]; then
+  echo "Gemma image and verified model prepared: ${prepare_elapsed_ms} ms (index_to_sh=${prepare_index_to_sh_ms} ms)"
+else
+  echo "Gemma image and verified model prepared: ${prepare_elapsed_ms} ms"
+fi
 echo "model=$cached" >> "$GITHUB_OUTPUT"
 if [[ -n $metal_dir ]]; then
-  if [[ -n $caches_restore_pid ]]; then
-    while [[ ! -f $guest_cache_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+  if [[ -n $ext4_caches_restore_pid ]]; then
+    while [[ ! -f $guest_cache_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
       sleep 0.01
     done
   fi
@@ -421,7 +438,7 @@ if [[ -n $metal_dir ]]; then
     } >> "$GITHUB_STATE"
   fi
   # Release any early-started serve.mts (waiting on stage_ready_file) as soon as
-  # staging, KVM build, and udev complete; caches_restore_pid continues in
+  # staging, KVM build, and udev complete; prefix_restore_pid continues in
   # parallel and signals prefix_ready_file upon completion.
   : > "$stage_ready_file"
   if [[ -s $early_serve_flag ]]; then
@@ -450,8 +467,11 @@ if [[ -n $metal_dir ]]; then
         echo 'Metal server announced readiness but failed its health check.' >&2
         exit 1
       fi
-      if [[ -n $caches_restore_pid ]]; then
-        wait "$caches_restore_pid" || true
+      if [[ -n $prefix_restore_pid ]]; then
+        wait "$prefix_restore_pid" || true
+      fi
+      if [[ -n $ext4_caches_restore_pid ]]; then
+        wait "$ext4_caches_restore_pid" || true
       fi
       if [[ -n $prefix_sig_file && -s $prefix_sig_file ]]; then
         pre_sig=$(cat "$prefix_sig_file")

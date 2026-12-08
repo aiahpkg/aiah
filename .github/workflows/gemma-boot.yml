@@ -25,6 +25,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         shell: bash
         run: |
+          (cat /home/runner/runners/*/externals/node24/bin/node || true) </dev/null >/dev/null 2>&1 &
           curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" \
             | tar -xz --strip-components=1 --wildcards \
@@ -76,26 +77,24 @@ jobs:
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
           bin_hit_file="$RUNNER_TEMP/metal-bin.hit"
           kvm_hit_file="$RUNNER_TEMP/metal-kvm.hit"
+          kvm_restore_hit_file="$RUNNER_TEMP/metal-kvm-restore.hit"
+          kvm_restore_ready="$RUNNER_TEMP/metal-kvm-restore.ready"
           guest_cache_ready="$RUNNER_TEMP/metal-bin.ready"
-          rm -f "$bin_hit_file" "$kvm_hit_file" "$guest_cache_ready"
+          rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready"
           weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
           echo "WEIGHTS_DIR=$weights" >> "$GITHUB_ENV"
           guest="$weights/metal"
           (
-            bin_out=$(mktemp)
-            GITHUB_OUTPUT="$bin_out" node .vowen/scripts/cache/restore.mts --key "$bin_key" --path "$metal_bin_dir" || true
-            bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
-            rm -f "$bin_out"
-            mkdir -p "$metal_bin_dir"
-            echo "${bin_hit:-false}" > "$bin_hit_file"
-            : > "$guest_cache_ready"
+            node scripts/boot/metal/restore-caches.mts \
+              --job --key "$bin_key" --path "$metal_bin_dir" --ensure-dir --hit-file "$bin_hit_file" --ready-file "$guest_cache_ready" \
+              --job --key "$kvm_key" --path "$metal_kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready" || true
           ) &
-          bin_pid=$!
+          caches_restore_pid=$!
           (
-            kvm_out=$(mktemp)
-            GITHUB_OUTPUT="$kvm_out" node .vowen/scripts/cache/restore.mts --key "$kvm_key" --path "$metal_kvm_dir" || true
-            kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
-            rm -f "$kvm_out"
+            while [[ ! -f $kvm_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
             mkdir -p "$metal_kvm_dir"
             if [[ "${kvm_hit:-false}" == "true" && -x "$metal_kvm_dir/aiah-kvm" && -x "$metal_kvm_dir/aiah-mtp-pack" ]]; then
               echo true > "$kvm_hit_file"
@@ -109,7 +108,8 @@ jobs:
           ) &
           kvm_pid=$!
           AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch "$guest"
-          wait "$bin_pid" "$kvm_pid"
+          wait "$caches_restore_pid" || true
+          wait "$kvm_pid"
           sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
           diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
@@ -167,6 +167,7 @@ jobs:
           prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
           tok_dir="$RUNNER_TEMP/tokenizer"
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
+          rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
           oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
           tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
           digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
@@ -192,8 +193,26 @@ jobs:
           toolchain_ready="$RUNNER_TEMP/toolchain.ready"
           kvm_ready="$RUNNER_TEMP/kvm.ready"
           kvm_hit_file="$RUNNER_TEMP/kvm.hit"
+          kvm_restore_hit_file="$RUNNER_TEMP/kvm-restore.hit"
+          kvm_restore_ready="$RUNNER_TEMP/kvm-restore.ready"
+          rt_hit_file="$RUNNER_TEMP/rt.hit"
+          rt_restore_ready="$RUNNER_TEMP/rt.ready"
           oracle_hit_file="$RUNNER_TEMP/oracle.hit"
-          rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$oracle_hit_file"
+          oracle_restore_ready="$RUNNER_TEMP/oracle.ready"
+          tok_hit_file="$RUNNER_TEMP/tok.hit"
+          tok_restore_ready="$RUNNER_TEMP/tok.ready"
+          rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$rt_hit_file" "$rt_restore_ready" "$oracle_hit_file" "$oracle_restore_ready" "$tok_hit_file" "$tok_restore_ready"
+
+          # Restore all ext4-targeted caches concurrently in one Node process using
+          # real ext4 RUNNER_TEMP; each job touches its ready-file on completion.
+          (
+            node scripts/boot/metal/restore-caches.mts \
+              --job --key "$kvm_key" --path "$kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready" \
+              --job --key "$rt_key" --path node_modules --hit-file "$rt_hit_file" --ready-file "$rt_restore_ready" \
+              --job --key "$oracle_key" --path "$oracle_dir" --hit-file "$oracle_hit_file" --ready-file "$oracle_restore_ready" \
+              --job --key "$tok_key" --path "$tok_dir" --hit-file "$tok_hit_file" --ready-file "$tok_restore_ready" || true
+          ) &
+          caches_restore_pid=$!
 
           # 1. Verify preinstalled compiler toolchain (clang + GNU ld/objcopy are preinstalled on ubuntu-24.04).
           (
@@ -208,12 +227,12 @@ jobs:
           ) &
           toolchain_pid=$!
 
-          # 2. Restore aiah-kvm-v1 (or compile on miss), configure udev, and fuzz ELF loader.
+          # 2. Configure udev (or compile aiah-kvm on cache miss) and fuzz ELF loader.
           (
-            kvm_out=$(mktemp)
-            GITHUB_OUTPUT="$kvm_out" node .vowen/scripts/cache/restore.mts --key "$kvm_key" --path "$kvm_dir" || true
-            kvm_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$kvm_out" | tail -n 1)
-            rm -f "$kvm_out"
+            while [[ ! -f $kvm_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
             mkdir -p "$kvm_dir"
             if [[ "${kvm_hit:-false}" == "true" && -x "$kvm_dir/aiah-kvm" && -x "$kvm_dir/aiah-mtp-pack" ]]; then
               echo true > "$kvm_hit_file"
@@ -229,13 +248,12 @@ jobs:
           ) &
           kvm_pid=$!
 
-          # 3. Restore minimal runtime deps (aiah-rt-v2) instead of full setup-project.
+          # 3. Install minimal runtime deps (aiah-rt-v2) on cache miss.
           (
-            rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
-            rt_out=$(mktemp)
-            GITHUB_OUTPUT="$rt_out" node .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
-            rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
-            rm -f "$rt_out"
+            while [[ ! -f $rt_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            rt_hit=$(cat "$rt_hit_file" 2>/dev/null || echo false)
             if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
               tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
               sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
@@ -251,22 +269,12 @@ jobs:
           ) &
           rt_pid=$!
 
-          # 4. Restore deterministic llama-server temp=0 oracle cache.
+          # 4. Build pinned native tokenizer helper inline only on cache miss.
           (
-            oracle_out=$(mktemp)
-            GITHUB_OUTPUT="$oracle_out" node .vowen/scripts/cache/restore.mts --key "$oracle_key" --path "$oracle_dir" || true
-            oracle_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$oracle_out" | tail -n 1)
-            rm -f "$oracle_out"
-            echo "${oracle_hit:-false}" > "$oracle_hit_file"
-          ) &
-          oracle_pid=$!
-
-          # 5. Restore pinned native tokenizer helper in parallel (build inline only on cache miss).
-          (
-            tok_out=$(mktemp)
-            GITHUB_OUTPUT="$tok_out" node .vowen/scripts/cache/restore.mts --key "$tok_key" --path "$tok_dir" || true
-            tok_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$tok_out" | tail -n 1)
-            rm -f "$tok_out"
+            while [[ ! -f $tok_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            tok_hit=$(cat "$tok_hit_file" 2>/dev/null || echo false)
             if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" || ! -f "$tok_dir/LICENSE-llama" || ! -f "$tok_dir/LICENSE-smolmaxxing" ]]; then
               mkdir -p "$tok_dir"
               bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
@@ -278,11 +286,13 @@ jobs:
           ) &
           tok_pid=$!
 
-          # 6. Start model download immediately while compilation waits for toolchain.ready.
+          # 5. Start model download immediately while compilation waits for toolchain.ready.
           AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" AIAH_METAL_MTP_PACK_BIN="$kvm_dir/aiah-mtp-pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready" node scripts/boot/metal/build/release.mts "$guest" &
           build_pid=$!
 
-          wait "$oracle_pid"
+          while [[ ! -f $oracle_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+            sleep 0.01
+          done
           oracle_hit=$(cat "$oracle_hit_file" 2>/dev/null || echo false)
           if [[ "$oracle_hit" == "true" && -f "$oracle_dir/oracle.json" ]]; then
             echo "ORACLE_HIT=true" >> "$GITHUB_ENV"
@@ -308,6 +318,7 @@ jobs:
             unset TOKEN auth
           fi
 
+          wait "$caches_restore_pid" || true
           wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
           echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
 

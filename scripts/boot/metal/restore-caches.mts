@@ -175,14 +175,18 @@ async function finalizeRestoreCacheJob(
   if (job.hitFile !== null) {
     writeFileSync(job.hitFile, `${exactHit ? 'true' : 'false'}\n`, 'utf8')
   }
+  // Signal readiness before computing the directory signature so consumers
+  // (e.g. serve.mts prefix-cache hydration) start immediately without waiting
+  // for `find | sort | sha256sum`; callers wait on this process before reading
+  // sigFile.
+  if (job.readyFile !== null) {
+    writeFileSync(job.readyFile, '', 'utf8')
+  }
   if (job.sigFile !== null && job.paths.length > 0) {
     const sig = await computeDirSignature(job.paths[0]!)
     if (sig.length > 0) {
       writeFileSync(job.sigFile, `${sig}\n`, 'utf8')
     }
-  }
-  if (job.readyFile !== null) {
-    writeFileSync(job.readyFile, '', 'utf8')
   }
 }
 

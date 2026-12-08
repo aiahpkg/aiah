@@ -5,16 +5,17 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { closeSync, openSync, readFileSync, writeSync } from 'node:fs'
-import type { FileHandle } from 'node:fs/promises'
 import {
-  open,
-  realpath,
-  rename,
-  rm,
-  truncate,
-  writeFile,
-} from 'node:fs/promises'
+  closeSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
+import { open, realpath, truncate } from 'node:fs/promises'
 import http from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
@@ -299,6 +300,7 @@ export class KeepAlivePool {
     url: string,
     headers?: Record<string, string>,
     signal?: AbortSignal,
+    options?: { stopOnCrossHostRedirect?: boolean },
   ): Promise<PoolResponse> {
     let curUrl = url
     const reqHeaders: Record<string, string> = {
@@ -325,7 +327,19 @@ export class KeepAlivePool {
             `redirect without Location: HTTP ${status}`,
           )
         }
-        curUrl = new URL(location, curUrl).toString()
+        const nextUrl = new URL(location, curUrl)
+        const nextScheme = nextUrl.protocol.slice(0, -1).toLowerCase()
+        // When resolving a signed CDN redirect (e.g. huggingface.co -> cas-bridge.xethub.hf.co),
+        // stop immediately instead of paying a second throwaway TCP+TLS+HEAD RTT to the CDN host.
+        // Same-host multi-hop redirects continue normally, and range GETs still follow redirects.
+        if (
+          options?.stopOnCrossHostRedirect &&
+          (nextScheme === 'http' || nextScheme === 'https') &&
+          nextUrl.host !== parsed.host
+        ) {
+          return { finalUrl: nextUrl.toString(), response }
+        }
+        curUrl = nextUrl.toString()
         continue
       }
       return { finalUrl: curUrl, response }
@@ -469,6 +483,7 @@ export async function resolveDownloadUrl(
       url,
       undefined,
       signal,
+      { stopOnCrossHostRedirect: true },
     )
     await drainResponse(response)
     if (
@@ -498,6 +513,7 @@ export interface CopySegmentsOptions {
   network?: boolean
   copyBufferSize?: number
   timeoutMs?: number
+  onSegmentVerified?: (segmentIndex: number) => void
 }
 
 function writeFullSync(fd: number, chunk: Buffer, position: number): void {
@@ -549,6 +565,7 @@ function advanceSegmentCursor(
   cursor: SegmentCursor,
   take: number,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): void {
   cursor.pos += take
   cursor.remaining -= take
@@ -556,10 +573,12 @@ function advanceSegmentCursor(
     if (cancel?.aborted) {
       throw new DownloadCancelled('range download cancelled')
     }
-    const seg = segments[cursor.index]!
+    const verifiedIndex = cursor.index
+    const seg = segments[verifiedIndex]!
     if (seg.expected !== null && cursor.hash.digest('hex') !== seg.expected) {
       throw new PermanentRangeError('GGUF range failed verification')
     }
+    onSegmentVerified?.(verifiedIndex)
     cursor.index++
     const next = segments[cursor.index]
     if (next) {
@@ -582,6 +601,7 @@ function flushStageSync(
   cursor: SegmentCursor,
   stage: SegmentStage,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): void {
   if (stage.len === 0) {
     return
@@ -594,7 +614,7 @@ function flushStageSync(
   stage.len = 0
   writeFullSync(fd, view, cursor.pos)
   cursor.hash.update(view)
-  advanceSegmentCursor(segments, cursor, view.length, cancel)
+  advanceSegmentCursor(segments, cursor, view.length, cancel, onSegmentVerified)
 }
 
 async function flushStage(
@@ -603,6 +623,7 @@ async function flushStage(
   cursor: SegmentCursor,
   stage: SegmentStage,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): Promise<void> {
   if (stage.len === 0) {
     return
@@ -615,7 +636,7 @@ async function flushStage(
   stage.len = 0
   await writeFull(fh, view, cursor.pos)
   cursor.hash.update(view)
-  advanceSegmentCursor(segments, cursor, view.length, cancel)
+  advanceSegmentCursor(segments, cursor, view.length, cancel, onSegmentVerified)
 }
 
 function consumeChunkSync(
@@ -625,6 +646,7 @@ function consumeChunkSync(
   cursor: SegmentCursor,
   stage: SegmentStage,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): void {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
@@ -646,7 +668,7 @@ function consumeChunkSync(
       const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
       writeFullSync(fd, slice, cursor.pos)
       cursor.hash.update(slice)
-      advanceSegmentCursor(segments, cursor, take, cancel)
+      advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
       offsetInChunk += take
       continue
     }
@@ -655,7 +677,7 @@ function consumeChunkSync(
     stage.len += take
     offsetInChunk += take
     if (stage.len === stage.cap || stage.len === cursor.remaining) {
-      flushStageSync(fd, segments, cursor, stage, cancel)
+      flushStageSync(fd, segments, cursor, stage, cancel, onSegmentVerified)
     }
   }
 }
@@ -667,6 +689,7 @@ async function consumeChunk(
   cursor: SegmentCursor,
   stage: SegmentStage,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): Promise<void> {
   let offsetInChunk = 0
   while (offsetInChunk < chunk.length) {
@@ -688,7 +711,7 @@ async function consumeChunk(
       const slice = chunk.subarray(offsetInChunk, offsetInChunk + take)
       await writeFull(fh, slice, cursor.pos)
       cursor.hash.update(slice)
-      advanceSegmentCursor(segments, cursor, take, cancel)
+      advanceSegmentCursor(segments, cursor, take, cancel, onSegmentVerified)
       offsetInChunk += take
       continue
     }
@@ -697,7 +720,7 @@ async function consumeChunk(
     stage.len += take
     offsetInChunk += take
     if (stage.len === stage.cap || stage.len === cursor.remaining) {
-      await flushStage(fh, segments, cursor, stage, cancel)
+      await flushStage(fh, segments, cursor, stage, cancel, onSegmentVerified)
     }
   }
 }
@@ -729,6 +752,7 @@ async function drainStreamToSegments(
   copyBufferSize: number,
   network: boolean,
   cancel?: AbortSignal,
+  onSegmentVerified?: (segmentIndex: number) => void,
 ): Promise<void> {
   const flushCap = Math.max(1, Math.min(COALESCE_BUFFER_SIZE, copyBufferSize))
   const stage: SegmentStage = {
@@ -745,9 +769,25 @@ async function drainStreamToSegments(
         : Buffer.from(rawChunk as Uint8Array)
       try {
         if (typeof fh === 'number') {
-          consumeChunkSync(chunk, fh, segments, cursor, stage, cancel)
+          consumeChunkSync(
+            chunk,
+            fh,
+            segments,
+            cursor,
+            stage,
+            cancel,
+            onSegmentVerified,
+          )
         } else {
-          await consumeChunk(chunk, fh, segments, cursor, stage, cancel)
+          await consumeChunk(
+            chunk,
+            fh,
+            segments,
+            cursor,
+            stage,
+            cancel,
+            onSegmentVerified,
+          )
         }
       } catch (error) {
         stage.len = 0
@@ -760,9 +800,16 @@ async function drainStreamToSegments(
     if (stage.len > 0) {
       try {
         if (typeof fh === 'number') {
-          flushStageSync(fh, segments, cursor, stage, cancel)
+          flushStageSync(fh, segments, cursor, stage, cancel, onSegmentVerified)
         } else {
-          await flushStage(fh, segments, cursor, stage, cancel)
+          await flushStage(
+            fh,
+            segments,
+            cursor,
+            stage,
+            cancel,
+            onSegmentVerified,
+          )
         }
       } catch (error) {
         stage.len = 0
@@ -786,7 +833,12 @@ export async function copySegments(
   segments: readonly RangeSegment[],
   options: CopySegmentsOptions = {},
 ): Promise<void> {
-  const { cancel, network = false, copyBufferSize = COPY_BUFFER_SIZE } = options
+  const {
+    cancel,
+    network = false,
+    copyBufferSize = COPY_BUFFER_SIZE,
+    onSegmentVerified,
+  } = options
   const first = segments[0]
   if (!first) {
     return
@@ -814,6 +866,7 @@ export async function copySegments(
       copyBufferSize,
       network,
       cancel,
+      onSegmentVerified,
     )
   } finally {
     cancel?.removeEventListener('abort', onAbort)
@@ -876,6 +929,7 @@ export interface FetchRangeOptions {
   timeoutMs?: number
   copyBufferSize?: number
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  onSegmentVerified?: (segmentIndex: number) => void
 }
 
 function validateRangeResponse(
@@ -915,6 +969,9 @@ async function streamRangeToTarget(
     }
     if (options.copyBufferSize !== undefined) {
       copyOptions.copyBufferSize = options.copyBufferSize
+    }
+    if (options.onSegmentVerified !== undefined) {
+      copyOptions.onSegmentVerified = options.onSegmentVerified
     }
     await copySegments(response, activeFh, segments, copyOptions)
   } catch (error) {
@@ -1135,16 +1192,16 @@ export function parseAlsoArg(spec: string): readonly [string, string] {
   return [spec.slice(0, sepIndex), spec.slice(sepIndex + 1)]
 }
 
-async function touchAtomically(readyPath: string): Promise<void> {
+function touchAtomicallySync(readyPath: string): void {
   const tmpPath = join(
     dirname(readyPath),
     `.range0-ready.${process.pid}.${threadId}.${Date.now()}.tmp`,
   )
-  await writeFile(tmpPath, Buffer.alloc(0))
+  writeFileSync(tmpPath, Buffer.alloc(0))
   try {
-    await rename(tmpPath, readyPath)
+    renameSync(tmpPath, readyPath)
   } catch (error) {
-    await rm(tmpPath, { force: true })
+    rmSync(tmpPath, { force: true })
     throw error
   }
 }
@@ -1409,6 +1466,7 @@ function buildFetchRangeOptions(
     timeoutMs: number | undefined
     maxAttempts: number | undefined
     sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined
+    onSegmentVerified?: ((segmentIndex: number) => void) | undefined
   },
 ): FetchRangeOptions {
   const fetchOpts: FetchRangeOptions = {
@@ -1429,6 +1487,9 @@ function buildFetchRangeOptions(
   }
   if (extra.sleep !== undefined) {
     fetchOpts.sleep = extra.sleep
+  }
+  if (extra.onSegmentVerified !== undefined) {
+    fetchOpts.onSegmentVerified = extra.onSegmentVerified
   }
   return fetchOpts
 }
@@ -1466,6 +1527,21 @@ async function executeWorkerJob(
     job.first,
     job.count,
   )
+  const isRange0Job =
+    job.targetIdx === 0 && job.first === 0 && Boolean(data.range0Ready)
+  let range0Touched = false
+  const notifyRange0 = () => {
+    if (
+      !range0Touched &&
+      data.range0Ready &&
+      !signal.aborted &&
+      Atomics.load(shared, SHARED_ABORT) === 0 &&
+      Atomics.compareExchange(shared, SHARED_RANGE0_NOTIFIED, 0, 1) === 0
+    ) {
+      range0Touched = true
+      touchAtomicallySync(data.range0Ready)
+    }
+  }
   const fetchOpts = buildFetchRangeOptions(
     parts,
     directUrls[job.targetIdx]!,
@@ -1476,6 +1552,13 @@ async function executeWorkerJob(
       copyBufferSize: data.copyBufferSize,
       timeoutMs: data.timeoutMs,
       maxAttempts: data.maxAttempts,
+      onSegmentVerified: isRange0Job
+        ? segmentIndex => {
+            if (segmentIndex === 0) {
+              notifyRange0()
+            }
+          }
+        : undefined,
     },
   )
   const retries = await fetchRange(
@@ -1486,15 +1569,8 @@ async function executeWorkerJob(
     null,
     fetchOpts,
   )
-  if (
-    job.targetIdx === 0 &&
-    job.first === 0 &&
-    data.range0Ready &&
-    !signal.aborted &&
-    Atomics.load(shared, SHARED_ABORT) === 0 &&
-    Atomics.compareExchange(shared, SHARED_RANGE0_NOTIFIED, 0, 1) === 0
-  ) {
-    await touchAtomically(data.range0Ready)
+  if (isRange0Job && !range0Touched) {
+    notifyRange0()
   }
   return retries
 }
@@ -1669,6 +1745,15 @@ async function runSingleThreadDownload(
         job.first,
         job.count,
       )
+      const isRange0Job =
+        job.targetIdx === 0 && job.first === 0 && Boolean(options.range0Ready)
+      let range0Touched = false
+      const notifyRange0 = () => {
+        if (!range0Touched && options.range0Ready && !signal.aborted) {
+          range0Touched = true
+          touchAtomicallySync(options.range0Ready)
+        }
+      }
       const fetchOpts = buildFetchRangeOptions(
         parts,
         directUrls[job.targetIdx]!,
@@ -1680,6 +1765,13 @@ async function runSingleThreadDownload(
           timeoutMs: options.timeoutMs,
           maxAttempts: options.maxAttempts,
           sleep: options.sleep,
+          onSegmentVerified: isRange0Job
+            ? segmentIndex => {
+                if (segmentIndex === 0) {
+                  notifyRange0()
+                }
+              }
+            : undefined,
         },
       )
       const retries = await fetchRange(
@@ -1690,8 +1782,8 @@ async function runSingleThreadDownload(
         null,
         fetchOpts,
       )
-      if (job.targetIdx === 0 && job.first === 0 && options.range0Ready) {
-        await touchAtomically(options.range0Ready)
+      if (isRange0Job && !range0Touched) {
+        notifyRange0()
       }
       return retries
     }

@@ -30,6 +30,7 @@ import {
   context as defaultContext,
   identity,
   lowRamBytes,
+  lowRamLimit,
   mappedBytes,
   maxContext,
   modelBase,
@@ -1149,6 +1150,8 @@ if (mode === 'fetch' || mode === 'prepare') {
       (checkpointStride !== undefined ? ' stride=' + checkpointStride : '')
     const useNativeKvm =
       kvm && kvmBin !== undefined && process.env.AIAH_METAL_VMM !== 'qemu'
+    const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
+    const kvmRamSize = lowRamLimit + kvmMappedBytes
     const vm = spawn(
       useNativeKvm ? kvmBin : 'qemu-system-x86_64',
       useNativeKvm
@@ -1164,10 +1167,9 @@ if (mode === 'fetch' || mode === 'prepare') {
             '--model-base',
             String(modelBase),
             '--mapped-bytes',
-            String(mappedBytes),
-            ...(modelBytes === mappedBytes ? [] : ['--tail', 'tail.bin']),
+            String(kvmMappedBytes),
             '--ram-size',
-            String(ramSize),
+            String(kvmRamSize),
             ...(samplerPath === undefined
               ? []
               : ['--sampler-file', samplerPath]),

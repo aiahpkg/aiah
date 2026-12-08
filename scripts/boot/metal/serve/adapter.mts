@@ -922,6 +922,26 @@ function isPipeOrOsError(error: unknown): boolean {
   )
 }
 
+const INCREMENTAL_DECODE_MIN_TOKENS = 8
+const INCREMENTAL_DECODE_MAX_DELTA = 16
+const INCREMENTAL_DECODE_CTX_OVERLAP = 4
+const INCREMENTAL_DECODE_MAX_WINDOW = 32
+
+function hasTokenPrefix(
+  tokens: readonly number[],
+  prefix: readonly number[],
+): boolean {
+  if (tokens.length < prefix.length) {
+    return false
+  }
+  for (let i = 0; i < prefix.length; i++) {
+    if (tokens[i] !== prefix[i]) {
+      return false
+    }
+  }
+  return true
+}
+
 class CompletionStreamTracker {
   readonly canStreamText: boolean
   readonly canStreamParsedText: boolean
@@ -939,6 +959,10 @@ class CompletionStreamTracker {
   private readonly _onTool: OnToolCallback | undefined
   private _decodedRawCache = ''
   private _decodedRawLen = 0
+  private _decodedRawTokens: number[] | null = null
+  private _ctxStart = -1
+  private _ctxLen = 0
+  private _ctxText = ''
 
   constructor(adapter: MetalAdapter, req: CompletionRequestContext) {
     this._adapter = adapter
@@ -1349,33 +1373,128 @@ class CompletionStreamTracker {
     return false
   }
 
+  getCachedDecode(visible: readonly number[]): string | null {
+    if (
+      this._decodedRawTokens !== null &&
+      visible.length === this._decodedRawTokens.length &&
+      hasTokenPrefix(visible, this._decodedRawTokens)
+    ) {
+      return this._decodedRawCache
+    }
+    return null
+  }
+
+  private _recordFullDecode(visible: readonly number[], decoded: string): void {
+    this._decodedRawCache = decoded
+    this._decodedRawLen = visible.length
+    this._decodedRawTokens = [...visible]
+    if (visible.length <= INCREMENTAL_DECODE_MAX_WINDOW) {
+      this._ctxStart = 0
+      this._ctxLen = visible.length
+      this._ctxText = decoded
+    } else {
+      this._ctxStart = -1
+      this._ctxLen = 0
+      this._ctxText = ''
+    }
+  }
+
+  private _appendDecodedTokens(visible: readonly number[]): void {
+    if (this._decodedRawTokens === null) {
+      this._decodedRawTokens = [...visible]
+    } else {
+      for (let i = this._decodedRawLen; i < visible.length; i++) {
+        this._decodedRawTokens.push(visible[i]!)
+      }
+    }
+    this._decodedRawLen = visible.length
+  }
+
+  private async _tryExtendCachedWindow(
+    visible: readonly number[],
+  ): Promise<string | null> {
+    const canReuseWindow =
+      this._ctxStart >= 0 &&
+      this._ctxLen === this._decodedRawLen &&
+      visible.length - this._ctxStart <= INCREMENTAL_DECODE_MAX_WINDOW &&
+      (this._ctxStart === 0 ||
+        (this._ctxText.length > 0 &&
+          this._decodedRawCache.endsWith(this._ctxText)))
+    if (!canReuseWindow) {
+      return null
+    }
+    const ctxFull = await this._adapter.decode(visible.slice(this._ctxStart))
+    if (this._ctxStart === 0) {
+      this._recordFullDecode(visible, ctxFull)
+      return ctxFull
+    }
+    if (!ctxFull.startsWith(this._ctxText)) {
+      return null
+    }
+    this._decodedRawCache += ctxFull.slice(this._ctxText.length)
+    this._appendDecodedTokens(visible)
+    this._ctxLen = visible.length
+    this._ctxText = ctxFull
+    return this._decodedRawCache
+  }
+
+  private async _trySlideContextWindow(
+    visible: readonly number[],
+  ): Promise<string | null> {
+    if (
+      this._decodedRawLen < INCREMENTAL_DECODE_MIN_TOKENS ||
+      visible.length - this._decodedRawLen > INCREMENTAL_DECODE_MAX_DELTA
+    ) {
+      return null
+    }
+    const ctxStart = this._decodedRawLen - INCREMENTAL_DECODE_CTX_OVERLAP
+    const ctxBase = await this._adapter.decode(
+      visible.slice(ctxStart, this._decodedRawLen),
+    )
+    if (ctxBase.length === 0 || !this._decodedRawCache.endsWith(ctxBase)) {
+      return null
+    }
+    const ctxFull = await this._adapter.decode(visible.slice(ctxStart))
+    if (!ctxFull.startsWith(ctxBase)) {
+      return null
+    }
+    this._decodedRawCache += ctxFull.slice(ctxBase.length)
+    this._appendDecodedTokens(visible)
+    this._ctxStart = ctxStart
+    this._ctxLen = visible.length
+    this._ctxText = ctxFull
+    return this._decodedRawCache
+  }
+
   private async _incrementalDecode(
     visible: readonly number[],
   ): Promise<string> {
-    if (visible.length === this._decodedRawLen) {
+    if (visible.length === 0) {
+      return ''
+    }
+    const extendsCache =
+      this._decodedRawTokens !== null &&
+      hasTokenPrefix(visible, this._decodedRawTokens)
+    if (extendsCache && visible.length === this._decodedRawLen) {
       return this._decodedRawCache
     }
-    if (
-      visible.length > this._decodedRawLen &&
-      this._decodedRawLen >= 8 &&
-      visible.length - this._decodedRawLen <= 16
-    ) {
-      const ctxStart = this._decodedRawLen - 4
-      const ctxBase = await this._adapter.decode(
-        visible.slice(ctxStart, this._decodedRawLen),
-      )
-      if (ctxBase.length > 0 && this._decodedRawCache.endsWith(ctxBase)) {
-        const ctxFull = await this._adapter.decode(visible.slice(ctxStart))
-        if (ctxFull.startsWith(ctxBase)) {
-          this._decodedRawCache += ctxFull.slice(ctxBase.length)
-          this._decodedRawLen = visible.length
-          return this._decodedRawCache
+    if (extendsCache && visible.length > this._decodedRawLen) {
+      const extended = await this._tryExtendCachedWindow(visible)
+      if (extended !== null) {
+        return extended
+      }
+      if (
+        this._ctxStart < 0 ||
+        visible.length - this._ctxStart > INCREMENTAL_DECODE_MAX_WINDOW
+      ) {
+        const slid = await this._trySlideContextWindow(visible)
+        if (slid !== null) {
+          return slid
         }
       }
     }
     const decoded = await this._adapter.decode(visible)
-    this._decodedRawCache = decoded
-    this._decodedRawLen = visible.length
+    this._recordFullDecode(visible, decoded)
     return decoded
   }
 
@@ -3798,17 +3917,31 @@ export class MetalAdapter {
     return outputTokens
   }
 
-  private async _assembleCompletionResult(
+  private _assertValidUtf8Output(
+    text: string,
+    nativeCalls: readonly unknown[] = [],
+  ): void {
+    const hasBadChar =
+      text.includes('\ufffd') ||
+      (nativeCalls.length > 0 && JSON.stringify(nativeCalls).includes('\ufffd'))
+    if (hasBadChar) {
+      throw new AdapterError(
+        'Guest output contains an incomplete UTF-8 sequence',
+        502,
+        'invalid_model_output',
+      )
+    }
+  }
+
+  private async _decodeRawCompletionText(
     req: CompletionRequestContext,
     tracker: CompletionStreamTracker,
-    outputTokens: readonly number[],
-  ): Promise<CompletionResult> {
+    visibleTokens: readonly number[],
+  ): Promise<string> {
     const { validated } = req
-    let stopped =
-      outputTokens.length > 0 &&
-      this._stopTokenIds.has(outputTokens[outputTokens.length - 1]!)
-    const visibleTokens = stopped ? outputTokens.slice(0, -1) : outputTokens
-    let text = await this.decode(visibleTokens)
+    let text =
+      tracker.getCachedDecode(visibleTokens) ??
+      (await this.decode(visibleTokens))
     if (validated.tools.length === 0) {
       const [stripped] = stripThinking(
         text,
@@ -3822,13 +3955,27 @@ export class MetalAdapter {
       text = text.slice(0, stopIdx)
       tracker.stoppedBySequence = true
     }
-    if (text.includes('\ufffd')) {
-      throw new AdapterError(
-        'Guest output contains an incomplete UTF-8 sequence',
-        502,
-        'invalid_model_output',
-      )
-    }
+    this._assertValidUtf8Output(text)
+    return text
+  }
+
+  private async _assembleCompletionResult(
+    req: CompletionRequestContext,
+    tracker: CompletionStreamTracker,
+    outputTokens: readonly number[],
+  ): Promise<CompletionResult> {
+    const { validated } = req
+    let stopped =
+      outputTokens.length > 0 &&
+      this._stopTokenIds.has(outputTokens[outputTokens.length - 1]!)
+    const visibleTokens = stopped ? outputTokens.slice(0, -1) : outputTokens
+    const skipRawDecode =
+      validated.tools.length > 0 &&
+      validated.stopSequences.length === 0 &&
+      !tracker.canStreamText
+    let text = skipRawDecode
+      ? ''
+      : await this._decodeRawCompletionText(req, tracker, visibleTokens)
     let streamText = text
     if (tracker.stoppedBySequence) {
       stopped = true
@@ -3842,6 +3989,9 @@ export class MetalAdapter {
       )
       text = parsedChat.text
       nativeCalls = parsedChat.nativeCalls
+      if (skipRawDecode) {
+        this._assertValidUtf8Output(text, nativeCalls)
+      }
       if (tracker.canStreamParsedText) {
         streamText = text
       }
