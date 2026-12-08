@@ -445,6 +445,38 @@ function defineSuite(
           readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
           assert.equal(specCountOut.readUInt32LE(0), 3)
 
+          // Verify kMaxSpecBatch = 16 accepts a full 16-token speculative batch
+          // (15 draft tokens + 1 bonus token) and rejects batch_n = 17.
+          const maxBatchTokens = Array.from({ length: 16 }, (_, i) => 42 + i)
+          specMeta.writeUInt32LE(16, 12) // spec_count (+16)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          const fullSpecSlots = Buffer.alloc(128)
+          for (let i = 0; i < 16; i++) {
+            fullSpecSlots.writeUInt32LE(maxBatchTokens[i]!, i * 4)
+          }
+          for (let i = 0; i < 15; i++) {
+            fullSpecSlots.writeUInt32LE(maxBatchTokens[i]!, 64 + i * 4)
+          }
+          writeSync(
+            fd,
+            fullSpecSlots,
+            0,
+            fullSpecSlots.length,
+            tokenOffset + 128,
+          )
+          assert.deepEqual(await request({ op: 'sample-spec' }), {
+            tokens: maxBatchTokens,
+          })
+          readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+          assert.equal(specCountOut.readUInt32LE(0), 16)
+
+          specMeta.writeUInt32LE(17, 12) // spec_count (+16) > kMaxSpecBatch
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          await assert.rejects(
+            request({ op: 'sample-spec' }),
+            /invalid speculative verification batch size/,
+          )
+
           await request({
             op: 'apply-template',
             messages: [{ role: 'user', content: 'Apply prompt penalties.' }],
@@ -643,6 +675,45 @@ function defineSuite(
           readSync(fd, checkBuf, 0, checkBuf.length, tokenOffset + 4096)
           assert.equal(checkBuf.readUInt32LE(0), 0xde_ad_be_ef)
           assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+
+          // Guest ack sentinel (0x80000000 | count) written after loading the
+          // shortlist must also skip redundant rewrites in init-sampler and
+          // preserve the ack word, while zeroing the count forces a rewrite.
+          const ackWord = (0x80_00_00_00 | count) >>> 0
+          const ackBuf = Buffer.alloc(4)
+          ackBuf.writeUInt32LE(ackWord, 0)
+          writeSync(fd, ackBuf, 0, ackBuf.length, tokenOffset + 4092)
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+            }),
+            { ready: true },
+          )
+          readSync(fd, checkBuf, 0, checkBuf.length, tokenOffset + 4096)
+          assert.equal(checkBuf.readUInt32LE(0), 0xde_ad_be_ef)
+          readSync(fd, countBuf, 0, countBuf.length, tokenOffset + 4092)
+          assert.equal(countBuf.readUInt32LE(0), ackWord)
+
+          const zeroBuf = Buffer.alloc(4)
+          writeSync(fd, zeroBuf, 0, zeroBuf.length, tokenOffset + 4092)
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+            }),
+            { ready: true },
+          )
+          readSync(fd, countBuf, 0, countBuf.length, tokenOffset + 4092)
+          assert.equal(countBuf.readUInt32LE(0), count)
+          readSync(fd, checkBuf, 0, checkBuf.length, tokenOffset + 4096)
+          assert.equal(checkBuf.readUInt32LE(0), idsBuf.readUInt32LE(0))
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })
@@ -774,6 +845,110 @@ function defineSuite(
             forcedDraftBuf.readUInt32LE(i * 4),
           )
           assert.deepEqual(forcedDraft, enum0Hint.slice(0, forcedCount))
+
+          // Proactive </think> at r_rem == 1 (reasoning_tokens == reasoning_budget - 1):
+          // budget=2; after sampling 1 thinking token, publish the shortest-with-slack
+          // </think> skeleton capped at kMaxGrammarDraft - 1 (14) so the guest can
+          // prepend a 1-step MTP token within K_MAX = 15.
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 2,
+            draft_hints: [longHint, enum0Hint, enum1Hint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          const proactiveCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            proactiveCountBuf,
+            0,
+            proactiveCountBuf.length,
+            tokenOffset + 256,
+          )
+          const proactiveCount = proactiveCountBuf.readUInt32LE(0)
+          assert.ok(
+            proactiveCount >= 2 && proactiveCount <= 14,
+            `Expected proactive </think> draft count in [2, 14], got ${proactiveCount}`,
+          )
+          const proactiveDraftBuf = Buffer.alloc(proactiveCount * 4)
+          readSync(
+            fd,
+            proactiveDraftBuf,
+            0,
+            proactiveDraftBuf.length,
+            tokenOffset + 260,
+          )
+          const proactiveDraft = Array.from(
+            { length: proactiveCount },
+            (_, i) => proactiveDraftBuf.readUInt32LE(i * 4),
+          )
+          assert.equal(proactiveDraft[0], endThinkId)
+          assert.deepEqual(proactiveDraft, enum0Hint.slice(0, proactiveCount))
+
+          // Verify exact draft caps on a long valid </think> hint (>= 16 tokens):
+          // r_rem == 1 caps at 14 (kMaxGrammarDraft - 1); r_rem == 0 caps at 15 (kMaxGrammarDraft).
+          assert.ok(
+            longHint.length >= 16,
+            `Expected longHint length >= 16, got ${longHint.length}`,
+          )
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 2,
+            draft_hints: [longHint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          readSync(
+            fd,
+            proactiveCountBuf,
+            0,
+            proactiveCountBuf.length,
+            tokenOffset + 256,
+          )
+          assert.equal(proactiveCountBuf.readUInt32LE(0), 14)
+          const proactiveLongBuf = Buffer.alloc(14 * 4)
+          readSync(
+            fd,
+            proactiveLongBuf,
+            0,
+            proactiveLongBuf.length,
+            tokenOffset + 260,
+          )
+          assert.deepEqual(
+            Array.from({ length: 14 }, (_, i) =>
+              proactiveLongBuf.readUInt32LE(i * 4),
+            ),
+            longHint.slice(0, 14),
+          )
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          readSync(
+            fd,
+            forcedCountBuf,
+            0,
+            forcedCountBuf.length,
+            tokenOffset + 256,
+          )
+          assert.equal(forcedCountBuf.readUInt32LE(0), 15)
+          const forcedLongBuf = Buffer.alloc(15 * 4)
+          readSync(
+            fd,
+            forcedLongBuf,
+            0,
+            forcedLongBuf.length,
+            tokenOffset + 260,
+          )
+          assert.deepEqual(
+            Array.from({ length: 15 }, (_, i) =>
+              forcedLongBuf.readUInt32LE(i * 4),
+            ),
+            longHint.slice(0, 15),
+          )
 
           // Natural </think>: emitting </think> before budget exhaustion must apply
           // the same shortest-with-slack rule across seq[0] == endThinkId hints.

@@ -853,6 +853,68 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(adapter.warmGuestAlive).toBe(true)
   })
 
+  it('enforces the +15 early-stop sample-spec excess guard (K_MAX=15, batch=16)', async () => {
+    const runEarlyStopWithSpecCount = async (specBatchLen: number) => {
+      const fixture = createGuestFixture(`spec-guard-${specBatchLen}`)
+      const specTokens = makeRange(specBatchLen, 20)
+      const fakeTok: TokenizerClient = {
+        request: async payload => {
+          if (payload['op'] === 'init-sampler') {
+            return { ready: true }
+          }
+          throw new Error(`unexpected op ${String(payload['op'])}`)
+        },
+        sampleFast: async () => 10,
+        sampleSpecFast: async () => specTokens,
+        close: async () => {},
+      }
+      const fakeSpawn: SpawnLike = () =>
+        asChildProcess(
+          new FakeChildProcess({
+            initialStdout:
+              'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+            onWrite: (data, proc) => {
+              if (data === 'go\n') {
+                proc.pushStdout('sample-spec\ntoken 20\nrequest-done\n')
+              } else if (data === 'quit\n') {
+                proc.finish(0)
+              }
+            },
+          }),
+        )
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          tokenizer: fakeTok,
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: () => {},
+        }),
+      )
+      return adapter.generate([1, 2, 3], 32, {
+        sampler: {
+          temperature: 0,
+          top_p: 1,
+          top_k: 1,
+          seed: 0,
+          prompt_tokens: [1, 2],
+        },
+        onToken: toks => toks.length >= 1,
+      })
+    }
+
+    // 16 accepted tokens in a single sample-spec batch, callback stops after 1 -> excess = 15 (allowed).
+    expect(await runEarlyStopWithSpecCount(16)).toEqual([20])
+
+    // 17 accepted tokens with 1 emitted -> excess = 16 > 15 (must reject).
+    await expect(runEarlyStopWithSpecCount(17)).rejects.toThrow(
+      'Guest and native sampler token counts differ',
+    )
+  })
+
   it('seeds warm guest SAMPLER_HINT_COUNT_BYTES and passes draft_hints to init-sampler on cold warm start', async () => {
     const fixture = createGuestFixture('warm-hints')
     const initPayloads: Array<Record<string, unknown>> = []

@@ -3623,7 +3623,7 @@ export class MetalAdapter {
           ctx.sampleEvents !== ctx.generated.length) ||
         (state === GuestRunState.STOPPED_BY_CALLBACK &&
           (ctx.sampleEvents < ctx.generated.length ||
-            ctx.sampleEvents > ctx.generated.length + 12))
+            ctx.sampleEvents > ctx.generated.length + 15))
       if (countMismatch) {
         throw new AdapterError(
           'Guest and native sampler token counts differ',

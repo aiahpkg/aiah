@@ -37,8 +37,14 @@ constexpr size_t kSamplerMinMapBytes =
 constexpr size_t kSamplerMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 65536;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
-constexpr uint32_t kMaxSpecBatch = 13;
-constexpr uint32_t kMaxGrammarDraft = 12;
+constexpr size_t kSpecArgmaxWords = 32;
+constexpr size_t kSpecDraftWords = 48;
+constexpr size_t kGrammarDraftCountWords = 64;
+constexpr size_t kGrammarDraftWords = 65;
+constexpr size_t kHintCountBytes = 508;
+constexpr uint32_t kMaxSpecBatch = 16;
+constexpr uint32_t kMaxGrammarDraft = 15;
+constexpr uint32_t kShortlistAckMask = 0x7fffffffu;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
@@ -49,6 +55,19 @@ static_assert(kShortlistIdsOffset % alignof(uint32_t) == 0,
 static_assert(kShortlistIdsOffset + kMaxShortlistIds * sizeof(uint32_t) <=
                   65536,
               "shortlist region must fit within sampler map");
+static_assert(kMaxShortlistIds <= kShortlistAckMask,
+              "shortlist count must not collide with bit-31 guest ack flag");
+static_assert(kMaxSpecBatch <= kSpecDraftWords - kSpecArgmaxWords,
+              "spec_argmax region must fit kMaxSpecBatch slots");
+static_assert(kMaxSpecBatch <= kGrammarDraftCountWords - kSpecDraftWords,
+              "spec_draft region must fit kMaxSpecBatch slots");
+static_assert(kMaxSpecBatch <= 32,
+              "spec_nan_mask bitmask must cover kMaxSpecBatch slots");
+static_assert(kMaxGrammarDraft < kMaxSpecBatch,
+              "grammar draft must leave slot 0 for the base token");
+static_assert((kGrammarDraftWords + kMaxGrammarDraft) * sizeof(uint32_t) <=
+                  kHintCountBytes,
+              "grammar_draft region must fit before SAMPLER_HINT_COUNT_BYTES");
 
 struct SamplerState {
   llama_sampler *grammar = nullptr;
@@ -493,8 +512,10 @@ uint32_t write_shortlist_to_file(
     auto *shortlist_ids = reinterpret_cast<uint32_t *>(
         map_bytes + (kSampledTokenOffset - kLogitsOffset) +
         kShortlistIdsOffset);
+    const uint32_t existing =
+        __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE);
     if (sampler_state.shortlist_written_path != logits_path ||
-        __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
+        (existing & kShortlistAckMask) != count) {
       std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
                   ascii_shortlist_ids.size() * sizeof(uint32_t));
       __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
@@ -527,8 +548,9 @@ uint32_t write_shortlist_to_file(
       reinterpret_cast<uint32_t *>(region_bytes + kShortlistCountOffset);
   auto *shortlist_ids =
       reinterpret_cast<uint32_t *>(region_bytes + kShortlistIdsOffset);
+  const uint32_t existing = __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE);
   if (sampler_state.shortlist_written_path != logits_path ||
-      __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
+      (existing & kShortlistAckMask) != count) {
     std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
                 ascii_shortlist_ids.size() * sizeof(uint32_t));
     __atomic_store_n(shortlist_count, count, __ATOMIC_RELEASE);
@@ -702,19 +724,45 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
   uint32_t best_k = 0;
   uint32_t best_draft[kMaxGrammarDraft];
   // Speculate straight across a forced </think> reasoning-budget boundary
-  // into the opening schema/tool-call skeleton when grammar hints exist.
+  // (or proactively 1 token before the budget so the guest can prepend a
+  // 1-step MTP token + [</think>, ...] within kMaxGrammarDraft) into the
+  // opening schema/tool-call skeleton when grammar hints exist.
+  const bool budget_reached =
+      sampler_state.reasoning_tokens >= sampler_state.reasoning_budget;
+  const bool proactive_end_think =
+      !budget_reached && sampler_state.reasoning_budget > 0 &&
+      sampler_state.reasoning_tokens == sampler_state.reasoning_budget - 1;
   if (sampler_state.is_pure_greedy && sampler_state.in_thinking &&
-      sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+      (budget_reached || proactive_end_think) &&
       sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
       !sampler_state.grammar_hints.empty() &&
       grammar_allows_token(sampler_state, sampler_state.end_think_token)) {
+    const uint32_t max_forced_draft =
+        proactive_end_think ? (kMaxGrammarDraft - 1u) : kMaxGrammarDraft;
     const uint32_t et = static_cast<uint32_t>(sampler_state.end_think_token);
     best_draft[0] = et;
     best_k = 1u;
     size_t best_seq_len = std::numeric_limits<size_t>::max();
-    for (const auto &seq : sampler_state.grammar_hints) {
-      if (seq.size() < 2u || seq[0] != et)
-        continue;
+    std::vector<size_t> cands;
+    cands.reserve(sampler_state.grammar_hints.size());
+    for (size_t idx = 0; idx < sampler_state.grammar_hints.size(); ++idx) {
+      const auto &seq = sampler_state.grammar_hints[idx];
+      if (seq.size() >= 2u && seq[0] == et) {
+        cands.push_back(idx);
+      }
+    }
+    while (!cands.empty()) {
+      size_t pick_pos = 0;
+      size_t pick_len = sampler_state.grammar_hints[cands[0]].size();
+      for (size_t i = 1; i < cands.size(); ++i) {
+        const size_t len = sampler_state.grammar_hints[cands[i]].size();
+        if (len + 2u < pick_len) {
+          pick_len = len;
+          pick_pos = i;
+        }
+      }
+      const auto &seq = sampler_state.grammar_hints[cands[pick_pos]];
+      cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(pick_pos));
       if (best_k >= 2u && seq.size() != best_seq_len &&
           seq.size() + 2u >= best_seq_len)
         continue;
@@ -727,7 +775,7 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
           llama_sampler_accept(gclone, sampler_state.end_think_token);
           llama_token_data td = {0, 0.0f, 0.0f};
           llama_token_data_array tda = {&td, 1, -1, false};
-          while (k < kMaxGrammarDraft && k < seq.size()) {
+          while (k < max_forced_draft && k < seq.size()) {
             const llama_token cand = static_cast<llama_token>(seq[k]);
             td = {cand, 0.0f, 0.0f};
             tda.selected = -1;
@@ -743,7 +791,7 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
           llama_sampler_free(gclone);
         }
       } else {
-        while (k < kMaxGrammarDraft && k < seq.size()) {
+        while (k < max_forced_draft && k < seq.size()) {
           const uint32_t dt = seq[k];
           cand_draft[k] = dt;
           k++;
@@ -758,6 +806,8 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
         best_seq_len = seq.size();
         for (uint32_t i = 0; i < k; ++i)
           best_draft[i] = cand_draft[i];
+        if (best_k >= std::min<size_t>(max_forced_draft, best_seq_len))
+          break;
       }
     }
   }
@@ -773,14 +823,74 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
           m == 1u && sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
           tail.back() == static_cast<uint32_t>(sampler_state.end_think_token);
       size_t best_seq_len = std::numeric_limits<size_t>::max();
+      if (natural_end_think) {
+        const uint32_t et =
+            static_cast<uint32_t>(sampler_state.end_think_token);
+        std::vector<size_t> cands;
+        cands.reserve(sampler_state.grammar_hints.size());
+        for (size_t idx = 0; idx < sampler_state.grammar_hints.size(); ++idx) {
+          const auto &seq = sampler_state.grammar_hints[idx];
+          if (seq.size() >= 3u && seq[0] == et) {
+            cands.push_back(idx);
+          }
+        }
+        while (!cands.empty()) {
+          size_t pick_pos = 0;
+          size_t pick_len = sampler_state.grammar_hints[cands[0]].size();
+          for (size_t i = 1; i < cands.size(); ++i) {
+            const size_t len = sampler_state.grammar_hints[cands[i]].size();
+            if (len + 2u < pick_len) {
+              pick_len = len;
+              pick_pos = i;
+            }
+          }
+          const auto &seq = sampler_state.grammar_hints[cands[pick_pos]];
+          cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(pick_pos));
+          if (best_k >= 2u && seq.size() != best_seq_len &&
+              seq.size() + 2u >= best_seq_len)
+            continue;
+          const size_t start = 1u;
+          if (!grammar_allows_token(sampler_state,
+                                    static_cast<llama_token>(seq[start])))
+            continue;
+          uint32_t k = 0;
+          llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+          if (gclone != nullptr) {
+            llama_token_data td = {0, 0.0f, 0.0f};
+            llama_token_data_array tda = {&td, 1, -1, false};
+            while (k < kMaxGrammarDraft && start + k < seq.size()) {
+              const llama_token cand =
+                  static_cast<llama_token>(seq[start + k]);
+              td = {cand, 0.0f, 0.0f};
+              tda.selected = -1;
+              llama_sampler_apply(gclone, &tda);
+              if (tda.data[0].logit <= -1e30f)
+                break;
+              llama_sampler_accept(gclone, cand);
+              k++;
+              if (llama_vocab_is_eog(vocab, cand))
+                break;
+            }
+            llama_sampler_free(gclone);
+          }
+          if (k >= 2u &&
+              (best_k < 2u || seq.size() + 2u < best_seq_len ||
+               (seq.size() == best_seq_len && k > best_k))) {
+            best_k = k;
+            best_seq_len = seq.size();
+            for (uint32_t i = 0; i < k; ++i)
+              best_draft[i] = seq[start + i];
+            if (best_k >=
+                std::min<size_t>(kMaxGrammarDraft, best_seq_len - 1u))
+              break;
+          }
+        }
+        continue;
+      }
       for (const auto &seq : sampler_state.grammar_hints) {
         if (seq.size() < m + 2u)
           continue;
-        if (natural_end_think && best_k >= 2u && seq.size() != best_seq_len &&
-            seq.size() + 2u >= best_seq_len)
-          continue;
-        const size_t pos_limit =
-            natural_end_think ? 1u : (seq.size() - m - 1u);
+        const size_t pos_limit = seq.size() - m - 1u;
         for (size_t pos = 0; pos < pos_limit; ++pos) {
           bool eq = true;
           for (size_t i = 0; i < m; ++i) {
@@ -796,50 +906,35 @@ void record_tail_and_publish_draft(const llama_vocab *vocab,
                                     static_cast<llama_token>(seq[start])))
             continue;
           uint32_t k = 0;
-          if (apply_grammar) {
-            llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
-            if (gclone != nullptr) {
-              llama_token_data td = {0, 0.0f, 0.0f};
-              llama_token_data_array tda = {&td, 1, -1, false};
-              while (k < kMaxGrammarDraft && start + k < seq.size()) {
-                const llama_token cand =
-                    static_cast<llama_token>(seq[start + k]);
-                td = {cand, 0.0f, 0.0f};
-                tda.selected = -1;
-                llama_sampler_apply(gclone, &tda);
-                if (tda.data[0].logit <= -1e30f)
-                  break;
-                llama_sampler_accept(gclone, cand);
-                k++;
-                if (llama_vocab_is_eog(vocab, cand))
-                  break;
-              }
-              llama_sampler_free(gclone);
-            }
-          } else {
+          llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+          if (gclone != nullptr) {
+            llama_token_data td = {0, 0.0f, 0.0f};
+            llama_token_data_array tda = {&td, 1, -1, false};
             while (k < kMaxGrammarDraft && start + k < seq.size()) {
-              const uint32_t dt = seq[start + k];
+              const llama_token cand =
+                  static_cast<llama_token>(seq[start + k]);
+              td = {cand, 0.0f, 0.0f};
+              tda.selected = -1;
+              llama_sampler_apply(gclone, &tda);
+              if (tda.data[0].logit <= -1e30f)
+                break;
+              llama_sampler_accept(gclone, cand);
               k++;
-              if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+              if (llama_vocab_is_eog(vocab, cand))
                 break;
             }
+            llama_sampler_free(gclone);
           }
-          if (k >= 2u) {
-            if (natural_end_think) {
-              if (best_k < 2u || seq.size() + 2u < best_seq_len ||
-                  (seq.size() == best_seq_len && k > best_k)) {
-                best_k = k;
-                best_seq_len = seq.size();
-                for (uint32_t i = 0; i < k; ++i)
-                  best_draft[i] = seq[start + i];
-              }
-            } else if (k > best_k) {
-              best_k = k;
-              for (uint32_t i = 0; i < k; ++i)
-                best_draft[i] = seq[start + i];
-            }
+          if (k >= 2u && k > best_k) {
+            best_k = k;
+            for (uint32_t i = 0; i < k; ++i)
+              best_draft[i] = seq[start + i];
+            if (best_k >= kMaxGrammarDraft)
+              break;
           }
         }
+        if (best_k >= kMaxGrammarDraft)
+          break;
       }
     }
   }
@@ -1416,10 +1511,13 @@ common_json handle(const common_json &request, const llama_model *model,
       sampler_state.spec_cap = sampler_state.sampled_token + 3;
       sampler_state.spec_count = sampler_state.sampled_token + 4;
       sampler_state.spec_nan_mask = sampler_state.sampled_token + 5;
-      sampler_state.spec_argmax = sampler_state.sampled_token + 32;
-      sampler_state.spec_draft = sampler_state.sampled_token + 48;
-      sampler_state.grammar_draft_count = sampler_state.sampled_token + 64;
-      sampler_state.grammar_draft = sampler_state.sampled_token + 65;
+      sampler_state.spec_argmax =
+          sampler_state.sampled_token + kSpecArgmaxWords;
+      sampler_state.spec_draft = sampler_state.sampled_token + kSpecDraftWords;
+      sampler_state.grammar_draft_count =
+          sampler_state.sampled_token + kGrammarDraftCountWords;
+      sampler_state.grammar_draft =
+          sampler_state.sampled_token + kGrammarDraftWords;
     }
     if (!grammar_state.empty()) {
       const std::string prefill_prompt =

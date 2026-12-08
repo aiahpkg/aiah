@@ -72,7 +72,7 @@ enum {
   MTP_DYN_SLOTS = 1040,
   MTP_EMBD_ROW_BYTES = (MTP_HIDDEN / 256) * 210,            // 2100 B
   MTP_BITMAP_BYTES = (MTP_VOCAB + 7) / 8,                   // 31040 B
-  MTP_SPEC_MAX_K = 12,
+  MTP_SPEC_MAX_K = 15,
   MTP_RAM_CACHE_SLOTS = QWEN_RAM_CACHE_SLOTS,               // 8
   MTP_RAM_CACHE_MAX_TOKENS = QWEN_RAM_CACHE_MAX_TOKENS,     // 1024
 };
@@ -1324,7 +1324,7 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
   mtp_pos = pos;
   mtp_last_base_pos = pos;
 
-  // Confidence-gated dynamic draft length K in [1, k_want] (up to 12).
+  // Confidence-gated dynamic draft length K in [1, k_want] (up to 15).
   // Verified U-curve optimum on real CI workloads:
   //   - Tightening to 0.85/0.28 regressed +5.2% (+13 verifies on avx2-f16c).
   //   - Relaxing to 0.35/0.14 regressed +4.5% (+121 drafts for only +2 accepted,

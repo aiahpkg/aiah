@@ -172,9 +172,10 @@ extern float vocab_logits[QWEN_VOCAB];
 //   [.. + attn_scores_bytes)               : attention softmax scores scratch
 //   [.. + spec_bytes)                      : speculative verify DeltaNet rollback
 enum {
-  QWEN_SPEC_MAX_BATCH = 13,
-  QWEN_SPEC_ROLLBACK_SLOTS = 12,
+  QWEN_SPEC_MAX_BATCH = 16,
+  QWEN_SPEC_ROLLBACK_SLOTS = 15,
   QWEN_SPEC_SAVE_SLOTS = QWEN_SPEC_MAX_BATCH,
+  QWEN_SPEC_WINDOW_SLOTS = 12, // Pinned to metal-prefix-v5 ABI (68.25 MiB spec window)
   QWEN_SPEC_CONV_DIM = QWEN_SSM_KEY_DIM + QWEN_SSM_VAL_DIM, // 6144 (k + v only)
   QWEN_RAM_CACHE_SLOTS = 8,
   QWEN_RAM_CACHE_MAX_TOKENS = 1024
@@ -190,8 +191,8 @@ static const float *dn_restore_state_src;
 static const float *dn_restore_conv_src;
 static uint8_t *dn_checkpoint_ptr;
 static float *attn_scores_scratch;    // [QWEN_HEADS][active_context]
-static float *spec_qkv_raw_bank[2];   // [24][13][8192] = 9.75 MiB each
-static float *spec_qkv_conv_bank[2];  // [24][13][6144] = 7.3125 MiB each (k + v)
+static float *spec_qkv_raw_bank[2];   // [24][16][8192] = 12.0 MiB each
+static float *spec_qkv_conv_bank[2];  // [24][16][6144] = 9.0 MiB each (k + v)
 static uint8_t *ram_slot_kv[QWEN_RAM_CACHE_SLOTS];
 static uint8_t *ram_slot_dn[QWEN_RAM_CACHE_SLOTS];
 static int qwen_ram_cache_ready;
@@ -229,7 +230,7 @@ extern unsigned qwen_capture_h_max;
 #define QWEN_DN_CONV_BYTES (QWEN_DN_CONV_ELEMS * sizeof(float))
 #define QWEN_CHECKPOINT_BYTES (QWEN_DN_STATE_BYTES + QWEN_DN_CONV_BYTES)
 #define QWEN_SPEC_QKV_BYTES                                                    \
-  ((size_t)QWEN_LIN_LAYERS * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM *    \
+  ((size_t)QWEN_LIN_LAYERS * QWEN_SPEC_WINDOW_SLOTS * QWEN_SSM_CONV_DIM *      \
    sizeof(float))
 #define QWEN_SPEC_RAW_BANK_BYTES                                               \
   ((size_t)QWEN_LIN_LAYERS * QWEN_SPEC_SAVE_SLOTS * QWEN_SSM_CONV_DIM *        \
@@ -237,9 +238,13 @@ extern unsigned qwen_capture_h_max;
 #define QWEN_SPEC_CONV_BANK_BYTES                                              \
   ((size_t)QWEN_LIN_LAYERS * QWEN_SPEC_SAVE_SLOTS * QWEN_SPEC_CONV_DIM *       \
    sizeof(float))
+#define QWEN_SPEC_WINDOW_BYTES                                                 \
+  (QWEN_CHECKPOINT_BYTES + QWEN_SPEC_QKV_BYTES * 2u)
 _Static_assert(2u * (QWEN_SPEC_RAW_BANK_BYTES + QWEN_SPEC_CONV_BANK_BYTES) <=
-                   QWEN_CHECKPOINT_BYTES + QWEN_SPEC_QKV_BYTES * 2u,
+                   QWEN_SPEC_WINDOW_BYTES,
                "Double-buffered spec banks must fit inside 68.25 MiB spec window");
+_Static_assert(QWEN_SPEC_MAX_BATCH <= QUANT_SPEC_MAX_BATCH,
+               "QWEN_SPEC_MAX_BATCH must fit in QUANT_SPEC_MAX_BATCH");
 #define QWEN_RAM_SLOT_KV_STRIDE                                                \
   ((size_t)QWEN_RAM_CACHE_MAX_TOKENS * QWEN_KV_DIM * sizeof(uint16_t))
 #define QWEN_RAM_SLOT_KV_BYTES                                                 \
@@ -452,10 +457,10 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   ptr += QWEN_DN_CONV_BYTES;
   attn_scores_scratch = (float *)ptr;
   ptr += (size_t)QWEN_HEADS * (size_t)ctx * sizeof(float);
-  // Carve both double-buffered spec replay banks (34.125 MiB total) inside the
+  // Carve both double-buffered spec replay banks (42.0 MiB total) inside the
   // existing 68.25 MiB spec scratch window, keeping ptr at the exact same
-  // metal-prefix-v4 byte offset for ram_slot_kv[] / ram_slot_dn[].
-  size_t spec_window_bytes = QWEN_CHECKPOINT_BYTES + QWEN_SPEC_QKV_BYTES * 2u;
+  // metal-prefix-v5 byte offset for ram_slot_kv[] / ram_slot_dn[].
+  size_t spec_window_bytes = QWEN_SPEC_WINDOW_BYTES;
   uintptr_t spec_ptr = ptr;
   spec_qkv_raw_bank[0] = (float *)spec_ptr;
   spec_ptr += QWEN_SPEC_RAW_BANK_BYTES;
