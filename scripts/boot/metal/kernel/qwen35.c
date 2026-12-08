@@ -1685,20 +1685,24 @@ deltanet_step_head_batch_spec_fused_avx2(
     const float (*__restrict__ v_pack)[QWEN_SSM_STATE],
     float (*__restrict__ out_pack)[QWEN_SSM_STATE], unsigned h,
     unsigned n_tok) {
+  const int nt_store = (((uintptr_t)M_live & 63u) == 0u);
   for (unsigned j = 0; j < QWEN_SSM_STATE; j += 2u) {
     float *row0 = M_live + (size_t)j * QWEN_SSM_STATE;
     float *row1 = row0 + QWEN_SSM_STATE;
     if (j + 2u < QWEN_SSM_STATE) {
       const float *pf0 = M_live + (size_t)(j + 2u) * QWEN_SSM_STATE;
       const float *pf1 = pf0 + QWEN_SSM_STATE;
-      __builtin_prefetch(pf0 + 0, 1, 2);
-      __builtin_prefetch(pf0 + 32, 1, 2);
-      __builtin_prefetch(pf0 + 64, 1, 2);
-      __builtin_prefetch(pf0 + 96, 1, 2);
-      __builtin_prefetch(pf1 + 0, 1, 2);
-      __builtin_prefetch(pf1 + 32, 1, 2);
-      __builtin_prefetch(pf1 + 64, 1, 2);
-      __builtin_prefetch(pf1 + 96, 1, 2);
+      if (pend_k > 0u) {
+        for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 16u) {
+          __builtin_prefetch(pf0 + off, 1, 2);
+          __builtin_prefetch(pf1 + off, 1, 2);
+        }
+      } else {
+        for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 16u) {
+          __builtin_prefetch(pf0 + off, 0, 2);
+          __builtin_prefetch(pf1 + off, 0, 2);
+        }
+      }
     }
     float rbuf0[QWEN_SSM_STATE] __attribute__((aligned(32)));
     float rbuf1[QWEN_SSM_STATE] __attribute__((aligned(32)));
@@ -1797,16 +1801,30 @@ deltanet_step_head_batch_spec_fused_avx2(
               _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 24u)));
         }
       }
+      if (nt_store) {
 #pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        _mm256_storeu_ps(row0 + i + 0u, _mm256_load_ps(rbuf0 + i + 0u));
-        _mm256_storeu_ps(row0 + i + 8u, _mm256_load_ps(rbuf0 + i + 8u));
-        _mm256_storeu_ps(row0 + i + 16u, _mm256_load_ps(rbuf0 + i + 16u));
-        _mm256_storeu_ps(row0 + i + 24u, _mm256_load_ps(rbuf0 + i + 24u));
-        _mm256_storeu_ps(row1 + i + 0u, _mm256_load_ps(rbuf1 + i + 0u));
-        _mm256_storeu_ps(row1 + i + 8u, _mm256_load_ps(rbuf1 + i + 8u));
-        _mm256_storeu_ps(row1 + i + 16u, _mm256_load_ps(rbuf1 + i + 16u));
-        _mm256_storeu_ps(row1 + i + 24u, _mm256_load_ps(rbuf1 + i + 24u));
+        for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
+          _mm256_stream_ps(row0 + i + 0u, _mm256_load_ps(rbuf0 + i + 0u));
+          _mm256_stream_ps(row0 + i + 8u, _mm256_load_ps(rbuf0 + i + 8u));
+          _mm256_stream_ps(row0 + i + 16u, _mm256_load_ps(rbuf0 + i + 16u));
+          _mm256_stream_ps(row0 + i + 24u, _mm256_load_ps(rbuf0 + i + 24u));
+          _mm256_stream_ps(row1 + i + 0u, _mm256_load_ps(rbuf1 + i + 0u));
+          _mm256_stream_ps(row1 + i + 8u, _mm256_load_ps(rbuf1 + i + 8u));
+          _mm256_stream_ps(row1 + i + 16u, _mm256_load_ps(rbuf1 + i + 16u));
+          _mm256_stream_ps(row1 + i + 24u, _mm256_load_ps(rbuf1 + i + 24u));
+        }
+      } else {
+#pragma clang loop unroll(disable)
+        for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
+          _mm256_storeu_ps(row0 + i + 0u, _mm256_load_ps(rbuf0 + i + 0u));
+          _mm256_storeu_ps(row0 + i + 8u, _mm256_load_ps(rbuf0 + i + 8u));
+          _mm256_storeu_ps(row0 + i + 16u, _mm256_load_ps(rbuf0 + i + 16u));
+          _mm256_storeu_ps(row0 + i + 24u, _mm256_load_ps(rbuf0 + i + 24u));
+          _mm256_storeu_ps(row1 + i + 0u, _mm256_load_ps(rbuf1 + i + 0u));
+          _mm256_storeu_ps(row1 + i + 8u, _mm256_load_ps(rbuf1 + i + 8u));
+          _mm256_storeu_ps(row1 + i + 16u, _mm256_load_ps(rbuf1 + i + 16u));
+          _mm256_storeu_ps(row1 + i + 24u, _mm256_load_ps(rbuf1 + i + 24u));
+        }
       }
     }
     for (unsigned k = 0u; k < n_tok; k++) {
@@ -1906,6 +1924,8 @@ deltanet_step_head_batch_spec_fused_avx2(
           hsum8_ps(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3)));
     }
   }
+  if (pend_k > 0u && nt_store)
+    _mm_sfence();
   const __m256 vscale = _mm256_set1_ps(QWEN_DN_SCALE);
   for (unsigned k = 0u; k < n_tok; k++) {
     float *dst_b = qwen_scratch_b.lin.dn_out[k] + h * QWEN_SSM_STATE;
@@ -1927,15 +1947,23 @@ deltanet_step_head_batch_spec_fused_avx512(
     const float (*__restrict__ v_pack)[QWEN_SSM_STATE],
     float (*__restrict__ out_pack)[QWEN_SSM_STATE], unsigned h,
     unsigned n_tok) {
+  const int nt_store = (((uintptr_t)M_live & 63u) == 0u);
   for (unsigned j = 0; j < QWEN_SSM_STATE; j += 2u) {
     float *row0 = M_live + (size_t)j * QWEN_SSM_STATE;
     float *row1 = row0 + QWEN_SSM_STATE;
     if (j + 2u < QWEN_SSM_STATE) {
       const float *pf0 = M_live + (size_t)(j + 2u) * QWEN_SSM_STATE;
       const float *pf1 = pf0 + QWEN_SSM_STATE;
-      for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 16u) {
-        __builtin_prefetch(pf0 + off, 1, 2);
-        __builtin_prefetch(pf1 + off, 1, 2);
+      if (pend_k > 0u) {
+        for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 16u) {
+          __builtin_prefetch(pf0 + off, 1, 2);
+          __builtin_prefetch(pf1 + off, 1, 2);
+        }
+      } else {
+        for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 16u) {
+          __builtin_prefetch(pf0 + off, 0, 2);
+          __builtin_prefetch(pf1 + off, 0, 2);
+        }
       }
     }
 
@@ -2027,23 +2055,43 @@ deltanet_step_head_batch_spec_fused_avx512(
         s7 = _mm512_fmadd_ps(vd1, k7, s7);
       }
 
-      _mm512_storeu_ps(row0 + 0, r0);
-      _mm512_storeu_ps(row0 + 16, r1);
-      _mm512_storeu_ps(row0 + 32, r2);
-      _mm512_storeu_ps(row0 + 48, r3);
-      _mm512_storeu_ps(row0 + 64, r4);
-      _mm512_storeu_ps(row0 + 80, r5);
-      _mm512_storeu_ps(row0 + 96, r6);
-      _mm512_storeu_ps(row0 + 112, r7);
+      if (nt_store) {
+        _mm512_stream_ps(row0 + 0, r0);
+        _mm512_stream_ps(row0 + 16, r1);
+        _mm512_stream_ps(row0 + 32, r2);
+        _mm512_stream_ps(row0 + 48, r3);
+        _mm512_stream_ps(row0 + 64, r4);
+        _mm512_stream_ps(row0 + 80, r5);
+        _mm512_stream_ps(row0 + 96, r6);
+        _mm512_stream_ps(row0 + 112, r7);
 
-      _mm512_storeu_ps(row1 + 0, s0);
-      _mm512_storeu_ps(row1 + 16, s1);
-      _mm512_storeu_ps(row1 + 32, s2);
-      _mm512_storeu_ps(row1 + 48, s3);
-      _mm512_storeu_ps(row1 + 64, s4);
-      _mm512_storeu_ps(row1 + 80, s5);
-      _mm512_storeu_ps(row1 + 96, s6);
-      _mm512_storeu_ps(row1 + 112, s7);
+        _mm512_stream_ps(row1 + 0, s0);
+        _mm512_stream_ps(row1 + 16, s1);
+        _mm512_stream_ps(row1 + 32, s2);
+        _mm512_stream_ps(row1 + 48, s3);
+        _mm512_stream_ps(row1 + 64, s4);
+        _mm512_stream_ps(row1 + 80, s5);
+        _mm512_stream_ps(row1 + 96, s6);
+        _mm512_stream_ps(row1 + 112, s7);
+      } else {
+        _mm512_storeu_ps(row0 + 0, r0);
+        _mm512_storeu_ps(row0 + 16, r1);
+        _mm512_storeu_ps(row0 + 32, r2);
+        _mm512_storeu_ps(row0 + 48, r3);
+        _mm512_storeu_ps(row0 + 64, r4);
+        _mm512_storeu_ps(row0 + 80, r5);
+        _mm512_storeu_ps(row0 + 96, r6);
+        _mm512_storeu_ps(row0 + 112, r7);
+
+        _mm512_storeu_ps(row1 + 0, s0);
+        _mm512_storeu_ps(row1 + 16, s1);
+        _mm512_storeu_ps(row1 + 32, s2);
+        _mm512_storeu_ps(row1 + 48, s3);
+        _mm512_storeu_ps(row1 + 64, s4);
+        _mm512_storeu_ps(row1 + 80, s5);
+        _mm512_storeu_ps(row1 + 96, s6);
+        _mm512_storeu_ps(row1 + 112, s7);
+      }
     }
 
     for (unsigned k = 0u; k < n_tok; k++) {
@@ -2140,6 +2188,8 @@ deltanet_step_head_batch_spec_fused_avx512(
       out_pack[k][j + 1u] = out1;
     }
   }
+  if (pend_k > 0u && nt_store)
+    _mm_sfence();
   const __m512 vscale = _mm512_set1_ps(QWEN_DN_SCALE);
   for (unsigned k = 0u; k < n_tok; k++) {
     float *dst_b = qwen_scratch_b.lin.dn_out[k] + h * QWEN_SSM_STATE;
@@ -4535,6 +4585,10 @@ static void model_forward_batch_worker(unsigned tid) {
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
+    int need_q8_0 = !is_full && (l->attn_qkv.type == GGML_TYPE_Q8_0 ||
+                                 l->attn_gate.type == GGML_TYPE_Q8_0 ||
+                                 l->ssm_beta.type == GGML_TYPE_Q8_0 ||
+                                 l->ssm_alpha.type == GGML_TYPE_Q8_0);
     for (unsigned b = tid; b < batch_n; b += nw) {
       if (il > 0u) {
         add_rms_norm(x_batch[b], tmp_batch[b], norm_tmp, an, QWEN_HIDDEN,
@@ -4543,7 +4597,7 @@ static void model_forward_batch_worker(unsigned tid) {
         rms_norm(norm_tmp, x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
       }
       prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
-      if (!is_full) {
+      if (need_q8_0) {
         prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
       }
     }
