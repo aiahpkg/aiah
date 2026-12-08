@@ -377,8 +377,10 @@ static void qwen_fault_worker(void) {
       size_t e = s + chunk_bytes;
       if (e > embd_total)
         e = embd_total;
-      for (size_t off = s; off < e; off += 4096u)
+      for (size_t off = s; off < e; off += 2097152u)
         (void)embd_p[off];
+      if (e > s)
+        (void)embd_p[e - 1u];
       continue;
     }
     unsigned li = i - embd_chunks;
@@ -1401,6 +1403,11 @@ deltanet_step_head_batch_strip_avx512(const float *M_src, float *M_dst,
     const float *srow1 = srow0 + QWEN_SSM_STATE;
     float *drow0 = M_dst + (size_t)j * QWEN_SSM_STATE;
     float *drow1 = drow0 + QWEN_SSM_STATE;
+    if (j + 2u < QWEN_SSM_STATE) {
+      const float *pf = M_src + (size_t)(j + 2u) * QWEN_SSM_STATE;
+      for (unsigned off = 0u; off < 2u * QWEN_SSM_STATE; off += 16u)
+        __builtin_prefetch(pf + off, 0, 2);
+    }
 
     __m512 r0 = _mm512_loadu_ps(srow0 + 0);
     __m512 r1 = _mm512_loadu_ps(srow0 + 16);

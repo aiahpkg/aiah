@@ -1027,12 +1027,15 @@ int main(int argc, char **argv) {
 
   uint8_t *tail_ptr = NULL;
   if (tail_ram_bytes > 0) {
-    tail_ptr = mmap(NULL, (size_t)tail_ram_bytes, PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    tail_ptr = mmap_aligned_2m((size_t)tail_ram_bytes, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tail_ptr == MAP_FAILED) {
       perror("mmap tail RAM");
       return 1;
     }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(tail_ptr, (size_t)tail_ram_bytes, MADV_HUGEPAGE);
+#endif
     if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
       return 1;
   }
