@@ -7045,24 +7045,42 @@ extern void matvec_q6k_8rows_track_slot0_u8_avx2(
     float *best_val_io, int *found_io, int *nan_io);
 #endif
 #endif // AIAH_DEF_AVX2
+#endif
 
-// A6 Top-2 tracking variant for 0.8B draft shortlist confidence gating:
-// tracks second_val alongside (best_id, best_val) with zero overhead on 4B.
+// Insertion-sort helper for descending Top-4 tracking with exact lowest-ID
+// tie-breaking: (v > vals[k] || (v == vals[k] && id < ids[k])).
+static inline void quant_top4_insert(unsigned ids[4], float vals[4],
+                                     unsigned *n_io, unsigned id, float v) {
+  unsigned n = *n_io;
+  if (n == 4u && (v < vals[3] || (v == vals[3] && id >= ids[3])))
+    return;
+  unsigned pos = (n < 4u) ? n : 3u;
+  if (n < 4u)
+    *n_io = n + 1u;
+  while (pos > 0u &&
+         (v > vals[pos - 1u] || (v == vals[pos - 1u] && id < ids[pos - 1u]))) {
+    vals[pos] = vals[pos - 1u];
+    ids[pos] = ids[pos - 1u];
+    pos--;
+  }
+  vals[pos] = v;
+  ids[pos] = id;
+}
+
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+// A6 Top-4 tracking variant for MTP / draft shortlist confidence gating +
+// B3 Row-0 runner-up prune feedback: tracks sorted Top-4 (ids, vals) with
+// 1 threshold scalar in the hot vector loop (0 vector spills).
 #if AIAH_DEF_AVX512
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
-matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
+matvec_q6k_16rows_track_top4_avx512(const uint8_t *base, size_t row_bytes,
                                     unsigned width, unsigned start,
                                     unsigned end, int ignore_eos,
-                                    unsigned *best_id_io, float *best_val_io,
-                                    int *found_io, float *second_val_io,
-                                    int *second_found_io) {
+                                    unsigned top_ids[4], float top_vals[4],
+                                    unsigned *top_n_io) {
   unsigned r = start;
-  unsigned local_best_id = *best_id_io;
-  float local_best_val = *best_val_io;
-  int local_found = *found_io;
-  float local_second_val = *second_val_io;
-  int local_second_found = *second_found_io;
+  unsigned local_n = *top_n_io;
   for (; r + 15u < end; r += 16u) {
     float buf[16] __attribute__((aligned(64)));
     const uint8_t *p0 = base + (size_t)r * row_bytes;
@@ -7084,33 +7102,22 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
                                p12 + row_bytes * 3u, width, p16, row_bytes,
                                &buf[12], &buf[13], &buf[14], &buf[15]);
     __m512 vb = _mm512_load_ps(buf);
-    __mmask16 nan_m = _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q);
-    __mmask16 cand_m =
-        (local_found && local_second_found)
-            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_second_val),
-                                 _CMP_GE_OQ)
-            : (nan_m ^ (uint16_t)0xffffu);
+    __mmask16 cand_m;
+    if (__builtin_expect(local_n == 4u, 1)) {
+      float cut_val = top_vals[3];
+      cand_m = _mm512_cmp_ps_mask(vb, _mm512_set1_ps(cut_val), _CMP_GE_OQ);
+    } else {
+      __mmask16 nan_m = _mm512_cmp_ps_mask(vb, vb, _CMP_UNORD_Q);
+      cand_m = nan_m ^ (uint16_t)0xffffu;
+    }
     if (__builtin_expect(cand_m != 0u, 0)) {
       for (unsigned k = 0u; k < 16u; k++) {
         if (!((cand_m >> k) & 1u))
           continue;
-        float v = buf[k];
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          if (local_found) {
-            local_second_val = local_best_val;
-            local_second_found = 1;
-          }
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        } else if (!local_second_found || v > local_second_val) {
-          local_second_val = v;
-          local_second_found = 1;
-        }
+        quant_top4_insert(top_ids, top_vals, &local_n, id, buf[k]);
       }
     }
   }
@@ -7121,46 +7128,25 @@ matvec_q6k_16rows_track_top2_avx512(const uint8_t *base, size_t row_bytes,
       continue;
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      if (local_found) {
-        local_second_val = local_best_val;
-        local_second_found = 1;
-      }
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    } else if (!local_second_found || v > local_second_val) {
-      local_second_val = v;
-      local_second_found = 1;
-    }
+    quant_top4_insert(top_ids, top_vals, &local_n, r, v);
   }
-  *best_id_io = local_best_id;
-  *best_val_io = local_best_val;
-  *found_io = local_found;
-  *second_val_io = local_second_val;
-  *second_found_io = local_second_found;
+  *top_n_io = local_n;
 }
 #else
-extern void matvec_q6k_16rows_track_top2_avx512(
+extern void matvec_q6k_16rows_track_top4_avx512(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
-    unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
-    int *found_io, float *second_val_io, int *second_found_io);
+    unsigned end, int ignore_eos, unsigned top_ids[4], float top_vals[4],
+    unsigned *top_n_io);
 #endif // AIAH_DEF_AVX512
 
 #if AIAH_DEF_AVX2
 __attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
-matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
+matvec_q6k_8rows_track_top4_avx2(const uint8_t *base, size_t row_bytes,
                                  unsigned width, unsigned start, unsigned end,
-                                 int ignore_eos, unsigned *best_id_io,
-                                 float *best_val_io, int *found_io,
-                                 float *second_val_io, int *second_found_io) {
+                                 int ignore_eos, unsigned top_ids[4],
+                                 float top_vals[4], unsigned *top_n_io) {
   unsigned r = start;
-  unsigned local_best_id = *best_id_io;
-  float local_best_val = *best_val_io;
-  int local_found = *found_io;
-  float local_second_val = *second_val_io;
-  int local_second_found = *second_found_io;
+  unsigned local_n = *top_n_io;
   for (; r + 7u < end; r += 8u) {
     float buf[8] __attribute__((aligned(32)));
     const uint8_t *p0 = base + (size_t)r * row_bytes;
@@ -7170,32 +7156,23 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
     dot_q6_k_4rows_avx2(p0, row_bytes, width, p4, row_bytes, &buf[0]);
     dot_q6_k_4rows_avx2(p4, row_bytes, width, p8, row_bytes, &buf[4]);
     __m256 vb = _mm256_load_ps(buf);
-    int nan_m = _mm256_movemask_ps(_mm256_cmp_ps(vb, vb, _CMP_UNORD_Q));
-    int cand_m = (local_found && local_second_found)
-                     ? _mm256_movemask_ps(_mm256_cmp_ps(
-                           vb, _mm256_set1_ps(local_second_val), _CMP_GE_OQ))
-                     : (nan_m ^ 0xff);
+    int cand_m;
+    if (__builtin_expect(local_n == 4u, 1)) {
+      float cut_val = top_vals[3];
+      cand_m = _mm256_movemask_ps(
+          _mm256_cmp_ps(vb, _mm256_set1_ps(cut_val), _CMP_GE_OQ));
+    } else {
+      int nan_m = _mm256_movemask_ps(_mm256_cmp_ps(vb, vb, _CMP_UNORD_Q));
+      cand_m = nan_m ^ 0xff;
+    }
     if (__builtin_expect(cand_m != 0, 0)) {
       for (unsigned k = 0u; k < 8u; k++) {
         if (!((cand_m >> k) & 1))
           continue;
-        float v = buf[k];
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          if (local_found) {
-            local_second_val = local_best_val;
-            local_second_found = 1;
-          }
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        } else if (!local_second_found || v > local_second_val) {
-          local_second_val = v;
-          local_second_found = 1;
-        }
+        quant_top4_insert(top_ids, top_vals, &local_n, id, buf[k]);
       }
     }
   }
@@ -7205,31 +7182,15 @@ matvec_q6k_8rows_track_top2_avx2(const uint8_t *base, size_t row_bytes,
       continue;
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      if (local_found) {
-        local_second_val = local_best_val;
-        local_second_found = 1;
-      }
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    } else if (!local_second_found || v > local_second_val) {
-      local_second_val = v;
-      local_second_found = 1;
-    }
+    quant_top4_insert(top_ids, top_vals, &local_n, r, v);
   }
-  *best_id_io = local_best_id;
-  *best_val_io = local_best_val;
-  *found_io = local_found;
-  *second_val_io = local_second_val;
-  *second_found_io = local_second_found;
+  *top_n_io = local_n;
 }
 #else
-extern void matvec_q6k_8rows_track_top2_avx2(
+extern void matvec_q6k_8rows_track_top4_avx2(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
-    unsigned end, int ignore_eos, unsigned *best_id_io, float *best_val_io,
-    int *found_io, float *second_val_io, int *second_found_io);
+    unsigned end, int ignore_eos, unsigned top_ids[4], float top_vals[4],
+    unsigned *top_n_io);
 #endif // AIAH_DEF_AVX2
 #endif
 
@@ -8733,6 +8694,13 @@ static inline void smp_barrier_reset_swap_q8k_batch(unsigned *local_sense) {
 // computing exact parallel argmax + NaN detection per slot and optionally
 // writing slot 0's full logits into slot0_logits (for grammar/budget fallback).
 enum { QUANT_SPEC_MAX_BATCH = 16 };
+#define MV_LM_MAX_RUNNER_UPS 3u
+typedef struct {
+  volatile unsigned val;
+  uint8_t pad[60];
+} MvLmActiveLimitLine;
+_Static_assert(sizeof(MvLmActiveLimitLine) == 64u,
+               "MvLmActiveLimitLine must be 64 bytes");
 #if AIAH_DEF_MAIN
 AIAH_API unsigned mv_lm_batch_n;
 AIAH_API int mv_lm_ignore_eos;
@@ -8743,12 +8711,20 @@ AIAH_API int mv_lm_found[QUANT_SPEC_MAX_BATCH];
 AIAH_API int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
 // B3 Exact Early-Mismatch Slot Pruning state:
 // active_limit shrinks monotonically whenever any vCPU proves argmax[b] != draft[b].
-AIAH_API volatile unsigned mv_lm_active_limit __attribute__((aligned(64)));
+// Isolated on its own 64-byte cache line so relaxed loads/CAS never false-share
+// with mv_lm_prune_start/end or mv_lm_draft_*.
+AIAH_API MvLmActiveLimitLine mv_lm_active_limit_line
+#ifndef AIAH_HOST_TEST
+    __asm__("mv_lm_active_limit")
+#endif
+    __attribute__((aligned(64)));
 AIAH_API unsigned mv_lm_prune_start;
 AIAH_API unsigned mv_lm_prune_end;
 AIAH_API unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
 AIAH_API float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
 AIAH_API int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
+AIAH_API unsigned mv_lm_runner_up[QUANT_SPEC_MAX_BATCH][MV_LM_MAX_RUNNER_UPS];
+AIAH_API uint8_t mv_lm_runner_up_count[QUANT_SPEC_MAX_BATCH];
 #else
 extern unsigned mv_lm_batch_n;
 extern int mv_lm_ignore_eos;
@@ -8757,27 +8733,50 @@ extern unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
 extern float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_found[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
-extern volatile unsigned mv_lm_active_limit;
+extern MvLmActiveLimitLine mv_lm_active_limit_line
+#ifndef AIAH_HOST_TEST
+    __asm__("mv_lm_active_limit")
+#endif
+    ;
 extern unsigned mv_lm_prune_start;
 extern unsigned mv_lm_prune_end;
 extern unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
 extern float mv_lm_draft_logit[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_draft_valid[QUANT_SPEC_MAX_BATCH];
+extern unsigned mv_lm_runner_up[QUANT_SPEC_MAX_BATCH][MV_LM_MAX_RUNNER_UPS];
+extern uint8_t mv_lm_runner_up_count[QUANT_SPEC_MAX_BATCH];
 #endif
+#define mv_lm_active_limit (mv_lm_active_limit_line.val)
+
+static inline void mv_lm_clear_runner_ups(unsigned n) {
+  if (n > QUANT_SPEC_MAX_BATCH)
+    n = QUANT_SPEC_MAX_BATCH;
+  for (unsigned b = 0u; b < n; b++)
+    mv_lm_runner_up_count[b] = 0u;
+}
 
 #if AIAH_DEF_AVX2
-AIAH_API unsigned mv_lm_recent_ids[4];
+AIAH_API unsigned mv_lm_recent_ids[16];
 AIAH_API unsigned mv_lm_recent_pos;
 
 AIAH_API void mv_lm_record_recent(unsigned id) {
   if (id < 32u)
     return;
-  for (unsigned i = 0u; i < 4u; i++) {
+  for (unsigned i = 0u; i < 16u; i++) {
     if (mv_lm_recent_ids[i] == id)
       return;
   }
-  mv_lm_recent_ids[mv_lm_recent_pos & 3u] = id;
-  mv_lm_recent_pos = (mv_lm_recent_pos + 1u) & 3u;
+  mv_lm_recent_ids[mv_lm_recent_pos & 15u] = id;
+  mv_lm_recent_pos = (mv_lm_recent_pos + 1u) & 15u;
+}
+
+static inline void lm_shrink_active_limit(unsigned new_lim) {
+  unsigned old_lim = __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
+  while (new_lim < old_lim) {
+    if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim, new_lim, 1,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+      break;
+  }
 }
 
 AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
@@ -8791,9 +8790,9 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   size_t row_bytes = tensor_row_bytes(t.width, t.type);
   const uint8_t *base = weights_base + t.offset;
 
-  // 0-RAM Row-0 Shortlist Probe (~48 tokens): recent winners + high-frequency
+  // 0-RAM Row-0 Shortlist Probe (up to 60 tokens): recent winners + high-freq
   // family tokens + rows 0..31. Probed per draft slot right after draft_tok[b]
-  // to trigger exact B3 tail pruning before Row 0 of the full vocab scan.
+  // (after MTP Top-4 runner-ups) to trigger exact B3 tail pruning before Row 0.
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
   static const unsigned hi_freq[] = {
       198u, 220u, 264u, 279u, 311u, 323u,
@@ -8809,9 +8808,9 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
 #endif
   const unsigned n_hi_freq =
       (unsigned)(sizeof(hi_freq) / sizeof(hi_freq[0]));
-  unsigned probe_ids[48];
+  unsigned probe_ids[64];
   unsigned n_probe = 0u;
-  for (unsigned i = 0u; i < 4u; i++) {
+  for (unsigned i = 0u; i < 16u; i++) {
     unsigned rid = mv_lm_recent_ids[i];
     if (rid < 32u)
       continue;
@@ -8852,27 +8851,39 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
       mv_lm_draft_valid[b] = 1;
 #if AIAH_ENABLE_Q6_K
       if (t.type == GGML_TYPE_Q6_K) {
-        for (unsigned pi = 0u; pi < n_probe; pi++) {
-          if ((pi & 7u) == 0u &&
-              b + 1u >= __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
-            break;
-          unsigned rid = probe_ids[pi];
+        int pruned = 0;
+        unsigned n_ru = mv_lm_runner_up_count[b];
+        if (n_ru > MV_LM_MAX_RUNNER_UPS)
+          n_ru = MV_LM_MAX_RUNNER_UPS;
+        for (unsigned ri = 0u; ri < n_ru; ri++) {
+          unsigned rid = mv_lm_runner_up[b][ri];
           if (rid >= t.rows || rid == dtok ||
               (ignore_eos && aiah_is_eos_id(rid)))
             continue;
           float pv =
               dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
           if (pv == pv && (pv > v || (pv == v && rid < dtok))) {
-            unsigned new_lim = b + 1u;
-            unsigned old_lim =
-                __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-            while (new_lim < old_lim) {
-              if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim,
-                                              new_lim, 1, __ATOMIC_RELAXED,
-                                              __ATOMIC_RELAXED))
-                break;
-            }
+            lm_shrink_active_limit(b + 1u);
+            pruned = 1;
             break;
+          }
+        }
+        if (!pruned) {
+          for (unsigned pi = 0u; pi < n_probe; pi++) {
+            if ((pi & 7u) == 0u &&
+                b + 1u >=
+                    __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
+              break;
+            unsigned rid = probe_ids[pi];
+            if (rid >= t.rows || rid == dtok ||
+                (ignore_eos && aiah_is_eos_id(rid)))
+              continue;
+            float pv =
+                dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
+            if (pv == pv && (pv > v || (pv == v && rid < dtok))) {
+              lm_shrink_active_limit(b + 1u);
+              break;
+            }
           }
         }
       }
@@ -8901,12 +8912,7 @@ static inline unsigned lm_check_prune(unsigned cur_n, const unsigned *local_id,
     float dval = mv_lm_draft_logit[b];
     if (local_val[b] > dval || (local_val[b] == dval && local_id[b] < dtok)) {
       unsigned new_lim = b + 1u;
-      unsigned old_lim = __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-      while (new_lim < old_lim) {
-        if (__atomic_compare_exchange_n(&mv_lm_active_limit, &old_lim, new_lim,
-                                        1, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-          break;
-      }
+      lm_shrink_active_limit(new_lim);
       return new_lim;
     }
   }
@@ -9091,6 +9097,8 @@ lm_update_tbuf8_avx2(unsigned r_base, const float t_buf[][8], unsigned batch_n,
 
 __attribute__((noinline)) AIAH_API void
 matvec_batch_lm_head_worker(unsigned tid) {
+  if (tid == 0u)
+    mv_lm_clear_runner_ups(QUANT_SPEC_MAX_BATCH);
   Tensor t = mv_tensor;
   unsigned batch_n = mv_lm_batch_n;
   int ignore_eos = mv_lm_ignore_eos;
@@ -9111,9 +9119,31 @@ matvec_batch_lm_head_worker(unsigned tid) {
     local_found[b] = 0;
     local_nan[b] = 0;
   }
+  unsigned nw = ap_workers + 1u;
+  int two_phase = (rows > 16384u && mv_lm_prune_start < mv_lm_prune_end);
+  unsigned p2_off = two_phase ? 16384u : 0u;
+  unsigned p2_rows = rows - p2_off;
+  unsigned p2_chunk = two_phase ? 256u : chunk;
+  unsigned p1_per = two_phase ? ((16384u / nw) & ~15u) : 0u;
+  unsigned p1_s = tid * p1_per;
+  unsigned p1_e = (tid + 1u == nw) ? 16384u : (p1_s + p1_per);
+  int phase = two_phase ? 0 : 1;
   int did_static = 0;
   unsigned start, end;
-  while (smp_next_range(tid, rows, 16u, chunk, &did_static, &start, &end)) {
+  for (;;) {
+    if (phase == 0) {
+      phase = 1;
+      start = p1_s;
+      end = p1_e;
+      if (start >= end)
+        continue;
+    } else {
+      if (!smp_next_range(tid, p2_rows, 16u, p2_chunk, &did_static, &start,
+                          &end))
+        break;
+      start += p2_off;
+      end += p2_off;
+    }
     unsigned r = start;
 #define LM_UPDATE_ROW(row_idx, vals, n_active)                                 \
   do {                                                                         \
@@ -9491,7 +9521,7 @@ static void matvec_batch_dual_q8_0_prepared(Tensor t0, float *out0, Tensor t1,
 }
 #endif
 #else
-extern unsigned mv_lm_recent_ids[4];
+extern unsigned mv_lm_recent_ids[16];
 extern unsigned mv_lm_recent_pos;
 extern void mv_lm_record_recent(unsigned id);
 extern void matvec_batch_lm_head_prep_draft(unsigned tid);
