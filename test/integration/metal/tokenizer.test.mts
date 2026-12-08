@@ -353,6 +353,34 @@ function defineSuite(
           readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
           assert.equal(specCap.readUInt32LE(0), 1)
 
+          // Verify 16-aligned strictly-ascending ASCII MTP shortlist publication at +4092/+4096.
+          const shortlistCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            shortlistCountBuf,
+            0,
+            shortlistCountBuf.length,
+            tokenOffset + 4092,
+          )
+          const shortlistCount = shortlistCountBuf.readUInt32LE(0)
+          assert.ok(
+            shortlistCount >= 16 &&
+              shortlistCount <= 8192 &&
+              shortlistCount % 16 === 0,
+            `Expected 16-aligned shortlist count in [16, 8192], got ${shortlistCount}`,
+          )
+          const shortlistBuf = Buffer.alloc(shortlistCount * 4)
+          readSync(fd, shortlistBuf, 0, shortlistBuf.length, tokenOffset + 4096)
+          let prevId = -1
+          for (let i = 0; i < shortlistCount; i++) {
+            const id = shortlistBuf.readUInt32LE(i * 4)
+            assert.ok(
+              id > prevId && id < vocab,
+              `Expected strictly ascending shortlist ID < ${vocab} at index ${i}, got ${id} after ${prevId}`,
+            )
+            prevId = id
+          }
+
           assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
 
           const token = Buffer.alloc(4)
@@ -442,6 +470,37 @@ function defineSuite(
             typeof (await request({ op: 'sample' }))['token'],
             'number',
           )
+
+          // Verify smaller sampler files (< tokenOffset + 40960) gracefully fall back to the 4 KiB mapping.
+          const smallPath = path.join(directory, 'sampler-small.bin')
+          const smallFd = openSync(smallPath, 'w+')
+          try {
+            ftruncateSync(smallFd, tokenOffset + 4096)
+            writeSync(
+              smallFd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            await request({
+              op: 'apply-template',
+              messages: [{ role: 'user', content: 'Small sampler file.' }],
+            })
+            assert.deepEqual(
+              await request({
+                op: 'init-sampler',
+                logits_path: smallPath,
+                temperature: 0,
+                top_k: 1,
+                seed: 7,
+              }),
+              { ready: true },
+            )
+            assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          } finally {
+            closeSync(smallFd)
+          }
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })

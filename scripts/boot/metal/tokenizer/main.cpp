@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <limits>
@@ -22,20 +23,34 @@ namespace {
 constexpr size_t kMaxLineBytes = 8 * 1024 * 1024;
 constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
 constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
-constexpr size_t kSamplerMapBytes =
+constexpr size_t kShortlistCountOffset = 4092;
+constexpr size_t kShortlistIdsOffset = 4096;
+constexpr uint32_t kMaxShortlistIds = 8192;
+constexpr size_t kSamplerMinMapBytes =
     static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
+constexpr size_t kSamplerMapBytes =
+    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 40960;
 constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
 constexpr uint32_t kMaxSpecBatch = 13;
 constexpr uint32_t kMaxGrammarDraft = 12;
 constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
+static_assert(kShortlistCountOffset % alignof(uint32_t) == 0,
+              "shortlist count offset must be naturally aligned");
+static_assert(kShortlistIdsOffset % alignof(uint32_t) == 0,
+              "shortlist ids offset must be naturally aligned");
+static_assert(kShortlistIdsOffset + kMaxShortlistIds * sizeof(uint32_t) <=
+                  40960,
+              "shortlist region must fit within sampler map");
 
 struct SamplerState {
   llama_sampler *grammar = nullptr;
   llama_sampler *chain = nullptr;
   int logits_fd = -1;
   void *sampler_mapping = nullptr;
+  size_t sampler_map_bytes = 0;
+  std::string shortlist_written_path;
   const float *logits_map = nullptr;
   uint32_t *sampled_token = nullptr;
   const uint32_t *guest_argmax = nullptr;
@@ -65,13 +80,14 @@ struct SamplerState {
     if (chain != nullptr)
       llama_sampler_free(chain);
     if (sampler_mapping != nullptr)
-      munmap(sampler_mapping, kSamplerMapBytes);
+      munmap(sampler_mapping, sampler_map_bytes);
     if (logits_fd >= 0)
       close(logits_fd);
     grammar = nullptr;
     chain = nullptr;
     logits_fd = -1;
     sampler_mapping = nullptr;
+    sampler_map_bytes = 0;
     logits_map = nullptr;
     sampled_token = nullptr;
     guest_argmax = nullptr;
@@ -228,10 +244,49 @@ common_json build_model_info(const llama_model *model,
   return info;
 }
 
+bool is_ascii_shortlist_piece(const char *txt) {
+  if (txt == nullptr || txt[0] == '\0') {
+    return false;
+  }
+  const auto *p = reinterpret_cast<const unsigned char *>(txt);
+  while (*p != '\0') {
+    const unsigned char c = *p;
+    if ((c >= 0x20u && c <= 0x7Eu) || c == '\t' || c == '\n' || c == '\r') {
+      ++p;
+    } else if (c == 0xC4u &&
+               (p[1] == 0xA0u || p[1] == 0x8Au || p[1] == 0x89u)) {
+      p += 2;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<uint32_t> build_ascii_shortlist(const llama_vocab *vocab) {
+  std::vector<uint32_t> ids;
+  ids.reserve(kMaxShortlistIds);
+  const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+  const int32_t scan_limit = std::min<int32_t>(n_vocab, 65536);
+  for (llama_token id = 0; id < scan_limit && ids.size() < kMaxShortlistIds;
+       ++id) {
+    if (llama_vocab_is_eog(vocab, id) || llama_vocab_is_control(vocab, id)) {
+      continue;
+    }
+    if (!is_ascii_shortlist_piece(llama_vocab_get_text(vocab, id))) {
+      continue;
+    }
+    ids.push_back(static_cast<uint32_t>(id));
+  }
+  ids.resize(ids.size() & ~static_cast<size_t>(15u));
+  return ids;
+}
+
 common_json handle(const common_json &request, const llama_model *model,
                    const llama_vocab *vocab,
                    const common_chat_templates *templates,
                    const common_json &model_info,
+                   const std::vector<uint32_t> &ascii_shortlist_ids,
                    common_chat_parser_params &parser_state,
                    common_chat_prompt &prompt_state, std::string &grammar_state,
                    bool &grammar_lazy_state,
@@ -637,14 +692,19 @@ common_json handle(const common_json &request, const llama_model *model,
         llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
       }
     }
+    const size_t map_len =
+        st.st_size >= kSampledTokenOffset + 40960
+            ? kSamplerMapBytes
+            : kSamplerMinMapBytes;
     sampler_state.sampler_mapping = mmap(
-        nullptr, kSamplerMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+        nullptr, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
         sampler_state.logits_fd, kLogitsOffset);
     if (sampler_state.sampler_mapping == MAP_FAILED) {
       sampler_state.sampler_mapping = nullptr;
       sampler_state.reset();
       throw std::runtime_error("cannot map shared sampler region");
     }
+    sampler_state.sampler_map_bytes = map_len;
     auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
     sampler_state.logits_map = reinterpret_cast<const float *>(map_bytes);
     sampler_state.sampled_token = reinterpret_cast<uint32_t *>(
@@ -658,6 +718,25 @@ common_json handle(const common_json &request, const llama_model *model,
     sampler_state.spec_draft = sampler_state.sampled_token + 48;
     sampler_state.grammar_draft_count = sampler_state.sampled_token + 64;
     sampler_state.grammar_draft = sampler_state.sampled_token + 65;
+    if (sampler_state.sampler_map_bytes >=
+            static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 40960 &&
+        ascii_shortlist_ids.size() >= 16u) {
+      auto *shortlist_count = reinterpret_cast<uint32_t *>(
+          map_bytes + (kSampledTokenOffset - kLogitsOffset) +
+          kShortlistCountOffset);
+      auto *shortlist_ids = reinterpret_cast<uint32_t *>(
+          map_bytes + (kSampledTokenOffset - kLogitsOffset) +
+          kShortlistIdsOffset);
+      if (sampler_state.shortlist_written_path != logits_path ||
+          __atomic_load_n(shortlist_count, __ATOMIC_ACQUIRE) == 0u) {
+        std::memcpy(shortlist_ids, ascii_shortlist_ids.data(),
+                    ascii_shortlist_ids.size() * sizeof(uint32_t));
+        __atomic_store_n(shortlist_count,
+                         static_cast<uint32_t>(ascii_shortlist_ids.size()),
+                         __ATOMIC_RELEASE);
+        sampler_state.shortlist_written_path = logits_path;
+      }
+    }
     sampler_state.is_pure_greedy =
         (temperature == 0.0f || top_k == 1) &&
         presence_penalty == 0.0f && frequency_penalty == 0.0f;
@@ -905,9 +984,14 @@ common_json handle(const common_json &request, const llama_model *model,
         const uint32_t et = static_cast<uint32_t>(sampler_state.end_think_token);
         best_draft[0] = et;
         best_k = 1u;
+        size_t best_seq_len = std::numeric_limits<size_t>::max();
         for (const auto &seq : sampler_state.grammar_hints) {
           if (seq.size() < 2u || seq[0] != et)
             continue;
+          if (best_k >= 2u && seq.size() > best_seq_len)
+            continue;
+          uint32_t cand_draft[kMaxGrammarDraft];
+          cand_draft[0] = et;
           uint32_t k = 1u;
           if (apply_grammar) {
             llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
@@ -915,7 +999,7 @@ common_json handle(const common_json &request, const llama_model *model,
               llama_sampler_accept(gclone, sampler_state.end_think_token);
               llama_token_data td = {0, 0.0f, 0.0f};
               llama_token_data_array tda = {&td, 1, -1, false};
-              while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+              while (k < kMaxGrammarDraft && k < seq.size()) {
                 const llama_token cand = static_cast<llama_token>(seq[k]);
                 td = {cand, 0.0f, 0.0f};
                 tda.selected = -1;
@@ -923,7 +1007,7 @@ common_json handle(const common_json &request, const llama_model *model,
                 if (tda.data[0].logit <= -1e30f)
                   break;
                 llama_sampler_accept(gclone, cand);
-                best_draft[k] = seq[k];
+                cand_draft[k] = seq[k];
                 k++;
                 if (llama_vocab_is_eog(vocab, cand))
                   break;
@@ -931,17 +1015,21 @@ common_json handle(const common_json &request, const llama_model *model,
               llama_sampler_free(gclone);
             }
           } else {
-            while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+            while (k < kMaxGrammarDraft && k < seq.size()) {
               const uint32_t dt = seq[k];
-              best_draft[k] = dt;
+              cand_draft[k] = dt;
               k++;
               if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
                 break;
             }
           }
-          if (k > best_k) {
+          if (k >= 2u &&
+              (best_k < 2u || seq.size() < best_seq_len ||
+               (seq.size() == best_seq_len && k > best_k))) {
             best_k = k;
-            break;
+            best_seq_len = seq.size();
+            for (uint32_t i = 0; i < k; ++i)
+              best_draft[i] = cand_draft[i];
           }
         }
       }
@@ -1033,7 +1121,7 @@ common_json handle(const common_json &request, const llama_model *model,
             uint32_t forced_draft[kMaxGrammarDraft];
             forced_draft[forced_k++] = static_cast<uint32_t>(first_tok);
             llama_sampler_accept(gclone, first_tok);
-            while (forced_k < 8u && forced_k < kMaxGrammarDraft) {
+            while (forced_k < kMaxGrammarDraft) {
               llama_token only_tok = LLAMA_TOKEN_NULL;
               int m2 = 0;
               for (llama_token cand : sampler_state.structural_vocab) {
@@ -1053,7 +1141,7 @@ common_json handle(const common_json &request, const llama_model *model,
               if (llama_vocab_is_eog(vocab, only_tok))
                 break;
             }
-            if (forced_k >= 1u && forced_k < 8u &&
+            if (forced_k >= 1u && forced_k < kMaxGrammarDraft &&
                 !sampler_state.grammar_hints.empty()) {
               const uint32_t ft = forced_draft[forced_k - 1u];
               const uint32_t ft_prev =
@@ -1070,7 +1158,7 @@ common_json handle(const common_json &request, const llama_model *model,
                       continue;
                     uint32_t k = base_k;
                     for (size_t j = i + 1;
-                         j < seq.size() && k < 8u && k < kMaxGrammarDraft;
+                         j < seq.size() && k < kMaxGrammarDraft;
                          ++j) {
                       llama_token nt = static_cast<llama_token>(seq[j]);
                       td = {nt, 0.0f, 0.0f};
@@ -1244,8 +1332,10 @@ int main(int argc, char **argv) {
     return 1;
   }
   common_json model_info;
+  std::vector<uint32_t> ascii_shortlist_ids;
   try {
     model_info = build_model_info(model, vocab);
+    ascii_shortlist_ids = build_ascii_shortlist(vocab);
   } catch (const std::exception &error) {
     std::cerr << "failed to inspect GGUF metadata: " << error.what() << '\n';
     templates.reset();
@@ -1276,10 +1366,11 @@ int main(int argc, char **argv) {
       if (line == "S") {
         const auto res = handle(common_json::object({{"op", "sample"}}), model,
                                 vocab, templates.get(), model_info,
-                                parser_state, prompt_state, grammar_state,
-                                grammar_lazy_state, grammar_triggers_state,
-                                generation_prompt_state, grammar_prefill_state,
-                                has_parser_state, sampler_state);
+                                ascii_shortlist_ids, parser_state, prompt_state,
+                                grammar_state, grammar_lazy_state,
+                                grammar_triggers_state, generation_prompt_state,
+                                grammar_prefill_state, has_parser_state,
+                                sampler_state);
         std::cout << res.at("token").get<uint32_t>() << '\n';
         std::cout.flush();
         continue;
@@ -1287,10 +1378,10 @@ int main(int argc, char **argv) {
       if (line == "P") {
         const auto res = handle(
             common_json::object({{"op", "sample-spec"}}), model, vocab,
-            templates.get(), model_info, parser_state, prompt_state,
-            grammar_state, grammar_lazy_state, grammar_triggers_state,
-            generation_prompt_state, grammar_prefill_state, has_parser_state,
-            sampler_state);
+            templates.get(), model_info, ascii_shortlist_ids, parser_state,
+            prompt_state, grammar_state, grammar_lazy_state,
+            grammar_triggers_state, generation_prompt_state,
+            grammar_prefill_state, has_parser_state, sampler_state);
         const auto &toks = res.at("tokens");
         for (size_t i = 0; i < toks.size(); ++i) {
           if (i > 0)
@@ -1303,10 +1394,11 @@ int main(int argc, char **argv) {
       }
       const common_json request = common_json::parse(line);
       std::cout << handle(request, model, vocab, templates.get(), model_info,
-                          parser_state, prompt_state, grammar_state,
-                          grammar_lazy_state, grammar_triggers_state,
-                          generation_prompt_state, grammar_prefill_state,
-                          has_parser_state, sampler_state)
+                          ascii_shortlist_ids, parser_state, prompt_state,
+                          grammar_state, grammar_lazy_state,
+                          grammar_triggers_state, generation_prompt_state,
+                          grammar_prefill_state, has_parser_state,
+                          sampler_state)
                        .dump()
                 << '\n';
     } catch (const std::exception &error) {

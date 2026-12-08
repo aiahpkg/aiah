@@ -1363,7 +1363,7 @@ export class MetalAdapter {
 
   private _pendingHintTokens: number[] = []
   private _pendingHintKey: string | null = null
-  private readonly _seededHintKeys = new Set<string>()
+  private _lastSentHintKey: string | null = null
   private _activeDraftHints: number[][] = []
   private readonly _hintSequencesCache = new Map<string, number[][]>()
 
@@ -2110,7 +2110,7 @@ export class MetalAdapter {
     this._warmIsa = null
     this._pendingHintTokens = []
     this._pendingHintKey = null
-    this._seededHintKeys.clear()
+    this._lastSentHintKey = null
     this._activeDraftHints = []
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
@@ -2432,24 +2432,25 @@ export class MetalAdapter {
       this._profile.thinkEndTag,
     )
     if (fragments.length === 0) {
+      this._lastSentHintKey = null
       return
     }
     const key = fragments.join('\0')
     const cachedSeqs = await this._resolveHintSequences(key, fragments)
     if (cachedSeqs === null || cachedSeqs.length === 0) {
+      this._lastSentHintKey = null
       return
     }
     this._activeDraftHints = cachedSeqs
-    if (!this.canUseWarmGuest() || this._seededHintKeys.has(key)) {
+    if (!this.canUseWarmGuest() || this._lastSentHintKey === key) {
       return
-    }
-    if (this._seededHintKeys.size >= 256) {
-      this._seededHintKeys.clear()
     }
     const hintTokens = this._packHintTokenBuffer(cachedSeqs)
     if (hintTokens.length > 0) {
       this._pendingHintTokens = hintTokens
       this._pendingHintKey = key
+    } else {
+      this._lastSentHintKey = null
     }
   }
 
@@ -2690,9 +2691,7 @@ export class MetalAdapter {
         packUint32Array(hintTokens),
         SAMPLER_HINT_TOKENS_BYTES,
       )
-      if (hintKey !== null) {
-        this._seededHintKeys.add(hintKey)
-      }
+      this._lastSentHintKey = hintKey
     }
     pwriteAllSync(
       samplerFd,

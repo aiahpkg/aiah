@@ -1057,6 +1057,93 @@ function extractSchemaBranches(
   return branches.length > 0 ? branches.slice(0, 4) : [schema]
 }
 
+const MAX_SCHEMA_SKELETON_HINTS = 8
+const MAX_SCHEMA_TRANSITION_HINTS = 12
+
+function transitionOpenSuffix(sampleVal: unknown): string {
+  if (typeof sampleVal === 'string') {
+    return '"'
+  }
+  if (Array.isArray(sampleVal)) {
+    return '['
+  }
+  if (isRecord(sampleVal)) {
+    return '{'
+  }
+  return ''
+}
+
+function emitObjectFieldTransitions(
+  entries: ReadonlyArray<readonly [string, unknown]>,
+  samples: readonly unknown[],
+  addFrag: (text: string) => void,
+  count: () => number,
+  limit: number,
+): void {
+  if (!samples.includes('')) {
+    return
+  }
+  for (let i = 0; i < entries.length && count() < limit; i++) {
+    const key = entries[i]![0]
+    const sampleVal = samples[i]
+    const openSuffix = transitionOpenSuffix(sampleVal)
+    if (i === 0) {
+      if (sampleVal === '') {
+        addFrag(`{${JSON.stringify(key)}:"`)
+      }
+    } else {
+      const lead = typeof samples[i - 1] === 'string' ? '",' : ','
+      addFrag(`${lead}${JSON.stringify(key)}:${openSuffix}`)
+    }
+  }
+}
+
+function collectObjectTransitionHints(
+  schema: Record<string, unknown>,
+  addFrag: (text: string) => void,
+  count: () => number,
+  limit: number,
+  depth: number,
+): void {
+  if (depth > 2 || count() >= limit) {
+    return
+  }
+  const props = schema['properties']
+  if (!isRecord(props)) {
+    return
+  }
+  const entries = Object.entries(props).slice(0, 12)
+  const samples = entries.map(([, propSchema]) =>
+    schemaSampleValue(propSchema, depth + 1),
+  )
+  emitObjectFieldTransitions(entries, samples, addFrag, count, limit)
+  for (const [, propSchema] of entries) {
+    if (count() >= limit) {
+      return
+    }
+    if (!isRecord(propSchema)) {
+      continue
+    }
+    if (
+      propSchema['type'] === 'object' ||
+      Object.hasOwn(propSchema, 'properties')
+    ) {
+      collectObjectTransitionHints(propSchema, addFrag, count, limit, depth + 1)
+    } else if (
+      propSchema['type'] === 'array' &&
+      isRecord(propSchema['items'])
+    ) {
+      collectObjectTransitionHints(
+        propSchema['items'],
+        addFrag,
+        count,
+        limit,
+        depth + 1,
+      )
+    }
+  }
+}
+
 function emitBranchHintFragments(
   branch: Record<string, unknown>,
   thinkPrefix: string,
@@ -1074,7 +1161,7 @@ function emitBranchHintFragments(
         addFrag(`${thinkPrefix}${spaced}`)
       }
     }
-    if (count() >= 8) {
+    if (count() >= MAX_SCHEMA_SKELETON_HINTS) {
       return
     }
   }
@@ -1097,10 +1184,18 @@ function collectSchemaHintFragments(
   if (schema === null) {
     return
   }
-  for (const branch of extractSchemaBranches(schema)) {
+  const branches = extractSchemaBranches(schema)
+  for (const branch of branches) {
     emitBranchHintFragments(branch, thinkPrefix, addFrag, count)
-    if (count() >= 8) {
-      return
+    if (count() >= MAX_SCHEMA_SKELETON_HINTS) {
+      break
+    }
+  }
+  const transitionLimit = count() + MAX_SCHEMA_TRANSITION_HINTS
+  for (const branch of branches) {
+    collectObjectTransitionHints(branch, addFrag, count, transitionLimit, 0)
+    if (count() >= transitionLimit) {
+      break
     }
   }
 }

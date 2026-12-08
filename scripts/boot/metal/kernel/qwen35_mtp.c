@@ -65,6 +65,7 @@ enum {
   MTP_ROPE_HALF = QWEN_ROPE_HALF,                           // 32
   MTP_VOCAB = QWEN_VOCAB,                                   // 248320
   MTP_SHORTLIST_BASE = 15344,
+  MTP_PACKED_SL_MAX = 8192,
   MTP_SPECIAL_COUNT = 9,
   MTP_DYN_CAP = 1024,
   MTP_DYN_TOTAL_MAX = MTP_SPECIAL_COUNT + MTP_DYN_CAP,      // 1033
@@ -141,6 +142,11 @@ static float *mtp_attn_scores;     // [16][active_context] F32
 static uint8_t *mtp_dyn_rows;      // [1040][2100 B] Q6_K (copied from 4B embd)
 static uint32_t *mtp_dyn_ids;      // [1040]
 static uint8_t *mtp_dyn_bitmap;    // [31040 B]
+static uint8_t *mtp_packed_sl_rows; // [8192][2100 B] Q6_K packed shortlist
+static uint32_t mtp_packed_sl_ids[MTP_PACKED_SL_MAX];
+static uint8_t mtp_packed_sl_bitmap[MTP_BITMAP_BYTES];
+static unsigned mtp_packed_sl_count;
+static unsigned mtp_special_dyn_count = MTP_SPECIAL_COUNT;
 static uint8_t *mtp_ram_slot_kv[MTP_RAM_CACHE_SLOTS];
 static uint16_t *mtp_ram_slot_last_h[MTP_RAM_CACHE_SLOTS];
 static unsigned mtp_ram_slot_tokens[MTP_RAM_CACHE_SLOTS];
@@ -245,6 +251,7 @@ static int mtp_bind_tensor(uint64_t off, uint32_t width, uint32_t rows,
 
 static int mtp_index(const uint8_t *base, uint64_t bytes) {
   mtp_enabled = 0;
+  mtp_packed_sl_count = 0u;
   mtp_weights_base = (const uint8_t *)0;
   mtp_qwen_emb_base = (const uint8_t *)0;
   if (!base || bytes < sizeof(AiahMtpHeader) || bytes > 0x40000000ull)
@@ -320,16 +327,21 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
 static void mtp_dyn_reset(void) {
   if (!mtp_enabled || !mtp_dyn_bitmap)
     return;
-  zero_bytes_single(mtp_dyn_bitmap, MTP_BITMAP_BYTES);
-  for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
-    uint32_t tok = mtp_special_tokens[i];
+  if (mtp_packed_sl_count > 0u)
+    copy_bytes_single(mtp_dyn_bitmap, mtp_packed_sl_bitmap, MTP_BITMAP_BYTES);
+  else
+    zero_bytes_single(mtp_dyn_bitmap, MTP_BITMAP_BYTES);
+  for (unsigned i = 0u; i < mtp_special_dyn_count; i++) {
+    uint32_t tok = mtp_dyn_ids[i];
     mtp_dyn_bitmap[tok >> 3] |= (uint8_t)(1u << (tok & 7u));
   }
-  mtp_dyn_count = MTP_SPECIAL_COUNT;
+  mtp_dyn_count = mtp_special_dyn_count;
 }
 
 static inline void mtp_dyn_add_token(uint32_t tok) {
-  if (!mtp_enabled || tok < MTP_SHORTLIST_BASE || tok >= MTP_VOCAB)
+  if (!mtp_enabled || tok >= MTP_VOCAB)
+    return;
+  if (!mtp_packed_sl_count && tok < MTP_SHORTLIST_BASE)
     return;
   if (mtp_dyn_count >= MTP_DYN_TOTAL_MAX)
     return;
@@ -344,6 +356,69 @@ static inline void mtp_dyn_add_token(uint32_t tok) {
   copy_bytes_single(dst, src, MTP_EMBD_ROW_BYTES);
   mtp_dyn_ids[mtp_dyn_count] = tok;
   mtp_dyn_count++;
+}
+
+static unsigned mtp_pack_count;
+
+static void mtp_pack_shortlist_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned n = mtp_pack_count;
+  unsigned per = (n + nw - 1u) / nw;
+  unsigned start = tid * per;
+  unsigned end = start + per;
+  if (end > n)
+    end = n;
+  const uint8_t *src_base = mtp_qwen_emb_base;
+  uint8_t *dst_base = mtp_packed_sl_rows;
+  for (unsigned i = start; i < end; i++) {
+    uint32_t tok = mtp_packed_sl_ids[i];
+    copy_bytes_single(dst_base + (size_t)i * MTP_EMBD_ROW_BYTES,
+                      src_base + (size_t)tok * MTP_EMBD_ROW_BYTES,
+                      MTP_EMBD_ROW_BYTES);
+  }
+}
+
+static void mtp_load_shortlist(const uint32_t *ids, unsigned count) {
+  if (!mtp_enabled || !mtp_packed_sl_rows || !ids)
+    return;
+  if (count < 16u || count > MTP_PACKED_SL_MAX || (count & 15u) != 0u)
+    return;
+  if (mtp_packed_sl_count == count && mtp_packed_sl_ids[0] == ids[0] &&
+      mtp_packed_sl_ids[count >> 1] == ids[count >> 1] &&
+      mtp_packed_sl_ids[count - 1u] == ids[count - 1u])
+    return;
+  unsigned n_vocab = qwen_embeddings.rows;
+  uint32_t prev = 0u;
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t tok = ids[i];
+    if (tok >= n_vocab || model_end_of_generation(tok))
+      return;
+    if (i > 0u && tok <= prev)
+      return;
+    prev = tok;
+  }
+  zero_bytes_single(mtp_packed_sl_bitmap, MTP_BITMAP_BYTES);
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t tok = ids[i];
+    mtp_packed_sl_ids[i] = tok;
+    mtp_packed_sl_bitmap[tok >> 3] |= (uint8_t)(1u << (tok & 7u));
+  }
+  mtp_pack_count = count;
+  run_parallel_tid(mtp_pack_shortlist_worker);
+  unsigned sp_n = 0u;
+  for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
+    uint32_t tok = mtp_special_tokens[i];
+    if (mtp_packed_sl_bitmap[tok >> 3] & (uint8_t)(1u << (tok & 7u)))
+      continue;
+    const uint8_t *src = mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
+    copy_bytes_single(mtp_dyn_rows + (size_t)sp_n * MTP_EMBD_ROW_BYTES, src,
+                      MTP_EMBD_ROW_BYTES);
+    mtp_dyn_ids[sp_n] = tok;
+    sp_n++;
+  }
+  mtp_special_dyn_count = sp_n;
+  mtp_packed_sl_count = count;
+  mtp_dyn_reset();
 }
 
 static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
@@ -407,6 +482,19 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
   } else {
     mtp_ram_cache_ready = 0;
   }
+
+  // Optional packed ASCII/English shortlist rows (8,192 * 2,100 B = 16.41 MiB),
+  // placed strictly AFTER all persistent/RAM-slot buffers so zero mtpCacheLayout
+  // offsets change.
+  size_t packed_sl_bytes = (size_t)MTP_PACKED_SL_MAX * MTP_EMBD_ROW_BYTES;
+  if (ptr + packed_sl_bytes <= end_limit) {
+    mtp_packed_sl_rows = (uint8_t *)ptr;
+    ptr = mtp_align64(ptr + packed_sl_bytes);
+  } else {
+    mtp_packed_sl_rows = (uint8_t *)0;
+  }
+  mtp_packed_sl_count = 0u;
+  mtp_special_dyn_count = MTP_SPECIAL_COUNT;
 
   // Pre-pack the 9 fixed special token rows from 4B's embeddings into slots 0..8.
   for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
@@ -497,17 +585,19 @@ __attribute__((noinline)) static void
 mtp_lm_head_shortlist_worker(unsigned tid) {
   unsigned nw = ap_workers + 1u;
   int ignore_eos = mtp_lm_ignore_eos;
-  const uint8_t *base = mtp_qwen_emb_base;
+  unsigned packed_n = mtp_packed_sl_count;
+  const uint8_t *base = packed_n ? mtp_packed_sl_rows : mtp_qwen_emb_base;
+  unsigned p1_rows = packed_n ? packed_n : MTP_SHORTLIST_BASE;
   const size_t row_bytes = MTP_EMBD_ROW_BYTES;
   unsigned local_top_id[4] = {0u, 0u, 0u, 0u};
   float local_top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
   unsigned local_top_n = 0u;
 
-  // Pass 1: contiguous base shortlist 0..15343 directly in-place on 4B embeddings.
+  // Pass 1: packed ASCII/English shortlist (up to 8,192 rows) or fallback
+  // contiguous base shortlist 0..15,343 directly in-place on 4B embeddings.
   int did_static = 0;
   unsigned start, end;
-  while (smp_next_range(tid, MTP_SHORTLIST_BASE, 16u, 256u, &did_static, &start,
-                        &end)) {
+  while (smp_next_range(tid, p1_rows, 16u, 256u, &did_static, &start, &end)) {
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
     if (use_avx512_vnni) {
       matvec_q6k_16rows_track_top4_avx512(
@@ -545,6 +635,14 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
         continue;
       quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
     }
+  }
+
+  // Remap packed Pass-1 row indices back to real vocab token IDs before Pass 2.
+  // Because mtp_packed_sl_ids[] is strictly ascending, row-index tie-breaking
+  // inside Pass 1 is 100% identical to lowest-ID tie-breaking.
+  if (packed_n > 0u) {
+    for (unsigned k = 0u; k < local_top_n; k++)
+      local_top_id[k] = mtp_packed_sl_ids[local_top_id[k]];
   }
 
   // Pass 2: 9 special + up to 1,024 dynamic prompt/output/hint tokens.

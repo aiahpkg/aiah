@@ -951,6 +951,173 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(firstHintTokens).toEqual([10, 20, 30, 40])
   })
 
+  it('re-writes cached SAMPLER_HINT_TOKENS when returning to a previous hint key after intervening requests', async () => {
+    const fixture = createGuestFixture('warm-hint-staleness')
+    let samplerPath = ''
+    let tokenizeCalls = 0
+    let activeOutput = '{"alpha":"yes"}'
+    let emitSampleLine = true
+    const observedHintCounts: number[] = []
+    const observedHintStarts: number[][] = []
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'go\n') {
+              const count = readSamplerU32Array(
+                samplerPath,
+                SAMPLER_HINT_COUNT_BYTES,
+                1,
+              )[0]!
+              observedHintCounts.push(count)
+              observedHintStarts.push(
+                readSamplerU32Array(samplerPath, SAMPLER_HINT_TOKENS_BYTES, 4),
+              )
+              proc.pushStdout(
+                emitSampleLine
+                  ? 'sample\ntoken 248046\nrequest-done\n'
+                  : 'token 248046\nrequest-done\n',
+              )
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            return { prompt: 'user' }
+          }
+          if (op === 'prompt-tokens') {
+            return { tokens: [1, 2, 3] }
+          }
+          if (op === 'tokenize') {
+            tokenizeCalls++
+            const content = String(payload['content'] ?? '')
+            return {
+              tokens: content.includes('"alpha"')
+                ? [101, 102, 103, 104]
+                : [201, 202, 203, 204],
+            }
+          }
+          if (op === 'init-sampler') {
+            return { ready: true }
+          }
+          if (op === 'sample') {
+            return { token: 248_046 }
+          }
+          if (op === 'detokenize') {
+            return { content: activeOutput }
+          }
+          throw new Error(`unexpected op ${op}`)
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: fakeSpawn,
+        stdoutWrite: () => {},
+      }),
+    )
+
+    const fmtA = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'schema_a',
+        schema: {
+          type: 'object',
+          properties: { alpha: { const: 'yes' } },
+          required: ['alpha'],
+        },
+      },
+    }
+    const fmtB = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'schema_b',
+        schema: {
+          type: 'object',
+          properties: { beta: { const: 'no' } },
+          required: ['beta'],
+        },
+      },
+    }
+
+    // Call 1: Schema A -> tokenizes A and seeds SAMPLER_HINT_TOKENS with A.
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'req 1' }],
+      response_format: fmtA,
+      max_tokens: 4,
+    })
+    const callsAfterA = tokenizeCalls
+    expect(callsAfterA).toBeGreaterThan(0)
+    expect(observedHintCounts[0]).toBeGreaterThan(0)
+    expect(observedHintStarts[0]).toEqual([101, 102, 103, 104])
+
+    // Call 2: Same Schema A -> cache hit, skips re-writing SAMPLER_HINT_TOKENS (count=0) and 0 IPC.
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'req 2' }],
+      response_format: fmtA,
+      max_tokens: 4,
+    })
+    expect(tokenizeCalls).toBe(callsAfterA)
+    expect(observedHintCounts[1]).toBe(0)
+
+    // Call 3: Different Schema B -> overwrites SAMPLER_HINT_TOKENS with B.
+    activeOutput = '{"beta":"no"}'
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'req 3' }],
+      response_format: fmtB,
+      max_tokens: 4,
+    })
+    const callsAfterB = tokenizeCalls
+    expect(callsAfterB).toBeGreaterThan(callsAfterA)
+    expect(observedHintCounts[2]).toBeGreaterThan(0)
+    expect(observedHintStarts[2]).toEqual([201, 202, 203, 204])
+
+    // Call 4: Back to Schema A -> re-writes cached A into SAMPLER_HINT_TOKENS with 0 extra tokenize IPC!
+    activeOutput = '{"alpha":"yes"}'
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'req 4' }],
+      response_format: fmtA,
+      max_tokens: 4,
+    })
+    expect(tokenizeCalls).toBe(callsAfterB)
+    expect(observedHintCounts[3]).toBeGreaterThan(0)
+    expect(observedHintStarts[3]).toEqual([101, 102, 103, 104])
+
+    // Call 5: Empty hints (plain chat) -> clears _lastSentHintKey and sends count=0.
+    activeOutput = 'hello'
+    emitSampleLine = false
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'plain chat without hints' }],
+      max_tokens: 4,
+    })
+    expect(tokenizeCalls).toBe(callsAfterB)
+    expect(observedHintCounts[4]).toBe(0)
+
+    // Call 6: Schema A again after empty hints -> re-writes cached A with 0 extra tokenize IPC!
+    activeOutput = '{"alpha":"yes"}'
+    emitSampleLine = true
+    await adapter.completion({
+      messages: [{ role: 'user', content: 'req 6' }],
+      response_format: fmtA,
+      max_tokens: 4,
+    })
+    expect(tokenizeCalls).toBe(callsAfterB)
+    expect(observedHintCounts[5]).toBeGreaterThan(0)
+    expect(observedHintStarts[5]).toEqual([101, 102, 103, 104])
+  })
+
   it('skips Slot 0 checkpoint on RAM slot hit (guestSaveCheckpoint=0) and parses spec-stats', async () => {
     const fixture = createGuestFixture('skip-slot0')
     const stdoutChunks: string[] = []

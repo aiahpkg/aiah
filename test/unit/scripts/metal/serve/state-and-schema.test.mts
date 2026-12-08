@@ -979,4 +979,81 @@ describe('Tools, messages, completion validation, and draft hints', () => {
     ])
     expect(wordFrags.some(f => f.includes('OK'))).toBe(true)
   })
+
+  it('emits non-merged per-field transition hints for multi-field string object schemas', () => {
+    const focusedReviewFmt: ResponseFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'focused_review',
+        schema: {
+          oneOf: [
+            {
+              type: 'object',
+              properties: {
+                verdict: { const: 'regression' },
+                contract: { type: 'string' },
+                explanation: { type: 'string' },
+                file: { type: 'string' },
+                line: { type: 'integer' },
+              },
+              required: ['verdict', 'contract', 'explanation', 'file', 'line'],
+            },
+            {
+              type: 'object',
+              properties: {
+                verdict: { const: 'no finding' },
+              },
+              required: ['verdict'],
+            },
+          ],
+        },
+      },
+    }
+
+    const frags = buildDraftHintFragments(focusedReviewFmt, null, null)
+    // Both branches' skeleton fragments are preserved before transition hints.
+    expect(frags.some(f => f.includes('"verdict":"regression"'))).toBe(true)
+    expect(frags.some(f => f.includes('"verdict":"no finding"'))).toBe(true)
+    // Non-merged transition hints cleanly separate ","<key>":" without "" BPE merges.
+    expect(frags).toContain('","contract":"')
+    expect(frags).toContain('","explanation":"')
+    expect(frags).toContain('","file":"')
+    expect(frags).toContain('","line":')
+    // Transition hints do not carry a </think> prefix so they never shadow bridge hints.
+    const transitionFrags = frags.filter(f => f.startsWith('","'))
+    expect(transitionFrags.every(f => !f.includes('""'))).toBe(true)
+
+    // Objects whose first property is a free-form string and nested object arrays also emit clean transitions.
+    const nestedFmt: ResponseFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'nested_findings',
+        schema: {
+          type: 'object',
+          properties: {
+            summary: { type: 'string' },
+            count: { type: 'integer' },
+            notes: { type: 'string' },
+            findings: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  path: { type: 'string' },
+                  detail: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+    const nestedFrags = buildDraftHintFragments(nestedFmt, null, null)
+    expect(nestedFrags).toContain('{"summary":"')
+    expect(nestedFrags).toContain('","count":')
+    expect(nestedFrags).toContain(',"notes":"')
+    expect(nestedFrags).toContain('","findings":[')
+    expect(nestedFrags).toContain('{"path":"')
+    expect(nestedFrags).toContain('","detail":"')
+  })
 })
