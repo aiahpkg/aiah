@@ -7,6 +7,7 @@ import {
 } from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+import type { ContinuousBatchTelemetry } from './batch-scheduler.mts'
 import { MODEL_ID } from './constants.mts'
 import { isRecord } from './schema.mts'
 import {
@@ -28,6 +29,8 @@ const HEALTH_PATHS: ReadonlySet<string> = new Set([
 ])
 
 const MODEL_PATHS: ReadonlySet<string> = new Set(['/models', '/v1/models'])
+
+const METRICS_PATHS: ReadonlySet<string> = new Set(['/metrics', '/v1/metrics'])
 
 const INPUT_TOKEN_PATHS: ReadonlySet<string> = new Set([
   '/chat/completions/input_tokens',
@@ -83,6 +86,8 @@ export interface HttpCompletionCallbacks {
 
 export interface HttpAdapter {
   readonly lastCachedTokens?: number
+  readonly maxConcurrentRequests?: number
+  getBatchTelemetry?: () => ContinuousBatchTelemetry | null
   promptTokens(body: Record<string, unknown>): Promise<number>
   completion(
     body: Record<string, unknown>,
@@ -92,6 +97,7 @@ export interface HttpAdapter {
 
 export interface HttpServerOptions {
   log?: ((line: string) => void) | undefined
+  maxConcurrentRequests?: number | undefined
 }
 
 export interface ListenAddress {
@@ -453,9 +459,33 @@ class SseStreamWriter {
   }
 }
 
-function handleGet(res: ServerResponse, path: string): number {
+function handleGet(
+  adapter: HttpAdapter,
+  res: ServerResponse,
+  path: string,
+  configuredMaxBatch: number | undefined,
+): number {
   if (HEALTH_PATHS.has(path)) {
-    sendJson(res, 200, { status: 'ok' })
+    const telemetry = adapter.getBatchTelemetry?.() ?? null
+    if (telemetry !== null) {
+      sendJson(res, 200, { status: 'ok', batching: telemetry })
+    } else {
+      sendJson(res, 200, { status: 'ok' })
+    }
+    return 200
+  }
+  if (METRICS_PATHS.has(path)) {
+    const telemetry = adapter.getBatchTelemetry?.() ?? null
+    const maxConcurrent =
+      telemetry?.maxBatchSize ??
+      adapter.maxConcurrentRequests ??
+      configuredMaxBatch ??
+      1
+    sendJson(res, 200, {
+      status: 'ok',
+      max_concurrent_requests: maxConcurrent,
+      batching: telemetry,
+    })
     return 200
   }
   if (MODEL_PATHS.has(path)) {
@@ -616,6 +646,7 @@ async function handleRequest(
   req: IncomingMessage,
   res: ServerResponse,
   log: (line: string) => void,
+  configuredMaxBatch: number | undefined,
 ): Promise<void> {
   res.on('error', () => {})
   const method = req.method ?? ''
@@ -623,7 +654,7 @@ async function handleRequest(
   try {
     let status: number
     if (method === 'GET') {
-      status = handleGet(res, path)
+      status = handleGet(adapter, res, path, configuredMaxBatch)
     } else if (method === 'POST') {
       status = await handlePost(adapter, req, res, path)
     } else {
@@ -698,13 +729,23 @@ function handleRequestError(
   }
 }
 
+export function createHttpRequestHandler(
+  adapter: HttpAdapter,
+  options?: HttpServerOptions,
+): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
+  const log = options?.log ?? defaultLog
+  const configuredMaxBatch = options?.maxConcurrentRequests
+  return (req, res) =>
+    handleRequest(adapter, req, res, log, configuredMaxBatch)
+}
+
 export function createServer(
   adapter: HttpAdapter,
   options?: HttpServerOptions,
 ): Server {
-  const log = options?.log ?? defaultLog
+  const handler = createHttpRequestHandler(adapter, options)
   return createHttpServer((req, res) => {
-    void handleRequest(adapter, req, res, log)
+    void handler(req, res)
   })
 }
 

@@ -24,6 +24,23 @@ import type { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import {
+  ContinuousBatchScheduler,
+  DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_MAX_QUEUE_SIZE,
+  MAX_CONCURRENT_REQUESTS,
+  ServerBusyError,
+} from './batch-scheduler.mts'
+import type {
+  BatchSlotHandle,
+  BatchStepResult,
+  BatchWaveStats,
+  ContinuousBatchExecutor,
+  ContinuousBatchOptions,
+  ContinuousBatchRunResult,
+  ContinuousBatchSubmitOptions,
+  ContinuousBatchTelemetry,
+} from './batch-scheduler.mts'
+import {
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
   DEFAULT_CONTEXT,
@@ -175,6 +192,33 @@ export type SpawnLike = (
   options: SpawnOptions,
 ) => ChildProcess
 
+export {
+  ContinuousBatchScheduler,
+  DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_MAX_QUEUE_SIZE,
+  MAX_CONCURRENT_REQUESTS,
+  ServerBusyError,
+}
+export type {
+  BatchSlotHandle,
+  BatchStepResult,
+  BatchWaveStats,
+  ContinuousBatchExecutor,
+  ContinuousBatchOptions,
+  ContinuousBatchRunResult,
+  ContinuousBatchSubmitOptions,
+  ContinuousBatchTelemetry,
+}
+
+export interface BatchCompletionRequest {
+  readonly validated: ValidatedCompletionBody
+  readonly tokens: readonly number[]
+  readonly count: number
+  readonly promptOpensThink: boolean
+  readonly reuseCheckpoint: number
+  readonly saveCheckpoint: number
+}
+
 export interface MetalAdapterOptions {
   guestDir: string
   model?: string | null | undefined
@@ -207,6 +251,13 @@ export interface MetalAdapterOptions {
   stderrWrite?: ((s: string) => void) | undefined
   nodeBin?: string | undefined
   kvmBin?: string | null | undefined
+  maxConcurrentRequests?: number | undefined
+  maxBatchQueueSize?: number | undefined
+  batchCoalesceWindowMs?: number | undefined
+  batchExecutor?:
+    | ContinuousBatchExecutor<BatchCompletionRequest, number>
+    | undefined
+  onBatchWave?: ((stats: BatchWaveStats) => void) | undefined
 }
 
 export interface MetalAdapterInitOptions {
@@ -946,6 +997,69 @@ function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
   return rawTokens as number[]
 }
 
+function resolveMaxConcurrentRequests(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.maxConcurrentRequests !== undefined &&
+    Number.isFinite(options.maxConcurrentRequests)
+  ) {
+    return Math.max(
+      1,
+      Math.min(MAX_CONCURRENT_REQUESTS, Math.trunc(options.maxConcurrentRequests)),
+    )
+  }
+  const raw = env['AIAH_METAL_MAX_BATCH']?.trim()
+  if (raw !== undefined && DECIMAL_RE.test(raw)) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return Math.max(1, Math.min(MAX_CONCURRENT_REQUESTS, parsed))
+    }
+  }
+  return 1
+}
+
+function resolveBatchQueueSize(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.maxBatchQueueSize !== undefined &&
+    Number.isFinite(options.maxBatchQueueSize)
+  ) {
+    return Math.max(0, Math.trunc(options.maxBatchQueueSize))
+  }
+  const raw = env['AIAH_METAL_MAX_BATCH_QUEUE']?.trim()
+  if (raw !== undefined && DECIMAL_RE.test(raw)) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+  return DEFAULT_MAX_QUEUE_SIZE
+}
+
+function resolveBatchCoalesceWindowMs(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.batchCoalesceWindowMs !== undefined &&
+    Number.isFinite(options.batchCoalesceWindowMs)
+  ) {
+    return Math.max(0, options.batchCoalesceWindowMs)
+  }
+  const raw = env['AIAH_METAL_BATCH_COALESCE_MS']?.trim()
+  if (raw !== undefined && raw.length > 0) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+  return DEFAULT_COALESCE_WINDOW_MS
+}
+
 function resolveRuntimeIo(
   options: MetalAdapterOptions,
   env: NodeJS.ProcessEnv,
@@ -1648,10 +1762,23 @@ export class MetalAdapter {
   readonly prefixCache: PrefixCacheManager
   readonly lock = new AsyncLock()
   readonly transactionLock = new AsyncLock()
+  readonly maxConcurrentRequests: number
 
   lockTimeoutMs: number
   draftModelPath: string | null
   lastPromptOpensThink = false
+
+  private readonly _batchExecutor:
+    | ContinuousBatchExecutor<BatchCompletionRequest, number>
+    | undefined
+  private readonly _batchScheduler: ContinuousBatchScheduler<
+    BatchCompletionRequest,
+    number
+  > | null
+  private readonly _batchFallbackBuffers = new Map<
+    string,
+    { readonly tokens: readonly number[]; cursor: number }
+  >()
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
@@ -1819,7 +1946,45 @@ export class MetalAdapter {
       isMtpActive: () => this.isMtpActive(),
       warmBridge: this._createWarmBridge(),
     })
+    this.maxConcurrentRequests = resolveMaxConcurrentRequests(
+      options,
+      this._env,
+    )
+    this._batchExecutor = options.batchExecutor
+    this._batchScheduler = this._createBatchScheduler(options)
     this._applyTokenizerModelInfo()
+  }
+
+  private _createBatchScheduler(
+    options: MetalAdapterOptions,
+  ): ContinuousBatchScheduler<BatchCompletionRequest, number> | null {
+    if (this.maxConcurrentRequests <= 1) {
+      return null
+    }
+    return new ContinuousBatchScheduler<BatchCompletionRequest, number>(
+      {
+        executeWave: batch => this.executeBatchWave(batch),
+        onSlotRelease: (handle, reason) =>
+          this._onBatchSlotRelease(handle, reason),
+      },
+      {
+        maxBatchSize: this.maxConcurrentRequests,
+        maxQueueSize: resolveBatchQueueSize(options, this._env),
+        coalesceWindowMs: resolveBatchCoalesceWindowMs(options, this._env),
+        onWave: options.onBatchWave,
+      },
+    )
+  }
+
+  get batchScheduler(): ContinuousBatchScheduler<
+    BatchCompletionRequest,
+    number
+  > | null {
+    return this._batchScheduler
+  }
+
+  getBatchTelemetry(): ContinuousBatchTelemetry | null {
+    return this._batchScheduler?.getTelemetry() ?? null
   }
 
   get profile(): ModelFamilyProfile {
@@ -1981,6 +2146,8 @@ export class MetalAdapter {
 
   async close(): Promise<void> {
     this._closing = true
+    this._batchScheduler?.close()
+    this._batchFallbackBuffers.clear()
     this._notifyPrefixWaitCeilingWaiters()
     this._cancelScheduledBackgroundHydration()
     await this._awaitBackgroundHydration()
@@ -2318,6 +2485,9 @@ export class MetalAdapter {
     body: unknown,
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
+    if (this._batchScheduler !== null) {
+      return await this._completionBatched(body, callbacks)
+    }
     const acquired = await this.transactionLock.acquire(this.lockTimeoutMs)
     if (!acquired) {
       throw new AdapterError('The metal guest is busy', 503, 'server_busy')
@@ -2338,6 +2508,147 @@ export class MetalAdapter {
       this.transactionLock.release()
       this._scheduleBackgroundRamSlotHydration()
     }
+  }
+
+  protected async executeBatchWave(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<ReadonlyArray<BatchStepResult<number>>> {
+    if (this._batchExecutor !== undefined) {
+      return await this._batchExecutor.executeWave(batch)
+    }
+    const results: Array<BatchStepResult<number>> = []
+    for (const handle of batch) {
+      let state = this._batchFallbackBuffers.get(handle.requestId)
+      if (state === undefined) {
+        const generated = await this.generate(
+          handle.request.tokens,
+          handle.request.count,
+          {},
+        )
+        state = { tokens: generated, cursor: 0 }
+        this._batchFallbackBuffers.set(handle.requestId, state)
+      }
+      const idx = state.cursor
+      if (idx >= state.tokens.length) {
+        results.push({
+          token: this._endoftextTokenId,
+          done: true,
+          finishReason: 'stop',
+        })
+        continue
+      }
+      const token = state.tokens[idx]!
+      state.cursor = idx + 1
+      const isStop = this._stopTokenIds.has(token)
+      const isLast = state.cursor >= state.tokens.length
+      results.push({
+        token,
+        done: isStop || isLast,
+        finishReason: isStop
+          ? 'stop'
+          : isLast && state.tokens.length >= handle.request.count
+            ? 'length'
+            : 'stop',
+      })
+    }
+    return results
+  }
+
+  private async _onBatchSlotRelease(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+    reason: 'completed' | 'cancelled' | 'error',
+  ): Promise<void> {
+    this._batchFallbackBuffers.delete(handle.requestId)
+    if (this._batchExecutor?.onSlotRelease !== undefined) {
+      await this._batchExecutor.onSlotRelease(handle, reason)
+    }
+  }
+
+  private async _tokenizePromptSerialized(
+    validated: ValidatedCompletionBody,
+  ): Promise<{ readonly tokens: number[]; readonly promptOpensThink: boolean }> {
+    const tokAcquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!tokAcquired) {
+      throw new ServerBusyError('The metal guest is busy')
+    }
+    try {
+      const tokens = await this.tokenizePrompt(
+        validated.messages,
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.parallelToolCalls,
+      )
+      return { tokens, promptOpensThink: this.lastPromptOpensThink }
+    } finally {
+      this.transactionLock.release()
+    }
+  }
+
+  private async _completionBatched(
+    body: unknown,
+    callbacks?: CompletionCallbacks,
+  ): Promise<CompletionResult> {
+    const scheduler = this._batchScheduler!
+    const validated = validateCompletionBody(body, this._vocabSize)
+    if (callbacks?.signal?.aborted) {
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    const { tokens, promptOpensThink } =
+      await this._tokenizePromptSerialized(validated)
+    if (callbacks?.signal?.aborted) {
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    const count = resolveCompletionBudget(
+      validated,
+      tokens.length,
+      this.context,
+    )
+    const req: CompletionRequestContext = {
+      validated,
+      tokens,
+      count,
+      promptOpensThink,
+      reuseCheckpoint: 0,
+      saveCheckpoint: 0,
+      prefixWaitMs: 0,
+      onText: callbacks?.onText,
+      onTool: callbacks?.onTool,
+      signal: callbacks?.signal,
+    }
+    const tracker = new CompletionStreamTracker(this, req)
+    const inspectEachToken =
+      validated.stopSequences.length > 0 ||
+      tracker.canStreamText ||
+      (validated.tools.length > 0 &&
+        validated.toolChoice !== 'none' &&
+        req.onTool !== undefined)
+    const emittedTokens: number[] = []
+    const batchReq: BatchCompletionRequest = {
+      validated,
+      tokens,
+      count,
+      promptOpensThink,
+      reuseCheckpoint: 0,
+      saveCheckpoint: 0,
+    }
+    const runResult = await scheduler.submit(batchReq, {
+      startPos: tokens.length,
+      maxTokens: count,
+      signal: callbacks?.signal,
+      onToken: async token => {
+        emittedTokens.push(token)
+        if (this._stopTokenIds.has(token)) {
+          return false
+        }
+        if (inspectEachToken) {
+          const shouldStop = await tracker.emitProgress(emittedTokens)
+          return !shouldStop
+        }
+        return true
+      },
+    })
+    return await this._assembleCompletionResult(req, tracker, runResult.tokens)
   }
 
   private _resolveKvmBin(): string | null {
