@@ -1018,6 +1018,65 @@ function defineSuite(
             naturalDraftBuf.readUInt32LE(i * 4),
           )
           assert.deepEqual(naturalDraft, enum0Hint.slice(1, 1 + naturalCount))
+
+          // Post-</think> general hint matching (e.g. after {"verdict":") must
+          // also choose shortest-with-slack (enum0Hint) over longHint and enum1Hint.
+          let sharedLen = 1
+          while (
+            sharedLen < enum0Hint.length &&
+            sharedLen < longHint.length &&
+            sharedLen < enum1Hint.length &&
+            enum0Hint[sharedLen] === longHint[sharedLen] &&
+            enum0Hint[sharedLen] === enum1Hint[sharedLen]
+          ) {
+            sharedLen += 1
+          }
+          if (sharedLen >= 2 && enum0Hint.length - sharedLen >= 2) {
+            const clearMagic = Buffer.alloc(4)
+            for (let i = 1; i < sharedLen; i++) {
+              logits.fill(-100)
+              logits[enum0Hint[i]!] = 100
+              writeSync(
+                fd,
+                Buffer.from(logits.buffer),
+                0,
+                logits.byteLength,
+                logitsOffset,
+              )
+              writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+              assert.deepEqual(await request({ op: 'sample' }), {
+                token: enum0Hint[i],
+              })
+            }
+            const postCountBuf = Buffer.alloc(4)
+            readSync(
+              fd,
+              postCountBuf,
+              0,
+              postCountBuf.length,
+              tokenOffset + grammarDraftCountRel,
+            )
+            const postCount = postCountBuf.readUInt32LE(0)
+            assert.ok(
+              postCount >= 2,
+              `Expected post-</think> hint draft count >= 2, got ${postCount}`,
+            )
+            const postDraftBuf = Buffer.alloc(postCount * 4)
+            readSync(
+              fd,
+              postDraftBuf,
+              0,
+              postDraftBuf.length,
+              tokenOffset + grammarDraftRel,
+            )
+            const postDraft = Array.from({ length: postCount }, (_, i) =>
+              postDraftBuf.readUInt32LE(i * 4),
+            )
+            assert.deepEqual(
+              postDraft,
+              enum0Hint.slice(sharedLen, sharedLen + postCount),
+            )
+          }
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })
@@ -1633,6 +1692,91 @@ function defineSuite(
           assert.equal(bitOf(endThinkId), 0)
           assert.equal(bitOf(eogId), 0)
 
+          // Verify safe '<' tokens (exact state_0 -> state_0 self-loops such as
+          // " <=", " < ", "<0", "<=") have bit 1 in safe_think_bitmap, while
+          // delimiter-prefix and delimiter tokens ("<", " <", "</", "<t",
+          // "</think>", "<tool_call>") remain bit 0.
+          let checkedSafeLt = 0
+          for (const piece of [
+            ' <=',
+            ' < ',
+            '<0',
+            '<=',
+            '<div>',
+            '<span>',
+            ' <0',
+          ]) {
+            const toks = (
+              await request({
+                op: 'tokenize',
+                content: piece,
+                add_special: false,
+                parse_special: false,
+              })
+            )['tokens'] as number[]
+            if (toks.length === 1) {
+              assert.equal(
+                bitOf(toks[0]!),
+                1,
+                `Expected safe '<' token ${JSON.stringify(piece)} (id=${toks[0]}) to be in safe_think_bitmap`,
+              )
+              checkedSafeLt += 1
+            }
+          }
+          assert.ok(
+            checkedSafeLt >= 1,
+            'Expected at least one single-token safe "<" piece (e.g. " <=", " < ", "<0", "<=") in vocab',
+          )
+          let checkedUnsafeLt = 0
+          for (const piece of [
+            '<',
+            ' <',
+            '</',
+            '</t',
+            '<t',
+            '<tool',
+            '</think>',
+            '<tool_call>',
+          ]) {
+            const toks = (
+              await request({
+                op: 'tokenize',
+                content: piece,
+                add_special: false,
+                parse_special: false,
+              })
+            )['tokens'] as number[]
+            if (toks.length === 1) {
+              assert.equal(
+                bitOf(toks[0]!),
+                0,
+                `Expected unsafe '<' prefix/delimiter token ${JSON.stringify(piece)} (id=${toks[0]}) to be excluded from safe_think_bitmap`,
+              )
+              checkedUnsafeLt += 1
+            }
+          }
+          assert.ok(
+            checkedUnsafeLt >= 2,
+            'Expected at least two single-token unsafe "<" prefix pieces (e.g. "<", " <", "</") in vocab',
+          )
+          for (const specialDelim of ['</think>', '<tool_call>']) {
+            const specialToks = (
+              await request({
+                op: 'tokenize',
+                content: specialDelim,
+                add_special: false,
+                parse_special: true,
+              })
+            )['tokens'] as number[]
+            if (specialToks.length === 1) {
+              assert.equal(
+                bitOf(specialToks[0]!),
+                0,
+                `Expected special delimiter ${JSON.stringify(specialDelim)} (id=${specialToks[0]}) to be excluded from safe_think_bitmap`,
+              )
+            }
+          }
+
           // Verify complete valid UTF-8 prose tokens (—, ’, ≤, →) are marked safe
           // in safe_think_bitmap while incomplete UTF-8 byte tokens are NOT.
           let checkedUtf8Safe = 0
@@ -1914,6 +2058,256 @@ function defineSuite(
             setHotLogit(tok)
             assert.deepEqual(await request({ op: 'sample' }), { token: tok })
           }
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'selects the exact first allowed rank across batched Top-512 greedy grammar fallback',
+      async () => {
+        const schema = {
+          type: 'object',
+          properties: { ok: { type: 'boolean' } },
+          required: ['ok'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Return JSON.' }],
+          reasoning_budget: 0,
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'top512_check', strict: true, schema },
+          },
+        })
+
+        // Find at least two distinct single-token allowed JSON object openers.
+        const allowedCandidates: number[] = []
+        for (const opener of ['{', '{"', '{ ']) {
+          const toks = (
+            await request({
+              op: 'tokenize',
+              content: opener,
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+          if (toks.length === 1 && !allowedCandidates.includes(toks[0]!)) {
+            allowedCandidates.push(toks[0]!)
+          }
+        }
+        assert.ok(
+          allowedCandidates.length >= 2,
+          `Expected >= 2 single-token JSON openers, got ${allowedCandidates.length}`,
+        )
+        const allowedA = allowedCandidates[0]!
+        const allowedB = allowedCandidates[1]!
+
+        // Collect >= 90 distinct alphabetic tokens disallowed at JSON object root.
+        const words = [
+          'alpha',
+          'beta',
+          'gamma',
+          'delta',
+          'epsilon',
+          'zeta',
+          'theta',
+          'lambda',
+          'sigma',
+          'omega',
+          'apple',
+          'banana',
+          'cherry',
+          'date',
+          'elder',
+          'fig',
+          'grape',
+          'honey',
+          'iris',
+          'jade',
+          'kiwi',
+          'lemon',
+          'mango',
+          'nectar',
+          'olive',
+          'peach',
+          'quince',
+          'rose',
+          'sage',
+          'thyme',
+          'umber',
+          'violet',
+          'walnut',
+          'xenon',
+          'yarrow',
+          'zinc',
+          'amber',
+          'birch',
+          'cedar',
+          'dune',
+          'elm',
+          'fern',
+          'grove',
+          'heath',
+          'ivy',
+          'juniper',
+          'kelp',
+          'larch',
+          'maple',
+          'nettle',
+          'oak',
+          'pine',
+          'quartz',
+          'reed',
+          'spruce',
+          'tulip',
+          'urchin',
+          'vale',
+          'willow',
+          'yew',
+          'zenith',
+          'anchor',
+          'bridge',
+          'canyon',
+          'estuary',
+          'fjord',
+          'glacier',
+          'harbor',
+          'island',
+          'jungle',
+          'knoll',
+          'lagoon',
+          'meadow',
+          'nebula',
+          'oasis',
+          'prairie',
+          'quarry',
+          'ridge',
+          'summit',
+          'tundra',
+          'upland',
+          'valley',
+          'water',
+          'cloud',
+          'storm',
+          'frost',
+          'breeze',
+          'flame',
+          'spark',
+          'stone',
+          'flint',
+          'slate',
+          'chalk',
+          'clay',
+          'sand',
+          'silt',
+          'loam',
+          'moss',
+          'bark',
+          'leaf',
+          'stem',
+          'root',
+          'seed',
+          'bloom',
+          'thorn',
+          'petal',
+          'berry',
+          'acorn',
+          'cone',
+          'branch',
+        ]
+        const rawToks = (
+          await request({
+            op: 'tokenize',
+            content: words.join('/'),
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+        const slashId = (
+          (
+            await request({
+              op: 'tokenize',
+              content: '/',
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+        )[0]
+        const disallowedIds = [...new Set(rawToks)].filter(
+          id => id !== slashId && id !== allowedA && id !== allowedB,
+        )
+        assert.ok(
+          disallowedIds.length >= 80,
+          `Expected >= 80 distinct disallowed tokens, got ${disallowedIds.length}`,
+        )
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-top512-batch-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab)
+          const clearMagic = Buffer.alloc(4)
+
+          // Batch 1 (top[4..63]): 12 disallowed tokens at ranks 0..11,
+          // allowedB at rank 12 (higher logit), allowedA at rank 13 (lower logit).
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 0,
+          })
+          logits.fill(-100)
+          for (let i = 0; i < 12; i++) {
+            logits[disallowedIds[i]!] = 100 - i
+          }
+          logits[allowedB] = 80
+          logits[allowedA] = 75
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          assert.deepEqual(await request({ op: 'sample' }), { token: allowedB })
+
+          // Batch 2 (top[64..511]) + exact ascending-ID tie-break:
+          // 80 disallowed tokens at ranks 0..79, both allowedA and allowedB tied at rank 80..81.
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 0,
+          })
+          logits.fill(-100)
+          for (let i = 0; i < 80; i++) {
+            logits[disallowedIds[i]!] = 200 - i
+          }
+          logits[allowedA] = 100
+          logits[allowedB] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: Math.min(allowedA, allowedB),
+          })
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })

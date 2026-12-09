@@ -982,13 +982,16 @@ static inline uint64_t tensor_row_bytes_for_type(uint32_t width,
 static inline Tensor3D tensor3d_from_gguf(uint64_t offset, uint32_t width,
                                           uint32_t rows, uint32_t experts,
                                           uint32_t type) {
+  uint64_t row_bytes = tensor_row_bytes_for_type(width, type);
+  if (row_bytes == 0ull || rows == 0u || experts == 0u)
+    fail();
   Tensor3D t;
   t.offset = offset;
   t.width = width;
   t.rows = rows;
   t.experts = experts;
   t.type = type;
-  t.expert_stride = (uint64_t)rows * tensor_row_bytes_for_type(width, type);
+  t.expert_stride = (uint64_t)rows * row_bytes;
   return t;
 }
 
