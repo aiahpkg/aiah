@@ -3358,16 +3358,15 @@ int main(int argc, char **argv) {
     started_aps++;
   }
 
-  int run_bsp = 1;
   if (g_persistent && snap_v2_warm_ready) {
+    // Saved BSP RIP points at outl(0u, 0xf5) (Linux KVM advances RIP in
+    // complete_fast_pio_out on the next KVM_RUN), so vcpu_loop will immediately
+    // re-execute outl(0u, 0xf5), flush "guest-ready\n", and block once in
+    // persistent_wait_for_go().
     static const uint8_t ready_msg[] = "guest-ready\n";
     append_stdout_bytes(ready_msg, sizeof(ready_msg) - 1U);
-    flush_stdout();
-    run_bsp = persistent_wait_for_go(&g_vcpus[0]);
   }
-  if (run_bsp) {
-    (void)vcpu_loop(&g_vcpus[0]);
-  }
+  (void)vcpu_loop(&g_vcpus[0]);
 
   for (int i = 1; i < vcpus; i++) {
     pthread_join(g_vcpus[i].thread, NULL);
