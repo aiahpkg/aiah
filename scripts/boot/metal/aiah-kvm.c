@@ -3168,6 +3168,13 @@ int main(int argc, char **argv) {
                   i, strerror(errno));
         }
       }
+      struct kvm_mp_state mp_run = {
+          .mp_state = KVM_MP_STATE_RUNNABLE,
+      };
+      if (ioctl(vcpu_fd, KVM_SET_MP_STATE, &mp_run) < 0) {
+        perror("KVM_SET_MP_STATE (snapshot)");
+        return 1;
+      }
 #endif
     } else if (i == 0) {
       struct kvm_sregs sregs;
