@@ -2761,6 +2761,151 @@ function defineSuite(
         }
       },
     )
+
+    testCase(
+      'prefers longest valid continuation for m >= 2 while preserving shortest-with-slack for m == 1 and exact forced_mask on draft slots >= 1',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        if (typeof endThinkId !== 'number') {
+          return
+        }
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-hint-longest-m2-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          const clearMagic = Buffer.alloc(4)
+          const setHotLogit = (id: number) => {
+            logits.fill(-100)
+            logits[id] = 100
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          }
+          const readU32 = (rel: number): number => {
+            const buf = Buffer.alloc(4)
+            readSync(fd, buf, 0, 4, tokenOffset + rel)
+            return buf.readUInt32LE(0)
+          }
+          const readDraft = (): number[] => {
+            const count = readU32(grammarDraftCountRel)
+            if (count === 0) {
+              return []
+            }
+            const buf = Buffer.alloc(count * 4)
+            readSync(fd, buf, 0, buf.length, tokenOffset + grammarDraftRel)
+            return Array.from({ length: count }, (_, i) =>
+              buf.readUInt32LE(i * 4),
+            )
+          }
+
+          const schema = {
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  verdict: { const: 'regression' },
+                  contract: { type: 'string' },
+                  explanation: { type: 'string' },
+                },
+                required: ['verdict', 'contract', 'explanation'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  verdict: { const: 'no finding' },
+                },
+                required: ['verdict'],
+                additionalProperties: false,
+              },
+            ],
+          }
+          await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Review this patch.' }],
+            reasoning_budget: 8,
+            response_format: {
+              type: 'json_schema',
+              json_schema: { name: 'review_m2', strict: true, schema },
+            },
+          })
+
+          const tokenizeFrag = async (content: string): Promise<number[]> =>
+            (
+              await request({
+                op: 'tokenize',
+                content,
+                add_special: false,
+                parse_special: true,
+              })
+            )['tokens'] as number[]
+
+          const longDouble = await tokenizeFrag(
+            '</think>\n\n{"verdict":"regression","contract":"","explanation":""}',
+          )
+          const shortDouble = await tokenizeFrag(
+            '</think>\n\n{"verdict":"no finding"}',
+          )
+          const shortSinglePrefix = await tokenizeFrag('</think>\n{"verdict":')
+          const fullSingleNoFinding = await tokenizeFrag(
+            '</think>\n{"verdict":"no finding"}',
+          )
+          const singleNewlineToks = await tokenizeFrag('\n')
+          assert.equal(singleNewlineToks.length, 1)
+
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 8,
+            draft_hints: [
+              longDouble,
+              shortDouble,
+              shortSinglePrefix,
+              fullSingleNoFinding,
+            ],
+          })
+
+          // Step 1: m == 1 (</think>) MUST still prefer the shorter no-finding branch over long regression branch.
+          setHotLogit(endThinkId)
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: endThinkId,
+          })
+          const afterEndThinkDraft = readDraft()
+          assert.deepEqual(
+            afterEndThinkDraft.slice(0, shortDouble.length - 1),
+            shortDouble.slice(1),
+          )
+
+          // Step 2: Emit single '\n' so emitted_tail ends with [</think>, '\n'] (m == 2).
+          // Even though shortSinglePrefix appears earlier and is shorter, m >= 2 MUST pick
+          // the longest valid continuation (fullSingleNoFinding)!
+          setHotLogit(singleNewlineToks[0]!)
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: singleNewlineToks[0]!,
+          })
+          const afterSingleNlDraft = readDraft()
+          assert.deepEqual(
+            afterSingleNlDraft.slice(0, fullSingleNoFinding.length - 2),
+            fullSingleNoFinding.slice(2),
+          )
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
   })
 }
 

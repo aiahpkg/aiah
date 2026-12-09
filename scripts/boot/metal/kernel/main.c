@@ -398,8 +398,9 @@ static unsigned search_ngram_chain(const uint32_t *pool, unsigned pool_len,
 // - 2-gram fallback: cap to 4 if repeated else cap_weak (2..3 tokens)
 static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
                                    unsigned prompt_count, int neural_draft,
-                                   unsigned max_k, unsigned max_k_long,
-                                   unsigned cap_weak, unsigned *draft_out,
+                                   int strict_mtp_think, unsigned max_k,
+                                   unsigned max_k_long, unsigned cap_weak,
+                                   unsigned *draft_out,
                                    unsigned *match_len_out,
                                    int *from_persist_out) {
   *match_len_out = 0u;
@@ -427,15 +428,17 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
       }
     }
   }
+  unsigned min_active_k = neural_draft ? 2u : 1u;
   for (unsigned n = 5u; n >= 3u; n--) {
     if (len >= n) {
       unsigned lim_active = (n >= 5u) ? max_k_long : max_k;
       if (n == 3u && neural_draft) {
+        unsigned min_3g = strict_mtp_think ? 3u : 2u;
         unsigned p_cap = prompt_count < len ? prompt_count : len;
         k = search_ngram_chain(hist, p_cap, hist_head, ngram_hist_prev, hist,
-                               len, 3u, MODEL_CONTEXT, lim_active, 2u,
+                               len, 3u, MODEL_CONTEXT, lim_active, min_3g,
                                draft_out);
-        if (k >= 2u) {
+        if (k >= min_3g) {
           *match_len_out = 3u;
           *from_persist_out = 0;
           return k;
@@ -446,17 +449,21 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
       if (n == 3u && lim_persist > cap_weak)
         lim_persist = cap_weak;
       k = search_ngram_chain(hist, len, hist_head, ngram_hist_prev, hist, len,
-                             n, MODEL_CONTEXT, lim_active, 1u, draft_out);
-      if (k >= 1u) {
+                             n, MODEL_CONTEXT, lim_active, min_active_k,
+                             draft_out);
+      if (k >= min_active_k) {
         *match_len_out = n;
         *from_persist_out = 0;
         return k;
       }
-      if (lim_persist >= 1u) {
+      if (lim_persist >= 1u && !(strict_mtp_think && n < 5u)) {
+        unsigned min_persist_k =
+            strict_mtp_think ? 4u : (neural_draft ? 2u : 1u);
         k = search_ngram_chain(persist_hist, p_len, persist_head,
                                ngram_persist_prev, hist, len, n,
-                               PERSIST_HIST_CAP, lim_persist, 1u, draft_out);
-        if (k >= 1u) {
+                               PERSIST_HIST_CAP, lim_persist, min_persist_k,
+                               draft_out);
+        if (k >= min_persist_k) {
           *match_len_out = n;
           *from_persist_out = 1;
           return k;
@@ -1783,17 +1790,28 @@ void aiah_main(unsigned magic, const unsigned *info) {
               }
               // Priority 2: N-gram match (0 ms). When neural draft (MTP or 0.8B)
               // is active, accept strong 4+-gram matches (draft_k >= 2) and
-              // prompt-copy-only 3-gram matches (draft_k >= 2); delegate
-              // generated-prose 3-grams / 2-grams / misses to the neural draft head.
+              // prompt-copy-only 3-gram matches (draft_k >= 2, or >= 3 when
+              // MTP is thinking); when MTP is thinking, also require
+              // match_len >= 5 (and draft_k >= 4 for match_len < 10) on
+              // cross-request persist_hist matches so weak hijacks yield to MTP.
               if (draft_k == 0u && max_k >= 1u) {
                 unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
                 int use_neural = neural_draft_enabled();
+                int strict_mtp_think = (use_neural && mtp_enabled && in_thinking);
                 draft_k = lookup_ngram_draft(token_hist, hist_len, prompt_count,
-                                             use_neural, max_k, max_k_cap,
-                                             cap_weak, draft, &match_len,
-                                             &from_persist);
+                                             use_neural, strict_mtp_think,
+                                             max_k, max_k_cap, cap_weak, draft,
+                                             &match_len, &from_persist);
                 if (use_neural) {
-                  if (match_len < 3u || draft_k < 2u) {
+                  int reject_weak = (match_len < 3u || draft_k < 2u);
+                  if (strict_mtp_think) {
+                    if (match_len == 3u && draft_k < 3u)
+                      reject_weak = 1;
+                    if (from_persist &&
+                        (match_len < 5u || (match_len < 10u && draft_k < 4u)))
+                      reject_weak = 1;
+                  }
+                  if (reject_weak) {
                     draft_k = 0u;
                     match_len = 0u;
                     from_persist = 0;

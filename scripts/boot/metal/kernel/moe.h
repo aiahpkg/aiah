@@ -66,10 +66,21 @@ static inline void moe_softmax_probs_scalar(const float *logits,
     sum += p;
   }
   float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
-  for (uint32_t e = 0u; e < n_exp; e++) {
-    float p = probs[e] * inv_sum;
-    probs[e] = p;
-    scores[e] = router_bias ? (p + router_bias[e]) : p;
+  if (router_bias) {
+    for (uint32_t e = 0u; e < n_exp; e++) {
+      float p = probs[e] * inv_sum;
+      probs[e] = p;
+      scores[e] = p + router_bias[e];
+    }
+  } else if (scores == probs) {
+    for (uint32_t e = 0u; e < n_exp; e++)
+      probs[e] = probs[e] * inv_sum;
+  } else {
+    for (uint32_t e = 0u; e < n_exp; e++) {
+      float p = probs[e] * inv_sum;
+      probs[e] = p;
+      scores[e] = p;
+    }
   }
 }
 
@@ -77,11 +88,25 @@ static inline void moe_sigmoid_probs_scalar(const float *logits,
                                             const float *router_bias,
                                             uint32_t n_exp, float *probs,
                                             float *scores) {
-  for (uint32_t e = 0u; e < n_exp; e++) {
-    float x = logits[e];
-    float p = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
-    probs[e] = p;
-    scores[e] = router_bias ? (p + router_bias[e]) : p;
+  if (router_bias) {
+    for (uint32_t e = 0u; e < n_exp; e++) {
+      float x = logits[e];
+      float p = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
+      probs[e] = p;
+      scores[e] = p + router_bias[e];
+    }
+  } else if (scores == probs) {
+    for (uint32_t e = 0u; e < n_exp; e++) {
+      float x = logits[e];
+      probs[e] = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
+    }
+  } else {
+    for (uint32_t e = 0u; e < n_exp; e++) {
+      float x = logits[e];
+      float p = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
+      probs[e] = p;
+      scores[e] = p;
+    }
   }
 }
 
@@ -217,6 +242,13 @@ moe_softmax_probs_avx512(const float *logits, const float *router_bias,
       probs[e] = p;
       scores[e] = p + router_bias[e];
     }
+  } else if (scores == probs) {
+    for (; e + 16u <= n_exp; e += 16u) {
+      __m512 vp = _mm512_mul_ps(_mm512_loadu_ps(probs + e), vinv);
+      _mm512_storeu_ps(probs + e, vp);
+    }
+    for (; e < n_exp; e++)
+      probs[e] = probs[e] * inv_sum;
   } else {
     for (; e + 16u <= n_exp; e += 16u) {
       __m512 vp = _mm512_mul_ps(_mm512_loadu_ps(probs + e), vinv);
@@ -273,6 +305,13 @@ moe_softmax_probs_avx2(const float *logits, const float *router_bias,
       probs[e] = p;
       scores[e] = p + router_bias[e];
     }
+  } else if (scores == probs) {
+    for (; e + 8u <= n_exp; e += 8u) {
+      __m256 vp = _mm256_mul_ps(_mm256_loadu_ps(probs + e), vinv);
+      _mm256_storeu_ps(probs + e, vp);
+    }
+    for (; e < n_exp; e++)
+      probs[e] = probs[e] * inv_sum;
   } else {
     for (; e + 8u <= n_exp; e += 8u) {
       __m256 vp = _mm256_mul_ps(_mm256_loadu_ps(probs + e), vinv);
@@ -294,6 +333,7 @@ moe_sigmoid_probs_avx512(const float *logits, const float *router_bias,
   const __m512 one = _mm512_set1_ps(1.0f);
   const __m512 zero = _mm512_setzero_ps();
   const __m512 cutoff = _mm512_set1_ps(-88.0f);
+  int skip_scores = (!router_bias && scores == probs);
   uint32_t e = 0u;
   for (; e + 16u <= n_exp; e += 16u) {
     __m512 vx = _mm512_loadu_ps(logits + e);
@@ -303,16 +343,19 @@ moe_sigmoid_probs_avx512(const float *logits, const float *router_bias,
     __m512 vp = _mm512_div_ps(one, _mm512_add_ps(one, moe_exp_avx512(neg_x)));
     vp = _mm512_mask_mov_ps(vp, lt, zero);
     _mm512_storeu_ps(probs + e, vp);
-    __m512 vs = router_bias
-                    ? _mm512_add_ps(vp, _mm512_loadu_ps(router_bias + e))
-                    : vp;
-    _mm512_storeu_ps(scores + e, vs);
+    if (!skip_scores) {
+      __m512 vs = router_bias
+                      ? _mm512_add_ps(vp, _mm512_loadu_ps(router_bias + e))
+                      : vp;
+      _mm512_storeu_ps(scores + e, vs);
+    }
   }
   for (; e < n_exp; e++) {
     float x = logits[e];
     float p = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
     probs[e] = p;
-    scores[e] = router_bias ? (p + router_bias[e]) : p;
+    if (!skip_scores)
+      scores[e] = router_bias ? (p + router_bias[e]) : p;
   }
 }
 
@@ -323,6 +366,7 @@ moe_sigmoid_probs_avx2(const float *logits, const float *router_bias,
   const __m256 one = _mm256_set1_ps(1.0f);
   const __m256 zero = _mm256_setzero_ps();
   const __m256 cutoff = _mm256_set1_ps(-88.0f);
+  int skip_scores = (!router_bias && scores == probs);
   uint32_t e = 0u;
   for (; e + 8u <= n_exp; e += 8u) {
     __m256 vx = _mm256_loadu_ps(logits + e);
@@ -331,16 +375,19 @@ moe_sigmoid_probs_avx2(const float *logits, const float *router_bias,
     __m256 vp = _mm256_div_ps(one, _mm256_add_ps(one, moe_exp_avx2(neg_x)));
     vp = _mm256_blendv_ps(vp, zero, lt);
     _mm256_storeu_ps(probs + e, vp);
-    __m256 vs = router_bias
-                    ? _mm256_add_ps(vp, _mm256_loadu_ps(router_bias + e))
-                    : vp;
-    _mm256_storeu_ps(scores + e, vs);
+    if (!skip_scores) {
+      __m256 vs = router_bias
+                      ? _mm256_add_ps(vp, _mm256_loadu_ps(router_bias + e))
+                      : vp;
+      _mm256_storeu_ps(scores + e, vs);
+    }
   }
   for (; e < n_exp; e++) {
     float x = logits[e];
     float p = (x < -88.0f) ? 0.0f : (1.0f / (1.0f + exponential(-x)));
     probs[e] = p;
-    scores[e] = router_bias ? (p + router_bias[e]) : p;
+    if (!skip_scores)
+      scores[e] = router_bias ? (p + router_bias[e]) : p;
   }
 }
 #endif // !defined(AIAH_HOST_TEST) || defined(__x86_64__)
@@ -364,7 +411,8 @@ static inline void moe_route_token(const float *logits,
     fail();
 
   float probs[MOE_MAX_EXPERTS];
-  float scores[MOE_MAX_EXPERTS];
+  float scores_buf[MOE_MAX_EXPERTS];
+  float *scores = router_bias ? scores_buf : probs;
 
   if (cfg->gating_mode == MOE_GATE_SOFTMAX) {
 #if !defined(AIAH_HOST_TEST) || defined(__x86_64__)
@@ -510,16 +558,20 @@ static inline void moe_group_tokens(const MoeRouteResult *route,
 // i-outer / r-inner deterministic 0-ULP weighted reduction helpers:
 // Keep strict ascending r = 0..top_k-1 separate mul+add order (-ffp-contract=off)
 // while writing dst once per output tile (-87.5% dst RMW traffic at top_k=8).
+// `rank_stride` (>= hidden) supports +16-float (+64 B) stagger per rank row
+// to break power-of-2 L1d set-aliasing (e.g. hidden = 2048 -> rank_stride = 2064).
 static inline void moe_weighted_reduce_row_scalar(const float *rank_tok,
                                                   const float *wts,
                                                   const float *shared_row,
                                                   uint32_t top_k,
-                                                  uint32_t hidden, float *dst) {
+                                                  uint32_t hidden,
+                                                  size_t rank_stride,
+                                                  float *dst) {
   float w0 = wts[0];
   for (uint32_t i = 0u; i < hidden; i++) {
     float acc = w0 * rank_tok[i];
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden;
+      const float *src = rank_tok + (size_t)r * rank_stride;
       acc += wts[r] * src[i];
     }
     if (shared_row)
@@ -534,16 +586,24 @@ moe_weighted_reduce_row_avx512(const float *__restrict__ rank_tok,
                                const float *__restrict__ wts,
                                const float *__restrict__ shared_row,
                                uint32_t top_k, uint32_t hidden,
-                               float *__restrict__ dst) {
+                               size_t rank_stride, float *__restrict__ dst) {
   const __m512 vw0 = _mm512_set1_ps(wts[0]);
   uint32_t i = 0u;
   for (; i + 64u <= hidden; i += 64u) {
+    if (i + 128u <= hidden) {
+      __builtin_prefetch(rank_tok + i + 64u, 0, 1);
+      __builtin_prefetch(rank_tok + i + 96u, 0, 1);
+    }
     __m512 a0 = _mm512_mul_ps(vw0, _mm512_loadu_ps(rank_tok + i + 0u));
     __m512 a1 = _mm512_mul_ps(vw0, _mm512_loadu_ps(rank_tok + i + 16u));
     __m512 a2 = _mm512_mul_ps(vw0, _mm512_loadu_ps(rank_tok + i + 32u));
     __m512 a3 = _mm512_mul_ps(vw0, _mm512_loadu_ps(rank_tok + i + 48u));
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden + i;
+      const float *src = rank_tok + (size_t)r * rank_stride + i;
+      if (i + 128u <= hidden) {
+        __builtin_prefetch(src + 64u, 0, 1);
+        __builtin_prefetch(src + 96u, 0, 1);
+      }
       __m512 vw = _mm512_set1_ps(wts[r]);
       a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(src + 0u)));
       a1 = _mm512_add_ps(a1, _mm512_mul_ps(vw, _mm512_loadu_ps(src + 16u)));
@@ -564,7 +624,7 @@ moe_weighted_reduce_row_avx512(const float *__restrict__ rank_tok,
   for (; i + 16u <= hidden; i += 16u) {
     __m512 a0 = _mm512_mul_ps(vw0, _mm512_loadu_ps(rank_tok + i));
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden + i;
+      const float *src = rank_tok + (size_t)r * rank_stride + i;
       __m512 vw = _mm512_set1_ps(wts[r]);
       a0 = _mm512_add_ps(a0, _mm512_mul_ps(vw, _mm512_loadu_ps(src)));
     }
@@ -575,7 +635,7 @@ moe_weighted_reduce_row_avx512(const float *__restrict__ rank_tok,
   for (; i < hidden; i++) {
     float acc = wts[0] * rank_tok[i];
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden;
+      const float *src = rank_tok + (size_t)r * rank_stride;
       acc += wts[r] * src[i];
     }
     if (shared_row)
@@ -589,16 +649,20 @@ moe_weighted_reduce_row_avx2(const float *__restrict__ rank_tok,
                              const float *__restrict__ wts,
                              const float *__restrict__ shared_row,
                              uint32_t top_k, uint32_t hidden,
-                             float *__restrict__ dst) {
+                             size_t rank_stride, float *__restrict__ dst) {
   const __m256 vw0 = _mm256_set1_ps(wts[0]);
   uint32_t i = 0u;
   for (; i + 32u <= hidden; i += 32u) {
+    if (i + 96u <= hidden)
+      __builtin_prefetch(rank_tok + i + 64u, 0, 1);
     __m256 a0 = _mm256_mul_ps(vw0, _mm256_loadu_ps(rank_tok + i + 0u));
     __m256 a1 = _mm256_mul_ps(vw0, _mm256_loadu_ps(rank_tok + i + 8u));
     __m256 a2 = _mm256_mul_ps(vw0, _mm256_loadu_ps(rank_tok + i + 16u));
     __m256 a3 = _mm256_mul_ps(vw0, _mm256_loadu_ps(rank_tok + i + 24u));
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden + i;
+      const float *src = rank_tok + (size_t)r * rank_stride + i;
+      if (i + 96u <= hidden)
+        __builtin_prefetch(src + 64u, 0, 1);
       __m256 vw = _mm256_set1_ps(wts[r]);
       a0 = _mm256_add_ps(a0, _mm256_mul_ps(vw, _mm256_loadu_ps(src + 0u)));
       a1 = _mm256_add_ps(a1, _mm256_mul_ps(vw, _mm256_loadu_ps(src + 8u)));
@@ -619,7 +683,7 @@ moe_weighted_reduce_row_avx2(const float *__restrict__ rank_tok,
   for (; i + 8u <= hidden; i += 8u) {
     __m256 a0 = _mm256_mul_ps(vw0, _mm256_loadu_ps(rank_tok + i));
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden + i;
+      const float *src = rank_tok + (size_t)r * rank_stride + i;
       __m256 vw = _mm256_set1_ps(wts[r]);
       a0 = _mm256_add_ps(a0, _mm256_mul_ps(vw, _mm256_loadu_ps(src)));
     }
@@ -630,7 +694,7 @@ moe_weighted_reduce_row_avx2(const float *__restrict__ rank_tok,
   for (; i < hidden; i++) {
     float acc = wts[0] * rank_tok[i];
     for (uint32_t r = 1u; r < top_k; r++) {
-      const float *src = rank_tok + (size_t)r * hidden;
+      const float *src = rank_tok + (size_t)r * rank_stride;
       acc += wts[r] * src[i];
     }
     if (shared_row)
@@ -640,19 +704,23 @@ moe_weighted_reduce_row_avx2(const float *__restrict__ rank_tok,
 }
 #endif // !defined(AIAH_HOST_TEST) || defined(__x86_64__)
 
-// Deterministic 0-ULP weighted reduction across routed experts in strict
-// ascending rank order r = 0..top_k-1, optionally fusing an additive
+// Strided deterministic 0-ULP weighted reduction across routed experts in
+// strict ascending rank order r = 0..top_k-1, optionally fusing an additive
 // shared-expert output (shared_out != NULL) into the single final store pass.
-static inline void moe_weighted_reduce_add_shared(
-    const float *rank_out, const MoeRouteResult *route, const float *shared_out,
-    uint32_t shared_stride, uint32_t batch_n, uint32_t top_k, uint32_t hidden,
-    float *out_batch, uint32_t out_stride) {
+// Setting `rank_stride = hidden + 16u` breaks power-of-2 L1d set-aliasing.
+static inline void moe_weighted_reduce_add_shared_strided(
+    const float *rank_out, size_t rank_stride, const MoeRouteResult *route,
+    const float *shared_out, uint32_t shared_stride, uint32_t batch_n,
+    uint32_t top_k, uint32_t hidden, float *out_batch, uint32_t out_stride) {
   if (!route || batch_n > MOE_MAX_BATCH || top_k == 0u ||
       top_k > MOE_MAX_TOP_K)
     fail();
   if (batch_n == 0u || hidden == 0u)
     return;
   if (!rank_out || !out_batch)
+    fail();
+  size_t r_stride = rank_stride ? rank_stride : (size_t)hidden;
+  if (r_stride < (size_t)hidden)
     fail();
   uint32_t stride = out_stride ? out_stride : hidden;
   if (stride < hidden)
@@ -668,28 +736,38 @@ static inline void moe_weighted_reduce_add_shared(
   if (use_avx512_vnni && hidden >= 16u) {
     for (uint32_t b = 0u; b < batch_n; b++) {
       moe_weighted_reduce_row_avx512(
-          rank_out + (size_t)b * top_k * hidden, route->expert_weights[b],
+          rank_out + (size_t)b * top_k * r_stride, route->expert_weights[b],
           shared_out ? (shared_out + (size_t)b * s_stride) : (const float *)0,
-          top_k, hidden, out_batch + (size_t)b * stride);
+          top_k, hidden, r_stride, out_batch + (size_t)b * stride);
     }
     return;
   }
   if (use_avx2 && hidden >= 8u) {
     for (uint32_t b = 0u; b < batch_n; b++) {
       moe_weighted_reduce_row_avx2(
-          rank_out + (size_t)b * top_k * hidden, route->expert_weights[b],
+          rank_out + (size_t)b * top_k * r_stride, route->expert_weights[b],
           shared_out ? (shared_out + (size_t)b * s_stride) : (const float *)0,
-          top_k, hidden, out_batch + (size_t)b * stride);
+          top_k, hidden, r_stride, out_batch + (size_t)b * stride);
     }
     return;
   }
 #endif
   for (uint32_t b = 0u; b < batch_n; b++) {
     moe_weighted_reduce_row_scalar(
-        rank_out + (size_t)b * top_k * hidden, route->expert_weights[b],
+        rank_out + (size_t)b * top_k * r_stride, route->expert_weights[b],
         shared_out ? (shared_out + (size_t)b * s_stride) : (const float *)0,
-        top_k, hidden, out_batch + (size_t)b * stride);
+        top_k, hidden, r_stride, out_batch + (size_t)b * stride);
   }
+}
+
+// Backwards-compatible wrapper with contiguous rank_stride == hidden.
+static inline void moe_weighted_reduce_add_shared(
+    const float *rank_out, const MoeRouteResult *route, const float *shared_out,
+    uint32_t shared_stride, uint32_t batch_n, uint32_t top_k, uint32_t hidden,
+    float *out_batch, uint32_t out_stride) {
+  moe_weighted_reduce_add_shared_strided(rank_out, (size_t)hidden, route,
+                                         shared_out, shared_stride, batch_n,
+                                         top_k, hidden, out_batch, out_stride);
 }
 
 // Backwards-compatible wrapper for routed-only reduction (shared_out == NULL).

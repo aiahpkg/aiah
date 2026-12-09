@@ -91,6 +91,7 @@ const DEFAULT_LOCK_TIMEOUT_MS = 2000
 const DEFAULT_STAGE_WAIT_TIMEOUT_MS = 120_000
 const DEFAULT_PREFIX_WAIT_MAX_MS = 1800
 const MIN_ADAPTIVE_PREFIX_WAIT_MS = 400
+const MIN_PREFIX_SLOT_WAIT_TOKENS = 64
 const ESTIMATED_COLD_PREFILL_MS_PER_TOKEN = 2.5
 const TEMPLATE_CACHE_MAX_ENTRIES = 4
 const DEFAULT_DEADLINE_MS = 300_000
@@ -2607,6 +2608,34 @@ export class MetalAdapter {
     return promise
   }
 
+  private _applyLoadedPersistentRamSlots(): void {
+    if (this._persistentRamSlotsLoaded) {
+      return
+    }
+    if (
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.slotsCacheDir !== null
+    ) {
+      this.prefixCache.loadPersistentRamSlots({ merge: true })
+    }
+    this._persistentRamSlotsLoaded = true
+    this._scheduleBackgroundRamSlotHydration()
+  }
+
+  private _tryLoadPersistentRamSlotsNonBlocking(): void {
+    if (
+      this._persistentRamSlotsLoaded ||
+      this._prefixSlotsReadyFilePath === null
+    ) {
+      return
+    }
+    if (existsSync(this._prefixSlotsReadyFilePath)) {
+      this._applyLoadedPersistentRamSlots()
+    } else {
+      this._startPrefixSlotsReadyWatcher().catch(() => {})
+    }
+  }
+
   private _startPrefixSlotsReadyWatcher(): Promise<void> {
     if (
       this._persistentRamSlotsLoaded ||
@@ -2623,14 +2652,7 @@ export class MetalAdapter {
         await this._tokenizerInitPromise
       }
       await this._waitForFile(slotsReadyFilePath, 'prefix slots ready file')
-      if (
-        this.prefixCache.prefixCacheEnabled &&
-        this.prefixCache.slotsCacheDir !== null
-      ) {
-        this.prefixCache.loadPersistentRamSlots({ merge: true })
-      }
-      this._persistentRamSlotsLoaded = true
-      this._scheduleBackgroundRamSlotHydration()
+      this._applyLoadedPersistentRamSlots()
     })().catch((error: unknown) => {
       if (this._prefixSlotsLoadPromise === promise) {
         this._prefixSlotsLoadPromise = null
@@ -4406,9 +4428,13 @@ export class MetalAdapter {
       !this.prefixCache.prefixCacheHits(tokens) &&
       this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
     ) {
-      const slotsWaitStarted = performance.now()
-      await this._ensurePersistentRamSlotsLoaded(tokens.length)
-      prefixWaitMs += performance.now() - slotsWaitStarted
+      if (tokens.length < MIN_PREFIX_SLOT_WAIT_TOKENS) {
+        this._tryLoadPersistentRamSlotsNonBlocking()
+      } else {
+        const slotsWaitStarted = performance.now()
+        await this._ensurePersistentRamSlotsLoaded(tokens.length)
+        prefixWaitMs += performance.now() - slotsWaitStarted
+      }
     }
     return prefixWaitMs
   }

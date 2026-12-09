@@ -4786,4 +4786,244 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     await adapter.tokenizePrompt(p1, null, toolA, 'auto', true)
     expect(applyCalls).toHaveLength(11)
   })
+
+  it('skips blocking on pending prefixSlotsReadyFile for short < 64-token prompts while awaiting for >= 64-token prompts', async () => {
+    const fixture = createGuestFixture('short-prompt-skip-slots-wait')
+    const slotsCacheDir = join(fixture.cacheDir, '..', 'slots-cache')
+    mkdirSync(slotsCacheDir, { recursive: true })
+    const prefixReadyFile = join(fixture.cacheDir, '.prefix-ready')
+    const slotsReadyFile = join(slotsCacheDir, '.slots-ready')
+
+    const slot0Toks = makeRange(560, 100)
+    const ramStatic = makeRange(240, 5000)
+    const ramToks = [...ramStatic, ...makeRange(16, 7000)]
+
+    const seedAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        prefixSlotsCacheDir: slotsCacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              initialStdout:
+                'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+              onWrite: (data, proc) => {
+                if (data.startsWith('sync-file-out ')) {
+                  const lines = data.trimEnd().split('\n')
+                  const outPath = lines[0]!.slice('sync-file-out '.length)
+                  let totalBytes = 0
+                  for (let i = 1; i < lines.length - 1; i++) {
+                    totalBytes += Number.parseInt(lines[i]!.split(' ')[1]!, 10)
+                  }
+                  writeFileSync(outPath, Buffer.alloc(totalBytes, 0x33))
+                  proc.pushStdout('synced\n')
+                } else if (data === 'quit\n') {
+                  proc.finish(0)
+                }
+              },
+            }),
+          ),
+        stdoutWrite: () => {},
+      }),
+    )
+    await seedAdapter.startWarmGuestBackground()
+    seedAdapter.prefixCache.plan(slot0Toks, 496)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+
+    const ramPlan = seedAdapter.prefixCache.plan(ramToks, 240)
+    const ramSlotId = ramPlan.staticRamSlot
+    expect(ramSlotId).toBeGreaterThan(0)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    await seedAdapter.close()
+
+    writeFileSync(prefixReadyFile, 'ok\n', 'utf8')
+    expect(existsSync(slotsReadyFile)).toBe(false)
+
+    const slot0Query = [...slot0Toks.slice(0, 544), 901, 902]
+    const shortQuery = makeRange(17, 9000)
+    const ramQuery = [...ramStatic, 903, 904]
+    const promptQueue = [slot0Query, shortQuery, ramQuery]
+    let promptIdx = 0
+    let samplerPath = ''
+    const stdoutChunks: string[] = []
+    let slotsTimer: ReturnType<typeof setTimeout> | null = null
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data.startsWith('sync-file-in ')) {
+              proc.pushStdout('synced\n')
+            } else if (data === 'go\n') {
+              const req = readSamplerU32Array(
+                samplerPath,
+                PERSISTENT_REQ_BYTES,
+                14,
+              )
+              const reuse = req[3]!
+              const save = req[4]!
+              let out = ''
+              if (reuse > 0) {
+                out += `cache restored: ${reuse}\n`
+              }
+              if (save > 0) {
+                out += `cache saved: ${save}\n`
+              }
+              out += 'token 248046\nrequest-done\n'
+              proc.pushStdout(out)
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        if (op === 'apply-template') {
+          return { prompt: 'user', tokens: promptQueue[promptIdx++]! }
+        }
+        if (op === 'detokenize') {
+          return { content: 'OK' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    try {
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          prefixCacheDir: fixture.cacheDir,
+          prefixSlotsCacheDir: slotsCacheDir,
+          prefixReadyFile,
+          prefixSlotsReadyFile: slotsReadyFile,
+          stageWaitTimeoutMs: 5000,
+          tokenizer: fakeTok,
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: s => {
+            stdoutChunks.push(s)
+          },
+        }),
+      )
+
+      // Call 1 hits Slot 0 while slotsReadyFile is still pending.
+      const res1 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 1' }],
+        max_tokens: 4,
+      })
+      expect(res1.cachedTokens).toBe(544)
+      expect(existsSync(slotsReadyFile)).toBe(false)
+
+      // Call 2 is a 17-token (< 64) prompt: MUST NOT block on pending slotsReadyFile (prefix_wait_ms === 0).
+      const call2Start = performance.now()
+      const res2 = await adapter.completion({
+        messages: [{ role: 'user', content: 'Reply with only the word OK.' }],
+        max_tokens: 4,
+      })
+      const call2ElapsedMs = performance.now() - call2Start
+      expect(res2.cachedTokens).toBe(0)
+      expect(existsSync(slotsReadyFile)).toBe(false)
+      expect(call2ElapsedMs).toBeLessThan(200)
+
+      // Call 3 is a 242-token (>= 64) prompt: MUST await slotsReadyFile and reuse the RAM slot.
+      slotsTimer = setTimeout(() => {
+        writeFileSync(slotsReadyFile, 'ok\n', 'utf8')
+      }, 35)
+      const res3 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 3' }],
+        max_tokens: 4,
+      })
+      expect(res3.cachedTokens).toBe(240)
+
+      const telemetry = parseTelemetryLines(stdoutChunks)
+      expect(telemetry).toHaveLength(3)
+      expect(telemetry[1]!['prefix_wait_ms']).toBe(0)
+      expect(telemetry[2]!['prefix_wait_ms'] as number).toBeGreaterThan(0)
+      expect(telemetry[2]!['reuse_slot']).toBe(ramSlotId)
+
+      // Non-blocking merge check: when slotsReadyFile ALREADY exists before a short < 64-token prompt,
+      // _tryLoadPersistentRamSlotsNonBlocking merges RAM slots immediately with prefix_wait_ms === 0.
+      const readySlotsFile = join(slotsCacheDir, '.slots-ready-2')
+      const readyOut: string[] = []
+      let readyPromptIdx = 0
+      const readyPrompts = [slot0Query, shortQuery]
+      const readyAdapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          prefixCacheDir: fixture.cacheDir,
+          prefixSlotsCacheDir: slotsCacheDir,
+          prefixReadyFile,
+          prefixSlotsReadyFile: readySlotsFile,
+          stageWaitTimeoutMs: 5000,
+          tokenizer: {
+            request: async payload => {
+              const op = String(payload['op'])
+              if (op === 'apply-template') {
+                return {
+                  prompt: 'user',
+                  tokens: readyPrompts[readyPromptIdx++]!,
+                }
+              }
+              if (op === 'detokenize') {
+                return { content: 'OK' }
+              }
+              throw new Error(`unexpected op ${op}`)
+            },
+            sampleFast: async () => 248_046,
+            sampleSpecFast: async () => [248_046],
+            close: async () => {},
+          },
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: s => {
+            readyOut.push(s)
+          },
+        }),
+      )
+      await readyAdapter.completion({
+        messages: [{ role: 'user', content: 'call 1 slot0' }],
+        max_tokens: 4,
+      })
+      expect(readyAdapter.prefixCache.ramPrefixSlots.has(ramSlotId)).toBe(false)
+      writeFileSync(readySlotsFile, 'ok\n', 'utf8')
+      await readyAdapter.completion({
+        messages: [{ role: 'user', content: 'short after ready' }],
+        max_tokens: 4,
+      })
+      expect(readyAdapter.prefixCache.ramPrefixSlots.has(ramSlotId)).toBe(true)
+      const readyTelemetry = parseTelemetryLines(readyOut)
+      expect(readyTelemetry).toHaveLength(2)
+      expect(readyTelemetry[1]!['prefix_wait_ms']).toBe(0)
+    } finally {
+      if (slotsTimer !== null) {
+        clearTimeout(slotsTimer)
+      }
+    }
+  })
 })

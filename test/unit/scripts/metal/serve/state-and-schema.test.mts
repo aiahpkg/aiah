@@ -1151,4 +1151,100 @@ describe('Tools, messages, completion validation, and draft hints', () => {
     expect(withFormat.tool_choice).toBe('none')
     expect(withFormat.response_format).toEqual({ type: 'json_object' })
   })
+
+  it('emits single-newline and pretty-printed post-</think> schema hints after primary compact double-newline hints', () => {
+    const reviewFmt: ResponseFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'review',
+        schema: {
+          oneOf: [
+            {
+              type: 'object',
+              properties: { verdict: { const: 'no finding' } },
+              required: ['verdict'],
+            },
+            {
+              type: 'object',
+              properties: {
+                verdict: { const: 'regression' },
+                explanation: { type: 'string' },
+              },
+              required: ['verdict', 'explanation'],
+            },
+          ],
+        },
+      },
+    }
+
+    const frags = buildDraftHintFragments(reviewFmt, null, null)
+    const compactDoubleNoFinding = '</think>\n\n{"verdict":"no finding"}'
+    const spacedDoubleNoFinding = '</think>\n\n{"verdict": "no finding"}'
+    const compactSingleNoFinding = '</think>\n{"verdict":"no finding"}'
+    const spacedSingleNoFinding = '</think>\n{"verdict": "no finding"}'
+    const prettyDoubleNoFinding = '</think>\n\n{\n  "verdict": "no finding"\n}'
+    const compactSingleRegression =
+      '</think>\n{"verdict":"regression","explanation":""}'
+
+    expect(frags[0]).toBe(compactDoubleNoFinding)
+    expect(frags).toContain(spacedDoubleNoFinding)
+    expect(frags).toContain(compactSingleNoFinding)
+    expect(frags).toContain(spacedSingleNoFinding)
+    expect(frags).toContain(prettyDoubleNoFinding)
+    expect(frags).toContain(compactSingleRegression)
+
+    // Priority order: all existing \n\n compact/spaced skeleton hints precede single-\n and pretty variants.
+    const lastDoubleCompactIdx = frags.indexOf(
+      '</think>\n\n{"verdict": "regression", "explanation": ""}',
+    )
+    expect(lastDoubleCompactIdx).toBeGreaterThan(0)
+    expect(frags.indexOf(compactSingleNoFinding)).toBeGreaterThan(
+      lastDoubleCompactIdx,
+    )
+    expect(frags.indexOf(spacedSingleNoFinding)).toBeGreaterThan(
+      lastDoubleCompactIdx,
+    )
+    expect(frags.indexOf(prettyDoubleNoFinding)).toBeGreaterThan(
+      lastDoubleCompactIdx,
+    )
+
+    // Primary enum values also receive single-newline and pretty-printed variants within compact budget.
+    const enumFmt: ResponseFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'verdict_enum',
+        schema: {
+          type: 'object',
+          properties: {
+            verdict: {
+              type: 'string',
+              enum: ['no finding', 'unknown', 'regression'],
+            },
+          },
+          required: ['verdict'],
+        },
+      },
+    }
+    const enumFrags = buildDraftHintFragments(enumFmt, null, null)
+    expect(enumFrags[0]).toBe(compactDoubleNoFinding)
+    expect(enumFrags).toContain(compactSingleNoFinding)
+    expect(enumFrags).toContain(spacedSingleNoFinding)
+    expect(enumFrags).toContain(prettyDoubleNoFinding)
+    expect(enumFrags).toContain('</think>\n{"verdict":"unknown"}')
+    expect(enumFrags).toContain('</think>\n{"verdict": "unknown"}')
+    expect(enumFrags).toContain('</think>\n\n{\n  "verdict": "unknown"\n}')
+    expect(enumFrags).toContain('</think>\n{"verdict":"regression"}')
+
+    // When thinkEndTag is null, no </think> prefix is added and pretty JSON is still covered.
+    const noThinkFrags = buildDraftHintFragments(
+      enumFmt,
+      null,
+      null,
+      null,
+      null,
+    )
+    expect(noThinkFrags[0]).toBe('{"verdict":"no finding"}')
+    expect(noThinkFrags.every(f => !f.includes('</think>'))).toBe(true)
+    expect(noThinkFrags).toContain('{\n  "verdict": "no finding"\n}')
+  })
 })

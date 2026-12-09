@@ -1357,6 +1357,181 @@ bool find_exact_grammar_allowed_subset(const VocabGrammarIndex &vidx,
     }
   }
 
+  constexpr size_t kMaxCandidateTest = 4096u;
+  constexpr size_t kSmallGroupThreshold = 256u;
+
+  // Fast |S| == 1 early-exit path (used for ALL draft slots >= 1 and trailing
+  // forced-token extension). Stops immediately as soon as >= 2 distinct tokens
+  // are allowed, avoiding unnecessary Level-2 clones and full candidate sweeps.
+  if (max_subset == 1u) {
+    llama_token only_tok = LLAMA_TOKEN_NULL;
+    uint8_t only_byte = 0u;
+    bool has_only_byte = false;
+    for (size_t i = special_begin; i < special_end; ++i) {
+      if (probe[i].logit != -INFINITY) {
+        const llama_token id = probe[i].id;
+        if (only_tok == LLAMA_TOKEN_NULL) {
+          only_tok = id;
+        } else if (id != only_tok) {
+          return false;
+        }
+      }
+    }
+    for (size_t i = ascii_begin; i < ascii_end; ++i) {
+      if (probe[i].logit != -INFINITY) {
+        const llama_token id = probe[i].id;
+        if (only_tok != LLAMA_TOKEN_NULL && id != only_tok) {
+          return false;
+        }
+        only_tok = id;
+        only_byte = ascii_probe_bytes[i - ascii_begin];
+        has_only_byte = true;
+      }
+    }
+    if (only_tok == LLAMA_TOKEN_NULL) {
+      return false;
+    }
+    if (!has_only_byte) {
+      out_allowed.push_back(only_tok);
+      return true;
+    }
+
+    const auto &grp = vidx.ascii_groups[only_byte];
+    const llama_token p0 = only_tok;
+    if (grp.all.size() <= 1u) {
+      out_allowed.push_back(p0);
+      return true;
+    }
+
+    size_t tested = 0u;
+    auto has_second_allowed_or_overflow = [&](const llama_token *ids,
+                                              size_t count) -> bool {
+      constexpr size_t kChunk = 32u;
+      llama_token_data batch[kChunk];
+      size_t batch_n = 0u;
+      auto flush_batch = [&]() -> bool {
+        if (batch_n == 0u) {
+          return false;
+        }
+        llama_token_data_array tda = {batch, batch_n, -1, false};
+        llama_sampler_apply(g, &tda);
+        for (size_t j = 0u; j < batch_n; ++j) {
+          if (batch[j].logit != -INFINITY) {
+            return true;
+          }
+        }
+        batch_n = 0u;
+        return false;
+      };
+      for (size_t idx = 0u; idx < count; ++idx) {
+        const llama_token id = ids[idx];
+        if (id == p0) {
+          continue;
+        }
+        if (tested >= kMaxCandidateTest) {
+          return true;
+        }
+        ++tested;
+        batch[batch_n++] = {id, 1.0f, 0.0f};
+        if (batch_n == kChunk) {
+          if (flush_batch()) {
+            return true;
+          }
+        }
+      }
+      return flush_batch();
+    };
+
+    if (grp.all.size() <= kSmallGroupThreshold || gmeta.is_explicit_token(p0)) {
+      if (has_second_allowed_or_overflow(grp.all.data(), grp.all.size())) {
+        return false;
+      }
+      out_allowed.push_back(p0);
+      return true;
+    }
+
+    if (has_second_allowed_or_overflow(grp.len1.data(), grp.len1.size()) ||
+        has_second_allowed_or_overflow(grp.cp1_always.data(),
+                                       grp.cp1_always.size())) {
+      return false;
+    }
+
+    llama_sampler *g1 = llama_sampler_clone(g);
+    if (g1 == nullptr) {
+      return false;
+    }
+    llama_sampler_accept(g1, p0);
+
+    std::vector<llama_token_data> l2_probe;
+    l2_probe.reserve(130u);
+    const size_t l2_na_begin = l2_probe.size();
+    if (vidx.non_ascii_probe_a != LLAMA_TOKEN_NULL) {
+      l2_probe.push_back({vidx.non_ascii_probe_a, 1.0f, 0.0f});
+    }
+    if (vidx.non_ascii_probe_b != LLAMA_TOKEN_NULL) {
+      l2_probe.push_back({vidx.non_ascii_probe_b, 1.0f, 0.0f});
+    }
+    const size_t l2_na_end = l2_probe.size();
+
+    uint8_t l2_bytes[128];
+    size_t l2_byte_count = 0u;
+    const size_t l2_ascii_begin = l2_probe.size();
+    for (uint32_t b1 = 1u; b1 < 128u; ++b1) {
+      if (grp.cp1_offsets[b1] < grp.cp1_offsets[b1 + 1u] &&
+          vidx.ascii_probe[b1] != LLAMA_TOKEN_NULL) {
+        l2_bytes[l2_byte_count++] = static_cast<uint8_t>(b1);
+        l2_probe.push_back({vidx.ascii_probe[b1], 1.0f, 0.0f});
+      }
+    }
+    const size_t l2_ascii_end = l2_probe.size();
+
+    if (!l2_probe.empty()) {
+      llama_token_data_array l2_tda = {l2_probe.data(), l2_probe.size(), -1,
+                                       false};
+      llama_sampler_apply(g1, &l2_tda);
+    }
+    llama_sampler_free(g1);
+
+    bool l2_allows_non_ascii = false;
+    for (size_t i = l2_na_begin; i < l2_na_end; ++i) {
+      if (l2_probe[i].logit != -INFINITY) {
+        l2_allows_non_ascii = true;
+        break;
+      }
+    }
+    if (l2_allows_non_ascii && gmeta.has_token_not) {
+      return false;
+    }
+    if (l2_allows_non_ascii &&
+        has_second_allowed_or_overflow(grp.cp1_non_ascii.data(),
+                                       grp.cp1_non_ascii.size())) {
+      return false;
+    }
+
+    bool b1_allowed[128] = {};
+    for (size_t i = l2_ascii_begin; i < l2_ascii_end; ++i) {
+      if (l2_probe[i].logit != -INFINITY) {
+        b1_allowed[l2_bytes[i - l2_ascii_begin]] = true;
+      }
+    }
+    for (uint32_t b1 = 1u; b1 < 128u; ++b1) {
+      const uint32_t lo = grp.cp1_offsets[b1];
+      const uint32_t hi = grp.cp1_offsets[b1 + 1u];
+      if (lo >= hi) {
+        continue;
+      }
+      if (vidx.ascii_probe[b1] != LLAMA_TOKEN_NULL && !b1_allowed[b1]) {
+        continue;
+      }
+      if (has_second_allowed_or_overflow(&grp.cp1_ascii_ids[lo],
+                                         static_cast<size_t>(hi - lo))) {
+        return false;
+      }
+    }
+    out_allowed.push_back(p0);
+    return true;
+  }
+
   std::vector<llama_token> known_allowed;
   known_allowed.reserve(max_subset + 8u);
   for (size_t i = special_begin; i < special_end; ++i) {
@@ -1391,8 +1566,6 @@ bool find_exact_grammar_allowed_subset(const VocabGrammarIndex &vidx,
 
   // Step 2: Gather all multi-codepoint candidates starting with an allowed
   // ASCII byte, using exact Level-2 (2nd-codepoint) pruning for large groups.
-  constexpr size_t kMaxCandidateTest = 4096u;
-  constexpr size_t kSmallGroupThreshold = 256u;
   constexpr size_t kMaxL2Clones = 6u;
   std::vector<llama_token_data> cands;
   cands.reserve(512u);
@@ -1532,6 +1705,36 @@ bool find_exact_grammar_allowed_subset(const VocabGrammarIndex &vidx,
   }
   out_allowed = std::move(known_allowed);
   return true;
+}
+
+// Fast O(1) 2-token pre-check for draft slots >= 1: if `tok` is a multi-byte
+// ASCII token distinct from `vidx.ascii_probe[b0]` and either `tok` is
+// disallowed or both `tok` and `ascii_probe[b0]` are allowed, then `tok`
+// cannot be the unique forced full-vocab token (`|S| != 1`).
+bool is_multi_byte_ascii_non_unique(const llama_vocab *vocab,
+                                    const VocabGrammarIndex &vidx,
+                                    llama_sampler *g, llama_token tok) {
+  if (g == nullptr || llama_vocab_is_eog(vocab, tok)) {
+    return false;
+  }
+  char buf[256];
+  const int32_t plen = llama_token_to_piece(
+      vocab, tok, buf, static_cast<int32_t>(sizeof(buf)), 0, true);
+  if (plen <= 1) {
+    return false;
+  }
+  const unsigned char b0 = static_cast<unsigned char>(buf[0]);
+  if (b0 == 0u || b0 >= 0x80u) {
+    return false;
+  }
+  const llama_token p0 = vidx.ascii_probe[b0];
+  if (p0 == LLAMA_TOKEN_NULL || p0 == tok) {
+    return false;
+  }
+  llama_token_data pair[2] = {{tok, 1.0f, 0.0f}, {p0, 1.0f, 0.0f}};
+  llama_token_data_array tda = {pair, 2u, -1, false};
+  llama_sampler_apply(g, &tda);
+  return pair[0].logit == -INFINITY || pair[1].logit != -INFINITY;
 }
 
 llama_sampler *compile_grammar_sampler(
@@ -2266,17 +2469,27 @@ void record_tail_and_publish_draft(
           cands.push_back({h, start, rem});
         }
       }
+      const bool prefer_longest = m >= 2u;
       while (!cands.empty()) {
         size_t pick_pos = 0;
         size_t pick_rem = cands[0].rem;
         for (size_t i = 1; i < cands.size(); ++i) {
-          if (cands[i].rem + 2u < pick_rem) {
+          if (prefer_longest) {
+            if (cands[i].rem > pick_rem) {
+              pick_rem = cands[i].rem;
+              pick_pos = i;
+            }
+          } else if (cands[i].rem + 2u < pick_rem) {
             pick_rem = cands[i].rem;
             pick_pos = i;
           }
         }
         const HintMatch match = cands[pick_pos];
         cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(pick_pos));
+        if (prefer_longest && best_k >= 2u &&
+            std::min<size_t>(kMaxGrammarDraft, match.rem) <= best_k) {
+          break;
+        }
         const auto &seq = sampler_state.grammar_hints[match.hint_idx];
         const size_t start = match.start;
         const uint32_t tok0 = seq[start];
@@ -2325,10 +2538,20 @@ void record_tail_and_publish_draft(
           llama_sampler_free(gclone);
         }
         if (k >= 2u) {
-          best_k = k;
-          for (uint32_t i = 0; i < k; ++i)
-            best_draft[i] = seq[start + i];
-          break;
+          if (!prefer_longest) {
+            best_k = k;
+            for (uint32_t i = 0; i < k; ++i)
+              best_draft[i] = seq[start + i];
+            break;
+          }
+          if (k > best_k) {
+            best_k = k;
+            for (uint32_t i = 0; i < k; ++i)
+              best_draft[i] = seq[start + i];
+            if (best_k >= std::min<size_t>(kMaxGrammarDraft, match.rem)) {
+              break;
+            }
+          }
         }
         if (gclone != nullptr && k == 1u) {
           failed_pairs.push_back({tok0, tok1});
@@ -2474,24 +2697,26 @@ void record_tail_and_publish_draft(
     }
     // Compute exact full-vocab forced bits across SAMPLER_GRAMMAR_DRAFT[1..]
     // and extend any trailing exact forced tokens up to kMaxGrammarDraft.
-    if (best_k >= 1u) {
+    if (best_k >= 1u &&
+        !llama_vocab_is_eog(vocab, static_cast<llama_token>(best_draft[0]))) {
       llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
       if (gclone != nullptr) {
         GrammarUtf8State clone_utf8 = sampler_state.grammar_utf8_state;
         const llama_token tok0 = static_cast<llama_token>(best_draft[0]);
-        bool stopped_at_eog = llama_vocab_is_eog(vocab, tok0);
+        bool stopped_at_eog = false;
         llama_sampler_accept(gclone, tok0);
         clone_utf8 = advance_grammar_utf8_for_token(vocab, clone_utf8, tok0);
         for (uint32_t m = 1u;
              m < best_k && !stopped_at_eog && clone_utf8.n_remain == 0; ++m) {
-          if (find_exact_grammar_allowed_subset(
+          const llama_token tokm = static_cast<llama_token>(best_draft[m]);
+          if (!is_multi_byte_ascii_non_unique(vocab, vocab_grammar_index,
+                                              gclone, tokm) &&
+              find_exact_grammar_allowed_subset(
                   vocab_grammar_index, sampler_state.grammar_meta, gclone,
                   clone_utf8, 1u, exact_allowed) &&
-              exact_allowed.size() == 1u &&
-              static_cast<uint32_t>(exact_allowed[0]) == best_draft[m]) {
+              exact_allowed.size() == 1u && exact_allowed[0] == tokm) {
             forced_mask |= (uint64_t{1} << m);
           }
-          const llama_token tokm = static_cast<llama_token>(best_draft[m]);
           stopped_at_eog = llama_vocab_is_eog(vocab, tokm);
           llama_sampler_accept(gclone, tokm);
           clone_utf8 = advance_grammar_utf8_for_token(vocab, clone_utf8, tokm);
