@@ -4,6 +4,7 @@ import type { BigIntStats } from 'node:fs'
 import { constants } from 'node:fs'
 import {
   access,
+  copyFile,
   mkdir,
   mkdtemp,
   open,
@@ -607,6 +608,56 @@ async function waitForWeightsMount(): Promise<void> {
   }
 }
 
+export function assertModelSizeWithinWindow(
+  bytes = modelBytes,
+  maxBytes = modelMaxBytes,
+  displayName = activeProfile.displayName,
+): void {
+  if (bytes > maxBytes) {
+    throw new Error(
+      `Pinned model size (${bytes} bytes) exceeds ${displayName} guest window (${maxBytes} bytes)`,
+    )
+  }
+}
+
+async function tryUsePrepackedMtp(dir: string): Promise<boolean> {
+  const prepackedPath = process.env['AIAH_METAL_PREPACKED_MTP_BIN']
+  if (!prepackedPath) {
+    return false
+  }
+  const readyFile = process.env['AIAH_METAL_PREPACKED_MTP_READY_FILE']
+  if (readyFile) {
+    await waitForReadyFile(readyFile)
+  }
+  try {
+    const parsedPin = verifyWeightPinCoupling(
+      await readFile(new URL('./guest.pin', import.meta.url), 'utf8'),
+    )
+    if (!parsedPin.mtpSha256 || !parsedPin.mtpPinSha256) {
+      return false
+    }
+    if (!(await hasValidMtpBin(prepackedPath))) {
+      return false
+    }
+    if ((await sha256File(prepackedPath)) !== parsedPin.mtpSha256) {
+      return false
+    }
+    const targetPath = join(dir, 'mtp.bin')
+    try {
+      await rename(prepackedPath, targetPath)
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EXDEV') {
+        throw error
+      }
+      await copyFile(prepackedPath, targetPath)
+      await rm(prepackedPath, { force: true })
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
@@ -622,6 +673,7 @@ export async function stageGuest(
       `Revalidate the bare-metal ${activeProfile.displayName} graph against the new model`,
     )
   }
+  assertModelSizeWithinWindow()
   await waitForWeightsMount()
   await mkdir(dir, { mode: 0o700 })
   try {
@@ -657,7 +709,13 @@ export async function stageGuest(
       )
     }
     if (needMtp && mtpPin) {
-      tasks.push(stageMtp(dir, mtpPin))
+      tasks.push(
+        tryUsePrepackedMtp(dir).then(reused => {
+          if (!reused) {
+            return stageMtp(dir, mtpPin)
+          }
+        }),
+      )
     }
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {

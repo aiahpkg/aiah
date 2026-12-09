@@ -299,6 +299,17 @@ jobs:
           kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
           oracle_dir="$RUNNER_TEMP/metal-oracle"
           prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
+          prefix_runner_temp="$RUNNER_TEMP"
+          if [[ -d /dev/shm && -w /dev/shm ]]; then
+            shm_avail_kb=''
+            { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
+            if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 524288 )); then
+              prefix_dir="/dev/shm/aiah-metal-prefix-cache"
+              if (( shm_avail_kb >= 1048576 )); then
+                prefix_runner_temp="/dev/shm/aiah-prefix-tmp"
+              fi
+            fi
+          fi
           tok_dir="$RUNNER_TEMP/tokenizer"
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
           rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
@@ -319,6 +330,7 @@ jobs:
             echo "ORACLE_DIR=$oracle_dir"
             echo "ORACLE_KEY=$oracle_key"
             echo "PREFIX_CACHE_DIR=$prefix_dir"
+            echo "PREFIX_RUNNER_TEMP=$prefix_runner_temp"
             echo "PREFIX_RESTORE_KEY=$prefix_restore_key"
             echo "PREFIX_KEY=$prefix_key"
             echo "TOK_DIR=$tok_dir"
@@ -361,7 +373,7 @@ jobs:
           ) &
           toolchain_pid=$!
 
-          # 2. Configure udev (or compile aiah-kvm on cache miss) and fuzz ELF loader.
+          # 2. Configure udev (or compile aiah-kvm on cache miss).
           (
             while [[ ! -f $kvm_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
               sleep 0.01
@@ -377,8 +389,6 @@ jobs:
               nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
               : > "$kvm_ready"
             fi
-            nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
-            nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
 
@@ -420,8 +430,47 @@ jobs:
           ) &
           tok_pid=$!
 
-          # 5. Start model download immediately while compilation waits for toolchain.ready.
-          AIAH_METAL_PROVISION_READY_FILE="$toolchain_ready" AIAH_METAL_MTP_PACK_BIN="$kvm_dir/aiah-mtp-pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready" node scripts/boot/metal/build/release.mts "$guest" &
+          # 5. Reuse verified pre-packed mtp.bin from GHCR Layer 2 when model.pin,
+          #    mtp.pin, and mtp-pack.c (via kvm_hit) are all unchanged; otherwise repack.
+          prepacked_mtp_dir="$weights/prepacked-mtp"
+          prepacked_mtp_ready="$RUNNER_TEMP/prepacked-mtp.ready"
+          rm -f "$prepacked_mtp_ready"
+          can_reuse_mtp=false
+          if [[ -f scripts/smolmaxxing/mtp.pin && -f scripts/boot/metal/guest.pin && ${AIAH_METAL_FORCE_REPACK_MTP:-false} != true ]]; then
+            read -ra guest_pin_cols < scripts/boot/metal/guest.pin || true
+            mtp_pin_sha=$(sha256sum scripts/smolmaxxing/mtp.pin | awk '{print $1}')
+            if (( ${#guest_pin_cols[@]} >= 6 )) && [[ "${guest_pin_cols[2]}" == "$digest" && "${guest_pin_cols[5]}" == "$mtp_pin_sha" ]]; then
+              can_reuse_mtp=true
+            fi
+          fi
+          mtp_reuse_pid=''
+          if [[ "$can_reuse_mtp" == "true" ]]; then
+            (
+              while [[ ! -f $kvm_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+                sleep 0.01
+              done
+              kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
+              if [[ "${kvm_hit:-false}" == "true" ]]; then
+                AIAH_GHCR_TOKEN="${TOKEN:-}" node scripts/boot/metal/guest.mts fetch-mtp "$prepacked_mtp_dir" || rm -rf -- "$prepacked_mtp_dir"
+              fi
+              : > "$prepacked_mtp_ready"
+            ) &
+            mtp_reuse_pid=$!
+          fi
+
+          # 6. Start model download immediately while compilation waits for toolchain.ready.
+          build_env=(
+            "AIAH_METAL_PROVISION_READY_FILE=$toolchain_ready"
+            "AIAH_METAL_MTP_PACK_BIN=$kvm_dir/aiah-mtp-pack"
+            "AIAH_METAL_MTP_PACK_READY_FILE=$kvm_ready"
+          )
+          if [[ "$can_reuse_mtp" == "true" ]]; then
+            build_env+=(
+              "AIAH_METAL_PREPACKED_MTP_BIN=$prepacked_mtp_dir/mtp.bin"
+              "AIAH_METAL_PREPACKED_MTP_READY_FILE=$prepacked_mtp_ready"
+            )
+          fi
+          env "${build_env[@]}" node scripts/boot/metal/build/release.mts "$guest" &
           build_pid=$!
 
           while [[ ! -f $oracle_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
@@ -453,7 +502,9 @@ jobs:
           fi
 
           wait "$caches_restore_pid" || true
+          if [[ -n "$mtp_reuse_pid" ]]; then wait "$mtp_reuse_pid" || true; fi
           wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
+          rm -rf -- "$prepacked_mtp_dir"
           echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
 
           if [[ "$oracle_hit" != "true" || ! -f "$oracle_dir/oracle.json" ]]; then
@@ -471,9 +522,20 @@ jobs:
         env:
           AIAH_REQUIRE_KVM: 'true'
         run: |
-          # Hoist persistent prefix cache restore while the NIC is idle during token verification.
-          (node .vowen/scripts/cache/restore.mts --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+          # Hoist persistent prefix cache restore (parallel Range) and ELF loader fuzzing
+          # off Prepare virtualization's critical path while token verification runs.
+          (
+            if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
+            RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node scripts/boot/metal/restore-caches.mts \
+              --job --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" --parallel-download || true
+            if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then rm -rf -- "$PREFIX_RUNNER_TEMP"; fi
+          ) &
           prefix_restore_pid=$!
+          (
+            nice -n 19 gcc -O1 -fsanitize=address,undefined -Wall -Wextra scripts/boot/metal/fuzz-kvm-elf.c -o "$RUNNER_TEMP/fuzz-kvm-elf"
+            nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
+          ) &
+          fuzz_pid=$!
           check_rc=0
           if [[ "${ORACLE_HIT:-false}" == "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
             sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
@@ -493,7 +555,10 @@ jobs:
             fi
           fi
           wait "$prefix_restore_pid" || true
-          exit "$check_rc"
+          fuzz_rc=0
+          wait "$fuzz_pid" || fuzz_rc=$?
+          if (( check_rc != 0 )); then exit "$check_rc"; fi
+          exit "$fuzz_rc"
       - if: failure() && inputs.sweep == 'publish-metal'
         run: if [[ -f "$RUNNER_TEMP/direct.log" ]]; then tail -30 "$RUNNER_TEMP/direct.log"; fi
 
@@ -564,7 +629,11 @@ jobs:
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then
             post_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
             if [[ -n "$post_sig" && "$post_sig" != "$pre_sig" ]]; then
-              (node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+              (
+                if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
+                RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true
+                if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then rm -rf -- "$PREFIX_RUNNER_TEMP"; fi
+              ) &
               save_pids+=($!)
             fi
           fi
@@ -601,6 +670,7 @@ jobs:
         if: always() && env.WEIGHTS_DIR != ''
         run: |
           if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR"; fi
+          rm -rf -- /dev/shm/aiah-metal-prefix-cache /dev/shm/aiah-prefix-tmp
 
   publish:
     needs: metal

@@ -8,6 +8,7 @@ import {
   openSync,
   writeSync,
 } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 import {
   chmod,
   copyFile,
@@ -20,6 +21,9 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises'
+import http from 'node:http'
+import type { IncomingMessage } from 'node:http'
+import https from 'node:https'
 import { join, resolve } from 'node:path'
 import { availableParallelism, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
@@ -47,19 +51,7 @@ import {
 } from './stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('.', import.meta.url))
-const [mode, directory, input, count = '1', option, ...extra] =
-  process.argv.slice(2)
-if (
-  !directory ||
-  !['fetch', 'prepare', 'run'].includes(mode ?? '') ||
-  (mode === 'fetch' ? input !== undefined : !input)
-) {
-  throw new Error(
-    'guest.mts fetch NEW_DIRECTORY | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
-  )
-}
-const dir = resolve(directory)
-class PinIntegrityError extends Error {}
+export class PinIntegrityError extends Error {}
 
 function sha256Hex(data: Buffer): string {
   return createHash('sha256').update(data).digest('hex')
@@ -186,7 +178,7 @@ function extractTarTargets(
   return found
 }
 
-interface OciDescriptor {
+export interface OciDescriptor {
   digest: string
   mediaType?: string
   size?: number
@@ -265,7 +257,7 @@ async function fetchGhcrManifest(
   return parsed
 }
 
-interface GuestArtifact {
+export interface GuestArtifact {
   imagePath: string
   name: string
   expected: string
@@ -314,7 +306,195 @@ const DIRECT_OCI_LAYER_HINTS: Record<string, number> = {
 }
 
 const STREAM_STAGE_BYTES = 512 * 1024
+const LAYER_HASH_READ_BYTES = 1024 * 1024
+const LAYER_MAX_WRITEV_IOVS = 256
+const LAYER_MAX_REDIRECTS = 5
+const LAYER_RANGE_RETRIES = 2
+const LAYER_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+export const LAYER_RANGE_CONCURRENCY = 6
+export const LAYER_RANGE_MIN_BYTES = 4 * 1024 * 1024
 const OCI_TAR_MEDIA_TYPE = 'application/vnd.oci.image.layer.v1.tar'
+
+export interface StreamSingleFileLayerOptions {
+  readonly blobUrl?: string
+  readonly concurrency?: number
+  readonly minParallelBytes?: number
+  readonly timeoutMs?: number
+}
+
+interface LayerHttpAgents {
+  readonly httpAgent: http.Agent
+  readonly httpsAgent: https.Agent
+}
+
+interface LayerOpenedStream {
+  readonly finalUrl: string
+  readonly sendAuth: boolean
+  readonly response: IncomingMessage
+}
+
+function parseLayerContentRange(
+  header: string | undefined,
+):
+  | { readonly start: number; readonly end: number; readonly total: number }
+  | undefined {
+  if (!header) {
+    return undefined
+  }
+  const match = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(header.trim())
+  if (!match) {
+    return undefined
+  }
+  const start = Number(match[1])
+  const end = Number(match[2])
+  const total = Number(match[3])
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    !Number.isSafeInteger(total) ||
+    start < 0 ||
+    end < start ||
+    end >= total
+  ) {
+    return undefined
+  }
+  return { start, end, total }
+}
+
+async function drainLayerResponse(response: IncomingMessage): Promise<void> {
+  if (response.destroyed || response.readableEnded) {
+    return
+  }
+  await new Promise<void>(resolveDrain => {
+    const done = () => resolveDrain()
+    response.once('end', done)
+    response.once('close', done)
+    response.once('error', done)
+    response.resume()
+  })
+}
+
+async function writeLayerBuffersAt(
+  fh: FileHandle,
+  buffers: Buffer[],
+  startPosition: number,
+): Promise<void> {
+  let pending = buffers
+  let pos = startPosition
+  while (pending.length > 0) {
+    const { bytesWritten } = await fh.writev(pending, pos)
+    if (bytesWritten <= 0) {
+      throw new Error('Short write while streaming GHCR layer artifact')
+    }
+    pos += bytesWritten
+    let remaining = bytesWritten
+    let idx = 0
+    while (idx < pending.length && remaining >= pending[idx]!.length) {
+      remaining -= pending[idx]!.length
+      idx += 1
+    }
+    if (idx >= pending.length) {
+      break
+    }
+    if (remaining > 0) {
+      pending = [pending[idx]!.subarray(remaining), ...pending.slice(idx + 1)]
+    } else {
+      pending = pending.slice(idx)
+    }
+  }
+}
+
+function openLayerSingleRequest(
+  rawUrl: string,
+  headers: Record<string, string>,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<IncomingMessage> {
+  return new Promise<IncomingMessage>((resolveReq, rejectReq) => {
+    if (signal?.aborted) {
+      rejectReq(new Error('GHCR blob download aborted'))
+      return
+    }
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      rejectReq(new Error(`Unsupported GHCR blob protocol: ${parsed.protocol}`))
+      return
+    }
+    const transport = parsed.protocol === 'https:' ? https : http
+    const agent =
+      parsed.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent
+    let settled = false
+    const finish = (fn: () => void) => {
+      if (settled) {
+        return
+      }
+      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      fn()
+    }
+    const req = transport.request(
+      parsed,
+      { method: 'GET', headers, agent, timeout: timeoutMs },
+      res => {
+        finish(() => resolveReq(res))
+      },
+    )
+    const onAbort = () => {
+      req.destroy(new Error('GHCR blob download aborted'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    req.on('timeout', () => {
+      req.destroy(
+        new Error(`GHCR blob request timed out after ${timeoutMs} ms`),
+      )
+    })
+    req.on('error', err => {
+      finish(() => rejectReq(err))
+    })
+    req.end()
+  })
+}
+
+async function openLayerHttpStream(
+  rawUrl: string,
+  bearer: string,
+  extraHeaders: Record<string, string>,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+  allowAuth: boolean,
+  signal?: AbortSignal,
+): Promise<LayerOpenedStream> {
+  let currentUrl = rawUrl
+  let sendAuth = allowAuth && bearer.length > 0
+  for (let hop = 0; hop <= LAYER_MAX_REDIRECTS; hop += 1) {
+    const reqHeaders: Record<string, string> = {
+      ...extraHeaders,
+      ...(sendAuth ? { Authorization: `Bearer ${bearer}` } : {}),
+    }
+    const response = await openLayerSingleRequest(
+      currentUrl,
+      reqHeaders,
+      agents,
+      timeoutMs,
+      signal,
+    )
+    const status = response.statusCode ?? 0
+    const location = response.headers.location
+    if (LAYER_REDIRECT_STATUSES.has(status) && location) {
+      const prevOrigin = new URL(currentUrl).origin
+      const nextUrl = new URL(location, currentUrl).href
+      await drainLayerResponse(response)
+      if (new URL(nextUrl).origin !== prevOrigin) {
+        sendAuth = false
+      }
+      currentUrl = nextUrl
+      continue
+    }
+    return { finalUrl: currentUrl, sendAuth, response }
+  }
+  throw new Error(`Too many redirects while fetching GHCR blob ${rawUrl}`)
+}
 
 function writeAllFdSync(fd: number, buf: Buffer): void {
   let written = 0
@@ -414,6 +594,7 @@ function verifyStreamedTarOutcome(
   totalReceived: number,
   trailingNonZero: boolean,
   fileHash: ReturnType<typeof createHash>,
+  layerHash: ReturnType<typeof createHash>,
 ): void {
   if (fileSize < 0 || payloadWritten !== fileSize) {
     throw new Error(`Truncated GHCR tar layer (${layer.digest})`)
@@ -429,6 +610,12 @@ function verifyStreamedTarOutcome(
   if (fileHash.digest('hex') !== artifact.expected) {
     throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
   }
+  if (
+    layer.digest.startsWith('sha256:') &&
+    `sha256:${layerHash.digest('hex')}` !== layer.digest
+  ) {
+    throw new PinIntegrityError(`GHCR blob digest mismatch for ${layer.digest}`)
+  }
 }
 
 interface StreamedTarState {
@@ -441,10 +628,12 @@ interface StreamedTarState {
   totalReceived: number
   trailingNonZero: boolean
   fileHash: ReturnType<typeof createHash>
+  layerHash: ReturnType<typeof createHash>
   writer: TarPayloadWriter | undefined
 }
 
 function processStreamedTarChunk(state: StreamedTarState, chunk: Buffer): void {
+  state.layerHash.update(chunk)
   state.totalReceived += chunk.length
   let off = 0
   if (state.fileSize < 0) {
@@ -488,24 +677,13 @@ function processStreamedTarChunk(state: StreamedTarState, chunk: Buffer): void {
   }
 }
 
-async function streamUncompressedSingleFileLayer(
-  repo: string,
+async function finishSingleStreamTar(
+  response: IncomingMessage,
   layer: OciDescriptor,
-  bearer: string,
   artifact: GuestArtifact,
-  output: string,
+  partPath: string,
+  finalPath: string,
 ): Promise<void> {
-  const res = await fetch(`https://ghcr.io/v2/${repo}/blobs/${layer.digest}`, {
-    headers: { Authorization: `Bearer ${bearer}` },
-    signal: AbortSignal.timeout(120_000),
-  })
-  if (!res.ok || !res.body) {
-    throw new Error(
-      `GHCR blob fetch failed (${layer.digest}): HTTP ${res.status}`,
-    )
-  }
-  const partPath = join(output, `.${artifact.name}.part`)
-  const finalPath = join(output, artifact.name)
   const state: StreamedTarState = {
     expectedTarPath: normalizeTarPath(artifact.imagePath),
     partPath,
@@ -516,15 +694,13 @@ async function streamUncompressedSingleFileLayer(
     totalReceived: 0,
     trailingNonZero: false,
     fileHash: createHash('sha256'),
+    layerHash: createHash('sha256'),
     writer: undefined,
   }
   let committed = false
-
   try {
-    for await (const rawChunk of res.body) {
-      const chunk = Buffer.isBuffer(rawChunk)
-        ? rawChunk
-        : Buffer.from(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength)
+    for await (const rawChunk of response) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
       processStreamedTarChunk(state, chunk)
     }
     if (state.writer) {
@@ -538,6 +714,7 @@ async function streamUncompressedSingleFileLayer(
       state.totalReceived,
       state.trailingNonZero,
       state.fileHash,
+      state.layerHash,
     )
     closeSync(state.writer!.fd)
     state.writer = undefined
@@ -550,6 +727,487 @@ async function streamUncompressedSingleFileLayer(
     if (!committed) {
       await rm(partPath, { force: true })
     }
+  }
+}
+
+interface LayerRangeSlice {
+  readonly httpStart: number
+  readonly httpEnd: number
+  readonly payloadStart: number
+  readonly payloadEnd: number
+}
+
+function isNonRetryableLayerRangeError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.message.includes('Mismatched GHCR Content-Range') ||
+      /got HTTP 4(?:0[0-79]|1\d|2[0-8])/.test(error.message))
+  )
+}
+
+async function consumeLayerRangeResponse(
+  response: IncomingMessage,
+  fh: FileHandle,
+  slice: LayerRangeSlice,
+  signal: AbortSignal,
+): Promise<Buffer[]> {
+  const expectedHttpBytes = slice.httpEnd - slice.httpStart + 1
+  const payloadEndExclusive = slice.payloadEnd + 1
+  const tailChunks: Buffer[] = []
+  const onAbort = () => {
+    response.destroy(new Error('GHCR blob download aborted'))
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  let buffered: Buffer[] = []
+  let bufferedBytes = 0
+  let streamPos = slice.httpStart
+  let writeFilePos = slice.payloadStart - 512
+  let received = 0
+  const flush = async (): Promise<void> => {
+    if (buffered.length === 0) {
+      return
+    }
+    const batch = buffered
+    const batchLen = bufferedBytes
+    buffered = []
+    bufferedBytes = 0
+    await writeLayerBuffersAt(fh, batch, writeFilePos)
+    writeFilePos += batchLen
+  }
+  try {
+    for await (const rawChunk of response) {
+      const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+      if (chunk.length === 0) {
+        continue
+      }
+      received += chunk.length
+      if (received > expectedHttpBytes) {
+        response.destroy()
+        throw new Error(
+          `GHCR range exceeded expected bytes (${received} > ${expectedHttpBytes})`,
+        )
+      }
+      if (streamPos < payloadEndExclusive) {
+        const payloadTake = Math.min(
+          chunk.length,
+          payloadEndExclusive - streamPos,
+        )
+        const payloadPart =
+          payloadTake === chunk.length ? chunk : chunk.subarray(0, payloadTake)
+        buffered.push(payloadPart)
+        bufferedBytes += payloadPart.length
+        if (
+          bufferedBytes >= STREAM_STAGE_BYTES ||
+          buffered.length >= LAYER_MAX_WRITEV_IOVS
+        ) {
+          await flush()
+        }
+        if (payloadTake < chunk.length) {
+          tailChunks.push(chunk.subarray(payloadTake))
+        }
+      } else {
+        tailChunks.push(chunk)
+      }
+      streamPos += chunk.length
+    }
+    await flush()
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+  if (received !== expectedHttpBytes) {
+    throw new Error(
+      `Truncated GHCR layer range ${slice.httpStart}-${slice.httpEnd}: got ${received}/${expectedHttpBytes}`,
+    )
+  }
+  return tailChunks
+}
+
+async function fetchLayerRangeAttempt(
+  directUrl: string,
+  bearer: string,
+  sendAuth: boolean,
+  fh: FileHandle,
+  slice: LayerRangeSlice,
+  totalBlobBytes: number,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<Buffer[]> {
+  const { response } = await openLayerHttpStream(
+    directUrl,
+    bearer,
+    { Range: `bytes=${slice.httpStart}-${slice.httpEnd}` },
+    agents,
+    timeoutMs,
+    sendAuth,
+    signal,
+  )
+  const status = response.statusCode ?? 0
+  if (status !== 206) {
+    await drainLayerResponse(response)
+    throw new Error(
+      `Expected HTTP 206 for GHCR layer range ${slice.httpStart}-${slice.httpEnd}, got HTTP ${status}`,
+    )
+  }
+  const range = parseLayerContentRange(response.headers['content-range'])
+  if (
+    range !== undefined &&
+    (range.start !== slice.httpStart ||
+      range.end !== slice.httpEnd ||
+      range.total !== totalBlobBytes)
+  ) {
+    await drainLayerResponse(response)
+    throw new Error(
+      `Mismatched GHCR Content-Range for ${slice.httpStart}-${slice.httpEnd}/${totalBlobBytes}: ${response.headers['content-range']}`,
+    )
+  }
+  return consumeLayerRangeResponse(response, fh, slice, signal)
+}
+
+async function downloadLayerRangeSlice(
+  directUrl: string,
+  bearer: string,
+  sendAuth: boolean,
+  fh: FileHandle,
+  slice: LayerRangeSlice,
+  totalBlobBytes: number,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<Buffer[]> {
+  let lastError: unknown
+  for (let attempt = 0; attempt <= LAYER_RANGE_RETRIES; attempt += 1) {
+    try {
+      return await fetchLayerRangeAttempt(
+        directUrl,
+        bearer,
+        sendAuth,
+        fh,
+        slice,
+        totalBlobBytes,
+        agents,
+        timeoutMs,
+        signal,
+      )
+    } catch (error: unknown) {
+      if (signal.aborted || isNonRetryableLayerRangeError(error)) {
+        throw error
+      }
+      lastError = error
+      if (attempt < LAYER_RANGE_RETRIES) {
+        await new Promise(resolveWait =>
+          setTimeout(resolveWait, 250 * (attempt + 1)),
+        )
+      }
+    }
+  }
+  throw lastError
+}
+
+async function hashFileSlice(
+  fh: FileHandle,
+  startOffset: number,
+  length: number,
+  fileHash: ReturnType<typeof createHash>,
+  layerHash: ReturnType<typeof createHash>,
+  readBuf: Buffer,
+): Promise<void> {
+  let pos = startOffset
+  let rem = length
+  while (rem > 0) {
+    const toRead = Math.min(rem, readBuf.length)
+    const { bytesRead } = await fh.read(readBuf, 0, toRead, pos)
+    if (bytesRead <= 0) {
+      throw new Error('Unexpected EOF while hashing streamed GHCR layer')
+    }
+    const slice = readBuf.subarray(0, bytesRead)
+    fileHash.update(slice)
+    layerHash.update(slice)
+    pos += bytesRead
+    rem -= bytesRead
+  }
+}
+
+async function downloadParallelSingleFileLayer(
+  directUrl: string,
+  bearer: string,
+  sendAuth: boolean,
+  layer: OciDescriptor,
+  artifact: GuestArtifact,
+  headerBuf: Buffer,
+  fileSize: number,
+  expectedTarBytes: number,
+  partPath: string,
+  finalPath: string,
+  concurrency: number,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+): Promise<void> {
+  const numRanges = Math.min(concurrency, fileSize)
+  const sliceSize = Math.ceil(fileSize / numRanges)
+  const slices: LayerRangeSlice[] = []
+  for (let i = 0; i < numRanges; i += 1) {
+    const payloadStart = 512 + i * sliceSize
+    const payloadEnd = Math.min(
+      512 + fileSize - 1,
+      payloadStart + sliceSize - 1,
+    )
+    const isLast = i === numRanges - 1
+    slices.push({
+      httpStart: payloadStart,
+      httpEnd: isLast ? expectedTarBytes - 1 : payloadEnd,
+      payloadStart,
+      payloadEnd,
+    })
+  }
+
+  let fh: FileHandle | undefined = await open(partPath, 'w+', 0o644)
+  let committed = false
+  const fileHash = createHash('sha256')
+  const layerHash = createHash('sha256')
+  layerHash.update(headerBuf)
+  const completed = Array.from({ length: slices.length }, () => false)
+  const readBuf = Buffer.allocUnsafe(LAYER_HASH_READ_BYTES)
+  let nextHashIdx = 0
+  let hashChain: Promise<void> = Promise.resolve()
+  const controller = new AbortController()
+
+  const scheduleFrontierHash = () => {
+    hashChain = hashChain.then(async () => {
+      while (
+        nextHashIdx < slices.length &&
+        completed[nextHashIdx] &&
+        !controller.signal.aborted
+      ) {
+        const s = slices[nextHashIdx]!
+        const len = s.payloadEnd - s.payloadStart + 1
+        await hashFileSlice(
+          fh!,
+          s.payloadStart - 512,
+          len,
+          fileHash,
+          layerHash,
+          readBuf,
+        )
+        nextHashIdx += 1
+      }
+    })
+  }
+
+  try {
+    await fh.truncate(fileSize)
+    const sliceResults = await Promise.all(
+      slices.map((slice, idx) =>
+        downloadLayerRangeSlice(
+          directUrl,
+          bearer,
+          sendAuth,
+          fh!,
+          slice,
+          expectedTarBytes,
+          agents,
+          timeoutMs,
+          controller.signal,
+        )
+          .then(tailChunks => {
+            completed[idx] = true
+            scheduleFrontierHash()
+            return tailChunks
+          })
+          .catch((error: unknown) => {
+            controller.abort()
+            throw error
+          }),
+      ),
+    )
+    await hashChain
+    const tailBuf = Buffer.concat(sliceResults[sliceResults.length - 1] ?? [])
+    const expectedTailBytes = expectedTarBytes - (512 + fileSize)
+    if (tailBuf.length !== expectedTailBytes || !isAllZeroBytes(tailBuf)) {
+      throw new Error(`Invalid GHCR tar layer framing (${layer.digest})`)
+    }
+    layerHash.update(tailBuf)
+    if (fileHash.digest('hex') !== artifact.expected) {
+      throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
+    }
+    if (
+      layer.digest.startsWith('sha256:') &&
+      `sha256:${layerHash.digest('hex')}` !== layer.digest
+    ) {
+      throw new PinIntegrityError(
+        `GHCR blob digest mismatch for ${layer.digest}`,
+      )
+    }
+    await fh.close()
+    fh = undefined
+    await rename(partPath, finalPath)
+    committed = true
+  } finally {
+    await hashChain.catch(() => undefined)
+    if (fh !== undefined) {
+      await fh.close()
+    }
+    if (!committed) {
+      await rm(partPath, { force: true })
+    }
+  }
+}
+
+async function readExactProbeBuffer(
+  response: IncomingMessage,
+  maxBytes: number,
+): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const rawChunk of response) {
+    const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
+    total += chunk.length
+    if (total > maxBytes) {
+      response.destroy()
+      throw new Error(`GHCR header probe exceeded ${maxBytes} bytes`)
+    }
+    chunks.push(chunk)
+  }
+  return Buffer.concat(chunks, total)
+}
+
+async function handleSingleFileLayer206Probe(
+  probe: LayerOpenedStream,
+  bearer: string,
+  layer: OciDescriptor,
+  artifact: GuestArtifact,
+  partPath: string,
+  finalPath: string,
+  concurrency: number,
+  minParallelBytes: number,
+  agents: LayerHttpAgents,
+  timeoutMs: number,
+): Promise<void> {
+  const range = parseLayerContentRange(probe.response.headers['content-range'])
+  const headerBuf = await readExactProbeBuffer(probe.response, 512)
+  if (
+    range !== undefined &&
+    range.start === 0 &&
+    range.end === 511 &&
+    headerBuf.length === 512
+  ) {
+    const fileSize = verifySingleFileUstarHeader(
+      headerBuf,
+      normalizeTarPath(artifact.imagePath),
+    )
+    const expectedTarBytes = 512 + Math.ceil(fileSize / 512) * 512 + 1024
+    if (
+      range.total !== expectedTarBytes ||
+      (layer.size !== undefined && range.total !== layer.size)
+    ) {
+      throw new Error(`Invalid GHCR tar layer framing (${layer.digest})`)
+    }
+    if (fileSize >= minParallelBytes && concurrency > 1) {
+      await downloadParallelSingleFileLayer(
+        probe.finalUrl,
+        bearer,
+        probe.sendAuth,
+        layer,
+        artifact,
+        headerBuf,
+        fileSize,
+        expectedTarBytes,
+        partPath,
+        finalPath,
+        concurrency,
+        agents,
+        timeoutMs,
+      )
+      return
+    }
+  }
+  const fallback = await openLayerHttpStream(
+    probe.finalUrl,
+    bearer,
+    {},
+    agents,
+    timeoutMs,
+    probe.sendAuth,
+  )
+  const fallbackStatus = fallback.response.statusCode ?? 0
+  if (fallbackStatus < 200 || fallbackStatus >= 300) {
+    await drainLayerResponse(fallback.response)
+    throw new Error(
+      `GHCR blob fetch failed (${layer.digest}): HTTP ${fallbackStatus}`,
+    )
+  }
+  await finishSingleStreamTar(
+    fallback.response,
+    layer,
+    artifact,
+    partPath,
+    finalPath,
+  )
+}
+
+export async function streamUncompressedSingleFileLayer(
+  repo: string,
+  layer: OciDescriptor,
+  bearer: string,
+  artifact: GuestArtifact,
+  output: string,
+  options: StreamSingleFileLayerOptions = {},
+): Promise<void> {
+  const blobUrl =
+    options.blobUrl ?? `https://ghcr.io/v2/${repo}/blobs/${layer.digest}`
+  const concurrency = Math.max(
+    1,
+    options.concurrency ?? LAYER_RANGE_CONCURRENCY,
+  )
+  const minParallelBytes = options.minParallelBytes ?? LAYER_RANGE_MIN_BYTES
+  const timeoutMs = options.timeoutMs ?? 120_000
+  const partPath = join(output, `.${artifact.name}.part`)
+  const finalPath = join(output, artifact.name)
+  const agents: LayerHttpAgents = {
+    httpAgent: new http.Agent({ keepAlive: true, maxSockets: concurrency }),
+    httpsAgent: new https.Agent({ keepAlive: true, maxSockets: concurrency }),
+  }
+
+  try {
+    const probe = await openLayerHttpStream(
+      blobUrl,
+      bearer,
+      { Range: 'bytes=0-511' },
+      agents,
+      timeoutMs,
+      true,
+    )
+    const status = probe.response.statusCode ?? 0
+    if (status === 200) {
+      await finishSingleStreamTar(
+        probe.response,
+        layer,
+        artifact,
+        partPath,
+        finalPath,
+      )
+      return
+    }
+    if (status === 206) {
+      await handleSingleFileLayer206Probe(
+        probe,
+        bearer,
+        layer,
+        artifact,
+        partPath,
+        finalPath,
+        concurrency,
+        minParallelBytes,
+        agents,
+        timeoutMs,
+      )
+      return
+    }
+    await drainLayerResponse(probe.response)
+    throw new Error(`GHCR blob fetch failed (${layer.digest}): HTTP ${status}`)
+  } finally {
+    agents.httpAgent.destroy()
+    agents.httpsAgent.destroy()
   }
 }
 
@@ -976,23 +1634,44 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
     )
   }
 }
-const descriptor = join(dir, modelDigest + '.json')
-if (mode === 'fetch' || mode === 'prepare') {
-  const verifiedPin = verifyWeightPinCoupling(
-    await readFile(join(source, 'guest.pin'), 'utf8'),
-  )
-  const skipMtpDownload =
-    Boolean(verifiedPin.mtpSha256 && verifiedPin.mtpPinSha256) &&
-    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
-  await stageGuest(dir, input, outDir => pullGuest(outDir, verifiedPin), {
-    skipMtpDownload,
-  })
-} else {
+interface GuestRunEnv {
+  readonly context: number
+  readonly requestedVcpus: number
+  readonly highRamPath: string | undefined
+  readonly samplerPath: string | undefined
+  readonly reuseTokens: number
+  readonly saveTokens: number
+  readonly checkpointStride: number | undefined
+}
+
+function validateSparseRamFile(
+  filePath: string,
+  expectedSize: number,
+  errorMessage: string,
+): void {
+  const stat = lstatSync(filePath, { bigint: true })
+  if (
+    !stat.isFile() ||
+    stat.size !== BigInt(expectedSize) ||
+    (stat.mode & 0o777n) !== 0o600n ||
+    stat.blocks * 512n >= BigInt(expectedSize) ||
+    filePath.includes(',')
+  ) {
+    throw new Error(errorMessage)
+  }
+  accessSync(filePath, constants.R_OK | constants.W_OK)
+}
+
+function parseContextEnv(): number {
   const configured = process.env.AIAH_CONTEXT
   const context = configured === undefined ? defaultContext : Number(configured)
   if (!Number.isInteger(context) || context < 1 || context > maxContext) {
     throw new Error(`AIAH_CONTEXT must be an integer from 1 to ${maxContext}`)
   }
+  return context
+}
+
+function parseVcpusEnv(): number {
   const requestedVcpus = Number(process.env.AIAH_METAL_VCPUS ?? 4)
   if (
     !Number.isInteger(requestedVcpus) ||
@@ -1001,56 +1680,44 @@ if (mode === 'fetch' || mode === 'prepare') {
   ) {
     throw new Error('AIAH_METAL_VCPUS must be an integer from 1 to 4')
   }
-  const highRamPath = process.env.AIAH_METAL_HIGH_RAM_FILE
-  const reuseTokens = Number(process.env.AIAH_METAL_REUSE_TOKENS ?? 0)
-  const saveTokens = Number(process.env.AIAH_METAL_SAVE_TOKENS ?? 0)
+  return requestedVcpus
+}
+
+function parseCheckpointStrideEnv(): number | undefined {
   const configuredStride = process.env.AIAH_METAL_CHECKPOINT_STRIDE
-  const checkpointStride =
-    configuredStride === undefined || configuredStride === ''
-      ? undefined
-      : Number(configuredStride)
+  if (configuredStride === undefined || configuredStride === '') {
+    return undefined
+  }
+  const checkpointStride = Number(configuredStride)
   if (
-    checkpointStride !== undefined &&
-    (!Number.isInteger(checkpointStride) ||
-      checkpointStride < 64 ||
-      checkpointStride % 64 !== 0)
+    !Number.isInteger(checkpointStride) ||
+    checkpointStride < 64 ||
+    checkpointStride % 64 !== 0
   ) {
     throw new Error(
       'AIAH_METAL_CHECKPOINT_STRIDE must be a multiple of 64 and at least 64',
     )
   }
-  if (
-    !Number.isInteger(reuseTokens) ||
-    !Number.isInteger(saveTokens) ||
-    reuseTokens < 0 ||
-    saveTokens < 0 ||
-    reuseTokens % 64 !== 0 ||
-    saveTokens % 64 !== 0 ||
-    reuseTokens > context ||
-    saveTokens > context ||
-    reuseTokens > saveTokens
-  ) {
-    throw new Error(
-      'Metal cache checkpoints must be ordered multiples of 64 within AIAH_CONTEXT',
-    )
-  }
+  return checkpointStride
+}
+
+function parseGuestRunEnv(): GuestRunEnv {
+  const context = parseContextEnv()
+  const requestedVcpus = parseVcpusEnv()
+  const checkpointStride = parseCheckpointStrideEnv()
+  const reuseTokens = Number(process.env.AIAH_METAL_REUSE_TOKENS ?? 0)
+  const saveTokens = Number(process.env.AIAH_METAL_SAVE_TOKENS ?? 0)
+  validateCheckpointRange(reuseTokens, saveTokens, context)
+  const highRamPath = process.env.AIAH_METAL_HIGH_RAM_FILE
   if ((reuseTokens || saveTokens) && highRamPath === undefined) {
     throw new Error('Metal cache checkpoints require AIAH_METAL_HIGH_RAM_FILE')
   }
   if (highRamPath !== undefined) {
-    const stat = lstatSync(highRamPath, { bigint: true })
-    if (
-      !stat.isFile() ||
-      stat.size !== BigInt(cacheMapBytes) ||
-      (stat.mode & 0o777n) !== 0o600n ||
-      stat.blocks * 512n >= BigInt(cacheMapBytes) ||
-      highRamPath.includes(',')
-    ) {
-      throw new Error(
-        'AIAH_METAL_HIGH_RAM_FILE must be a private sparse cache-RAM backing file',
-      )
-    }
-    accessSync(highRamPath, constants.R_OK | constants.W_OK)
+    validateSparseRamFile(
+      highRamPath,
+      cacheMapBytes,
+      'AIAH_METAL_HIGH_RAM_FILE must be a private sparse cache-RAM backing file',
+    )
   }
   const configuredSamplerPath = process.env.AIAH_METAL_SAMPLER_FILE
   const samplerPath =
@@ -1058,21 +1725,52 @@ if (mode === 'fetch' || mode === 'prepare') {
       ? undefined
       : resolve(configuredSamplerPath)
   if (samplerPath !== undefined) {
-    const stat = lstatSync(samplerPath, { bigint: true })
-    if (
-      !stat.isFile() ||
-      stat.size !== BigInt(lowRamBytes) ||
-      (stat.mode & 0o777n) !== 0o600n ||
-      stat.blocks * 512n >= BigInt(lowRamBytes) ||
-      samplerPath.includes(',')
-    ) {
-      throw new Error(
-        'AIAH_METAL_SAMPLER_FILE must be a private sparse 64 MiB regular file',
-      )
-    }
-    accessSync(samplerPath, constants.R_OK | constants.W_OK)
+    validateSparseRamFile(
+      samplerPath,
+      lowRamBytes,
+      'AIAH_METAL_SAMPLER_FILE must be a private sparse 64 MiB regular file',
+    )
   }
-  let tokenLine = input!
+  return {
+    context,
+    requestedVcpus,
+    highRamPath,
+    samplerPath,
+    reuseTokens,
+    saveTokens,
+    checkpointStride,
+  }
+}
+
+function validateCheckpointRange(
+  reuseTokens: number,
+  saveTokens: number,
+  context: number,
+): void {
+  const validIntegers =
+    Number.isInteger(reuseTokens) && Number.isInteger(saveTokens)
+  const validBounds =
+    reuseTokens >= 0 &&
+    saveTokens >= 0 &&
+    reuseTokens <= context &&
+    saveTokens <= context &&
+    reuseTokens <= saveTokens
+  const validAlign = reuseTokens % 64 === 0 && saveTokens % 64 === 0
+  if (!validIntegers || !validBounds || !validAlign) {
+    throw new Error(
+      'Metal cache checkpoints must be ordered multiples of 64 within AIAH_CONTEXT',
+    )
+  }
+}
+
+async function resolveGuestTokensText(
+  input: string,
+  count: string,
+  option: string | undefined,
+  extra: readonly string[],
+  context: number,
+): Promise<string> {
+  let tokenLine = input
   if (input === '--tokens-stdin') {
     tokenLine = ''
     for await (const chunk of process.stdin) {
@@ -1084,13 +1782,15 @@ if (mode === 'fetch' || mode === 'prepare') {
   }
   const tokensText = tokenLine.trim()
   const tokens = tokensText.split(',')
+  const validCount = /^\d{1,6}$/.test(count) && Number(count) >= 1
+  const validTokens =
+    tokensText.length > 0 &&
+    tokens.every(t => /^\d{1,6}$/.test(t) && Number(t) < vocab)
   if (
-    extra.length ||
+    extra.length > 0 ||
     (option !== undefined && option !== '--ignore-eos') ||
-    !tokensText ||
-    !tokens.every(t => /^\d{1,6}$/.test(t) && Number(t) < vocab) ||
-    !/^\d{1,6}$/.test(count) ||
-    Number(count) < 1 ||
+    !validTokens ||
+    !validCount ||
     tokens.length + Number(count) - 1 > context ||
     tokens.length > context
   ) {
@@ -1098,6 +1798,13 @@ if (mode === 'fetch' || mode === 'prepare') {
       `Expected comma-separated vocabulary token IDs and up to ${context} total input and decoding positions`,
     )
   }
+  return tokensText
+}
+
+function detectHostKvm(): {
+  readonly kvm: boolean
+  readonly kvmBin: string | undefined
+} {
   let kvm = false
   if (process.platform === 'linux' && process.arch === 'x64') {
     try {
@@ -1120,7 +1827,156 @@ if (mode === 'fetch' || mode === 'prepare') {
       /* Fall back to QEMU when the native KVM binary is unavailable. */
     }
   }
-  const vcpus = kvm ? Math.min(requestedVcpus, availableParallelism(), 4) : 1
+  return { kvm, kvmBin }
+}
+
+function buildNativeKvmArgs(
+  tokensFile: string,
+  cmdline: string,
+  vcpus: number,
+  samplerPath: string | undefined,
+  highRamPath: string | undefined,
+): string[] {
+  const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
+  const kvmRamSize = lowRamLimit + kvmMappedBytes
+  return [
+    '--kernel',
+    'aiah-metal.elf',
+    '--tokens',
+    tokensFile,
+    '--token-base',
+    String(tokenBase),
+    '--model-fd',
+    '3',
+    '--model-base',
+    String(modelBase),
+    '--mapped-bytes',
+    String(kvmMappedBytes),
+    '--ram-size',
+    String(kvmRamSize),
+    ...(samplerPath === undefined ? [] : ['--sampler-file', samplerPath]),
+    ...(highRamPath === undefined ? [] : ['--high-ram-file', highRamPath]),
+    '--vcpus',
+    String(vcpus),
+    '--cmdline',
+    cmdline,
+  ]
+}
+
+function buildQemuVmArgs(
+  tokensFile: string,
+  cmdline: string,
+  kvm: boolean,
+  vcpus: number,
+  samplerPath: string | undefined,
+  highRamPath: string | undefined,
+): string[] {
+  const alignSuffix = kvm ? ',align=2097152' : ''
+  return [
+    '-nodefaults',
+    '-machine',
+    'pc,max-ram-below-4g=2G,accel=' + (kvm ? 'kvm' : 'tcg'),
+    '-cpu',
+    kvm ? 'host' : 'max',
+    '-smp',
+    String(vcpus),
+    '-m',
+    `${ramSize / 1024 ** 2}M`,
+    '-object',
+    samplerPath === undefined
+      ? 'memory-backend-ram,id=low,size=' + lowRamBytes
+      : `memory-backend-file,id=low,size=${lowRamBytes},mem-path=${samplerPath},share=on`,
+    '-object',
+    highRamPath === undefined
+      ? 'memory-backend-ram,id=cache,size=' + cacheMapBytes
+      : `memory-backend-file,id=cache,size=${cacheMapBytes},mem-path=${highRamPath},share=on${alignSuffix}`,
+    '-object',
+    `memory-backend-file,id=weights,size=${mappedBytes},mem-path=/dev/fd/3,readonly=on,rom=off,share=off${alignSuffix}`,
+    ...(tailRamBytes > 0
+      ? ['-object', 'memory-backend-ram,id=tail,size=' + tailRamBytes]
+      : []),
+    '-numa',
+    `node,nodeid=0,memdev=low,cpus=0-${vcpus - 1}`,
+    '-numa',
+    'node,nodeid=1,memdev=cache',
+    '-numa',
+    'node,nodeid=2,memdev=weights',
+    ...(tailRamBytes > 0 ? ['-numa', 'node,nodeid=3,memdev=tail'] : []),
+    ...(modelBytes === mappedBytes
+      ? []
+      : [
+          '-device',
+          'loader,file=tail.bin,addr=' +
+            (modelBase + mappedBytes) +
+            ',force-raw=on',
+        ]),
+    '-device',
+    'loader,file=' + tokensFile + ',addr=' + tokenBase + ',force-raw=on',
+    '-kernel',
+    'aiah-metal.elf',
+    '-append',
+    cmdline,
+    '-display',
+    'none',
+    '-serial',
+    'stdio',
+    '-monitor',
+    'none',
+    '-nic',
+    'none',
+    '-no-reboot',
+    '-device',
+    'isa-debug-exit,iobase=0xf4,iosize=4',
+  ]
+}
+
+async function runGuestFetchMtp(dir: string): Promise<void> {
+  const verifiedPin = verifyWeightPinCoupling(
+    await readFile(join(source, 'guest.pin'), 'utf8'),
+  )
+  if (!verifiedPin.mtpSha256 || !verifiedPin.mtpPinSha256) {
+    throw new Error(
+      'guest.pin does not pin pre-packed mtp.bin (requires 6-field pin)',
+    )
+  }
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const session = await openGhcrPullSession(verifiedPin.image)
+  await pullArtifactsFromSession(session, dir, [
+    {
+      imagePath: '/mtp.bin',
+      name: 'mtp.bin',
+      expected: verifiedPin.mtpSha256,
+      verify: 'sha256',
+    },
+    {
+      imagePath: '/mtp.pin.sha256',
+      name: 'mtp.pin.sha256',
+      expected: verifiedPin.mtpPinSha256,
+      verify: 'text',
+    },
+  ])
+}
+
+async function runGuestVm(
+  dir: string,
+  input: string,
+  count: string,
+  option: string | undefined,
+  extra: readonly string[],
+): Promise<void> {
+  const env = parseGuestRunEnv()
+  const tokensText = await resolveGuestTokensText(
+    input,
+    count,
+    option,
+    extra,
+    env.context,
+  )
+  const { kvm, kvmBin } = detectHostKvm()
+  const vcpus = kvm
+    ? Math.min(env.requestedVcpus, availableParallelism(), 4)
+    : 1
+  const descriptor = join(dir, modelDigest + '.json')
   const saved = JSON.parse(await readFile(descriptor, 'utf8'))
   const file = await open(saved.modelPath, 'r')
   const tokenDir = await mkdtemp(join(tmpdir(), 'aiah-metal-'))
@@ -1129,124 +1985,47 @@ if (mode === 'fetch' || mode === 'prepare') {
       throw new Error('The prepared model changed. Prepare the guest again.')
     }
     const tokensFile = join(tokenDir, 'tokens.bin')
-    await writeFile(tokensFile, Buffer.from(tokensText + '\0'), {
-      mode: 0o600,
-    })
+    await writeFile(tokensFile, Buffer.from(tokensText + '\0'), { mode: 0o600 })
     const cmdline =
       'tokens= count=' +
       count +
       ' ignore_eos=' +
       Number(option === '--ignore-eos') +
       ' context=' +
-      context +
+      env.context +
       ' sampler=' +
-      Number(samplerPath !== undefined) +
+      Number(env.samplerPath !== undefined) +
       ' vcpus=' +
       vcpus +
       ' reuse=' +
-      reuseTokens +
+      env.reuseTokens +
       ' save=' +
-      saveTokens +
-      (checkpointStride !== undefined ? ' stride=' + checkpointStride : '')
+      env.saveTokens +
+      (env.checkpointStride !== undefined
+        ? ' stride=' + env.checkpointStride
+        : '')
     const useNativeKvm =
       kvm && kvmBin !== undefined && process.env.AIAH_METAL_VMM !== 'qemu'
-    const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
-    const kvmRamSize = lowRamLimit + kvmMappedBytes
-    const vm = spawn(
-      useNativeKvm ? kvmBin : 'qemu-system-x86_64',
-      useNativeKvm
-        ? [
-            '--kernel',
-            'aiah-metal.elf',
-            '--tokens',
-            tokensFile,
-            '--token-base',
-            String(tokenBase),
-            '--model-fd',
-            '3',
-            '--model-base',
-            String(modelBase),
-            '--mapped-bytes',
-            String(kvmMappedBytes),
-            '--ram-size',
-            String(kvmRamSize),
-            ...(samplerPath === undefined
-              ? []
-              : ['--sampler-file', samplerPath]),
-            ...(highRamPath === undefined
-              ? []
-              : ['--high-ram-file', highRamPath]),
-            '--vcpus',
-            String(vcpus),
-            '--cmdline',
-            cmdline,
-          ]
-        : [
-            '-nodefaults',
-            '-machine',
-            'pc,max-ram-below-4g=2G,accel=' + (kvm ? 'kvm' : 'tcg'),
-            '-cpu',
-            kvm ? 'host' : 'max',
-            '-smp',
-            String(vcpus),
-            '-m',
-            `${ramSize / 1024 ** 2}M`,
-            '-object',
-            samplerPath === undefined
-              ? 'memory-backend-ram,id=low,size=' + lowRamBytes
-              : `memory-backend-file,id=low,size=${lowRamBytes},mem-path=${samplerPath},share=on`,
-            '-object',
-            highRamPath === undefined
-              ? 'memory-backend-ram,id=cache,size=' + cacheMapBytes
-              : `memory-backend-file,id=cache,size=${cacheMapBytes},mem-path=${highRamPath},share=on` +
-                (kvm ? ',align=2097152' : ''),
-            '-object',
-            'memory-backend-file,id=weights,size=' +
-              mappedBytes +
-              ',mem-path=/dev/fd/3,readonly=on,rom=off,share=off' +
-              (kvm ? ',align=2097152' : ''),
-            ...(tailRamBytes > 0
-              ? ['-object', 'memory-backend-ram,id=tail,size=' + tailRamBytes]
-              : []),
-            '-numa',
-            `node,nodeid=0,memdev=low,cpus=0-${vcpus - 1}`,
-            '-numa',
-            'node,nodeid=1,memdev=cache',
-            '-numa',
-            'node,nodeid=2,memdev=weights',
-            ...(tailRamBytes > 0 ? ['-numa', 'node,nodeid=3,memdev=tail'] : []),
-            ...(modelBytes === mappedBytes
-              ? []
-              : [
-                  '-device',
-                  'loader,file=tail.bin,addr=' +
-                    (modelBase + mappedBytes) +
-                    ',force-raw=on',
-                ]),
-            '-device',
-            'loader,file=' +
-              tokensFile +
-              ',addr=' +
-              tokenBase +
-              ',force-raw=on',
-            '-kernel',
-            'aiah-metal.elf',
-            '-append',
-            cmdline,
-            '-display',
-            'none',
-            '-serial',
-            'stdio',
-            '-monitor',
-            'none',
-            '-nic',
-            'none',
-            '-no-reboot',
-            '-device',
-            'isa-debug-exit,iobase=0xf4,iosize=4',
-          ],
-      { cwd: dir, stdio: ['ignore', 'inherit', 'inherit', file.fd] },
-    )
+    const vmArgs = useNativeKvm
+      ? buildNativeKvmArgs(
+          tokensFile,
+          cmdline,
+          vcpus,
+          env.samplerPath,
+          env.highRamPath,
+        )
+      : buildQemuVmArgs(
+          tokensFile,
+          cmdline,
+          kvm,
+          vcpus,
+          env.samplerPath,
+          env.highRamPath,
+        )
+    const vm = spawn(useNativeKvm ? kvmBin : 'qemu-system-x86_64', vmArgs, {
+      cwd: dir,
+      stdio: ['ignore', 'inherit', 'inherit', file.fd],
+    })
     const forwardSignal = (signal: NodeJS.Signals) => vm.kill(signal)
     process.once('SIGINT', forwardSignal)
     process.once('SIGTERM', forwardSignal)
@@ -1270,4 +2049,43 @@ if (mode === 'fetch' || mode === 'prepare') {
     await file.close()
     await rm(tokenDir, { recursive: true, force: true })
   }
+}
+
+async function main(): Promise<void> {
+  const [mode, directory, input, count = '1', option, ...extra] =
+    process.argv.slice(2)
+  if (
+    !directory ||
+    !['fetch', 'fetch-mtp', 'prepare', 'run'].includes(mode ?? '') ||
+    (mode === 'fetch' || mode === 'fetch-mtp' ? input !== undefined : !input)
+  ) {
+    throw new Error(
+      'guest.mts fetch NEW_DIRECTORY | fetch-mtp OUTPUT_DIR | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
+    )
+  }
+  const dir = resolve(directory)
+  if (mode === 'fetch-mtp') {
+    await runGuestFetchMtp(dir)
+    return
+  }
+  if (mode === 'fetch' || mode === 'prepare') {
+    const verifiedPin = verifyWeightPinCoupling(
+      await readFile(join(source, 'guest.pin'), 'utf8'),
+    )
+    const skipMtpDownload =
+      Boolean(verifiedPin.mtpSha256 && verifiedPin.mtpPinSha256) &&
+      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+    await stageGuest(dir, input, outDir => pullGuest(outDir, verifiedPin), {
+      skipMtpDownload,
+    })
+    return
+  }
+  await runGuestVm(dir, input!, count, option, extra)
+}
+
+if (
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+) {
+  await main()
 }

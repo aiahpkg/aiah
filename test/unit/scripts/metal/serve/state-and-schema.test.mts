@@ -1056,4 +1056,99 @@ describe('Tools, messages, completion validation, and draft hints', () => {
     expect(nestedFrags).toContain('{"path":"')
     expect(nestedFrags).toContain('","detail":"')
   })
+
+  it('preserves templateTools for tool_choice="none" multi-turn tool history while omitting grammar and tool-call hints', () => {
+    const tools = normalizeTools([
+      {
+        type: 'function',
+        function: {
+          name: 'lookup_receipt',
+          description: 'Fetch a receipt by order ID',
+          parameters: {
+            type: 'object',
+            properties: { order_id: { type: 'string' } },
+            required: ['order_id'],
+          },
+        },
+      },
+    ])
+
+    const multiTurnMessages = [
+      { role: 'user', content: 'Look up receipt ORD-42.' },
+      {
+        role: 'assistant',
+        content: null,
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: {
+              name: 'lookup_receipt',
+              arguments: '{"order_id":"ORD-42"}',
+            },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call_1',
+        content: '{"order_id":"ORD-42","total":"$19.50"}',
+      },
+    ]
+
+    // Call 4 pattern: multi-turn tool history + tool_choice="none" + no response_format preserves tools
+    // so the Jinja template keeps the # Tools system preamble for prefix-cache sharing.
+    const preserved = buildTemplatePayload(
+      multiTurnMessages,
+      null,
+      tools,
+      'none',
+    )
+    expect(preserved.tools).toEqual(tools)
+    expect(preserved.tool_choice).toBe('none')
+    expect(preserved.response_format).toBeUndefined()
+
+    // Tool-call draft hints stay suppressed when tool_choice is "none".
+    const hints = buildDraftHintFragments(
+      null,
+      tools,
+      'none',
+      multiTurnMessages,
+    )
+    expect(hints.some(fragment => fragment.includes('<tool_call>'))).toBe(false)
+    expect(
+      hints.some(fragment => fragment.includes('<function=lookup_receipt>')),
+    ).toBe(false)
+
+    // Assistant tool_calls history alone (without a role="tool" reply yet) also preserves tools.
+    const assistantOnly = buildTemplatePayload(
+      multiTurnMessages.slice(0, 2),
+      null,
+      tools,
+      'none',
+    )
+    expect(assistantOnly.tools).toEqual(tools)
+    expect(assistantOnly.tool_choice).toBe('none')
+
+    // Single-turn tool_choice="none" without tool history still strips tools.
+    const noHistory = buildTemplatePayload(
+      [{ role: 'user', content: 'Just answer plainly.' }],
+      null,
+      tools,
+      'none',
+    )
+    expect(noHistory.tools).toEqual([])
+    expect(noHistory.tool_choice).toBe('none')
+
+    // Structured response_format with tool_choice="none" still strips tools even with tool history.
+    const withFormat = buildTemplatePayload(
+      multiTurnMessages,
+      { type: 'json_object' },
+      tools,
+      'none',
+    )
+    expect(withFormat.tools).toEqual([])
+    expect(withFormat.tool_choice).toBe('none')
+    expect(withFormat.response_format).toEqual({ type: 'json_object' })
+  })
 })

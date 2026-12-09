@@ -49,6 +49,57 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain(
       'nice -n 19 bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --compile-only "$metal_kvm"',
     )
+    expect(script).toContain('--parallel-download')
+    expect(script).toContain('if sudo -n true 2>/dev/null; then')
+    expect(script).toContain('draft_reserve_mib=128')
+  })
+
+  it('gates private tmpfs on MemAvailable in weights-dir.sh and wires publish-metal speedups in gemma-boot.yml', async () => {
+    const [weightsDir, gemmaBoot] = await Promise.all([
+      readFile(
+        new URL('../../../../scripts/boot/weights-dir.sh', import.meta.url),
+        'utf8',
+      ),
+      readFile(
+        new URL(
+          '../../../../.github/workflows/gemma-boot.yml',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ])
+
+    expect(weightsDir).toContain(
+      'if [[ $mode == metal ]] && sudo -n true 2>/dev/null; then',
+    )
+    expect(weightsDir).toContain('has_private_tmpfs=true')
+
+    expect(gemmaBoot).toContain('prefix_dir="/dev/shm/aiah-metal-prefix-cache"')
+    expect(gemmaBoot).toContain('PREFIX_RUNNER_TEMP=$prefix_runner_temp')
+    expect(gemmaBoot).toContain(
+      '--path "$PREFIX_CACHE_DIR" --parallel-download',
+    )
+    expect(gemmaBoot).toContain('guest.mts fetch-mtp "$prepacked_mtp_dir"')
+    expect(gemmaBoot).toContain(
+      'AIAH_METAL_PREPACKED_MTP_BIN=$prepacked_mtp_dir/mtp.bin',
+    )
+    // fuzz-kvm-elf runs in Compare bare-metal tokens, off Prepare virtualization's critical path.
+    const prepareIdx = gemmaBoot.indexOf(
+      'Prepare virtualization, caches, release guest, and optional reference server',
+    )
+    const compareIdx = gemmaBoot.indexOf(
+      'Compare bare-metal tokens with the pinned server',
+    )
+    const verifyIdx = gemmaBoot.indexOf(
+      'Verify the standalone review and tool endpoints',
+    )
+    expect(prepareIdx).toBeGreaterThan(-1)
+    expect(compareIdx).toBeGreaterThan(prepareIdx)
+    expect(verifyIdx).toBeGreaterThan(compareIdx)
+    expect(gemmaBoot.slice(prepareIdx, compareIdx)).not.toContain(
+      'fuzz-kvm-elf',
+    )
+    expect(gemmaBoot.slice(compareIdx, verifyIdx)).toContain('fuzz-kvm-elf')
   })
 
   it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {

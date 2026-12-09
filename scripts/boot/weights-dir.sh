@@ -23,15 +23,16 @@ if [[ $mode == metal && ${AIAH_METAL_DISABLE_DRAFT:-false} != true ]]; then
   fi
 fi
 total_size=$((size + draft_size))
-base=$1
+orig_base=$1
+base=$orig_base
 reserve_mib=$2
 existing_dir=${4:-}
+has_private_tmpfs=false
+shm_avail_kb=0
 if [[ -n $existing_dir ]]; then
   dir=$existing_dir
 else
   if [[ -d /dev/shm && -w /dev/shm ]]; then
-    shm_avail_kb=0
-    { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || shm_avail_kb=0
     mem_avail_kb=0
     if [[ -r /proc/meminfo ]]; then
       while read -r _k _v _; do
@@ -41,9 +42,19 @@ else
         fi
       done < /proc/meminfo
     fi
-    if (( shm_avail_kb * 1024 >= total_size &&
-          mem_avail_kb * 1024 >= total_size + reserve_mib * 1048576 )); then
-      base=/dev/shm
+    if [[ $mode == metal ]] && sudo -n true 2>/dev/null; then
+      # A private tmpfs mount draws directly from MemAvailable and consumes
+      # 0 bytes of /dev/shm's default 50% quota (critical for >8 GiB MoE models).
+      has_private_tmpfs=true
+      if (( mem_avail_kb * 1024 >= total_size + reserve_mib * 1048576 )); then
+        base=/dev/shm
+      fi
+    else
+      { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || shm_avail_kb=0
+      if (( shm_avail_kb * 1024 >= total_size &&
+            mem_avail_kb * 1024 >= total_size + reserve_mib * 1048576 )); then
+        base=/dev/shm
+      fi
     fi
   fi
   dir=$(mktemp -d "$base/aiah-weights.XXXXXXXX")
@@ -54,7 +65,18 @@ if [[ $mode == metal && $dir == /dev/shm/* ]]; then
   gid=${GROUPS[0]:-$(id -g)}
   options="huge=always,size=$((total_size + 64 * 1048576)),mode=0700,uid=$UID,gid=$gid,nodev,nosuid,noexec"
   if ! sudo -n mount -t tmpfs -o "$options" tmpfs "$dir"; then
-    echo 'Using ordinary shared memory for model weights.' >&2
+    if [[ $has_private_tmpfs == true ]]; then
+      { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || shm_avail_kb=0
+      if (( shm_avail_kb * 1024 < total_size )); then
+        rmdir "$dir" 2>/dev/null || true
+        dir=$(mktemp -d "$orig_base/aiah-weights.XXXXXXXX")
+        echo 'Private tmpfs mount failed and /dev/shm is too small; falling back to disk.' >&2
+      else
+        echo 'Using ordinary shared memory for model weights.' >&2
+      fi
+    else
+      echo 'Using ordinary shared memory for model weights.' >&2
+    fi
   fi
 fi
 printf '%s\n' "$dir"

@@ -1455,9 +1455,11 @@ export class PrefixCacheManager {
   evictRamSlotsForWrite(saveRamSlot: number, saveRamSlot2: number): void {
     if (saveRamSlot > 0) {
       this.ramPrefixSlots.delete(saveRamSlot)
+      this.clearPendingRamSlotHydration(saveRamSlot)
     }
     if (saveRamSlot2 > 0) {
       this.ramPrefixSlots.delete(saveRamSlot2)
+      this.clearPendingRamSlotHydration(saveRamSlot2)
     }
   }
 
@@ -1899,6 +1901,16 @@ export class PrefixCacheManager {
     } catch {}
   }
 
+  hasPendingRamSlotHydration(slotId: number): boolean {
+    if (slotId <= 0) {
+      return false
+    }
+    return (
+      this.deferredRamSlotBins.some(item => item.slotId === slotId) ||
+      this.deferredMtpSlotBins.some(item => item.slotId === slotId)
+    )
+  }
+
   async hydrateWarmGuest(
     bridge: WarmGuestSyncBridge | null = this._warmBridge,
   ): Promise<void> {
@@ -1906,8 +1918,43 @@ export class PrefixCacheManager {
       return
     }
     await this.hydrateSlot0IntoWarmGuest(bridge)
-    await this.hydrateRamSlotsIntoWarmGuest(bridge)
-    await this.hydrateMtpIntoWarmGuest(bridge)
+    await this.hydrateSlot0MtpIntoWarmGuest(bridge)
+  }
+
+  async ensureRamSlotHydrated(
+    slotId: number,
+    bridge: WarmGuestSyncBridge | null = this._warmBridge,
+  ): Promise<boolean> {
+    if (slotId <= 0 || bridge === null || this.prefixCacheDir === null) {
+      return false
+    }
+    const slotItem = this.deferredRamSlotBins.find(
+      item => item.slotId === slotId,
+    )
+    const mtpItem = this.deferredMtpSlotBins.find(
+      item => item.slotId === slotId,
+    )
+    if (slotItem === undefined && mtpItem === undefined) {
+      return false
+    }
+    let hydrated = false
+    if (slotItem !== undefined) {
+      if (await this.hydrateSingleRamSlotBin(slotItem, bridge)) {
+        hydrated = true
+      }
+      this.deferredRamSlotBins = this.deferredRamSlotBins.filter(
+        item => item.slotId !== slotId,
+      )
+    }
+    if (mtpItem !== undefined) {
+      if (await this.hydrateSingleRamSlotMtpBin(mtpItem, bridge)) {
+        hydrated = true
+      }
+      this.deferredMtpSlotBins = this.deferredMtpSlotBins.filter(
+        item => item.slotId !== slotId,
+      )
+    }
+    return hydrated
   }
 
   async joinPersist(): Promise<void> {
@@ -2609,34 +2656,65 @@ export class PrefixCacheManager {
     }
   }
 
-  private async hydrateRamSlotsIntoWarmGuest(
-    bridge: WarmGuestSyncBridge,
-  ): Promise<void> {
-    if (this.deferredRamSlotBins.length === 0) {
+  private clearPendingRamSlotHydration(slotId: number): void {
+    if (slotId <= 0) {
       return
     }
-    const pending = this.deferredRamSlotBins.slice()
-    for (const item of pending) {
-      const slotSlices = this.ramSlotCacheSlices(item.slotId, item.checkpoint)
-      if (slotSlices === null) {
-        continue
-      }
-      const segs = flattenSliceSegments(slotSlices)
-      const wireSlices =
-        item.encoding === 'shuffle-v1' ? segs : stripSliceShuffle(segs)
-      const ok = await bridge.syncFileIn(item.binPath, wireSlices, 0)
-      if (!ok) {
-        throw new AdapterError(
-          `Failed to sync RAM slot ${item.slotId} prefix cache into warm guest`,
-          502,
-          'guest_error',
-        )
-      }
+    if (this.deferredRamSlotBins.length > 0) {
+      this.deferredRamSlotBins = this.deferredRamSlotBins.filter(
+        item => item.slotId !== slotId,
+      )
     }
-    this.deferredRamSlotBins = []
+    if (this.deferredMtpSlotBins.length > 0) {
+      this.deferredMtpSlotBins = this.deferredMtpSlotBins.filter(
+        item => item.slotId !== slotId,
+      )
+    }
   }
 
-  private async hydrateMtpIntoWarmGuest(
+  private async hydrateSingleRamSlotBin(
+    item: DeferredRamSlotBin,
+    bridge: WarmGuestSyncBridge,
+  ): Promise<boolean> {
+    const slotSlices = this.ramSlotCacheSlices(item.slotId, item.checkpoint)
+    if (slotSlices === null) {
+      return false
+    }
+    const segs = flattenSliceSegments(slotSlices)
+    const wireSlices =
+      item.encoding === 'shuffle-v1' ? segs : stripSliceShuffle(segs)
+    const ok = await bridge.syncFileIn(item.binPath, wireSlices, 0)
+    if (!ok) {
+      throw new AdapterError(
+        `Failed to sync RAM slot ${item.slotId} prefix cache into warm guest`,
+        502,
+        'guest_error',
+      )
+    }
+    return true
+  }
+
+  private async hydrateSingleRamSlotMtpBin(
+    item: DeferredMtpSlotBin,
+    bridge: WarmGuestSyncBridge,
+  ): Promise<boolean> {
+    if (!this._isMtpActive()) {
+      return false
+    }
+    const mtpSlices = mtpRamSlotSlices(
+      this.context,
+      item.slotId,
+      item.checkpoint,
+      this.profile,
+    )
+    if (mtpSlices === null) {
+      return false
+    }
+    await bridge.syncDraftInSlices(item.binPath, mtpSlices)
+    return true
+  }
+
+  private async hydrateSlot0MtpIntoWarmGuest(
     bridge: WarmGuestSyncBridge,
   ): Promise<void> {
     if (!this._isMtpActive()) {
@@ -2658,22 +2736,6 @@ export class PrefixCacheManager {
         await bridge.syncDraftInSlices(deferredMtp.binPath, mtpSlices)
       }
       this.deferredMtpBin = null
-    }
-    if (this.deferredMtpSlotBins.length > 0) {
-      const pendingMtp = this.deferredMtpSlotBins.slice()
-      for (const item of pendingMtp) {
-        const mtpSlices = mtpRamSlotSlices(
-          this.context,
-          item.slotId,
-          item.checkpoint,
-          this.profile,
-        )
-        if (mtpSlices === null) {
-          continue
-        }
-        await bridge.syncDraftInSlices(item.binPath, mtpSlices)
-      }
-      this.deferredMtpSlotBins = []
     }
   }
 
@@ -2937,6 +2999,7 @@ export class PrefixCacheManager {
       slotRecord.mtpTokens = checkpoint
     }
     this.persistedRamSlots.set(slotId, slotRecord)
+    this.clearPendingRamSlotHydration(slotId)
     const evictedSlots: number[] = []
     while (this.persistedRamSlots.size > PERSISTENT_RAM_SLOT_LIMIT) {
       const oldestSlot = findOldestPersistedSlotId(this.persistedRamSlots)
@@ -2946,6 +3009,10 @@ export class PrefixCacheManager {
       this.persistedRamSlots.delete(oldestSlot)
       if (oldestSlot !== slotId) {
         evictedSlots.push(oldestSlot)
+        if (this.hasPendingRamSlotHydration(oldestSlot)) {
+          this.ramPrefixSlots.delete(oldestSlot)
+          this.clearPendingRamSlotHydration(oldestSlot)
+        }
       }
     }
     const orderedSlots = [...this.persistedRamSlots.entries()].toSorted(
@@ -3009,6 +3076,7 @@ export class PrefixCacheManager {
         tokens: [...cache.tokens],
         lastUsed: this.ramPrefixClock,
       })
+      this.clearPendingRamSlotHydration(this.pendingSaveRamSlot)
     }
     const fullTokens = this.pendingFullTokens
     if (
@@ -3025,6 +3093,7 @@ export class PrefixCacheManager {
         lastUsed: this.ramPrefixClock,
         static: true,
       })
+      this.clearPendingRamSlotHydration(this.pendingSaveRamSlot2)
     }
     this.pendingReuseSlot = 0
     this.pendingSaveRamSlot = 0
@@ -3051,6 +3120,10 @@ export class PrefixCacheManager {
     if (redundantSlots.length > 0) {
       for (const slotId of redundantSlots) {
         this.persistedRamSlots.delete(slotId)
+        if (this.hasPendingRamSlotHydration(slotId)) {
+          this.ramPrefixSlots.delete(slotId)
+          this.clearPendingRamSlotHydration(slotId)
+        }
       }
       this.prunePersistentRamSlotFiles(new Set(this.persistedRamSlots.keys()))
     }

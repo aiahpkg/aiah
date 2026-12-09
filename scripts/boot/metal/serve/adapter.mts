@@ -160,6 +160,7 @@ export interface GenerateOptions {
   saveRamSlot?: number | undefined
   saveCheckpoint2?: number | undefined
   saveRamSlot2?: number | undefined
+  prefixWaitMs?: number | undefined
 }
 
 export type SpawnLike = (
@@ -246,6 +247,7 @@ interface GenerateRunContext {
   firstTokenMs: number | null
   firstSampleMs: number | null
   warmWaitMs: number | null
+  prefixWaitMs: number
   initSamplerMs: number | null
   sampleTotalMs: number
   sampleEvents: number
@@ -285,6 +287,7 @@ interface CompletionRequestContext {
   readonly promptOpensThink: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
+  readonly prefixWaitMs: number
   readonly onText: OnTextCallback | undefined
   readonly onTool: OnToolCallback | undefined
   readonly signal: AbortSignal | undefined
@@ -3013,6 +3016,7 @@ export class MetalAdapter {
       firstTokenMs: null,
       firstSampleMs: null,
       warmWaitMs: null,
+      prefixWaitMs: options.prefixWaitMs ?? 0,
       initSamplerMs: null,
       sampleTotalMs: 0,
       sampleEvents: 0,
@@ -3072,7 +3076,15 @@ export class MetalAdapter {
     const warmPromise = this.prefixCache
       .joinPersist()
       .then(() => this._ensureWarmGuest())
-      .then(res => {
+      .then(async res => {
+        if (
+          ctx.reuseSlot > 0 &&
+          this.prefixCache.hasPendingRamSlotHydration(ctx.reuseSlot)
+        ) {
+          const hydrateStarted = performance.now()
+          await this.prefixCache.ensureRamSlotHydrated(ctx.reuseSlot)
+          ctx.prefixWaitMs += performance.now() - hydrateStarted
+        }
         ctx.warmWaitMs = performance.now() - warmWaitStarted
         return res
       })
@@ -3188,7 +3200,11 @@ export class MetalAdapter {
     activeHints: readonly number[][],
   ): Promise<void> {
     await this.prefixCache.joinPersist()
-    await this._ensurePersistentPrefixCacheLoaded()
+    if (!this._persistentPrefixLoaded && this._prefixReadyFilePath !== null) {
+      const prefixWaitStarted = performance.now()
+      await this._ensurePersistentPrefixCacheLoaded()
+      ctx.prefixWaitMs += performance.now() - prefixWaitStarted
+    }
     if (this.prefixCache.deferredPrefixBin !== null) {
       this.prefixCache.materializeDeferredPrefixBin()
     }
@@ -3799,6 +3815,9 @@ export class MetalAdapter {
     if (ctx.warmWaitMs !== null) {
       telemetry['warm_wait_ms'] = round1(ctx.warmWaitMs)
     }
+    if (ctx.useWarm || ctx.prefixWaitMs > 0) {
+      telemetry['prefix_wait_ms'] = round1(ctx.prefixWaitMs)
+    }
     if (ctx.initSamplerMs !== null) {
       telemetry['init_sampler_ms'] = round1(ctx.initSamplerMs)
     }
@@ -3828,7 +3847,7 @@ export class MetalAdapter {
       tokens.length,
       this.context,
     )
-    const { reuseCheckpoint, saveCheckpoint } =
+    const { reuseCheckpoint, saveCheckpoint, prefixWaitMs } =
       await this._planCompletionPrefix(validated, tokens)
     this.prefixCache.lastCachedTokens = reuseCheckpoint
 
@@ -3839,6 +3858,7 @@ export class MetalAdapter {
       promptOpensThink: this.lastPromptOpensThink,
       reuseCheckpoint,
       saveCheckpoint,
+      prefixWaitMs,
       onText: callbacks?.onText,
       onTool: callbacks?.onTool,
       signal: callbacks?.signal,
@@ -3854,12 +3874,18 @@ export class MetalAdapter {
   ): Promise<{
     readonly reuseCheckpoint: number
     readonly saveCheckpoint: number
+    readonly prefixWaitMs: number
   }> {
     if (!validated.cachePrompt) {
       this.invalidatePrefixCache()
-      return { reuseCheckpoint: 0, saveCheckpoint: 0 }
+      return { reuseCheckpoint: 0, saveCheckpoint: 0, prefixWaitMs: 0 }
     }
-    await this._ensurePersistentPrefixCacheLoaded()
+    let prefixWaitMs = 0
+    if (!this._persistentPrefixLoaded && this._prefixReadyFilePath !== null) {
+      const prefixWaitStarted = performance.now()
+      await this._ensurePersistentPrefixCacheLoaded()
+      prefixWaitMs = performance.now() - prefixWaitStarted
+    }
     let staticCheckpoint = 0
     if (
       (this.prefixCache.prefixCacheDir !== null || this.canUseWarmGuest()) &&
@@ -3899,6 +3925,7 @@ export class MetalAdapter {
     return {
       reuseCheckpoint: plan.reuseCheckpoint,
       saveCheckpoint: plan.saveCheckpoint,
+      prefixWaitMs,
     }
   }
 
@@ -3968,6 +3995,7 @@ export class MetalAdapter {
       signal: req.signal,
       reuseCheckpoint: req.reuseCheckpoint,
       saveCheckpoint: req.saveCheckpoint,
+      prefixWaitMs: req.prefixWaitMs,
     })
     this.prefixCache.machine.markSaved()
     return outputTokens

@@ -876,6 +876,41 @@ function validateTemplateResponseFormat(
   return responseFormat as JsonObjectResponseFormat
 }
 
+function hasToolHistory(messages: readonly NormalizedMessage[]): boolean {
+  return messages.some(
+    msg =>
+      msg.role === 'tool' ||
+      (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0),
+  )
+}
+
+function resolveTemplateToolsAndChoice(
+  normalizedMessages: readonly NormalizedMessage[],
+  validatedFormat: ResponseFormat | null,
+  tools: readonly NormalizedTool[] | null,
+  toolChoice: string | null,
+): {
+  readonly tools: NormalizedTool[]
+  readonly toolChoice: 'auto' | 'none' | 'required'
+} {
+  const keepTools =
+    toolChoice !== 'none' ||
+    (validatedFormat === null && hasToolHistory(normalizedMessages))
+  const templateTools = keepTools ? [...(tools ?? [])] : []
+  const rawChoice = toolChoice || 'auto'
+  if (
+    rawChoice === 'auto' ||
+    rawChoice === 'none' ||
+    rawChoice === 'required'
+  ) {
+    return { tools: templateTools, toolChoice: rawChoice }
+  }
+  return {
+    tools: templateTools.filter(item => item.function.name === rawChoice),
+    toolChoice: 'required',
+  }
+}
+
 export function buildTemplatePayload(
   messages: unknown,
   responseFormat: unknown = null,
@@ -889,26 +924,16 @@ export function buildTemplatePayload(
   const normalizedMessages = messages.map(normalizeTemplateMessage)
   const validatedFormat = validateTemplateResponseFormat(responseFormat)
   const prepared = prepareMessages(normalizedMessages, validatedFormat)
-  let templateTools: NormalizedTool[] =
-    toolChoice !== 'none' ? [...(tools ?? [])] : []
-  const rawChoice = toolChoice || 'auto'
-  let templateChoice: 'auto' | 'none' | 'required'
-  if (
-    rawChoice === 'auto' ||
-    rawChoice === 'none' ||
-    rawChoice === 'required'
-  ) {
-    templateChoice = rawChoice
-  } else {
-    templateTools = templateTools.filter(
-      item => item.function.name === rawChoice,
-    )
-    templateChoice = 'required'
-  }
+  const resolved = resolveTemplateToolsAndChoice(
+    normalizedMessages,
+    validatedFormat,
+    tools,
+    toolChoice,
+  )
   const payload: TemplatePayload = {
     messages: prepared,
-    tools: templateTools,
-    tool_choice: templateChoice,
+    tools: resolved.tools,
+    tool_choice: resolved.toolChoice,
     parallel_tool_calls: parallelToolCalls,
   }
   if (validatedFormat !== null) {

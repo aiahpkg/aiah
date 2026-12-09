@@ -276,8 +276,21 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
   fi
   if [[ ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+    draft_reserve_mib=0
+    if [[ ${AIAH_METAL_DISABLE_DRAFT:-false} != true && -f $AIAH_ROOT/scripts/smolmaxxing/mtp.pin ]]; then
+      guest_pin_fields=0
+      if [[ -f $AIAH_ROOT/scripts/boot/metal/guest.pin ]]; then
+        read -ra _guest_pin_cols < "$AIAH_ROOT/scripts/boot/metal/guest.pin" || true
+        guest_pin_fields=${#_guest_pin_cols[@]}
+      fi
+      if [[ ${AIAH_METAL_STAGE_MTP_SHARDS:-false} == true || ${AIAH_METAL_BUILD_RELEASE:-false} == true || $guest_pin_fields -lt 6 ]]; then
+        draft_reserve_mib=384
+      else
+        draft_reserve_mib=128
+      fi
+    fi
     weights_base="$RUNNER_TEMP"
-    if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb * 1024 >= model_size + 384 * 1048576 )); then
+    if [[ -d /dev/shm && -w /dev/shm ]]; then
       mem_avail_kb=0
       if [[ -r /proc/meminfo ]]; then
         while read -r _mk _mv _; do
@@ -287,7 +300,15 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
           fi
         done < /proc/meminfo
       fi
-      if (( mem_avail_kb * 1024 >= model_size + (384 + 2048) * 1048576 )); then
+      if sudo -n true 2>/dev/null; then
+        # Private tmpfs mounted in weights-dir.sh draws directly from MemAvailable
+        # and consumes 0 bytes of /dev/shm's 50% quota.
+        if (( mem_avail_kb * 1024 >= model_size + (draft_reserve_mib + 2048) * 1048576 )); then
+          weights_base=/dev/shm
+        fi
+      elif [[ -n ${shm_avail_kb:-} ]] &&
+           (( shm_avail_kb * 1024 >= model_size + draft_reserve_mib * 1048576 &&
+              mem_avail_kb * 1024 >= model_size + (draft_reserve_mib + 2048) * 1048576 )); then
         weights_base=/dev/shm
       fi
     fi
@@ -365,7 +386,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
   (
     cd "$AIAH_ROOT"
     RUNNER_TEMP="$prefix_cache_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" \
-      --job --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" --sig-file "$prefix_sig_file" --ready-file "$prefix_ready_file" || true
+      --job --key "$prefix_key" --restore-key "$prefix_restore_key" --path "$metal_prefix_cache" --sig-file "$prefix_sig_file" --ready-file "$prefix_ready_file" --parallel-download || true
   ) </dev/null >"$prefix_restore_log" 2>&1 &
   prefix_restore_pid=$!
   ext4_restore_args=(

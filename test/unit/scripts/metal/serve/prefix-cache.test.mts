@@ -1111,7 +1111,7 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     await cold.manager.close()
     cold.closeFd()
 
-    // Fresh warm manager hydrates Slot 0 + RAM slot 4 via syncFileIn, hits slot 4, then evicts slot 4.
+    // Fresh warm manager hydrates Slot 0 eagerly and RAM slot 4 lazily on first hit, then evicts slot 4.
     const bridge = createWarmBridge()
     const f2 = makeManagerFixture({
       workDir,
@@ -1123,23 +1123,31 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
       loadPersistent: true,
     })
     expect(f2.manager.deferredRamSlotBins.map(item => item.slotId)).toEqual([4])
+    expect(f2.manager.hasPendingRamSlotHydration(4)).toBe(true)
 
     await f2.manager.hydrateWarmGuest(bridge)
-    expect(bridge.syncFileInCalls).toHaveLength(2)
+    expect(bridge.syncFileInCalls).toHaveLength(1)
     expect(bridge.syncFileInCalls[0]?.checkpoint).toBe(272)
     expect(bridge.syncFileInCalls[0]?.filePath).toBe(
       join(cacheDir, 'prefix-cache.bin'),
     )
-    expect(bridge.syncFileInCalls[1]?.checkpoint).toBe(0)
-    expect(bridge.syncFileInCalls[1]?.filePath).toBe(
-      join(cacheDir, 'prefix-slot-4.bin'),
-    )
-    expect(f2.manager.deferredRamSlotBins).toEqual([])
+    expect(f2.manager.deferredRamSlotBins.map(item => item.slotId)).toEqual([4])
 
     const hitB = f2.manager.plan([...staticB, 8881, 8882])
     expect(hitB.reuseCheckpoint).toBe(192)
     expect(hitB.saveCheckpoint).toBe(192)
     expect(hitB.reuseSlot).toBe(4)
+
+    expect(await f2.manager.ensureRamSlotHydrated(4, bridge)).toBe(true)
+    expect(bridge.syncFileInCalls).toHaveLength(2)
+    expect(bridge.syncFileInCalls[1]?.checkpoint).toBe(0)
+    expect(bridge.syncFileInCalls[1]?.filePath).toBe(
+      join(cacheDir, 'prefix-slot-4.bin'),
+    )
+    expect(f2.manager.deferredRamSlotBins).toEqual([])
+    expect(f2.manager.hasPendingRamSlotHydration(4)).toBe(false)
+    expect(await f2.manager.ensureRamSlotHydrated(4, bridge)).toBe(false)
+    expect(bridge.syncFileInCalls).toHaveLength(2)
     await commitPlanned(f2.manager)
 
     // Persisting a 2nd distinct static slot evicts slot 4 (PERSISTENT_RAM_SLOT_LIMIT === 1).
@@ -1377,7 +1385,7 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(slotsMeta.slots[0]?.mtp_tokens).toBe(240)
     expect(existsSync(join(cacheDir, `mtp-slot-${toolsSlot}.bin`))).toBe(true)
 
-    // Fresh warm manager loads both prefix bins and MTP bins and hydrates via syncDraftInSlices.
+    // Fresh warm manager hydrates Slot 0 + Slot 0 MTP eagerly and RAM slot + RAM slot MTP lazily.
     const bridge2 = createWarmBridge()
     const f2 = makeManagerFixture({
       workDir,
@@ -1394,20 +1402,39 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(f2.manager.deferredMtpSlotBins[0]?.slotId).toBe(toolsSlot)
 
     await f2.manager.hydrateWarmGuest(bridge2)
-    expect(bridge2.syncFileInCalls).toHaveLength(2)
+    expect(bridge2.syncFileInCalls).toHaveLength(1)
     expect(bridge2.syncFileInCalls[0]?.checkpoint).toBe(544)
-    expect(bridge2.syncFileInCalls[1]?.checkpoint).toBe(0)
-    expect(bridge2.syncDraftInCalls).toHaveLength(2)
+    expect(bridge2.syncDraftInCalls).toHaveLength(1)
     expect(bridge2.syncDraftInCalls[0]?.filePath).toBe(
       join(cacheDir, 'mtp-cache.bin'),
     )
     expect(bridge2.syncDraftInCalls[0]?.slices).toHaveLength(10)
+    expect(f2.manager.deferredMtpBin).toBeNull()
+    expect(f2.manager.deferredRamSlotBins.map(item => item.slotId)).toEqual([
+      toolsSlot,
+    ])
+    expect(f2.manager.deferredMtpSlotBins.map(item => item.slotId)).toEqual([
+      toolsSlot,
+    ])
+
+    // First lazy hydration syncs both prefix-slot-<id>.bin and mtp-slot-<id>.bin exactly once.
+    expect(await f2.manager.ensureRamSlotHydrated(toolsSlot, bridge2)).toBe(
+      true,
+    )
+    expect(bridge2.syncFileInCalls).toHaveLength(2)
+    expect(bridge2.syncFileInCalls[1]?.checkpoint).toBe(0)
+    expect(bridge2.syncDraftInCalls).toHaveLength(2)
     expect(bridge2.syncDraftInCalls[1]?.filePath).toBe(
       join(cacheDir, `mtp-slot-${toolsSlot}.bin`),
     )
     expect(bridge2.syncDraftInCalls[1]?.slices).toHaveLength(11)
-    expect(f2.manager.deferredMtpBin).toBeNull()
+    expect(f2.manager.deferredRamSlotBins).toEqual([])
     expect(f2.manager.deferredMtpSlotBins).toEqual([])
+    expect(await f2.manager.ensureRamSlotHydrated(toolsSlot, bridge2)).toBe(
+      false,
+    )
+    expect(bridge2.syncFileInCalls).toHaveLength(2)
+    expect(bridge2.syncDraftInCalls).toHaveLength(2)
     await f2.manager.close()
     f2.closeFd()
 
@@ -1912,5 +1939,113 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
 
     await f.manager.close()
     f.closeFd()
+  })
+
+  it('clears pending RAM-slot hydration cleanly on eviction, overwrite, and disk replacement', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-lazy-evict-work-')
+    const cacheDir = makeTempDir('aiah-lazy-evict-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const writeFakeMtpFile = (
+      outPath: string,
+      slices: readonly ByteRange[],
+    ): void => {
+      const totalLen = sumRanges(slices)
+      const toks = outPath.includes('mtp-cache.bin') ? 544 : 240
+      const hdr = Buffer.allocUnsafe(16)
+      hdr.writeUInt32LE(MTP_PERSIST_MAGIC, 0)
+      hdr.writeUInt32LE(MTP_PERSIST_VERSION, 4)
+      hdr.writeUInt32LE(toks, 8)
+      hdr.writeUInt32LE(0, 12)
+      writeFileSync(
+        outPath,
+        Buffer.concat([hdr, Buffer.alloc(totalLen - 16, 0xcd)]),
+      )
+    }
+
+    const seedBridge = createWarmBridge({ writeMtpOut: writeFakeMtpFile })
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: seedBridge,
+    })
+    const slot0Toks = makeRange(560, 100)
+    const ramStatic = makeRange(240, 5000)
+    fSeed.manager.plan(slot0Toks, 496)
+    await commitPlanned(fSeed.manager)
+    const pRam = fSeed.manager.plan([...ramStatic, ...makeRange(16, 7000)], 240)
+    const ramSlotId = pRam.staticRamSlot
+    expect(ramSlotId).toBeGreaterThan(0)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    // Case 1: evictRamSlotsForWrite clears pending hydration before stale bytes can be hydrated.
+    const bridge1 = createWarmBridge()
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: bridge1,
+      loadPersistent: true,
+    })
+    await f1.manager.hydrateWarmGuest(bridge1)
+    expect(f1.manager.hasPendingRamSlotHydration(ramSlotId)).toBe(true)
+    expect(bridge1.syncFileInCalls).toHaveLength(1)
+    expect(bridge1.syncDraftInCalls).toHaveLength(1)
+
+    f1.manager.evictRamSlotsForWrite(ramSlotId, 0)
+    expect(f1.manager.hasPendingRamSlotHydration(ramSlotId)).toBe(false)
+    expect(f1.manager.ramPrefixSlots.has(ramSlotId)).toBe(false)
+    expect(await f1.manager.ensureRamSlotHydrated(ramSlotId, bridge1)).toBe(
+      false,
+    )
+    expect(bridge1.syncFileInCalls).toHaveLength(1)
+    expect(bridge1.syncDraftInCalls).toHaveLength(1)
+    await f1.manager.close()
+    f1.closeFd()
+
+    // Case 2: persisting a newer static slot evicts an unhydrated pending slot from both disk and RAM map.
+    const bridge2 = createWarmBridge({ writeMtpOut: writeFakeMtpFile })
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: bridge2,
+      loadPersistent: true,
+    })
+    await f2.manager.hydrateWarmGuest(bridge2)
+    expect(f2.manager.hasPendingRamSlotHydration(ramSlotId)).toBe(true)
+
+    const replacementStatic = makeRange(240, 9000)
+    const pReplace = f2.manager.plan(
+      [...replacementStatic, ...makeRange(16, 11_000)],
+      240,
+    )
+    expect(pReplace.staticRamSlot).toBeGreaterThan(0)
+    expect(pReplace.staticRamSlot).not.toBe(ramSlotId)
+    await commitPlanned(f2.manager)
+
+    expect(existsSync(join(cacheDir, `prefix-slot-${ramSlotId}.bin`))).toBe(
+      false,
+    )
+    expect(f2.manager.hasPendingRamSlotHydration(ramSlotId)).toBe(false)
+    expect(f2.manager.ramPrefixSlots.has(ramSlotId)).toBe(false)
+    expect(await f2.manager.ensureRamSlotHydrated(ramSlotId, bridge2)).toBe(
+      false,
+    )
+    await f2.manager.close()
+    f2.closeFd()
   })
 })
