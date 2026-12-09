@@ -1108,7 +1108,8 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
       l->ffn_gate_inp_b.width ? tensor_f32(l->ffn_gate_inp_b) : (const float *)0;
   moe_route_batch(moe_router_logits[0], MOE_MAX_EXPERTS, rbias, &moe_router_cfg,
                   batch_n, &moe_route_res);
-  moe_group_tokens(&moe_route_res, batch_n, n_experts, top_k, &moe_expert_grp);
+  moe_group_tokens_sorted(&moe_route_res, batch_n, n_experts, top_k,
+                          &moe_expert_grp);
 
   // Update expert coalescing telemetry (used by Innovation #2 & verification).
   if (moe_expert_grp.n_active > moe_last_batch_max_unique)
@@ -1117,7 +1118,9 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
   moe_total_expert_loads += (uint64_t)moe_expert_grp.n_active;
   moe_total_routed_evals += (uint64_t)batch_n * (uint64_t)top_k;
 
-  // 3. Stream each active expert ONCE from DRAM across all m tokens routed to it.
+  // 3. Stream each active expert ONCE from DRAM across all m tokens routed to
+  //    it, in hot-expert (group_count descending) order with L2 prefetching of
+  //    the next active expert's gate/up slices.
   for (uint32_t ai = 0u; ai < moe_expert_grp.n_active; ai++) {
     uint32_t e = moe_expert_grp.active_experts[ai];
     uint16_t off = moe_expert_grp.group_offset[e];
@@ -1126,6 +1129,24 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
     Tensor t_gate = tensor3d_slice(&l->ffn_gate_exps, e);
     Tensor t_up = tensor3d_slice(&l->ffn_up_exps, e);
     Tensor t_down = tensor3d_slice(&l->ffn_down_exps, e);
+
+    // Software L2 prefetch on the first 4 cache lines (256 B) of expert[ai + 1]
+    // gate_exps and up_exps slices before computing expert[ai]'s projections.
+    if (ai + 1u < moe_expert_grp.n_active) {
+      uint32_t next_e = moe_expert_grp.active_experts[ai + 1u];
+      Tensor next_gate = tensor3d_slice(&l->ffn_gate_exps, next_e);
+      Tensor next_up = tensor3d_slice(&l->ffn_up_exps, next_e);
+      const uint8_t *pg = weights_base + next_gate.offset;
+      const uint8_t *pu = weights_base + next_up.offset;
+      size_t gate_bytes = (size_t)l->ffn_gate_exps.expert_stride;
+      size_t up_bytes = (size_t)l->ffn_up_exps.expert_stride;
+      for (size_t cl = 0u; cl < 256u; cl += 64u) {
+        if (cl < gate_bytes)
+          __builtin_prefetch(pg + cl, 0, 2);
+        if (cl < up_bytes)
+          __builtin_prefetch(pu + cl, 0, 2);
+      }
+    }
 
     // Gather the m tokens' post-attn normed hidden vectors into a contiguous
     // m x hidden batch buffer.

@@ -66,11 +66,13 @@ AIAH_API const uint8_t *weights_base;
 AIAH_API float half_value[65536];
 AIAH_API int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
 AIAH_API int use_amx_int8;
+AIAH_API float model_argmax_margin = 0.0f;
 #else
 extern const uint8_t *weights_base;
 extern float half_value[65536];
 extern int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
 extern int use_amx_int8;
+extern float model_argmax_margin;
 #endif
 
 static inline float as_float(uint32_t bits) {
@@ -228,6 +230,16 @@ static inline uint64_t rdtsc_now(void) {
   unsigned lo, hi;
   __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
   return ((uint64_t)hi << 32) | lo;
+#endif
+}
+
+static inline uint64_t aiah_rdtsc(void) {
+#if !defined(AIAH_HOST_TEST) && defined(__x86_64__)
+  uint32_t lo, hi;
+  __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+  return ((uint64_t)hi << 32) | (uint64_t)lo;
+#else
+  return 0ull;
 #endif
 }
 

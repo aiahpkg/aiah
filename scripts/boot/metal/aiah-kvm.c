@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-#if !defined(__linux__) || !defined(__x86_64__)
+#if (!defined(__linux__) && !defined(AIAH_KVM_SYNTAX_CHECK)) || !defined(__x86_64__)
 #error "aiah-kvm.c only supports Linux x86_64"
 #endif
 
@@ -26,6 +26,15 @@
 #include <unistd.h>
 
 #include "elf32-loader.h"
+#include "kernel/q6k_tile4.h"
+
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
 
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
 #define SAMPLER_SYNC_BASE (57ULL * 1024ULL * 1024ULL)
@@ -274,9 +283,23 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
 #define SNAPSHOT_MAGIC_LEN 16U
 #define SNAPSHOT_VERSION 1U
 
+#define SNAPSHOT_V2_MAGIC_LEN 8U
+#define SNAPSHOT_V2_VERSION 2U
+#define SNAPSHOT_V2_HEADER_BYTES 4096U
+
+#define SNAPSHOT_V2_FLAG_HAS_VCPU (1U << 0)
+#define SNAPSHOT_V2_FLAG_HAS_XCRS (1U << 1)
+#define SNAPSHOT_V2_FLAG_HAS_LOW_RAM (1U << 2)
+#define SNAPSHOT_V2_FLAG_HAS_CACHE (1U << 3)
+#define SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE (1U << 4)
+
 static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
     'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
     'P', '_', 'V', '1', 0,   0,   0,   0,
+};
+
+static const uint8_t SNAPSHOT_V2_MAGIC[SNAPSHOT_V2_MAGIC_LEN] = {
+    'A', 'I', 'A', 'H', 'S', 'N', 'P', '2',
 };
 
 typedef struct {
@@ -292,10 +315,193 @@ typedef struct {
 _Static_assert(sizeof(SnapshotHeader) == 64,
                "SnapshotHeader must be exactly 64 bytes");
 
+typedef struct {
+  uint8_t magic[SNAPSHOT_V2_MAGIC_LEN];
+  uint32_t version;
+  uint32_t flags;
+  uint32_t header_bytes;
+  uint32_t vcpu_count;
+  uint64_t ram_bytes;
+  uint64_t entry_rip;
+  uint64_t model_bytes;
+  uint64_t cache_bytes;
+  uint64_t draft_cache_bytes;
+  uint64_t header_checksum;
+  uint64_t reserved[2];
+#ifdef __linux__
+  struct kvm_regs bsp_regs;
+  struct kvm_sregs bsp_sregs;
+  struct kvm_fpu bsp_fpu;
+  struct kvm_xcrs bsp_xcrs;
+#endif
+} SnapshotHeaderV2Fields;
+
+typedef union {
+  SnapshotHeaderV2Fields f;
+  uint8_t raw[SNAPSHOT_V2_HEADER_BYTES];
+} SnapshotHeaderV2;
+
+_Static_assert(sizeof(SnapshotHeaderV2Fields) <= SNAPSHOT_V2_HEADER_BYTES,
+               "SnapshotHeaderV2Fields must fit within 4096-byte page");
+_Static_assert(sizeof(SnapshotHeaderV2) == SNAPSHOT_V2_HEADER_BYTES,
+               "SnapshotHeaderV2 must be exactly 4096 bytes");
+
+static uint64_t snapshot_fnv1a_64(const uint8_t *data, size_t len) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)data[i];
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+static uint64_t snapshot_v2_compute_checksum(const SnapshotHeaderV2 *hdr) {
+  SnapshotHeaderV2 tmp;
+  memcpy(&tmp, hdr, sizeof(tmp));
+  tmp.f.header_checksum = 0ULL;
+  return snapshot_fnv1a_64(tmp.raw, sizeof(tmp.raw));
+}
+
+static int snapshot_v2_validate_header(const SnapshotHeaderV2 *hdr,
+                                       uint64_t file_size,
+                                       uint64_t low_ram_size,
+                                       uint64_t model_bytes,
+                                       int require_exact_ram,
+                                       const char *mode,
+                                       const char *path) {
+  if (memcmp(hdr->f.magic, SNAPSHOT_V2_MAGIC, SNAPSHOT_V2_MAGIC_LEN) != 0 ||
+      hdr->f.version != SNAPSHOT_V2_VERSION ||
+      hdr->f.header_bytes != SNAPSHOT_V2_HEADER_BYTES) {
+    fprintf(stderr, "aiah-kvm: %s '%s': invalid V2 header magic/version/size\n",
+            mode, path);
+    return -1;
+  }
+  uint64_t expected_cksum = snapshot_v2_compute_checksum(hdr);
+  if (hdr->f.header_checksum != expected_cksum) {
+    fprintf(stderr,
+            "aiah-kvm: %s '%s': V2 header checksum mismatch (got=0x%" PRIx64
+            ", expected=0x%" PRIx64 ")\n",
+            mode, path, hdr->f.header_checksum, expected_cksum);
+    return -1;
+  }
+  if (hdr->f.vcpu_count > (uint32_t)MAX_VCPUS) {
+    fprintf(stderr, "aiah-kvm: %s '%s': invalid vcpu_count %u\n",
+            mode, path, hdr->f.vcpu_count);
+    return -1;
+  }
+  if (hdr->f.model_bytes != 0ULL && model_bytes != 0ULL &&
+      hdr->f.model_bytes != model_bytes) {
+    fprintf(stderr,
+            "aiah-kvm: %s '%s': model size mismatch (snap=%" PRIu64
+            ", runtime=%" PRIu64 ")\n",
+            mode, path, hdr->f.model_bytes, model_bytes);
+    return -1;
+  }
+  if (require_exact_ram) {
+    if (hdr->f.ram_bytes != low_ram_size) {
+      fprintf(stderr,
+              "aiah-kvm: %s '%s': ram_bytes mismatch (snap=%" PRIu64
+              ", low_ram=%" PRIu64 ")\n",
+              mode, path, hdr->f.ram_bytes, low_ram_size);
+      return -1;
+    }
+  } else if (hdr->f.ram_bytes > low_ram_size) {
+    fprintf(stderr,
+            "aiah-kvm: %s '%s': ram_bytes exceeds low_ram (snap=%" PRIu64
+            ", low_ram=%" PRIu64 ")\n",
+            mode, path, hdr->f.ram_bytes, low_ram_size);
+    return -1;
+  }
+  if (hdr->f.ram_bytes > (uint64_t)INT64_MAX - SNAPSHOT_V2_HEADER_BYTES) {
+    fprintf(stderr, "aiah-kvm: %s '%s': snapshot ram size overflow\n",
+            mode, path);
+    return -1;
+  }
+  uint64_t min_size = SNAPSHOT_V2_HEADER_BYTES + hdr->f.ram_bytes;
+  if (hdr->f.cache_bytes > (uint64_t)INT64_MAX - min_size) {
+    fprintf(stderr, "aiah-kvm: %s '%s': snapshot cache size overflow\n",
+            mode, path);
+    return -1;
+  }
+  min_size += hdr->f.cache_bytes;
+  if (hdr->f.draft_cache_bytes > (uint64_t)INT64_MAX - min_size) {
+    fprintf(stderr, "aiah-kvm: %s '%s': snapshot draft cache size overflow\n",
+            mode, path);
+    return -1;
+  }
+  min_size += hdr->f.draft_cache_bytes;
+  if (file_size < min_size) {
+    fprintf(stderr,
+            "aiah-kvm: %s '%s': snapshot file truncated (file=%" PRIu64
+            ", need>=%" PRIu64 ")\n",
+            mode, path, file_size, min_size);
+    return -1;
+  }
+  return 0;
+}
+
+static int open_cow_snapshot_v2(const char *path, uint64_t low_ram_size,
+                                uint64_t model_bytes,
+                                SnapshotHeaderV2 *hdr_out,
+                                uint8_t **low_ram_out, int *fd_out) {
+  uint64_t t0 = monotonic_ns();
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-cow '%s': %s\n", path,
+            strerror(errno));
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      (uint64_t)st.st_size < SNAPSHOT_V2_HEADER_BYTES) {
+    fprintf(stderr, "aiah-kvm: --snapshot-cow '%s': invalid snapshot file\n",
+            path);
+    close(fd);
+    return -1;
+  }
+  SnapshotHeaderV2 hdr;
+  if (pread_exact(fd, &hdr, sizeof(hdr), 0) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-cow '%s': failed reading header: %s\n",
+            path, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  if (snapshot_v2_validate_header(&hdr, (uint64_t)st.st_size, low_ram_size,
+                                  model_bytes, 1, "--snapshot-cow", path) < 0) {
+    close(fd);
+    return -1;
+  }
+  void *mapped = mmap(NULL, (size_t)hdr.f.ram_bytes, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_NORESERVE, fd,
+                      (off_t)SNAPSHOT_V2_HEADER_BYTES);
+  if (mapped == MAP_FAILED) {
+    fprintf(stderr, "aiah-kvm: --snapshot-cow '%s': mmap failed: %s\n", path,
+            strerror(errno));
+    close(fd);
+    return -1;
+  }
+  *hdr_out = hdr;
+  *low_ram_out = (uint8_t *)mapped;
+  *fd_out = fd;
+  uint64_t t1 = monotonic_ns();
+  double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+  fprintf(stderr,
+          "aiah-kvm: --snapshot-cow '%s': mapped %.1f MiB CoW (vcpus=%u, "
+          "rip=0x%" PRIx64 ") in %.2f ms\n",
+          path, (double)hdr.f.ram_bytes / (1024.0 * 1024.0), hdr.f.vcpu_count,
+          hdr.f.entry_rip, elapsed_ms);
+  return 0;
+}
+
 static int load_ram_snapshot(const char *path, uint64_t model_bytes,
+                             uint8_t *low_ram, uint64_t low_ram_bytes,
                              uint8_t *cache_ptr, uint64_t cache_ram_bytes,
                              uint8_t *draft_cache_ptr,
-                             uint64_t draft_cache_bytes_mapped) {
+                             uint64_t draft_cache_bytes_mapped,
+                             SnapshotHeaderV2 *v2_hdr_out, int *is_v2_out) {
+  if (is_v2_out != NULL) {
+    *is_v2_out = 0;
+  }
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) {
     fprintf(stderr, "aiah-kvm: --snapshot-load '%s': %s (continuing cold)\n",
@@ -311,6 +517,92 @@ static int load_ram_snapshot(const char *path, uint64_t model_bytes,
     close(fd);
     return -1;
   }
+  uint8_t magic_peek[SNAPSHOT_MAGIC_LEN];
+  if (pread_exact(fd, magic_peek, sizeof(magic_peek), 0) < 0) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': failed reading magic: %s (continuing cold)\n",
+            path, strerror(errno));
+    close(fd);
+    return -1;
+  }
+
+  /* V2 page-aligned snapshot format ("AIAHSNP2"). */
+  if (memcmp(magic_peek, SNAPSHOT_V2_MAGIC, SNAPSHOT_V2_MAGIC_LEN) == 0) {
+    if ((uint64_t)st.st_size < SNAPSHOT_V2_HEADER_BYTES) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': truncated V2 header (continuing cold)\n",
+              path);
+      close(fd);
+      return -1;
+    }
+    SnapshotHeaderV2 hdr2;
+    if (pread_exact(fd, &hdr2, sizeof(hdr2), 0) < 0) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': failed reading V2 header: %s (continuing cold)\n",
+              path, strerror(errno));
+      close(fd);
+      return -1;
+    }
+    if (snapshot_v2_validate_header(&hdr2, (uint64_t)st.st_size, low_ram_bytes,
+                                    model_bytes, 0, "--snapshot-load",
+                                    path) < 0) {
+      close(fd);
+      return -1;
+    }
+    if (hdr2.f.cache_bytes > cache_ram_bytes ||
+        hdr2.f.draft_cache_bytes > draft_cache_bytes_mapped ||
+        (hdr2.f.draft_cache_bytes > 0ULL && draft_cache_ptr == NULL)) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': V2 cache layout mismatch (continuing cold)\n",
+              path);
+      close(fd);
+      return -1;
+    }
+    uint64_t off = SNAPSHOT_V2_HEADER_BYTES;
+    if (hdr2.f.ram_bytes > 0ULL && low_ram != NULL &&
+        pread_exact(fd, low_ram, (size_t)hdr2.f.ram_bytes, (off_t)off) < 0) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': failed reading V2 low RAM: %s (continuing cold)\n",
+              path, strerror(errno));
+      memset(low_ram, 0, (size_t)hdr2.f.ram_bytes);
+      close(fd);
+      return -1;
+    }
+    off += hdr2.f.ram_bytes;
+    if (hdr2.f.cache_bytes > 0ULL &&
+        pread_exact(fd, cache_ptr, (size_t)hdr2.f.cache_bytes, (off_t)off) < 0) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': failed reading V2 cache payload: %s (continuing cold)\n",
+              path, strerror(errno));
+      memset(cache_ptr, 0, (size_t)hdr2.f.cache_bytes);
+      close(fd);
+      return -1;
+    }
+    off += hdr2.f.cache_bytes;
+    if (hdr2.f.draft_cache_bytes > 0ULL &&
+        pread_exact(fd, draft_cache_ptr, (size_t)hdr2.f.draft_cache_bytes,
+                    (off_t)off) < 0) {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-load '%s': failed reading V2 draft cache: %s (continuing cold)\n",
+              path, strerror(errno));
+      if (hdr2.f.cache_bytes > 0ULL) {
+        memset(cache_ptr, 0, (size_t)hdr2.f.cache_bytes);
+      }
+      memset(draft_cache_ptr, 0, (size_t)hdr2.f.draft_cache_bytes);
+      close(fd);
+      return -1;
+    }
+    close(fd);
+    if (v2_hdr_out != NULL) {
+      *v2_hdr_out = hdr2;
+    }
+    if (is_v2_out != NULL) {
+      *is_v2_out = 1;
+    }
+    return 0;
+  }
+
+  /* Backward-compatible V1 snapshot format ("AIAH_SNAP_V1"). */
   SnapshotHeader hdr;
   if (pread_exact(fd, &hdr, sizeof(hdr), 0) < 0) {
     fprintf(stderr,
@@ -386,16 +678,23 @@ static int load_ram_snapshot(const char *path, uint64_t model_bytes,
   return 0;
 }
 
-static int save_ram_snapshot(const char *path, uint64_t model_bytes,
-                             const uint8_t *cache_ptr,
-                             uint64_t cache_ram_bytes,
-                             const uint8_t *draft_cache_ptr,
-                             uint64_t draft_cache_bytes_mapped) {
+static int save_ram_snapshot_v2(const char *path, int bsp_vcpu_fd,
+                                uint32_t vcpu_count, uint64_t entry_rip,
+                                uint64_t model_bytes, const uint8_t *low_ram,
+                                uint64_t low_ram_bytes,
+                                const uint8_t *cache_ptr,
+                                uint64_t cache_ram_bytes,
+                                const uint8_t *draft_cache_ptr,
+                                uint64_t draft_cache_bytes_mapped) {
+  uint64_t low_bytes_out = (low_ram != NULL) ? low_ram_bytes : 0ULL;
+  uint64_t cache_bytes_out = (cache_ptr != NULL) ? cache_ram_bytes : 0ULL;
   uint64_t draft_bytes_out =
       (draft_cache_ptr != NULL) ? draft_cache_bytes_mapped : 0ULL;
-  if (cache_ram_bytes > (uint64_t)INT64_MAX - sizeof(SnapshotHeader) ||
-      draft_bytes_out >
-          (uint64_t)INT64_MAX - sizeof(SnapshotHeader) - cache_ram_bytes) {
+  if (low_bytes_out > (uint64_t)INT64_MAX - SNAPSHOT_V2_HEADER_BYTES ||
+      cache_bytes_out >
+          (uint64_t)INT64_MAX - SNAPSHOT_V2_HEADER_BYTES - low_bytes_out ||
+      draft_bytes_out > (uint64_t)INT64_MAX - SNAPSHOT_V2_HEADER_BYTES -
+                            low_bytes_out - cache_bytes_out) {
     fprintf(stderr, "aiah-kvm: --snapshot-save '%s': snapshot size overflow\n",
             path);
     return -1;
@@ -425,31 +724,77 @@ static int save_ram_snapshot(const char *path, uint64_t model_bytes,
     return -1;
   }
 
-  SnapshotHeader hdr;
+  SnapshotHeaderV2 hdr;
   memset(&hdr, 0, sizeof(hdr));
-  memcpy(hdr.magic, SNAPSHOT_MAGIC, SNAPSHOT_MAGIC_LEN);
-  hdr.version = SNAPSHOT_VERSION;
-  hdr.flags = 0U;
-  hdr.model_bytes = model_bytes;
-  hdr.cache_bytes = cache_ram_bytes;
-  hdr.draft_cache_bytes = draft_bytes_out;
+  memcpy(hdr.f.magic, SNAPSHOT_V2_MAGIC, SNAPSHOT_V2_MAGIC_LEN);
+  hdr.f.version = SNAPSHOT_V2_VERSION;
+  hdr.f.header_bytes = SNAPSHOT_V2_HEADER_BYTES;
+  hdr.f.vcpu_count = vcpu_count;
+  hdr.f.ram_bytes = low_bytes_out;
+  hdr.f.entry_rip = entry_rip;
+  hdr.f.model_bytes = model_bytes;
+  hdr.f.cache_bytes = cache_bytes_out;
+  hdr.f.draft_cache_bytes = draft_bytes_out;
+  if (low_bytes_out > 0ULL) {
+    hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_LOW_RAM;
+  }
+  if (cache_bytes_out > 0ULL) {
+    hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_CACHE;
+  }
+  if (draft_bytes_out > 0ULL) {
+    hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE;
+  }
+#ifdef __linux__
+  if (bsp_vcpu_fd >= 0 && vcpu_count >= 1U) {
+    if (ioctl(bsp_vcpu_fd, KVM_GET_REGS, &hdr.f.bsp_regs) == 0 &&
+        ioctl(bsp_vcpu_fd, KVM_GET_SREGS, &hdr.f.bsp_sregs) == 0 &&
+        ioctl(bsp_vcpu_fd, KVM_GET_FPU, &hdr.f.bsp_fpu) == 0) {
+      hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_VCPU;
+      hdr.f.entry_rip = hdr.f.bsp_regs.rip;
+      if (ioctl(bsp_vcpu_fd, KVM_GET_XCRS, &hdr.f.bsp_xcrs) == 0) {
+        hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_XCRS;
+      }
+    } else {
+      fprintf(stderr,
+              "aiah-kvm: --snapshot-save warning: failed capturing BSP vCPU "
+              "state (%s); saving RAM-only V2 snapshot\n",
+              strerror(errno));
+      memset(&hdr.f.bsp_regs, 0, sizeof(hdr.f.bsp_regs));
+      memset(&hdr.f.bsp_sregs, 0, sizeof(hdr.f.bsp_sregs));
+      memset(&hdr.f.bsp_fpu, 0, sizeof(hdr.f.bsp_fpu));
+      memset(&hdr.f.bsp_xcrs, 0, sizeof(hdr.f.bsp_xcrs));
+    }
+  }
+#else
+  (void)bsp_vcpu_fd;
+#endif
+  hdr.f.header_checksum = snapshot_v2_compute_checksum(&hdr);
 
   int ok = 1;
-  if (pwrite_exact(fd, &hdr, sizeof(hdr), 0) < 0) {
+  uint64_t off = 0ULL;
+  if (pwrite_exact(fd, &hdr, sizeof(hdr), (off_t)off) < 0) {
     fprintf(stderr, "aiah-kvm: --snapshot-save write header '%s': %s\n",
             tmp_path, strerror(errno));
     ok = 0;
   }
-  if (ok && cache_ram_bytes > 0ULL &&
-      pwrite_exact(fd, cache_ptr, (size_t)cache_ram_bytes,
-                   (off_t)sizeof(SnapshotHeader)) < 0) {
+  off += SNAPSHOT_V2_HEADER_BYTES;
+  if (ok && low_bytes_out > 0ULL &&
+      pwrite_exact(fd, low_ram, (size_t)low_bytes_out, (off_t)off) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save write low RAM '%s': %s\n",
+            tmp_path, strerror(errno));
+    ok = 0;
+  }
+  off += low_bytes_out;
+  if (ok && cache_bytes_out > 0ULL &&
+      pwrite_exact(fd, cache_ptr, (size_t)cache_bytes_out, (off_t)off) < 0) {
     fprintf(stderr, "aiah-kvm: --snapshot-save write cache '%s': %s\n",
             tmp_path, strerror(errno));
     ok = 0;
   }
+  off += cache_bytes_out;
   if (ok && draft_bytes_out > 0ULL &&
-      pwrite_exact(fd, draft_cache_ptr, (size_t)draft_bytes_out,
-                   (off_t)(sizeof(SnapshotHeader) + cache_ram_bytes)) < 0) {
+      pwrite_exact(fd, draft_cache_ptr, (size_t)draft_bytes_out, (off_t)off) <
+          0) {
     fprintf(stderr, "aiah-kvm: --snapshot-save write draft cache '%s': %s\n",
             tmp_path, strerror(errno));
     ok = 0;
@@ -474,6 +819,465 @@ static int save_ram_snapshot(const char *path, uint64_t model_bytes,
     return -1;
   }
   free(tmp_path);
+  return 0;
+}
+
+/* --- Zero-Overhead In-Flight Parallel Q6K_TILE4 GGUF v3 Repacker --- */
+
+#define GGUF_MAGIC_LE 0x46554747U /* "GGUF" */
+#define GGUF_VERSION_3 3U
+#define GGUF_DEFAULT_ALIGNMENT 32ULL
+#define GGML_TYPE_Q6_K 14U
+#define REPACK_TILE4_MAX_THREADS 4
+#define REPACK_TILE4_STACK_SCRATCH (80U * 1024U)
+
+typedef struct {
+  uint8_t *base;
+  size_t size;
+  size_t pos;
+} GgufCursor;
+
+static int gguf_read_bytes(GgufCursor *c, void *dst, size_t n) {
+  if (n > c->size - c->pos)
+    return -1;
+  if (n > 0u) {
+    memcpy(dst, c->base + c->pos, n);
+    c->pos += n;
+  }
+  return 0;
+}
+
+static int gguf_skip_bytes(GgufCursor *c, uint64_t n) {
+  if (n > (uint64_t)(c->size - c->pos))
+    return -1;
+  c->pos += (size_t)n;
+  return 0;
+}
+
+static int gguf_read_u32(GgufCursor *c, uint32_t *out) {
+  return gguf_read_bytes(c, out, sizeof(*out));
+}
+
+static int gguf_read_u64(GgufCursor *c, uint64_t *out) {
+  return gguf_read_bytes(c, out, sizeof(*out));
+}
+
+static int gguf_read_str_view(GgufCursor *c, const char **ptr_out,
+                              size_t *len_out) {
+  uint64_t len = 0;
+  if (gguf_read_u64(c, &len) < 0)
+    return -1;
+  if (len > (uint64_t)(c->size - c->pos))
+    return -1;
+  *ptr_out = (const char *)(c->base + c->pos);
+  *len_out = (size_t)len;
+  c->pos += (size_t)len;
+  return 0;
+}
+
+static int gguf_name_eq(const char *name, size_t len, const char *lit) {
+  size_t lit_len = strlen(lit);
+  return len == lit_len && memcmp(name, lit, lit_len) == 0;
+}
+
+static int gguf_skip_value(GgufCursor *c, uint32_t vtype, int depth) {
+  static const uint8_t scalar_sizes[13] = {
+      1u, /* 0: UINT8 */
+      1u, /* 1: INT8 */
+      2u, /* 2: UINT16 */
+      2u, /* 3: INT16 */
+      4u, /* 4: UINT32 */
+      4u, /* 5: INT32 */
+      4u, /* 6: FLOAT32 */
+      1u, /* 7: BOOL */
+      0u, /* 8: STRING */
+      0u, /* 9: ARRAY */
+      8u, /* 10: UINT64 */
+      8u, /* 11: INT64 */
+      8u, /* 12: FLOAT64 */
+  };
+  if (depth > 8 || vtype >= 13u)
+    return -1;
+  if (vtype == 8u) {
+    uint64_t len = 0;
+    if (gguf_read_u64(c, &len) < 0)
+      return -1;
+    return gguf_skip_bytes(c, len);
+  }
+  if (vtype == 9u) {
+    uint32_t etype = 0;
+    uint64_t count = 0;
+    if (gguf_read_u32(c, &etype) < 0 || gguf_read_u64(c, &count) < 0)
+      return -1;
+    if (etype >= 13u)
+      return -1;
+    uint8_t esz = scalar_sizes[etype];
+    if (esz != 0u) {
+      size_t rem = c->size - c->pos;
+      if (count > (uint64_t)(rem / (size_t)esz))
+        return -1;
+      c->pos += (size_t)(count * (uint64_t)esz);
+      return 0;
+    }
+    if (count > (uint64_t)((c->size - c->pos) / 8u))
+      return -1;
+    for (uint64_t i = 0; i < count; i++) {
+      if (gguf_skip_value(c, etype, depth + 1) < 0)
+        return -1;
+    }
+    return 0;
+  }
+  return gguf_skip_bytes(c, scalar_sizes[vtype]);
+}
+
+typedef struct {
+  uint8_t *type_ptr;
+  uint64_t data_offset;
+  uint8_t *data_ptr;
+  unsigned width;
+  unsigned rows;
+  size_t row_bytes;
+  size_t tile_bytes;
+  size_t total_bytes;
+} RepackTensorTask;
+
+typedef struct {
+  RepackTensorTask *tasks;
+  size_t num_tasks;
+  atomic_size_t next_idx;
+  atomic_int error;
+} RepackWorkCtx;
+
+static int compare_repack_task_offset(const void *a, const void *b) {
+  const RepackTensorTask *ta = (const RepackTensorTask *)a;
+  const RepackTensorTask *tb = (const RepackTensorTask *)b;
+  if (ta->data_offset < tb->data_offset)
+    return -1;
+  if (ta->data_offset > tb->data_offset)
+    return 1;
+  return 0;
+}
+
+static void *repack_tile4_worker(void *arg) {
+  RepackWorkCtx *ctx = (RepackWorkCtx *)arg;
+  uint8_t stack_buf[REPACK_TILE4_STACK_SCRATCH];
+  uint8_t *heap_buf = NULL;
+  size_t heap_cap = 0;
+
+  for (;;) {
+    if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
+      break;
+    size_t idx =
+        atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
+    if (idx >= ctx->num_tasks)
+      break;
+    const RepackTensorTask *t = &ctx->tasks[idx];
+    uint8_t *tile_buf = stack_buf;
+    if (t->tile_bytes > sizeof(stack_buf)) {
+      if (t->tile_bytes > heap_cap) {
+        uint8_t *grown = (uint8_t *)realloc(heap_buf, t->tile_bytes);
+        if (grown == NULL) {
+          atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+          break;
+        }
+        heap_buf = grown;
+        heap_cap = t->tile_bytes;
+      }
+      tile_buf = heap_buf;
+    }
+    for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q6K_TILE4_ROWS) {
+      uint8_t *group_ptr = t->data_ptr + (size_t)r * t->row_bytes;
+      if (q6k_repack_matrix_to_tile4(group_ptr, (unsigned)AIAH_Q6K_TILE4_ROWS,
+                                     t->width, tile_buf) != 0) {
+        atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+        break;
+      }
+      memcpy(group_ptr, tile_buf, t->tile_bytes);
+    }
+    if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
+      break;
+    uint32_t new_type = (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4;
+    memcpy(t->type_ptr, &new_type, sizeof(new_type));
+  }
+
+  free(heap_buf);
+  return NULL;
+}
+
+static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
+                                    int n_threads) {
+  if (base == NULL || file_bytes < 24u)
+    return -1;
+  uint64_t t0 = monotonic_ns();
+
+  GgufCursor c = {.base = base, .size = file_bytes, .pos = 0u};
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  uint64_t n_tensors = 0;
+  uint64_t n_kv = 0;
+  if (gguf_read_u32(&c, &magic) < 0 || gguf_read_u32(&c, &version) < 0 ||
+      gguf_read_u64(&c, &n_tensors) < 0 || gguf_read_u64(&c, &n_kv) < 0) {
+    return -1;
+  }
+  if (magic != GGUF_MAGIC_LE || version != GGUF_VERSION_3) {
+    return -1;
+  }
+  if (n_kv > (uint64_t)((c.size - c.pos) / 12u)) {
+    return -1;
+  }
+
+  uint64_t alignment = GGUF_DEFAULT_ALIGNMENT;
+  for (uint64_t i = 0; i < n_kv; i++) {
+    const char *key = NULL;
+    size_t key_len = 0;
+    uint32_t vtype = 0;
+    if (gguf_read_str_view(&c, &key, &key_len) < 0 ||
+        gguf_read_u32(&c, &vtype) < 0) {
+      return -1;
+    }
+    if (gguf_name_eq(key, key_len, "general.alignment")) {
+      uint64_t parsed_align = 0;
+      int got_align = 0;
+      if (vtype == 4u) {
+        uint32_t v = 0;
+        if (gguf_read_u32(&c, &v) < 0)
+          return -1;
+        parsed_align = (uint64_t)v;
+        got_align = 1;
+      } else if (vtype == 5u) {
+        int32_t v = 0;
+        if (gguf_read_bytes(&c, &v, sizeof(v)) < 0)
+          return -1;
+        if (v > 0) {
+          parsed_align = (uint64_t)v;
+          got_align = 1;
+        }
+      } else if (vtype == 10u) {
+        if (gguf_read_u64(&c, &parsed_align) < 0)
+          return -1;
+        got_align = 1;
+      } else if (vtype == 11u) {
+        int64_t v = 0;
+        if (gguf_read_bytes(&c, &v, sizeof(v)) < 0)
+          return -1;
+        if (v > 0) {
+          parsed_align = (uint64_t)v;
+          got_align = 1;
+        }
+      } else {
+        if (gguf_skip_value(&c, vtype, 0) < 0)
+          return -1;
+      }
+      if (got_align) {
+        if (parsed_align == 0ULL ||
+            (parsed_align & (parsed_align - 1ULL)) != 0ULL ||
+            parsed_align > (1ULL << 20)) {
+          return -1;
+        }
+        alignment = parsed_align;
+      }
+    } else {
+      if (gguf_skip_value(&c, vtype, 0) < 0)
+        return -1;
+    }
+  }
+
+  if (n_tensors > (uint64_t)((c.size - c.pos) / 24u)) {
+    return -1;
+  }
+
+  RepackTensorTask *tasks = NULL;
+  size_t num_tasks = 0;
+  size_t cap_tasks = 0;
+
+  for (uint64_t i = 0; i < n_tensors; i++) {
+    const char *name = NULL;
+    size_t name_len = 0;
+    uint32_t n_dims = 0;
+    if (gguf_read_str_view(&c, &name, &name_len) < 0 ||
+        gguf_read_u32(&c, &n_dims) < 0) {
+      free(tasks);
+      return -1;
+    }
+    if ((uint64_t)n_dims > (uint64_t)((c.size - c.pos) / 8u)) {
+      free(tasks);
+      return -1;
+    }
+    uint64_t dims[4] = {0, 0, 0, 0};
+    for (uint32_t d = 0; d < n_dims; d++) {
+      uint64_t dim_val = 0;
+      if (gguf_read_u64(&c, &dim_val) < 0) {
+        free(tasks);
+        return -1;
+      }
+      if (d < 4u)
+        dims[d] = dim_val;
+    }
+    if (c.size - c.pos < 12u) {
+      free(tasks);
+      return -1;
+    }
+    uint8_t *type_ptr = c.base + c.pos;
+    uint32_t ttype = 0;
+    uint64_t data_offset = 0;
+    if (gguf_read_u32(&c, &ttype) < 0 ||
+        gguf_read_u64(&c, &data_offset) < 0) {
+      free(tasks);
+      return -1;
+    }
+
+    if (ttype != GGML_TYPE_Q6_K || n_dims != 2u) {
+      continue;
+    }
+    if (gguf_name_eq(name, name_len, "token_embd.weight") ||
+        gguf_name_eq(name, name_len, "output.weight")) {
+      continue;
+    }
+    uint64_t width = dims[0];
+    uint64_t rows = dims[1];
+    if (width < (uint64_t)AIAH_Q6K_BLK_ELEMS ||
+        (width % (uint64_t)AIAH_Q6K_BLK_ELEMS) != 0ULL ||
+        rows < (uint64_t)AIAH_Q6K_TILE4_ROWS ||
+        (rows % (uint64_t)AIAH_Q6K_TILE4_ROWS) != 0ULL ||
+        width > (uint64_t)UINT32_MAX || rows > (uint64_t)UINT32_MAX) {
+      continue;
+    }
+    uint64_t nb = width / (uint64_t)AIAH_Q6K_BLK_ELEMS;
+    if (nb > (uint64_t)(SIZE_MAX / (size_t)AIAH_Q6K_BLK_BYTES)) {
+      free(tasks);
+      return -1;
+    }
+    size_t row_bytes = (size_t)nb * (size_t)AIAH_Q6K_BLK_BYTES;
+    if (row_bytes > SIZE_MAX / (size_t)AIAH_Q6K_TILE4_ROWS ||
+        rows > (uint64_t)(SIZE_MAX / row_bytes)) {
+      free(tasks);
+      return -1;
+    }
+    size_t tile_bytes = row_bytes * (size_t)AIAH_Q6K_TILE4_ROWS;
+    size_t total_bytes = (size_t)rows * row_bytes;
+
+    if (num_tasks == cap_tasks) {
+      size_t next_cap = cap_tasks == 0u ? 64u : cap_tasks * 2u;
+      if (next_cap < cap_tasks ||
+          next_cap > SIZE_MAX / sizeof(RepackTensorTask)) {
+        free(tasks);
+        return -1;
+      }
+      RepackTensorTask *grown = (RepackTensorTask *)realloc(
+          tasks, next_cap * sizeof(RepackTensorTask));
+      if (grown == NULL) {
+        free(tasks);
+        return -1;
+      }
+      tasks = grown;
+      cap_tasks = next_cap;
+    }
+    tasks[num_tasks++] = (RepackTensorTask){
+        .type_ptr = type_ptr,
+        .data_offset = data_offset,
+        .data_ptr = NULL,
+        .width = (unsigned)width,
+        .rows = (unsigned)rows,
+        .row_bytes = row_bytes,
+        .tile_bytes = tile_bytes,
+        .total_bytes = total_bytes,
+    };
+  }
+
+  if (alignment - 1ULL > (uint64_t)(SIZE_MAX - c.pos)) {
+    free(tasks);
+    return -1;
+  }
+  size_t data_start =
+      (c.pos + (size_t)(alignment - 1ULL)) & ~(size_t)(alignment - 1ULL);
+  if (data_start > file_bytes) {
+    free(tasks);
+    return -1;
+  }
+  size_t data_region = file_bytes - data_start;
+
+  if (num_tasks > 1u) {
+    qsort(tasks, num_tasks, sizeof(RepackTensorTask),
+          compare_repack_task_offset);
+  }
+
+  uint64_t total_repack_bytes = 0;
+  for (size_t i = 0; i < num_tasks; i++) {
+    if (tasks[i].data_offset > (uint64_t)data_region ||
+        tasks[i].total_bytes > data_region - (size_t)tasks[i].data_offset) {
+      free(tasks);
+      return -1;
+    }
+    if (i > 0u) {
+      uint64_t prev_end =
+          tasks[i - 1u].data_offset + (uint64_t)tasks[i - 1u].total_bytes;
+      if (tasks[i].data_offset < prev_end) {
+        free(tasks);
+        return -1;
+      }
+    }
+    tasks[i].data_ptr = base + data_start + (size_t)tasks[i].data_offset;
+    total_repack_bytes += (uint64_t)tasks[i].total_bytes;
+  }
+
+  int ok = 1;
+  if (num_tasks > 0u) {
+    int threads = n_threads;
+    if (threads < 1)
+      threads = 1;
+    if (threads > REPACK_TILE4_MAX_THREADS)
+      threads = REPACK_TILE4_MAX_THREADS;
+    if ((size_t)threads > num_tasks)
+      threads = (int)num_tasks;
+
+    RepackWorkCtx wctx;
+    wctx.tasks = tasks;
+    wctx.num_tasks = num_tasks;
+    atomic_init(&wctx.next_idx, 0u);
+    atomic_init(&wctx.error, 0);
+
+    pthread_t workers[REPACK_TILE4_MAX_THREADS];
+    int spawned = 0;
+    for (int t = 1; t < threads; t++) {
+      pthread_attr_t attr;
+      int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+      if (attr_ready && g_avail_cpus > 0u) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(g_cpu_ids[(size_t)t % g_avail_cpus], &cpuset);
+        (void)pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
+      }
+#endif
+      int rc = pthread_create(&workers[spawned], attr_ready ? &attr : NULL,
+                              repack_tile4_worker, &wctx);
+      if (attr_ready) {
+        (void)pthread_attr_destroy(&attr);
+      }
+      if (rc == 0) {
+        spawned++;
+      }
+    }
+    (void)repack_tile4_worker(&wctx);
+    for (int t = 0; t < spawned; t++) {
+      pthread_join(workers[t], NULL);
+    }
+    if (atomic_load_explicit(&wctx.error, memory_order_relaxed) != 0) {
+      ok = 0;
+    }
+  }
+
+  free(tasks);
+  if (!ok)
+    return -1;
+
+  uint64_t t1 = monotonic_ns();
+  double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+  fprintf(stderr,
+          "aiah-kvm: repacked %u Q6_K tensors (%.1f MiB) to Q6K_TILE4 in "
+          "%.1f ms\n",
+          (unsigned)num_tasks, (double)total_repack_bytes / (1024.0 * 1024.0),
+          elapsed_ms);
   return 0;
 }
 
@@ -1580,6 +2384,7 @@ int main(int argc, char **argv) {
   const char *high_ram_file = NULL;
   const char *snapshot_load_path = NULL;
   const char *snapshot_save_path = NULL;
+  const char *snapshot_cow_path = NULL;
   const char *cmdline = "";
   uint64_t token_base = DEFAULT_TOKEN_BASE;
   uint64_t model_base = DEFAULT_MODEL_BASE;
@@ -1592,11 +2397,20 @@ int main(int argc, char **argv) {
   int model_fd = -1;
   int draft_fd = -1;
   int vcpus = 1;
+  int repack_tile4 = -1;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
     if (strcmp(arg, "--persistent") == 0) {
       g_persistent = 1;
+      continue;
+    }
+    if (strcmp(arg, "--repack-tile4") == 0) {
+      repack_tile4 = 1;
+      continue;
+    }
+    if (strcmp(arg, "--no-repack-tile4") == 0) {
+      repack_tile4 = 0;
       continue;
     }
     if (i + 1 >= argc) {
@@ -1672,6 +2486,12 @@ int main(int argc, char **argv) {
         return 1;
       }
       snapshot_load_path = val;
+    } else if (strcmp(arg, "--snapshot-cow") == 0) {
+      if (val[0] == '\0') {
+        fprintf(stderr, "aiah-kvm: --snapshot-cow requires a non-empty path\n");
+        return 1;
+      }
+      snapshot_cow_path = val;
     } else if (strcmp(arg, "--snapshot-save") == 0) {
       if (val[0] == '\0') {
         fprintf(stderr, "aiah-kvm: --snapshot-save requires a non-empty path\n");
@@ -1691,9 +2511,20 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (kernel_path == NULL || (!g_persistent && tokens_path == NULL) ||
+  if (repack_tile4 < 0) {
+    const char *env_repack = getenv("AIAH_METAL_REPACK_TILE4");
+    repack_tile4 = (env_repack != NULL && strcmp(env_repack, "1") == 0) ? 1 : 0;
+  }
+
+  if (snapshot_cow_path != NULL && snapshot_load_path != NULL) {
+    fprintf(stderr, "aiah-kvm: --snapshot-cow and --snapshot-load are mutually exclusive\n");
+    return 1;
+  }
+
+  if ((kernel_path == NULL && snapshot_cow_path == NULL) ||
+      (!g_persistent && tokens_path == NULL && snapshot_cow_path == NULL) ||
       model_fd < 0 || mapped_bytes == 0) {
-    fprintf(stderr, "aiah-kvm: --kernel, --tokens (unless --persistent), --model-fd, and --mapped-bytes are required\n");
+    fprintf(stderr, "aiah-kvm: --kernel (unless --snapshot-cow), --tokens (unless --persistent or --snapshot-cow), --model-fd, and --mapped-bytes are required\n");
     return 1;
   }
   if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
@@ -1791,7 +2622,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-#if defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
+#if defined(__linux__) && defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
   if (vcpus > 1 && g_avail_cpus >= (size_t)vcpus) {
     int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
     if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
@@ -1818,29 +2649,49 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // Always back guest low RAM [0..shared_base) with anonymous 2 MiB THP so the
-  // kernel ELF, 25 MiB BSS scratch, and stacks never suffer 4 KiB ext4 EPT
-  // walks or dirty page writeback; only overmap [shared_base..64 MiB) from
-  // --sampler-file for host/guest logits, sync, and token-CSV rendezvous.
-  uint8_t *low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
-                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (low_ram == MAP_FAILED) {
-    perror("mmap low_ram");
-    return 1;
-  }
+  SnapshotHeaderV2 snap_v2_hdr;
+  memset(&snap_v2_hdr, 0, sizeof(snap_v2_hdr));
+  int snap_v2_loaded = 0;
+  int snap_v2_has_vcpu = 0;
+  int snap_cow_fd = -1;
+
+  // Back guest low RAM [0..shared_base) either via zero-copy MAP_PRIVATE CoW
+  // mmap from an AIAH_SNAP_V2 snapshot (--snapshot-cow) or anonymous 2 MiB THP
+  // so cold boots never suffer 4 KiB ext4 EPT walks; only overmap
+  // [shared_base..64 MiB) from --sampler-file for host/guest rendezvous.
+  uint8_t *low_ram = NULL;
+  if (snapshot_cow_path != NULL) {
+    if (open_cow_snapshot_v2(snapshot_cow_path, LOW_RAM_BYTES, mapped_bytes,
+                             &snap_v2_hdr, &low_ram, &snap_cow_fd) < 0) {
+      return 1;
+    }
+    snap_v2_loaded = 1;
+    snap_v2_has_vcpu =
+        (snap_v2_hdr.f.vcpu_count >= 1U &&
+         (snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_HAS_VCPU) != 0U);
+  } else {
+    low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (low_ram == MAP_FAILED) {
+      perror("mmap low_ram");
+      return 1;
+    }
 #ifdef MADV_HUGEPAGE
-  (void)madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE);
+    (void)madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE);
 #endif
+  }
   if (sampler_file != NULL) {
     int sfd = open(sampler_file, O_RDWR | O_CLOEXEC);
     if (sfd < 0) {
       perror("open --sampler-file");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
     struct stat st;
     if (fstat(sfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < LOW_RAM_BYTES) {
       fprintf(stderr, "aiah-kvm: --sampler-file smaller than LOW_RAM_BYTES\n");
       close(sfd);
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
     uint64_t shared_base = LOW_ANON_BYTES;
@@ -1853,76 +2704,130 @@ int main(int argc, char **argv) {
     close(sfd);
     if (shared == MAP_FAILED) {
       perror("mmap --sampler-file");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
 #ifdef MADV_HUGEPAGE
     (void)madvise(shared, shared_len, MADV_HUGEPAGE);
 #endif
   }
-  if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0)
+  if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0) {
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
+  }
   g_low_ram = low_ram;
 
   uint8_t *cache_ptr = NULL;
-  if (high_ram_file != NULL) {
-    int hfd = open(high_ram_file, O_RDWR | O_CLOEXEC);
-    if (hfd < 0) {
-      perror("open --high-ram-file");
-      return 1;
+  int cache_cow_mapped = 0;
+  if (snap_cow_fd >= 0 && high_ram_file == NULL &&
+      snap_v2_hdr.f.cache_bytes == cache_ram_bytes && cache_ram_bytes > 0ULL) {
+    cache_ptr = (uint8_t *)mmap(
+        NULL, (size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_NORESERVE, snap_cow_fd,
+        (off_t)(SNAPSHOT_V2_HEADER_BYTES + snap_v2_hdr.f.ram_bytes));
+    if (cache_ptr != MAP_FAILED) {
+      cache_cow_mapped = 1;
     }
-    struct stat st;
-    if (fstat(hfd, &st) < 0 || st.st_size < 0 ||
-        (uint64_t)st.st_size < cache_ram_bytes) {
-      fprintf(stderr, "aiah-kvm: --high-ram-file smaller than cache RAM\n");
-      close(hfd);
-      return 1;
-    }
-    if (g_persistent) {
-      g_high_ram_fd = hfd;
+  }
+  if (!cache_cow_mapped) {
+    if (high_ram_file != NULL) {
+      int hfd = open(high_ram_file, O_RDWR | O_CLOEXEC);
+      if (hfd < 0) {
+        perror("open --high-ram-file");
+        if (snap_cow_fd >= 0) close(snap_cow_fd);
+        return 1;
+      }
+      struct stat st;
+      if (fstat(hfd, &st) < 0 || st.st_size < 0 ||
+          (uint64_t)st.st_size < cache_ram_bytes) {
+        fprintf(stderr, "aiah-kvm: --high-ram-file smaller than cache RAM\n");
+        close(hfd);
+        if (snap_cow_fd >= 0) close(snap_cow_fd);
+        return 1;
+      }
+      if (g_persistent) {
+        g_high_ram_fd = hfd;
+        cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      } else {
+        cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+        close(hfd);
+      }
+    } else {
       cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    } else {
-      cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
-      close(hfd);
     }
-  } else {
-    cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
   if (cache_ptr == MAP_FAILED) {
     perror("mmap cache RAM");
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
+  }
+  if (!cache_cow_mapped && snap_cow_fd >= 0 && snap_v2_hdr.f.cache_bytes > 0ULL &&
+      snap_v2_hdr.f.cache_bytes <= cache_ram_bytes) {
+    if (pread_exact(snap_cow_fd, cache_ptr, (size_t)snap_v2_hdr.f.cache_bytes,
+                    (off_t)(SNAPSHOT_V2_HEADER_BYTES + snap_v2_hdr.f.ram_bytes)) < 0) {
+      perror("pread snapshot cache");
+      close(snap_cow_fd);
+      return 1;
+    }
   }
 #ifdef MADV_HUGEPAGE
   (void)madvise(cache_ptr, (size_t)cache_ram_bytes, MADV_HUGEPAGE);
 #endif
   g_cache_ptr = cache_ptr;
   g_cache_ram_bytes = cache_ram_bytes;
-  if (set_memory_region(vm_fd, 1, LOW_RAM_BYTES, cache_ram_bytes, cache_ptr, 0) < 0)
+  if (set_memory_region(vm_fd, 1, LOW_RAM_BYTES, cache_ram_bytes, cache_ptr, 0) < 0) {
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
+  }
 
   struct stat model_st;
   if (fstat(model_fd, &model_st) < 0 || model_st.st_size <= 0 ||
       (uint64_t)model_st.st_size > UINT64_MAX - 4095ULL) {
     fprintf(stderr, "aiah-kvm: invalid model fd\n");
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
   }
   uint64_t model_aligned_bytes =
       ((uint64_t)model_st.st_size + 4095ULL) & ~4095ULL;
   if (model_aligned_bytes < mapped_bytes) {
     fprintf(stderr, "aiah-kvm: model fd smaller than --mapped-bytes\n");
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
   }
-  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
+  int model_prot = repack_tile4 ? (PROT_READ | PROT_WRITE) : PROT_READ;
+  int model_flags = repack_tile4 ? MAP_PRIVATE : MAP_SHARED;
+  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, model_prot, model_flags, model_fd, 0);
   if (model_ptr == MAP_FAILED) {
     perror("mmap model");
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
   }
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
 #endif
-  if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
+  if (repack_tile4) {
+    size_t repack_bytes = (uint64_t)model_st.st_size < mapped_bytes
+                              ? (size_t)model_st.st_size
+                              : (size_t)mapped_bytes;
+    int repack_threads = REPACK_TILE4_MAX_THREADS;
+    if (repack_gguf_q6k_to_tile4((uint8_t *)model_ptr, repack_bytes,
+                                 repack_threads) < 0) {
+      fprintf(stderr,
+              "aiah-kvm: warning: --repack-tile4 skipped (invalid or non-v3 "
+              "GGUF)\n");
+    }
+    if (mprotect(model_ptr, (size_t)mapped_bytes, PROT_READ) < 0) {
+      perror("mprotect model PROT_READ");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
+      return 1;
+    }
+  }
+  if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0) {
+    if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
+  }
 
   uint8_t *tail_ptr = NULL;
   if (tail_ram_bytes > 0) {
@@ -1930,13 +2835,16 @@ int main(int argc, char **argv) {
                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (tail_ptr == MAP_FAILED) {
       perror("mmap tail RAM");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
 #ifdef MADV_HUGEPAGE
     (void)madvise(tail_ptr, (size_t)tail_ram_bytes, MADV_HUGEPAGE);
 #endif
-    if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
+    if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0) {
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
+    }
   }
 
   void *draft_ptr = NULL;
@@ -1946,54 +2854,113 @@ int main(int argc, char **argv) {
     if (fstat(draft_fd, &draft_st) < 0 || draft_st.st_size < 0 ||
         (uint64_t)draft_st.st_size < draft_bytes) {
       fprintf(stderr, "aiah-kvm: draft fd smaller than --draft-bytes\n");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
     draft_ptr = mmap_aligned_2m((size_t)draft_map_bytes, PROT_READ, MAP_SHARED, draft_fd, 0);
     if (draft_ptr == MAP_FAILED) {
       perror("mmap draft model");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
     }
 #ifdef MADV_HUGEPAGE
     (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_HUGEPAGE);
 #endif
-    if (set_memory_region(vm_fd, 4, draft_base, draft_map_bytes, draft_ptr, KVM_MEM_READONLY) < 0)
+    if (set_memory_region(vm_fd, 4, draft_base, draft_map_bytes, draft_ptr, KVM_MEM_READONLY) < 0) {
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
+    }
 
-    draft_cache_ptr = mmap_aligned_2m((size_t)draft_cache_bytes, PROT_READ | PROT_WRITE,
-                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    int draft_cow_mapped = 0;
+    if (snap_cow_fd >= 0 && snap_v2_hdr.f.draft_cache_bytes == draft_cache_bytes &&
+        draft_cache_bytes > 0ULL) {
+      draft_cache_ptr = mmap(
+          NULL, (size_t)draft_cache_bytes, PROT_READ | PROT_WRITE,
+          MAP_PRIVATE | MAP_NORESERVE, snap_cow_fd,
+          (off_t)(SNAPSHOT_V2_HEADER_BYTES + snap_v2_hdr.f.ram_bytes +
+                  snap_v2_hdr.f.cache_bytes));
+      if (draft_cache_ptr != MAP_FAILED) {
+        draft_cow_mapped = 1;
+      }
+    }
+    if (!draft_cow_mapped) {
+      draft_cache_ptr = mmap_aligned_2m((size_t)draft_cache_bytes, PROT_READ | PROT_WRITE,
+                                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
     if (draft_cache_ptr == MAP_FAILED) {
       perror("mmap draft cache RAM");
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
+    }
+    if (!draft_cow_mapped && snap_cow_fd >= 0 &&
+        snap_v2_hdr.f.draft_cache_bytes > 0ULL &&
+        snap_v2_hdr.f.draft_cache_bytes <= draft_cache_bytes) {
+      if (pread_exact(snap_cow_fd, draft_cache_ptr,
+                      (size_t)snap_v2_hdr.f.draft_cache_bytes,
+                      (off_t)(SNAPSHOT_V2_HEADER_BYTES + snap_v2_hdr.f.ram_bytes +
+                              snap_v2_hdr.f.cache_bytes)) < 0) {
+        perror("pread snapshot draft cache");
+        close(snap_cow_fd);
+        return 1;
+      }
     }
 #ifdef MADV_HUGEPAGE
     (void)madvise(draft_cache_ptr, (size_t)draft_cache_bytes, MADV_HUGEPAGE);
 #endif
-    if (set_memory_region(vm_fd, 5, draft_cache_base, draft_cache_bytes, draft_cache_ptr, 0) < 0)
+    if (set_memory_region(vm_fd, 5, draft_cache_base, draft_cache_bytes, draft_cache_ptr, 0) < 0) {
+      if (snap_cow_fd >= 0) close(snap_cow_fd);
       return 1;
+    }
     g_draft_cache_ptr = (uint8_t *)draft_cache_ptr;
     g_draft_cache_bytes = draft_cache_bytes;
   }
 
+  if (snap_cow_fd >= 0) {
+    close(snap_cow_fd);
+    snap_cow_fd = -1;
+  }
+
   if (snapshot_load_path != NULL) {
-    (void)load_ram_snapshot(snapshot_load_path, mapped_bytes, cache_ptr,
-                            cache_ram_bytes, (uint8_t *)draft_cache_ptr,
-                            g_draft_cache_bytes);
+    int loaded_v2 = 0;
+    if (load_ram_snapshot(snapshot_load_path, mapped_bytes, low_ram,
+                          LOW_RAM_BYTES, cache_ptr, cache_ram_bytes,
+                          (uint8_t *)draft_cache_ptr, g_draft_cache_bytes,
+                          &snap_v2_hdr, &loaded_v2) == 0 &&
+        loaded_v2) {
+      snap_v2_loaded = 1;
+      snap_v2_has_vcpu =
+          (snap_v2_hdr.f.vcpu_count >= 1U &&
+           (snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_HAS_VCPU) != 0U);
+    }
   }
 
   uint64_t entry = 0;
-  if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
-    return 1;
+  if (snap_v2_has_vcpu) {
+    entry = snap_v2_hdr.f.entry_rip;
+  } else {
+    if (kernel_path != NULL) {
+      if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
+        return 1;
+    } else if (snap_v2_loaded && snap_v2_hdr.f.entry_rip < LOW_RAM_BYTES) {
+      entry = snap_v2_hdr.f.entry_rip;
+    } else {
+      fprintf(stderr, "aiah-kvm: --kernel is required when snapshot has no vCPU state\n");
+      return 1;
+    }
+  }
   if (tokens_path != NULL &&
       load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
     return 1;
   if (tail_path != NULL && (tail_ptr == NULL || load_blob(tail_path, tail_ptr, tail_ram_bytes, 0) < 0))
     return 1;
 
-  memset(low_ram + MULTIBOOT_INFO_ADDR, 0, 128);
-  memcpy(low_ram + MULTIBOOT_CMDLINE_ADDR, cmdline, cmdline_len);
-  uint32_t *mb = (uint32_t *)(void *)(low_ram + MULTIBOOT_INFO_ADDR);
-  mb[0] = MULTIBOOT_INFO_CMDLINE;
-  mb[4] = (uint32_t)MULTIBOOT_CMDLINE_ADDR;
+  if (!snap_v2_has_vcpu) {
+    memset(low_ram + MULTIBOOT_INFO_ADDR, 0, 128);
+    memcpy(low_ram + MULTIBOOT_CMDLINE_ADDR, cmdline, cmdline_len);
+    uint32_t *mb = (uint32_t *)(void *)(low_ram + MULTIBOOT_INFO_ADDR);
+    mb[0] = MULTIBOOT_INFO_CMDLINE;
+    mb[4] = (uint32_t)MULTIBOOT_CMDLINE_ADDR;
+  }
 
 #ifdef __linux__
   // Request host kernel permission for guest AMX-TILE / AMX-INT8 XSTATE
@@ -2054,85 +3021,110 @@ int main(int argc, char **argv) {
     }
 
     if (i == 0) {
-      struct kvm_sregs sregs;
-      if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) < 0) {
-        perror("KVM_GET_SREGS");
-        return 1;
-      }
-      sregs.cr0 = 0x31ULL;
-      sregs.tr = (struct kvm_segment){
-          .base = 0,
-          .limit = 0xffffU,
-          .selector = 0x18,
-          .type = 0xb,
-          .present = 1,
-          .dpl = 0,
-          .db = 0,
-          .s = 0,
-          .l = 0,
-          .g = 0,
-          .avl = 0,
-          .unusable = 0,
-      };
-      sregs.ldt = (struct kvm_segment){
-          .base = 0,
-          .limit = 0,
-          .selector = 0,
-          .type = 0x2,
-          .present = 0,
-          .unusable = 1,
-      };
-      sregs.cs = (struct kvm_segment){
-          .base = 0,
-          .limit = 0xffffffffU,
-          .selector = 0x08,
-          .type = 0xb,
-          .present = 1,
-          .dpl = 0,
-          .db = 1,
-          .s = 1,
-          .l = 0,
-          .g = 1,
-          .avl = 0,
-          .unusable = 0,
-      };
-      struct kvm_segment data_seg = {
-          .base = 0,
-          .limit = 0xffffffffU,
-          .selector = 0x10,
-          .type = 0x3,
-          .present = 1,
-          .dpl = 0,
-          .db = 1,
-          .s = 1,
-          .l = 0,
-          .g = 1,
-          .avl = 0,
-          .unusable = 0,
-      };
-      sregs.ds = data_seg;
-      sregs.es = data_seg;
-      sregs.fs = data_seg;
-      sregs.gs = data_seg;
-      sregs.ss = data_seg;
-      if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) < 0) {
-        perror("KVM_SET_SREGS");
-        return 1;
-      }
+      if (snap_v2_has_vcpu) {
+#ifdef __linux__
+        if (ioctl(vcpu_fd, KVM_SET_SREGS, &snap_v2_hdr.f.bsp_sregs) < 0) {
+          perror("KVM_SET_SREGS (snapshot)");
+          return 1;
+        }
+        if (ioctl(vcpu_fd, KVM_SET_REGS, &snap_v2_hdr.f.bsp_regs) < 0) {
+          perror("KVM_SET_REGS (snapshot)");
+          return 1;
+        }
+        if (ioctl(vcpu_fd, KVM_SET_FPU, &snap_v2_hdr.f.bsp_fpu) < 0) {
+          perror("KVM_SET_FPU (snapshot)");
+          return 1;
+        }
+        if ((snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_HAS_XCRS) != 0U) {
+          if (ioctl(vcpu_fd, KVM_SET_XCRS, &snap_v2_hdr.f.bsp_xcrs) < 0) {
+            fprintf(stderr,
+                    "aiah-kvm: warning: KVM_SET_XCRS (snapshot) failed: %s "
+                    "(continuing)\n",
+                    strerror(errno));
+          }
+        }
+#endif
+      } else {
+        struct kvm_sregs sregs;
+        if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) < 0) {
+          perror("KVM_GET_SREGS");
+          return 1;
+        }
+        sregs.cr0 = 0x31ULL;
+        sregs.tr = (struct kvm_segment){
+            .base = 0,
+            .limit = 0xffffU,
+            .selector = 0x18,
+            .type = 0xb,
+            .present = 1,
+            .dpl = 0,
+            .db = 0,
+            .s = 0,
+            .l = 0,
+            .g = 0,
+            .avl = 0,
+            .unusable = 0,
+        };
+        sregs.ldt = (struct kvm_segment){
+            .base = 0,
+            .limit = 0,
+            .selector = 0,
+            .type = 0x2,
+            .present = 0,
+            .unusable = 1,
+        };
+        sregs.cs = (struct kvm_segment){
+            .base = 0,
+            .limit = 0xffffffffU,
+            .selector = 0x08,
+            .type = 0xb,
+            .present = 1,
+            .dpl = 0,
+            .db = 1,
+            .s = 1,
+            .l = 0,
+            .g = 1,
+            .avl = 0,
+            .unusable = 0,
+        };
+        struct kvm_segment data_seg = {
+            .base = 0,
+            .limit = 0xffffffffU,
+            .selector = 0x10,
+            .type = 0x3,
+            .present = 1,
+            .dpl = 0,
+            .db = 1,
+            .s = 1,
+            .l = 0,
+            .g = 1,
+            .avl = 0,
+            .unusable = 0,
+        };
+        sregs.ds = data_seg;
+        sregs.es = data_seg;
+        sregs.fs = data_seg;
+        sregs.gs = data_seg;
+        sregs.ss = data_seg;
+        if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) < 0) {
+          perror("KVM_SET_SREGS");
+          return 1;
+        }
 
-      struct kvm_regs regs;
-      if (ioctl(vcpu_fd, KVM_GET_REGS, &regs) < 0) {
-        perror("KVM_GET_REGS");
-        return 1;
-      }
-      memset(&regs, 0, sizeof(regs));
-      regs.rip = entry;
-      regs.rax = MULTIBOOT_BOOTLOADER_MAGIC;
-      regs.rbx = MULTIBOOT_INFO_ADDR;
-      regs.rflags = 0x2ULL;
-      if (ioctl(vcpu_fd, KVM_SET_REGS, &regs) < 0) {
-        perror("KVM_SET_REGS");
-        return 1;
+        struct kvm_regs regs;
+        if (ioctl(vcpu_fd, KVM_GET_REGS, &regs) < 0) {
+          perror("KVM_GET_REGS");
+          return 1;
+        }
+        memset(&regs, 0, sizeof(regs));
+        regs.rip = entry;
+        regs.rax = MULTIBOOT_BOOTLOADER_MAGIC;
+        regs.rbx = MULTIBOOT_INFO_ADDR;
+        regs.rflags = 0x2ULL;
+        if (ioctl(vcpu_fd, KVM_SET_REGS, &regs) < 0) {
+          perror("KVM_SET_REGS");
+          return 1;
+        }
       }
     } else {
       struct kvm_mp_state mp = {
@@ -2234,10 +3226,13 @@ int main(int argc, char **argv) {
   }
   flush_stdout();
   int status = atomic_load_explicit(&g_exit_code, memory_order_acquire);
-  if (snapshot_save_path != NULL && status == 0) {
-    (void)save_ram_snapshot(snapshot_save_path, mapped_bytes, cache_ptr,
-                            cache_ram_bytes, (const uint8_t *)draft_cache_ptr,
-                            g_draft_cache_bytes);
+  if (snapshot_save_path != NULL && (status == 0 || status == 33)) {
+    (void)save_ram_snapshot_v2(snapshot_save_path, g_vcpus[0].vcpu_fd,
+                               (uint32_t)vcpus, entry, mapped_bytes,
+                               low_ram, LOW_RAM_BYTES, cache_ptr,
+                               cache_ram_bytes,
+                               (const uint8_t *)draft_cache_ptr,
+                               g_draft_cache_bytes);
   }
   if (draft_cache_ptr != NULL) {
     g_draft_cache_ptr = NULL;

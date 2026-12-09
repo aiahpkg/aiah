@@ -49,6 +49,7 @@ import {
   vocab,
   waitForReadyFile,
 } from './stage.mts'
+import type { PhaseCyclesSummary } from './serve/roofline-report.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('.', import.meta.url))
 export class PinIntegrityError extends Error {}
@@ -1993,6 +1994,132 @@ async function pullGuest(
     )
   }
 }
+export const SAMPLER_PHASE_CYCLES_OFFSET = 128
+export const SAMPLER_PHASE_CYCLES_BYTES = 64
+export const SAMPLER_DIFF_TRIE_OFFSET = 131_072
+export const SAMPLER_DIFF_TRIE_MAX_BYTES = 32_768
+const DIFF_TRIE_HEADER_BYTES = 16
+
+export interface KvmFeatureOptions {
+  readonly snapshotCowPath?: string | undefined
+  readonly snapshotSavePath?: string | undefined
+  readonly repackTile4?: boolean | undefined
+  readonly env?: NodeJS.ProcessEnv | undefined
+}
+
+export interface ShmPhaseCyclesReading extends PhaseCyclesSummary {
+  readonly prefill: number
+  readonly specVerify: number
+  readonly mtpDraft: number
+  readonly lmHead: number
+  readonly sampler: number
+  readonly diffTrieHits: number
+  readonly diffTrieDrafted: number
+  readonly reserved: number
+  readonly phaseCycles: PhaseCyclesSummary
+}
+
+export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
+  const env = options.env ?? process.env
+  const snapshotCowPath = (
+    options.snapshotCowPath ?? env['AIAH_METAL_SNAPSHOT_COW']
+  )?.trim()
+  const snapshotSavePath = (
+    options.snapshotSavePath ?? env['AIAH_METAL_SNAPSHOT_SAVE']
+  )?.trim()
+  const repackTile4 =
+    options.repackTile4 ?? env['AIAH_METAL_REPACK_TILE4'] === '1'
+  const args: string[] = []
+  if (snapshotCowPath) {
+    args.push('--snapshot-cow', snapshotCowPath)
+  }
+  if (snapshotSavePath) {
+    args.push('--snapshot-save', snapshotSavePath)
+  }
+  if (repackTile4) {
+    args.push('--repack-tile4')
+  }
+  return args
+}
+
+export function writeDiffTrieToShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+  trieBuf: Uint8Array,
+): void {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  if (trieBuf.byteLength > SAMPLER_DIFF_TRIE_MAX_BYTES) {
+    throw new RangeError(
+      `Diff-trie buffer (${String(trieBuf.byteLength)} B) exceeds ${String(SAMPLER_DIFF_TRIE_MAX_BYTES)} B limit`,
+    )
+  }
+  const base = syncOffset + SAMPLER_DIFF_TRIE_OFFSET
+  const requiredBytes = Math.max(DIFF_TRIE_HEADER_BYTES, trieBuf.byteLength)
+  if (base + requiredBytes > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for diff-trie write at offset ${String(base)}`,
+    )
+  }
+  if (trieBuf.byteLength === 0) {
+    shmView.fill(0, base, base + DIFF_TRIE_HEADER_BYTES)
+    return
+  }
+  shmView.set(trieBuf, base)
+}
+
+export function readPhaseCyclesFromShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+): ShmPhaseCyclesReading {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  const base = syncOffset + SAMPLER_PHASE_CYCLES_OFFSET
+  if (base + SAMPLER_PHASE_CYCLES_BYTES > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for phase cycles at offset ${String(base)}`,
+    )
+  }
+  const view = new DataView(
+    shmView.buffer,
+    shmView.byteOffset + base,
+    SAMPLER_PHASE_CYCLES_BYTES,
+  )
+  const prefill = Number(view.getBigUint64(0, true))
+  const specVerify = Number(view.getBigUint64(8, true))
+  const mtpDraft = Number(view.getBigUint64(16, true))
+  const lmHead = Number(view.getBigUint64(24, true))
+  const sampler = Number(view.getBigUint64(32, true))
+  const diffTrieHits = Number(view.getBigUint64(40, true))
+  const diffTrieDrafted = Number(view.getBigUint64(48, true))
+  const reserved = Number(view.getBigUint64(56, true))
+  const phaseCycles: PhaseCyclesSummary = {
+    prefill,
+    specVerify,
+    mtpDraft,
+    lmHead,
+    sampler,
+  }
+  return {
+    ...phaseCycles,
+    prefill,
+    specVerify,
+    mtpDraft,
+    lmHead,
+    sampler,
+    diffTrieHits,
+    diffTrieDrafted,
+    reserved,
+    phaseCycles,
+  }
+}
+
 interface GuestRunEnv {
   readonly context: number
   readonly requestedVcpus: number
@@ -2001,6 +2128,7 @@ interface GuestRunEnv {
   readonly reuseTokens: number
   readonly saveTokens: number
   readonly checkpointStride: number | undefined
+  readonly kvmFeatures: KvmFeatureOptions
 }
 
 function validateSparseRamFile(
@@ -2098,6 +2226,12 @@ function parseGuestRunEnv(): GuestRunEnv {
     reuseTokens,
     saveTokens,
     checkpointStride,
+    kvmFeatures: {
+      snapshotCowPath: process.env.AIAH_METAL_SNAPSHOT_COW,
+      snapshotSavePath: process.env.AIAH_METAL_SNAPSHOT_SAVE,
+      repackTile4: process.env.AIAH_METAL_REPACK_TILE4 === '1',
+      env: process.env,
+    },
   }
 }
 
@@ -2195,6 +2329,7 @@ function buildNativeKvmArgs(
   vcpus: number,
   samplerPath: string | undefined,
   highRamPath: string | undefined,
+  kvmFeatures?: KvmFeatureOptions,
 ): string[] {
   const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
   const kvmRamSize = lowRamLimit + kvmMappedBytes
@@ -2215,6 +2350,7 @@ function buildNativeKvmArgs(
     String(kvmRamSize),
     ...(samplerPath === undefined ? [] : ['--sampler-file', samplerPath]),
     ...(highRamPath === undefined ? [] : ['--high-ram-file', highRamPath]),
+    ...(kvmFeatures === undefined ? [] : buildKvmFeatureArgs(kvmFeatures)),
     '--vcpus',
     String(vcpus),
     '--cmdline',
@@ -2372,6 +2508,7 @@ async function runGuestVm(
           vcpus,
           env.samplerPath,
           env.highRamPath,
+          env.kvmFeatures,
         )
       : buildQemuVmArgs(
           tokensFile,

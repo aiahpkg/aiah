@@ -88,6 +88,47 @@ jobs:
         env:
           ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
         run: node scripts/boot/metal/check/review.mts "$ENDPOINT" --with-tools
+      - name: Append Roofline X-Ray step summary
+        if: always()
+        shell: bash
+        run: |
+          node -e '
+            (async () => {
+              const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+              const summary = process.env.GITHUB_STEP_SUMMARY;
+              const tmp = process.env.RUNNER_TEMP || "";
+              const logPath = [`${tmp}/metal-serve.log`, `${tmp}/aiah-metal.log`].find(p => p && existsSync(p));
+              if (!summary || !logPath) return;
+              const { renderRooflineStepSummary } = await import("./scripts/boot/metal/serve/roofline-report.mts");
+              let isa;
+              const calls = [];
+              for (const line of readFileSync(logPath, "utf8").split(/\r?\n/)) {
+                if (!line.startsWith("metal-generation ")) continue;
+                try {
+                  const r = JSON.parse(line.slice("metal-generation ".length));
+                  if (typeof r.isa === "string" && r.isa) isa = r.isa;
+                  calls.push({
+                    inputTokens: r.input_tokens,
+                    reusedPrefixTokens: r.reused_prefix_tokens,
+                    outputTokens: r.output_tokens ?? 0,
+                    totalMs: r.total_ms ?? 0,
+                    decodeTokS: r.decode_tok_s,
+                    specEvents: r.spec_events,
+                    specAcceptedDrafts: r.spec_accepted_drafts,
+                    specAcceptAvg: r.spec_accept_avg,
+                    draftAccepted: r.draft_accepted,
+                    draftDrafted: r.draft_drafted,
+                    draftHitPct: r.draft_hit_pct,
+                    estDramGbS: r.est_dram_gb_s,
+                    activeMs: Math.max(1, (r.total_ms ?? 0) - (r.prefix_wait_ms ?? 0) - (r.warm_wait_ms ?? 0)),
+                  });
+                } catch {}
+              }
+              if (calls.length > 0) {
+                appendFileSync(summary, renderRooflineStepSummary(calls, { title: "Aiah Metal Roofline X-Ray (Review)", isa }) + "\n");
+              }
+            })().catch(() => {});
+          ' || true
 
   metal-check:
     if: inputs.sweep == 'metal'
@@ -808,6 +849,42 @@ jobs:
           node scripts/boot/metal/check/review.mts http://127.0.0.1:8403/v1 --with-tools
           stop_serve
           grep -E '^metal-generation ' "$RUNNER_TEMP/metal-serve.log" | tail -20 || true
+          node -e '
+            (async () => {
+              const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+              const summary = process.env.GITHUB_STEP_SUMMARY;
+              const logPath = `${process.env.RUNNER_TEMP || ""}/metal-serve.log`;
+              if (!summary || !existsSync(logPath)) return;
+              const { renderRooflineStepSummary } = await import("./scripts/boot/metal/serve/roofline-report.mts");
+              let isa;
+              const calls = [];
+              for (const line of readFileSync(logPath, "utf8").split(/\r?\n/)) {
+                if (!line.startsWith("metal-generation ")) continue;
+                try {
+                  const r = JSON.parse(line.slice("metal-generation ".length));
+                  if (typeof r.isa === "string" && r.isa) isa = r.isa;
+                  calls.push({
+                    inputTokens: r.input_tokens,
+                    reusedPrefixTokens: r.reused_prefix_tokens,
+                    outputTokens: r.output_tokens ?? 0,
+                    totalMs: r.total_ms ?? 0,
+                    decodeTokS: r.decode_tok_s,
+                    specEvents: r.spec_events,
+                    specAcceptedDrafts: r.spec_accepted_drafts,
+                    specAcceptAvg: r.spec_accept_avg,
+                    draftAccepted: r.draft_accepted,
+                    draftDrafted: r.draft_drafted,
+                    draftHitPct: r.draft_hit_pct,
+                    estDramGbS: r.est_dram_gb_s,
+                    activeMs: Math.max(1, (r.total_ms ?? 0) - (r.prefix_wait_ms ?? 0) - (r.warm_wait_ms ?? 0)),
+                  });
+                } catch {}
+              }
+              if (calls.length > 0) {
+                appendFileSync(summary, renderRooflineStepSummary(calls, { title: "Aiah Metal Roofline X-Ray (Publish)", isa }) + "\n");
+              }
+            })().catch(() => {});
+          ' || true
           save_pids=()
           if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then

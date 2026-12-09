@@ -3301,6 +3301,16 @@ extern float dot_q6_k_batch_slot_avx2(const uint8_t *__restrict__ p,
 #endif
 #endif // AIAH_DEF_AVX2
 
+#if AIAH_MULTI_TU && AIAH_ENABLE_Q6_K && AIAH_ENABLE_BATCH_PREFILL
+extern void dot_q6_k_tile_batch_amx_int8(const uint8_t *__restrict__ base,
+                                         size_t row_bytes, unsigned n_rows,
+                                         unsigned width, unsigned batch_n,
+                                         float out_tile[][AIAH_PREFILL_BATCH]);
+extern void dot_q6_k_tile4_batch_amx_int8(
+    const Q6kTile4Blk *__restrict__ base_blk, unsigned n_rows, unsigned width,
+    unsigned batch_n, float out_tile[][AIAH_PREFILL_BATCH]);
+#endif
+
 // ---------------------------------------------------------------------------
 // AVX-512 VNNI Q6_K: vpermw + vpackssdw + vpmaddwd (zero vpmulld, 1x unpack)
 // ---------------------------------------------------------------------------
@@ -5495,6 +5505,14 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
                                 size_t row_bytes, unsigned n_rows,
                                 unsigned width, unsigned batch_n,
                                 float out_tile[][AIAH_PREFILL_BATCH]) {
+#if AIAH_MULTI_TU
+  if (__builtin_expect(use_amx_int8, 0) && batch_n >= 16u &&
+      (n_rows == 16u || n_rows == 8u)) {
+    dot_q6_k_tile_batch_amx_int8(base, row_bytes, n_rows, width, batch_n,
+                                 out_tile);
+    return;
+  }
+#endif
   unsigned nb = width / 256u;
   if (quant_batch_u8_act) {
     const size_t rb2 = row_bytes * 2u;
@@ -11561,6 +11579,25 @@ matvec_batch_range_direct_avx512(Tensor t, unsigned r_start, unsigned r_end,
         out[(size_t)b * stride + col] = vals0[b];
       r++;
     }
+#if AIAH_MULTI_TU
+    if (__builtin_expect(use_amx_int8, 0) && batch_n >= 16u &&
+        r + 7u < r_end) {
+      float tile[16][AIAH_PREFILL_BATCH] __attribute__((aligned(64)));
+      for (; r + 15u < r_end; r += 16u) {
+        const Q6kTile4Blk *blk =
+            (const Q6kTile4Blk *)(base + (size_t)r * row_bytes);
+        dot_q6_k_tile4_batch_amx_int8(blk, 16u, t.width, batch_n, tile);
+        store_tile16_avx512(tile, out, stride, r - out_row_base, batch_n);
+      }
+      if (r + 7u < r_end) {
+        const Q6kTile4Blk *blk =
+            (const Q6kTile4Blk *)(base + (size_t)r * row_bytes);
+        dot_q6_k_tile4_batch_amx_int8(blk, 8u, t.width, batch_n, tile);
+        store_tile8_avx512(tile, out, stride, r - out_row_base, batch_n);
+        r += 8u;
+      }
+    }
+#endif
     if (quant_batch_u8_act && batch_n >= 1u && batch_n <= 16u) {
       for (; r + 3u < r_end; r += 4u) {
         const Q6kTile4Blk *blk =

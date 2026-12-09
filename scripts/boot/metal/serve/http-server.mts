@@ -9,6 +9,16 @@ import type { AddressInfo } from 'node:net'
 
 import type { ContinuousBatchTelemetry } from './batch-scheduler.mts'
 import { MODEL_ID } from './constants.mts'
+import {
+  formatProofHeader,
+  PROOF_OF_INFERENCE_HEADER_NAME,
+} from './proof-of-inference.mts'
+import type { InferenceReceipt } from './proof-of-inference.mts'
+import { renderRooflineStepSummary } from './roofline-report.mts'
+import type {
+  RooflineCallRecord,
+  RooflineSummaryOptions,
+} from './roofline-report.mts'
 import { isRecord } from './schema.mts'
 import {
   AdapterError,
@@ -31,6 +41,11 @@ const HEALTH_PATHS: ReadonlySet<string> = new Set([
 const MODEL_PATHS: ReadonlySet<string> = new Set(['/models', '/v1/models'])
 
 const METRICS_PATHS: ReadonlySet<string> = new Set(['/metrics', '/v1/metrics'])
+
+const ROOFLINE_METRICS_PATHS: ReadonlySet<string> = new Set([
+  '/metrics/roofline',
+  '/v1/metrics/roofline',
+])
 
 const INPUT_TOKEN_PATHS: ReadonlySet<string> = new Set([
   '/chat/completions/input_tokens',
@@ -66,6 +81,7 @@ export interface HttpCompletionResult {
   readonly finishReason: string
   readonly cachedTokens?: number
   readonly toolCalls?: readonly HttpToolCall[]
+  readonly proof?: InferenceReceipt | undefined
 }
 
 export type HttpTextCallback = (delta: string) => void
@@ -88,6 +104,8 @@ export interface HttpAdapter {
   readonly lastCachedTokens?: number
   readonly maxConcurrentRequests?: number
   getBatchTelemetry?: () => ContinuousBatchTelemetry | null
+  getRooflineRecords?: () => readonly RooflineCallRecord[]
+  getRooflineStepSummary?: (options?: RooflineSummaryOptions) => string
   promptTokens(body: Record<string, unknown>): Promise<number>
   completion(
     body: Record<string, unknown>,
@@ -143,6 +161,7 @@ function sendJson(
   status: number,
   value: unknown,
   closeConnection = false,
+  extraHeaders?: Readonly<Record<string, string>>,
 ): void {
   if (res.destroyed || res.writableEnded) {
     return
@@ -152,12 +171,67 @@ function sendJson(
     'Content-Type': 'application/json',
     'Content-Length': String(payload.byteLength),
     Server: SERVER_VERSION,
+    ...extraHeaders,
   }
   if (closeConnection) {
     headers['Connection'] = 'close'
   }
   res.writeHead(status, headers)
   res.end(payload)
+}
+
+function sendText(
+  res: ServerResponse,
+  status: number,
+  contentType: string,
+  text: string,
+): void {
+  if (res.destroyed || res.writableEnded) {
+    return
+  }
+  const payload = Buffer.from(text, 'utf8')
+  res.writeHead(status, {
+    'Content-Type': contentType,
+    'Content-Length': String(payload.byteLength),
+    Server: SERVER_VERSION,
+  })
+  res.end(payload)
+}
+
+function formatOptionalProofHeader(
+  result: HttpCompletionResult,
+): string | null {
+  if (result.proof === undefined) {
+    return null
+  }
+  try {
+    return formatProofHeader(result.proof)
+  } catch {
+    return null
+  }
+}
+
+function buildProofHeaders(
+  result: HttpCompletionResult,
+): Record<string, string> | undefined {
+  const header = formatOptionalProofHeader(result)
+  return header !== null
+    ? { [PROOF_OF_INFERENCE_HEADER_NAME]: header }
+    : undefined
+}
+
+function parseRequestUrl(rawUrl: string): {
+  readonly pathname: string
+  readonly searchParams: URLSearchParams | null
+} {
+  const queryIndex = rawUrl.indexOf('?')
+  if (queryIndex < 0) {
+    return { pathname: rawUrl, searchParams: null }
+  }
+  return {
+    pathname: rawUrl.slice(0, queryIndex),
+    searchParams: new URLSearchParams(rawUrl.slice(queryIndex + 1)),
+  }
 }
 
 function sendNotFound(res: ServerResponse): number {
@@ -324,6 +398,7 @@ class SseStreamWriter {
   private readonly created: number
   private readonly modelId: string
   private readonly includeUsage: boolean
+  private _proofHeader: string | null = null
 
   constructor(
     res: ServerResponse,
@@ -339,6 +414,10 @@ class SseStreamWriter {
     this.includeUsage = includeUsage
   }
 
+  setProofHeader(header: string | null): void {
+    this._proofHeader = header
+  }
+
   private writeData(payload: unknown): void {
     if (this.res.destroyed || this.res.writableEnded) {
       return
@@ -346,13 +425,17 @@ class SseStreamWriter {
     this.res.write(`data: ${JSON.stringify(payload)}\n\n`)
   }
 
-  private writeChunk(choices: ReadonlyArray<Record<string, unknown>>): void {
+  private writeChunk(
+    choices: ReadonlyArray<Record<string, unknown>>,
+    extraFields?: Readonly<Record<string, unknown>>,
+  ): void {
     const chunk: Record<string, unknown> = {
       id: this.ident,
       object: 'chat.completion.chunk',
       created: this.created,
       model: this.modelId,
       choices,
+      ...extraFields,
     }
     if (this.includeUsage) {
       chunk['usage'] = null
@@ -362,11 +445,15 @@ class SseStreamWriter {
 
   private sendHeadersAndRole(): void {
     this.res.socket?.setNoDelay(true)
-    this.res.writeHead(200, {
+    const headers: Record<string, string> = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Server: SERVER_VERSION,
-    })
+    }
+    if (this._proofHeader !== null) {
+      headers[PROOF_OF_INFERENCE_HEADER_NAME] = this._proofHeader
+    }
+    this.res.writeHead(200, headers)
     this.res.flushHeaders()
     this.writeChunk([
       {
@@ -427,14 +514,21 @@ class SseStreamWriter {
   }
 
   emitFinish(result: HttpCompletionResult, adapter: HttpAdapter): void {
+    const proofHeader = formatOptionalProofHeader(result)
+    if (proofHeader !== null && !this.machine.started) {
+      this.setProofHeader(proofHeader)
+    }
     this.advance(StreamState.FINISHED)
-    this.writeChunk([
-      {
-        index: 0,
-        delta: {},
-        finish_reason: result.finishReason,
-      },
-    ])
+    this.writeChunk(
+      [
+        {
+          index: 0,
+          delta: {},
+          finish_reason: result.finishReason,
+        },
+      ],
+      proofHeader !== null ? { x_aiah_proof: proofHeader } : undefined,
+    )
     if (this.includeUsage) {
       this.writeData({
         id: this.ident,
@@ -459,12 +553,37 @@ class SseStreamWriter {
   }
 }
 
+function handleRooflineMetricsGet(
+  adapter: HttpAdapter,
+  res: ServerResponse,
+  searchParams: URLSearchParams | null,
+): number {
+  if (searchParams?.get('format') === 'json') {
+    const records = adapter.getRooflineRecords?.() ?? []
+    sendJson(res, 200, {
+      status: 'ok',
+      count: records.length,
+      records,
+    })
+    return 200
+  }
+  const markdown =
+    adapter.getRooflineStepSummary?.() ??
+    renderRooflineStepSummary(adapter.getRooflineRecords?.() ?? [])
+  sendText(res, 200, 'text/markdown; charset=utf-8', markdown)
+  return 200
+}
+
 function handleGet(
   adapter: HttpAdapter,
   res: ServerResponse,
   path: string,
   configuredMaxBatch: number | undefined,
 ): number {
+  const { pathname, searchParams } = parseRequestUrl(path)
+  if (ROOFLINE_METRICS_PATHS.has(pathname)) {
+    return handleRooflineMetricsGet(adapter, res, searchParams)
+  }
   if (HEALTH_PATHS.has(path)) {
     const telemetry = adapter.getBatchTelemetry?.() ?? null
     if (telemetry !== null) {
@@ -565,6 +684,7 @@ async function handleStreamingCompletion(
     return 200
   }
   if (structured) {
+    writer.setProofHeader(formatOptionalProofHeader(result))
     writer.emitText(result.text)
   }
   writer.emitFinish(result, adapter)
@@ -581,20 +701,26 @@ async function handleBufferedCompletion(
   modelId: string,
 ): Promise<number> {
   const result = await adapter.completion(body, { signal })
-  sendJson(res, 200, {
-    id: ident,
-    object: 'chat.completion',
-    created,
-    model: modelId,
-    choices: [
-      {
-        index: 0,
-        message: buildCompletionMessage(result),
-        finish_reason: result.finishReason,
-      },
-    ],
-    usage: buildUsagePayload(result, adapter),
-  })
+  sendJson(
+    res,
+    200,
+    {
+      id: ident,
+      object: 'chat.completion',
+      created,
+      model: modelId,
+      choices: [
+        {
+          index: 0,
+          message: buildCompletionMessage(result),
+          finish_reason: result.finishReason,
+        },
+      ],
+      usage: buildUsagePayload(result, adapter),
+    },
+    false,
+    buildProofHeaders(result),
+  )
   return 200
 }
 
@@ -735,8 +861,7 @@ export function createHttpRequestHandler(
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const log = options?.log ?? defaultLog
   const configuredMaxBatch = options?.maxConcurrentRequests
-  return (req, res) =>
-    handleRequest(adapter, req, res, log, configuredMaxBatch)
+  return (req, res) => handleRequest(adapter, req, res, log, configuredMaxBatch)
 }
 
 export function createServer(

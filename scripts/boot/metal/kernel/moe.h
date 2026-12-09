@@ -555,6 +555,34 @@ static inline void moe_group_tokens(const MoeRouteResult *route,
   }
 }
 
+// Build the exact CSR grouping table and sort grp->active_experts[0..n_active-1]
+// by group_count[e] descending with strict ascending expert_id tie-breaking
+// (in-place insertion sort over n_active <= 256: zero heap, deterministic,
+// < 500 ns). Because moe_weighted_reduce_add_shared_strided reduces by
+// ascending rank r = 0..top_k-1 from moe_rank_out, executing hot experts first
+// is 100% 0-ULP bit-exact while improving L2/L3 cache locality.
+static inline void moe_group_tokens_sorted(const MoeRouteResult *route,
+                                           uint32_t batch_n,
+                                           uint32_t n_experts, uint32_t top_k,
+                                           MoeExpertGroup *grp) {
+  moe_group_tokens(route, batch_n, n_experts, top_k, grp);
+  uint32_t n_active = grp->n_active;
+  for (uint32_t i = 1u; i < n_active; i++) {
+    uint16_t key_e = grp->active_experts[i];
+    uint16_t key_cnt = grp->group_count[key_e];
+    uint32_t j = i;
+    while (j > 0u) {
+      uint16_t prev_e = grp->active_experts[j - 1u];
+      uint16_t prev_cnt = grp->group_count[prev_e];
+      if (prev_cnt > key_cnt || (prev_cnt == key_cnt && prev_e < key_e))
+        break;
+      grp->active_experts[j] = prev_e;
+      j--;
+    }
+    grp->active_experts[j] = key_e;
+  }
+}
+
 // i-outer / r-inner deterministic 0-ULP weighted reduction helpers:
 // Keep strict ascending r = 0..top_k-1 separate mul+add order (-ffp-contract=off)
 // while writing dst once per output tile (-87.5% dst RMW traffic at top_k=8).

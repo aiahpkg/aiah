@@ -4,7 +4,7 @@ import type {
   SpawnOptions,
   StdioOptions,
 } from 'node:child_process'
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
   accessSync,
   closeSync,
@@ -14,6 +14,8 @@ import {
   fstatSync,
   ftruncateSync,
   openSync,
+  readdirSync,
+  readFileSync,
   statSync,
   unlinkSync,
 } from 'node:fs'
@@ -50,6 +52,7 @@ import {
   MODEL_BASE_BYTES,
   PAGE_BYTES,
   PERSISTENT_REQ_BYTES,
+  preadExactSync,
   pwriteAllSync,
   resolveModelFamilyProfile,
   SAMPLER_BYTES,
@@ -66,6 +69,11 @@ import {
 } from './constants.mts'
 import type { ModelFamilyProfile } from './constants.mts'
 import {
+  DIFF_TRIE_MAX_BYTES,
+  extractDiffTrieCandidates,
+  packDiffTrieBuffer,
+} from './diff-trie.mts'
+import {
   computePrefixCacheEnabled,
   formatSyncFileInCmd,
   formatSyncFileOutCmd,
@@ -76,6 +84,18 @@ import {
   PrefixCacheManager,
 } from './prefix-cache.mts'
 import type { WarmGuestSyncBridge } from './prefix-cache.mts'
+import {
+  computeInferenceReceipt,
+  formatProofHeader,
+} from './proof-of-inference.mts'
+import type { InferenceReceipt } from './proof-of-inference.mts'
+import { renderRooflineStepSummary } from './roofline-report.mts'
+import type {
+  PhaseCyclesSummary,
+  RooflineCallRecord,
+  RooflineSummaryOptions,
+  TokenProvenanceSummary,
+} from './roofline-report.mts'
 import {
   buildDraftHintFragments,
   buildTemplatePayload,
@@ -118,6 +138,20 @@ const WARM_BOOT_CLOSE_WAIT_MS = 2000
 const COLD_CLOSE_GRACE_MS = 1000
 const DECIMAL_RE = /^\d+$/
 const SIGNED_DECIMAL_RE = /^-?\d+$/
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i
+const PROOF_ISA_RE = /^[a-z0-9._-]+$/i
+const FALLBACK_SHA256 = '0'.repeat(64)
+const MAX_HASHABLE_ELF_BYTES = 32 * 1024 * 1024
+const SAMPLER_PHASE_CYCLES_OFFSET = 128
+const SAMPLER_PHASE_CYCLES_BYTES = 64
+const SAMPLER_DIFF_TRIE_OFFSET = 131_072
+const SAMPLER_DIFF_TRIE_MAX_BYTES = DIFF_TRIE_MAX_BYTES
+const DIFF_TRIE_HEADER_BYTES = 16
+const DIFF_TRIE_CACHE_MAX_ENTRIES = 16
+const DIFF_TRIE_MAX_CANDIDATES = 64
+const DIFF_TRIE_INDIVIDUAL_CAP = 32
+const DIFF_TRIE_MIN_PROMPT_CHARS = 32
+const ROOFLINE_RING_CAPACITY = 64
 
 const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
   'Invalid model or boot input',
@@ -168,6 +202,7 @@ export interface CompletionResult {
   readonly finishReason: FinishReason
   readonly toolCalls: ToolCallResult[]
   readonly cachedTokens: number
+  readonly proof?: InferenceReceipt | undefined
 }
 
 export interface GenerateOptions {
@@ -258,6 +293,12 @@ export interface MetalAdapterOptions {
     | ContinuousBatchExecutor<BatchCompletionRequest, number>
     | undefined
   onBatchWave?: ((stats: BatchWaveStats) => void) | undefined
+  elfSha256?: string | undefined
+  modelSha256?: string | undefined
+  mtpSha256?: string | undefined
+  snapshotCowPath?: string | undefined
+  snapshotSavePath?: string | undefined
+  repackTile4?: boolean | undefined
 }
 
 export interface MetalAdapterInitOptions {
@@ -342,6 +383,7 @@ interface StreamedToolState {
 
 interface TemplateCacheEntry {
   readonly tokens: number[]
+  readonly promptText: string
   readonly opensThink: boolean
   readonly hasGrammarOrTools: boolean
   readonly grammarPrewarmed: boolean
@@ -350,11 +392,14 @@ interface TemplateCacheEntry {
 interface CompletionRequestContext {
   readonly validated: ValidatedCompletionBody
   readonly tokens: number[]
+  readonly promptText: string
   readonly count: number
   readonly promptOpensThink: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
   readonly prefixWaitMs: number
+  readonly startedAt: number
+  readonly rooflineSeqBefore: number
   readonly onText: OnTextCallback | undefined
   readonly onTool: OnToolCallback | undefined
   readonly signal: AbortSignal | undefined
@@ -759,6 +804,212 @@ function buildApplyTemplateRequestPayload(
   return requestPayload
 }
 
+function normalizeDigestHex(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const trimmed = value.trim()
+  return SHA256_HEX_RE.test(trimmed) ? trimmed.toLowerCase() : null
+}
+
+function normalizeProofIsa(value: string | null | undefined): string {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed.length > 0 && PROOF_ISA_RE.test(trimmed)) {
+      return trimmed
+    }
+  }
+  return 'unknown'
+}
+
+function readDigestFileHex(filePath: string): string | null {
+  try {
+    return normalizeDigestHex(readFileSync(filePath, 'utf8'))
+  } catch {
+    return null
+  }
+}
+
+function hashSmallFileSha256(filePath: string): string | null {
+  try {
+    const st = statSync(filePath)
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_HASHABLE_ELF_BYTES) {
+      return null
+    }
+    return createHash('sha256').update(readFileSync(filePath)).digest('hex')
+  } catch {
+    return null
+  }
+}
+
+function findModelDigestInGuestDir(guestDir: string): string | null {
+  const fromFile = readDigestFileHex(join(guestDir, 'model.sha256'))
+  if (fromFile !== null) {
+    return fromFile
+  }
+  try {
+    for (const entry of readdirSync(guestDir)) {
+      if (entry.endsWith('.json') && entry.length === 69) {
+        const stem = entry.slice(0, 64)
+        if (SHA256_HEX_RE.test(stem)) {
+          return stem.toLowerCase()
+        }
+      }
+    }
+  } catch {}
+  return null
+}
+
+function looksLikeCodeOrDiff(text: string): boolean {
+  if (text.length < DIFF_TRIE_MIN_PROMPT_CHARS) {
+    return false
+  }
+  return (
+    text.includes('diff --git ') ||
+    text.includes('+++ b/') ||
+    text.includes('--- a/') ||
+    text.includes('@@ ') ||
+    text.includes('```') ||
+    /\b(?:function|class|interface|export|const|static|struct|def)\s+[A-Za-z_$]/.test(
+      text,
+    )
+  )
+}
+
+function resolveExplicitProofDigests(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly elfSha256: string | null
+  readonly modelSha256: string | null
+  readonly mtpSha256: string | null
+} {
+  return {
+    elfSha256: normalizeDigestHex(
+      options.elfSha256 ?? env['AIAH_METAL_ELF_SHA256'],
+    ),
+    modelSha256: normalizeDigestHex(
+      options.modelSha256 ?? env['AIAH_METAL_MODEL_SHA256'],
+    ),
+    mtpSha256: normalizeDigestHex(
+      options.mtpSha256 ?? env['AIAH_METAL_MTP_SHA256'],
+    ),
+  }
+}
+
+function resolveWarmKvmFeatureArgs(
+  options: {
+    readonly snapshotCowPath?: string | undefined
+    readonly snapshotSavePath?: string | undefined
+    readonly repackTile4?: boolean | undefined
+  },
+  env: NodeJS.ProcessEnv,
+): string[] {
+  const snapshotCowPath = (
+    options.snapshotCowPath ?? env['AIAH_METAL_SNAPSHOT_COW']
+  )?.trim()
+  const snapshotSavePath = (
+    options.snapshotSavePath ?? env['AIAH_METAL_SNAPSHOT_SAVE']
+  )?.trim()
+  const repackTile4 =
+    options.repackTile4 ?? env['AIAH_METAL_REPACK_TILE4'] === '1'
+  const extra: string[] = []
+  if (snapshotCowPath) {
+    extra.push('--snapshot-cow', snapshotCowPath)
+  }
+  if (snapshotSavePath) {
+    extra.push('--snapshot-save', snapshotSavePath)
+  }
+  if (repackTile4) {
+    extra.push('--repack-tile4')
+  }
+  return extra
+}
+
+interface WarmShmPhaseCounters {
+  readonly phaseCycles?: PhaseCyclesSummary | undefined
+  readonly diffTrieHits: number
+  readonly diffTrieDrafted: number
+}
+
+function readWarmShmPhaseCounters(
+  samplerFd: number,
+): WarmShmPhaseCounters | null {
+  try {
+    const raw = preadExactSync(
+      samplerFd,
+      SAMPLER_PHASE_CYCLES_BYTES,
+      SAMPLER_SYNC_BYTES + SAMPLER_PHASE_CYCLES_OFFSET,
+    )
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+    const prefill = Number(view.getBigUint64(0, true))
+    const specVerify = Number(view.getBigUint64(8, true))
+    const mtpDraft = Number(view.getBigUint64(16, true))
+    const lmHead = Number(view.getBigUint64(24, true))
+    const sampler = Number(view.getBigUint64(32, true))
+    const diffTrieHits = Number(view.getBigUint64(40, true))
+    const diffTrieDrafted = Number(view.getBigUint64(48, true))
+    const hasCycles = prefill + specVerify + mtpDraft + lmHead + sampler > 0
+    if (!hasCycles && diffTrieHits === 0 && diffTrieDrafted === 0) {
+      return null
+    }
+    return {
+      phaseCycles: hasCycles
+        ? { prefill, specVerify, mtpDraft, lmHead, sampler }
+        : undefined,
+      diffTrieHits,
+      diffTrieDrafted,
+    }
+  } catch {
+    return null
+  }
+}
+
+function buildRooflineCallRecordFromTelemetry(
+  telemetry: Record<string, unknown>,
+  ctx: GenerateRunContext,
+  totalMs: number,
+  shmCounters: WarmShmPhaseCounters | null,
+): RooflineCallRecord {
+  const activeMs = Math.max(
+    1,
+    totalMs - ctx.prefixWaitMs - (ctx.warmWaitMs ?? 0),
+  )
+  let provenance: TokenProvenanceSummary | undefined
+  if (shmCounters !== null && shmCounters.diffTrieHits > 0) {
+    const mtpAccepted = Math.max(
+      0,
+      ctx.draftAccepted - shmCounters.diffTrieHits,
+    )
+    const targetTokens = Math.max(
+      0,
+      ctx.generated.length - shmCounters.diffTrieHits - mtpAccepted,
+    )
+    provenance = {
+      diffTrie: shmCounters.diffTrieHits,
+      mtp: mtpAccepted,
+      target: targetTokens,
+    }
+  }
+  return {
+    inputTokens: ctx.tokens.length,
+    reusedPrefixTokens: ctx.reuseCheckpoint,
+    outputTokens: ctx.generated.length,
+    totalMs,
+    activeMs: round1(activeMs),
+    decodeTokS: finiteNumber(telemetry['decode_tok_s']) ?? undefined,
+    specEvents: ctx.specEvents > 0 ? ctx.specEvents : undefined,
+    specAcceptedDrafts: ctx.specEvents > 0 ? ctx.specAcceptedDrafts : undefined,
+    specAcceptAvg: finiteNumber(telemetry['spec_accept_avg']) ?? undefined,
+    draftAccepted: ctx.draftDrafted > 0 ? ctx.draftAccepted : undefined,
+    draftDrafted: ctx.draftDrafted > 0 ? ctx.draftDrafted : undefined,
+    draftHitPct: finiteNumber(telemetry['draft_hit_pct']) ?? undefined,
+    estDramGbS: finiteNumber(telemetry['est_dram_gb_s']) ?? undefined,
+    phaseCycles: shmCounters?.phaseCycles,
+    provenance,
+  }
+}
+
 function buildWarmGuestArgs(params: {
   readonly guestDir: string
   readonly context: number
@@ -772,6 +1023,7 @@ function buildWarmGuestArgs(params: {
   readonly highRamPath: string | null
   readonly persistEnabled: boolean
   readonly vcpus: number
+  readonly extraFeatureArgs?: readonly string[] | undefined
 }): string[] {
   let cmdline =
     `tokens= count=1 ignore_eos=0 context=${params.context} ` +
@@ -812,6 +1064,12 @@ function buildWarmGuestArgs(params: {
   // writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
   if (params.persistEnabled && params.highRamPath !== null) {
     args.push('--high-ram-file', params.highRamPath)
+  }
+  if (
+    params.extraFeatureArgs !== undefined &&
+    params.extraFeatureArgs.length > 0
+  ) {
+    args.push(...params.extraFeatureArgs)
   }
   args.push('--vcpus', String(params.vcpus), '--cmdline', cmdline)
   return args
@@ -1007,7 +1265,10 @@ function resolveMaxConcurrentRequests(
   ) {
     return Math.max(
       1,
-      Math.min(MAX_CONCURRENT_REQUESTS, Math.trunc(options.maxConcurrentRequests)),
+      Math.min(
+        MAX_CONCURRENT_REQUESTS,
+        Math.trunc(options.maxConcurrentRequests),
+      ),
     )
   }
   const raw = env['AIAH_METAL_MAX_BATCH']?.trim()
@@ -1802,6 +2063,10 @@ export class MetalAdapter {
   private readonly _nodeBin: string
   private readonly _kvmBin: string | null | undefined
   private readonly _hasExplicitProfile: boolean
+  private readonly _explicitElfSha256: string | null
+  private readonly _explicitModelSha256: string | null
+  private readonly _explicitMtpSha256: string | null
+  private readonly _kvmFeatureArgs: readonly string[]
 
   private _profile: ModelFamilyProfile
   private _vocabSize: number
@@ -1852,6 +2117,18 @@ export class MetalAdapter {
 
   private _pendingReasoningBudget = 0
   private _pendingEndThinkToken = 0
+
+  private _cachedElfSha256: string | null = null
+  private _cachedModelSha256: string | null = null
+  private _cachedMtpSha256: string | null | undefined = undefined
+  private _lastPromptText = ''
+  private _lastIsa: string | null = null
+  private _lastProof: InferenceReceipt | null = null
+  private readonly _rooflineRecords: RooflineCallRecord[] = []
+  private _rooflineSeq = 0
+  private _pendingDiffTrie: Uint8Array | null = null
+  private _diffTrieWritten = false
+  private readonly _diffTrieCache = new Map<string, Uint8Array>()
 
   static resolveDraftModelPath(
     guestDir: string,
@@ -1921,6 +2198,11 @@ export class MetalAdapter {
     this._nodeBin = io.nodeBin
     this._kvmBin = options.kvmBin
     this._devKvmPath = resolveDevKvmPath(options)
+    const digests = resolveExplicitProofDigests(options, this._env)
+    this._explicitElfSha256 = digests.elfSha256
+    this._explicitModelSha256 = digests.modelSha256
+    this._explicitMtpSha256 = digests.mtpSha256
+    this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(options, this._env)
     const explicitFamily =
       options.modelFamily ?? this._env['AIAH_METAL_MODEL_FAMILY']
     this._hasExplicitProfile =
@@ -1985,6 +2267,133 @@ export class MetalAdapter {
 
   getBatchTelemetry(): ContinuousBatchTelemetry | null {
     return this._batchScheduler?.getTelemetry() ?? null
+  }
+
+  get lastProof(): InferenceReceipt | null {
+    return this._lastProof
+  }
+
+  getRooflineRecords(): readonly RooflineCallRecord[] {
+    return [...this._rooflineRecords]
+  }
+
+  getRooflineStepSummary(options?: RooflineSummaryOptions): string {
+    const isa = this._lastIsa ?? this._warmIsa ?? undefined
+    const proof = this._lastProof
+    return renderRooflineStepSummary(this._rooflineRecords, {
+      modelName: this._profile.id,
+      ...(isa !== undefined ? { isa } : {}),
+      ...(proof !== null
+        ? {
+            proofReceiptSha256: proof.receiptSha256,
+            proofHeader: formatProofHeader(proof),
+          }
+        : {}),
+      ...options,
+    })
+  }
+
+  async prepareDiffTrieForPrompt(
+    promptText: string,
+  ): Promise<Uint8Array | null> {
+    if (this._isDiffTrieDisabled() || !looksLikeCodeOrDiff(promptText)) {
+      this._clearPendingDiffTrie()
+      return null
+    }
+    const candidates = extractDiffTrieCandidates(
+      promptText,
+      DIFF_TRIE_MAX_CANDIDATES,
+    )
+    if (candidates.length === 0) {
+      this._clearPendingDiffTrie()
+      return null
+    }
+    const cacheKey = createHash('sha256')
+      .update(candidates.join('\0'), 'utf8')
+      .digest('hex')
+    let packed = this._diffTrieCache.get(cacheKey) ?? null
+    if (packed === null) {
+      packed = await this._buildDiffTrieForCandidates(candidates)
+      if (packed === null) {
+        this._clearPendingDiffTrie()
+        return null
+      }
+      this._storeDiffTrieCache(cacheKey, packed)
+    }
+    this._pendingDiffTrie = packed
+    this._writeDiffTrieToWarmShm(packed)
+    return packed
+  }
+
+  private _isDiffTrieDisabled(): boolean {
+    const raw = (this._env['AIAH_METAL_DISABLE_DIFF_TRIE'] ?? '').toLowerCase()
+    return raw === '1' || raw === 'true'
+  }
+
+  private _clearPendingDiffTrie(): void {
+    this._pendingDiffTrie = null
+    if (this._warmSamplerFd !== null && this._diffTrieWritten) {
+      try {
+        pwriteAllSync(
+          this._warmSamplerFd,
+          Buffer.alloc(DIFF_TRIE_HEADER_BYTES),
+          SAMPLER_SYNC_BYTES + SAMPLER_DIFF_TRIE_OFFSET,
+        )
+        this._diffTrieWritten = false
+      } catch {}
+    }
+  }
+
+  private _writeDiffTrieToWarmShm(packed: Uint8Array): void {
+    if (
+      this._warmSamplerFd === null ||
+      packed.byteLength === 0 ||
+      packed.byteLength > SAMPLER_DIFF_TRIE_MAX_BYTES
+    ) {
+      return
+    }
+    try {
+      pwriteAllSync(
+        this._warmSamplerFd,
+        packed,
+        SAMPLER_SYNC_BYTES + SAMPLER_DIFF_TRIE_OFFSET,
+      )
+      this._diffTrieWritten = true
+    } catch {}
+  }
+
+  private _storeDiffTrieCache(key: string, buf: Uint8Array): void {
+    this._diffTrieCache.delete(key)
+    if (this._diffTrieCache.size >= DIFF_TRIE_CACHE_MAX_ENTRIES) {
+      const oldest = this._diffTrieCache.keys().next().value
+      if (oldest !== undefined) {
+        this._diffTrieCache.delete(oldest)
+      }
+    }
+    this._diffTrieCache.set(key, buf)
+  }
+
+  private async _buildDiffTrieForCandidates(
+    candidates: readonly string[],
+  ): Promise<Uint8Array | null> {
+    if (this._tokenizer === null) {
+      return null
+    }
+    try {
+      let seqs = await this._tokenizeHintFragmentsBatched(candidates)
+      if (seqs === null) {
+        seqs = await this._tokenizeHintFragmentsIndividually(
+          candidates.slice(0, DIFF_TRIE_INDIVIDUAL_CAP),
+        )
+      }
+      if (seqs === null || seqs.length === 0) {
+        return null
+      }
+      const packed = packDiffTrieBuffer(seqs, SAMPLER_DIFF_TRIE_MAX_BYTES)
+      return packed.byteLength <= SAMPLER_DIFF_TRIE_MAX_BYTES ? packed : null
+    } catch {
+      return null
+    }
   }
 
   get profile(): ModelFamilyProfile {
@@ -2230,6 +2639,7 @@ export class MetalAdapter {
       templateKey,
       rawPayload,
       tokens,
+      promptText: applied.promptText,
       opensThink: applied.opensThink,
       preserveState,
       statePreserved:
@@ -2243,6 +2653,7 @@ export class MetalAdapter {
     readonly templateKey: string | null
     readonly rawPayload: Record<string, unknown>
     readonly tokens: readonly number[]
+    readonly promptText: string
     readonly opensThink: boolean
     readonly preserveState: boolean
     readonly statePreserved: boolean
@@ -2259,6 +2670,7 @@ export class MetalAdapter {
     if (params.templateKey !== null) {
       this._setTemplateCacheEntry(params.templateKey, {
         tokens: [...params.tokens],
+        promptText: params.promptText,
         opensThink: params.opensThink,
         hasGrammarOrTools,
         grammarPrewarmed: params.prewarmGrammar || !hasGrammarOrTools,
@@ -2313,6 +2725,7 @@ export class MetalAdapter {
     this._templateCache.delete(templateKey)
     this._templateCache.set(templateKey, entry)
     this.lastPromptOpensThink = entry.opensThink
+    this._lastPromptText = entry.promptText
     return [...entry.tokens]
   }
 
@@ -2566,12 +2979,17 @@ export class MetalAdapter {
 
   private async _tokenizePromptSerialized(
     validated: ValidatedCompletionBody,
-  ): Promise<{ readonly tokens: number[]; readonly promptOpensThink: boolean }> {
+  ): Promise<{
+    readonly tokens: number[]
+    readonly promptText: string
+    readonly promptOpensThink: boolean
+  }> {
     const tokAcquired = await this.transactionLock.acquire(this.lockTimeoutMs)
     if (!tokAcquired) {
       throw new ServerBusyError('The metal guest is busy')
     }
     try {
+      this._lastPromptText = ''
       const tokens = await this.tokenizePrompt(
         validated.messages,
         validated.responseFormat,
@@ -2579,7 +2997,15 @@ export class MetalAdapter {
         validated.toolChoice,
         validated.parallelToolCalls,
       )
-      return { tokens, promptOpensThink: this.lastPromptOpensThink }
+      const promptText =
+        this._lastPromptText.length > 0
+          ? this._lastPromptText
+          : stableStringify(validated.messages)
+      return {
+        tokens,
+        promptText,
+        promptOpensThink: this.lastPromptOpensThink,
+      }
     } finally {
       this.transactionLock.release()
     }
@@ -2590,11 +3016,13 @@ export class MetalAdapter {
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
     const scheduler = this._batchScheduler!
+    const startedAt = performance.now()
+    const rooflineSeqBefore = this._rooflineSeq
     const validated = validateCompletionBody(body, this._vocabSize)
     if (callbacks?.signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
     }
-    const { tokens, promptOpensThink } =
+    const { tokens, promptText, promptOpensThink } =
       await this._tokenizePromptSerialized(validated)
     if (callbacks?.signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
@@ -2607,11 +3035,14 @@ export class MetalAdapter {
     const req: CompletionRequestContext = {
       validated,
       tokens,
+      promptText,
       count,
       promptOpensThink,
       reuseCheckpoint: 0,
       saveCheckpoint: 0,
       prefixWaitMs: 0,
+      startedAt,
+      rooflineSeqBefore,
       onText: callbacks?.onText,
       onTool: callbacks?.onTool,
       signal: callbacks?.signal,
@@ -3335,6 +3766,8 @@ export class MetalAdapter {
     this._pendingClearHints = false
     this._lastSentHintKey = ''
     this._activeDraftHints = []
+    this._pendingDiffTrie = null
+    this._diffTrieWritten = false
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
     reader?.close()
@@ -3491,6 +3924,7 @@ export class MetalAdapter {
           this.prefixCache.prefixCacheDir !== null ||
           this.prefixCache.slotsCacheDir !== null,
         vcpus: resolveVcpus(this._env),
+        extraFeatureArgs: this._kvmFeatureArgs,
       })
       const stdio: StdioOptions =
         draftFd !== null
@@ -3543,6 +3977,7 @@ export class MetalAdapter {
     templatePayload: Record<string, unknown>,
     updateThinkState = true,
   ): Promise<{
+    readonly promptText: string
     readonly opensThink: boolean
     readonly tokens: number[] | null
     readonly statePreserved: boolean
@@ -3567,8 +4002,10 @@ export class MetalAdapter {
     )
     if (updateThinkState) {
       this.lastPromptOpensThink = opensThink
+      this._lastPromptText = prompt
     }
     return {
+      promptText: prompt,
       opensThink,
       tokens: parseOptionalPromptTokens(template['tokens']),
       statePreserved: template['state_preserved'] === true,
@@ -3599,6 +4036,7 @@ export class MetalAdapter {
     if (tokens !== null) {
       this._setTemplateCacheEntry(templateKey, {
         tokens: [...tokens],
+        promptText: applied.promptText,
         opensThink: applied.opensThink,
         hasGrammarOrTools,
         grammarPrewarmed: !hasGrammarOrTools,
@@ -4053,6 +4491,7 @@ export class MetalAdapter {
     } else {
       pwriteAllSync(samplerFd, packUint32(0), SAMPLER_HINT_COUNT_BYTES)
     }
+    this._flushPendingDiffTrieToWarmShm(samplerFd)
     pwriteAllSync(samplerFd, tokenCsv, TOKEN_BASE_BYTES)
     const reqBuf = packPersistentRequest({
       count: ctx.count,
@@ -4069,6 +4508,31 @@ export class MetalAdapter {
       skipSlot0: ctx.skipSlot0,
     })
     pwriteAllSync(samplerFd, reqBuf, PERSISTENT_REQ_BYTES)
+  }
+
+  private _flushPendingDiffTrieToWarmShm(samplerFd: number): void {
+    const pending = this._pendingDiffTrie
+    if (
+      pending !== null &&
+      pending.byteLength > 0 &&
+      pending.byteLength <= SAMPLER_DIFF_TRIE_MAX_BYTES
+    ) {
+      pwriteAllSync(
+        samplerFd,
+        pending,
+        SAMPLER_SYNC_BYTES + SAMPLER_DIFF_TRIE_OFFSET,
+      )
+      this._diffTrieWritten = true
+      return
+    }
+    if (this._diffTrieWritten) {
+      pwriteAllSync(
+        samplerFd,
+        Buffer.alloc(DIFF_TRIE_HEADER_BYTES),
+        SAMPLER_SYNC_BYTES + SAMPLER_DIFF_TRIE_OFFSET,
+      )
+      this._diffTrieWritten = false
+    }
   }
 
   private async _prepareColdRun(
@@ -4741,14 +5205,51 @@ export class MetalAdapter {
     if (this.prefixCache.lastPrefixMismatchAt !== null) {
       telemetry['prefix_mismatch_at'] = this.prefixCache.lastPrefixMismatchAt
     }
+    this._recordTelemetryRoofline(telemetry, ctx, totalMs)
     this._stdoutWrite(`metal-generation ${JSON.stringify(telemetry)}\n`)
+  }
+
+  private _pushRooflineRecord(record: RooflineCallRecord): void {
+    if (this._rooflineRecords.length >= ROOFLINE_RING_CAPACITY) {
+      this._rooflineRecords.shift()
+    }
+    this._rooflineRecords.push(record)
+    this._rooflineSeq += 1
+  }
+
+  private _recordTelemetryRoofline(
+    telemetry: Record<string, unknown>,
+    ctx: GenerateRunContext,
+    totalMs: number,
+  ): void {
+    if (ctx.isa !== null) {
+      this._lastIsa = ctx.isa
+    }
+    if (ctx.errorCode !== 'none' || ctx.generated.length === 0) {
+      return
+    }
+    const shmCounters =
+      ctx.useWarm && this._warmSamplerFd !== null
+        ? readWarmShmPhaseCounters(this._warmSamplerFd)
+        : null
+    this._pushRooflineRecord(
+      buildRooflineCallRecordFromTelemetry(
+        telemetry,
+        ctx,
+        totalMs,
+        shmCounters,
+      ),
+    )
   }
 
   private async _completion(
     body: unknown,
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
+    const startedAt = performance.now()
+    const rooflineSeqBefore = this._rooflineSeq
     const validated = validateCompletionBody(body, this._vocabSize)
+    this._lastPromptText = ''
     const tokens = await this.tokenizePrompt(
       validated.messages,
       validated.responseFormat,
@@ -4756,6 +5257,10 @@ export class MetalAdapter {
       validated.toolChoice,
       validated.parallelToolCalls,
     )
+    const promptText =
+      this._lastPromptText.length > 0
+        ? this._lastPromptText
+        : stableStringify(validated.messages)
     if (callbacks?.signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
     }
@@ -4771,11 +5276,14 @@ export class MetalAdapter {
     const req: CompletionRequestContext = {
       validated,
       tokens,
+      promptText,
       count,
       promptOpensThink: this.lastPromptOpensThink,
       reuseCheckpoint,
       saveCheckpoint,
       prefixWaitMs,
+      startedAt,
+      rooflineSeqBefore,
       onText: callbacks?.onText,
       onTool: callbacks?.onTool,
       signal: callbacks?.signal,
@@ -4931,6 +5439,9 @@ export class MetalAdapter {
       validated.toolChoice,
       validated.messages,
     )
+    if (this.canUseWarmGuest()) {
+      await this.prepareDiffTrieForPrompt(req.promptText)
+    }
     this.prefixCache.machine.markStarted()
     this._pendingReasoningBudget = reasoningBudget
     this._pendingEndThinkToken =
@@ -5041,7 +5552,7 @@ export class MetalAdapter {
       tracker,
       text,
       nativeCalls,
-      outputTokens.length,
+      outputTokens,
       stopped,
     )
   }
@@ -5087,12 +5598,99 @@ export class MetalAdapter {
     }
   }
 
+  private _resolveElfSha256(): string {
+    if (this._explicitElfSha256 !== null) {
+      return this._explicitElfSha256
+    }
+    if (this._cachedElfSha256 === null) {
+      this._cachedElfSha256 =
+        hashSmallFileSha256(join(this.guestDir, 'aiah-metal.elf')) ??
+        FALLBACK_SHA256
+    }
+    return this._cachedElfSha256
+  }
+
+  private _resolveModelSha256(): string {
+    if (this._explicitModelSha256 !== null) {
+      return this._explicitModelSha256
+    }
+    if (this._cachedModelSha256 === null) {
+      this._cachedModelSha256 =
+        findModelDigestInGuestDir(this.guestDir) ?? FALLBACK_SHA256
+    }
+    return this._cachedModelSha256
+  }
+
+  private _resolveMtpSha256(): string | undefined {
+    if (this._explicitMtpSha256 !== null) {
+      return this._explicitMtpSha256
+    }
+    if (this._cachedMtpSha256 === undefined) {
+      this._cachedMtpSha256 = readDigestFileHex(
+        join(this.guestDir, 'mtp.sha256'),
+      )
+    }
+    return this._cachedMtpSha256 ?? undefined
+  }
+
+  private _computeCompletionProof(
+    promptText: string,
+    outputText: string,
+    outputTokens: readonly number[],
+  ): InferenceReceipt | undefined {
+    const safeTokens = outputTokens.map(t =>
+      Number.isInteger(t) && t >= 0 ? t >>> 0 : 0,
+    )
+    const mtpSha256 = this._resolveMtpSha256()
+    try {
+      return computeInferenceReceipt({
+        elfSha256: this._resolveElfSha256(),
+        modelSha256: this._resolveModelSha256(),
+        ...(mtpSha256 !== undefined ? { mtpSha256 } : {}),
+        isa: normalizeProofIsa(this._lastIsa ?? this._warmIsa),
+        prompt: promptText,
+        output: outputText,
+        outputTokens: safeTokens,
+        zeroUlp: true,
+      })
+    } catch {
+      return undefined
+    }
+  }
+
+  private _recordCompletionRoofline(
+    req: CompletionRequestContext,
+    outputTokenCount: number,
+    proof: InferenceReceipt | undefined,
+  ): void {
+    if (this._rooflineSeq > req.rooflineSeqBefore) {
+      if (proof !== undefined && this._rooflineRecords.length > 0) {
+        const lastIdx = this._rooflineRecords.length - 1
+        this._rooflineRecords[lastIdx] = {
+          ...this._rooflineRecords[lastIdx]!,
+          proofReceiptSha256: proof.receiptSha256,
+        }
+      }
+      return
+    }
+    const totalMs = round1(Math.max(0, performance.now() - req.startedAt))
+    this._pushRooflineRecord({
+      inputTokens: req.tokens.length,
+      reusedPrefixTokens: this.prefixCache.lastCachedTokens,
+      outputTokens: outputTokenCount,
+      totalMs,
+      ...(proof !== undefined
+        ? { proofReceiptSha256: proof.receiptSha256 }
+        : {}),
+    })
+  }
+
   private _finalizeCompletionPayload(
     req: CompletionRequestContext,
     tracker: CompletionStreamTracker,
     rawText: string,
     nativeCalls: readonly unknown[],
-    outputTokenCount: number,
+    outputTokens: readonly number[],
     stopped: boolean,
   ): CompletionResult {
     const { responseFormat, tools, toolChoice } = req.validated
@@ -5129,14 +5727,24 @@ export class MetalAdapter {
         'incomplete_completion',
       )
     }
+    const proof = this._computeCompletionProof(
+      req.promptText,
+      text,
+      outputTokens,
+    )
+    if (proof !== undefined) {
+      this._lastProof = proof
+    }
+    this._recordCompletionRoofline(req, outputTokens.length, proof)
     return {
       text,
       promptTokens: req.tokens.length,
-      completionTokens: outputTokenCount,
+      completionTokens: outputTokens.length,
       parsed,
       finishReason,
       toolCalls,
       cachedTokens: this.prefixCache.lastCachedTokens,
+      ...(proof !== undefined ? { proof } : {}),
     }
   }
 
