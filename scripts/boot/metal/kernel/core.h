@@ -42,6 +42,15 @@ typedef struct {
   uint32_t type;
 } Tensor;
 
+typedef struct {
+  uint64_t offset;
+  uint32_t width;
+  uint32_t rows;
+  uint32_t experts;
+  uint32_t type;
+  uint64_t expert_stride;
+} Tensor3D;
+
 // Model buffer pointer and byte size. In bare-metal mode these map to the
 // pinned high-memory GPA; in host-test mode the harness initializes them.
 #ifdef AIAH_HOST_TEST
@@ -947,6 +956,53 @@ static inline size_t tensor_row_bytes_safe(uint32_t width, uint32_t type) {
   return 0u;
 }
 
+static inline uint64_t tensor_row_bytes_for_type(uint32_t width,
+                                                 uint32_t type) {
+  switch (type) {
+  case GGML_TYPE_F32:
+    return (uint64_t)width * 4ull;
+  case GGML_TYPE_F16:
+  case GGML_TYPE_BF16:
+    return (uint64_t)width * 2ull;
+  case GGML_TYPE_Q4_0:
+    return (width & 31u) == 0u ? ((uint64_t)width / 32ull) * 18ull : 0ull;
+  case GGML_TYPE_Q8_0:
+    return (width & 31u) == 0u ? ((uint64_t)width / 32ull) * 34ull : 0ull;
+  case GGML_TYPE_Q4_K:
+    return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 144ull : 0ull;
+  case GGML_TYPE_Q6_K:
+    return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 210ull : 0ull;
+  default:
+    return 0ull;
+  }
+}
+
+// Construct a 3D stacked-expert tensor descriptor matching GGUF v3 layout
+// [in_dim, expert_ffn_dim, n_experts] (blk.%u.ffn_{gate,up,down}_exps.weight).
+static inline Tensor3D tensor3d_from_gguf(uint64_t offset, uint32_t width,
+                                          uint32_t rows, uint32_t experts,
+                                          uint32_t type) {
+  Tensor3D t;
+  t.offset = offset;
+  t.width = width;
+  t.rows = rows;
+  t.experts = experts;
+  t.type = type;
+  t.expert_stride = (uint64_t)rows * tensor_row_bytes_for_type(width, type);
+  return t;
+}
+
+static inline Tensor tensor3d_slice(const Tensor3D *t, uint32_t expert) {
+  if (!t || expert >= t->experts)
+    fail();
+  Tensor slice;
+  slice.offset = t->offset + (uint64_t)expert * t->expert_stride;
+  slice.width = t->width;
+  slice.rows = t->rows;
+  slice.type = t->type;
+  return slice;
+}
+
 static inline const float *tensor_f32(Tensor t) {
   return (const float *)(weights_base + t.offset);
 }
@@ -1527,8 +1583,8 @@ static void start_aps(unsigned requested) {
     print("ISA: ssse3\n");
 }
 #else
-static void stop_aps(void) {}
-static void start_aps(unsigned requested) { (void)requested; }
+static inline void stop_aps(void) {}
+static inline void start_aps(unsigned requested) { (void)requested; }
 #endif
 
 AIAH_API void run_parallel(ApWorkFn fn) {

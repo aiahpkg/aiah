@@ -37,8 +37,9 @@
 #define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
 #define DEFAULT_MODEL_BASE HIGH_MEM_BASE
-#define DEFAULT_DRAFT_BASE 0x200000000ULL
-#define DEFAULT_DRAFT_CACHE_BASE 0x240000000ULL
+#define DEFAULT_MODEL_MAX_BYTES (12ULL * 1024ULL * 1024ULL * 1024ULL)
+#define DEFAULT_DRAFT_BASE 0x400000000ULL
+#define DEFAULT_DRAFT_CACHE_BASE 0x440000000ULL
 #define DEFAULT_DRAFT_CACHE_BYTES 0x40000000ULL
 #define MAX_DRAFT_MODEL_BYTES 0x40000000ULL
 #define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
@@ -1476,6 +1477,7 @@ int main(int argc, char **argv) {
   }
   if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
       (mapped_bytes & 0xfffULL) != 0 || token_base >= LOW_RAM_BYTES ||
+      mapped_bytes > UINT64_MAX - LOW_MEM_LIMIT ||
       ram_size < LOW_MEM_LIMIT + mapped_bytes) {
     fprintf(stderr, "aiah-kvm: invalid memory layout parameters\n");
     return 1;
@@ -1485,6 +1487,20 @@ int main(int argc, char **argv) {
   uint64_t tail_ram_bytes = ram_size - LOW_MEM_LIMIT - mapped_bytes;
   if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
     fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
+    return 1;
+  }
+
+  uint64_t model_window_limit =
+      (draft_base > model_base &&
+       draft_base - model_base <= DEFAULT_MODEL_MAX_BYTES)
+          ? (draft_base - model_base)
+          : DEFAULT_MODEL_MAX_BYTES;
+  if (model_base > UINT64_MAX - model_window_limit ||
+      mapped_bytes > model_window_limit ||
+      tail_ram_bytes > model_window_limit - mapped_bytes) {
+    fprintf(stderr,
+            "aiah-kvm: model mapping exceeds %" PRIu64 "-byte guest model window\n",
+            model_window_limit);
     return 1;
   }
 

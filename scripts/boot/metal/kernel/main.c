@@ -582,85 +582,6 @@ static unsigned lookup_hint_after_end_think(uint32_t *out, unsigned max_k) {
   return best_k;
 }
 
-// B4: Hybrid MTP-Stops -> N-gram Continuation.
-// When MTP stops early (draft_k < max_k_cap, last token neither EOG nor
-// </think>), probe a local tail buffer [last <=16 hist tokens, draft[0..k-1]]
-// for high-precision continuations (4+-gram in token_hist, 5+-gram in
-// persist_hist, or 3+-gram strictly inside prompt_count; min_k >= 2, cap +8).
-static unsigned extend_mtp_with_ngram(const uint32_t *hist, unsigned hist_len,
-                                      unsigned prompt_count, unsigned *draft,
-                                      unsigned draft_k, unsigned max_k_cap,
-                                      unsigned in_thinking_flag,
-                                      unsigned end_think_tok, unsigned r_rem) {
-  if (draft_k == 0u || draft_k >= max_k_cap)
-    return 0u;
-  if (model_end_of_generation(draft[draft_k - 1u]))
-    return 0u;
-  if (end_think_tok > 0u && draft[draft_k - 1u] == end_think_tok)
-    return 0u;
-  unsigned total_cap = max_k_cap;
-  if (in_thinking_flag && end_think_tok > 0u) {
-    if (r_rem <= 1u)
-      return 0u;
-    if (r_rem - 1u < total_cap)
-      total_cap = r_rem - 1u;
-  }
-  if (draft_k >= total_cap)
-    return 0u;
-  unsigned app_cap = total_cap - draft_k;
-  if (app_cap > 8u)
-    app_cap = 8u;
-  if (app_cap < 2u)
-    return 0u;
-  uint32_t tail[16u + QWEN_SPEC_ROLLBACK_SLOTS];
-  unsigned tail_hist_n = hist_len > 16u ? 16u : hist_len;
-  unsigned tail_len = 0u;
-  for (unsigned i = hist_len - tail_hist_n; i < hist_len; i++)
-    tail[tail_len++] = hist[i];
-  for (unsigned i = 0u; i < draft_k; i++)
-    tail[tail_len++] = draft[i];
-  if (tail_len < 3u)
-    return 0u;
-  uint32_t a = tail[tail_len - 2u];
-  uint32_t b = tail[tail_len - 1u];
-  uint32_t h = ngram_hash2(a, b);
-  uint32_t hist_head =
-      (ngram_hist_gen[h] == ngram_cur_gen) ? ngram_hist_head[h] : 0u;
-  uint32_t persist_head = ngram_persist_head[h];
-  unsigned p_len = persist_len > 2u ? persist_len - 2u : 0u;
-  unsigned ext_k = 0u;
-  if (hist_head && tail_len >= 5u) {
-    ext_k = search_ngram_chain(hist, hist_len, hist_head, ngram_hist_prev, tail,
-                               tail_len, 5u, MODEL_CONTEXT, app_cap, 2u,
-                               draft + draft_k);
-    if (ext_k >= 2u)
-      return ext_k;
-  }
-  if (persist_head && tail_len >= 5u) {
-    ext_k = search_ngram_chain(persist_hist, p_len, persist_head,
-                               ngram_persist_prev, tail, tail_len, 5u,
-                               PERSIST_HIST_CAP, app_cap, 2u, draft + draft_k);
-    if (ext_k >= 2u)
-      return ext_k;
-  }
-  if (hist_head && tail_len >= 4u) {
-    ext_k = search_ngram_chain(hist, hist_len, hist_head, ngram_hist_prev, tail,
-                               tail_len, 4u, MODEL_CONTEXT, app_cap, 2u,
-                               draft + draft_k);
-    if (ext_k >= 2u)
-      return ext_k;
-  }
-  if (hist_head && tail_len >= 3u) {
-    unsigned p_cap = prompt_count < hist_len ? prompt_count : hist_len;
-    ext_k = search_ngram_chain(hist, p_cap, hist_head, ngram_hist_prev, tail,
-                               tail_len, 3u, MODEL_CONTEXT, app_cap, 2u,
-                               draft + draft_k);
-    if (ext_k >= 2u)
-      return ext_k;
-  }
-  return 0u;
-}
-
 static unsigned verify_spec_nosampler(unsigned batch_n,
                                       const unsigned *argmax_out,
                                       const unsigned *draft,
@@ -1880,15 +1801,6 @@ void aiah_main(unsigned magic, const unsigned *info) {
                         mv_lm_runner_up_count[draft_k + di] = 0u;
                       draft_k += splice_k;
                       b3_spliced = (splice_k > 0u);
-                    }
-                    // B4: Hybrid MTP-Stops -> N-gram Continuation.
-                    if (mtp_enabled && !b3_spliced && draft_k < max_k_cap) {
-                      unsigned ext_k = extend_mtp_with_ngram(
-                          token_hist, hist_len, prompt_count, draft, draft_k,
-                          max_k_cap, in_thinking, end_think_token, r_rem);
-                      for (unsigned di = 0u; di < ext_k; di++)
-                        mv_lm_runner_up_count[draft_k + di] = 0u;
-                      draft_k += ext_k;
                     }
                   }
                 }

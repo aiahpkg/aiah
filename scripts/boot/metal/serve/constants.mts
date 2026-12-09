@@ -13,6 +13,7 @@ import { isIPv4, isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 
 import {
+  computeRamResidentMoeBudget,
   DEFAULT_MODEL_FAMILY_PROFILE,
   GEMMA4_PROFILE,
   MODEL_FAMILY_PROFILES,
@@ -26,10 +27,15 @@ import type {
   CacheLayoutProfile,
   ModelFamilyId,
   ModelFamilyProfile,
+  MoeProfileConfig,
+  MoeRouterGating,
   MtpProfileConfig,
+  RamResidentMoeBudget,
+  RamResidentMoeBudgetOptions,
 } from './model-profile.mts'
 
 export {
+  computeRamResidentMoeBudget,
   DEFAULT_MODEL_FAMILY_PROFILE,
   GEMMA4_PROFILE,
   MODEL_FAMILY_PROFILES,
@@ -43,7 +49,11 @@ export type {
   CacheLayoutProfile,
   ModelFamilyId,
   ModelFamilyProfile,
+  MoeProfileConfig,
+  MoeRouterGating,
   MtpProfileConfig,
+  RamResidentMoeBudget,
+  RamResidentMoeBudgetOptions,
 }
 
 const QWEN35_MTP = QWEN35_PROFILE.mtp!
@@ -60,8 +70,9 @@ export const SAMPLER_HINT_MAX_TOKENS = 512
 export const SAMPLER_HINT_CLEAR_SENTINEL = 0xff_ff_ff_ff
 export const TOKEN_BASE_BYTES = 62 * 1024 * 1024
 export const MODEL_BASE_BYTES = 0x1_00_00_00_00
-export const DRAFT_MODEL_BASE_BYTES = 0x2_00_00_00_00
-export const DRAFT_CACHE_BASE_BYTES = 0x2_40_00_00_00
+export const MODEL_MAX_BYTES = 12 * 1024 ** 3
+export const DRAFT_MODEL_BASE_BYTES = 0x4_00_00_00_00
+export const DRAFT_CACHE_BASE_BYTES = 0x4_40_00_00_00
 export const DRAFT_CACHE_BYTES = 0x40_00_00_00
 export const LOW_RAM_BYTES = 64 * 1024 * 1024
 export const LOW_RAM_BELOW_4G = 2048 * 1024 * 1024

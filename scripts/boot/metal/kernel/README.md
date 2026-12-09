@@ -12,8 +12,9 @@ built ELF minimal with **zero dead code**.
 | File                   | Role                                                                                                                                                                                                                                                                | Compiled into ELF                                              |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
 | [`config.h`](config.h) | Compile-time `AIAH_MODEL_FAMILY` selection and feature gates (`AIAH_ENABLE_*`)                                                                                                                                                                                      | Always                                                         |
-| [`core.h`](core.h)     | Freestanding UART/exit, CPUID + AVX2/FMA/F16C/AVX-512 VNNI enable, fp16 LUT, transcendental math (`exp`, `log`, `sigmoid`, `silu`, `softplus`, `sincos`, `pow`), RMS/L2 norm, 64-bit GGUF v3 parser, 4-vCPU SMP AP bootstrap & `run_parallel`, SIMD checkpoint copy | Shared primitives only (`--gc-sections` strips unused helpers) |
+| [`core.h`](core.h)     | Freestanding UART/exit, CPUID + AVX2/FMA/F16C/AVX-512 VNNI enable, fp16 LUT, transcendental math (`exp`, `log`, `sigmoid`, `silu`, `softplus`, `sincos`, `pow`), RMS/L2 norm, 64-bit GGUF v3 parser, `Tensor` & stacked-expert `Tensor3D` descriptors, 4-vCPU SMP AP bootstrap & `run_parallel`, SIMD checkpoint copy | Shared primitives only (`--gc-sections` strips unused helpers) |
 | [`quant.h`](quant.h)   | Feature-gated quantized dot products & SMP matvecs (`Q6_K` scalar/AVX2/AVX-512 VNNI `vpdpbusd`, `Q8_0`, `Q4_0`)                                                                                                                                                     | Only enabled quantizations                                     |
+| [`moe.h`](moe.h)       | Feature-gated 0-ULP RAM-resident MoE routing (`softmax` / `sigmoid + router_bias`), L1d-friendly CSR token grouping, and deterministic rank-ordered weighted reduction                                                                                               | Only when `AIAH_ENABLE_MOE=1`                                  |
 | [`main.c`](main.c)     | Shared Multiboot entry (`aiah_main`), cmdline parser, SMP launch, prefix checkpoint restore/save loop, decode loop, and host sampler handoff                                                                                                                        | Always                                                         |
 | [`qwen35.c`](qwen35.c) | **Default** (`AIAH_MODEL_FAMILY=1`): Qwen3.5-4B `Q6_K` (24 Gated DeltaNet + 8 Gated GQA, partial NeoX RoPE, SwiGLU, tied `Q6_K` LM head)                                                                                                                            | Only when `AIAH_MODEL_FAMILY=1`                                |
 | [`gemma4.c`](gemma4.c) | **Optional** (`AIAH_MODEL_FAMILY=2`): Gemma 4 E2B `Q4_0` (32 sliding-window + 3 global GQA layers, GeGLU, PLE table, soft-capping)                                                                                                                                  | Only when `AIAH_MODEL_FAMILY=2`                                |
@@ -58,8 +59,37 @@ Both families share the same 64-bit identity-mapped address space (`scripts/boot
 - `0x04000000 .. 0x80000000` (`64 MiB .. 2 GiB`): Writable cache RAM (`1,984 MiB`), with
   `CACHE_MARKER` at `CACHE_BASE` and `CACHE_STORAGE_BASE` holding live state + checkpoint mirror.
 - `0xffe00000` -> `0xfee00000`: xAPIC MMIO window for 1–4 vCPU SMP startup.
-- `0x100000000 .. 0x200000000` (`4 .. 8 GiB`): Read-only `MODEL_BASE` mapping up to 4 GiB of
-  GGUF weights directly above the PCI hole with zero wraparound aliasing.
+- `0x100000000 .. 0x400000000` (`4 .. 16 GiB`): Read-only `MODEL_BASE` (`12 GiB` RAM-resident
+  model window) mapping dense or MoE GGUF weights directly above the PCI hole with zero
+  wraparound aliasing.
+- `0x400000000 .. 0x440000000` (`16 .. 17 GiB`): Read-only `DRAFT_MODEL_BASE` (`1 GiB`) for
+  optional companion draft model weights.
+- `0x440000000 .. 0x480000000` (`17 .. 18 GiB`): Writable `DRAFT_CACHE_BASE` (`1 GiB`) for
+  companion draft KV cache, DeltaNet state, and verification slots.
+
+## RAM-Resident MoE Foundation (`Tensor3D`, `AIAH_ENABLE_MOE`, `moe.h`)
+
+Future RAM-resident Mixture-of-Experts model families build on three zero-bloat primitives:
+
+- **Feature gate (`config.h`):** `AIAH_ENABLE_MOE` defaults to `0` for dense families (`qwen35`,
+  `gemma4`), ensuring `moe.h` compiles out cleanly with **0 bytes** emitted into dense ELFs via
+  `--gc-sections`.
+- **Stacked 3D expert tensors (`core.h`):** `Tensor3D`, `tensor_row_bytes_for_type`,
+  `tensor3d_from_gguf`, and `tensor3d_slice` map GGUF v3 stacked expert tensors
+  `[in_dim, expert_ffn_dim, n_experts]` (`blk.%u.ffn_{gate,up,down}_exps.weight`) across
+  `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, and `Q6_K` into standard 2D `Tensor` slices for
+  existing `quant.h` kernels.
+- **0-ULP routing, CSR grouping, and reduction (`moe.h`):**
+  - `moe_route_token` / `moe_route_batch`: zero-allocation routing for both `MOE_GATE_SOFTMAX`
+    and `MOE_GATE_SIGMOID` (with optional `router_bias` selection and unbiased probability gather
+    matching `llama.cpp`), strict lowest-expert-ID tie-breaking, optional `norm_topk_prob`, and
+    optional `routed_scaling_factor`.
+  - `moe_group_tokens`: L1d-friendly O(`batch_n * top_k + n_experts`) CSR grouping table
+    (`MoeExpertGroup`) so each active expert's `gate`/`up`/`down` weights stream from DRAM once
+    across all routed tokens in strictly ascending token order.
+  - `moe_weighted_reduce`: accumulates expert outputs in strict ascending rank order
+    `r = 0..top_k-1`, guaranteeing 0-ULP bit-exactness independent of 4-vCPU expert execution
+    order.
 
 ## Model-Family Contract (`main.c`)
 
