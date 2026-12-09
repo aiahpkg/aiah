@@ -65,10 +65,12 @@ static const uint64_t model_total_bytes = (uint64_t)MODEL_BYTES;
 AIAH_API const uint8_t *weights_base;
 AIAH_API float half_value[65536];
 AIAH_API int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
+AIAH_API int use_amx_int8;
 #else
 extern const uint8_t *weights_base;
 extern float half_value[65536];
 extern int use_avx2, use_fma, use_f16c, use_avx512_vnni, use_avx512_dual_fma;
+extern int use_amx_int8;
 #endif
 
 static inline float as_float(uint32_t bits) {
@@ -941,7 +943,7 @@ static inline void gguf_r_skip(GgufReader *r, uint32_t type) {
 }
 
 static inline size_t tensor_row_bytes_safe(uint32_t width, uint32_t type) {
-  if (type == GGML_TYPE_Q6_K)
+  if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4)
     return (width & 255u) == 0u ? ((size_t)width / 256u) * 210u : 0u;
   if (type == GGML_TYPE_Q4_K)
     return (width & 255u) == 0u ? ((size_t)width / 256u) * 144u : 0u;
@@ -971,6 +973,7 @@ static inline uint64_t tensor_row_bytes_for_type(uint32_t width,
   case GGML_TYPE_Q4_K:
     return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 144ull : 0ull;
   case GGML_TYPE_Q6_K:
+  case GGML_TYPE_Q6_K_TILE4:
     return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 210ull : 0ull;
   default:
     return 0ull;
@@ -1011,7 +1014,7 @@ static inline const float *tensor_f32(Tensor t) {
 }
 
 static inline size_t tensor_row_bytes(uint32_t width, uint32_t type) {
-  if (type == GGML_TYPE_Q6_K)
+  if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4)
     return ((size_t)width / 256u) * 210u;
   if (type == GGML_TYPE_Q4_K)
     return ((size_t)width / 256u) * 144u;
@@ -1359,11 +1362,13 @@ AIAH_API int enable_simd(void) {
   use_f16c = 0;
   use_avx512_vnni = 0;
   use_avx512_dual_fma = 0;
+  use_amx_int8 = 0;
   return 0;
 #else
   unsigned a = 0, b, c, d;
   __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
   int is_intel = (b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu);
+  (void)is_intel;
   a = 1;
   __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
   if ((c & ((1u << 26) | (1u << 28))) != ((1u << 26) | (1u << 28)))
@@ -1378,6 +1383,8 @@ AIAH_API int enable_simd(void) {
   int avx512bw = (b & (1u << 30)) != 0;
   int avx512vl = (b & (1u << 31)) != 0;
   int avx512_vnni = (c & (1u << 11)) != 0;
+  int amx_tile = (d & (1u << 24)) != 0;
+  int amx_int8 = (d & (1u << 25)) != 0;
   int f16c = (leaf1_c & (1u << 29)) != 0;
   int fma = (leaf1_c & (1u << 12)) != 0;
   uintptr_t cr4;
@@ -1386,7 +1393,21 @@ AIAH_API int enable_simd(void) {
   __asm__ volatile("mov %0,%%cr4" ::"r"(cr4) : "memory");
   __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
   if (avx512f && avx512bw && avx512vl && avx512_vnni && f16c && fma) {
-    __asm__ volatile("xsetbv" ::"a"(a | 0xE7u), "d"(d), "c"(0) : "memory");
+    int amx_ok = 0;
+    if (amx_tile && amx_int8) {
+      unsigned xcr0_lo = 0x0Du, xb, xc = 0u, xd;
+      __asm__ volatile("cpuid"
+                       : "+a"(xcr0_lo), "=b"(xb), "+c"(xc), "=d"(xd));
+      if ((xcr0_lo & 0x60000u) == 0x60000u)
+        amx_ok = 1;
+    }
+    if (amx_ok) {
+      __asm__ volatile("xsetbv" ::"a"(a | 0x600E7u), "d"(d), "c"(0) : "memory");
+      use_amx_int8 = 1;
+    } else {
+      __asm__ volatile("xsetbv" ::"a"(a | 0xE7u), "d"(d), "c"(0) : "memory");
+      use_amx_int8 = 0;
+    }
     use_avx512_vnni = 1;
     // Keep strictly 0-ULP Q6_K summation order; B2 lane-reassociated FMA
     // introduces 1-3 ULP drift that can flip tokens over 250+ thinking steps.
@@ -1395,6 +1416,7 @@ AIAH_API int enable_simd(void) {
     __asm__ volatile("xsetbv" ::"a"(a | 7u), "d"(d), "c"(0) : "memory");
     use_avx512_vnni = 0;
     use_avx512_dual_fma = 0;
+    use_amx_int8 = 0;
   }
   use_fma = fma;
   use_f16c = f16c;

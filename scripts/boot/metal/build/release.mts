@@ -84,6 +84,15 @@ export async function buildGuest(
             ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX512=1'],
           ],
           [
+            'kernel/quant_amx.c',
+            'quant_amx.c.o',
+            [
+              '-DAIAH_MULTI_TU=1',
+              '-DAIAH_TU_QUANT_AMX=1',
+              '-mtune=sapphirerapids',
+            ],
+          ],
+          [
             'kernel/quant_avx2.c',
             'quant_avx2.c.o',
             ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX2=1', '-mtune=znver3'],

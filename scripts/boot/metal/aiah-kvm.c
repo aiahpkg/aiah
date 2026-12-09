@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -1993,6 +1994,13 @@ int main(int argc, char **argv) {
   uint32_t *mb = (uint32_t *)(void *)(low_ram + MULTIBOOT_INFO_ADDR);
   mb[0] = MULTIBOOT_INFO_CMDLINE;
   mb[4] = (uint32_t)MULTIBOOT_CMDLINE_ADDR;
+
+#ifdef __linux__
+  // Request host kernel permission for guest AMX-TILE / AMX-INT8 XSTATE
+  // (XCR0[17:18]) before creating vCPUs (Linux >= 5.17). Non-fatal on older
+  // kernels or CPUs without AMX.
+  (void)syscall(SYS_arch_prctl, 0x1025 /* ARCH_REQ_XCOMP_GUEST_PERM */, 18);
+#endif
 
   size_t cpuid_alloc_size = 0;
   struct kvm_cpuid2 *supported_cpuid = get_supported_cpuid(kvm_fd, &cpuid_alloc_size);
