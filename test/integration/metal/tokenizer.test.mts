@@ -28,14 +28,20 @@ const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
-const specArgmaxRel = 128
-const specDraftRel = 248
-const specSlotsBytes = 240
+const specNanMaskLoRel = 20
+const specNanMaskHiRel = 48
+const grammarForcedMaskLoRel = 52
+const grammarForcedMaskHiRel = 56
+const specArgmaxRel = 2560
+const specDraftRel = 2816
+const specSlotsBytes = 512
 const specDraftInSlots = specDraftRel - specArgmaxRel
-const grammarDraftCountRel = 368
-const grammarDraftRel = 372
-const maxSpecBatch = 30
-const maxGrammarDraft = 29
+const grammarDraftCountRel = 3072
+const grammarDraftRel = 3076
+const grammarSubsetCountRel = 3328
+const grammarSubsetIdsRel = 3332
+const maxSpecBatch = 64
+const maxGrammarDraft = 63
 
 function assertMatchesObject(
   actual: unknown,
@@ -435,16 +441,24 @@ function defineSuite(
           specMeta.writeUInt32LE(0x41_52_47_4d, 4) // guest_argmax_magic (+8)
           specMeta.writeUInt32LE(1, 8) // spec_cap (+12)
           specMeta.writeUInt32LE(4, 12) // spec_count (+16)
-          specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
+          specMeta.writeUInt32LE(0, specNanMaskLoRel - 4) // spec_nan_mask_lo (+20)
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          const specNanMaskHiBuf = Buffer.alloc(4)
+          writeSync(
+            fd,
+            specNanMaskHiBuf,
+            0,
+            specNanMaskHiBuf.length,
+            tokenOffset + specNanMaskHiRel,
+          )
           const specSlots = Buffer.alloc(specSlotsBytes)
-          specSlots.writeUInt32LE(42, 0) // spec_argmax[0] (+128)
-          specSlots.writeUInt32LE(43, 4) // spec_argmax[1] (+132)
-          specSlots.writeUInt32LE(44, 8) // spec_argmax[2] (+136)
-          specSlots.writeUInt32LE(45, 12) // spec_argmax[3] (+140)
-          specSlots.writeUInt32LE(42, specDraftInSlots) // spec_draft[0] (+248)
-          specSlots.writeUInt32LE(43, specDraftInSlots + 4) // spec_draft[1] (+252)
-          specSlots.writeUInt32LE(99, specDraftInSlots + 8) // spec_draft[2] (+256)
+          specSlots.writeUInt32LE(42, 0) // spec_argmax[0] (+2560)
+          specSlots.writeUInt32LE(43, 4) // spec_argmax[1] (+2564)
+          specSlots.writeUInt32LE(44, 8) // spec_argmax[2] (+2568)
+          specSlots.writeUInt32LE(45, 12) // spec_argmax[3] (+2572)
+          specSlots.writeUInt32LE(42, specDraftInSlots) // spec_draft[0] (+2816)
+          specSlots.writeUInt32LE(43, specDraftInSlots + 4) // spec_draft[1] (+2820)
+          specSlots.writeUInt32LE(99, specDraftInSlots + 8) // spec_draft[2] (+2824)
           writeSync(
             fd,
             specSlots,
@@ -459,14 +473,12 @@ function defineSuite(
           readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
           assert.equal(specCountOut.readUInt32LE(0), 3)
 
-          // Verify kMaxSpecBatch = 30 accepts a full 30-token speculative batch
-          // (29 draft tokens + 1 bonus token) and rejects batch_n = 31.
+          // Verify batch_n = 57 and batch_n = 64 (kMaxSpecBatch = 64, K_MAX = 63)
+          // at the shared +2560/+2816 offsets, plus spec_nan_mask_hi (+48) for slots 32..63.
           const maxBatchTokens = Array.from(
             { length: maxSpecBatch },
             (_, i) => 42 + i,
           )
-          specMeta.writeUInt32LE(maxSpecBatch, 12) // spec_count (+16)
-          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
           const fullSpecSlots = Buffer.alloc(specSlotsBytes)
           for (let i = 0; i < maxSpecBatch; i++) {
             fullSpecSlots.writeUInt32LE(maxBatchTokens[i]!, i * 4)
@@ -484,12 +496,97 @@ function defineSuite(
             fullSpecSlots.length,
             tokenOffset + specArgmaxRel,
           )
+
+          // batch_n = 57 (56 draft tokens + 1 bonus token)
+          specMeta.writeUInt32LE(57, 12) // spec_count (+16)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          specNanMaskHiBuf.writeUInt32LE(0, 0)
+          writeSync(
+            fd,
+            specNanMaskHiBuf,
+            0,
+            specNanMaskHiBuf.length,
+            tokenOffset + specNanMaskHiRel,
+          )
+          assert.deepEqual(await request({ op: 'sample-spec' }), {
+            tokens: maxBatchTokens.slice(0, 57),
+          })
+          readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+          assert.equal(specCountOut.readUInt32LE(0), 57)
+
+          // batch_n = 64 (63 draft tokens + 1 bonus token)
+          specMeta.writeUInt32LE(maxSpecBatch, 12) // spec_count (+16)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          writeSync(
+            fd,
+            fullSpecSlots,
+            0,
+            fullSpecSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
           assert.deepEqual(await request({ op: 'sample-spec' }), {
             tokens: maxBatchTokens,
           })
           readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
           assert.equal(specCountOut.readUInt32LE(0), maxSpecBatch)
 
+          // spec_nan_mask_hi (+48): NaN bit at slot 35 (bit 3 of hi word) stops
+          // acceptance right before slot 35 (returns 35 tokens).
+          specMeta.writeUInt32LE(maxSpecBatch, 12)
+          specMeta.writeUInt32LE(0, specNanMaskLoRel - 4) // spec_nan_mask_lo (+20) = 0
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          specNanMaskHiBuf.writeUInt32LE(1 << (35 - 32), 0)
+          writeSync(
+            fd,
+            specNanMaskHiBuf,
+            0,
+            specNanMaskHiBuf.length,
+            tokenOffset + specNanMaskHiRel,
+          )
+          writeSync(
+            fd,
+            fullSpecSlots,
+            0,
+            fullSpecSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
+          assert.deepEqual(await request({ op: 'sample-spec' }), {
+            tokens: maxBatchTokens.slice(0, 35),
+          })
+          readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+          assert.equal(specCountOut.readUInt32LE(0), 35)
+
+          // spec_nan_mask_hi (+48): NaN bit at slot 63 (bit 31 of hi word) stops
+          // acceptance right before slot 63 (returns 63 tokens).
+          specNanMaskHiBuf.writeUInt32LE((1 << 31) >>> 0, 0)
+          writeSync(
+            fd,
+            specNanMaskHiBuf,
+            0,
+            specNanMaskHiBuf.length,
+            tokenOffset + specNanMaskHiRel,
+          )
+          writeSync(
+            fd,
+            fullSpecSlots,
+            0,
+            fullSpecSlots.length,
+            tokenOffset + specArgmaxRel,
+          )
+          assert.deepEqual(await request({ op: 'sample-spec' }), {
+            tokens: maxBatchTokens.slice(0, 63),
+          })
+          readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+          assert.equal(specCountOut.readUInt32LE(0), 63)
+
+          specNanMaskHiBuf.writeUInt32LE(0, 0)
+          writeSync(
+            fd,
+            specNanMaskHiBuf,
+            0,
+            specNanMaskHiBuf.length,
+            tokenOffset + specNanMaskHiRel,
+          )
           specMeta.writeUInt32LE(maxSpecBatch + 1, 12) // spec_count (+16) > kMaxSpecBatch
           writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
           await assert.rejects(
@@ -777,7 +874,7 @@ function defineSuite(
           await request({
             op: 'tokenize',
             content:
-              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra distinct words and detailed diagnostic context so the tokenized hint reliably exceeds thirty tokens for testing exact grammar draft caps."}',
+              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra distinct words, concrete line references, call stack frames, invariants, boundary checks, edge cases, and detailed diagnostic context so the tokenized hint reliably exceeds sixty four tokens for testing exact grammar draft caps across sixty three slots."}',
             add_special: false,
             parse_special: true,
           })
@@ -2411,6 +2508,253 @@ function defineSuite(
             activePromptTokens,
           )
           assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'publishes exact full-vocab grammar forced-mask (+52/+56) and slot-0 subset (+3328/+3332) on deterministic transitions and zeroes on init-sampler, <think>, and free text',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        const eogIds = readyInfo['eog_ids'] as number[]
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-grammar-subset-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          const clearMagic = Buffer.alloc(4)
+          const setHotLogit = (id: number) => {
+            logits.fill(-100)
+            logits[id] = 100
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          }
+          const readU32 = (rel: number): number => {
+            const buf = Buffer.alloc(4)
+            readSync(fd, buf, 0, 4, tokenOffset + rel)
+            return buf.readUInt32LE(0)
+          }
+          const readSubset = (): number[] => {
+            const count = readU32(grammarSubsetCountRel)
+            assert.ok(
+              count <= 128,
+              `Expected grammar subset count <= 128, got ${count}`,
+            )
+            if (count === 0) {
+              return []
+            }
+            const buf = Buffer.alloc(count * 4)
+            readSync(fd, buf, 0, buf.length, tokenOffset + grammarSubsetIdsRel)
+            const ids = Array.from({ length: count }, (_, i) =>
+              buf.readUInt32LE(i * 4),
+            )
+            for (let i = 0; i < ids.length; i++) {
+              assert.ok(ids[i]! >= 0 && ids[i]! < vocab)
+              if (i > 0) {
+                assert.ok(
+                  ids[i]! > ids[i - 1]!,
+                  `Expected strictly ascending subset IDs at index ${i}`,
+                )
+              }
+            }
+            return ids
+          }
+
+          const schema = {
+            type: 'object',
+            properties: {
+              verdict: {
+                type: 'string',
+                enum: ['regression', 'no finding', 'unknown'],
+              },
+              summary: { type: 'string' },
+            },
+            required: ['verdict', 'summary'],
+            additionalProperties: false,
+          }
+          await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Review this patch.' }],
+            reasoning_budget: 8,
+            response_format: {
+              type: 'json_schema',
+              json_schema: { name: 'review_subset', strict: true, schema },
+            },
+          })
+
+          // Pre-fill forced-mask and subset-count with non-zero sentinels so we
+          // prove init-sampler explicitly zeroes +52, +56, and +3328.
+          const sentinel = Buffer.alloc(4)
+          sentinel.writeUInt32LE(0x12_34_56_78, 0)
+          writeSync(fd, sentinel, 0, 4, tokenOffset + grammarForcedMaskLoRel)
+          writeSync(fd, sentinel, 0, 4, tokenOffset + grammarForcedMaskHiRel)
+          writeSync(fd, sentinel, 0, 4, tokenOffset + grammarSubsetCountRel)
+
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 8,
+          })
+          assert.equal(readU32(grammarForcedMaskLoRel), 0)
+          assert.equal(readU32(grammarForcedMaskHiRel), 0)
+          assert.equal(readU32(grammarSubsetCountRel), 0)
+
+          // Inside <think>, forced-mask and subset-count must stay 0.
+          if (typeof endThinkId === 'number') {
+            setHotLogit(42)
+            assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+            assert.equal(readU32(grammarForcedMaskLoRel), 0)
+            assert.equal(readU32(grammarForcedMaskHiRel), 0)
+            assert.equal(readU32(grammarSubsetCountRel), 0)
+
+            // Emit </think> to leave thinking and enter JSON schema grammar.
+            setHotLogit(endThinkId)
+            assert.deepEqual(await request({ op: 'sample' }), {
+              token: endThinkId,
+            })
+          }
+
+          // Sample up through '{"verdict":' (deterministic enum value transition).
+          const prefixEnum = (
+            await request({
+              op: 'tokenize',
+              content: '\n\n{"verdict":',
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+          for (const tok of prefixEnum) {
+            setHotLogit(tok)
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          const enumSubset = readSubset()
+          assert.ok(
+            enumSubset.length >= 1 && enumSubset.length <= 128,
+            `Expected exact subset in [1, 128] before enum value, got ${enumSubset.length}`,
+          )
+
+          // Sample into the free-text string field '"no finding","summary":"'.
+          // Free-text allows non-ASCII / thousands of tokens -> subset_count and
+          // forced_mask MUST be 0 (never drop valid tokens).
+          const toFreeText = (
+            await request({
+              op: 'tokenize',
+              content: '"no finding","summary":"',
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+          for (const tok of toFreeText) {
+            setHotLogit(tok)
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          assert.equal(readU32(grammarSubsetCountRel), 0)
+          assert.equal(readU32(grammarForcedMaskLoRel), 0)
+          assert.equal(readU32(grammarForcedMaskHiRel), 0)
+
+          // Close the JSON object 'ok"}' -> only EOG tokens remain allowed.
+          const closeJson = (
+            await request({
+              op: 'tokenize',
+              content: 'ok"}',
+              add_special: false,
+              parse_special: false,
+            })
+          )['tokens'] as number[]
+          for (const tok of closeJson) {
+            setHotLogit(tok)
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          const eogSubset = readSubset()
+          assert.equal(eogSubset.length, eogIds.length)
+          for (const eogId of eogIds) {
+            assert.ok(
+              eogSubset.includes(eogId),
+              `Expected EOG token ${eogId} in post-JSON subset`,
+            )
+          }
+
+          // Verify deterministic tool-call closing transition publishes exact subset
+          // (and forced_mask bit 0 when </tool_call> is uniquely forced).
+          await request({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Call lookup.' }],
+            reasoning_budget: 0,
+            tools: [
+              {
+                type: 'function',
+                function: {
+                  name: 'lookup',
+                  parameters: {
+                    type: 'object',
+                    properties: { receipt: { type: 'string' } },
+                    required: ['receipt'],
+                  },
+                },
+              },
+            ],
+            tool_choice: 'required',
+            parallel_tool_calls: false,
+          })
+          const toolPrefix = (
+            await request({
+              op: 'tokenize',
+              content:
+                '<tool_call>\n<function=lookup>\n<parameter=receipt>\nA\n</parameter>\n</function>\n',
+              add_special: false,
+              parse_special: true,
+            })
+          )['tokens'] as number[]
+          const closeTool = (
+            await request({
+              op: 'tokenize',
+              content: '</tool_call>',
+              add_special: false,
+              parse_special: true,
+            })
+          )['tokens'] as number[]
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 0,
+          })
+          assert.equal(readU32(grammarForcedMaskLoRel), 0)
+          assert.equal(readU32(grammarForcedMaskHiRel), 0)
+          assert.equal(readU32(grammarSubsetCountRel), 0)
+          for (const tok of toolPrefix) {
+            setHotLogit(tok)
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          const closeToolSubset = readSubset()
+          assert.ok(
+            closeToolSubset.length >= 1 && closeToolSubset.length <= 128,
+            `Expected exact subset in [1, 128] before </tool_call>, got ${closeToolSubset.length}`,
+          )
+          if (closeTool.length === 1) {
+            assert.ok(closeToolSubset.includes(closeTool[0]!))
+            if (closeToolSubset.length === 1) {
+              assert.equal(readU32(grammarForcedMaskLoRel) & 1, 1)
+              assert.equal(readU32(grammarDraftCountRel) >= 1, true)
+            }
+          }
         } finally {
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })

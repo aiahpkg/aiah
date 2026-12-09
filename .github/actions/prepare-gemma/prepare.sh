@@ -787,7 +787,7 @@ if [[ -n $metal_dir ]]; then
         fi
         (
           cd "$AIAH_ROOT"
-          RUNNER_TEMP="$slots_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" \
+          RUNNER_TEMP="$slots_runner_temp" nice -n 19 "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/restore-caches.mts" \
             --job --key "$prefix_slots_key" --restore-key "$prefix_slots_restore_key" --path "$metal_prefix_slots_cache" --sig-file "$prefix_slots_sig_file" --ready-file "$prefix_slots_ready_file" --parallel-download || true
         ) </dev/null >"$prefix_slots_restore_log" 2>&1 &
         prefix_slots_restore_pid=$!

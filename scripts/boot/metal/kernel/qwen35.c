@@ -172,10 +172,10 @@ extern float vocab_logits[QWEN_VOCAB];
 //   [.. + attn_scores_bytes)               : attention softmax scores scratch
 //   [.. + spec_bytes)                      : speculative verify DeltaNet rollback
 enum {
-  QWEN_SPEC_MAX_BATCH = 30,
-  QWEN_SPEC_ROLLBACK_SLOTS = 29,
+  QWEN_SPEC_MAX_BATCH = 64,
+  QWEN_SPEC_ROLLBACK_SLOTS = 63,
   QWEN_SPEC_SAVE_SLOTS = QWEN_SPEC_MAX_BATCH,
-  QWEN_SPEC_WINDOW_SLOTS = 12, // Pinned to metal-prefix-v5 ABI (68.25 MiB spec window)
+  QWEN_SPEC_WINDOW_SLOTS = 12, // Pinned to metal-prefix-v6 ABI (68.25 MiB spec window)
   QWEN_SPEC_CONV_DIM = QWEN_SSM_KEY_DIM + QWEN_SSM_VAL_DIM, // 6144 (k + v only)
   QWEN_RAM_CACHE_SLOTS = 8,
   QWEN_RAM_CACHE_MAX_TOKENS = 1024
@@ -191,8 +191,8 @@ static const float *dn_restore_state_src;
 static const float *dn_restore_conv_src;
 static uint8_t *dn_checkpoint_ptr;
 static float *attn_scores_scratch;    // [QWEN_HEADS][active_context]
-static float *spec_qkv_raw_bank[2];   // [24][30][8192] = 22.5 MiB each
-static float *spec_qkv_conv_bank[2];  // [24][30][6144] = 16.875 MiB each (k + v)
+static float *spec_qkv_raw_bank[2];   // [24][64][8192] = 48.0 MiB each
+static float *spec_qkv_conv_bank[2];  // [24][64][6144] = 36.0 MiB each (k + v)
 static uint8_t *ram_slot_kv[QWEN_RAM_CACHE_SLOTS];
 static uint8_t *ram_slot_dn[QWEN_RAM_CACHE_SLOTS];
 static int qwen_ram_cache_ready;
@@ -240,10 +240,12 @@ extern unsigned qwen_capture_h_max;
    sizeof(float))
 #define QWEN_SPEC_BANK_BYTES                                                   \
   (QWEN_SPEC_RAW_BANK_BYTES + QWEN_SPEC_CONV_BANK_BYTES)
+#define QWEN_SPEC_TAIL_BYTES                                                   \
+  (QWEN_SPEC_CONV_BANK_BYTES + QWEN_SPEC_BANK_BYTES)
 #define QWEN_SPEC_WINDOW_BYTES                                                 \
   (QWEN_CHECKPOINT_BYTES + QWEN_SPEC_QKV_BYTES * 2u)
-_Static_assert(QWEN_SPEC_BANK_BYTES <= QWEN_SPEC_WINDOW_BYTES,
-               "Spec replay bank 0 must fit inside 68.25 MiB spec window");
+_Static_assert(QWEN_SPEC_RAW_BANK_BYTES <= QWEN_SPEC_WINDOW_BYTES,
+               "Spec replay raw bank 0 must fit inside 68.25 MiB spec window");
 _Static_assert(2u * QWEN_SPEC_MAX_BATCH <= QWEN_DN_STRIP,
                "dn_qkv_pack must hold current + pending spec replay slots");
 _Static_assert(QWEN_SPEC_MAX_BATCH <= QUANT_SPEC_MAX_BATCH,
@@ -443,8 +445,8 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   dn_pending_replay_bank = 0u;
   dn_spec_last_batch_n = 0u;
   size_t need = qwen_total_cache_bytes(ctx);
-  size_t spec_bank_bytes = QWEN_SPEC_BANK_BYTES;
-  if (need + spec_bank_bytes > storage_capacity)
+  size_t spec_tail_bytes = QWEN_SPEC_TAIL_BYTES;
+  if (need + spec_tail_bytes > storage_capacity)
     fail();
   qwen_active_context = ctx;
   uintptr_t ptr = storage_base;
@@ -469,23 +471,19 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   ptr += QWEN_DN_CONV_BYTES;
   attn_scores_scratch = (float *)ptr;
   ptr += (size_t)QWEN_HEADS * (size_t)ctx * sizeof(float);
-  // Carve spec replay Bank 0 (39.375 MiB for 30 slots) inside the existing
-  // 68.25 MiB spec scratch window, keeping ptr at the exact same
-  // metal-prefix-v5 byte offset for ram_slot_kv[] / ram_slot_dn[].
+  // Split-bank K64 layout: carve spec_qkv_raw_bank[0] (48.0 MiB for 64 slots)
+  // inside the pinned 68.25 MiB spec window (20.25 MiB spare), keeping ptr at
+  // the exact same metal-prefix-v6 byte offset for ram_slot_kv[] / ram_slot_dn[].
   size_t spec_window_bytes = QWEN_SPEC_WINDOW_BYTES;
-  uintptr_t spec_ptr = ptr;
-  spec_qkv_raw_bank[0] = (float *)spec_ptr;
-  spec_ptr += QWEN_SPEC_RAW_BANK_BYTES;
-  spec_qkv_conv_bank[0] = (float *)spec_ptr;
-  spec_ptr += QWEN_SPEC_CONV_BANK_BYTES;
-  if (spec_ptr > ptr + spec_window_bytes)
+  spec_qkv_raw_bank[0] = (float *)ptr;
+  if (QWEN_SPEC_RAW_BANK_BYTES > spec_window_bytes)
     fail();
   ptr += spec_window_bytes;
 
   // Optional 8 extra in-RAM prefix cache slots (demand-paged: zero memory fault
   // unless actually used by a warm guest). Never cleared across requests.
   size_t ram_cache_bytes = (size_t)QWEN_RAM_CACHE_SLOTS * QWEN_RAM_SLOT_BYTES;
-  if (need + ram_cache_bytes + spec_bank_bytes <= storage_capacity) {
+  if (need + ram_cache_bytes + spec_tail_bytes <= storage_capacity) {
     for (unsigned s = 0; s < QWEN_RAM_CACHE_SLOTS; s++) {
       ram_slot_kv[s] = (uint8_t *)ptr;
       ptr += QWEN_RAM_SLOT_KV_BYTES;
@@ -497,11 +495,15 @@ AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
     qwen_ram_cache_ready = 0;
   }
 
-  // Place spec replay Bank 1 (39.375 MiB) immediately after ram_slot_dn[7] in
-  // the free tail (1,852.75 + 39.375 = 1,892.125 MiB <= 1,983.996 MiB at max
-  // ctx = 32768), preserving bit-exact metal-prefix-v5 offsets.
-  if (ptr > end_limit || spec_bank_bytes > (size_t)(end_limit - ptr))
+  // Place spec_qkv_conv_bank[0] (36.0 MiB) + spec_qkv_raw_bank[1] (48.0 MiB) +
+  // spec_qkv_conv_bank[1] (36.0 MiB) = 120.0 MiB immediately after
+  // ram_slot_dn[7] in the free tail (1,852.75 + 120.0 = 1,972.75 MiB <=
+  // 1,983.996 MiB even at max ctx = 32768), preserving bit-exact
+  // metal-prefix-v6 offsets.
+  if (ptr > end_limit || spec_tail_bytes > (size_t)(end_limit - ptr))
     fail();
+  spec_qkv_conv_bank[0] = (float *)ptr;
+  ptr += QWEN_SPEC_CONV_BANK_BYTES;
   spec_qkv_raw_bank[1] = (float *)ptr;
   ptr += QWEN_SPEC_RAW_BANK_BYTES;
   spec_qkv_conv_bank[1] = (float *)ptr;
@@ -5737,11 +5739,40 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   dn_spec_last_batch_n = batch_n;
   mfb_start_pos = start_pos;
   int skip0 = (skip_slot0_lm && draft_tokens != (const unsigned *)0);
-  if (skip0 && batch_n == 2u) {
+  uint64_t batch_mask = (batch_n >= 64u) ? ~0ull : ((1ull << batch_n) - 1ull);
+  uint64_t orig_forced_mask = mv_lm_forced_skip_mask & batch_mask;
+  uint64_t effective_forced = orig_forced_mask | (skip0 ? 1ull : 0ull);
+  uint64_t unforced_mask = batch_mask & ~effective_forced;
+  if (unforced_mask == 0ull) {
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
+    mfb_skip_slot0_lm = 0;
+    mfb_compute_lm_head = 0;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(model_forward_batch_worker);
+    dn_pending_replay_steps = 0u;
+    dn_restore_state_src = (const float *)0;
+    dn_restore_conv_src = (const float *)0;
+    qwen_spec_record = 0;
+    for (unsigned b = 0u; b < batch_n; b++) {
+      argmax_out[b] =
+          (draft_tokens && b + 1u < batch_n) ? draft_tokens[b] : 0u;
+      nan_out[b] = 0;
+    }
+    if (slot0_best_val_out)
+      *slot0_best_val_out = 0.0f;
+    return;
+  }
+  if (skip0 && unforced_mask == (1ull << (batch_n - 1u))) {
     float *saved_logits_dst = model_logits_dst;
     int saved_ignore_eos = model_argmax_ignore_eos;
     model_logits_dst = (float *)0;
     model_argmax_ignore_eos = ignore_eos;
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
     mfb_skip_slot0_lm = 0;
     mfb_compute_lm_head = 2;
     ap_bar_count = 0u;
@@ -5753,10 +5784,12 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     dn_restore_state_src = (const float *)0;
     dn_restore_conv_src = (const float *)0;
     qwen_spec_record = 0;
-    argmax_out[0] = draft_tokens[0];
-    nan_out[0] = 0;
-    argmax_out[1] = model_argmax_valid ? model_argmax_id : 0u;
-    nan_out[1] = model_argmax_has_nan;
+    for (unsigned b = 0u; b + 1u < batch_n; b++) {
+      argmax_out[b] = draft_tokens[b];
+      nan_out[b] = 0;
+    }
+    argmax_out[batch_n - 1u] = model_argmax_valid ? model_argmax_id : 0u;
+    nan_out[batch_n - 1u] = model_argmax_has_nan;
     if (model_argmax_valid)
       mv_lm_record_recent(model_argmax_id);
     if (slot0_best_val_out)
@@ -5770,7 +5803,11 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   mv_lm_slot0_logits = skip0 ? (float *)0 : slot0_logits;
   mv_lm_slot0_has_i8 = 0;
   mv_lm_active_limit = lm_n;
-  if (skip0) {
+  mv_lm_forced_skip_mask = skip0 ? (orig_forced_mask >> 1) : orig_forced_mask;
+  if (mv_lm_subset_count > 0u || unforced_mask == 1ull) {
+    mv_lm_prune_start = 0u;
+    mv_lm_prune_end = 0u;
+  } else if (skip0) {
     mv_lm_clear_runner_ups(QWEN_SPEC_MAX_BATCH);
     unsigned ps = prune_start > 0u ? prune_start - 1u : 0u;
     unsigned pe = prune_end > 0u ? prune_end - 1u : 0u;
@@ -5813,6 +5850,9 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
+  mv_lm_forced_skip_mask = 0ull;
+  mv_lm_subset_ids = (const uint32_t *)0;
+  mv_lm_subset_count = 0u;
   mv_lm_slot0_has_i8 = 0;
   mfb_skip_slot0_lm = 0;
   dn_pending_replay_steps = 0u;
@@ -5823,13 +5863,25 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     argmax_out[0] = draft_tokens[0];
     nan_out[0] = 0;
     for (unsigned s = 0u; s < lm_n; s++) {
-      argmax_out[s + 1u] = mv_lm_found[s] ? mv_lm_best_id[s] : 0u;
-      nan_out[s + 1u] = mv_lm_nan[s];
+      if ((orig_forced_mask & (1ull << (s + 1u))) != 0ull) {
+        argmax_out[s + 1u] =
+            (s + 1u < batch_n - 1u) ? draft_tokens[s + 1u] : 0u;
+        nan_out[s + 1u] = 0;
+      } else {
+        argmax_out[s + 1u] = mv_lm_found[s] ? mv_lm_best_id[s] : 0u;
+        nan_out[s + 1u] = mv_lm_nan[s];
+      }
     }
   } else {
     for (unsigned b = 0; b < batch_n; b++) {
-      argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
-      nan_out[b] = mv_lm_nan[b];
+      if ((orig_forced_mask & (1ull << b)) != 0ull) {
+        argmax_out[b] =
+            (draft_tokens && b + 1u < batch_n) ? draft_tokens[b] : 0u;
+        nan_out[b] = 0;
+      } else {
+        argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
+        nan_out[b] = mv_lm_nan[b];
+      }
     }
   }
   unsigned active_lim =

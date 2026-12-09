@@ -25,24 +25,30 @@
 #define SAMPLER_ARGMAX_MAGIC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 8u))
 #define SAMPLER_SPEC_CAP ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 12u))
 #define SAMPLER_SPEC_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 16u))
-#define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
+#define SAMPLER_SPEC_NAN_MASK_LO ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
 #define SAMPLER_DIRECT_IPC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 24u))
 #define SAMPLER_REASONING_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 28u))
 #define SAMPLER_THINK_BYPASS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 32u))
 #define SAMPLER_BYPASS_SAMPLE_EVENTS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 36u))
 #define SAMPLER_BYPASS_SPEC_EVENTS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 40u))
 #define SAMPLER_BYPASS_SPEC_ACCEPTED ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 44u))
+#define SAMPLER_SPEC_NAN_MASK_HI ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 48u))
+#define SAMPLER_GRAMMAR_FORCED_MASK_LO ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 52u))
+#define SAMPLER_GRAMMAR_FORCED_MASK_HI ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 56u))
 #define SAMPLER_THINK_BITMAP ((const uint8_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 65536u))
 #define SAMPLER_THINK_BITMAP_BITS (32768u * 8u)
-#define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
-#define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 248u))
-#define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 368u))
-#define SAMPLER_GRAMMAR_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 372u))
-#define SAMPLER_GRAMMAR_DRAFT_MAX 29u
 #define SAMPLER_HINT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 508u))
 #define SAMPLER_HINT_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 512u))
 #define SAMPLER_HINT_MAX 512u
 #define SAMPLER_HINT_CLEAR_SENTINEL 0xffffffffu
+#define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 2560u))
+#define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 2816u))
+#define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 3072u))
+#define SAMPLER_GRAMMAR_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 3076u))
+#define SAMPLER_GRAMMAR_DRAFT_MAX 63u
+#define SAMPLER_GRAMMAR_SUBSET_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 3328u))
+#define SAMPLER_GRAMMAR_SUBSET_IDS ((const uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 3332u))
+#define SAMPLER_GRAMMAR_SUBSET_MAX 128u
 #define SAMPLER_SHORTLIST_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 4092u))
 #define SAMPLER_SHORTLIST_IDS ((const uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 4096u))
 #define SAMPLER_SHORTLIST_MAX 15344u
@@ -69,7 +75,11 @@ typedef struct {
 _Static_assert(__builtin_offsetof(PersistentRequest, skip_slot0) == 52u,
                "PersistentRequest.skip_slot0 must sit at +52 B (+116 B from sync base)");
 _Static_assert(sizeof(PersistentRequest) <= 64u,
-               "PersistentRequest must fit before SAMPLER_SPEC_ARGMAX at +128 B");
+               "PersistentRequest must fit in the 64 B slot at +64..+127 B");
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+_Static_assert(SAMPLER_GRAMMAR_DRAFT_MAX == QWEN_SPEC_ROLLBACK_SLOTS,
+               "SAMPLER_GRAMMAR_DRAFT_MAX must match QWEN_SPEC_ROLLBACK_SLOTS");
+#endif
 
 static unsigned active_context;
 static unsigned sampler_enabled;
@@ -701,15 +711,16 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   *SAMPLER_ARGMAX_MAGIC =
       (!nan_out[0] && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
   *SAMPLER_SPEC_COUNT = batch_n;
-  unsigned nan_mask = 0;
+  uint64_t nan_mask = 0ull;
   for (unsigned m = 0; m < batch_n; m++) {
     SAMPLER_SPEC_ARGMAX[m] = argmax_out[m];
     if (nan_out[m])
-      nan_mask |= (1u << m);
+      nan_mask |= (1ull << m);
   }
   for (unsigned m = 0; m + 1u < batch_n; m++)
     SAMPLER_SPEC_DRAFT[m] = draft[m];
-  *SAMPLER_SPEC_NAN_MASK = nan_mask;
+  *SAMPLER_SPEC_NAN_MASK_LO = (uint32_t)(nan_mask & 0xffffffffull);
+  *SAMPLER_SPEC_NAN_MASK_HI = (uint32_t)(nan_mask >> 32);
   __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
                    __ATOMIC_RELEASE);
   *SAMPLER_SYNC = 0xffffffffu;
@@ -1386,6 +1397,24 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     : 0;
             model_argmax_ignore_eos = (int)ignore_eos;
             model_argmax_valid = 0;
+            mv_lm_forced_skip_mask = 0ull;
+            if (!in_thinking && sampler_enabled) {
+              unsigned subset_count = __atomic_load_n(
+                  SAMPLER_GRAMMAR_SUBSET_COUNT, __ATOMIC_ACQUIRE);
+              __atomic_store_n(SAMPLER_GRAMMAR_SUBSET_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+              if (subset_count > 0u &&
+                  subset_count <= SAMPLER_GRAMMAR_SUBSET_MAX) {
+                mv_lm_subset_ids = SAMPLER_GRAMMAR_SUBSET_IDS;
+                mv_lm_subset_count = subset_count;
+              } else {
+                mv_lm_subset_ids = (const uint32_t *)0;
+                mv_lm_subset_count = 0u;
+              }
+            } else {
+              mv_lm_subset_ids = (const uint32_t *)0;
+              mv_lm_subset_count = 0u;
+            }
             if (fuse_mid_cp) {
               unsigned cp_rel = save_checkpoint - pos;
               if (!skip_slot0)
@@ -1413,6 +1442,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
             } else {
               model_forward_batch_last_logits(batch_tokens, total_remain, pos);
             }
+            mv_lm_forced_skip_mask = 0ull;
+            mv_lm_subset_ids = (const uint32_t *)0;
+            mv_lm_subset_count = 0u;
             pos += total_remain;
             final_token_fused = 1;
             break;
@@ -1533,7 +1565,31 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 : 0;
         model_argmax_ignore_eos = (int)ignore_eos;
         model_argmax_valid = 0;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+        mv_lm_forced_skip_mask = 0ull;
+        if (!in_thinking && sampler_enabled) {
+          unsigned subset_count =
+              __atomic_load_n(SAMPLER_GRAMMAR_SUBSET_COUNT, __ATOMIC_ACQUIRE);
+          __atomic_store_n(SAMPLER_GRAMMAR_SUBSET_COUNT, 0u, __ATOMIC_RELEASE);
+          if (subset_count > 0u &&
+              subset_count <= SAMPLER_GRAMMAR_SUBSET_MAX) {
+            mv_lm_subset_ids = SAMPLER_GRAMMAR_SUBSET_IDS;
+            mv_lm_subset_count = subset_count;
+          } else {
+            mv_lm_subset_ids = (const uint32_t *)0;
+            mv_lm_subset_count = 0u;
+          }
+        } else {
+          mv_lm_subset_ids = (const uint32_t *)0;
+          mv_lm_subset_count = 0u;
+        }
+#endif
         model_forward(final_token, pos++, 1);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+        mv_lm_forced_skip_mask = 0ull;
+        mv_lm_subset_ids = (const uint32_t *)0;
+        mv_lm_subset_count = 0u;
+#endif
       } else {
         if (pos != prompt_count || pos > MODEL_CONTEXT)
           fail();
@@ -1576,6 +1632,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft[QWEN_SPEC_ROLLBACK_SLOTS];
           unsigned draft_k = 0;
           int from_grammar_draft = 0;
+          uint64_t grammar_forced_mask = 0ull;
           int from_neural_draft = 0;
           unsigned mtp_ext_prefix = 0u;
           int fused_r_rem1 = 0;
@@ -1653,6 +1710,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     }
                     __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
                                      __ATOMIC_RELEASE);
+                    __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                                     __ATOMIC_RELEASE);
+                    __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
+                                     __ATOMIC_RELEASE);
                   } else if (max_k_cap > 2u) {
                     unsigned cont_k = lookup_hint_after_end_think(
                         draft + 2u, max_k_cap - 2u);
@@ -1663,9 +1724,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 } else if (sampler_enabled) {
                   __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
                                    __ATOMIC_RELEASE);
+                  __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                                   __ATOMIC_RELEASE);
+                  __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
+                                   __ATOMIC_RELEASE);
                 }
               } else if (sampler_enabled) {
                 __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
                                  __ATOMIC_RELEASE);
               }
             } else {
@@ -1685,8 +1754,20 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
                   draft_k = gk;
                   from_grammar_draft = 1;
+                  if (!in_thinking) {
+                    uint32_t flo = __atomic_load_n(
+                        SAMPLER_GRAMMAR_FORCED_MASK_LO, __ATOMIC_ACQUIRE);
+                    uint32_t fhi = __atomic_load_n(
+                        SAMPLER_GRAMMAR_FORCED_MASK_HI, __ATOMIC_ACQUIRE);
+                    grammar_forced_mask =
+                        (uint64_t)flo | ((uint64_t)fhi << 32);
+                  }
                 }
                 __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
                                  __ATOMIC_RELEASE);
               } else if (!sampler_enabled && at_r_rem0) {
                 draft[0] = end_think_token;
@@ -1841,10 +1922,46 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 spec_prune_end = r_rem;
               }
             }
+            if (!in_thinking && sampler_enabled) {
+              uint64_t batch_mask =
+                  (batch_n >= 64u) ? ~0ull : ((1ull << batch_n) - 1ull);
+              uint64_t forced_mask = 0ull;
+              if (from_grammar_draft) {
+                forced_mask = grammar_forced_mask & batch_mask;
+                if (mtp_ext_prefix > 0u && mtp_ext_prefix < 64u)
+                  forced_mask &= ((1ull << mtp_ext_prefix) - 1ull);
+              }
+              if ((forced_mask & 1ull) != 0ull) {
+                skip_slot0_lm = 1;
+                spec_logits_dst = (float *)0;
+              }
+              mv_lm_forced_skip_mask = forced_mask;
+              uint64_t unforced_mask = batch_mask & ~forced_mask;
+              unsigned subset_count = __atomic_load_n(
+                  SAMPLER_GRAMMAR_SUBSET_COUNT, __ATOMIC_ACQUIRE);
+              __atomic_store_n(SAMPLER_GRAMMAR_SUBSET_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+              if (subset_count > 0u &&
+                  subset_count <= SAMPLER_GRAMMAR_SUBSET_MAX &&
+                  unforced_mask == 1ull) {
+                mv_lm_subset_ids = SAMPLER_GRAMMAR_SUBSET_IDS;
+                mv_lm_subset_count = subset_count;
+              } else {
+                mv_lm_subset_ids = (const uint32_t *)0;
+                mv_lm_subset_count = 0u;
+              }
+            } else {
+              mv_lm_forced_skip_mask = 0ull;
+              mv_lm_subset_ids = (const uint32_t *)0;
+              mv_lm_subset_count = 0u;
+            }
             model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
                                      nan_out, spec_logits_dst, (int)ignore_eos,
                                      draft, spec_prune_start, spec_prune_end,
                                      skip_slot0_lm, &spec_best_val0);
+            mv_lm_forced_skip_mask = 0ull;
+            mv_lm_subset_ids = (const uint32_t *)0;
+            mv_lm_subset_count = 0u;
             unsigned accepted[QWEN_SPEC_MAX_BATCH];
             unsigned k = 0;
             if (!sampler_enabled) {
@@ -1933,7 +2050,28 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     ? SAMPLER_LOGITS
                     : 0;
             model_argmax_valid = 0;
+            mv_lm_forced_skip_mask = 0ull;
+            if (!in_thinking && sampler_enabled && !force_end_think) {
+              unsigned subset_count = __atomic_load_n(
+                  SAMPLER_GRAMMAR_SUBSET_COUNT, __ATOMIC_ACQUIRE);
+              __atomic_store_n(SAMPLER_GRAMMAR_SUBSET_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+              if (subset_count > 0u &&
+                  subset_count <= SAMPLER_GRAMMAR_SUBSET_MAX) {
+                mv_lm_subset_ids = SAMPLER_GRAMMAR_SUBSET_IDS;
+                mv_lm_subset_count = subset_count;
+              } else {
+                mv_lm_subset_ids = (const uint32_t *)0;
+                mv_lm_subset_count = 0u;
+              }
+            } else {
+              mv_lm_subset_ids = (const uint32_t *)0;
+              mv_lm_subset_count = 0u;
+            }
             model_forward(cur_token, pos++, force_end_think ? 0 : 1);
+            mv_lm_forced_skip_mask = 0ull;
+            mv_lm_subset_ids = (const uint32_t *)0;
+            mv_lm_subset_count = 0u;
             cur_token = select_token(ignore_eos, sampler_enabled);
             if (sampler_enabled && in_thinking && end_think_token > 0u) {
               if (cur_token == end_think_token)

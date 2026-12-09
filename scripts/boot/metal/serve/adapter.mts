@@ -4125,7 +4125,7 @@ export class MetalAdapter {
       if (ds === 'sample') {
         pwriteAllSync(samplerFd, zero4, SAMPLER_SYNC_BYTES)
       } else if (ds === 'sample-spec') {
-        pwriteAllSync(samplerFd, zero4, SAMPLER_SYNC_BYTES + 128)
+        pwriteAllSync(samplerFd, zero4, SAMPLER_SYNC_BYTES + 2560)
         pwriteAllSync(samplerFd, packUint32(1), SAMPLER_SYNC_BYTES)
       } else if (ds.startsWith('draft-stats ')) {
         const stats = parseDraftStatsLine(ds)
