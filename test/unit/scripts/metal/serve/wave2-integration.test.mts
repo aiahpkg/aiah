@@ -1,21 +1,53 @@
+import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import {
+  closeSync,
+  ftruncateSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { PassThrough } from 'node:stream'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   buildKvmFeatureArgs,
+  decodeMultiReqPacket,
+  encodeMultiReqPacket,
+  MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_RESET_SLOT,
+  MULTIREQ_OP_RUN_LOCKSTEP,
+  MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+  MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_STATUS_DONE,
+  MULTIREQ_STATUS_ERROR,
+  MULTIREQ_STATUS_PENDING,
+  readMultiReqPacketFromShm,
   readPhaseCyclesFromShm,
   SAMPLER_DIFF_TRIE_MAX_BYTES,
   SAMPLER_DIFF_TRIE_OFFSET,
+  SAMPLER_MULTIREQ_OFFSET,
+  SAMPLER_MULTIREQ_PACKET_BYTES,
   SAMPLER_PHASE_CYCLES_OFFSET,
   writeDiffTrieToShm,
+  writeMultiReqPacketToShm,
 } from '../../../../../scripts/boot/metal/guest.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import type {
   GenerateOptions,
   MetalAdapterOptions,
+  SpawnLike,
 } from '../../../../../scripts/boot/metal/serve/adapter.mts'
+import {
+  PERSISTENT_REQ_BYTES,
+  preadExactSync,
+  pwriteAllSync,
+  SAMPLER_SYNC_BYTES,
+} from '../../../../../scripts/boot/metal/serve/constants.mts'
 import {
   DIFF_TRIE_MAGIC,
   extractDiffTrieCandidates,
@@ -236,15 +268,105 @@ function parseMetalGenerationLogLines(logText: string): {
 }
 
 const cleanupAdapters: MetalAdapter[] = []
+const cleanupDirs: string[] = []
 
 function registerAdapter<T extends MetalAdapter>(adapter: T): T {
   cleanupAdapters.push(adapter)
   return adapter
 }
 
+function createWarmGuestFixture(): {
+  readonly guestDir: string
+  readonly modelPath: string
+  readonly cacheDir: string
+} {
+  const root = mkdtempSync(join(tmpdir(), 'aiah-wave2-'))
+  cleanupDirs.push(root)
+  const guestDir = mkdtempSync(join(root, 'guest-'))
+  const cacheDir = join(root, 'cache')
+  const modelPath = join(root, 'model.gguf')
+  writeFileSync(modelPath, '')
+  const fd = openSync(modelPath, 'r+')
+  try {
+    ftruncateSync(fd, 8 * 1024 * 1024)
+  } finally {
+    closeSync(fd)
+  }
+  writeFileSync(join(guestDir, 'aiah-metal.elf'), Buffer.from('\x7fELF'))
+  return { guestDir, modelPath, cacheDir }
+}
+
+class FakeWarmGuestProc extends EventEmitter {
+  readonly stdin: Writable
+  readonly stdout: PassThrough
+  readonly writes: string[] = []
+  exitCode: number | null = null
+  signalCode: NodeJS.Signals | null = null
+  killed = false
+  readonly pid: number | undefined = undefined
+
+  constructor(
+    initialStdout: string,
+    onWrite: (data: string, proc: FakeWarmGuestProc) => void,
+  ) {
+    super()
+    this.stdout = new PassThrough()
+    this.stdin = new Writable({
+      write: (chunk, _encoding, callback) => {
+        const text = Buffer.isBuffer(chunk)
+          ? chunk.toString('utf8')
+          : String(chunk)
+        this.writes.push(text)
+        if (text === 'quit\n') {
+          this.finish(0)
+          callback()
+          return
+        }
+        try {
+          onWrite(text, this)
+        } catch (error: unknown) {
+          callback(error instanceof Error ? error : new Error(String(error)))
+          return
+        }
+        callback()
+      },
+    })
+    if (initialStdout.length > 0) {
+      this.stdout.write(initialStdout)
+    }
+  }
+
+  pushStdout(text: string): void {
+    if (!this.stdout.destroyed && !this.stdout.writableEnded) {
+      this.stdout.write(text)
+    }
+  }
+
+  finish(code: number | null = 0, signal: NodeJS.Signals | null = null): void {
+    if (this.exitCode !== null || this.signalCode !== null) {
+      return
+    }
+    this.exitCode = code
+    this.signalCode = signal
+    if (!this.stdout.destroyed && !this.stdout.writableEnded) {
+      this.stdout.end()
+    }
+    this.emit('exit', code, signal)
+  }
+
+  kill(signal?: NodeJS.Signals | number): boolean {
+    this.killed = true
+    this.finish(null, typeof signal === 'string' ? signal : 'SIGTERM')
+    return true
+  }
+}
+
 afterEach(async () => {
   while (cleanupAdapters.length > 0) {
     await cleanupAdapters.pop()!.close()
+  }
+  while (cleanupDirs.length > 0) {
+    rmSync(cleanupDirs.pop()!, { recursive: true, force: true })
   }
 })
 
@@ -543,5 +665,377 @@ describe('Wave 2B Proof-of-Inference HTTP header & /metrics/roofline', () => {
     expect(md).toContain(
       '| **Total** | 1536/1408 | **192** | **2400.0** | **80.0** | **4.00** | **75.0%** |',
     )
+  })
+})
+
+describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driver', () => {
+  it('encodes and decodes MultiReqShmPacket at exact 344-byte offsets and SHM offset 98_304', () => {
+    expect(SAMPLER_MULTIREQ_OFFSET).toBe(98_304)
+    expect(SAMPLER_MULTIREQ_PACKET_BYTES).toBe(344)
+    expect(MULTIREQ_PERSISTENT_SENTINEL).toBe(0x4d_52_51_31)
+    expect(MULTIREQ_OP_RESET_SLOT).toBe(1)
+    expect(MULTIREQ_OP_RUN_LOCKSTEP).toBe(2)
+    expect(MULTIREQ_OP_RUN_LOCKSTEP_SPEC).toBe(3)
+    expect(MULTIREQ_OP_COMMIT_SPEC).toBe(4)
+    expect(MULTIREQ_STATUS_DONE).toBe(2)
+    expect(MULTIREQ_STATUS_ERROR).toBe(3)
+
+    const encoded = encodeMultiReqPacket({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      status: MULTIREQ_STATUS_DONE,
+      nReqs: 3,
+      sharedPrefixLen: 128,
+      totalTokens: 5,
+      nanMask: 0x0a,
+      slotIds: [1, 2, 4],
+      basePositions: [140, 200, 310],
+      tokenCounts: [2, 2, 1],
+      tokens: [1001, 1002, 2001, 2002, 3001],
+      argmaxOut: [4001, 4002, 5001, 5002, 6001],
+      waveCycles: 987_654_321n,
+    })
+
+    expect(encoded.byteLength).toBe(344)
+    const dv = new DataView(
+      encoded.buffer,
+      encoded.byteOffset,
+      encoded.byteLength,
+    )
+    expect(dv.getUint32(0, true)).toBe(0x4d_52_51_31) // +0 magic
+    expect(dv.getUint32(4, true)).toBe(1) // +4 version
+    expect(dv.getUint32(8, true)).toBe(3) // +8 op
+    expect(dv.getUint32(12, true)).toBe(2) // +12 status
+    expect(dv.getUint32(16, true)).toBe(3) // +16 n_reqs
+    expect(dv.getUint32(20, true)).toBe(128) // +20 shared_prefix_len
+    expect(dv.getUint32(24, true)).toBe(5) // +24 total_tokens
+    expect(dv.getUint32(28, true)).toBe(0x0a) // +28 nan_mask
+    expect([
+      dv.getUint32(32, true),
+      dv.getUint32(36, true),
+      dv.getUint32(40, true),
+      dv.getUint32(44, true),
+    ]).toEqual([1, 2, 4, 0]) // +32 slot_ids[4]
+    expect([
+      dv.getUint32(48, true),
+      dv.getUint32(52, true),
+      dv.getUint32(56, true),
+      dv.getUint32(60, true),
+    ]).toEqual([140, 200, 310, 0]) // +48 base_positions[4]
+    expect([
+      dv.getUint32(64, true),
+      dv.getUint32(68, true),
+      dv.getUint32(72, true),
+      dv.getUint32(76, true),
+    ]).toEqual([2, 2, 1, 0]) // +64 token_counts[4]
+    expect([
+      dv.getUint32(80, true),
+      dv.getUint32(84, true),
+      dv.getUint32(88, true),
+      dv.getUint32(92, true),
+      dv.getUint32(96, true),
+    ]).toEqual([1001, 1002, 2001, 2002, 3001]) // +80 tokens[32]
+    expect([
+      dv.getUint32(208, true),
+      dv.getUint32(212, true),
+      dv.getUint32(216, true),
+      dv.getUint32(220, true),
+      dv.getUint32(224, true),
+    ]).toEqual([4001, 4002, 5001, 5002, 6001]) // +208 argmax_out[32]
+    expect(dv.getBigUint64(336, true)).toBe(987_654_321n) // +336 wave_cycles
+
+    const decoded = decodeMultiReqPacket(encoded)
+    expect(decoded).toEqual({
+      magic: MULTIREQ_PERSISTENT_SENTINEL,
+      version: 1,
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      status: MULTIREQ_STATUS_DONE,
+      nReqs: 3,
+      sharedPrefixLen: 128,
+      totalTokens: 5,
+      nanMask: 0x0a,
+      slotIds: [1, 2, 4],
+      basePositions: [140, 200, 310],
+      tokenCounts: [2, 2, 1],
+      tokens: [1001, 1002, 2001, 2002, 3001],
+      argmaxOut: [4001, 4002, 5001, 5002, 6001],
+      waveCycles: 987_654_321,
+    })
+
+    // Round-trip through SHM buffer at syncOffset + SAMPLER_MULTIREQ_OFFSET (98_304).
+    const syncOffset = 2048
+    const shm = new Uint8Array(
+      syncOffset + SAMPLER_MULTIREQ_OFFSET + SAMPLER_MULTIREQ_PACKET_BYTES,
+    )
+    writeMultiReqPacketToShm(shm, syncOffset, {
+      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      slotIds: [1, 2],
+      basePositions: [10, 20],
+      tokenCounts: [1, 1],
+      tokens: [55, 66],
+    })
+    const shmRead = readMultiReqPacketFromShm(shm, syncOffset)
+    expect(shmRead.magic).toBe(MULTIREQ_PERSISTENT_SENTINEL)
+    expect(shmRead.status).toBe(MULTIREQ_STATUS_PENDING)
+    expect(shmRead.slotIds).toEqual([1, 2])
+    expect(shmRead.basePositions).toEqual([10, 20])
+    expect(shmRead.tokens).toEqual([55, 66])
+
+    // Bounds checks throw RangeError.
+    expect(() => decodeMultiReqPacket(new Uint8Array(343))).toThrow(RangeError)
+    expect(() =>
+      writeMultiReqPacketToShm(new Uint8Array(1024), 0, {
+        op: MULTIREQ_OP_RESET_SLOT,
+        slotIds: [1],
+      }),
+    ).toThrow(RangeError)
+    expect(() => readMultiReqPacketFromShm(new Uint8Array(1024), 0)).toThrow(
+      RangeError,
+    )
+  })
+
+  it('emits phase_cycles, diff_trie_hits, and diff_trie_drafted in metal-generation JSON only when non-zero', async () => {
+    const fixture = createWarmGuestFixture()
+    const stdoutLines: string[] = []
+    let samplerPath = ''
+    let callIndex = 0
+
+    const spawnImpl: SpawnLike = (_cmd, args) => {
+      const idx = args.indexOf('--sampler-file')
+      samplerPath = idx >= 0 ? (args[idx + 1] ?? '') : ''
+      const proc = new FakeWarmGuestProc(
+        'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+        (data, self) => {
+          if (data !== 'go\n') {
+            return
+          }
+          callIndex += 1
+          const fd = openSync(samplerPath, 'r+')
+          try {
+            const buf = Buffer.alloc(64)
+            if (callIndex === 1) {
+              // Non-zero phase cycles + diff-trie counters
+              buf.writeBigUInt64LE(120_000_000n, 0) // prefill
+              buf.writeBigUInt64LE(450_000_000n, 8) // spec_verify
+              buf.writeBigUInt64LE(75_000_000n, 16) // mtp_draft
+              buf.writeBigUInt64LE(130_000_000n, 24) // lm_head
+              buf.writeBigUInt64LE(12_000_000n, 32) // sampler_wait
+              buf.writeBigUInt64LE(18n, 40) // diff_trie_hits
+              buf.writeBigUInt64LE(24n, 48) // diff_trie_drafted
+            }
+            pwriteAllSync(
+              fd,
+              buf,
+              SAMPLER_SYNC_BYTES + SAMPLER_PHASE_CYCLES_OFFSET,
+            )
+          } finally {
+            closeSync(fd)
+          }
+          self.pushStdout('token 11\ntoken 22\nrequest-done\n')
+        },
+      )
+      return proc as unknown as ChildProcess
+    }
+
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        spawnImpl,
+        stdoutWrite: s => stdoutLines.push(s),
+        stderrWrite: () => {},
+        tokenizer: () => ({ ready: true }),
+      }),
+    )
+    await adapter.init()
+
+    await adapter.generate([1, 2, 3, 4], 2)
+    await adapter.generate([5, 6, 7, 8], 2)
+
+    const records = stdoutLines
+      .join('')
+      .split('\n')
+      .filter(line => line.startsWith('metal-generation '))
+      .map(
+        line =>
+          JSON.parse(line.slice('metal-generation '.length)) as Record<
+            string,
+            unknown
+          >,
+      )
+
+    expect(records).toHaveLength(2)
+    // First run had non-zero SHM counters -> attached cleanly to metal-generation JSON.
+    expect(records[0]!['phase_cycles']).toEqual({
+      prefill: 120_000_000,
+      spec_verify: 450_000_000,
+      mtp_draft: 75_000_000,
+      lm_head: 130_000_000,
+      sampler_wait: 12_000_000,
+    })
+    expect(records[0]!['diff_trie_hits']).toBe(18)
+    expect(records[0]!['diff_trie_drafted']).toBe(24)
+
+    // Second run had all-zero SHM counters -> omitted cleanly.
+    expect(records[1]!['phase_cycles']).toBeUndefined()
+    expect(records[1]!['diff_trie_hits']).toBeUndefined()
+    expect(records[1]!['diff_trie_drafted']).toBeUndefined()
+  })
+
+  it('dispatches live SAMPLER_MULTIREQ lockstep waves via runWarmMultiReqWave and executeBatchWave', async () => {
+    const fixture = createWarmGuestFixture()
+    let samplerPath = ''
+    const seenSentinels: number[] = []
+    const seenPackets: Array<{
+      readonly op: number
+      readonly slotIds: readonly number[]
+      readonly basePositions: readonly number[]
+      readonly tokens: readonly number[]
+      readonly sharedPrefixLen: number
+    }> = []
+
+    const spawnImpl: SpawnLike = (_cmd, args) => {
+      const idx = args.indexOf('--sampler-file')
+      samplerPath = idx >= 0 ? (args[idx + 1] ?? '') : ''
+      const proc = new FakeWarmGuestProc(
+        'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+        (data, self) => {
+          if (data !== 'go\n') {
+            return
+          }
+          const fd = openSync(samplerPath, 'r+')
+          try {
+            const sentinelBuf = preadExactSync(fd, 4, PERSISTENT_REQ_BYTES)
+            const sentinel = sentinelBuf.readUInt32LE(0)
+            seenSentinels.push(sentinel)
+            expect(sentinel).toBe(MULTIREQ_PERSISTENT_SENTINEL)
+
+            const rawReq = preadExactSync(
+              fd,
+              SAMPLER_MULTIREQ_PACKET_BYTES,
+              SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+            )
+            const decoded = decodeMultiReqPacket(rawReq)
+            seenPackets.push({
+              op: decoded.op,
+              slotIds: decoded.slotIds,
+              basePositions: decoded.basePositions,
+              tokens: decoded.tokens,
+              sharedPrefixLen: decoded.sharedPrefixLen,
+            })
+
+            const argmaxOut = decoded.tokens.map(tok => tok + 1)
+            const reply = encodeMultiReqPacket({
+              op: decoded.op,
+              status: MULTIREQ_STATUS_DONE,
+              nReqs: decoded.nReqs,
+              sharedPrefixLen: decoded.sharedPrefixLen,
+              totalTokens: decoded.totalTokens,
+              nanMask: 0,
+              slotIds: decoded.slotIds,
+              basePositions: decoded.basePositions,
+              tokenCounts: decoded.tokenCounts,
+              tokens: decoded.tokens,
+              argmaxOut,
+              waveCycles: 55_000n,
+            })
+            pwriteAllSync(
+              fd,
+              reply,
+              SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+            )
+          } finally {
+            closeSync(fd)
+          }
+          self.pushStdout('request-done\n')
+        },
+      )
+      return proc as unknown as ChildProcess
+    }
+
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        spawnImpl,
+        maxConcurrentRequests: 4,
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const content = messages[0]?.content ?? ''
+            return content.includes('A')
+              ? { prompt: 'A', tokens: [10, 20, 100] }
+              : { prompt: 'B', tokens: [10, 20, 200] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+    await adapter.init()
+
+    // 1. Direct runWarmMultiReqWave round-trip.
+    const directOut = await adapter.runWarmMultiReqWave({
+      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      slotIds: [1, 2],
+      basePositions: [3, 3],
+      tokenCounts: [1, 1],
+      tokens: [500, 600],
+      sharedPrefixLen: 2,
+    })
+    expect(directOut.status).toBe(MULTIREQ_STATUS_DONE)
+    expect(directOut.argmaxOut).toEqual([501, 601])
+    expect(directOut.nanMask).toBe(0)
+    expect(directOut.waveCycles).toBe(55_000)
+
+    // 2. Two concurrent completions coalesce into live lockstep waves via executeBatchWave.
+    const [resA, resB] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'Request A' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'Request B' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(resA.text).toBe('101,102')
+    expect(resB.text).toBe('201,202')
+    expect(seenSentinels).toEqual([
+      MULTIREQ_PERSISTENT_SENTINEL,
+      MULTIREQ_PERSISTENT_SENTINEL,
+      MULTIREQ_PERSISTENT_SENTINEL,
+    ])
+    // Wave 1 fed prompt last tokens [100, 200] at basePositions [3, 3] with sharedPrefixLen=2.
+    expect(seenPackets[1]).toEqual({
+      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      slotIds: [1, 2],
+      basePositions: [3, 3],
+      tokens: [100, 200],
+      sharedPrefixLen: 2,
+    })
+    // Wave 2 advanced per-slot positions to [4, 4] and fed Wave 1's argmax outputs [101, 201].
+    expect(seenPackets[2]).toEqual({
+      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      slotIds: [1, 2],
+      basePositions: [4, 4],
+      tokens: [101, 201],
+      sharedPrefixLen: 2,
+    })
   })
 })

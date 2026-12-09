@@ -8,21 +8,35 @@
 // slots 1..4 (out of the 8 demand-paged RAM cache slots in qwen35.c).
 #define AIAH_MAX_CONCURRENT_REQS 4u
 
-// Shared-memory IPC offset for optional future multi-request wave dispatch.
+// Shared-memory IPC offset for live multi-request wave dispatch.
 // Placed strictly after SAMPLER_THINK_BITMAP (65536 + 32768 = 98304) so zero
-// existing SAMPLER_SYNC offsets [0 .. 98303] are disturbed.
+// existing SAMPLER_SYNC offsets [0 .. 98303] are disturbed (32 KiB window
+// 98304..131071, strictly before SAMPLER_DIFF_TRIE at 131072).
 #define AIAH_MULTIREQ_SHM_OFFSET 98304u
 #define AIAH_MULTIREQ_SHM_MAGIC 0x4d525131u // "MRQ1"
+#define AIAH_MULTIREQ_PERSISTENT_SENTINEL 0x4d525131u // "MRQ1"
 #define AIAH_MULTIREQ_SHM_VERSION 1u
 
 #ifdef SAMPLER_SYNC_BASE
 #define SAMPLER_MULTIREQ_BASE (SAMPLER_SYNC_BASE + AIAH_MULTIREQ_SHM_OFFSET)
+#define SAMPLER_MULTIREQ                                                       \
+  ((volatile MultiReqShmPacket *)(uintptr_t)SAMPLER_MULTIREQ_BASE)
 #endif
+
+// Multi-request shared-memory operations.
+enum {
+  AIAH_MULTIREQ_OP_RESET_SLOT = 1u,
+  AIAH_MULTIREQ_OP_RUN_LOCKSTEP = 2u,
+  AIAH_MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3u,
+  AIAH_MULTIREQ_OP_COMMIT_SPEC = 4u,
+};
 
 // Multi-request shared-memory status values.
 enum {
   AIAH_MULTIREQ_STATUS_IDLE = 0u,
+  AIAH_MULTIREQ_STATUS_PENDING = 1u,
   AIAH_MULTIREQ_STATUS_HOST_READY = 1u,
+  AIAH_MULTIREQ_STATUS_DONE = 2u,
   AIAH_MULTIREQ_STATUS_GUEST_DONE = 2u,
   AIAH_MULTIREQ_STATUS_ERROR = 3u,
 };
@@ -159,6 +173,56 @@ _Static_assert(offsetof(MultiReqShmHeader, positions) == 64u,
                "MultiReqShmHeader.positions offset");
 _Static_assert(offsetof(MultiReqShmHeader, argmax_out) == 80u,
                "MultiReqShmHeader.argmax_out offset");
+
+// Fixed-layout shared-memory IPC packet at SAMPLER_MULTIREQ_BASE (344 bytes).
+// Matches Track B TypeScript SAMPLER_MULTIREQ wire protocol byte-for-byte.
+typedef struct {
+  uint32_t magic;                                    // 0: 0x4D525131 ("MRQ1")
+  uint32_t version;                                  // 4: 1
+  uint32_t op;                                       // 8: 1..4
+  uint32_t status;                                   // 12: 0..3
+  uint32_t n_reqs;                                   // 16: 1..4
+  uint32_t shared_prefix_len;                        // 20: 0..active_context
+  uint32_t total_tokens;                             // 24: 1..32
+  uint32_t nan_mask;                                 // 28: output bitmask
+  uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];       // 32: 1..4
+  uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS]; // 48: per-req position
+  uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];   // 64: spec counts / commits
+  uint32_t tokens[AIAH_MULTIREQ_MAX_SPEC_TOTAL];     // 80: input token IDs
+  uint32_t argmax_out[AIAH_MULTIREQ_MAX_SPEC_TOTAL]; // 208: output argmax IDs
+  uint64_t wave_cycles;                              // 336: rdtsc cycles
+} MultiReqShmPacket;
+
+_Static_assert(offsetof(MultiReqShmPacket, magic) == 0u,
+               "MultiReqShmPacket.magic offset");
+_Static_assert(offsetof(MultiReqShmPacket, version) == 4u,
+               "MultiReqShmPacket.version offset");
+_Static_assert(offsetof(MultiReqShmPacket, op) == 8u,
+               "MultiReqShmPacket.op offset");
+_Static_assert(offsetof(MultiReqShmPacket, status) == 12u,
+               "MultiReqShmPacket.status offset");
+_Static_assert(offsetof(MultiReqShmPacket, n_reqs) == 16u,
+               "MultiReqShmPacket.n_reqs offset");
+_Static_assert(offsetof(MultiReqShmPacket, shared_prefix_len) == 20u,
+               "MultiReqShmPacket.shared_prefix_len offset");
+_Static_assert(offsetof(MultiReqShmPacket, total_tokens) == 24u,
+               "MultiReqShmPacket.total_tokens offset");
+_Static_assert(offsetof(MultiReqShmPacket, nan_mask) == 28u,
+               "MultiReqShmPacket.nan_mask offset");
+_Static_assert(offsetof(MultiReqShmPacket, slot_ids) == 32u,
+               "MultiReqShmPacket.slot_ids offset");
+_Static_assert(offsetof(MultiReqShmPacket, base_positions) == 48u,
+               "MultiReqShmPacket.base_positions offset");
+_Static_assert(offsetof(MultiReqShmPacket, token_counts) == 64u,
+               "MultiReqShmPacket.token_counts offset");
+_Static_assert(offsetof(MultiReqShmPacket, tokens) == 80u,
+               "MultiReqShmPacket.tokens offset");
+_Static_assert(offsetof(MultiReqShmPacket, argmax_out) == 208u,
+               "MultiReqShmPacket.argmax_out offset");
+_Static_assert(offsetof(MultiReqShmPacket, wave_cycles) == 336u,
+               "MultiReqShmPacket.wave_cycles offset");
+_Static_assert(sizeof(MultiReqShmPacket) == 344u,
+               "MultiReqShmPacket must be 344 bytes");
 
 static inline void batch_slots_init(MultiReqTable *tbl) {
   if (!tbl)

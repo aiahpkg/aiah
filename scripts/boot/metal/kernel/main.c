@@ -1080,11 +1080,292 @@ static int str_key_equals(const char *s, size_t len, const char *lit) {
   return i == len && !lit[i];
 }
 
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+static int multireq_has_last_spec = 0;
+static MultiReqSpecPlan multireq_last_splan;
+
+static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
+                                 unsigned n_vocab, unsigned active_ctx,
+                                 int *cache_clean_ptr) {
+#ifndef AIAH_HOST_TEST
+  enum { AIAH_MULTIREQ_FA4_MAX_LEN = 4096u };
+#endif
+  if (!pkt)
+    return;
+  uint32_t magic = __atomic_load_n(&pkt->magic, __ATOMIC_ACQUIRE);
+  uint32_t version = __atomic_load_n(&pkt->version, __ATOMIC_ACQUIRE);
+  uint32_t op = __atomic_load_n(&pkt->op, __ATOMIC_ACQUIRE);
+  if (magic != AIAH_MULTIREQ_PERSISTENT_SENTINEL ||
+      version != AIAH_MULTIREQ_SHM_VERSION) {
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = 0ull;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                     __ATOMIC_RELEASE);
+    return;
+  }
+
+  switch (op) {
+  case AIAH_MULTIREQ_OP_RESET_SLOT: {
+    uint32_t slot_id = pkt->slot_ids[0];
+    if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    model_multireq_reset_slot(slot_id);
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_RUN_LOCKSTEP: {
+    uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
+        shared_prefix_len > active_ctx) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    MultiReqBatchPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.n_active = n_reqs;
+    plan.shared_prefix_len = shared_prefix_len;
+    uint32_t seen_slots = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      uint32_t pos = pkt->base_positions[r];
+      uint32_t tok = pkt->tokens[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS ||
+          tok >= n_vocab || pos < shared_prefix_len ||
+          (pos - shared_prefix_len) >= QWEN_RAM_CACHE_MAX_TOKENS ||
+          pos >= active_ctx) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#ifndef AIAH_HOST_TEST
+      if (pos >= AIAH_MULTIREQ_FA4_MAX_LEN) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#endif
+      uint32_t slot_bit = 1u << (slot_id - 1u);
+      if ((seen_slots & slot_bit) != 0u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      seen_slots |= slot_bit;
+      plan.req_indices[r] = r;
+      plan.slot_ids[r] = slot_id;
+      plan.tokens[r] = tok;
+      plan.positions[r] = pos;
+    }
+    model_argmax_ignore_eos = 0;
+    model_argmax_valid = 0;
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
+    uint32_t argmax_tmp[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    uint32_t nan_mask = 0u;
+    if (cache_clean_ptr)
+      *cache_clean_ptr = 0;
+    uint64_t t0 = aiah_rdtsc();
+    model_forward_batch_multi_req(&plan, (float *)0, argmax_tmp, &nan_mask);
+    uint64_t elapsed = aiah_rdtsc() - t0;
+    for (uint32_t r = 0u; r < n_reqs; r++)
+      pkt->argmax_out[r] = argmax_tmp[r];
+    pkt->nan_mask = nan_mask;
+    pkt->wave_cycles = elapsed;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_RUN_LOCKSTEP_SPEC: {
+    uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
+    uint32_t pkt_total = pkt->total_tokens;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
+        shared_prefix_len > active_ctx || pkt_total == 0u ||
+        pkt_total > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t tokens_buf[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+    const uint32_t *req_ptrs[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t total = 0u;
+    uint32_t seen_slots = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      uint32_t base_pos = pkt->base_positions[r];
+      uint32_t cnt = pkt->token_counts[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
+          cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
+          total + cnt > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+          base_pos < shared_prefix_len) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      uint32_t slot_bit = 1u << (slot_id - 1u);
+      if ((seen_slots & slot_bit) != 0u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      seen_slots |= slot_bit;
+      uint32_t last_pos = base_pos + cnt - 1u;
+      if (last_pos < base_pos ||
+          (last_pos - shared_prefix_len) >= QWEN_RAM_CACHE_MAX_TOKENS ||
+          last_pos >= active_ctx) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#ifndef AIAH_HOST_TEST
+      if (last_pos >= AIAH_MULTIREQ_FA4_MAX_LEN) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#endif
+      slot_ids[r] = slot_id;
+      base_positions[r] = base_pos;
+      token_counts[r] = cnt;
+      req_ptrs[r] = &tokens_buf[total];
+      for (uint32_t k = 0u; k < cnt; k++) {
+        uint32_t tok = pkt->tokens[total + k];
+        if (tok >= n_vocab) {
+          pkt->nan_mask = 0u;
+          pkt->wave_cycles = 0ull;
+          __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                           __ATOMIC_RELEASE);
+          return;
+        }
+        tokens_buf[total + k] = tok;
+      }
+      total += cnt;
+    }
+    if (total != pkt_total) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    MultiReqSpecPlan splan;
+    uint32_t built = batch_slots_build_spec_plan(
+        n_reqs, shared_prefix_len, slot_ids, base_positions, req_ptrs,
+        token_counts, &splan);
+    if (built != total || built == 0u) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    model_argmax_ignore_eos = 0;
+    model_argmax_valid = 0;
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
+    uint32_t argmax_tmp[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+    uint32_t nan_mask = 0u;
+    if (cache_clean_ptr)
+      *cache_clean_ptr = 0;
+    uint64_t t0 = aiah_rdtsc();
+    model_forward_batch_multi_req_spec(&splan, (float *)0, argmax_tmp,
+                                       &nan_mask);
+    uint64_t elapsed = aiah_rdtsc() - t0;
+    multireq_last_splan = splan;
+    multireq_has_last_spec = 1;
+    for (uint32_t t = 0u; t < total; t++)
+      pkt->argmax_out[t] = argmax_tmp[t];
+    pkt->nan_mask = nan_mask;
+    pkt->wave_cycles = elapsed;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_COMMIT_SPEC: {
+    if (!multireq_has_last_spec || multireq_last_splan.n_reqs == 0u ||
+        multireq_last_splan.n_reqs > AIAH_MAX_CONCURRENT_REQS) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t pkt_n_reqs = pkt->n_reqs;
+    if (pkt_n_reqs != 0u && pkt_n_reqs != multireq_last_splan.n_reqs) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t accept_counts[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    for (uint32_t r = 0u; r < multireq_last_splan.n_reqs; r++) {
+      uint32_t acc = pkt->token_counts[r];
+      if (acc > multireq_last_splan.token_counts[r]) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      accept_counts[r] = acc;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    model_multireq_spec_commit(accept_counts);
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  default:
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = 0ull;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                     __ATOMIC_RELEASE);
+    return;
+  }
+}
+#endif
+
 typedef enum {
   GUEST_PHASE_BOOT = 0,
   GUEST_PHASE_PARSE_CMDLINE,
   GUEST_PHASE_INIT_CACHE_AND_SMP,
   GUEST_PHASE_WAIT_REQUEST,
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+  GUEST_PHASE_MULTIREQ_WAVE,
+#endif
   GUEST_PHASE_PREPARE_REQUEST,
   GUEST_PHASE_RESTORE_CHECKPOINT,
   GUEST_PHASE_PREFILL_PREFIX,
@@ -1275,6 +1556,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
         __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_RUNNING, __ATOMIC_RELEASE);
 #endif
       count = __atomic_load_n(&PERSISTENT_REQ->count, __ATOMIC_ACQUIRE);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+      if (count == AIAH_MULTIREQ_PERSISTENT_SENTINEL) {
+        phase = GUEST_PHASE_MULTIREQ_WAVE;
+        break;
+      }
+#endif
       ignore_eos = __atomic_load_n(&PERSISTENT_REQ->ignore_eos, __ATOMIC_ACQUIRE);
       sampler_enabled =
           __atomic_load_n(&PERSISTENT_REQ->sampler_enabled, __ATOMIC_ACQUIRE);
@@ -1342,10 +1629,22 @@ void aiah_main(unsigned magic, const unsigned *info) {
         size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
         model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
         cache_clean = 1;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+        multireq_has_last_spec = 0;
+#endif
       }
       phase = GUEST_PHASE_PREPARE_REQUEST;
       break;
     }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+    case GUEST_PHASE_MULTIREQ_WAVE: {
+      handle_multireq_wave(SAMPLER_MULTIREQ, n_vocab, active_context,
+                           &cache_clean);
+      print("request-done\n");
+      phase = GUEST_PHASE_WAIT_REQUEST;
+      break;
+    }
+#endif
     case GUEST_PHASE_PREPARE_REQUEST: {
       cache_clean = 0;
       final_token_fused = 0;

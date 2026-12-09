@@ -26,6 +26,17 @@ import type { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import {
+  decodeMultiReqPacket,
+  encodeMultiReqPacket,
+  MULTIREQ_OP_RUN_LOCKSTEP,
+  MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_STATUS_DONE,
+  MULTIREQ_STATUS_PENDING,
+  SAMPLER_MULTIREQ_OFFSET,
+  SAMPLER_MULTIREQ_PACKET_BYTES,
+} from '../guest.mts'
+import type { MultiReqWaveInput, MultiReqWaveOutput } from '../guest.mts'
+import {
   ContinuousBatchScheduler,
   DEFAULT_COALESCE_WINDOW_MS,
   DEFAULT_MAX_QUEUE_SIZE,
@@ -243,6 +254,8 @@ export type {
   ContinuousBatchRunResult,
   ContinuousBatchSubmitOptions,
   ContinuousBatchTelemetry,
+  MultiReqWaveInput,
+  MultiReqWaveOutput,
 }
 
 export interface BatchCompletionRequest {
@@ -2040,6 +2053,10 @@ export class MetalAdapter {
     string,
     { readonly tokens: readonly number[]; cursor: number }
   >()
+  private readonly _batchMultiReqSlots = new Map<
+    string,
+    { pos: number; lastToken: number }
+  >()
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
@@ -2923,12 +2940,187 @@ export class MetalAdapter {
     }
   }
 
+  async runWarmMultiReqWave(
+    packet: MultiReqWaveInput,
+  ): Promise<MultiReqWaveOutput> {
+    const acquired = await this.lock.acquire(this.lockTimeoutMs)
+    if (!acquired) {
+      throw new AdapterError('The metal guest is busy', 503, 'server_busy')
+    }
+    try {
+      await this.prefixCache.joinPersist()
+      const { proc, reader } = await this._ensureWarmGuest()
+      const samplerFd = this._warmSamplerFd
+      const stdin = proc.stdin
+      if (samplerFd === null || stdin === null) {
+        throw new AdapterError(
+          'Warm guest sampler file is unavailable',
+          502,
+          'guest_error',
+        )
+      }
+      const encoded = encodeMultiReqPacket({
+        ...packet,
+        status: packet.status ?? MULTIREQ_STATUS_PENDING,
+      })
+      pwriteAllSync(
+        samplerFd,
+        encoded,
+        SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+      )
+      const sentinelReq = Buffer.alloc(56)
+      sentinelReq.writeUInt32LE(MULTIREQ_PERSISTENT_SENTINEL >>> 0, 0)
+      pwriteAllSync(samplerFd, sentinelReq, PERSISTENT_REQ_BYTES)
+      await writeStdinAsync(stdin, 'go\n')
+      await this._waitForWarmMultiReqReady(reader)
+      const raw = preadExactSync(
+        samplerFd,
+        SAMPLER_MULTIREQ_PACKET_BYTES,
+        SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+      )
+      return decodeMultiReqPacket(raw)
+    } finally {
+      this.lock.release()
+    }
+  }
+
+  private async _waitForWarmMultiReqReady(reader: LineReader): Promise<void> {
+    const abort = new AbortController()
+    const timer = setTimeout(() => {
+      abort.abort(new Error('deadline'))
+    }, this._deadlineMs)
+    try {
+      while (true) {
+        let line: string | null
+        try {
+          line = await reader.readLine(undefined, abort.signal)
+        } catch (error: unknown) {
+          if (abort.signal.aborted) {
+            await this._closeWarmGuest()
+            throw new AdapterError(
+              'Warm guest timed out during multi-request wave',
+              504,
+              'timeout',
+            )
+          }
+          throw error
+        }
+        if (line === null) {
+          await this._closeWarmGuest()
+          throw new AdapterError(
+            'Warm guest exited during multi-request wave',
+            502,
+            'guest_error',
+          )
+        }
+        const trimmed = line.trim()
+        if (trimmed === 'request-done' || trimmed === 'guest-ready') {
+          return
+        }
+        if (DIAGNOSTIC_LINES.has(trimmed)) {
+          this._stderrWrite(`${trimmed}\n`)
+        }
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   protected async executeBatchWave(
     batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
   ): Promise<ReadonlyArray<BatchStepResult<number>>> {
     if (this._batchExecutor !== undefined) {
       return await this._batchExecutor.executeWave(batch)
     }
+    const canMultiReq =
+      this._warmSamplerFd !== null &&
+      this.canUseWarmGuest() &&
+      (batch.length > 1 ||
+        batch.some(h => this._batchMultiReqSlots.has(h.requestId))) &&
+      !batch.some(h => this._batchFallbackBuffers.has(h.requestId))
+    if (canMultiReq) {
+      return await this._executeBatchWaveMultiReq(batch)
+    }
+    return await this._executeBatchWaveFallback(batch)
+  }
+
+  private _computeBatchSharedPrefixLen(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): number {
+    if (batch.length < 2) {
+      return 0
+    }
+    const firstTokens = batch[0]!.request.tokens
+    let shared = firstTokens.length
+    for (let i = 1; i < batch.length; i++) {
+      shared = Math.min(shared, tokenLcp(firstTokens, batch[i]!.request.tokens))
+    }
+    return shared
+  }
+
+  private async _executeBatchWaveMultiReq(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<ReadonlyArray<BatchStepResult<number>>> {
+    const slotIds: number[] = []
+    const basePositions: number[] = []
+    const tokenCounts: number[] = []
+    const tokens: number[] = []
+    for (const handle of batch) {
+      const state = this._batchMultiReqSlots.get(handle.requestId)
+      const pos = state !== undefined ? state.pos : handle.pos
+      const currentToken =
+        state !== undefined
+          ? state.lastToken
+          : handle.request.tokens.length > 0
+            ? handle.request.tokens[handle.request.tokens.length - 1]!
+            : this._endoftextTokenId
+      slotIds.push(handle.slotId)
+      basePositions.push(pos)
+      tokenCounts.push(1)
+      tokens.push(currentToken)
+    }
+    const waveOut = await this.runWarmMultiReqWave({
+      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      nReqs: batch.length,
+      sharedPrefixLen: this._computeBatchSharedPrefixLen(batch),
+      totalTokens: tokens.length,
+      slotIds,
+      basePositions,
+      tokenCounts,
+      tokens,
+    })
+    if (
+      waveOut.status !== MULTIREQ_STATUS_DONE ||
+      waveOut.argmaxOut.length < batch.length
+    ) {
+      throw new AdapterError(
+        `Warm guest multi-request wave failed (status=${waveOut.status})`,
+        502,
+        'guest_error',
+      )
+    }
+    const results: Array<BatchStepResult<number>> = []
+    for (let i = 0; i < batch.length; i++) {
+      const handle = batch[i]!
+      const token = waveOut.argmaxOut[i]!
+      this._batchMultiReqSlots.set(handle.requestId, {
+        pos: basePositions[i]! + 1,
+        lastToken: token,
+      })
+      const isStop = this._stopTokenIds.has(token)
+      const hitMax = handle.tokensGenerated + 1 >= handle.request.count
+      results.push({
+        token,
+        done: isStop || hitMax,
+        finishReason: isStop ? 'stop' : hitMax ? 'length' : undefined,
+      })
+    }
+    return results
+  }
+
+  private async _executeBatchWaveFallback(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<ReadonlyArray<BatchStepResult<number>>> {
     const results: Array<BatchStepResult<number>> = []
     for (const handle of batch) {
       let state = this._batchFallbackBuffers.get(handle.requestId)
@@ -2972,6 +3164,7 @@ export class MetalAdapter {
     reason: 'completed' | 'cancelled' | 'error',
   ): Promise<void> {
     this._batchFallbackBuffers.delete(handle.requestId)
+    this._batchMultiReqSlots.delete(handle.requestId)
     if (this._batchExecutor?.onSlotRelease !== undefined) {
       await this._batchExecutor.onSlotRelease(handle, reason)
     }
@@ -3768,6 +3961,7 @@ export class MetalAdapter {
     this._activeDraftHints = []
     this._pendingDiffTrie = null
     this._diffTrieWritten = false
+    this._batchMultiReqSlots.clear()
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
     reader?.close()
@@ -5232,6 +5426,21 @@ export class MetalAdapter {
       ctx.useWarm && this._warmSamplerFd !== null
         ? readWarmShmPhaseCounters(this._warmSamplerFd)
         : null
+    if (shmCounters !== null) {
+      if (shmCounters.phaseCycles !== undefined) {
+        telemetry['phase_cycles'] = {
+          prefill: shmCounters.phaseCycles.prefill ?? 0,
+          spec_verify: shmCounters.phaseCycles.specVerify ?? 0,
+          mtp_draft: shmCounters.phaseCycles.mtpDraft ?? 0,
+          lm_head: shmCounters.phaseCycles.lmHead ?? 0,
+          sampler_wait: shmCounters.phaseCycles.sampler ?? 0,
+        }
+      }
+      if (shmCounters.diffTrieHits > 0) {
+        telemetry['diff_trie_hits'] = shmCounters.diffTrieHits
+        telemetry['diff_trie_drafted'] = shmCounters.diffTrieDrafted
+      }
+    }
     this._pushRooflineRecord(
       buildRooflineCallRecordFromTelemetry(
         telemetry,

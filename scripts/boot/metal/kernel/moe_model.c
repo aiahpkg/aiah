@@ -255,124 +255,61 @@ static float *moe_mv_out;
 static unsigned moe_mv_out_stride;
 static unsigned moe_mv_batch_n;
 
-static void moe_matvec_fp_worker(unsigned tid) {
-  Tensor t = moe_mv_t;
-  const float *in_base = moe_mv_in;
-  unsigned in_stride = moe_mv_in_stride;
-  float *out_base = moe_mv_out;
-  unsigned out_stride = moe_mv_out_stride;
-  unsigned batch_n = moe_mv_batch_n;
+static void moe_matvec_fp_range(Tensor t, const float *in_base,
+                                unsigned in_stride, float *out_base,
+                                unsigned out_stride, unsigned batch_n,
+                                unsigned start, unsigned end) {
   unsigned width = t.width;
   size_t row_bytes = tensor_row_bytes(width, t.type);
   const uint8_t *base = weights_base + t.offset;
-  int did_static = 0;
-  unsigned start, end;
-  unsigned chunk = t.rows <= 64u ? 4u : 32u;
-  while (smp_next_range(tid, t.rows, 1u, chunk, &did_static, &start, &end)) {
-    if (t.type == GGML_TYPE_F32) {
-      for (unsigned r = start; r < end; r++) {
-        const float *w = (const float *)(base + (size_t)r * row_bytes);
-        for (unsigned b = 0u; b < batch_n; b++) {
-          const float *x = in_base + (size_t)b * in_stride;
-          float sum = 0.0f;
-          for (unsigned i = 0u; i < width; i++)
-            sum += w[i] * x[i];
-          out_base[(size_t)b * out_stride + r] = sum;
-        }
+  if (t.type == GGML_TYPE_F32) {
+    for (unsigned r = start; r < end; r++) {
+      const float *w = (const float *)(base + (size_t)r * row_bytes);
+      for (unsigned b = 0u; b < batch_n; b++) {
+        const float *x = in_base + (size_t)b * in_stride;
+        float sum = 0.0f;
+        for (unsigned i = 0u; i < width; i++)
+          sum += w[i] * x[i];
+        out_base[(size_t)b * out_stride + r] = sum;
       }
-    } else if (t.type == GGML_TYPE_F16) {
-      for (unsigned r = start; r < end; r++) {
-        const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
-        for (unsigned b = 0u; b < batch_n; b++) {
-          const float *x = in_base + (size_t)b * in_stride;
-          float sum = 0.0f;
-          for (unsigned i = 0u; i < width; i++)
-            sum += half_value[w[i]] * x[i];
-          out_base[(size_t)b * out_stride + r] = sum;
-        }
-      }
-    } else {
-      fail();
     }
+  } else if (t.type == GGML_TYPE_F16) {
+    for (unsigned r = start; r < end; r++) {
+      const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
+      for (unsigned b = 0u; b < batch_n; b++) {
+        const float *x = in_base + (size_t)b * in_stride;
+        float sum = 0.0f;
+        for (unsigned i = 0u; i < width; i++)
+          sum += half_value[w[i]] * x[i];
+        out_base[(size_t)b * out_stride + r] = sum;
+      }
+    }
+  } else {
+    fail();
   }
 }
 
-#if AIAH_ENABLE_Q4_0
-static void moe_matvec_q4_0_batch_worker(unsigned tid) {
+static void moe_matvec_fp_worker(unsigned tid) {
   Tensor t = moe_mv_t;
-  float *out_base = moe_mv_out;
-  unsigned out_stride = moe_mv_out_stride;
-  unsigned batch_n = moe_mv_batch_n;
-  unsigned width = t.width;
-  size_t row_bytes = tensor_row_bytes(width, t.type);
-  const uint8_t *base = weights_base + t.offset;
-  float acc[MOE_MAX_BATCH_MODEL];
   int did_static = 0;
   unsigned start, end;
   unsigned chunk = t.rows <= 64u ? 4u : 32u;
   while (smp_next_range(tid, t.rows, 1u, chunk, &did_static, &start, &end)) {
-    for (unsigned r = start; r < end; r++) {
-      for (unsigned b = 0u; b < batch_n; b++)
-        acc[b] = 0.0f;
-      const uint8_t *bp = base + (size_t)r * row_bytes;
-      for (unsigned i = 0u; i < width; i += 32u) {
-        uint16_t d_bits;
-        __builtin_memcpy(&d_bits, bp, sizeof(d_bits));
-        float dw = half_value[d_bits];
-        const uint8_t *q = bp + 2;
-        unsigned blk = i >> 5;
-        for (unsigned b = 0u; b < batch_n; b++) {
-          float scale = dw * act_q8_0_scale_batch[b][blk];
-          const int8_t *x = act_q8_0_batch[b] + i;
-          int32_t sum = 0;
-          for (unsigned j = 0u; j < 16u; j++) {
-            sum += ((int)(q[j] & 15u) - 8) * (int)x[j];
-            sum += ((int)(q[j] >> 4) - 8) * (int)x[16u + j];
-          }
-          acc[b] += scale * (float)sum;
-        }
-        bp += 18;
-      }
-      for (unsigned b = 0u; b < batch_n; b++)
-        out_base[(size_t)b * out_stride + r] = acc[b];
-    }
+    moe_matvec_fp_range(t, moe_mv_in, moe_mv_in_stride, moe_mv_out,
+                        moe_mv_out_stride, moe_mv_batch_n, start, end);
   }
 }
-#endif
 
 static void moe_prepare_batch_for_type(uint32_t type, const float *in_base,
                                        unsigned in_stride, unsigned width,
                                        unsigned batch_n) {
+  if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16)
+    return;
   if (batch_n == 1u) {
-    if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16)
-      return;
     prepare_input_for_type(type, in_base, width);
     return;
   }
-#if AIAH_ENABLE_Q6_K || AIAH_ENABLE_Q4_K
-  if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K) {
-    prepare_q8_k_batch(in_base, in_stride, batch_n, width);
-    return;
-  }
-#endif
-#if AIAH_ENABLE_Q8_0
-  if (type == GGML_TYPE_Q8_0) {
-    prepare_q8_0_batch(in_base, in_stride, batch_n, width);
-    return;
-  }
-#endif
-#if AIAH_ENABLE_Q4_0
-  if (type == GGML_TYPE_Q4_0) {
-    for (unsigned b = 0u; b < batch_n; b++) {
-      prepare_q8_0_into(in_base + (size_t)b * in_stride, act_q8_0_batch[b],
-                        act_q8_0_scale_batch[b], act_q8_0_xsum_batch[b], width);
-    }
-    return;
-  }
-#endif
-  if (type == GGML_TYPE_F32 || type == GGML_TYPE_F16)
-    return;
-  fail();
+  prepare_batch_for_type(type, in_base, in_stride, batch_n, width);
 }
 
 static void moe_matvec_batch_prepared(Tensor t, const float *in_base,
@@ -381,35 +318,24 @@ static void moe_matvec_batch_prepared(Tensor t, const float *in_base,
   if (batch_n == 0u)
     return;
   if (t.type == GGML_TYPE_F32 || t.type == GGML_TYPE_F16) {
-    moe_mv_t = t;
-    moe_mv_in = in_base;
-    moe_mv_in_stride = in_stride;
-    moe_mv_out = out_base;
-    moe_mv_out_stride = out_stride;
-    moe_mv_batch_n = batch_n;
-    if (ap_workers && t.rows >= 64u)
+    if (ap_workers && t.rows >= 64u) {
+      moe_mv_t = t;
+      moe_mv_in = in_base;
+      moe_mv_in_stride = in_stride;
+      moe_mv_out = out_base;
+      moe_mv_out_stride = out_stride;
+      moe_mv_batch_n = batch_n;
       run_parallel_tid(moe_matvec_fp_worker);
-    else
-      moe_matvec_fp_worker(0u);
+    } else {
+      moe_matvec_fp_range(t, in_base, in_stride, out_base, out_stride, batch_n,
+                          0u, t.rows);
+    }
     return;
   }
   if (batch_n == 1u) {
     matvec_prepared(t, out_base);
     return;
   }
-#if AIAH_ENABLE_Q4_0
-  if (t.type == GGML_TYPE_Q4_0) {
-    moe_mv_t = t;
-    moe_mv_out = out_base;
-    moe_mv_out_stride = out_stride;
-    moe_mv_batch_n = batch_n;
-    if (ap_workers && t.rows >= 32u)
-      run_parallel_tid(moe_matvec_q4_0_batch_worker);
-    else
-      moe_matvec_q4_0_batch_worker(0u);
-    return;
-  }
-#endif
   matvec_batch_prepared(t, out_base, out_stride, batch_n);
 }
 
@@ -428,6 +354,15 @@ static void moe_matvec(Tensor t, const float *in, float *out) {
 // ---------------------------------------------------------------------------
 // Dynamic GGUF v3 metadata & tensor discovery (OLMoE + Qwen3-MoE / Qwen3.5-MoE)
 // ---------------------------------------------------------------------------
+static int moe_gguf_is_int_type(uint32_t type) {
+  return type == 0u || type == 1u || type == 2u || type == 3u || type == 4u ||
+         type == 5u || type == 7u || type == 10u || type == 11u;
+}
+
+static int moe_gguf_is_float_type(uint32_t type) {
+  return type == 6u || type == 12u;
+}
+
 static uint32_t moe_gguf_read_u32_any(uint32_t type) {
   if (type == 0u || type == 1u || type == 7u) {
     uint8_t v = model_mem[gguf_take(1u)];
@@ -464,11 +399,15 @@ static float moe_gguf_read_f32_any(uint32_t type) {
 }
 
 static int moe_key_suffix_is(uint64_t at, uint32_t len, const char *suffix) {
-  // Find first '.' so "<arch>.<suffix>" matches regardless of architecture name.
+  // Match "<arch>.<suffix>" while ignoring non-architecture namespaces.
   uint32_t dot = 0u;
   while (dot < len && model_mem[at + dot] != (uint8_t)'.')
     dot++;
-  if (dot >= len)
+  if (dot == 0u || dot >= len)
+    return 0;
+  if (model_string_is(at, dot, "general") ||
+      model_string_is(at, dot, "tokenizer") ||
+      model_string_is(at, dot, "quantize"))
     return 0;
   return model_string_is(at + dot + 1u, len - dot - 1u, suffix);
 }
@@ -591,6 +530,8 @@ static void model_index(void) {
   int gating_mode = MOE_GATE_SOFTMAX;
   int norm_topk_prob = 0;
   float routed_scale = 1.0f;
+  uint64_t gguf_align = 32ull;
+  unsigned ffn_length_fallback = 0u;
 
   gguf_cursor = 0;
   if (gguf_u32() != 0x46554747u || gguf_u32() != 3u)
@@ -610,50 +551,76 @@ static void model_index(void) {
       for (uint32_t j = 0u; j < copy_n; j++)
         moe_arch[j] = (char)model_mem[vat + j];
       moe_arch[copy_n] = 0;
-    } else if (model_string_is(kat, klen, "tokenizer.ggml.eos_token_id")) {
+    } else if (model_string_is(kat, klen, "general.alignment") &&
+               moe_gguf_is_int_type(type)) {
+      uint32_t align = moe_gguf_read_u32_any(type);
+      if (align >= 1u && (align & (align - 1u)) == 0u)
+        gguf_align = (uint64_t)align;
+    } else if (model_string_is(kat, klen, "tokenizer.ggml.eos_token_id") &&
+               moe_gguf_is_int_type(type)) {
       moe_gguf_eos_id = moe_gguf_read_u32_any(type);
       moe_has_gguf_eos = 1;
-    } else if (model_string_is(kat, klen, "tokenizer.ggml.eot_token_id")) {
+    } else if (model_string_is(kat, klen, "tokenizer.ggml.eot_token_id") &&
+               moe_gguf_is_int_type(type)) {
       moe_gguf_eot_id = moe_gguf_read_u32_any(type);
       moe_has_gguf_eot = 1;
-    } else if (moe_key_suffix_is(kat, klen, "block_count")) {
+    } else if (moe_key_suffix_is(kat, klen, "block_count") &&
+               moe_gguf_is_int_type(type)) {
       moe_n_layers = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "embedding_length")) {
+    } else if (moe_key_suffix_is(kat, klen, "embedding_length") &&
+               moe_gguf_is_int_type(type)) {
       moe_hidden = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "attention.head_count")) {
+    } else if (moe_key_suffix_is(kat, klen, "attention.head_count") &&
+               moe_gguf_is_int_type(type)) {
       moe_n_heads = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "attention.head_count_kv")) {
+    } else if (moe_key_suffix_is(kat, klen, "attention.head_count_kv") &&
+               moe_gguf_is_int_type(type)) {
       moe_n_kv_heads = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "attention.key_length")) {
+    } else if (moe_key_suffix_is(kat, klen, "attention.key_length") &&
+               moe_gguf_is_int_type(type)) {
       moe_head_dim = moe_gguf_read_u32_any(type);
     } else if (moe_key_suffix_is(kat, klen,
-                                 "attention.layer_norm_rms_epsilon")) {
+                                 "attention.layer_norm_rms_epsilon") &&
+               moe_gguf_is_float_type(type)) {
       moe_rms_eps = moe_gguf_read_f32_any(type);
       has_rms_eps = 1;
-    } else if (moe_key_suffix_is(kat, klen, "rope.freq_base")) {
+    } else if (moe_key_suffix_is(kat, klen, "rope.freq_base") &&
+               moe_gguf_is_float_type(type)) {
       moe_rope_freq_base = moe_gguf_read_f32_any(type);
       has_rope_base = 1;
-    } else if (moe_key_suffix_is(kat, klen, "rope.dimension_count")) {
+    } else if (moe_key_suffix_is(kat, klen, "rope.dimension_count") &&
+               moe_gguf_is_int_type(type)) {
       moe_rope_dim = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "expert_count")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_count") &&
+               moe_gguf_is_int_type(type)) {
       moe_n_experts = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "expert_used_count")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_used_count") &&
+               moe_gguf_is_int_type(type)) {
       moe_top_k = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "expert_feed_forward_length")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_feed_forward_length") &&
+               moe_gguf_is_int_type(type)) {
       moe_expert_ffn = moe_gguf_read_u32_any(type);
+    } else if (moe_key_suffix_is(kat, klen, "feed_forward_length") &&
+               moe_gguf_is_int_type(type)) {
+      ffn_length_fallback = moe_gguf_read_u32_any(type);
     } else if (moe_key_suffix_is(kat, klen,
-                                 "expert_shared_feed_forward_length")) {
+                                 "expert_shared_feed_forward_length") &&
+               moe_gguf_is_int_type(type)) {
       moe_shared_ffn = moe_gguf_read_u32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "expert_gating_func")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_gating_func") &&
+               moe_gguf_is_int_type(type)) {
       uint32_t gf = moe_gguf_read_u32_any(type);
       gating_mode = (gf == 2u) ? MOE_GATE_SIGMOID : MOE_GATE_SOFTMAX;
       has_gating_func = 1;
-    } else if (moe_key_suffix_is(kat, klen, "expert_weights_norm")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_weights_norm") &&
+               moe_gguf_is_int_type(type)) {
       norm_topk_prob = moe_gguf_read_u32_any(type) != 0u ? 1 : 0;
       has_norm_topk = 1;
-    } else if (moe_key_suffix_is(kat, klen, "expert_weights_scale")) {
+    } else if (moe_key_suffix_is(kat, klen, "expert_weights_scale") &&
+               moe_gguf_is_float_type(type)) {
       routed_scale = moe_gguf_read_f32_any(type);
-    } else if (moe_key_suffix_is(kat, klen, "vocab_size")) {
+    } else if (moe_key_suffix_is(kat, klen, "vocab_size") &&
+               moe_gguf_is_int_type(type)) {
       moe_n_vocab = moe_gguf_read_u32_any(type);
     } else {
       gguf_skip(type);
@@ -689,7 +656,8 @@ static void model_index(void) {
       fail();
     }
   }
-  weights_base = model_mem + ((gguf_cursor + 31ull) & ~31ull);
+  weights_base =
+      model_mem + ((gguf_cursor + gguf_align - 1ull) & ~(gguf_align - 1ull));
 
   // Infer architecture-specific defaults when metadata keys were omitted.
   int is_qwen_moe = str_equals(moe_arch, "qwen3moe") ||
@@ -752,7 +720,9 @@ static void model_index(void) {
   if (!moe_n_experts)
     moe_n_experts = moe_layers[0].ffn_gate_exps.experts;
   if (!moe_expert_ffn)
-    moe_expert_ffn = moe_layers[0].ffn_gate_exps.rows;
+    moe_expert_ffn = moe_layers[0].ffn_gate_exps.rows
+                         ? moe_layers[0].ffn_gate_exps.rows
+                         : ffn_length_fallback;
   if (!moe_shared_ffn && moe_layers[0].ffn_gate_shexp.rows)
     moe_shared_ffn = moe_layers[0].ffn_gate_shexp.rows;
 

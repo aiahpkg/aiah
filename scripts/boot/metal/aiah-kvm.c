@@ -133,7 +133,9 @@ static void append_stdout_bytes(const uint8_t *data, size_t count) {
 
 static pthread_mutex_t g_idle_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t g_idle_parked_cond = PTHREAD_COND_INITIALIZER;
 static int g_idle_active = 0;
+static int g_idle_parked = 0;
 static int g_persistent = 0;
 static int g_high_ram_fd = -1;
 static uint8_t *g_low_ram = NULL;
@@ -141,6 +143,10 @@ static uint8_t *g_cache_ptr = NULL;
 static uint64_t g_cache_ram_bytes = 0;
 static uint8_t *g_draft_cache_ptr = NULL;
 static uint64_t g_draft_cache_bytes = 0;
+static const char *g_snapshot_save_path = NULL;
+static uint64_t g_snapshot_entry_rip = 0;
+static uint64_t g_snapshot_model_bytes = 0;
+static int g_snapshot_saved_at_ready = 0;
 
 static const char *g_sampler_ipc_sock = NULL;
 static int g_sampler_ipc_fd = -1;
@@ -285,13 +291,14 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
 
 #define SNAPSHOT_V2_MAGIC_LEN 8U
 #define SNAPSHOT_V2_VERSION 2U
-#define SNAPSHOT_V2_HEADER_BYTES 4096U
+#define SNAPSHOT_V2_HEADER_BYTES 8192U
 
 #define SNAPSHOT_V2_FLAG_HAS_VCPU (1U << 0)
 #define SNAPSHOT_V2_FLAG_HAS_XCRS (1U << 1)
 #define SNAPSHOT_V2_FLAG_HAS_LOW_RAM (1U << 2)
 #define SNAPSHOT_V2_FLAG_HAS_CACHE (1U << 3)
 #define SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE (1U << 4)
+#define SNAPSHOT_V2_FLAG_WARM_READY (1U << 5)
 
 static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
     'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
@@ -315,6 +322,15 @@ typedef struct {
 _Static_assert(sizeof(SnapshotHeader) == 64,
                "SnapshotHeader must be exactly 64 bytes");
 
+#ifdef __linux__
+typedef struct {
+  struct kvm_regs regs;
+  struct kvm_sregs sregs;
+  struct kvm_fpu fpu;
+  struct kvm_xcrs xcrs;
+} SnapshotVcpuState;
+#endif
+
 typedef struct {
   uint8_t magic[SNAPSHOT_V2_MAGIC_LEN];
   uint32_t version;
@@ -329,10 +345,7 @@ typedef struct {
   uint64_t header_checksum;
   uint64_t reserved[2];
 #ifdef __linux__
-  struct kvm_regs bsp_regs;
-  struct kvm_sregs bsp_sregs;
-  struct kvm_fpu bsp_fpu;
-  struct kvm_xcrs bsp_xcrs;
+  SnapshotVcpuState vcpus[MAX_VCPUS];
 #endif
 } SnapshotHeaderV2Fields;
 
@@ -341,10 +354,12 @@ typedef union {
   uint8_t raw[SNAPSHOT_V2_HEADER_BYTES];
 } SnapshotHeaderV2;
 
+_Static_assert((SNAPSHOT_V2_HEADER_BYTES & 4095U) == 0U,
+               "SNAPSHOT_V2_HEADER_BYTES must be 4 KiB page-aligned");
 _Static_assert(sizeof(SnapshotHeaderV2Fields) <= SNAPSHOT_V2_HEADER_BYTES,
-               "SnapshotHeaderV2Fields must fit within 4096-byte page");
+               "SnapshotHeaderV2Fields must fit within SNAPSHOT_V2_HEADER_BYTES");
 _Static_assert(sizeof(SnapshotHeaderV2) == SNAPSHOT_V2_HEADER_BYTES,
-               "SnapshotHeaderV2 must be exactly 4096 bytes");
+               "SnapshotHeaderV2 must be exactly SNAPSHOT_V2_HEADER_BYTES");
 
 static uint64_t snapshot_fnv1a_64(const uint8_t *data, size_t len) {
   uint64_t h = 0xcbf29ce484222325ULL;
@@ -678,14 +693,16 @@ static int load_ram_snapshot(const char *path, uint64_t model_bytes,
   return 0;
 }
 
-static int save_ram_snapshot_v2(const char *path, int bsp_vcpu_fd,
-                                uint32_t vcpu_count, uint64_t entry_rip,
+static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
+                                uint32_t vcpu_count, int save_vcpu,
+                                int warm_ready, uint64_t entry_rip,
                                 uint64_t model_bytes, const uint8_t *low_ram,
                                 uint64_t low_ram_bytes,
                                 const uint8_t *cache_ptr,
                                 uint64_t cache_ram_bytes,
                                 const uint8_t *draft_cache_ptr,
                                 uint64_t draft_cache_bytes_mapped) {
+  uint64_t t0 = monotonic_ns();
   uint64_t low_bytes_out = (low_ram != NULL) ? low_ram_bytes : 0ULL;
   uint64_t cache_bytes_out = (cache_ptr != NULL) ? cache_ram_bytes : 0ULL;
   uint64_t draft_bytes_out =
@@ -745,28 +762,44 @@ static int save_ram_snapshot_v2(const char *path, int bsp_vcpu_fd,
     hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE;
   }
 #ifdef __linux__
-  if (bsp_vcpu_fd >= 0 && vcpu_count >= 1U) {
-    if (ioctl(bsp_vcpu_fd, KVM_GET_REGS, &hdr.f.bsp_regs) == 0 &&
-        ioctl(bsp_vcpu_fd, KVM_GET_SREGS, &hdr.f.bsp_sregs) == 0 &&
-        ioctl(bsp_vcpu_fd, KVM_GET_FPU, &hdr.f.bsp_fpu) == 0) {
+  if (save_vcpu && vcpu_ctxs != NULL && vcpu_count >= 1U &&
+      vcpu_count <= (uint32_t)MAX_VCPUS) {
+    int all_ok = 1;
+    int all_xcrs = 1;
+    for (uint32_t i = 0U; i < vcpu_count; i++) {
+      int vfd = vcpu_ctxs[i].vcpu_fd;
+      if (vfd < 0 ||
+          ioctl(vfd, KVM_GET_REGS, &hdr.f.vcpus[i].regs) != 0 ||
+          ioctl(vfd, KVM_GET_SREGS, &hdr.f.vcpus[i].sregs) != 0 ||
+          ioctl(vfd, KVM_GET_FPU, &hdr.f.vcpus[i].fpu) != 0) {
+        all_ok = 0;
+        break;
+      }
+      if (ioctl(vfd, KVM_GET_XCRS, &hdr.f.vcpus[i].xcrs) != 0) {
+        all_xcrs = 0;
+      }
+    }
+    if (all_ok) {
       hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_VCPU;
-      hdr.f.entry_rip = hdr.f.bsp_regs.rip;
-      if (ioctl(bsp_vcpu_fd, KVM_GET_XCRS, &hdr.f.bsp_xcrs) == 0) {
+      hdr.f.entry_rip = hdr.f.vcpus[0].regs.rip;
+      if (all_xcrs) {
         hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_XCRS;
+      }
+      if (warm_ready) {
+        hdr.f.flags |= SNAPSHOT_V2_FLAG_WARM_READY;
       }
     } else {
       fprintf(stderr,
-              "aiah-kvm: --snapshot-save warning: failed capturing BSP vCPU "
+              "aiah-kvm: --snapshot-save warning: failed capturing vCPU "
               "state (%s); saving RAM-only V2 snapshot\n",
               strerror(errno));
-      memset(&hdr.f.bsp_regs, 0, sizeof(hdr.f.bsp_regs));
-      memset(&hdr.f.bsp_sregs, 0, sizeof(hdr.f.bsp_sregs));
-      memset(&hdr.f.bsp_fpu, 0, sizeof(hdr.f.bsp_fpu));
-      memset(&hdr.f.bsp_xcrs, 0, sizeof(hdr.f.bsp_xcrs));
+      memset(hdr.f.vcpus, 0, sizeof(hdr.f.vcpus));
     }
   }
 #else
-  (void)bsp_vcpu_fd;
+  (void)vcpu_ctxs;
+  (void)save_vcpu;
+  (void)warm_ready;
 #endif
   hdr.f.header_checksum = snapshot_v2_compute_checksum(&hdr);
 
@@ -819,6 +852,14 @@ static int save_ram_snapshot_v2(const char *path, int bsp_vcpu_fd,
     return -1;
   }
   free(tmp_path);
+  uint64_t t1 = monotonic_ns();
+  double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+  fprintf(stderr,
+          "aiah-kvm: --snapshot-save '%s': saved V2 snapshot (vcpus=%u, "
+          "warm_ready=%u, rip=0x%" PRIx64 ") in %.2f ms\n",
+          path, hdr.f.vcpu_count,
+          (hdr.f.flags & SNAPSHOT_V2_FLAG_WARM_READY) != 0U ? 1U : 0U,
+          hdr.f.entry_rip, elapsed_ms);
   return 0;
 }
 
@@ -1952,6 +1993,7 @@ static void request_stop(const VcpuCtx *self, int code) {
   pthread_mutex_lock(&g_idle_lock);
   g_idle_active = 0;
   pthread_cond_broadcast(&g_idle_cond);
+  pthread_cond_broadcast(&g_idle_parked_cond);
   pthread_mutex_unlock(&g_idle_lock);
   flush_stdout();
   for (int i = 0; i < g_num_vcpus; i++) {
@@ -2128,6 +2170,115 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd, size_t *alloc_size_out
   }
 }
 
+static int wait_aps_parked_for_snapshot(void) {
+  int expected_aps = g_num_vcpus - 1;
+  if (expected_aps <= 0)
+    return 1;
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+    return 0;
+  deadline.tv_sec += 2;
+  pthread_mutex_lock(&g_idle_lock);
+  while (g_idle_active && g_idle_parked < expected_aps &&
+         !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
+    int rc = pthread_cond_timedwait(&g_idle_parked_cond, &g_idle_lock, &deadline);
+    if (rc == ETIMEDOUT)
+      break;
+  }
+  int all_parked =
+      (g_idle_parked >= expected_aps &&
+       !atomic_load_explicit(&g_stop_flag, memory_order_acquire));
+  pthread_mutex_unlock(&g_idle_lock);
+  return all_parked;
+}
+
+static int persistent_wait_for_go(const VcpuCtx *ctx) {
+  char line[4096];
+  int cont = 0;
+  while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
+    if (strncmp(line, "go", 2) == 0) {
+      if (g_sampler_ipc_fd < 0 && g_sampler_ipc_sock != NULL) {
+        g_sampler_ipc_fd = connect_sampler_ipc(g_sampler_ipc_sock, 250, 1);
+        if (g_sampler_ipc_fd >= 0 && g_low_ram != NULL) {
+          __atomic_store_n(
+              (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                                   SAMPLER_DIRECT_IPC_OFF),
+              1u, __ATOMIC_RELEASE);
+        }
+      }
+      reset_sampler_stats(monotonic_ns());
+      cont = 1;
+      break;
+    }
+    if (strncmp(line, "sync-in-batch", 13) == 0) {
+      if (handle_sync_batch(0) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    if (strncmp(line, "sync-out-batch", 14) == 0) {
+      if (handle_sync_batch(1) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    if (strncmp(line, "sync-file-in ", 13) == 0) {
+      if (handle_sync_file(0, line + 13) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    if (strncmp(line, "sync-file-out ", 14) == 0) {
+      if (handle_sync_file(1, line + 14) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    if (strncmp(line, "sync-draft-in-slices ", 21) == 0) {
+      if (handle_sync_draft_slices(0, line + 21) < 0) {
+        printf("sync-error\n");
+      } else {
+        printf("synced\n");
+      }
+      fflush(stdout);
+      continue;
+    }
+    if (strncmp(line, "sync-draft-out-slices ", 22) == 0) {
+      if (handle_sync_draft_slices(1, line + 22) < 0) {
+        printf("sync-error\n");
+      } else {
+        printf("synced\n");
+      }
+      fflush(stdout);
+      continue;
+    }
+    uint64_t off = 0, len = 0;
+    if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+      if (sync_high_ram_range(0, off, len) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    if (sscanf(line, "sync-out %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+      if (sync_high_ram_range(1, off, len) < 0) break;
+      printf("synced\n");
+      fflush(stdout);
+      continue;
+    }
+    break;
+  }
+  pthread_mutex_lock(&g_idle_lock);
+  g_idle_active = 0;
+  pthread_cond_broadcast(&g_idle_cond);
+  pthread_cond_broadcast(&g_idle_parked_cond);
+  pthread_mutex_unlock(&g_idle_lock);
+  if (!cont) {
+    request_stop(ctx, 33);
+    return 0;
+  }
+  return 1;
+}
+
 static void *vcpu_loop(void *arg) {
   VcpuCtx *ctx = (VcpuCtx *)arg;
   struct kvm_run *run = ctx->run;
@@ -2183,9 +2334,14 @@ static void *vcpu_loop(void *arg) {
           pthread_mutex_unlock(&g_idle_lock);
         } else if (op == 1u) {
           pthread_mutex_lock(&g_idle_lock);
+          g_idle_parked++;
+          if (g_idle_parked >= g_num_vcpus - 1) {
+            pthread_cond_broadcast(&g_idle_parked_cond);
+          }
           while (g_idle_active && !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
             pthread_cond_wait(&g_idle_cond, &g_idle_lock);
           }
+          g_idle_parked--;
           pthread_mutex_unlock(&g_idle_lock);
         } else if (op == 3u) {
           sched_yield();
@@ -2263,88 +2419,33 @@ static void *vcpu_loop(void *arg) {
           pthread_mutex_unlock(&g_stdout_lock);
           reset_sampler_stats(monotonic_ns());
         } else {
-          flush_stdout();
-          char line[4096];
-          int cont = 0;
-          while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
-            if (strncmp(line, "go", 2) == 0) {
-              if (g_sampler_ipc_fd < 0 && g_sampler_ipc_sock != NULL) {
-                g_sampler_ipc_fd =
-                    connect_sampler_ipc(g_sampler_ipc_sock, 250, 1);
-                if (g_sampler_ipc_fd >= 0 && g_low_ram != NULL) {
-                  __atomic_store_n(
-                      (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
-                                           SAMPLER_DIRECT_IPC_OFF),
-                      1u, __ATOMIC_RELEASE);
-                }
-              }
-              reset_sampler_stats(monotonic_ns());
-              cont = 1;
-              break;
-            }
-            if (strncmp(line, "sync-in-batch", 13) == 0) {
-              if (handle_sync_batch(0) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            if (strncmp(line, "sync-out-batch", 14) == 0) {
-              if (handle_sync_batch(1) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            if (strncmp(line, "sync-file-in ", 13) == 0) {
-              if (handle_sync_file(0, line + 13) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            if (strncmp(line, "sync-file-out ", 14) == 0) {
-              if (handle_sync_file(1, line + 14) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            if (strncmp(line, "sync-draft-in-slices ", 21) == 0) {
-              if (handle_sync_draft_slices(0, line + 21) < 0) {
-                printf("sync-error\n");
+          if (g_persistent && g_snapshot_save_path != NULL &&
+              !g_snapshot_saved_at_ready) {
+            int idle_active = 0;
+            pthread_mutex_lock(&g_idle_lock);
+            idle_active = g_idle_active;
+            pthread_mutex_unlock(&g_idle_lock);
+            uint32_t capture_vcpus = 1U;
+            int can_capture = 1;
+            if (idle_active && g_num_vcpus > 1) {
+              if (wait_aps_parked_for_snapshot()) {
+                capture_vcpus = (uint32_t)g_num_vcpus;
               } else {
-                printf("synced\n");
+                fprintf(stderr,
+                        "aiah-kvm: --snapshot-save warning: timed out waiting "
+                        "for APs to park; saving RAM-only V2 snapshot\n");
+                can_capture = 0;
               }
-              fflush(stdout);
-              continue;
             }
-            if (strncmp(line, "sync-draft-out-slices ", 22) == 0) {
-              if (handle_sync_draft_slices(1, line + 22) < 0) {
-                printf("sync-error\n");
-              } else {
-                printf("synced\n");
-              }
-              fflush(stdout);
-              continue;
-            }
-            uint64_t off = 0, len = 0;
-            if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {
-              if (sync_high_ram_range(0, off, len) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            if (sscanf(line, "sync-out %" SCNu64 " %" SCNu64, &off, &len) == 2) {
-              if (sync_high_ram_range(1, off, len) < 0) break;
-              printf("synced\n");
-              fflush(stdout);
-              continue;
-            }
-            break;
+            (void)save_ram_snapshot_v2(
+                g_snapshot_save_path, g_vcpus, capture_vcpus, can_capture,
+                can_capture, g_snapshot_entry_rip, g_snapshot_model_bytes,
+                g_low_ram, LOW_RAM_BYTES, g_cache_ptr, g_cache_ram_bytes,
+                g_draft_cache_ptr, g_draft_cache_bytes);
+            g_snapshot_saved_at_ready = 1;
           }
-          pthread_mutex_lock(&g_idle_lock);
-          g_idle_active = 0;
-          pthread_cond_broadcast(&g_idle_cond);
-          pthread_mutex_unlock(&g_idle_lock);
-          if (!cont) {
-            request_stop(ctx, 33);
+          flush_stdout();
+          if (!persistent_wait_for_go(ctx)) {
             return NULL;
           }
         }
@@ -2397,6 +2498,7 @@ int main(int argc, char **argv) {
   int model_fd = -1;
   int draft_fd = -1;
   int vcpus = 1;
+  int vcpus_explicit = 0;
   int repack_tile4 = -1;
 
   for (int i = 1; i < argc; i++) {
@@ -2503,6 +2605,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "aiah-kvm: --vcpus must be 1..%d\n", MAX_VCPUS);
         return 1;
       }
+      vcpus_explicit = 1;
     } else if (strcmp(arg, "--cmdline") == 0) {
       cmdline = val;
     } else {
@@ -2621,19 +2724,6 @@ int main(int argc, char **argv) {
     perror("KVM_CREATE_VM");
     return 1;
   }
-
-#if defined(__linux__) && defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
-  if (vcpus > 1 && g_avail_cpus >= (size_t)vcpus) {
-    int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
-    if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
-      struct kvm_enable_cap cap;
-      memset(&cap, 0, sizeof(cap));
-      cap.cap = KVM_CAP_X86_DISABLE_EXITS;
-      cap.args[0] = KVM_X86_DISABLE_EXITS_PAUSE;
-      (void)ioctl(vm_fd, KVM_ENABLE_CAP, &cap);
-    }
-  }
-#endif
 
   if (ioctl(vm_fd, KVM_SET_TSS_ADDR, TSS_ADDR) < 0) {
     perror("KVM_SET_TSS_ADDR");
@@ -2934,6 +3024,25 @@ int main(int argc, char **argv) {
     }
   }
 
+  int snap_v2_warm_ready =
+      (snap_v2_has_vcpu &&
+       (snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_WARM_READY) != 0U);
+  if (snap_v2_warm_ready && !g_persistent) {
+    fprintf(stderr,
+            "aiah-kvm: warm-ready V2 snapshot requires --persistent\n");
+    return 1;
+  }
+  if (snap_v2_has_vcpu) {
+    if (!vcpus_explicit) {
+      vcpus = (int)snap_v2_hdr.f.vcpu_count;
+    } else if ((uint32_t)vcpus != snap_v2_hdr.f.vcpu_count) {
+      fprintf(stderr,
+              "aiah-kvm: vCPU count mismatch (snapshot=%u, --vcpus=%d)\n",
+              snap_v2_hdr.f.vcpu_count, vcpus);
+      return 1;
+    }
+  }
+
   uint64_t entry = 0;
   if (snap_v2_has_vcpu) {
     entry = snap_v2_hdr.f.entry_rip;
@@ -2948,6 +3057,10 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  g_snapshot_save_path = snapshot_save_path;
+  g_snapshot_entry_rip = entry;
+  g_snapshot_model_bytes = mapped_bytes;
+  g_snapshot_saved_at_ready = 0;
   if (tokens_path != NULL &&
       load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
     return 1;
@@ -2967,6 +3080,19 @@ int main(int argc, char **argv) {
   // (XCR0[17:18]) before creating vCPUs (Linux >= 5.17). Non-fatal on older
   // kernels or CPUs without AMX.
   (void)syscall(SYS_arch_prctl, 0x1025 /* ARCH_REQ_XCOMP_GUEST_PERM */, 18);
+#endif
+
+#if defined(__linux__) && defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
+  if (vcpus > 1 && g_avail_cpus >= (size_t)vcpus) {
+    int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
+    if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
+      struct kvm_enable_cap cap;
+      memset(&cap, 0, sizeof(cap));
+      cap.cap = KVM_CAP_X86_DISABLE_EXITS;
+      cap.args[0] = KVM_X86_DISABLE_EXITS_PAUSE;
+      (void)ioctl(vm_fd, KVM_ENABLE_CAP, &cap);
+    }
+  }
 #endif
 
   size_t cpuid_alloc_size = 0;
@@ -3020,111 +3146,109 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    if (i == 0) {
-      if (snap_v2_has_vcpu) {
+    if (snap_v2_has_vcpu) {
 #ifdef __linux__
-        if (ioctl(vcpu_fd, KVM_SET_SREGS, &snap_v2_hdr.f.bsp_sregs) < 0) {
-          perror("KVM_SET_SREGS (snapshot)");
-          return 1;
+      if (ioctl(vcpu_fd, KVM_SET_SREGS, &snap_v2_hdr.f.vcpus[i].sregs) < 0) {
+        perror("KVM_SET_SREGS (snapshot)");
+        return 1;
+      }
+      if (ioctl(vcpu_fd, KVM_SET_REGS, &snap_v2_hdr.f.vcpus[i].regs) < 0) {
+        perror("KVM_SET_REGS (snapshot)");
+        return 1;
+      }
+      if (ioctl(vcpu_fd, KVM_SET_FPU, &snap_v2_hdr.f.vcpus[i].fpu) < 0) {
+        perror("KVM_SET_FPU (snapshot)");
+        return 1;
+      }
+      if ((snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_HAS_XCRS) != 0U) {
+        if (ioctl(vcpu_fd, KVM_SET_XCRS, &snap_v2_hdr.f.vcpus[i].xcrs) < 0) {
+          fprintf(stderr,
+                  "aiah-kvm: warning: KVM_SET_XCRS (snapshot vcpu %d) failed: "
+                  "%s (continuing)\n",
+                  i, strerror(errno));
         }
-        if (ioctl(vcpu_fd, KVM_SET_REGS, &snap_v2_hdr.f.bsp_regs) < 0) {
-          perror("KVM_SET_REGS (snapshot)");
-          return 1;
-        }
-        if (ioctl(vcpu_fd, KVM_SET_FPU, &snap_v2_hdr.f.bsp_fpu) < 0) {
-          perror("KVM_SET_FPU (snapshot)");
-          return 1;
-        }
-        if ((snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_HAS_XCRS) != 0U) {
-          if (ioctl(vcpu_fd, KVM_SET_XCRS, &snap_v2_hdr.f.bsp_xcrs) < 0) {
-            fprintf(stderr,
-                    "aiah-kvm: warning: KVM_SET_XCRS (snapshot) failed: %s "
-                    "(continuing)\n",
-                    strerror(errno));
-          }
-        }
+      }
 #endif
-      } else {
-        struct kvm_sregs sregs;
-        if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) < 0) {
-          perror("KVM_GET_SREGS");
-          return 1;
-        }
-        sregs.cr0 = 0x31ULL;
-        sregs.tr = (struct kvm_segment){
-            .base = 0,
-            .limit = 0xffffU,
-            .selector = 0x18,
-            .type = 0xb,
-            .present = 1,
-            .dpl = 0,
-            .db = 0,
-            .s = 0,
-            .l = 0,
-            .g = 0,
-            .avl = 0,
-            .unusable = 0,
-        };
-        sregs.ldt = (struct kvm_segment){
-            .base = 0,
-            .limit = 0,
-            .selector = 0,
-            .type = 0x2,
-            .present = 0,
-            .unusable = 1,
-        };
-        sregs.cs = (struct kvm_segment){
-            .base = 0,
-            .limit = 0xffffffffU,
-            .selector = 0x08,
-            .type = 0xb,
-            .present = 1,
-            .dpl = 0,
-            .db = 1,
-            .s = 1,
-            .l = 0,
-            .g = 1,
-            .avl = 0,
-            .unusable = 0,
-        };
-        struct kvm_segment data_seg = {
-            .base = 0,
-            .limit = 0xffffffffU,
-            .selector = 0x10,
-            .type = 0x3,
-            .present = 1,
-            .dpl = 0,
-            .db = 1,
-            .s = 1,
-            .l = 0,
-            .g = 1,
-            .avl = 0,
-            .unusable = 0,
-        };
-        sregs.ds = data_seg;
-        sregs.es = data_seg;
-        sregs.fs = data_seg;
-        sregs.gs = data_seg;
-        sregs.ss = data_seg;
-        if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) < 0) {
-          perror("KVM_SET_SREGS");
-          return 1;
-        }
+    } else if (i == 0) {
+      struct kvm_sregs sregs;
+      if (ioctl(vcpu_fd, KVM_GET_SREGS, &sregs) < 0) {
+        perror("KVM_GET_SREGS");
+        return 1;
+      }
+      sregs.cr0 = 0x31ULL;
+      sregs.tr = (struct kvm_segment){
+          .base = 0,
+          .limit = 0xffffU,
+          .selector = 0x18,
+          .type = 0xb,
+          .present = 1,
+          .dpl = 0,
+          .db = 0,
+          .s = 0,
+          .l = 0,
+          .g = 0,
+          .avl = 0,
+          .unusable = 0,
+      };
+      sregs.ldt = (struct kvm_segment){
+          .base = 0,
+          .limit = 0,
+          .selector = 0,
+          .type = 0x2,
+          .present = 0,
+          .unusable = 1,
+      };
+      sregs.cs = (struct kvm_segment){
+          .base = 0,
+          .limit = 0xffffffffU,
+          .selector = 0x08,
+          .type = 0xb,
+          .present = 1,
+          .dpl = 0,
+          .db = 1,
+          .s = 1,
+          .l = 0,
+          .g = 1,
+          .avl = 0,
+          .unusable = 0,
+      };
+      struct kvm_segment data_seg = {
+          .base = 0,
+          .limit = 0xffffffffU,
+          .selector = 0x10,
+          .type = 0x3,
+          .present = 1,
+          .dpl = 0,
+          .db = 1,
+          .s = 1,
+          .l = 0,
+          .g = 1,
+          .avl = 0,
+          .unusable = 0,
+      };
+      sregs.ds = data_seg;
+      sregs.es = data_seg;
+      sregs.fs = data_seg;
+      sregs.gs = data_seg;
+      sregs.ss = data_seg;
+      if (ioctl(vcpu_fd, KVM_SET_SREGS, &sregs) < 0) {
+        perror("KVM_SET_SREGS");
+        return 1;
+      }
 
-        struct kvm_regs regs;
-        if (ioctl(vcpu_fd, KVM_GET_REGS, &regs) < 0) {
-          perror("KVM_GET_REGS");
-          return 1;
-        }
-        memset(&regs, 0, sizeof(regs));
-        regs.rip = entry;
-        regs.rax = MULTIBOOT_BOOTLOADER_MAGIC;
-        regs.rbx = MULTIBOOT_INFO_ADDR;
-        regs.rflags = 0x2ULL;
-        if (ioctl(vcpu_fd, KVM_SET_REGS, &regs) < 0) {
-          perror("KVM_SET_REGS");
-          return 1;
-        }
+      struct kvm_regs regs;
+      if (ioctl(vcpu_fd, KVM_GET_REGS, &regs) < 0) {
+        perror("KVM_GET_REGS");
+        return 1;
+      }
+      memset(&regs, 0, sizeof(regs));
+      regs.rip = entry;
+      regs.rax = MULTIBOOT_BOOTLOADER_MAGIC;
+      regs.rbx = MULTIBOOT_INFO_ADDR;
+      regs.rflags = 0x2ULL;
+      if (ioctl(vcpu_fd, KVM_SET_REGS, &regs) < 0) {
+        perror("KVM_SET_REGS");
+        return 1;
       }
     } else {
       struct kvm_mp_state mp = {
@@ -3178,6 +3302,9 @@ int main(int argc, char **argv) {
     (void)pthread_setaffinity_np(g_vcpus[0].thread, sizeof(set0), &set0);
   }
 #endif
+  if (snap_v2_warm_ready && vcpus > 1) {
+    g_idle_active = 1;
+  }
   int started_aps = 0;
   for (int i = 1; i < vcpus; i++) {
     pthread_attr_t attr;
@@ -3199,6 +3326,11 @@ int main(int argc, char **argv) {
       errno = rc;
       perror("pthread_create");
       atomic_store_explicit(&g_stop_flag, 1, memory_order_release);
+      pthread_mutex_lock(&g_idle_lock);
+      g_idle_active = 0;
+      pthread_cond_broadcast(&g_idle_cond);
+      pthread_cond_broadcast(&g_idle_parked_cond);
+      pthread_mutex_unlock(&g_idle_lock);
       for (int j = 1; j <= started_aps; j++) {
         __atomic_store_n(&g_vcpus[j].run->immediate_exit, 1, __ATOMIC_RELEASE);
         pthread_kill(g_vcpus[j].thread, SIGUSR1);
@@ -3219,18 +3351,27 @@ int main(int argc, char **argv) {
     started_aps++;
   }
 
-  (void)vcpu_loop(&g_vcpus[0]);
+  int run_bsp = 1;
+  if (g_persistent && snap_v2_warm_ready) {
+    static const uint8_t ready_msg[] = "guest-ready\n";
+    append_stdout_bytes(ready_msg, sizeof(ready_msg) - 1U);
+    flush_stdout();
+    run_bsp = persistent_wait_for_go(&g_vcpus[0]);
+  }
+  if (run_bsp) {
+    (void)vcpu_loop(&g_vcpus[0]);
+  }
 
   for (int i = 1; i < vcpus; i++) {
     pthread_join(g_vcpus[i].thread, NULL);
   }
   flush_stdout();
   int status = atomic_load_explicit(&g_exit_code, memory_order_acquire);
-  if (snapshot_save_path != NULL && (status == 0 || status == 33)) {
-    (void)save_ram_snapshot_v2(snapshot_save_path, g_vcpus[0].vcpu_fd,
-                               (uint32_t)vcpus, entry, mapped_bytes,
-                               low_ram, LOW_RAM_BYTES, cache_ptr,
-                               cache_ram_bytes,
+  if (snapshot_save_path != NULL && !g_snapshot_saved_at_ready &&
+      (status == 0 || status == 33)) {
+    (void)save_ram_snapshot_v2(snapshot_save_path, g_vcpus, (uint32_t)vcpus, 0,
+                               0, entry, mapped_bytes, low_ram, LOW_RAM_BYTES,
+                               cache_ptr, cache_ram_bytes,
                                (const uint8_t *)draft_cache_ptr,
                                g_draft_cache_bytes);
   }
