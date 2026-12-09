@@ -235,6 +235,7 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
 
     const context = overrides.context ?? DEFAULT_CONTEXT
     const options: PrefixCacheManagerOptions = {
+      ...overrides,
       context,
       modelPath,
       prefixCacheDir: overrides.prefixCacheDir ?? null,
@@ -249,13 +250,6 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
         overrides.prefixCacheEnabled ??
         computePrefixCacheEnabled(context, modelSize),
       asyncPersist: overrides.asyncPersist ?? false,
-      ...(overrides.canUseWarmGuest
-        ? { canUseWarmGuest: overrides.canUseWarmGuest }
-        : {}),
-      ...(overrides.isMtpActive ? { isMtpActive: overrides.isMtpActive } : {}),
-      ...(overrides.warmBridge !== undefined
-        ? { warmBridge: overrides.warmBridge }
-        : {}),
     }
     const manager = new PrefixCacheManager(options)
     if (overrides.loadPersistent) {
@@ -2047,5 +2041,159 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     )
     await f2.manager.close()
     f2.closeFd()
+  })
+
+  it('splits Slot 0 and RAM slots across separate directories, merges async slots without clobbering live slots, and reads legacy inline ramSlots', async () => {
+    const workDir = makeTempDir('aiah-prefix-split-work-')
+    const cacheDir = makeTempDir('aiah-prefix-split-slot0-')
+    const slotsCacheDir = makeTempDir('aiah-prefix-split-slots-')
+    const modelPath = makeModelFile(workDir)
+    const ctx = DEFAULT_CONTEXT
+
+    const writeFakeMtpFile = (
+      filePath: string,
+      slices: readonly ByteRange[],
+    ): void => {
+      const total = sumRanges(slices)
+      const buf = Buffer.alloc(total, 0x3c)
+      buf.writeUInt32LE(MTP_PERSIST_MAGIC, 0)
+      buf.writeUInt32LE(MTP_PERSIST_VERSION, 4)
+      const cp = slices.length === 2 ? 1 : slices[2]![1] / 512 + 1
+      buf.writeUInt32LE(cp, 8)
+      buf.writeUInt32LE(0, 12)
+      writeFileSync(filePath, buf)
+    }
+
+    const slot0Tokens = makeRange(560, 100)
+    const ramStatic = makeRange(240, 5000)
+    const ramPrompt = [...ramStatic, ...makeRange(16, 7000)]
+
+    const seedBridge = createWarmBridge({ writeMtpOut: writeFakeMtpFile })
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: seedBridge,
+    })
+    expect(fSeed.manager.isSplitCacheDir).toBe(true)
+    expect(fSeed.manager.slotsCacheDir).toBe(slotsCacheDir)
+
+    fSeed.manager.plan(slot0Tokens, 496)
+    await commitPlanned(fSeed.manager)
+    const ramPlan = fSeed.manager.plan(ramPrompt, 240)
+    const ramSlotId = ramPlan.staticRamSlot
+    expect(ramSlotId).toBeGreaterThan(0)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    // Slot 0 directory contains ONLY Slot 0 artifacts; slotsCacheDir contains ONLY RAM-slot artifacts.
+    expect(readdirSync(cacheDir).toSorted()).toEqual([
+      'mtp-cache.bin',
+      'prefix-cache.bin',
+      'prefix-cache.json',
+    ])
+    expect(readdirSync(slotsCacheDir).toSorted()).toEqual([
+      `mtp-slot-${ramSlotId}.bin`,
+      'prefix-cache-slots.json',
+      `prefix-slot-${ramSlotId}.bin`,
+    ])
+
+    // Load Slot 0 only first (simulating Call 1 before prefixSlotsReadyFile is ready).
+    const reloadBridge = createWarmBridge()
+    const fReload = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: reloadBridge,
+    })
+    fReload.manager.loadPersistentPrefixCache({ loadRamSlots: false })
+    expect(fReload.manager.cache?.checkpoint).toBe(544)
+    expect(fReload.manager.deferredRamSlotBins).toEqual([])
+    expect(fReload.manager.hasAnyPendingRamSlotHydration()).toBe(false)
+
+    // Occupy ramSlotId in live guest RAM with a distinct prompt before async slots arrive.
+    const livePrompt = makeRange(240, 12_000)
+    fReload.manager.ramPrefixSlots.set(ramSlotId, {
+      checkpoint: 240,
+      tokens: [...livePrompt],
+      lastUsed: 1,
+    })
+
+    // Merge RAM slots asynchronously: must NOT clobber livePrompt in ramSlotId; remaps disk slot to a free slot!
+    fReload.manager.loadPersistentRamSlots({ merge: true })
+    expect(fReload.manager.ramPrefixSlots.get(ramSlotId)?.tokens).toEqual(
+      livePrompt,
+    )
+    const mergedHit = fReload.manager.bestRamSlotHit([...ramStatic, 9999])
+    expect(mergedHit.checkpoint).toBe(240)
+    expect(mergedHit.slotId).toBeGreaterThan(0)
+    expect(mergedHit.slotId).not.toBe(ramSlotId)
+    expect(fReload.manager.hasPendingRamSlotHydration(mergedHit.slotId)).toBe(
+      true,
+    )
+    expect(fReload.manager.nextPendingRamSlotId()).toBe(mergedHit.slotId)
+    expect(
+      await fReload.manager.ensureRamSlotHydrated(
+        mergedHit.slotId,
+        reloadBridge,
+      ),
+    ).toBe(true)
+    expect(reloadBridge.syncFileInCalls).toHaveLength(1)
+    expect(reloadBridge.syncFileInCalls[0]!.filePath).toBe(
+      join(slotsCacheDir, `prefix-slot-${ramSlotId}.bin`),
+    )
+    await fReload.manager.close()
+    fReload.closeFd()
+
+    // Legacy monolithic prefix-cache.json with inline ramSlots still loads lazily.
+    const legacyDir = makeTempDir('aiah-prefix-legacy-inline-')
+    writeFileSync(
+      join(legacyDir, 'prefix-cache.bin'),
+      readFileSync(join(cacheDir, 'prefix-cache.bin')),
+    )
+    writeFileSync(
+      join(legacyDir, `prefix-slot-${ramSlotId}.bin`),
+      readFileSync(join(slotsCacheDir, `prefix-slot-${ramSlotId}.bin`)),
+    )
+    const slot0Meta = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache.json'), 'utf8'),
+    ) as PersistentPrefixMeta
+    const slotsMeta = JSON.parse(
+      readFileSync(join(slotsCacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    writeFileSync(
+      join(legacyDir, 'prefix-cache.json'),
+      JSON.stringify({
+        ...slot0Meta,
+        ramSlots: slotsMeta.slots,
+      }),
+      'utf8',
+    )
+
+    const fLegacy = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: legacyDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    expect(fLegacy.manager.cache?.checkpoint).toBe(544)
+    expect(fLegacy.manager.bestRamSlotHit([...ramStatic, 9999])).toEqual({
+      slotId: ramSlotId,
+      checkpoint: 240,
+    })
+    expect(fLegacy.manager.hasPendingRamSlotHydration(ramSlotId)).toBe(true)
+    await fLegacy.manager.close()
+    fLegacy.closeFd()
   })
 })

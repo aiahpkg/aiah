@@ -29,6 +29,7 @@ import {
   DEFAULT_CONTEXT,
   formatDraftSlicesCmd,
   LOW_RAM_BELOW_4G,
+  MAX_SPEC_DRAFT_LEAD,
   MODEL_BASE_BYTES,
   PAGE_BYTES,
   PERSISTENT_REQ_BYTES,
@@ -88,6 +89,10 @@ import type { TokenizerClient, TokenizerFn } from './tokenizer.mts'
 
 const DEFAULT_LOCK_TIMEOUT_MS = 2000
 const DEFAULT_STAGE_WAIT_TIMEOUT_MS = 120_000
+const DEFAULT_PREFIX_WAIT_MAX_MS = 1800
+const MIN_ADAPTIVE_PREFIX_WAIT_MS = 400
+const ESTIMATED_COLD_PREFILL_MS_PER_TOKEN = 2.5
+const TEMPLATE_CACHE_MAX_ENTRIES = 4
 const DEFAULT_DEADLINE_MS = 300_000
 const STAGE_POLL_INTERVAL_MS = 2
 const WARM_CLOSE_GRACE_MS = 1500
@@ -179,8 +184,11 @@ export interface MetalAdapterOptions {
   modelProfile?: ModelFamilyProfile | undefined
   waitForStageFile?: string | null | undefined
   prefixReadyFile?: string | null | undefined
+  prefixSlotsReadyFile?: string | null | undefined
+  prefixWaitMaxMs?: number | undefined
   stageWaitTimeoutMs?: number | undefined
   prefixCacheDir?: string | null | undefined
+  prefixSlotsCacheDir?: string | null | undefined
   lockTimeoutMs?: number | undefined
   asyncPersist?: boolean | undefined
   startWarmGuest?: boolean | undefined
@@ -278,6 +286,13 @@ interface StreamedToolState {
   arguments: string
   emittedName: string
   emittedArguments: string
+}
+
+interface TemplateCacheEntry {
+  readonly tokens: number[]
+  readonly opensThink: boolean
+  readonly hasGrammarOrTools: boolean
+  readonly grammarPrewarmed: boolean
 }
 
 interface CompletionRequestContext {
@@ -848,6 +863,17 @@ function resolvePrefixCacheDir(
   return raw !== null && raw.length > 0 ? raw : null
 }
 
+function resolvePrefixSlotsCacheDir(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw =
+    options.prefixSlotsCacheDir !== undefined
+      ? options.prefixSlotsCacheDir
+      : (env['AIAH_METAL_PREFIX_SLOTS_CACHE_DIR'] ?? null)
+  return raw !== null && raw.length > 0 ? raw : null
+}
+
 function resolvePrefixReadyFile(
   options: MetalAdapterOptions,
   env: NodeJS.ProcessEnv,
@@ -857,6 +883,49 @@ function resolvePrefixReadyFile(
       ? options.prefixReadyFile
       : (env['AIAH_METAL_PREFIX_READY_FILE'] ?? null)
   return raw !== null && raw.length > 0 ? raw : null
+}
+
+function resolvePrefixSlotsReadyFile(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw =
+    options.prefixSlotsReadyFile !== undefined
+      ? options.prefixSlotsReadyFile
+      : (env['AIAH_METAL_PREFIX_SLOTS_READY_FILE'] ?? null)
+  return raw !== null && raw.length > 0 ? raw : null
+}
+
+function resolvePrefixWaitMaxMs(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.prefixWaitMaxMs !== undefined &&
+    Number.isFinite(options.prefixWaitMaxMs) &&
+    options.prefixWaitMaxMs > 0
+  ) {
+    return Math.max(1, Math.floor(options.prefixWaitMaxMs))
+  }
+  const raw = env['AIAH_METAL_PREFIX_WAIT_MAX_MS']
+  if (raw !== undefined && DECIMAL_RE.test(raw)) {
+    const parsed = Number.parseInt(raw, 10)
+    if (parsed > 0) {
+      return parsed
+    }
+  }
+  return DEFAULT_PREFIX_WAIT_MAX_MS
+}
+
+function templateHasGrammarOrTools(payload: Record<string, unknown>): boolean {
+  if (
+    payload['response_format'] !== undefined &&
+    payload['response_format'] !== null
+  ) {
+    return true
+  }
+  const tools = payload['tools']
+  return Array.isArray(tools) && tools.length > 0
 }
 
 function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
@@ -992,6 +1061,10 @@ class CompletionStreamTracker {
   private _ctxStart = -1
   private _ctxLen = 0
   private _ctxText = ''
+  private _cachedFinalParseChat: {
+    readonly tokens: number[]
+    readonly response: Record<string, unknown>
+  } | null = null
 
   constructor(adapter: MetalAdapter, req: CompletionRequestContext) {
     this._adapter = adapter
@@ -1164,11 +1237,21 @@ class CompletionStreamTracker {
     ) {
       return null
     }
-    const partial = await this._adapter.tokenizerRequest('parse-chat', {
-      tokens: visible,
-      partial: true,
-    })
-    return this._processPartialChatMessage(partial['message'])
+    const endedWithStopToken = visible.length < currentTokens.length
+    const useFinalParse = endedWithStopToken && this._stopSequences.length === 0
+    const parsed = await this._adapter.tokenizerRequest(
+      'parse-chat',
+      useFinalParse
+        ? { tokens: [...visible] }
+        : { tokens: visible, partial: true },
+    )
+    if (useFinalParse) {
+      this._cachedFinalParseChat = {
+        tokens: [...visible],
+        response: parsed,
+      }
+    }
+    return this._processPartialChatMessage(parsed['message'])
   }
 
   private _processPartialChatMessage(
@@ -1413,6 +1496,20 @@ class CompletionStreamTracker {
     return null
   }
 
+  getCachedFinalParseChat(
+    visible: readonly number[],
+  ): Record<string, unknown> | null {
+    const cached = this._cachedFinalParseChat
+    if (
+      cached !== null &&
+      visible.length === cached.tokens.length &&
+      hasTokenPrefix(visible, cached.tokens)
+    ) {
+      return cached.response
+    }
+    return null
+  }
+
   private _recordFullDecode(visible: readonly number[], decoded: string): void {
     this._decodedRawCache = decoded
     this._decodedRawLen = visible.length
@@ -1555,6 +1652,8 @@ export class MetalAdapter {
   private readonly _tokenizerBin: string | null
   private readonly _waitForStageFilePath: string | null
   private readonly _prefixReadyFilePath: string | null
+  private readonly _prefixSlotsReadyFilePath: string | null
+  private readonly _prefixWaitMaxMs: number
   private readonly _stageWaitTimeoutMs: number
   private readonly _startWarmGuest: boolean
   private readonly _deferWarmGuest: boolean
@@ -1583,7 +1682,15 @@ export class MetalAdapter {
   private _initialized = false
   private _closing = false
   private _persistentPrefixLoaded = false
+  private _persistentRamSlotsLoaded = false
   private _prefixLoadPromise: Promise<void> | null = null
+  private _prefixSlotsLoadPromise: Promise<void> | null = null
+  private _prefixReadyWaitBudgetExhausted = false
+  private _prefixSlotsWaitBudgetExhausted = false
+  private readonly _prefixWaitCeilingWaiters = new Set<() => void>()
+  private _bgHydrateTimer: ReturnType<typeof setImmediate> | null = null
+  private _bgHydratePromise: Promise<void> | null = null
+  private _bgHydrateSlotId: number | null = null
   private _tokenizerInitPromise: Promise<void> | null = null
   private _activeChild: ChildProcess | null = null
   private _warmProc: ChildProcess | null = null
@@ -1603,9 +1710,9 @@ export class MetalAdapter {
   private _activeDraftHints: number[][] = []
   private readonly _hintSequencesCache = new Map<string, number[][]>()
 
-  private _lastTemplateKey: string | null = null
-  private _lastTemplateTokens: number[] | null = null
-  private _lastTemplateOpensThink = false
+  private readonly _templateCache = new Map<string, TemplateCacheEntry>()
+  private _activeTokenizerTemplateKey: string | null = null
+  private _activeTokenizerHasGrammarOrTools = false
   private _lastTokenizeStatePreserved = false
   private readonly _staticProbeCache = new Map<string, number[]>()
   private _lastStaticProbeClobberedState = false
@@ -1662,6 +1769,11 @@ export class MetalAdapter {
     this._tokenizerFactory = options.tokenizerFactory
     this._waitForStageFilePath = options.waitForStageFile ?? null
     this._prefixReadyFilePath = resolvePrefixReadyFile(options, this._env)
+    this._prefixSlotsReadyFilePath = resolvePrefixSlotsReadyFile(
+      options,
+      this._env,
+    )
+    this._prefixWaitMaxMs = resolvePrefixWaitMaxMs(options, this._env)
     this._startWarmGuest = options.startWarmGuest ?? false
     this._deferWarmGuest = options.deferWarmGuest ?? false
     const timing = resolveTimingConfig(options)
@@ -1695,6 +1807,7 @@ export class MetalAdapter {
       vocabSize: this._vocabSize,
       modelPath: this.modelPath,
       prefixCacheDir: resolvePrefixCacheDir(options, this._env),
+      prefixSlotsCacheDir: resolvePrefixSlotsCacheDir(options, this._env),
       asyncPersist: options.asyncPersist ?? false,
       canUseWarmGuest: () => this.canUseWarmGuest(),
       isMtpActive: () => this.isMtpActive(),
@@ -1862,6 +1975,9 @@ export class MetalAdapter {
 
   async close(): Promise<void> {
     this._closing = true
+    this._notifyPrefixWaitCeilingWaiters()
+    this._cancelScheduledBackgroundHydration()
+    await this._awaitBackgroundHydration()
     await this.prefixCache.joinPersist()
     await this._awaitWarmBootTimeout()
     await this._closeWarmGuest()
@@ -1915,16 +2031,20 @@ export class MetalAdapter {
       toolChoice,
       parallelToolCalls,
     )
-    const templateKey =
-      !preserveState && isTokenizerClient(this._tokenizer)
-        ? stableStringify(templatePayload)
-        : null
-    const cached = this._lookupCachedTemplateTokens(templateKey)
+    const rawPayload = templatePayload as unknown as Record<string, unknown>
+    const templateKey = isTokenizerClient(this._tokenizer)
+      ? stableStringify(templatePayload)
+      : null
+    const cached = this._lookupCachedTemplateTokens(
+      templateKey,
+      preserveState,
+      prewarmGrammar,
+    )
     if (cached !== null) {
       return cached
     }
     const requestPayload = buildApplyTemplateRequestPayload(
-      templatePayload as unknown as Record<string, unknown>,
+      rawPayload,
       preserveState,
       prewarmGrammar,
     )
@@ -1933,28 +2053,94 @@ export class MetalAdapter {
       !preserveState,
     )
     const tokens = applied.tokens ?? (await this._fetchFallbackPromptTokens())
-    if (templateKey !== null) {
-      this._lastTemplateKey = templateKey
-      this._lastTemplateTokens = [...tokens]
-      this._lastTemplateOpensThink = applied.opensThink
-    }
-    this._lastTokenizeStatePreserved =
-      preserveState && (applied.statePreserved || applied.tokens !== null)
+    this._recordAppliedTemplateState({
+      templateKey,
+      rawPayload,
+      tokens,
+      opensThink: applied.opensThink,
+      preserveState,
+      statePreserved:
+        preserveState && (applied.statePreserved || applied.tokens !== null),
+      prewarmGrammar,
+    })
     return tokens
+  }
+
+  private _recordAppliedTemplateState(params: {
+    readonly templateKey: string | null
+    readonly rawPayload: Record<string, unknown>
+    readonly tokens: readonly number[]
+    readonly opensThink: boolean
+    readonly preserveState: boolean
+    readonly statePreserved: boolean
+    readonly prewarmGrammar: boolean
+  }): void {
+    const hasGrammarOrTools = templateHasGrammarOrTools(params.rawPayload)
+    if (!params.preserveState) {
+      this._activeTokenizerTemplateKey = params.templateKey
+      this._activeTokenizerHasGrammarOrTools = hasGrammarOrTools
+    } else if (!params.statePreserved) {
+      this._activeTokenizerTemplateKey = null
+      this._activeTokenizerHasGrammarOrTools = true
+    }
+    if (params.templateKey !== null) {
+      this._setTemplateCacheEntry(params.templateKey, {
+        tokens: [...params.tokens],
+        opensThink: params.opensThink,
+        hasGrammarOrTools,
+        grammarPrewarmed: params.prewarmGrammar || !hasGrammarOrTools,
+      })
+    }
+    this._lastTokenizeStatePreserved = params.statePreserved
+  }
+
+  private _setTemplateCacheEntry(
+    templateKey: string,
+    entry: TemplateCacheEntry,
+  ): void {
+    this._templateCache.delete(templateKey)
+    if (this._templateCache.size >= TEMPLATE_CACHE_MAX_ENTRIES) {
+      const oldestKey = this._templateCache.keys().next().value
+      if (oldestKey !== undefined) {
+        this._templateCache.delete(oldestKey)
+      }
+    }
+    this._templateCache.set(templateKey, entry)
   }
 
   private _lookupCachedTemplateTokens(
     templateKey: string | null,
+    preserveState: boolean,
+    prewarmGrammar: boolean,
   ): number[] | null {
-    if (
-      templateKey === null ||
-      templateKey !== this._lastTemplateKey ||
-      this._lastTemplateTokens === null
-    ) {
+    if (templateKey === null) {
       return null
     }
-    this.lastPromptOpensThink = this._lastTemplateOpensThink
-    return [...this._lastTemplateTokens]
+    const entry = this._templateCache.get(templateKey)
+    if (entry === undefined) {
+      return null
+    }
+    if (preserveState) {
+      this._templateCache.delete(templateKey)
+      this._templateCache.set(templateKey, entry)
+      this._lastTokenizeStatePreserved = true
+      return [...entry.tokens]
+    }
+    const isActiveExact = templateKey === this._activeTokenizerTemplateKey
+    const needsGrammarPrewarm =
+      prewarmGrammar && entry.hasGrammarOrTools && !entry.grammarPrewarmed
+    const isPurePlainChat =
+      !prewarmGrammar &&
+      !entry.hasGrammarOrTools &&
+      !this._activeTokenizerHasGrammarOrTools &&
+      this._activeTokenizerTemplateKey !== null
+    if ((!isActiveExact || needsGrammarPrewarm) && !isPurePlainChat) {
+      return null
+    }
+    this._templateCache.delete(templateKey)
+    this._templateCache.set(templateKey, entry)
+    this.lastPromptOpensThink = entry.opensThink
+    return [...entry.tokens]
   }
 
   private async _fetchFallbackPromptTokens(): Promise<number[]> {
@@ -2116,6 +2302,9 @@ export class MetalAdapter {
       this._emitTelemetry(ctx)
       safeUnlinkSync(ctx.samplerPath)
       this.lock.release()
+      if (!this.transactionLock.locked) {
+        this._scheduleBackgroundRamSlotHydration()
+      }
     }
   }
 
@@ -2141,6 +2330,7 @@ export class MetalAdapter {
       throw error
     } finally {
       this.transactionLock.release()
+      this._scheduleBackgroundRamSlotHydration()
     }
   }
 
@@ -2294,9 +2484,108 @@ export class MetalAdapter {
     }
   }
 
-  private async _ensurePersistentPrefixCacheLoaded(): Promise<void> {
+  private _notifyPrefixWaitCeilingWaiters(): void {
+    for (const notify of this._prefixWaitCeilingWaiters) {
+      notify()
+    }
+    this._prefixWaitCeilingWaiters.clear()
+  }
+
+  private _computePrefixWaitCeilingMs(promptTokenCount?: number): number {
+    const maxWait = this._prefixWaitMaxMs
+    if (promptTokenCount !== undefined && promptTokenCount > 0) {
+      const estimatedColdPrefillMs = Math.round(
+        promptTokenCount * ESTIMATED_COLD_PREFILL_MS_PER_TOKEN,
+      )
+      const floorMs = Math.min(MIN_ADAPTIVE_PREFIX_WAIT_MS, maxWait)
+      const adaptive = Math.min(
+        maxWait,
+        Math.max(floorMs, estimatedColdPrefillMs),
+      )
+      return Math.min(this._stageWaitTimeoutMs, adaptive)
+    }
+    return Math.min(this._stageWaitTimeoutMs, maxWait)
+  }
+
+  private _awaitWithAdaptiveCeiling(
+    promise: Promise<void>,
+    ceilingMs: number,
+    allowCeilingWakeup: boolean,
+  ): Promise<'resolved' | 'ceiling'> {
+    return new Promise<'resolved' | 'ceiling'>((resolveWait, rejectWait) => {
+      let settled = false
+      let timer: ReturnType<typeof setTimeout> | null = null
+      const onCeilingWakeup = (): void => {
+        finish('ceiling')
+      }
+      const cleanup = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (allowCeilingWakeup) {
+          this._prefixWaitCeilingWaiters.delete(onCeilingWakeup)
+        }
+      }
+      const finish = (outcome: 'resolved' | 'ceiling'): void => {
+        if (settled) {
+          return
+        }
+        settled = true
+        cleanup()
+        resolveWait(outcome)
+      }
+      if (allowCeilingWakeup) {
+        this._prefixWaitCeilingWaiters.add(onCeilingWakeup)
+      }
+      timer = setTimeout(() => {
+        finish('ceiling')
+      }, ceilingMs)
+      promise.then(
+        () => {
+          finish('resolved')
+        },
+        (error: unknown) => {
+          if (settled) {
+            return
+          }
+          settled = true
+          cleanup()
+          rejectWait(error)
+        },
+      )
+    })
+  }
+
+  private _applyLoadedPersistentSlot0(): void {
+    const hasSeparateSlotsReady = this._prefixSlotsReadyFilePath !== null
+    if (
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.prefixCacheDir !== null
+    ) {
+      if (
+        this.prefixCache.machine.cache === null &&
+        !this.prefixCache.isMachineInFlight()
+      ) {
+        this.prefixCache.loadPersistentPrefixCache({
+          loadRamSlots: !hasSeparateSlotsReady,
+        })
+      } else if (!hasSeparateSlotsReady) {
+        this.prefixCache.loadPersistentRamSlots({ merge: true })
+      }
+    }
+    this._persistentPrefixLoaded = true
+    if (!hasSeparateSlotsReady) {
+      this._persistentRamSlotsLoaded = true
+    } else {
+      this._startPrefixSlotsReadyWatcher().catch(() => {})
+    }
+    this._scheduleBackgroundRamSlotHydration()
+  }
+
+  private _startPrefixReadyWatcher(): Promise<void> {
     if (this._persistentPrefixLoaded || this._prefixReadyFilePath === null) {
-      return
+      return Promise.resolve()
     }
     if (this._prefixLoadPromise !== null) {
       return this._prefixLoadPromise
@@ -2307,13 +2596,7 @@ export class MetalAdapter {
         await this._tokenizerInitPromise
       }
       await this._waitForFile(readyFilePath, 'prefix ready file')
-      if (
-        this.prefixCache.prefixCacheEnabled &&
-        this.prefixCache.prefixCacheDir !== null
-      ) {
-        this.prefixCache.loadPersistentPrefixCache()
-      }
-      this._persistentPrefixLoaded = true
+      this._applyLoadedPersistentSlot0()
     })().catch((error: unknown) => {
       if (this._prefixLoadPromise === promise) {
         this._prefixLoadPromise = null
@@ -2322,6 +2605,237 @@ export class MetalAdapter {
     })
     this._prefixLoadPromise = promise
     return promise
+  }
+
+  private _startPrefixSlotsReadyWatcher(): Promise<void> {
+    if (
+      this._persistentRamSlotsLoaded ||
+      this._prefixSlotsReadyFilePath === null
+    ) {
+      return Promise.resolve()
+    }
+    if (this._prefixSlotsLoadPromise !== null) {
+      return this._prefixSlotsLoadPromise
+    }
+    const slotsReadyFilePath = this._prefixSlotsReadyFilePath
+    const promise = (async () => {
+      if (this._tokenizerInitPromise !== null) {
+        await this._tokenizerInitPromise
+      }
+      await this._waitForFile(slotsReadyFilePath, 'prefix slots ready file')
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.slotsCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentRamSlots({ merge: true })
+      }
+      this._persistentRamSlotsLoaded = true
+      this._scheduleBackgroundRamSlotHydration()
+    })().catch((error: unknown) => {
+      if (this._prefixSlotsLoadPromise === promise) {
+        this._prefixSlotsLoadPromise = null
+      }
+      throw error
+    })
+    this._prefixSlotsLoadPromise = promise
+    return promise
+  }
+
+  private async _ensurePersistentPrefixCacheLoaded(
+    options: {
+      readonly promptTokenCount?: number
+      readonly allowCeilingWakeup?: boolean
+    } = {},
+  ): Promise<void> {
+    if (this._persistentPrefixLoaded || this._prefixReadyFilePath === null) {
+      return
+    }
+    const watcher = this._startPrefixReadyWatcher()
+    if (this._prefixReadyWaitBudgetExhausted) {
+      watcher.catch(() => {})
+      return
+    }
+    const ceilingMs = this._computePrefixWaitCeilingMs(options.promptTokenCount)
+    if (this._stageWaitTimeoutMs <= ceilingMs) {
+      await watcher
+      return
+    }
+    watcher.catch(() => {})
+    const waitStarted = performance.now()
+    const outcome = await this._awaitWithAdaptiveCeiling(
+      watcher,
+      ceilingMs,
+      options.allowCeilingWakeup === true,
+    )
+    if (outcome === 'ceiling') {
+      this._prefixReadyWaitBudgetExhausted = true
+      this._stderrWrite(
+        `metal-prefix-wait-ceiling-exceeded wait_ms=${round1(performance.now() - waitStarted)} ceiling_ms=${ceilingMs} file=${this._prefixReadyFilePath}\n`,
+      )
+      this._notifyPrefixWaitCeilingWaiters()
+      if (this._prefixSlotsReadyFilePath !== null) {
+        this._startPrefixSlotsReadyWatcher().catch(() => {})
+      }
+    }
+  }
+
+  private async _ensurePersistentRamSlotsLoaded(
+    promptTokenCount?: number,
+  ): Promise<void> {
+    if (
+      this._persistentRamSlotsLoaded ||
+      this._prefixSlotsReadyFilePath === null
+    ) {
+      return
+    }
+    const watcher = this._startPrefixSlotsReadyWatcher()
+    watcher.catch(() => {})
+    if (this._prefixSlotsWaitBudgetExhausted) {
+      return
+    }
+    const ceilingMs = this._computePrefixWaitCeilingMs(promptTokenCount)
+    const waitStarted = performance.now()
+    try {
+      const outcome = await this._awaitWithAdaptiveCeiling(
+        watcher,
+        ceilingMs,
+        false,
+      )
+      if (outcome === 'ceiling') {
+        this._prefixSlotsWaitBudgetExhausted = true
+        this._stderrWrite(
+          `metal-prefix-slots-wait-ceiling-exceeded wait_ms=${round1(performance.now() - waitStarted)} ceiling_ms=${ceilingMs} file=${this._prefixSlotsReadyFilePath}\n`,
+        )
+      }
+    } catch {}
+  }
+
+  private _cancelScheduledBackgroundHydration(): void {
+    if (this._bgHydrateTimer !== null) {
+      clearImmediate(this._bgHydrateTimer)
+      this._bgHydrateTimer = null
+    }
+  }
+
+  private _hasPendingBackgroundHydration(): boolean {
+    return (
+      this.prefixCache.deferredPrefixBin !== null ||
+      this.prefixCache.hasAnyPendingRamSlotHydration()
+    )
+  }
+
+  private _scheduleBackgroundRamSlotHydration(): void {
+    if (
+      this._closing ||
+      !this.warmGuestAlive ||
+      this._bgHydratePromise !== null ||
+      this._bgHydrateTimer !== null ||
+      !this._hasPendingBackgroundHydration()
+    ) {
+      return
+    }
+    this._bgHydrateTimer = setImmediate(() => {
+      this._bgHydrateTimer = null
+      this._runBackgroundRamSlotHydration()
+    })
+  }
+
+  private _runBackgroundRamSlotHydration(): void {
+    if (
+      this._closing ||
+      !this.warmGuestAlive ||
+      this.lock.locked ||
+      this.transactionLock.locked ||
+      this._bgHydratePromise !== null ||
+      !this._hasPendingBackgroundHydration()
+    ) {
+      return
+    }
+    const promise = (async () => {
+      await this.prefixCache.joinPersist()
+      if (
+        this._closing ||
+        !this.warmGuestAlive ||
+        this.lock.locked ||
+        this.transactionLock.locked
+      ) {
+        return
+      }
+      await this._warmBootLock.acquire()
+      try {
+        if (this._closing || !this.warmGuestAlive || this.lock.locked) {
+          return
+        }
+        if (this.prefixCache.deferredPrefixBin !== null) {
+          this._bgHydrateSlotId = 0
+          await this.prefixCache.hydrateWarmGuest()
+          return
+        }
+        const nextSlotId = this.prefixCache.nextPendingRamSlotId()
+        if (nextSlotId !== null) {
+          this._bgHydrateSlotId = nextSlotId
+          await this.prefixCache.ensureRamSlotHydrated(nextSlotId)
+        }
+      } catch {
+      } finally {
+        this._warmBootLock.release()
+      }
+    })().finally(() => {
+      if (this._bgHydratePromise === promise) {
+        this._bgHydratePromise = null
+        this._bgHydrateSlotId = null
+      }
+      if (
+        !this._closing &&
+        this.warmGuestAlive &&
+        !this.lock.locked &&
+        !this.transactionLock.locked &&
+        this._hasPendingBackgroundHydration()
+      ) {
+        this._scheduleBackgroundRamSlotHydration()
+      }
+    })
+    this._bgHydratePromise = promise
+  }
+
+  private async _awaitBackgroundHydration(
+    ctx?: GenerateRunContext,
+  ): Promise<void> {
+    const pending = this._bgHydratePromise
+    if (pending === null) {
+      return
+    }
+    const hydratingSlot = this._bgHydrateSlotId
+    const started = performance.now()
+    await pending
+    if (
+      ctx !== undefined &&
+      ((ctx.reuseSlot > 0 && hydratingSlot === ctx.reuseSlot) ||
+        (ctx.reuseSlot === 0 && ctx.reuseCheckpoint > 0 && hydratingSlot === 0))
+    ) {
+      ctx.prefixWaitMs += performance.now() - started
+    }
+  }
+
+  private _loadPersistentCacheOnInit(): void {
+    if (this._prefixReadyFilePath !== null) {
+      return
+    }
+    const hasSeparateSlotsReady = this._prefixSlotsReadyFilePath !== null
+    if (
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.prefixCacheDir !== null
+    ) {
+      this.prefixCache.loadPersistentPrefixCache({
+        loadRamSlots: !hasSeparateSlotsReady,
+      })
+    }
+    this._persistentPrefixLoaded = true
+    if (!hasSeparateSlotsReady) {
+      this._persistentRamSlotsLoaded = true
+    } else {
+      this._startPrefixSlotsReadyWatcher().catch(() => {})
+    }
   }
 
   private async _initWithStageWait(
@@ -2341,15 +2855,7 @@ export class MetalAdapter {
       this._explicitDraftModel,
       this._env,
     )
-    if (this._prefixReadyFilePath === null) {
-      if (
-        this.prefixCache.prefixCacheEnabled &&
-        this.prefixCache.prefixCacheDir !== null
-      ) {
-        this.prefixCache.loadPersistentPrefixCache()
-      }
-      this._persistentPrefixLoaded = true
-    }
+    this._loadPersistentCacheOnInit()
     if (startWarmDuringInit) {
       this.startWarmGuestBackground()
     }
@@ -2378,15 +2884,7 @@ export class MetalAdapter {
       }
       resolveTokenizerInit()
     }
-    if (this._prefixReadyFilePath === null) {
-      if (
-        this.prefixCache.prefixCacheEnabled &&
-        this.prefixCache.prefixCacheDir !== null
-      ) {
-        this.prefixCache.loadPersistentPrefixCache()
-      }
-      this._persistentPrefixLoaded = true
-    }
+    this._loadPersistentCacheOnInit()
     if (deferWarmForCache && startWarmDuringInit) {
       this.startWarmGuestBackground()
     }
@@ -2554,7 +3052,9 @@ export class MetalAdapter {
       )
     }
     try {
-      await this._ensurePersistentPrefixCacheLoaded()
+      await this._ensurePersistentPrefixCacheLoaded({
+        allowCeilingWakeup: true,
+      })
       await this.prefixCache.hydrateWarmGuest()
     } catch (error: unknown) {
       await this._closeWarmGuestLocked()
@@ -2630,7 +3130,9 @@ export class MetalAdapter {
         samplerPath: samplerFile.path,
         samplerIpcSockPath,
         highRamPath: this.prefixCache.highRamPath,
-        persistEnabled: this.prefixCache.prefixCacheDir !== null,
+        persistEnabled:
+          this.prefixCache.prefixCacheDir !== null ||
+          this.prefixCache.slotsCacheDir !== null,
         vcpus: resolveVcpus(this._env),
       })
       const stdio: StdioOptions =
@@ -2731,13 +3233,20 @@ export class MetalAdapter {
       toolChoice,
       parallelToolCalls,
     )
+    const rawPayload = templatePayload as unknown as Record<string, unknown>
     const templateKey = stableStringify(templatePayload)
-    const applied = await this._applyPromptTemplate(
-      templatePayload as unknown as Record<string, unknown>,
-    )
-    this._lastTemplateKey = templateKey
-    this._lastTemplateOpensThink = applied.opensThink
-    this._lastTemplateTokens = tokens !== null ? [...tokens] : null
+    const applied = await this._applyPromptTemplate(rawPayload)
+    const hasGrammarOrTools = templateHasGrammarOrTools(rawPayload)
+    this._activeTokenizerTemplateKey = templateKey
+    this._activeTokenizerHasGrammarOrTools = hasGrammarOrTools
+    if (tokens !== null) {
+      this._setTemplateCacheEntry(templateKey, {
+        tokens: [...tokens],
+        opensThink: applied.opensThink,
+        hasGrammarOrTools,
+        grammarPrewarmed: !hasGrammarOrTools,
+      })
+    }
   }
 
   private _extractLeadingSystemMessages(
@@ -3075,8 +3584,18 @@ export class MetalAdapter {
     const warmWaitStarted = performance.now()
     const warmPromise = this.prefixCache
       .joinPersist()
+      .then(() => this._awaitBackgroundHydration(ctx))
       .then(() => this._ensureWarmGuest())
       .then(async res => {
+        if (
+          ctx.reuseSlot === 0 &&
+          ctx.reuseCheckpoint > 0 &&
+          this.prefixCache.deferredPrefixBin !== null
+        ) {
+          const hydrateStarted = performance.now()
+          await this.prefixCache.hydrateWarmGuest()
+          ctx.prefixWaitMs += performance.now() - hydrateStarted
+        }
         if (
           ctx.reuseSlot > 0 &&
           this.prefixCache.hasPendingRamSlotHydration(ctx.reuseSlot)
@@ -3202,7 +3721,9 @@ export class MetalAdapter {
     await this.prefixCache.joinPersist()
     if (!this._persistentPrefixLoaded && this._prefixReadyFilePath !== null) {
       const prefixWaitStarted = performance.now()
-      await this._ensurePersistentPrefixCacheLoaded()
+      await this._ensurePersistentPrefixCacheLoaded({
+        promptTokenCount: ctx.tokens.length,
+      })
       ctx.prefixWaitMs += performance.now() - prefixWaitStarted
     }
     if (this.prefixCache.deferredPrefixBin !== null) {
@@ -3695,7 +4216,7 @@ export class MetalAdapter {
           ctx.sampleEvents !== ctx.generated.length) ||
         (state === GuestRunState.STOPPED_BY_CALLBACK &&
           (ctx.sampleEvents < ctx.generated.length ||
-            ctx.sampleEvents > ctx.generated.length + 15))
+            ctx.sampleEvents > ctx.generated.length + MAX_SPEC_DRAFT_LEAD))
       if (countMismatch) {
         throw new AdapterError(
           'Guest and native sampler token counts differ',
@@ -3868,6 +4389,52 @@ export class MetalAdapter {
     return this._assembleCompletionResult(req, tracker, outputTokens)
   }
 
+  private async _awaitPrefixReadyForPlan(
+    tokens: readonly number[],
+  ): Promise<number> {
+    let prefixWaitMs = 0
+    if (!this._persistentPrefixLoaded && this._prefixReadyFilePath !== null) {
+      const prefixWaitStarted = performance.now()
+      await this._ensurePersistentPrefixCacheLoaded({
+        promptTokenCount: tokens.length,
+      })
+      prefixWaitMs = performance.now() - prefixWaitStarted
+    }
+    if (
+      !this._persistentRamSlotsLoaded &&
+      this._prefixSlotsReadyFilePath !== null &&
+      !this.prefixCache.prefixCacheHits(tokens) &&
+      this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
+    ) {
+      const slotsWaitStarted = performance.now()
+      await this._ensurePersistentRamSlotsLoaded(tokens.length)
+      prefixWaitMs += performance.now() - slotsWaitStarted
+    }
+    return prefixWaitMs
+  }
+
+  private _shouldProbeStaticPrefix(
+    validated: ValidatedCompletionBody,
+    tokens: readonly number[],
+  ): boolean {
+    const hasCacheTarget =
+      this.prefixCache.prefixCacheDir !== null ||
+      this.prefixCache.slotsCacheDir !== null ||
+      this.canUseWarmGuest()
+    return (
+      hasCacheTarget &&
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.highRamPath !== null &&
+      hasStaticPromptHeader(
+        validated.messages,
+        validated.tools,
+        validated.responseFormat,
+      ) &&
+      !this.prefixCache.prefixCacheHits(tokens) &&
+      this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
+    )
+  }
+
   private async _planCompletionPrefix(
     validated: ValidatedCompletionBody,
     tokens: readonly number[],
@@ -3880,25 +4447,9 @@ export class MetalAdapter {
       this.invalidatePrefixCache()
       return { reuseCheckpoint: 0, saveCheckpoint: 0, prefixWaitMs: 0 }
     }
-    let prefixWaitMs = 0
-    if (!this._persistentPrefixLoaded && this._prefixReadyFilePath !== null) {
-      const prefixWaitStarted = performance.now()
-      await this._ensurePersistentPrefixCacheLoaded()
-      prefixWaitMs = performance.now() - prefixWaitStarted
-    }
+    const prefixWaitMs = await this._awaitPrefixReadyForPlan(tokens)
     let staticCheckpoint = 0
-    if (
-      (this.prefixCache.prefixCacheDir !== null || this.canUseWarmGuest()) &&
-      this.prefixCache.prefixCacheEnabled &&
-      this.prefixCache.highRamPath !== null &&
-      hasStaticPromptHeader(
-        validated.messages,
-        validated.tools,
-        validated.responseFormat,
-      ) &&
-      !this.prefixCache.prefixCacheHits(tokens) &&
-      this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
-    ) {
+    if (this._shouldProbeStaticPrefix(validated, tokens)) {
       staticCheckpoint = await this.staticPrefixCheckpoint(
         validated.messages,
         validated.responseFormat,
@@ -4066,10 +4617,14 @@ export class MetalAdapter {
     }
     let nativeCalls: unknown[] = []
     if (validated.tools.length > 0) {
+      const cachedParsedChat = tracker.stoppedBySequence
+        ? null
+        : tracker.getCachedFinalParseChat(visibleTokens)
       const parsedChat = await this._parseFinalChatResponse(
         text,
         visibleTokens,
         tracker.stoppedBySequence,
+        cachedParsedChat,
       )
       text = parsedChat.text
       nativeCalls = parsedChat.nativeCalls
@@ -4095,11 +4650,13 @@ export class MetalAdapter {
     text: string,
     visibleTokens: readonly number[],
     stoppedBySequence: boolean,
+    cachedParsedChat: Record<string, unknown> | null = null,
   ): Promise<{ readonly text: string; readonly nativeCalls: unknown[] }> {
     const parseReq: Record<string, unknown> = stoppedBySequence
       ? { content: text }
       : { tokens: [...visibleTokens] }
-    const parsedChat = await this.tokenizerRequest('parse-chat', parseReq)
+    const parsedChat =
+      cachedParsedChat ?? (await this.tokenizerRequest('parse-chat', parseReq))
     const parsedMessage = isRecord(parsedChat['message'])
       ? parsedChat['message']
       : null

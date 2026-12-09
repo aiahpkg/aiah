@@ -159,7 +159,7 @@ jobs:
           AIAH_METAL_DISABLE_DRAFT: 'true'
         shell: bash
         run: |
-          metal_bin_dir="$RUNNER_TEMP/metal-bin"
+          metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
           metal_kvm_dir="$RUNNER_TEMP/metal-kvm"
           tok_sha=$(awk '{print $4}' scripts/boot/metal/guest.pin)
           bin_key="aiah-metal-tok-v1-${tok_sha}"
@@ -199,7 +199,7 @@ jobs:
           AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch "$guest"
           wait "$caches_restore_pid" || true
           wait "$kvm_pid"
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" "$(command -v node)" \
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
           diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
           save_pids=()
@@ -298,28 +298,73 @@ jobs:
           model="$guest/model.gguf"
           kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
           oracle_dir="$RUNNER_TEMP/metal-oracle"
+          digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
+          model_size=$(sed -n '5p' scripts/smolmaxxing/model.pin)
+          mem_avail_kb=0
+          if [[ -r /proc/meminfo ]]; then
+            while read -r _mk _mv _; do
+              if [[ $_mk == MemAvailable: ]]; then
+                mem_avail_kb=$_mv
+                break
+              fi
+            done < /proc/meminfo
+          fi
           prefix_dir="$RUNNER_TEMP/aiah-metal-prefix-cache"
+          prefix_slots_dir="$RUNNER_TEMP/aiah-metal-prefix-slots-cache"
           prefix_runner_temp="$RUNNER_TEMP"
           if [[ -d /dev/shm && -w /dev/shm ]]; then
             shm_avail_kb=''
             { read -r _; read -r _ _ _ shm_avail_kb _; } < <(df -Pk /dev/shm 2>/dev/null) || true
-            if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 524288 )); then
+            if [[ -n ${shm_avail_kb:-} ]] && (( shm_avail_kb >= 524288 && mem_avail_kb * 1024 >= model_size + 3221225472 )); then
               prefix_dir="/dev/shm/aiah-metal-prefix-cache"
+              prefix_slots_dir="/dev/shm/aiah-metal-prefix-slots-cache"
               if (( shm_avail_kb >= 1048576 )); then
                 prefix_runner_temp="/dev/shm/aiah-prefix-tmp"
               fi
             fi
           fi
           tok_dir="$RUNNER_TEMP/tokenizer"
+          llama_libs_dir="$RUNNER_TEMP/llama-libs"
           kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
           rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
           oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
           tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
-          digest=$(sed -n '4p' scripts/smolmaxxing/model.pin)
-          prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" scripts/boot/metal/serve/constants.mts | head -n 1)
+          llama_libs_sha=$( (sha256sum scripts/smolmaxxing/runtime.pin scripts/smolmaxxing/runtime.sh patches/smolmaxxing/aiah.patch patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/tokenizer/CMakeLists.txt; find patches/smolmaxxing/includes -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | awk '{print $1}' )
+          llama_libs_key="aiah-llama-libs-v1-${llama_libs_sha}"
+          prefix_abi=''
+          _target_family="${AIAH_METAL_MODEL_FAMILY:-}"
+          if [[ -z $_target_family ]]; then
+            _target_family='qwen35'
+          else
+            _target_family=$(printf '%s' "$_target_family" | tr '[:upper:]' '[:lower:]')
+          fi
+          _profile_match=false
+          _id_re="^[[:space:]]*id:[[:space:]]*['\"]([^'\"]+)['\"]"
+          _abi_re="^[[:space:]]*prefixCacheAbi:[[:space:]]*['\"]([^'\"]+)['\"]"
+          if [[ -r scripts/boot/metal/serve/model-profile.mts ]]; then
+            while IFS= read -r _pline; do
+              if [[ $_pline =~ $_id_re ]]; then
+                if [[ ${BASH_REMATCH[1]} == "$_target_family" ]]; then
+                  _profile_match=true
+                else
+                  _profile_match=false
+                fi
+              elif [[ $_profile_match == false && $_pline == *architectures:* && ( $_pline == *"'$_target_family'"* || $_pline == *"\"$_target_family\""* ) ]]; then
+                _profile_match=true
+              elif [[ $_profile_match == true && $_pline =~ $_abi_re ]]; then
+                prefix_abi=${BASH_REMATCH[1]}
+                break
+              fi
+            done < scripts/boot/metal/serve/model-profile.mts
+          fi
+          if [[ -z $prefix_abi ]]; then
+            prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" scripts/boot/metal/serve/constants.mts | head -n 1)
+          fi
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-          prefix_restore_key="metal-prefix-v5-${abi_sha}-${digest}-4096-"
+          prefix_restore_key="metal-prefix-slot0-v6-${abi_sha}-${digest}-4096-"
           prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
+          prefix_slots_restore_key="metal-prefix-slots-v6-${abi_sha}-${digest}-4096-"
+          prefix_slots_key="${prefix_slots_restore_key}${GITHUB_RUN_ID:-local}"
           {
             echo "WEIGHTS_DIR=$weights"
             echo "GEMMA_GUEST=$guest"
@@ -330,9 +375,12 @@ jobs:
             echo "ORACLE_DIR=$oracle_dir"
             echo "ORACLE_KEY=$oracle_key"
             echo "PREFIX_CACHE_DIR=$prefix_dir"
+            echo "PREFIX_SLOTS_CACHE_DIR=$prefix_slots_dir"
             echo "PREFIX_RUNNER_TEMP=$prefix_runner_temp"
             echo "PREFIX_RESTORE_KEY=$prefix_restore_key"
             echo "PREFIX_KEY=$prefix_key"
+            echo "PREFIX_SLOTS_RESTORE_KEY=$prefix_slots_restore_key"
+            echo "PREFIX_SLOTS_KEY=$prefix_slots_key"
             echo "TOK_DIR=$tok_dir"
           } >> "$GITHUB_ENV"
 
@@ -414,6 +462,8 @@ jobs:
           rt_pid=$!
 
           # 4. Build pinned native tokenizer helper inline only on cache miss.
+          #    When main.cpp changes (tok_key miss) but llama.cpp static libs are cached
+          #    under aiah-llama-libs-v1, compile and link ONLY main.cpp (~1.5s vs 126.4s).
           (
             while [[ ! -f $tok_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
               sleep 0.01
@@ -421,11 +471,65 @@ jobs:
             tok_hit=$(cat "$tok_hit_file" 2>/dev/null || echo false)
             if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" || ! -f "$tok_dir/LICENSE-llama" || ! -f "$tok_dir/LICENSE-smolmaxxing" ]]; then
               mkdir -p "$tok_dir"
-              bash scripts/smolmaxxing/runtime.sh prepare "$RUNNER_TEMP/llama"
-              node scripts/boot/metal/build/tokenizer.mts "$RUNNER_TEMP/llama" "$tok_dir/aiah-metal-tokenizer"
-              cp "$RUNNER_TEMP/llama/LICENSE" "$tok_dir/LICENSE-llama"
-              cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
-              node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+              fast_built=false
+              libs_out=$(mktemp)
+              GITHUB_OUTPUT="$libs_out" node .vowen/scripts/cache/restore.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true
+              libs_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$libs_out" | tail -n 1)
+              rm -f "$libs_out"
+              if [[ "${libs_hit:-false}" == "true" && -f "$llama_libs_dir/build-main.sh" && -f "$llama_libs_dir/LICENSE-llama" ]]; then
+                if LLAMA_SRC="$llama_libs_dir/src" LLAMA_BUILD="$llama_libs_dir/build" MAIN_CPP="$PWD/scripts/boot/metal/tokenizer/main.cpp" OUT_BIN="$tok_dir/aiah-metal-tokenizer" bash "$llama_libs_dir/build-main.sh" && [[ -x "$tok_dir/aiah-metal-tokenizer" ]]; then
+                  cp "$llama_libs_dir/LICENSE-llama" "$tok_dir/LICENSE-llama"
+                  cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
+                  fast_built=true
+                fi
+              fi
+              if [[ "$fast_built" != "true" ]]; then
+                llama_src="$RUNNER_TEMP/llama"
+                llama_build="$RUNNER_TEMP/llama-build"
+                rm -rf -- "$llama_src" "$llama_build" "$llama_libs_dir"
+                bash scripts/smolmaxxing/runtime.sh prepare "$llama_src"
+                llama_src=$(realpath "$llama_src")
+                cmake -S "$PWD/scripts/boot/metal/tokenizer" -B "$llama_build" -G Ninja \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DLLAMA_CPP_SOURCE="$llama_src" \
+                  -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
+                  -DCMAKE_EXE_LINKER_FLAGS=-static \
+                  -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF
+                cmake --build "$llama_build" --target aiah-metal-tokenizer --parallel "$(nproc)"
+                cp "$llama_build/bin/aiah-metal-tokenizer" "$tok_dir/aiah-metal-tokenizer"
+                cp "$llama_src/LICENSE" "$tok_dir/LICENSE-llama"
+                cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
+                # Stage reusable static libraries, headers, and exact compile/link commands.
+                mkdir -p "$llama_libs_dir/src" "$llama_libs_dir/build"
+                (cd "$llama_src" && find . \( -name '*.h' -o -name '*.hpp' -o -name '*.hh' -o -name '*.inc' \) -print0 | tar --null -T - -cf - | tar -xf - -C "$llama_libs_dir/src")
+                (cd "$llama_build" && find . \( -name '*.a' -o -name '*.h' -o -name '*.hpp' \) -print0 | tar --null -T - -cf - | tar -xf - -C "$llama_libs_dir/build")
+                cp "$llama_src/LICENSE" "$llama_libs_dir/LICENSE-llama"
+                LLAMA_SRC_REAL="$llama_src" LLAMA_BUILD_REAL="$(realpath "$llama_build")" MAIN_CPP_REAL="$PWD/scripts/boot/metal/tokenizer/main.cpp" OUT_SCRIPT="$llama_libs_dir/build-main.sh" node -e '
+                  const { execFileSync } = require("node:child_process");
+                  const { writeFileSync } = require("node:fs");
+                  const src = process.env.LLAMA_SRC_REAL;
+                  const bld = process.env.LLAMA_BUILD_REAL;
+                  const mainCpp = process.env.MAIN_CPP_REAL;
+                  const cmds = execFileSync("ninja", ["-C", bld, "-t", "commands", "aiah-metal-tokenizer"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
+                  const compileCmd = cmds.find(c => c.includes(mainCpp) && c.includes(" -c "));
+                  const linkCmd = [...cmds].reverse().find(c => c.includes("bin/aiah-metal-tokenizer") && c.includes(" -o "));
+                  if (!compileCmd || !linkCmd) process.exit(1);
+                  const rewrite = s => s.replaceAll(src, "$LLAMA_SRC").replaceAll(bld, "$LLAMA_BUILD").replaceAll(mainCpp, "$MAIN_CPP").replaceAll("bin/aiah-metal-tokenizer", "$OUT_BIN");
+                  writeFileSync(process.env.OUT_SCRIPT, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$LLAMA_BUILD\"\nmkdir -p CMakeFiles/aiah-metal-tokenizer.dir \"$(dirname \"$OUT_BIN\")\"\n" + rewrite(compileCmd) + "\n" + rewrite(linkCmd) + "\n", { mode: 0o755 });
+                ' || rm -f -- "$llama_libs_dir/build-main.sh"
+                if [[ -f "$llama_libs_dir/build-main.sh" ]]; then
+                  (node .vowen/scripts/cache/save.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true) &
+                  libs_save_pid=$!
+                else
+                  libs_save_pid=''
+                fi
+                node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+                if [[ -n "$libs_save_pid" ]]; then wait "$libs_save_pid" || true; fi
+                rm -rf -- "$llama_src" "$llama_build"
+              else
+                node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+              fi
+              rm -rf -- "$llama_libs_dir"
             fi
           ) &
           tok_pid=$!
@@ -434,7 +538,7 @@ jobs:
           #    mtp.pin, and mtp-pack.c (via kvm_hit) are all unchanged; otherwise repack.
           prepacked_mtp_dir="$weights/prepacked-mtp"
           prepacked_mtp_ready="$RUNNER_TEMP/prepacked-mtp.ready"
-          rm -f "$prepacked_mtp_ready"
+          rm -f "$prepacked_mtp_ready" "$RUNNER_TEMP/mtp-layer2.json"
           can_reuse_mtp=false
           if [[ -f scripts/smolmaxxing/mtp.pin && -f scripts/boot/metal/guest.pin && ${AIAH_METAL_FORCE_REPACK_MTP:-false} != true ]]; then
             read -ra guest_pin_cols < scripts/boot/metal/guest.pin || true
@@ -451,7 +555,55 @@ jobs:
               done
               kvm_hit=$(cat "$kvm_restore_hit_file" 2>/dev/null || echo false)
               if [[ "${kvm_hit:-false}" == "true" ]]; then
-                AIAH_GHCR_TOKEN="${TOKEN:-}" node scripts/boot/metal/guest.mts fetch-mtp "$prepacked_mtp_dir" || rm -rf -- "$prepacked_mtp_dir"
+                if AIAH_GHCR_TOKEN="${TOKEN:-}" node scripts/boot/metal/guest.mts fetch-mtp "$prepacked_mtp_dir"; then
+                  pin_ref="${guest_pin_cols[0]}"
+                  pin_repo="${pin_ref#ghcr.io/}"
+                  pin_repo="${pin_repo%@*}"
+                  target_repo="$(printf '%s' "${GITHUB_REPOSITORY_OWNER:-aiahpkg}" | tr '[:upper:]' '[:lower:]')/aiah-llama"
+                  if [[ "$pin_repo" == "$target_repo" ]]; then
+                    AIAH_GHCR_TOKEN="${TOKEN:-}" PIN_REF="$pin_ref" MTP_SHA="${guest_pin_cols[4]}" MTP_PIN_SHA="${guest_pin_cols[5]}" OUT_JSON="$RUNNER_TEMP/mtp-layer2.json" node -e '
+                      (async () => {
+                        const { writeFileSync } = require("node:fs");
+                        const ref = process.env.PIN_REF;
+                        const at = ref.indexOf("@");
+                        const repo = ref.slice("ghcr.io/".length, at);
+                        const digest = ref.slice(at + 1);
+                        const tokUrl = `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${repo}:pull`)}`;
+                        const ghcrToken = process.env.AIAH_GHCR_TOKEN;
+                        const actor = process.env.GITHUB_ACTOR || "token";
+                        let bearer = "";
+                        if (ghcrToken) {
+                          const r = await fetch(tokUrl, { headers: { Authorization: "Basic " + Buffer.from(`${actor}:${ghcrToken}`).toString("base64") } });
+                          if (r.ok) { const b = await r.json(); bearer = b.token || b.access_token || ""; }
+                        }
+                        if (!bearer) {
+                          const r = await fetch(tokUrl);
+                          if (!r.ok) process.exit(1);
+                          const b = await r.json();
+                          bearer = b.token || b.access_token || "";
+                        }
+                        const accept = "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json";
+                        const fetchManifest = async d => {
+                          const r = await fetch(`https://ghcr.io/v2/${repo}/manifests/${d}`, { headers: { Authorization: `Bearer ${bearer}`, Accept: accept } });
+                          if (!r.ok) process.exit(1);
+                          const m = await r.json();
+                          if (Array.isArray(m.manifests) && !Array.isArray(m.layers)) {
+                            const match = m.manifests.find(x => x.platform?.os === "linux" && x.platform?.architecture === "amd64");
+                            if (!match?.digest) process.exit(1);
+                            return fetchManifest(match.digest);
+                          }
+                          return m;
+                        };
+                        const m = await fetchManifest(digest);
+                        const l2 = m.layers?.[2];
+                        if (!l2 || l2.mediaType !== "application/vnd.oci.image.layer.v1.tar" || !/^sha256:[0-9a-f]{64}$/.test(l2.digest) || !(l2.size > 0)) process.exit(1);
+                        writeFileSync(process.env.OUT_JSON, JSON.stringify({ digest: l2.digest, size: l2.size, mtpSha256: process.env.MTP_SHA, mtpPinSha256: process.env.MTP_PIN_SHA }) + "\n");
+                      })().catch(() => process.exit(1));
+                    ' || rm -f -- "$RUNNER_TEMP/mtp-layer2.json"
+                  fi
+                else
+                  rm -rf -- "$prepacked_mtp_dir"
+                fi
               fi
               : > "$prepacked_mtp_ready"
             ) &
@@ -506,7 +658,13 @@ jobs:
           wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
           rm -rf -- "$prepacked_mtp_dir"
           echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
+          if [[ "$can_reuse_mtp" == "true" && -s "$RUNNER_TEMP/mtp-layer2.json" ]]; then
+            echo "CAN_REUSE_MTP=true" >> "$GITHUB_ENV"
+          else
+            echo "CAN_REUSE_MTP=false" >> "$GITHUB_ENV"
+          fi
 
+          rm -f -- "$RUNNER_TEMP/direct.pid"
           if [[ "$oracle_hit" != "true" || ! -f "$oracle_dir/oracle.json" ]]; then
             (
               cd "$RUNNER_TEMP/runtime"
@@ -515,6 +673,7 @@ jobs:
                 -m "$model" --host 127.0.0.1 --port 8402 -c 4096 --ubatch-size 128 -t "$(nproc)" -np 1 --jinja \
                 --reasoning-budget 256 --no-warmup \
                 >"$RUNNER_TEMP/direct.log" 2>&1 &
+              echo "$!" > "$RUNNER_TEMP/direct.pid"
             )
           fi
       - name: Compare bare-metal tokens with the pinned server
@@ -522,12 +681,31 @@ jobs:
         env:
           AIAH_REQUIRE_KVM: 'true'
         run: |
-          # Hoist persistent prefix cache restore (parallel Range) and ELF loader fuzzing
-          # off Prepare virtualization's critical path while token verification runs.
+          stop_direct_oracle() {
+            if [[ -f "$RUNNER_TEMP/direct.pid" ]]; then
+              local llama_pid=''
+              read -r llama_pid < "$RUNNER_TEMP/direct.pid" 2>/dev/null || true
+              if [[ -n "$llama_pid" ]] && kill -0 "$llama_pid" 2>/dev/null; then
+                kill "$llama_pid" 2>/dev/null || true
+                for ((w=0; w<60; w++)); do
+                  if ! kill -0 "$llama_pid" 2>/dev/null; then break; fi
+                  sleep 0.05
+                done
+                if kill -0 "$llama_pid" 2>/dev/null; then
+                  kill -9 "$llama_pid" 2>/dev/null || true
+                fi
+              fi
+              rm -f -- "$RUNNER_TEMP/direct.pid"
+            fi
+          }
+          trap stop_direct_oracle EXIT
+          # Hoist persistent prefix cache restores (Slot 0 + RAM slots, parallel Range) and ELF loader
+          # fuzzing off Prepare virtualization's critical path while token verification runs.
           (
             if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
             RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node scripts/boot/metal/restore-caches.mts \
-              --job --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" --parallel-download || true
+              --job --key "$PREFIX_KEY" --restore-key "$PREFIX_RESTORE_KEY" --path "$PREFIX_CACHE_DIR" --parallel-download \
+              --job --key "$PREFIX_SLOTS_KEY" --restore-key "$PREFIX_SLOTS_RESTORE_KEY" --path "$PREFIX_SLOTS_CACHE_DIR" --parallel-download || true
             if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then rm -rf -- "$PREFIX_RUNNER_TEMP"; fi
           ) &
           prefix_restore_pid=$!
@@ -538,7 +716,7 @@ jobs:
           fuzz_pid=$!
           check_rc=0
           if [[ "${ORACLE_HIT:-false}" == "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
-            sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
+            sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
           else
             ready=false
             for ((i=0; i<400; i++)); do
@@ -551,9 +729,10 @@ jobs:
             if [[ "$ready" != "true" ]]; then
               check_rc=1
             else
-              sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
+              sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
             fi
           fi
+          stop_direct_oracle
           wait "$prefix_restore_pid" || true
           fuzz_rc=0
           wait "$fuzz_pid" || fuzz_rc=$?
@@ -570,6 +749,10 @@ jobs:
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then
             pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
           fi
+          pre_slots_sig=''
+          if [[ -d "$PREFIX_SLOTS_CACHE_DIR" ]]; then
+            pre_slots_sig=$(find "$PREFIX_SLOTS_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+          fi
           serve_pidfile="$RUNNER_TEMP/metal-serve.pid"
           rm -f "$serve_pidfile"
           # Overlap tokenizer integration tests with serve.mts startup.
@@ -581,7 +764,7 @@ jobs:
           tok_test_pid=$!
           # The runner owns the log. Only the child needs the KVM group.
           # shellcheck disable=SC2024
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" \
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$PREFIX_SLOTS_CACHE_DIR" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" \
             node scripts/boot/metal/serve.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
             --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
@@ -626,16 +809,29 @@ jobs:
           stop_serve
           grep -E '^metal-generation ' "$RUNNER_TEMP/metal-serve.log" | tail -20 || true
           save_pids=()
+          if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
           if [[ -d "$PREFIX_CACHE_DIR" ]]; then
             post_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
             if [[ -n "$post_sig" && "$post_sig" != "$pre_sig" ]]; then
-              (
-                if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_TEMP"; fi
-                RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true
-                if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then rm -rf -- "$PREFIX_RUNNER_TEMP"; fi
-              ) &
+              (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true) &
               save_pids+=($!)
             fi
+          fi
+          if [[ -f "$PREFIX_SLOTS_CACHE_DIR/prefix-cache-slots.json" ]]; then
+            post_slots_sig=$(find "$PREFIX_SLOTS_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
+            if [[ -n "$post_slots_sig" && "$post_slots_sig" != "$pre_slots_sig" ]]; then
+              (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_SLOTS_KEY" --path "$PREFIX_SLOTS_CACHE_DIR" || true) &
+              save_pids+=($!)
+            fi
+          fi
+          # Pre-seed aiah-metal-tok-v1-<sha256> using prepare.sh's exact path so post-publish review runs hit immediately.
+          tok_stage_dir="$RUNNER_TEMP/aiah-metal-bin"
+          if [[ -x "$TOK_DIR/aiah-metal-tokenizer" ]]; then
+            tok_bin_sha=$(sha256sum "$TOK_DIR/aiah-metal-tokenizer" | awk '{print $1}')
+            mkdir -p "$tok_stage_dir"
+            cp -f "$TOK_DIR/aiah-metal-tokenizer" "$tok_stage_dir/aiah-metal-tokenizer"
+            (node .vowen/scripts/cache/save.mts --key "aiah-metal-tok-v1-${tok_bin_sha}" --path "$tok_stage_dir" || true) &
+            save_pids+=($!)
           fi
           if [[ "${ORACLE_HIT:-false}" != "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
             (node .vowen/scripts/cache/save.mts --key "$ORACLE_KEY" --path "$ORACLE_DIR" || true) &
@@ -648,16 +844,23 @@ jobs:
           for spid in "${save_pids[@]+"${save_pids[@]}"}"; do
             wait "$spid" || true
           done
+          if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then rm -rf -- "$PREFIX_RUNNER_TEMP"; fi
+          rm -rf -- "$tok_stage_dir"
       - if: failure() && inputs.sweep == 'publish-metal'
         run: tail -30 "$RUNNER_TEMP/metal-serve.log" 2>/dev/null || true
       - name: Stage the tested guest
         if: inputs.sweep == 'publish-metal'
         run: |
           mkdir "$RUNNER_TEMP/guest-release"
-          cp "$GEMMA_GUEST/aiah-metal.elf" "$GEMMA_GUEST/mtp.bin" LICENSE patches/smolmaxxing/LICENSE-qwen "$RUNNER_TEMP/guest-release/"
+          cp "$GEMMA_GUEST/aiah-metal.elf" LICENSE patches/smolmaxxing/LICENSE-qwen "$RUNNER_TEMP/guest-release/"
           cp "$TOK_DIR/aiah-metal-tokenizer" "$TOK_DIR/LICENSE-llama" "$TOK_DIR/LICENSE-smolmaxxing" "$RUNNER_TEMP/guest-release/"
           sed -n '4p' scripts/smolmaxxing/model.pin > "$RUNNER_TEMP/guest-release/model.sha256"
           sha256sum scripts/smolmaxxing/mtp.pin | awk '{print $1}' > "$RUNNER_TEMP/guest-release/mtp.pin.sha256"
+          if [[ "${CAN_REUSE_MTP:-false}" == "true" && -s "$RUNNER_TEMP/mtp-layer2.json" ]]; then
+            cp "$RUNNER_TEMP/mtp-layer2.json" "$RUNNER_TEMP/guest-release/mtp-layer2.json"
+          else
+            cp "$GEMMA_GUEST/mtp.bin" "$RUNNER_TEMP/guest-release/"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.sweep == 'publish-metal'
         with:
@@ -670,28 +873,47 @@ jobs:
         if: always() && env.WEIGHTS_DIR != ''
         run: |
           if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR"; fi
-          rm -rf -- /dev/shm/aiah-metal-prefix-cache /dev/shm/aiah-prefix-tmp
+          rm -rf -- /dev/shm/aiah-metal-prefix-cache /dev/shm/aiah-metal-prefix-slots-cache /dev/shm/aiah-prefix-tmp /dev/shm/aiah-prefix-slots-tmp
 
   publish:
     needs: metal
     if: inputs.sweep == 'publish-metal'
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       packages: write
     concurrency: gemma-metal-publication
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: tested-guest
-          path: guest
       - name: Publish the verified guest and emit its pin
         env:
           TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL -H "Authorization: Bearer $TOKEN" \
-            -H "Accept: application/vnd.github.raw+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/scripts/boot/metal/publish-oci.mts?ref=$GITHUB_SHA" \
-            -o "$RUNNER_TEMP/publish-oci.mts"
+          (
+            curl -fsSL -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github.raw+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/contents/scripts/boot/metal/publish-oci.mts?ref=$GITHUB_SHA" \
+              -o "$RUNNER_TEMP/publish-oci.mts"
+          ) &
+          script_pid=$!
+          artifact_url=''
+          for _ in 1 2 3; do
+            artifact_url=$(curl -fsSL \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=tested-guest" \
+              | jq -er '[.artifacts[] | select(.name == "tested-guest" and .expired == false)] | sort_by(.created_at) | last | .archive_download_url' 2>/dev/null) && break || true
+            sleep 1
+          done
+          [[ -n "$artifact_url" ]]
+          curl -fsSL \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$artifact_url" -o "$RUNNER_TEMP/tested-guest.zip"
+          mkdir -p guest
+          unzip -q "$RUNNER_TEMP/tested-guest.zip" -d guest
+          rm -f -- "$RUNNER_TEMP/tested-guest.zip"
+          wait "$script_pid"
           node "$RUNNER_TEMP/publish-oci.mts" guest

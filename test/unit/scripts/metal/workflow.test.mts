@@ -50,8 +50,34 @@ describe('metal review runtime wiring', () => {
       'nice -n 19 bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --compile-only "$metal_kvm"',
     )
     expect(script).toContain('--parallel-download')
-    expect(script).toContain('if sudo -n true 2>/dev/null; then')
+    expect(script).not.toContain('if sudo -n true 2>/dev/null; then')
+    expect(script).toContain('RUNNER_ENVIRONMENT:-} == github-hosted')
     expect(script).toContain('draft_reserve_mib=128')
+    expect(script).toContain('metal-prefix-slot0-v6-')
+    expect(script).toContain('metal-prefix-slots-v6-')
+    expect(script).toContain('AIAH_METAL_PREFIX_SLOTS_CACHE_DIR=')
+    expect(script).toContain('AIAH_METAL_PREFIX_SLOTS_READY_FILE=')
+    expect(script).toContain('prefix-cache-slots.json')
+    expect(script).toContain('AIAH_METAL_TOK_READY_FILE="$tok_ready_file"')
+    expect(script).toContain('scripts/boot/metal/serve/model-profile.mts')
+    expect(script).toContain('mem_avail_kb * 1024 >= model_size + 3221225472')
+    // Every sudo runuser invocation in prepare.sh must forward AIAH_METAL_MODEL_FAMILY.
+    const prepareRunuserLines = script
+      .split('\n')
+      .filter(line => line.includes('sudo runuser'))
+    expect(prepareRunuserLines.length).toBeGreaterThanOrEqual(2)
+    for (const line of prepareRunuserLines) {
+      expect(line).toContain(
+        'AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}"',
+      )
+    }
+    // RAM-slots prefix restore must launch AFTER fetch_pid completes (right before exit 0).
+    const waitFetchIdx = script.indexOf('wait "$fetch_pid"')
+    const slotsRestoreIdx = script.indexOf(
+      '--key "$prefix_slots_key" --restore-key "$prefix_slots_restore_key"',
+    )
+    expect(waitFetchIdx).toBeGreaterThan(-1)
+    expect(slotsRestoreIdx).toBeGreaterThan(waitFetchIdx)
   })
 
   it('gates private tmpfs on MemAvailable in weights-dir.sh and wires publish-metal speedups in gemma-boot.yml', async () => {
@@ -73,16 +99,57 @@ describe('metal review runtime wiring', () => {
       'if [[ $mode == metal ]] && sudo -n true 2>/dev/null; then',
     )
     expect(weightsDir).toContain('has_private_tmpfs=true')
+    expect(weightsDir).toContain(
+      'if [[ $mode == metal && $dir == /dev/shm/* ]]; then',
+    )
+    expect(weightsDir).toContain('ln -s "$disk_dir" "$dir"')
 
     expect(gemmaBoot).toContain('prefix_dir="/dev/shm/aiah-metal-prefix-cache"')
+    expect(gemmaBoot).toContain(
+      'prefix_slots_dir="/dev/shm/aiah-metal-prefix-slots-cache"',
+    )
+    expect(gemmaBoot).toContain('metal-prefix-slot0-v6-')
+    expect(gemmaBoot).toContain('metal-prefix-slots-v6-')
+    expect(gemmaBoot).toContain('PREFIX_SLOTS_CACHE_DIR=$prefix_slots_dir')
     expect(gemmaBoot).toContain('PREFIX_RUNNER_TEMP=$prefix_runner_temp')
     expect(gemmaBoot).toContain(
       '--path "$PREFIX_CACHE_DIR" --parallel-download',
+    )
+    expect(gemmaBoot).toContain(
+      '--path "$PREFIX_SLOTS_CACHE_DIR" --parallel-download',
+    )
+    expect(gemmaBoot).toContain('prefix-cache-slots.json')
+    expect(gemmaBoot).toContain('aiah-metal-tok-v1-${tok_bin_sha}')
+    expect(gemmaBoot).toContain('aiah-llama-libs-v1-${llama_libs_sha}')
+    expect(gemmaBoot).toContain('scripts/boot/metal/serve/model-profile.mts')
+    expect(gemmaBoot).toContain(
+      'mem_avail_kb * 1024 >= model_size + 3221225472',
     )
     expect(gemmaBoot).toContain('guest.mts fetch-mtp "$prepacked_mtp_dir"')
     expect(gemmaBoot).toContain(
       'AIAH_METAL_PREPACKED_MTP_BIN=$prepacked_mtp_dir/mtp.bin',
     )
+    expect(gemmaBoot).toContain('mtp-layer2.json')
+    expect(gemmaBoot).toContain('stop_direct_oracle')
+    expect(gemmaBoot).toContain('direct.pid')
+    expect(gemmaBoot).not.toContain('actions/download-artifact')
+    expect(gemmaBoot).toContain('/actions/runs/$GITHUB_RUN_ID/artifacts')
+    // Every sudo runuser invocation in gemma-boot.yml must forward AIAH_METAL_MODEL_FAMILY.
+    const workflowRunuserLines = gemmaBoot
+      .split('\n')
+      .filter(line => line.includes('sudo runuser'))
+    expect(workflowRunuserLines.length).toBeGreaterThanOrEqual(4)
+    for (const line of workflowRunuserLines) {
+      expect(line).toContain(
+        'AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}"',
+      )
+    }
+    // llama_libs_sha key must exclude tokenizer/main.cpp so main.cpp edits reuse cached llama.cpp libs.
+    const llamaLibsLine = gemmaBoot
+      .split('\n')
+      .find(line => line.includes('llama_libs_sha='))
+    expect(llamaLibsLine).toBeDefined()
+    expect(llamaLibsLine).not.toContain('main.cpp')
     // fuzz-kvm-elf runs in Compare bare-metal tokens, off Prepare virtualization's critical path.
     const prepareIdx = gemmaBoot.indexOf(
       'Prepare virtualization, caches, release guest, and optional reference server',

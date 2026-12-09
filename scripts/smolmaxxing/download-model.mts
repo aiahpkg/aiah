@@ -1404,6 +1404,7 @@ export interface DownloadOptions {
   timeoutMs?: number
   maxAttempts?: number
   hedgeDelayMs?: number
+  beforeAllocate?: () => Promise<void>
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
 }
 
@@ -1474,6 +1475,7 @@ type MainToWorkerMessage =
 type WorkerToMainMessage =
   | { type: 'error'; error: SerializedWorkerError }
   | { type: 'job-done'; jobIdx: number }
+  | { type: 'worker-done' }
 
 function isDownloadWorkerData(value: unknown): value is DownloadWorkerData {
   return (
@@ -1503,6 +1505,14 @@ function isJobDoneMessage(
     value !== null &&
     (value as { type?: unknown }).type === 'job-done' &&
     typeof (value as { jobIdx?: unknown }).jobIdx === 'number'
+  )
+}
+
+function isWorkerDoneMessage(value: unknown): value is { type: 'worker-done' } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'worker-done'
   )
 }
 
@@ -2044,6 +2054,30 @@ async function executeHedgedAttempt(
   }
 }
 
+function evaluateStragglerJob(
+  elapsed: number,
+  done: number,
+  jobSize: number,
+  hedgeDelayMs: number,
+): { eligible: boolean; waitMs: number } {
+  if (done * 5 >= jobSize * 4) {
+    return { eligible: false, waitMs: hedgeDelayMs }
+  }
+  if (elapsed < hedgeDelayMs) {
+    return { eligible: false, waitMs: hedgeDelayMs - elapsed }
+  }
+  const projectedRemainingMs =
+    done <= 0 ? Number.POSITIVE_INFINITY : ((jobSize - done) / done) * elapsed
+  if (projectedRemainingMs > hedgeDelayMs) {
+    return { eligible: true, waitMs: 0 }
+  }
+  const remainingBytes = jobSize - done
+  const stallCrossMs = Math.ceil(
+    (hedgeDelayMs * done) / remainingBytes - elapsed,
+  )
+  return { eligible: false, waitMs: Math.max(5, stallCrossMs) }
+}
+
 function findStragglerCandidate(
   shared: Int32Array,
   jobSizes: readonly number[],
@@ -2062,19 +2096,19 @@ function findStragglerCandidate(
     hasInFlight = true
     const elapsed = nowMs - Atomics.load(shared, base + JOB_START_MS)
     const done = Atomics.load(shared, base + JOB_BYTES_DONE)
-    if (done * 2 >= jobSizes[j]!) {
-      continue
-    }
-    if (elapsed >= hedgeDelayMs) {
+    const verdict = evaluateStragglerJob(
+      elapsed,
+      done,
+      jobSizes[j]!,
+      hedgeDelayMs,
+    )
+    if (verdict.eligible) {
       if (elapsed > oldestElapsed) {
         oldestElapsed = elapsed
         candidateIdx = j
       }
-    } else {
-      const remain = hedgeDelayMs - elapsed
-      if (remain < earliestWaitMs) {
-        earliestWaitMs = remain
-      }
+    } else if (verdict.waitMs < earliestWaitMs) {
+      earliestWaitMs = verdict.waitMs
     }
   }
   return { candidateIdx, earliestWaitMs, hasInFlight }
@@ -2254,6 +2288,13 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
     for (const fd of fds) {
       closeSync(fd)
     }
+    try {
+      const doneMsg: WorkerToMainMessage = { type: 'worker-done' }
+      // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads parentPort has no targetOrigin
+      parentPort?.postMessage(doneMsg)
+    } catch {
+      // Parent port may already be closed.
+    }
     parentPort?.off('message', onMessage)
     parentPort?.unref()
   }
@@ -2262,12 +2303,27 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
 async function allocateSpecs(
   specs: ReadonlyArray<readonly [string, Pin]>,
   allocOptions: AllocateOptions,
+  beforeAllocate?: () => Promise<void>,
 ): Promise<void> {
+  if (beforeAllocate !== undefined) {
+    await beforeAllocate()
+  }
   await Promise.all(
     specs.map(([outPath, specPin]) =>
       allocate(outPath, specPin.model.size, allocOptions),
     ),
   )
+}
+
+function detachAndTerminateWorkers(workers: readonly Worker[]): void {
+  for (const worker of workers) {
+    worker.removeAllListeners('message')
+    worker.removeAllListeners('error')
+    worker.removeAllListeners('exit')
+    worker.on('error', () => undefined)
+    worker.unref()
+    void worker.terminate().catch(() => undefined)
+  }
 }
 
 async function runSingleThreadDownload(
@@ -2287,7 +2343,7 @@ async function runSingleThreadDownload(
   const connPool = new KeepAlivePool(poolOptions)
   try {
     const [, directUrls] = await Promise.all([
-      allocateSpecs(specs, allocOptions),
+      allocateSpecs(specs, allocOptions, options.beforeAllocate),
       Promise.all(
         specs.map(([, specPin]) =>
           resolveDownloadUrl(specPin.model.url, connPool),
@@ -2373,13 +2429,14 @@ async function runThreadedDownload(
   // Overlap target allocation, HEAD redirect resolution (on the main thread's
   // reusable pool), and V8 isolate boot for the remaining (numThreads - 1) workers.
   const prepPromise = Promise.all([
-    allocateSpecs(specs, allocOptions),
+    allocateSpecs(specs, allocOptions, options.beforeAllocate),
     Promise.all(
       specs.map(([, specPin]) =>
         resolveDownloadUrl(specPin.model.url, mainConnPool),
       ),
     ),
   ])
+  prepPromise.catch(() => undefined)
   const sharedBuffer = createSharedStateBuffer(jobs.length)
   const shared = new Int32Array(sharedBuffer)
   const epochMs = Date.now()
@@ -2421,7 +2478,7 @@ async function runThreadedDownload(
     broadcastToWorkers({ type: 'abort' })
   }
 
-  const exitPromises: Array<Promise<void>> = []
+  const donePromises: Array<Promise<void>> = []
   try {
     for (let i = 1; i < numThreads; i++) {
       const workerConcurrency = Math.max(
@@ -2444,8 +2501,15 @@ async function runThreadedDownload(
       }
       const worker = new Worker(workerUrl, { workerData: workerDataPayload })
       spawned.push(worker)
-      exitPromises.push(
-        new Promise<void>(resolveExit => {
+      donePromises.push(
+        new Promise<void>(resolveDone => {
+          let settled = false
+          const settle = () => {
+            if (!settled) {
+              settled = true
+              resolveDone()
+            }
+          }
           worker.on('message', (msg: unknown) => {
             if (isWorkerErrorMessage(msg)) {
               triggerAbort(deserializeWorkerError(msg.error))
@@ -2455,20 +2519,23 @@ async function runThreadedDownload(
                 { type: 'job-done', jobIdx: msg.jobIdx },
                 worker,
               )
+            } else if (isWorkerDoneMessage(msg)) {
+              settle()
             }
           })
           worker.once('error', error => {
             triggerAbort(
               error instanceof Error ? error : new Error(String(error)),
             )
+            settle()
           })
           worker.once('exit', code => {
-            if (code !== 0) {
+            if (!settled && code !== 0) {
               triggerAbort(
                 new Error(`download worker exited with code ${code}`),
               )
             }
-            resolveExit()
+            settle()
           })
         }),
       )
@@ -2518,7 +2585,8 @@ async function runThreadedDownload(
     }
   }
 
-  await Promise.all(exitPromises)
+  await Promise.all(donePromises)
+  detachAndTerminateWorkers(spawned)
   if (firstError) {
     throw firstError
   }

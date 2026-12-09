@@ -466,11 +466,9 @@ async function resolveMtpPackBin(): Promise<{
 export async function stageMtp(
   dir: string,
   spec: MtpPinSpec = mtpPin!,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
   const mtpPath = join(dir, 'mtp.bin')
-  if (await hasValidMtpBin(mtpPath)) {
-    return
-  }
   const startedMs = Date.now()
   const shardPaths = [
     join(dir, '.mtp-shard-1.bin'),
@@ -481,7 +479,13 @@ export async function stageMtp(
     s =>
       `https://huggingface.co/${spec.repo}/resolve/${spec.commit}/${s.filename}`,
   )
-  const directUrls = await Promise.all(originUrls.map(resolveShardUrl))
+  const [directUrls] = await Promise.all([
+    Promise.all(originUrls.map(resolveShardUrl)),
+    beforeWrite?.() ?? Promise.resolve(),
+  ])
+  if (await hasValidMtpBin(mtpPath)) {
+    return
+  }
 
   interface ChunkJob {
     shardIdx: 0 | 1
@@ -586,19 +590,14 @@ export async function stageMtp(
 
 export interface StageGuestOptions {
   skipMtpDownload?: boolean
+  overlapProvisionWithMount?: boolean
 }
 
-async function shouldStageMtp(
-  dir: string,
-  options?: StageGuestOptions,
-): Promise<boolean> {
+function isMtpEnabled(options?: StageGuestOptions): boolean {
   if (options?.skipMtpDownload || activeProfile.mtp === null || !mtpPin) {
     return false
   }
-  if (process.env.AIAH_METAL_DISABLE_DRAFT === 'true') {
-    return false
-  }
-  return !(await hasValidMtpBin(join(dir, 'mtp.bin')))
+  return process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
 }
 
 async function waitForWeightsMount(): Promise<void> {
@@ -620,7 +619,10 @@ export function assertModelSizeWithinWindow(
   }
 }
 
-async function tryUsePrepackedMtp(dir: string): Promise<boolean> {
+async function tryUsePrepackedMtp(
+  dir: string,
+  beforeWrite?: () => Promise<void>,
+): Promise<boolean> {
   const prepackedPath = process.env['AIAH_METAL_PREPACKED_MTP_BIN']
   if (!prepackedPath) {
     return false
@@ -642,6 +644,7 @@ async function tryUsePrepackedMtp(dir: string): Promise<boolean> {
     if ((await sha256File(prepackedPath)) !== parsedPin.mtpSha256) {
       return false
     }
+    await beforeWrite?.()
     const targetPath = join(dir, 'mtp.bin')
     try {
       await rename(prepackedPath, targetPath)
@@ -658,10 +661,18 @@ async function tryUsePrepackedMtp(dir: string): Promise<boolean> {
   }
 }
 
+function resolveStageDownloadWorkers(): number | undefined {
+  const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
+  if (rawWorkers === undefined || rawWorkers === '') {
+    return 16
+  }
+  return rawWorkers === 'pin' ? undefined : Number(rawWorkers)
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
-  provision: (dir: string) => Promise<void>,
+  provision: (dir: string, waitForDir?: () => Promise<void>) => Promise<void>,
   options?: StageGuestOptions,
 ) {
   // The guest graph specializes pinned model shapes and quantizations when a digest is pinned.
@@ -674,35 +685,43 @@ export async function stageGuest(
     )
   }
   assertModelSizeWithinWindow()
-  await waitForWeightsMount()
-  await mkdir(dir, { mode: 0o700 })
+  let dirCreated = false
+  const dirReadyPromise = waitForWeightsMount().then(async () => {
+    await mkdir(dir, { mode: 0o700 })
+    dirCreated = true
+  })
+  dirReadyPromise.catch(() => undefined)
+  const waitForDir = () => dirReadyPromise
+
   try {
-    const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')
+    const modelPathPromise = input
+      ? realpath(input)
+      : Promise.resolve(join(dir, 'model.gguf'))
     const readyFile = process.env.AIAH_METAL_PROVISION_READY_FILE
     const runProvision = async () => {
       if (readyFile) {
         await waitForReadyFile(readyFile)
       }
-      await provision(dir)
+      if (options?.overlapProvisionWithMount) {
+        await provision(dir, waitForDir)
+      } else {
+        await waitForDir()
+        await provision(dir)
+      }
     }
     const pinPath = fileURLToPath(
       new URL('../../smolmaxxing/model.pin', import.meta.url),
     )
-    const tasks: Array<Promise<unknown>> = [runProvision()]
+    const tasks: Array<Promise<unknown>> = [dirReadyPromise, runProvision()]
     const needPrimary = !input
-    const needMtp = await shouldStageMtp(dir, options)
-    const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
-    const workers =
-      rawWorkers === undefined || rawWorkers === ''
-        ? 16
-        : rawWorkers === 'pin'
-          ? undefined
-          : Number(rawWorkers)
+    const needMtp = isMtpEnabled(options)
+    const workers = resolveStageDownloadWorkers()
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
     if (needPrimary) {
       tasks.push(
-        download(pinPath, modelPath, {
+        download(pinPath, join(dir, 'model.gguf'), {
           groupRanges: 2,
+          beforeAllocate: waitForDir,
           ...(workers !== undefined ? { workers } : {}),
           ...(range0Ready ? { range0Ready } : {}),
         }),
@@ -710,13 +729,14 @@ export async function stageGuest(
     }
     if (needMtp && mtpPin) {
       tasks.push(
-        tryUsePrepackedMtp(dir).then(reused => {
+        tryUsePrepackedMtp(dir, waitForDir).then(reused => {
           if (!reused) {
-            return stageMtp(dir, mtpPin)
+            return stageMtp(dir, mtpPin, waitForDir)
           }
         }),
       )
     }
+    const modelPath = await modelPathPromise
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {
         throw result.reason
@@ -724,7 +744,9 @@ export async function stageGuest(
     }
     await bindModel(dir, modelPath, Boolean(input))
   } catch (error) {
-    await rm(dir, { recursive: true, force: true })
+    if (dirCreated) {
+      await rm(dir, { recursive: true, force: true })
+    }
     throw error
   }
 }

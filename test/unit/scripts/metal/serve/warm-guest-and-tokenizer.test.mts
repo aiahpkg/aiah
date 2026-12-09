@@ -30,6 +30,7 @@ import type { SpawnLike } from '../../../../../scripts/boot/metal/serve/adapter.
 import {
   DEFAULT_CONTEXT,
   ENDOFTEXT_TOKEN_ID,
+  MAX_SPEC_DRAFT_LEAD,
   PERSISTENT_REQ_BYTES,
   preadExactSync,
   SAMPLER_HINT_CLEAR_SENTINEL,
@@ -853,7 +854,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     expect(adapter.warmGuestAlive).toBe(true)
   })
 
-  it('enforces the +15 early-stop sample-spec excess guard (K_MAX=15, batch=16)', async () => {
+  it('enforces the MAX_SPEC_DRAFT_LEAD (+63) early-stop sample-spec excess guard', async () => {
     const runEarlyStopWithSpecCount = async (specBatchLen: number) => {
       const fixture = createGuestFixture(`spec-guard-${specBatchLen}`)
       const specTokens = makeRange(specBatchLen, 20)
@@ -894,7 +895,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
           stdoutWrite: () => {},
         }),
       )
-      return adapter.generate([1, 2, 3], 32, {
+      return adapter.generate([1, 2, 3], 128, {
         sampler: {
           temperature: 0,
           top_p: 1,
@@ -906,13 +907,16 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       })
     }
 
-    // 16 accepted tokens in a single sample-spec batch, callback stops after 1 -> excess = 15 (allowed).
-    expect(await runEarlyStopWithSpecCount(16)).toEqual([20])
+    expect(MAX_SPEC_DRAFT_LEAD).toBe(63)
+    // 64 accepted tokens in a single sample-spec batch, callback stops after 1 -> excess = 63 (allowed).
+    expect(await runEarlyStopWithSpecCount(MAX_SPEC_DRAFT_LEAD + 1)).toEqual([
+      20,
+    ])
 
-    // 17 accepted tokens with 1 emitted -> excess = 16 > 15 (must reject).
-    await expect(runEarlyStopWithSpecCount(17)).rejects.toThrow(
-      'Guest and native sampler token counts differ',
-    )
+    // 65 accepted tokens with 1 emitted -> excess = 64 > 63 (must reject).
+    await expect(
+      runEarlyStopWithSpecCount(MAX_SPEC_DRAFT_LEAD + 2),
+    ).rejects.toThrow('Guest and native sampler token counts differ')
   })
 
   it('seeds warm guest SAMPLER_HINT_COUNT_BYTES and passes draft_hints to init-sampler on cold warm start', async () => {
@@ -2635,8 +2639,8 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       { onTool: () => {} },
     )
     expect(toolRes.text).toBe('hello world!')
-    // 1 partial batch parse-chat + 1 final parse-chat = 2 (would be 6+ without batch drain!), and 0 detokenize IPCs.
-    expect(parseChatCalls).toHaveLength(2)
+    // Single final batch parse-chat reused by _parseFinalChatResponse (1 IPC instead of 2!), and 0 detokenize IPCs.
+    expect(parseChatCalls).toHaveLength(1)
     expect(parseChatCalls[0]).toEqual([10, 11, 12, 13, 14])
     expect(decodeCalls).toEqual([])
   })
@@ -4079,5 +4083,707 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
         clearTimeout(readyTimer)
       }
     }
+  })
+
+  it('decouples Slot 0 ready from async RAM-slots ready across split cache directories', async () => {
+    const fixture = createGuestFixture('split-prefix-ready')
+    const slotsCacheDir = join(fixture.cacheDir, '..', 'slots-cache')
+    mkdirSync(slotsCacheDir, { recursive: true })
+    const prefixReadyFile = join(fixture.cacheDir, '.prefix-ready')
+    const slotsReadyFile = join(slotsCacheDir, '.slots-ready')
+
+    const slot0Toks = makeRange(560, 100)
+    const ramStatic = makeRange(240, 5000)
+    const ramToks = [...ramStatic, ...makeRange(16, 7000)]
+
+    // Seed split cacheDir (Slot 0) and slotsCacheDir (RAM slot).
+    const seedAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        prefixSlotsCacheDir: slotsCacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              initialStdout:
+                'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+              onWrite: (data, proc) => {
+                if (data.startsWith('sync-file-out ')) {
+                  const lines = data.trimEnd().split('\n')
+                  const outPath = lines[0]!.slice('sync-file-out '.length)
+                  let totalBytes = 0
+                  for (let i = 1; i < lines.length - 1; i++) {
+                    totalBytes += Number.parseInt(lines[i]!.split(' ')[1]!, 10)
+                  }
+                  writeFileSync(outPath, Buffer.alloc(totalBytes, 0x33))
+                  proc.pushStdout('synced\n')
+                } else if (data === 'quit\n') {
+                  proc.finish(0)
+                }
+              },
+            }),
+          ),
+        stdoutWrite: () => {},
+      }),
+    )
+    const seedBoot = seedAdapter.startWarmGuestBackground()
+    await seedBoot
+    seedAdapter.prefixCache.plan(slot0Toks, 496)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+
+    const ramPlan = seedAdapter.prefixCache.plan(ramToks, 240)
+    const ramSlotId = ramPlan.staticRamSlot
+    expect(ramSlotId).toBeGreaterThan(0)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    await seedAdapter.close()
+
+    // Slot 0 is ready immediately; RAM slots ready file does NOT exist yet during Call 1.
+    writeFileSync(prefixReadyFile, 'ok\n', 'utf8')
+    expect(existsSync(slotsReadyFile)).toBe(false)
+
+    const slot0Query = [...slot0Toks.slice(0, 544), 901, 902]
+    const ramQuery = [...ramStatic, 903, 904]
+    const promptQueue = [slot0Query, ramQuery]
+    let promptIdx = 0
+    let samplerPath = ''
+    const syncInFiles: string[] = []
+    let slotsTimer: ReturnType<typeof setTimeout> | null = null
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data.startsWith('sync-file-in ')) {
+              const firstLine = data.split('\n')[0]!
+              syncInFiles.push(firstLine.split(' ')[2]!)
+              proc.pushStdout('synced\n')
+            } else if (data === 'go\n') {
+              const req = readSamplerU32Array(
+                samplerPath,
+                PERSISTENT_REQ_BYTES,
+                14,
+              )
+              const reuse = req[3]!
+              const save = req[4]!
+              let out = ''
+              if (reuse > 0) {
+                out += `cache restored: ${reuse}\n`
+              }
+              if (save > 0) {
+                out += `cache saved: ${save}\n`
+              }
+              out += 'token 248046\nrequest-done\n'
+              proc.pushStdout(out)
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        if (op === 'apply-template') {
+          return { prompt: 'user', tokens: promptQueue[promptIdx++]! }
+        }
+        if (op === 'detokenize') {
+          return { content: 'ok' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    try {
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          prefixCacheDir: fixture.cacheDir,
+          prefixSlotsCacheDir: slotsCacheDir,
+          prefixReadyFile,
+          prefixSlotsReadyFile: slotsReadyFile,
+          stageWaitTimeoutMs: 5000,
+          tokenizer: fakeTok,
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: () => {},
+        }),
+      )
+
+      // Call 1 matches Slot 0 and completes immediately WITHOUT waiting on slotsReadyFile!
+      const res1 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 1' }],
+        max_tokens: 4,
+      })
+      expect(res1.cachedTokens).toBe(544)
+      expect(existsSync(slotsReadyFile)).toBe(false)
+      expect(syncInFiles).toEqual([join(fixture.cacheDir, 'prefix-cache.bin')])
+
+      // Now RAM slots arrive asynchronously right as Call 3 arrives.
+      slotsTimer = setTimeout(() => {
+        writeFileSync(slotsReadyFile, 'ok\n', 'utf8')
+      }, 30)
+
+      const res3 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 3' }],
+        max_tokens: 4,
+      })
+      expect(res3.cachedTokens).toBe(240)
+      expect(syncInFiles).toEqual([
+        join(fixture.cacheDir, 'prefix-cache.bin'),
+        join(slotsCacheDir, `prefix-slot-${ramSlotId}.bin`),
+      ])
+    } finally {
+      if (slotsTimer !== null) {
+        clearTimeout(slotsTimer)
+      }
+    }
+  })
+
+  it('hydrates deferred RAM slots in the background between idle calls and awaits in-flight hydration cleanly', async () => {
+    const fixture = createGuestFixture('bg-ram-hydrate')
+    const slot0Toks = makeRange(560, 100)
+    const ramStatic = makeRange(240, 5000)
+    const ramToks = [...ramStatic, ...makeRange(16, 7000)]
+
+    const seedAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        spawnImpl: () =>
+          asChildProcess(
+            new FakeChildProcess({
+              initialStdout:
+                'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+              onWrite: (data, proc) => {
+                if (data.startsWith('sync-file-out ')) {
+                  const lines = data.trimEnd().split('\n')
+                  const outPath = lines[0]!.slice('sync-file-out '.length)
+                  let totalBytes = 0
+                  for (let i = 1; i < lines.length - 1; i++) {
+                    totalBytes += Number.parseInt(lines[i]!.split(' ')[1]!, 10)
+                  }
+                  writeFileSync(outPath, Buffer.alloc(totalBytes, 0x44))
+                  proc.pushStdout('synced\n')
+                } else if (data === 'quit\n') {
+                  proc.finish(0)
+                }
+              },
+            }),
+          ),
+        stdoutWrite: () => {},
+      }),
+    )
+    await seedAdapter.startWarmGuestBackground()
+    seedAdapter.prefixCache.plan(slot0Toks, 496)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    const ramPlan = seedAdapter.prefixCache.plan(ramToks, 240)
+    const ramSlotId = ramPlan.staticRamSlot
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    await seedAdapter.close()
+
+    const runScenario = async (
+      ramSyncDelayMs: number,
+      gapBeforeCall2Ms: number,
+    ) => {
+      const slot0Query = [...slot0Toks.slice(0, 544), 901, 902]
+      const ramQuery = [...ramStatic, 903, 904]
+      const prompts = [slot0Query, ramQuery]
+      let promptIdx = 0
+      let samplerPath = ''
+      const commandLog: string[] = []
+      const stdoutChunks: string[] = []
+
+      const fakeSpawn: SpawnLike = (_cmd, args) => {
+        samplerPath = args[args.indexOf('--sampler-file') + 1]!
+        return asChildProcess(
+          new FakeChildProcess({
+            initialStdout:
+              'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+            onWrite: (data, proc) => {
+              if (data.startsWith('sync-file-in ')) {
+                const filePath = data.split('\n')[0]!.split(' ')[2]!
+                if (filePath.includes('prefix-slot-')) {
+                  commandLog.push('sync-ram-slot-start')
+                  setTimeout(() => {
+                    commandLog.push('sync-ram-slot-done')
+                    proc.pushStdout('synced\n')
+                  }, ramSyncDelayMs)
+                } else {
+                  commandLog.push('sync-slot0')
+                  proc.pushStdout('synced\n')
+                }
+              } else if (data === 'go\n') {
+                commandLog.push('go')
+                const req = readSamplerU32Array(
+                  samplerPath,
+                  PERSISTENT_REQ_BYTES,
+                  14,
+                )
+                const reuse = req[3]!
+                const save = req[4]!
+                let out = ''
+                if (reuse > 0) {
+                  out += `cache restored: ${reuse}\n`
+                }
+                if (save > 0) {
+                  out += `cache saved: ${save}\n`
+                }
+                out += 'token 248046\nrequest-done\n'
+                proc.pushStdout(out)
+              } else if (data === 'quit\n') {
+                proc.finish(0)
+              }
+            },
+          }),
+        )
+      }
+
+      const fakeTok: TokenizerClient = {
+        request: async payload => {
+          const op = String(payload['op'])
+          if (op === 'apply-template') {
+            return { prompt: 'user', tokens: prompts[promptIdx++]! }
+          }
+          if (op === 'detokenize') {
+            return { content: 'ok' }
+          }
+          throw new Error(`unexpected op ${op}`)
+        },
+        sampleFast: async () => 248_046,
+        sampleSpecFast: async () => [248_046],
+        close: async () => {},
+      }
+
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          prefixCacheDir: fixture.cacheDir,
+          tokenizer: fakeTok,
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: s => {
+            stdoutChunks.push(s)
+          },
+        }),
+      )
+
+      const res1 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 1' }],
+        max_tokens: 4,
+      })
+      expect(res1.cachedTokens).toBe(544)
+
+      await new Promise(resolveWait => {
+        setTimeout(resolveWait, gapBeforeCall2Ms)
+      })
+
+      const res2 = await adapter.completion({
+        messages: [{ role: 'user', content: 'call 2' }],
+        max_tokens: 4,
+      })
+      expect(res2.cachedTokens).toBe(240)
+      await adapter.close()
+
+      return { commandLog, telemetry: parseTelemetryLines(stdoutChunks) }
+    }
+
+    // 1. Idle gap finishes background hydration BEFORE Call 2 arrives -> prefix_wait_ms === 0!
+    const idleResult = await runScenario(10, 45)
+    expect(idleResult.commandLog).toEqual([
+      'sync-slot0',
+      'go',
+      'sync-ram-slot-start',
+      'sync-ram-slot-done',
+      'go',
+    ])
+    expect(idleResult.telemetry[1]!['reuse_slot']).toBe(ramSlotId)
+    expect(idleResult.telemetry[1]!['prefix_wait_ms']).toBe(0)
+
+    // 2. Call 2 arrives MID-background-hydration -> cleanly awaits in-flight sync-file-in without racing or duplicating!
+    const overlapResult = await runScenario(45, 10)
+    expect(overlapResult.commandLog).toEqual([
+      'sync-slot0',
+      'go',
+      'sync-ram-slot-start',
+      'sync-ram-slot-done',
+      'go',
+    ])
+    expect(overlapResult.telemetry[1]!['reuse_slot']).toBe(ramSlotId)
+    expect(
+      overlapResult.telemetry[1]!['prefix_wait_ms'] as number,
+    ).toBeGreaterThan(0)
+  })
+
+  it('falls back to cold prefill on adaptive prefix_wait_ms ceiling and recovers Slot 0 asynchronously', async () => {
+    const fixture = createGuestFixture('adaptive-prefix-wait')
+    const prefixReadyFile = join(fixture.cacheDir, '.slow-prefix-ready')
+
+    const slot0Toks = makeRange(160, 100)
+    const seedAdapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizer: makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        prefixCacheDir: fixture.cacheDir,
+      }),
+    )
+    seedAdapter.prefixCache.plan(slot0Toks)
+    seedAdapter.prefixCache.machine.markStarted()
+    seedAdapter.prefixCache.machine.markSaved()
+    await seedAdapter.prefixCache.commitPrefixCache()
+    await seedAdapter.close()
+
+    const shortColdPrompt = makeRange(12, 500)
+    const slot0Query = [...slot0Toks.slice(0, 144), 901, 902]
+    const prompts = [shortColdPrompt, slot0Query]
+    let promptIdx = 0
+    let samplerPath = ''
+    const stderrLogs: string[] = []
+    let readyTimer: ReturnType<typeof setTimeout> | null = null
+
+    const fakeSpawn: SpawnLike = (_cmd, args) => {
+      samplerPath = args[args.indexOf('--sampler-file') + 1]!
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (
+              data.startsWith('sync-file-in ') ||
+              data.startsWith('sync-file-out ')
+            ) {
+              proc.pushStdout('synced\n')
+            } else if (data === 'go\n') {
+              const req = readSamplerU32Array(
+                samplerPath,
+                PERSISTENT_REQ_BYTES,
+                14,
+              )
+              const reuse = req[3]!
+              const save = req[4]!
+              let out = ''
+              if (reuse > 0) {
+                out += `cache restored: ${reuse}\n`
+              }
+              if (save > 0) {
+                out += `cache saved: ${save}\n`
+              }
+              out += 'token 248046\nrequest-done\n'
+              proc.pushStdout(out)
+            } else if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        const op = String(payload['op'])
+        if (op === 'apply-template') {
+          return { prompt: 'user', tokens: prompts[promptIdx++]! }
+        }
+        if (op === 'detokenize') {
+          return { content: 'ok' }
+        }
+        throw new Error(`unexpected op ${op}`)
+      },
+      sampleFast: async () => 248_046,
+      sampleSpecFast: async () => [248_046],
+      close: async () => {},
+    }
+
+    try {
+      const adapter = registerAdapter(
+        await MetalAdapter.create({
+          guestDir: fixture.guestDir,
+          model: fixture.modelPath,
+          prefixCacheDir: fixture.cacheDir,
+          prefixReadyFile,
+          prefixWaitMaxMs: 40,
+          stageWaitTimeoutMs: 5000,
+          tokenizer: fakeTok,
+          context: DEFAULT_CONTEXT,
+          kvmBin: process.execPath,
+          devKvmPath: null,
+          spawnImpl: fakeSpawn,
+          stdoutWrite: () => {},
+          stderrWrite: s => {
+            stderrLogs.push(s)
+          },
+        }),
+      )
+
+      readyTimer = setTimeout(() => {
+        writeFileSync(prefixReadyFile, 'ok\n', 'utf8')
+      }, 90)
+
+      // Call 1 trips the 40ms adaptive ceiling and falls back to cold prefill with cache_prompt=true (too short to overwrite Slot 0).
+      const started = performance.now()
+      const res1 = await adapter.completion({
+        messages: [{ role: 'user', content: 'cold call 1' }],
+        max_tokens: 4,
+      })
+      const elapsed1 = performance.now() - started
+      expect(res1.cachedTokens).toBe(0)
+      expect(elapsed1).toBeLessThan(200)
+      expect(stderrLogs.join('')).toContain(
+        'metal-prefix-wait-ceiling-exceeded',
+      )
+      expect(adapter.warmGuestAlive).toBe(true)
+
+      // Wait for background watcher to observe prefixReadyFile and recover Slot 0.
+      await new Promise(resolveWait => {
+        setTimeout(resolveWait, 120)
+      })
+
+      // Call 2 hits asynchronously recovered Slot 0 cleanly!
+      const res2 = await adapter.completion({
+        messages: [{ role: 'user', content: 'warm call 2' }],
+        max_tokens: 4,
+      })
+      expect(res2.cachedTokens).toBe(144)
+    } finally {
+      if (readyTimer !== null) {
+        clearTimeout(readyTimer)
+      }
+    }
+  })
+
+  it('deduplicates Call 5 streamed tool-call parse-chat IPC while preserving multi-chunk and max_tokens behavior', async () => {
+    const tools = [
+      {
+        type: 'function',
+        function: {
+          name: 'read_file',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+          },
+        },
+      },
+    ]
+
+    const runToolStream = async (chunks: ReadonlyArray<readonly number[]>) => {
+      const parseChatRequests: Array<Record<string, unknown>> = []
+      const emittedTools: Array<{
+        nameDelta: string
+        argumentsDelta: string
+      }> = []
+      const adapter = registerAdapter(
+        new MetalAdapter({
+          guestDir: '/tmp/guest',
+          tokenizer: (op, payload) => {
+            if (op === 'apply-template') {
+              return { prompt: 'user' }
+            }
+            if (op === 'prompt-tokens') {
+              return { tokens: [1, 2, 3] }
+            }
+            if (op === 'parse-chat') {
+              parseChatRequests.push({ ...payload })
+              const toks = (payload['tokens'] as number[] | undefined) ?? []
+              const args =
+                toks.length <= 2 ? '{"path":"RE' : '{"path":"README.md"}'
+              return {
+                message: {
+                  role: 'assistant',
+                  content: '',
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: { name: 'read_file', arguments: args },
+                    },
+                  ],
+                },
+              }
+            }
+            throw new Error(`unexpected op ${op}`)
+          },
+        }),
+      )
+      vi.spyOn(adapter, 'generate').mockImplementation(
+        async (_tokens, _count, options) => {
+          const all: number[] = []
+          for (const chunk of chunks) {
+            all.push(...chunk)
+            await options?.onToken?.([...all])
+          }
+          return all
+        },
+      )
+      const res = await adapter.completion(
+        {
+          messages: [{ role: 'user', content: 'read README.md' }],
+          tools,
+          tool_choice: 'auto',
+          stream: true,
+        },
+        {
+          onTool: (_index, _id, nameDelta, argumentsDelta) => {
+            emittedTools.push({ nameDelta, argumentsDelta })
+          },
+        },
+      )
+      return { res, parseChatRequests, emittedTools }
+    }
+
+    // 1. Single final streamed batch ending with stop token: exact 1 parse-chat IPC (reused by _parseFinalChatResponse).
+    const single = await runToolStream([[10, 11, 12, 248_046]])
+    expect(single.parseChatRequests).toEqual([{ tokens: [10, 11, 12] }])
+    expect(single.res.finishReason).toBe('tool_calls')
+    expect(single.res.toolCalls).toHaveLength(1)
+    expect(single.res.toolCalls[0]!.arguments).toEqual({ path: 'README.md' })
+
+    // 2. Multi-chunk stream ending with stop token: 1 partial + 1 final (NOT 3!).
+    const multi = await runToolStream([
+      [10, 11],
+      [12, 248_046],
+    ])
+    expect(multi.parseChatRequests).toEqual([
+      { tokens: [10, 11], partial: true },
+      { tokens: [10, 11, 12] },
+    ])
+    expect(multi.res.finishReason).toBe('tool_calls')
+    expect(multi.res.toolCalls[0]!.arguments).toEqual({ path: 'README.md' })
+    expect(multi.emittedTools.map(item => item.argumentsDelta).join('')).toBe(
+      '{"path":"README.md"}',
+    )
+
+    // 3. Truncated without stop token (max_tokens hit): streaming uses partial: true, final still invokes parse-chat.
+    await expect(runToolStream([[10, 11]])).rejects.toMatchObject({
+      code: 'incomplete_completion',
+    })
+  })
+
+  it('uses a 4-entry LRU template cache for plain chat without skipping grammar or tool state updates', async () => {
+    const applyCalls: Array<Record<string, unknown>> = []
+    let seq = 100
+    const fakeTok: TokenizerClient = {
+      request: async payload => {
+        if (payload['op'] === 'apply-template') {
+          applyCalls.push({ ...payload })
+          seq += 1
+          return { prompt: 'rendered', tokens: [seq, seq + 1] }
+        }
+        throw new Error(`unexpected op ${String(payload['op'])}`)
+      },
+      sampleFast: async () => 1,
+      sampleSpecFast: async () => [1],
+      close: async () => {},
+    }
+
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: '/tmp/guest',
+        tokenizer: fakeTok,
+      }),
+    )
+
+    const p1 = [{ role: 'user', content: 'p1' }]
+    const p2 = [{ role: 'user', content: 'p2' }]
+    const p3 = [{ role: 'user', content: 'p3' }]
+    const p4 = [{ role: 'user', content: 'p4' }]
+    const p5 = [{ role: 'user', content: 'p5' }]
+
+    // Fill 4-entry LRU with P1..P4.
+    const t1 = await adapter.tokenizePrompt(p1)
+    const t2 = await adapter.tokenizePrompt(p2)
+    const t3 = await adapter.tokenizePrompt(p3)
+    const t4 = await adapter.tokenizePrompt(p4)
+    expect(applyCalls).toHaveLength(4)
+
+    // Repeating all 4 plain-chat prompts hits the 4-entry LRU with 0 IPCs!
+    expect(await adapter.tokenizePrompt(p1)).toEqual(t1)
+    expect(await adapter.tokenizePrompt(p2)).toEqual(t2)
+    expect(await adapter.tokenizePrompt(p3)).toEqual(t3)
+    expect(await adapter.tokenizePrompt(p4)).toEqual(t4)
+    expect(applyCalls).toHaveLength(4)
+
+    // Adding P5 evicts LRU (P1); P2..P5 still hit, P1 misses.
+    const t5 = await adapter.tokenizePrompt(p5)
+    expect(applyCalls).toHaveLength(5)
+    expect(await adapter.tokenizePrompt(p2)).toEqual(t2)
+    expect(await adapter.tokenizePrompt(p5)).toEqual(t5)
+    expect(applyCalls).toHaveLength(5)
+    await adapter.tokenizePrompt(p1)
+    expect(applyCalls).toHaveLength(6)
+
+    // Switching to a JSON schema prompt sets active grammar state -> returning to plain chat P1 MUST call apply-template to clear grammar!
+    const fmt = {
+      type: 'json_schema',
+      json_schema: { name: 's', schema: { type: 'object' } },
+    }
+    const fmtToks = await adapter.tokenizePrompt(p2, fmt)
+    expect(applyCalls).toHaveLength(7)
+    // Immediate exact repeat of same grammar prompt hits active tokenizer state (0 IPCs).
+    expect(await adapter.tokenizePrompt(p2, fmt)).toEqual(fmtToks)
+    expect(applyCalls).toHaveLength(7)
+
+    // Switching back to plain chat P1 MUST invoke apply-template so tokenizer clears active grammar_state!
+    await adapter.tokenizePrompt(p1)
+    expect(applyCalls).toHaveLength(8)
+
+    // Switching between two distinct tool prompts MUST invoke apply-template so parser_state/grammar_state never go stale!
+    const toolA = [
+      {
+        type: 'function' as const,
+        function: {
+          name: 'tool_a',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+    ]
+    const toolB = [
+      {
+        type: 'function' as const,
+        function: {
+          name: 'tool_b',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+    ]
+    await adapter.tokenizePrompt(p1, null, toolA, 'auto', true)
+    expect(applyCalls).toHaveLength(9)
+    await adapter.tokenizePrompt(p1, null, toolB, 'auto', true)
+    expect(applyCalls).toHaveLength(10)
+    await adapter.tokenizePrompt(p1, null, toolA, 'auto', true)
+    expect(applyCalls).toHaveLength(11)
   })
 })

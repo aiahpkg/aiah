@@ -24,7 +24,7 @@ import {
 import http from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { availableParallelism, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
@@ -283,8 +283,12 @@ async function fetchGhcrBlob(
   repo: string,
   digest: string,
   bearer: string,
+  blobBaseUrl?: string,
 ): Promise<Buffer> {
-  const res = await fetch(`https://ghcr.io/v2/${repo}/blobs/${digest}`, {
+  const url = blobBaseUrl
+    ? `${blobBaseUrl}/${digest}`
+    : `https://ghcr.io/v2/${repo}/blobs/${digest}`
+  const res = await fetch(url, {
     headers: { Authorization: `Bearer ${bearer}` },
     signal: AbortSignal.timeout(120_000),
   })
@@ -306,12 +310,12 @@ const DIRECT_OCI_LAYER_HINTS: Record<string, number> = {
 }
 
 const STREAM_STAGE_BYTES = 512 * 1024
-const LAYER_HASH_READ_BYTES = 1024 * 1024
-const LAYER_MAX_WRITEV_IOVS = 256
 const LAYER_MAX_REDIRECTS = 5
 const LAYER_RANGE_RETRIES = 2
+const LAYER_HEDGE_DELAY_MS = 400
 const LAYER_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
-export const LAYER_RANGE_CONCURRENCY = 6
+export const LAYER_RANGE_CONCURRENCY = 8
+export const LAYER_RANGE_CHUNK_BYTES = 4 * 1024 * 1024
 export const LAYER_RANGE_MIN_BYTES = 4 * 1024 * 1024
 const OCI_TAR_MEDIA_TYPE = 'application/vnd.oci.image.layer.v1.tar'
 
@@ -319,7 +323,10 @@ export interface StreamSingleFileLayerOptions {
   readonly blobUrl?: string
   readonly concurrency?: number
   readonly minParallelBytes?: number
+  readonly chunkSize?: number
+  readonly hedgeDelayMs?: number
   readonly timeoutMs?: number
+  readonly beforeWrite?: () => Promise<void>
 }
 
 interface LayerHttpAgents {
@@ -737,6 +744,21 @@ interface LayerRangeSlice {
   readonly payloadEnd: number
 }
 
+interface LayerRangeChunkResult {
+  readonly payloadChunks: Buffer[]
+  readonly tailChunks: Buffer[]
+}
+
+interface LayerChunkState {
+  readonly slice: LayerRangeSlice
+  state: 'queued' | 'in_flight' | 'hedged' | 'done'
+  startedAt: number
+  bytesDone: number
+  activeAttempts: number
+  origController: AbortController | undefined
+  hedgeController: AbortController | undefined
+}
+
 function isNonRetryableLayerRangeError(error: unknown): boolean {
   return (
     error instanceof Error &&
@@ -745,35 +767,83 @@ function isNonRetryableLayerRangeError(error: unknown): boolean {
   )
 }
 
-async function consumeLayerRangeResponse(
+function linkLayerAbort(
+  parent: AbortSignal,
+  child: AbortController,
+): () => void {
+  if (parent.aborted) {
+    child.abort()
+    return () => undefined
+  }
+  const onAbort = () => child.abort()
+  parent.addEventListener('abort', onAbort, { once: true })
+  return () => parent.removeEventListener('abort', onAbort)
+}
+
+function sleepLayerAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.resolve()
+  }
+  return new Promise<void>(resolveWait => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolveWait()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolveWait()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function buildLayerRangeSlices(
+  fileSize: number,
+  expectedTarBytes: number,
+  concurrency: number,
+  chunkSize: number | undefined,
+): LayerRangeSlice[] {
+  const effectiveChunkSize =
+    chunkSize !== undefined
+      ? Math.max(1, chunkSize)
+      : Math.max(
+          1,
+          Math.min(LAYER_RANGE_CHUNK_BYTES, Math.ceil(fileSize / concurrency)),
+        )
+  const slices: LayerRangeSlice[] = []
+  for (let offset = 0; offset < fileSize; offset += effectiveChunkSize) {
+    const payloadStart = 512 + offset
+    const payloadEnd = Math.min(
+      512 + fileSize - 1,
+      payloadStart + effectiveChunkSize - 1,
+    )
+    const isLast = payloadEnd === 512 + fileSize - 1
+    slices.push({
+      httpStart: payloadStart,
+      httpEnd: isLast ? expectedTarBytes - 1 : payloadEnd,
+      payloadStart,
+      payloadEnd,
+    })
+  }
+  return slices
+}
+
+async function consumeLayerRangeToMemory(
   response: IncomingMessage,
-  fh: FileHandle,
   slice: LayerRangeSlice,
   signal: AbortSignal,
-): Promise<Buffer[]> {
+  onProgress: (bytes: number) => void,
+): Promise<LayerRangeChunkResult> {
   const expectedHttpBytes = slice.httpEnd - slice.httpStart + 1
   const payloadEndExclusive = slice.payloadEnd + 1
+  const payloadChunks: Buffer[] = []
   const tailChunks: Buffer[] = []
   const onAbort = () => {
     response.destroy(new Error('GHCR blob download aborted'))
   }
   signal.addEventListener('abort', onAbort, { once: true })
-  let buffered: Buffer[] = []
-  let bufferedBytes = 0
   let streamPos = slice.httpStart
-  let writeFilePos = slice.payloadStart - 512
   let received = 0
-  const flush = async (): Promise<void> => {
-    if (buffered.length === 0) {
-      return
-    }
-    const batch = buffered
-    const batchLen = bufferedBytes
-    buffered = []
-    bufferedBytes = 0
-    await writeLayerBuffersAt(fh, batch, writeFilePos)
-    writeFilePos += batchLen
-  }
   try {
     for await (const rawChunk of response) {
       const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk)
@@ -787,21 +857,15 @@ async function consumeLayerRangeResponse(
           `GHCR range exceeded expected bytes (${received} > ${expectedHttpBytes})`,
         )
       }
+      onProgress(received)
       if (streamPos < payloadEndExclusive) {
         const payloadTake = Math.min(
           chunk.length,
           payloadEndExclusive - streamPos,
         )
-        const payloadPart =
-          payloadTake === chunk.length ? chunk : chunk.subarray(0, payloadTake)
-        buffered.push(payloadPart)
-        bufferedBytes += payloadPart.length
-        if (
-          bufferedBytes >= STREAM_STAGE_BYTES ||
-          buffered.length >= LAYER_MAX_WRITEV_IOVS
-        ) {
-          await flush()
-        }
+        payloadChunks.push(
+          payloadTake === chunk.length ? chunk : chunk.subarray(0, payloadTake),
+        )
         if (payloadTake < chunk.length) {
           tailChunks.push(chunk.subarray(payloadTake))
         }
@@ -810,7 +874,6 @@ async function consumeLayerRangeResponse(
       }
       streamPos += chunk.length
     }
-    await flush()
   } finally {
     signal.removeEventListener('abort', onAbort)
   }
@@ -819,20 +882,20 @@ async function consumeLayerRangeResponse(
       `Truncated GHCR layer range ${slice.httpStart}-${slice.httpEnd}: got ${received}/${expectedHttpBytes}`,
     )
   }
-  return tailChunks
+  return { payloadChunks, tailChunks }
 }
 
 async function fetchLayerRangeAttempt(
   directUrl: string,
   bearer: string,
   sendAuth: boolean,
-  fh: FileHandle,
   slice: LayerRangeSlice,
   totalBlobBytes: number,
   agents: LayerHttpAgents,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<Buffer[]> {
+  onProgress: (bytes: number) => void,
+): Promise<LayerRangeChunkResult> {
   const { response } = await openLayerHttpStream(
     directUrl,
     bearer,
@@ -861,33 +924,34 @@ async function fetchLayerRangeAttempt(
       `Mismatched GHCR Content-Range for ${slice.httpStart}-${slice.httpEnd}/${totalBlobBytes}: ${response.headers['content-range']}`,
     )
   }
-  return consumeLayerRangeResponse(response, fh, slice, signal)
+  return consumeLayerRangeToMemory(response, slice, signal, onProgress)
 }
 
 async function downloadLayerRangeSlice(
   directUrl: string,
   bearer: string,
   sendAuth: boolean,
-  fh: FileHandle,
   slice: LayerRangeSlice,
   totalBlobBytes: number,
   agents: LayerHttpAgents,
   timeoutMs: number,
   signal: AbortSignal,
-): Promise<Buffer[]> {
+  onProgress: (bytes: number) => void,
+): Promise<LayerRangeChunkResult> {
   let lastError: unknown
   for (let attempt = 0; attempt <= LAYER_RANGE_RETRIES; attempt += 1) {
     try {
+      onProgress(0)
       return await fetchLayerRangeAttempt(
         directUrl,
         bearer,
         sendAuth,
-        fh,
         slice,
         totalBlobBytes,
         agents,
         timeoutMs,
         signal,
+        onProgress,
       )
     } catch (error: unknown) {
       if (signal.aborted || isNonRetryableLayerRangeError(error)) {
@@ -904,27 +968,187 @@ async function downloadLayerRangeSlice(
   throw lastError
 }
 
-async function hashFileSlice(
-  fh: FileHandle,
-  startOffset: number,
-  length: number,
-  fileHash: ReturnType<typeof createHash>,
-  layerHash: ReturnType<typeof createHash>,
-  readBuf: Buffer,
-): Promise<void> {
-  let pos = startOffset
-  let rem = length
-  while (rem > 0) {
-    const toRead = Math.min(rem, readBuf.length)
-    const { bytesRead } = await fh.read(readBuf, 0, toRead, pos)
-    if (bytesRead <= 0) {
-      throw new Error('Unexpected EOF while hashing streamed GHCR layer')
+function findLayerStraggler(
+  chunks: readonly LayerChunkState[],
+  nowMs: number,
+  hedgeDelayMs: number,
+): { candidateIdx: number; earliestWaitMs: number; hasInFlight: boolean } {
+  let candidateIdx = -1
+  let oldestElapsed = -1
+  let earliestWaitMs = hedgeDelayMs
+  let hasInFlight = false
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunk = chunks[i]!
+    if (chunk.state !== 'in_flight') {
+      continue
     }
-    const slice = readBuf.subarray(0, bytesRead)
-    fileHash.update(slice)
-    layerHash.update(slice)
-    pos += bytesRead
-    rem -= bytesRead
+    hasInFlight = true
+    const totalLen = chunk.slice.httpEnd - chunk.slice.httpStart + 1
+    if (chunk.bytesDone * 5 >= totalLen * 4) {
+      continue
+    }
+    const elapsed = nowMs - chunk.startedAt
+    if (elapsed >= hedgeDelayMs) {
+      if (elapsed > oldestElapsed) {
+        oldestElapsed = elapsed
+        candidateIdx = i
+      }
+    } else {
+      earliestWaitMs = Math.min(earliestWaitMs, hedgeDelayMs - elapsed)
+    }
+  }
+  return { candidateIdx, earliestWaitMs, hasInFlight }
+}
+
+interface HedgedLayerDownloadParams {
+  readonly directUrl: string
+  readonly bearer: string
+  readonly sendAuth: boolean
+  readonly slices: readonly LayerRangeSlice[]
+  readonly totalBlobBytes: number
+  readonly concurrency: number
+  readonly hedgeDelayMs: number
+  readonly agents: LayerHttpAgents
+  readonly timeoutMs: number
+  readonly onChunkComplete: (
+    idx: number,
+    result: LayerRangeChunkResult,
+  ) => Promise<void>
+}
+
+async function runHedgedLayerWorkStealing(
+  params: HedgedLayerDownloadParams,
+): Promise<void> {
+  const chunks: LayerChunkState[] = params.slices.map(slice => ({
+    slice,
+    state: 'queued',
+    startedAt: 0,
+    bytesDone: 0,
+    activeAttempts: 0,
+    origController: undefined,
+    hedgeController: undefined,
+  }))
+  const globalController = new AbortController()
+  let nextIdx = 0
+  let completedCount = 0
+  let firstError: unknown
+  let hasError = false
+
+  const failAll = (error: unknown) => {
+    if (!hasError) {
+      hasError = true
+      firstError = error
+      globalController.abort()
+    }
+  }
+
+  const runAttempt = async (idx: number, isHedge: boolean): Promise<void> => {
+    const chunk = chunks[idx]!
+    const attemptController = new AbortController()
+    const unlink = linkLayerAbort(globalController.signal, attemptController)
+    if (isHedge) {
+      chunk.hedgeController = attemptController
+    } else {
+      chunk.origController = attemptController
+    }
+    try {
+      const result = await downloadLayerRangeSlice(
+        params.directUrl,
+        params.bearer,
+        params.sendAuth,
+        chunk.slice,
+        params.totalBlobBytes,
+        params.agents,
+        params.timeoutMs,
+        attemptController.signal,
+        isHedge
+          ? () => undefined
+          : bytes => {
+              chunk.bytesDone = bytes
+            },
+      )
+      if (chunk.state === 'done' || globalController.signal.aborted) {
+        return
+      }
+      chunk.state = 'done'
+      completedCount += 1
+      if (isHedge) {
+        chunk.origController?.abort()
+      } else {
+        chunk.hedgeController?.abort()
+      }
+      await params.onChunkComplete(idx, result)
+    } catch (error: unknown) {
+      chunk.activeAttempts -= 1
+      if (
+        chunk.state === 'done' ||
+        globalController.signal.aborted ||
+        chunk.activeAttempts > 0
+      ) {
+        return
+      }
+      failAll(error)
+    } finally {
+      unlink()
+    }
+  }
+
+  const workerLoop = async (): Promise<void> => {
+    while (!globalController.signal.aborted && completedCount < chunks.length) {
+      if (params.hedgeDelayMs > 0) {
+        const straggler = findLayerStraggler(
+          chunks,
+          Date.now(),
+          params.hedgeDelayMs,
+        )
+        if (straggler.candidateIdx >= 0) {
+          const target = chunks[straggler.candidateIdx]!
+          target.state = 'hedged'
+          target.activeAttempts += 1
+          await runAttempt(straggler.candidateIdx, true)
+          continue
+        }
+      }
+      if (nextIdx < chunks.length) {
+        const idx = nextIdx
+        nextIdx += 1
+        const chunk = chunks[idx]!
+        chunk.state = 'in_flight'
+        chunk.startedAt = Date.now()
+        chunk.bytesDone = 0
+        chunk.activeAttempts = 1
+        await runAttempt(idx, false)
+        continue
+      }
+      if (params.hedgeDelayMs <= 0) {
+        return
+      }
+      const waitCheck = findLayerStraggler(
+        chunks,
+        Date.now(),
+        params.hedgeDelayMs,
+      )
+      if (!waitCheck.hasInFlight) {
+        return
+      }
+      await sleepLayerAbortable(
+        Math.min(25, Math.max(5, waitCheck.earliestWaitMs)),
+        globalController.signal,
+      )
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({ length: params.concurrency }, workerLoop))
+    if (hasError) {
+      throw firstError
+    }
+  } finally {
+    globalController.abort()
+    for (const chunk of chunks) {
+      chunk.origController?.abort()
+      chunk.hedgeController?.abort()
+    }
   }
 }
 
@@ -940,110 +1164,101 @@ async function downloadParallelSingleFileLayer(
   partPath: string,
   finalPath: string,
   concurrency: number,
+  chunkSize: number | undefined,
+  hedgeDelayMs: number,
   agents: LayerHttpAgents,
   timeoutMs: number,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
-  const numRanges = Math.min(concurrency, fileSize)
-  const sliceSize = Math.ceil(fileSize / numRanges)
-  const slices: LayerRangeSlice[] = []
-  for (let i = 0; i < numRanges; i += 1) {
-    const payloadStart = 512 + i * sliceSize
-    const payloadEnd = Math.min(
-      512 + fileSize - 1,
-      payloadStart + sliceSize - 1,
-    )
-    const isLast = i === numRanges - 1
-    slices.push({
-      httpStart: payloadStart,
-      httpEnd: isLast ? expectedTarBytes - 1 : payloadEnd,
-      payloadStart,
-      payloadEnd,
-    })
-  }
-
+  const slices = buildLayerRangeSlices(
+    fileSize,
+    expectedTarBytes,
+    concurrency,
+    chunkSize,
+  )
+  await beforeWrite?.()
   let fh: FileHandle | undefined = await open(partPath, 'w+', 0o644)
   let committed = false
-  const fileHash = createHash('sha256')
-  const layerHash = createHash('sha256')
-  layerHash.update(headerBuf)
-  const completed = Array.from({ length: slices.length }, () => false)
-  const readBuf = Buffer.allocUnsafe(LAYER_HASH_READ_BYTES)
+  // When artifact.expected (mtpSha256 from guest.pin) is pinned and both ustar
+  // header + trailing zero blocks are verified, single-pass in-memory fileHash
+  // eliminates both the tmpfs re-read and redundant layerHash SHA-256.
+  const verifyFileHash = artifact.expected.length > 0
+  const fileHash = verifyFileHash ? createHash('sha256') : undefined
+  const layerHash = verifyFileHash ? undefined : createHash('sha256')
+  layerHash?.update(headerBuf)
+  const pendingHashChunks: Array<Buffer[] | undefined> = Array.from(
+    { length: slices.length },
+    () => undefined,
+  )
   let nextHashIdx = 0
-  let hashChain: Promise<void> = Promise.resolve()
-  const controller = new AbortController()
+  let lastTailChunks: Buffer[] = []
 
-  const scheduleFrontierHash = () => {
-    hashChain = hashChain.then(async () => {
-      while (
-        nextHashIdx < slices.length &&
-        completed[nextHashIdx] &&
-        !controller.signal.aborted
-      ) {
-        const s = slices[nextHashIdx]!
-        const len = s.payloadEnd - s.payloadStart + 1
-        await hashFileSlice(
-          fh!,
-          s.payloadStart - 512,
-          len,
-          fileHash,
-          layerHash,
-          readBuf,
-        )
-        nextHashIdx += 1
+  const advanceFrontierHash = () => {
+    while (
+      nextHashIdx < slices.length &&
+      pendingHashChunks[nextHashIdx] !== undefined
+    ) {
+      const bufs = pendingHashChunks[nextHashIdx]!
+      pendingHashChunks[nextHashIdx] = undefined
+      for (const buf of bufs) {
+        fileHash?.update(buf)
+        layerHash?.update(buf)
       }
-    })
+      nextHashIdx += 1
+    }
   }
 
   try {
     await fh.truncate(fileSize)
-    const sliceResults = await Promise.all(
-      slices.map((slice, idx) =>
-        downloadLayerRangeSlice(
-          directUrl,
-          bearer,
-          sendAuth,
+    await runHedgedLayerWorkStealing({
+      directUrl,
+      bearer,
+      sendAuth,
+      slices,
+      totalBlobBytes: expectedTarBytes,
+      concurrency,
+      hedgeDelayMs,
+      agents,
+      timeoutMs,
+      onChunkComplete: async (idx, result) => {
+        if (idx === slices.length - 1) {
+          lastTailChunks = result.tailChunks
+        }
+        pendingHashChunks[idx] = result.payloadChunks
+        advanceFrontierHash()
+        await writeLayerBuffersAt(
           fh!,
-          slice,
-          expectedTarBytes,
-          agents,
-          timeoutMs,
-          controller.signal,
+          result.payloadChunks,
+          slices[idx]!.payloadStart - 512,
         )
-          .then(tailChunks => {
-            completed[idx] = true
-            scheduleFrontierHash()
-            return tailChunks
-          })
-          .catch((error: unknown) => {
-            controller.abort()
-            throw error
-          }),
-      ),
-    )
-    await hashChain
-    const tailBuf = Buffer.concat(sliceResults[sliceResults.length - 1] ?? [])
+      },
+    })
+    advanceFrontierHash()
+    const tailBuf = Buffer.concat(lastTailChunks)
     const expectedTailBytes = expectedTarBytes - (512 + fileSize)
     if (tailBuf.length !== expectedTailBytes || !isAllZeroBytes(tailBuf)) {
       throw new Error(`Invalid GHCR tar layer framing (${layer.digest})`)
     }
-    layerHash.update(tailBuf)
-    if (fileHash.digest('hex') !== artifact.expected) {
-      throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
-    }
-    if (
-      layer.digest.startsWith('sha256:') &&
-      `sha256:${layerHash.digest('hex')}` !== layer.digest
-    ) {
-      throw new PinIntegrityError(
-        `GHCR blob digest mismatch for ${layer.digest}`,
-      )
+    if (fileHash !== undefined) {
+      if (fileHash.digest('hex') !== artifact.expected) {
+        throw new PinIntegrityError(artifact.name + ' differs from guest.pin')
+      }
+    } else if (layerHash !== undefined) {
+      layerHash.update(tailBuf)
+      if (
+        layer.digest.startsWith('sha256:') &&
+        `sha256:${layerHash.digest('hex')}` !== layer.digest
+      ) {
+        throw new PinIntegrityError(
+          `GHCR blob digest mismatch for ${layer.digest}`,
+        )
+      }
     }
     await fh.close()
     fh = undefined
     await rename(partPath, finalPath)
     committed = true
   } finally {
-    await hashChain.catch(() => undefined)
     if (fh !== undefined) {
       await fh.close()
     }
@@ -1080,8 +1295,11 @@ async function handleSingleFileLayer206Probe(
   finalPath: string,
   concurrency: number,
   minParallelBytes: number,
+  chunkSize: number | undefined,
+  hedgeDelayMs: number,
   agents: LayerHttpAgents,
   timeoutMs: number,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
   const range = parseLayerContentRange(probe.response.headers['content-range'])
   const headerBuf = await readExactProbeBuffer(probe.response, 512)
@@ -1115,8 +1333,11 @@ async function handleSingleFileLayer206Probe(
         partPath,
         finalPath,
         concurrency,
+        chunkSize,
+        hedgeDelayMs,
         agents,
         timeoutMs,
+        beforeWrite,
       )
       return
     }
@@ -1136,6 +1357,7 @@ async function handleSingleFileLayer206Probe(
       `GHCR blob fetch failed (${layer.digest}): HTTP ${fallbackStatus}`,
     )
   }
+  await beforeWrite?.()
   await finishSingleStreamTar(
     fallback.response,
     layer,
@@ -1160,12 +1382,14 @@ export async function streamUncompressedSingleFileLayer(
     options.concurrency ?? LAYER_RANGE_CONCURRENCY,
   )
   const minParallelBytes = options.minParallelBytes ?? LAYER_RANGE_MIN_BYTES
+  const hedgeDelayMs = options.hedgeDelayMs ?? LAYER_HEDGE_DELAY_MS
   const timeoutMs = options.timeoutMs ?? 120_000
   const partPath = join(output, `.${artifact.name}.part`)
   const finalPath = join(output, artifact.name)
+  const maxSockets = concurrency * 2
   const agents: LayerHttpAgents = {
-    httpAgent: new http.Agent({ keepAlive: true, maxSockets: concurrency }),
-    httpsAgent: new https.Agent({ keepAlive: true, maxSockets: concurrency }),
+    httpAgent: new http.Agent({ keepAlive: true, maxSockets }),
+    httpsAgent: new https.Agent({ keepAlive: true, maxSockets }),
   }
 
   try {
@@ -1179,6 +1403,7 @@ export async function streamUncompressedSingleFileLayer(
     )
     const status = probe.response.statusCode ?? 0
     if (status === 200) {
+      await options.beforeWrite?.()
       await finishSingleStreamTar(
         probe.response,
         layer,
@@ -1198,8 +1423,11 @@ export async function streamUncompressedSingleFileLayer(
         finalPath,
         concurrency,
         minParallelBytes,
+        options.chunkSize,
+        hedgeDelayMs,
         agents,
         timeoutMs,
+        options.beforeWrite,
       )
       return
     }
@@ -1211,10 +1439,109 @@ export async function streamUncompressedSingleFileLayer(
   }
 }
 
-interface GhcrPullSession {
+export interface GhcrPullSession {
   repo: string
   bearer: string
   layers: readonly OciDescriptor[]
+}
+
+export interface PullSessionOptions {
+  readonly blobBaseUrl?: string
+  readonly guestCacheDir?: string
+  readonly tokenizerReadyFile?: string
+  readonly exportedToCache?: Set<string>
+  readonly beforeWrite?: () => Promise<void>
+  readonly singleFileLayerOptions?: StreamSingleFileLayerOptions
+}
+
+async function touchFileAtomically(filePath: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true })
+  const tmpPath = join(
+    dirname(filePath),
+    `.${basename(filePath)}.${process.pid}.${Date.now()}.tmp`,
+  )
+  await writeFile(tmpPath, Buffer.alloc(0))
+  try {
+    await rename(tmpPath, filePath)
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function writeFileAtomically(
+  destPath: string,
+  content: Buffer,
+  mode: number,
+): Promise<void> {
+  await mkdir(dirname(destPath), { recursive: true })
+  const tmpPath = join(
+    dirname(destPath),
+    `.${basename(destPath)}.${process.pid}.${Date.now()}.tmp`,
+  )
+  await writeFile(tmpPath, content, { mode })
+  try {
+    await chmod(tmpPath, mode)
+    await rename(tmpPath, destPath)
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function copyFileAtomically(
+  sourcePath: string,
+  destPath: string,
+  mode?: number,
+): Promise<void> {
+  await mkdir(dirname(destPath), { recursive: true })
+  const tmpPath = join(
+    dirname(destPath),
+    `.${basename(destPath)}.${process.pid}.${Date.now()}.tmp`,
+  )
+  await copyFile(sourcePath, tmpPath)
+  try {
+    if (mode !== undefined) {
+      await chmod(tmpPath, mode)
+    }
+    await rename(tmpPath, destPath)
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
+async function commitExtractedArtifact(
+  artifact: GuestArtifact,
+  content: Buffer,
+  output: string,
+  options: PullSessionOptions,
+): Promise<void> {
+  verifyArtifactContent(artifact, content)
+  const isTokenizer = artifact.name === 'aiah-metal-tokenizer'
+  const fileMode = isTokenizer ? 0o755 : 0o644
+  // Export Layer 1 tokenizer into guestCacheDir and signal AIAH_METAL_TOK_READY_FILE
+  // immediately as soon as Layer 1 completes, without waiting on Layer 2 mtp.bin.
+  if (isTokenizer && options.guestCacheDir) {
+    await writeFileAtomically(
+      join(options.guestCacheDir, artifact.name),
+      content,
+      0o755,
+    )
+    options.exportedToCache?.add(artifact.name)
+    if (options.tokenizerReadyFile) {
+      await touchFileAtomically(options.tokenizerReadyFile)
+    }
+  }
+  await options.beforeWrite?.()
+  const outPath = join(output, artifact.name)
+  await writeFile(outPath, content, { mode: fileMode })
+  if (fileMode === 0o755) {
+    await chmod(outPath, fileMode)
+  }
+  if (isTokenizer && !options.guestCacheDir && options.tokenizerReadyFile) {
+    await touchFileAtomically(options.tokenizerReadyFile)
+  }
 }
 
 async function openGhcrPullSession(image: string): Promise<GhcrPullSession> {
@@ -1271,10 +1598,11 @@ function findSingleStreamableArtifact(
   return matched
 }
 
-async function pullArtifactsFromSession(
+export async function pullArtifactsFromSession(
   session: GhcrPullSession,
   output: string,
   missing: readonly GuestArtifact[],
+  options: PullSessionOptions = {},
 ): Promise<void> {
   if (missing.length === 0) {
     return
@@ -1284,12 +1612,10 @@ async function pullArtifactsFromSession(
   for (const artifact of missing) {
     remaining.set(normalizeTarPath(artifact.imagePath), artifact)
   }
-  const extracted = new Map<string, Buffer>()
-  const streamed = new Set<string>()
 
   const inspectLayers = async (indices: number[]) => {
-    const streamedPaths: string[] = []
-    const blobs = await Promise.all(
+    const wantedSnapshot = new Set(remaining.keys())
+    await Promise.all(
       indices.map(async idx => {
         const layer = layers[idx]
         if (!layer?.digest) {
@@ -1301,38 +1627,45 @@ async function pullArtifactsFromSession(
           remaining,
         )
         if (directArtifact) {
+          const blobUrl = options.blobBaseUrl
+            ? `${options.blobBaseUrl}/${layer.digest}`
+            : undefined
           await streamUncompressedSingleFileLayer(
             repo,
             layer,
             bearer,
             directArtifact,
             output,
+            {
+              ...options.singleFileLayerOptions,
+              ...(blobUrl !== undefined ? { blobUrl } : {}),
+              ...(options.beforeWrite !== undefined
+                ? { beforeWrite: options.beforeWrite }
+                : {}),
+            },
           )
-          streamedPaths.push(normalizeTarPath(directArtifact.imagePath))
-          streamed.add(directArtifact.name)
-          return undefined
+          remaining.delete(normalizeTarPath(directArtifact.imagePath))
+          return
         }
-        return fetchGhcrBlob(repo, layer.digest, bearer)
+        const blob = await fetchGhcrBlob(
+          repo,
+          layer.digest,
+          bearer,
+          options.blobBaseUrl,
+        )
+        const entries = extractTarTargets(blob, wantedSnapshot)
+        await Promise.all(
+          [...entries].map(async ([pathKey, content]) => {
+            const artifact = remaining.get(pathKey)
+            if (!artifact) {
+              return
+            }
+            remaining.delete(pathKey)
+            await commitExtractedArtifact(artifact, content, output, options)
+          }),
+        )
       }),
     )
-    for (const pathKey of streamedPaths) {
-      remaining.delete(pathKey)
-    }
-    const wanted = new Set(remaining.keys())
-    if (wanted.size > 0) {
-      for (const blob of blobs) {
-        if (!blob) {
-          continue
-        }
-        const entries = extractTarTargets(blob, wanted)
-        for (const [pathKey, content] of entries) {
-          extracted.set(pathKey, content)
-        }
-      }
-      for (const pathKey of extracted.keys()) {
-        remaining.delete(pathKey)
-      }
-    }
   }
 
   // Pull ONLY the needed layer(s):
@@ -1358,24 +1691,6 @@ async function pullArtifactsFromSession(
       `GHCR image missing expected artifact(s): ${[...remaining.keys()].join(', ')}`,
     )
   }
-  await Promise.all(
-    missing
-      .filter(artifact => !streamed.has(artifact.name))
-      .map(async artifact => {
-        const content = extracted.get(normalizeTarPath(artifact.imagePath))
-        if (!content) {
-          throw new Error(`Missing extracted artifact ${artifact.name}`)
-        }
-        verifyArtifactContent(artifact, content)
-        const outPath = join(output, artifact.name)
-        const fileMode =
-          artifact.name === 'aiah-metal-tokenizer' ? 0o755 : 0o644
-        await writeFile(outPath, content, { mode: fileMode })
-        if (fileMode === 0o755) {
-          await chmod(outPath, fileMode)
-        }
-      }),
-  )
 }
 
 async function pullGuestDocker(
@@ -1438,6 +1753,8 @@ async function resolveCachedArtifacts(
   guestCacheDir: string,
   guestCacheReadyFile: string | undefined,
   tokenizerOnlyCache: boolean,
+  tokenizerReadyFile: string | undefined,
+  beforeWrite?: () => Promise<void>,
 ): Promise<{ missingCacheable: GuestArtifact[]; cachedNames: Set<string> }> {
   if (guestCacheReadyFile) {
     await waitForReadyFile(guestCacheReadyFile)
@@ -1450,6 +1767,13 @@ async function resolveCachedArtifacts(
         const cachedPath = join(guestCacheDir, artifact.name)
         const content = await readFile(cachedPath)
         verifyArtifactContent(artifact, content)
+        if (artifact.name === 'aiah-metal-tokenizer') {
+          await chmod(cachedPath, 0o755)
+          if (tokenizerReadyFile) {
+            await touchFileAtomically(tokenizerReadyFile)
+          }
+        }
+        await beforeWrite?.()
         if (tokenizerOnlyCache && artifact.name === 'aiah-metal-tokenizer') {
           await symlink(cachedPath, join(output, artifact.name))
         } else {
@@ -1510,6 +1834,7 @@ async function pullWithDirectOciOrFallback(
     missingCacheable: GuestArtifact[]
     cachedNames: Set<string>
   }>,
+  pullOptions: PullSessionOptions,
 ): Promise<{ missingCacheable: GuestArtifact[]; cachedNames: Set<string> }> {
   let sessionPromise: Promise<GhcrPullSession> | undefined
   const getSession = () => {
@@ -1519,15 +1844,22 @@ async function pullWithDirectOciOrFallback(
     return sessionPromise
   }
   // Start GHCR token + manifest + Layer 0 & Layer 2 immediately at t=0
-  // without blocking on guestCacheReadyFile.
+  // without blocking on guestCacheReadyFile or waitForWeightsMount().
   const uncacheablePull =
     uncacheable.length > 0
-      ? getSession().then(s => pullArtifactsFromSession(s, output, uncacheable))
+      ? getSession().then(s =>
+          pullArtifactsFromSession(s, output, uncacheable, pullOptions),
+        )
       : Promise.resolve()
   const cacheablePull = cachePromise.then(async res => {
     if (res.missingCacheable.length > 0) {
       const s = await getSession()
-      await pullArtifactsFromSession(s, output, res.missingCacheable)
+      await pullArtifactsFromSession(
+        s,
+        output,
+        res.missingCacheable,
+        pullOptions,
+      )
     }
     return res
   })
@@ -1553,6 +1885,7 @@ async function pullWithDirectOciOrFallback(
     const resolved = await cachePromise
     const missing = [...uncacheable, ...resolved.missingCacheable]
     if (missing.length > 0) {
+      await pullOptions.beforeWrite?.()
       await pullGuestDocker(image, output, missing)
     }
     return resolved
@@ -1564,27 +1897,40 @@ async function populateGuestCache(
   output: string,
   missingCacheable: readonly GuestArtifact[],
   cachedNames: ReadonlySet<string>,
+  exportedNames: ReadonlySet<string>,
+  tokenizerReadyFile: string | undefined,
 ): Promise<void> {
   await mkdir(guestCacheDir, { recursive: true })
   await Promise.all(
     missingCacheable.map(async artifact => {
-      if (!cachedNames.has(artifact.name)) {
-        await copyFile(
-          join(output, artifact.name),
-          join(guestCacheDir, artifact.name),
-        )
+      if (cachedNames.has(artifact.name) || exportedNames.has(artifact.name)) {
+        return
+      }
+      const isTokenizer = artifact.name === 'aiah-metal-tokenizer'
+      await copyFileAtomically(
+        join(output, artifact.name),
+        join(guestCacheDir, artifact.name),
+        isTokenizer ? 0o755 : undefined,
+      )
+      if (isTokenizer && tokenizerReadyFile) {
+        await touchFileAtomically(tokenizerReadyFile)
       }
     }),
   )
 }
 
-async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
+async function pullGuest(
+  output: string,
+  preverifiedPin?: ParsedGuestPin,
+  beforeWrite?: () => Promise<void>,
+) {
   const parsedPin =
     preverifiedPin ??
     verifyWeightPinCoupling(await readFile(join(source, 'guest.pin'), 'utf8'))
   const artifacts = buildGuestArtifacts(parsedPin)
   const guestCacheDir = process.env.AIAH_METAL_GUEST_CACHE_DIR
   const guestCacheReadyFile = process.env.AIAH_METAL_GUEST_CACHE_READY_FILE
+  const tokenizerReadyFile = process.env.AIAH_METAL_TOK_READY_FILE
   const tokenizerOnlyCache =
     process.env.AIAH_METAL_CACHE_TOKENIZER_ONLY === 'true'
   const isCacheable = (name: string) =>
@@ -1594,6 +1940,13 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
       : name !== 'mtp.bin' && name !== 'mtp.pin.sha256')
   const cacheable = artifacts.filter(a => isCacheable(a.name))
   const uncacheable = artifacts.filter(a => !isCacheable(a.name))
+  const exportedToCache = new Set<string>()
+  const pullOptions: PullSessionOptions = {
+    ...(guestCacheDir !== undefined ? { guestCacheDir } : {}),
+    ...(tokenizerReadyFile !== undefined ? { tokenizerReadyFile } : {}),
+    exportedToCache,
+    ...(beforeWrite !== undefined ? { beforeWrite } : {}),
+  }
 
   const cachePromise =
     guestCacheDir && cacheable.length > 0
@@ -1603,6 +1956,8 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
           guestCacheDir,
           guestCacheReadyFile,
           tokenizerOnlyCache,
+          tokenizerReadyFile,
+          beforeWrite,
         )
       : Promise.resolve({
           missingCacheable: cacheable,
@@ -1616,6 +1971,7 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
     if (missing.length === 0) {
       return
     }
+    await beforeWrite?.()
     await pullGuestDocker(parsedPin.image, output, missing)
   } else {
     resolved = await pullWithDirectOciOrFallback(
@@ -1623,6 +1979,7 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
       output,
       uncacheable,
       cachePromise,
+      pullOptions,
     )
   }
   if (guestCacheDir && resolved.missingCacheable.length > 0) {
@@ -1631,6 +1988,8 @@ async function pullGuest(output: string, preverifiedPin?: ParsedGuestPin) {
       output,
       resolved.missingCacheable,
       resolved.cachedNames,
+      exportedToCache,
+      tokenizerReadyFile,
     )
   }
 }
@@ -2075,9 +2434,15 @@ async function main(): Promise<void> {
     const skipMtpDownload =
       Boolean(verifiedPin.mtpSha256 && verifiedPin.mtpPinSha256) &&
       process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
-    await stageGuest(dir, input, outDir => pullGuest(outDir, verifiedPin), {
-      skipMtpDownload,
-    })
+    await stageGuest(
+      dir,
+      input,
+      (outDir, waitForDir) => pullGuest(outDir, verifiedPin, waitForDir),
+      {
+        skipMtpDownload,
+        overlapProvisionWithMount: true,
+      },
+    )
     return
   }
   await runGuestVm(dir, input!, count, option, extra)

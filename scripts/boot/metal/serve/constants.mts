@@ -89,6 +89,7 @@ export const QWEN_HEAD_DIM = QWEN35_PROFILE.cache.headDim
 export const QWEN_KV_DIM = QWEN35_PROFILE.cache.kvDim
 export const QWEN_SSM_CONV_DIM = 8192
 export const QWEN_SPEC_ROLLBACK_SLOTS = 12
+export const MAX_SPEC_DRAFT_LEAD = 63
 export const QWEN_SPEC_QKV_BYTES =
   QWEN_LIN_LAYERS * QWEN_SPEC_ROLLBACK_SLOTS * QWEN_SSM_CONV_DIM * 4
 export const QWEN_RAM_CACHE_SLOTS = QWEN35_PROFILE.cache.ramCacheSlots
