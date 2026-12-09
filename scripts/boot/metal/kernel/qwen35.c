@@ -2613,6 +2613,7 @@ static unsigned dn_cur_lin_idx;
 static unsigned dn_cur_batch_n;
 static const float *dn_cur_ssm_norm;
 static int dn_cur_prep_q8_0;
+static int dn_cur_ba_flat_q8_0;
 static const QwenLayer *dn_cur_layer;
 
 // ---------------------------------------------------------------------------
@@ -3761,7 +3762,7 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
               unsigned h = h0 + g;
               float *out_h =
                   qwen_scratch_c.full.attended[bk] + h * QWEN_HEAD_DIM;
-              prepare_q8_k_batch_block(out_h, h, bk);
+              prepare_q8_k_batch_block_alt(out_h, h, bk);
             }
           }
         }
@@ -3847,7 +3848,7 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
               unsigned h = h0 + g;
               float *out_h =
                   qwen_scratch_c.full.attended[bk] + h * QWEN_HEAD_DIM;
-              prepare_q8_k_batch_block(out_h, h, bk);
+              prepare_q8_k_batch_block_alt(out_h, h, bk);
             }
           }
         }
@@ -3943,7 +3944,7 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
               unsigned h = h0 + g;
               float *out_h =
                   qwen_scratch_c.full.attended[bk] + h * QWEN_HEAD_DIM;
-              prepare_q8_k_batch_block(out_h, h, bk);
+              prepare_q8_k_batch_block_alt(out_h, h, bk);
             }
           }
         }
@@ -4029,7 +4030,7 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
               unsigned h = h0 + g;
               float *out_h =
                   qwen_scratch_c.full.attended[bk] + h * QWEN_HEAD_DIM;
-              prepare_q8_k_batch_block(out_h, h, bk);
+              prepare_q8_k_batch_block_alt(out_h, h, bk);
             }
           }
         }
@@ -4104,12 +4105,12 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
           for (unsigned g = 0; g < 4u; g++) {
             unsigned h = h0 + g;
             float *out_h = qwen_scratch_c.full.attended[b] + h * QWEN_HEAD_DIM;
-            if (batch_n == 1u) {
+            if (!fuse_qkv) {
               prepare_q8_k_block(out_h, &act_q8_k[h]);
             }
 #if AIAH_ENABLE_BATCH_PREFILL
             else {
-              prepare_q8_k_batch_block(out_h, h, b);
+              prepare_q8_k_batch_block_alt(out_h, h, b);
             }
 #endif
           }
@@ -4153,12 +4154,12 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
           for (unsigned g = 0; g < 4u; g++) {
             unsigned h = h0 + g;
             float *out_h = qwen_scratch_c.full.attended[b] + h * QWEN_HEAD_DIM;
-            if (batch_n == 1u) {
+            if (!fuse_qkv) {
               prepare_q8_k_block(out_h, &act_q8_k[h]);
             }
 #if AIAH_ENABLE_BATCH_PREFILL
             else {
-              prepare_q8_k_batch_block(out_h, h, b);
+              prepare_q8_k_batch_block_alt(out_h, h, b);
             }
 #endif
           }
@@ -4217,12 +4218,12 @@ __attribute__((noinline)) static void full_attn_heads_worker(unsigned tid) {
         for (unsigned d = 0; d < QWEN_HEAD_DIM; d++)
           out_h[d] *= sigmoid_f(gh[d]);
         if (prep_q8k) {
-          if (batch_n == 1u) {
+          if (!fuse_qkv) {
             prepare_q8_k_block(out_h, &act_q8_k[h]);
           }
 #if AIAH_ENABLE_BATCH_PREFILL
           else {
-            prepare_q8_k_batch_block(out_h, h, b);
+            prepare_q8_k_batch_block_alt(out_h, h, b);
           }
 #endif
         }
@@ -4964,7 +4965,8 @@ dn_exp_exact_avx512(__m512 x) {
   __m512 pow2 = _mm512_castsi512_ps(_mm512_slli_epi32(clamped_exp, 23));
   __m512 res = _mm512_mul_ps(pow2, poly);
   if (__builtin_expect(sub != 0, 0)) {
-    __m512i n_half = _mm512_srai_epi32(ni, 1);
+    __m512i n_half = _mm512_srai_epi32(
+        _mm512_add_epi32(ni, _mm512_srli_epi32(ni, 31)), 1);
     __m512i n_rem = _mm512_sub_epi32(ni, n_half);
     __m512 h1 = _mm512_castsi512_ps(_mm512_slli_epi32(
         _mm512_add_epi32(n_half, _mm512_set1_epi32(127)), 23));
@@ -5081,7 +5083,8 @@ dn_exp_exact_avx2(__m256 x) {
   __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(clamped_exp, 23));
   __m256 res = _mm256_mul_ps(pow2, poly);
   if (__builtin_expect(_mm256_movemask_epi8(sub_mask) != 0, 0)) {
-    __m256i n_half = _mm256_srai_epi32(ni, 1);
+    __m256i n_half = _mm256_srai_epi32(
+        _mm256_add_epi32(ni, _mm256_srli_epi32(ni, 31)), 1);
     __m256i n_rem = _mm256_sub_epi32(ni, n_half);
     __m256 h1 = _mm256_castsi256_ps(_mm256_slli_epi32(
         _mm256_add_epi32(n_half, _mm256_set1_epi32(127)), 23));
@@ -5304,6 +5307,34 @@ static void save_conv_row_4slices(float *dst, const float *s_q,
   copy_bytes_single(dst + v1_off, s_v1, sbytes);
 }
 
+// Single-row ssm_beta/ssm_alpha batched projection: reads flat act_q8_0_batch
+// when use_flat_q8_0 is set so fused prepare_q8_0_batch_slice writes to
+// act_q8_0_t_* never alias or race with concurrent kh work-stealing.
+static inline void qwen_ba_1row_batch(Tensor t, unsigned row, float *out,
+                                      unsigned batch_n, int use_flat_q8_0) {
+#if AIAH_ENABLE_Q8_0
+  if (use_flat_q8_0 && t.type == GGML_TYPE_Q8_0) {
+    size_t row_bytes = tensor_row_bytes(t.width, t.type);
+    const uint8_t *p = weights_base + t.offset + (size_t)row * row_bytes;
+    unsigned b = 0u;
+    for (; b + 3u < batch_n; b += 4u) {
+      float o0, o1, o2, o3;
+      dot_q8_0_4tok(p, t.width, b, &o0, &o1, &o2, &o3);
+      out[b + 0u] = o0;
+      out[b + 1u] = o1;
+      out[b + 2u] = o2;
+      out[b + 3u] = o3;
+    }
+    for (; b < batch_n; b++)
+      out[b] = dot_q8_0_at(p, t.width, b);
+    return;
+  }
+#else
+  (void)use_flat_q8_0;
+#endif
+  matvec_batch_range_direct(t, row, row + 1u, out, row, 1u, batch_n);
+}
+
 __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) {
   const QwenLayer *l = dn_cur_layer;
   unsigned lin = dn_cur_lin_idx;
@@ -5322,6 +5353,7 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
   const float *ssm_a = lp_ssm_a;
   const float *ssm_norm_w = dn_cur_ssm_norm;
   int prep_q8_0 = dn_cur_prep_q8_0;
+  int ba_flat_q8_0 = dn_cur_ba_flat_q8_0;
   int spec_rec = qwen_spec_record && batch_n > 1u;
   unsigned cp_rel = (!spec_rec && mfb_cp_rel > 0u && mfb_cp_rel < batch_n)
                         ? mfb_cp_rel
@@ -5427,14 +5459,12 @@ __attribute__((noinline)) static void deltanet_batch_fused_worker(unsigned tid) 
     matvec_batch_range_direct(l->attn_gate, h1 * QWEN_SSM_STATE,
                               (h1 + 1u) * QWEN_SSM_STATE, &z_loc[1][0][0],
                               h1 * QWEN_SSM_STATE, QWEN_SSM_STATE, batch_n);
-    matvec_batch_range_direct(l->ssm_beta, h0, h0 + 1u, beta_raw_loc[0], h0, 1u,
-                              batch_n);
-    matvec_batch_range_direct(l->ssm_beta, h1, h1 + 1u, beta_raw_loc[1], h1, 1u,
-                              batch_n);
-    matvec_batch_range_direct(l->ssm_alpha, h0, h0 + 1u, alpha_raw_loc[0], h0,
-                              1u, batch_n);
-    matvec_batch_range_direct(l->ssm_alpha, h1, h1 + 1u, alpha_raw_loc[1], h1,
-                              1u, batch_n);
+    qwen_ba_1row_batch(l->ssm_beta, h0, beta_raw_loc[0], batch_n, ba_flat_q8_0);
+    qwen_ba_1row_batch(l->ssm_beta, h1, beta_raw_loc[1], batch_n, ba_flat_q8_0);
+    qwen_ba_1row_batch(l->ssm_alpha, h0, alpha_raw_loc[0], batch_n,
+                       ba_flat_q8_0);
+    qwen_ba_1row_batch(l->ssm_alpha, h1, alpha_raw_loc[1], batch_n,
+                       ba_flat_q8_0);
 
     // Step A (spec verify with pending replay): advance dn_conv_live in-place
     // for this K-head's 4 disjoint slices from prev_bank before conv1d reads it.
@@ -5812,15 +5842,18 @@ static void model_forward_batch_worker(unsigned tid) {
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
-    int need_q8_0 = !is_full && (l->attn_qkv.type == GGML_TYPE_Q8_0 ||
-                                 l->attn_gate.type == GGML_TYPE_Q8_0 ||
-                                 l->ssm_beta.type == GGML_TYPE_Q8_0 ||
-                                 l->ssm_alpha.type == GGML_TYPE_Q8_0);
+    int lin_qkv_q8_0 = !is_full && (l->attn_qkv.type == GGML_TYPE_Q8_0 ||
+                                    l->attn_gate.type == GGML_TYPE_Q8_0);
+    int lin_ba_q8_0 = !is_full && (l->ssm_beta.type == GGML_TYPE_Q8_0 ||
+                                   l->ssm_alpha.type == GGML_TYPE_Q8_0);
     for (unsigned b = tid; b < batch_n; b += nw) {
       rms_norm(norm_tmp, x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
       prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
-      if (need_q8_0) {
+      if (lin_qkv_q8_0) {
         prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+      } else if (lin_ba_q8_0) {
+        prepare_q8_0_into(norm_tmp, act_q8_0_batch[b], act_q8_0_scale_batch[b],
+                          act_q8_0_xsum_batch[b], QWEN_HIDDEN);
       }
     }
     if (tid == 0u) {
@@ -5838,7 +5871,8 @@ static void model_forward_batch_worker(unsigned tid) {
         dn_cur_lin_idx = lin_idx;
         dn_cur_batch_n = batch_n;
         dn_cur_ssm_norm = tensor_f32(l->ssm_norm);
-        dn_cur_prep_q8_0 = (l->ssm_out.type == GGML_TYPE_Q8_0);
+        dn_cur_prep_q8_0 = (l->ssm_out.type == GGML_TYPE_Q8_0) && !lin_qkv_q8_0;
+        dn_cur_ba_flat_q8_0 = lin_ba_q8_0 && !lin_qkv_q8_0;
       } else {
         fa_cur_layer = l;
         fa_cur_fuse_qkv = 1;
@@ -5856,10 +5890,15 @@ static void model_forward_batch_worker(unsigned tid) {
     if (!is_full) {
       deltanet_batch_fused_worker(tid);
       smp_barrier_reset(&sense);
-      if (l->ssm_out.type != GGML_TYPE_Q8_0) {
+      if (!dn_cur_prep_q8_0) {
         for (unsigned b = tid; b < batch_n; b += nw) {
-          prepare_q8_k_batch_slot(qwen_scratch_b.lin.dn_out[b], b,
-                                  l->ssm_out.width);
+          if (l->ssm_out.type == GGML_TYPE_Q8_0) {
+            prepare_q8_0_batch_slot(qwen_scratch_b.lin.dn_out[b], b,
+                                    l->ssm_out.width);
+          } else {
+            prepare_q8_k_batch_slot(qwen_scratch_b.lin.dn_out[b], b,
+                                    l->ssm_out.width);
+          }
         }
         smp_barrier_reset(&sense);
       }
@@ -5868,9 +5907,10 @@ static void model_forward_batch_worker(unsigned tid) {
       lin_idx++;
     } else {
       full_attn_heads_worker(tid);
-      smp_barrier_reset(&sense);
-      if (l->attn_output.type != GGML_TYPE_Q6_K &&
-          l->attn_output.type != GGML_TYPE_Q4_K) {
+      if (fa_cur_prep_q8k) {
+        smp_barrier_reset_swap_q8k_batch(&sense);
+      } else {
+        smp_barrier_reset(&sense);
         for (unsigned b = tid; b < batch_n; b += nw) {
           prepare_q8_0_batch_slot(qwen_scratch_c.full.attended[b], b,
                                   l->attn_output.width);
