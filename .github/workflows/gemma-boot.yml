@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       sweep:
-        description: Run the pinned guest, check review clients, publish a verified rebuild, or verify MoE
+        description: Run the pinned guest, check review clients, publish a verified rebuild, verify MoE, or verify Gemma 4
         type: choice
         default: metal
-        options: [metal, review, publish-metal, moe]
+        options: [metal, review, publish-metal, moe, gemma4]
       repack_tile4:
         description: Enable in-flight Q6K_TILE4 GGUF repacking (AIAH_METAL_REPACK_TILE4=1)
         type: boolean
@@ -1281,6 +1281,248 @@ jobs:
             scripts/boot/metal/check/moe.mts \
             --guest-dir "$MOE_GUEST" \
             --model "$MOE_GUEST/model.gguf" \
+            --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
+            --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
+            --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
+            --prompt "The capital of France is" \
+            --count 32
+      - name: Release the job's weight mount
+        if: always() && env.WEIGHTS_DIR != ''
+        run: |
+          if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR" || true; fi
+          rm -rf -- "$WEIGHTS_DIR"
+
+  gemma4:
+    if: inputs.sweep == 'gemma4'
+    name: Verify bare-metal Gemma 4 E2B 0-ULP parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      AIAH_METAL_MODEL_FAMILY: 'gemma4'
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Fetch Gemma 4 build and verification sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
+        shell: bash
+        run: |
+          fetch_tarball() {
+            if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
+              curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+            else
+              curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
+                || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+                  "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
+            fi
+          }
+          fetch_tarball \
+            | tar -xz --strip-components=1 --wildcards \
+              '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' \
+              '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Build aiah-kvm, Gemma 4 guest ELF, extract llama-server, and fetch Gemma 4 E2B GGUF
+        env:
+          TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          weights=$(AIAH_METAL_DISABLE_DRAFT=true AIAH_WEIGHTS_MODEL_BYTES=4294967296 bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096 metal)
+          gemma4_guest="$weights/gemma4"
+          mkdir -p "$gemma4_guest"
+          kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
+          kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c | sha256sum | awk '{print $1}')"
+          kvm_hit_file="$RUNNER_TEMP/gemma4-kvm.hit"
+          kvm_ready="$RUNNER_TEMP/gemma4-kvm.ready"
+          rm -f "$kvm_hit_file" "$kvm_ready"
+          {
+            echo "WEIGHTS_DIR=$weights"
+            echo "GEMMA4_GUEST=$gemma4_guest"
+            echo "AIAH_METAL_KVM_BIN=$kvm_dir/aiah-kvm"
+          } >> "$GITHUB_ENV"
+
+          # 1. Restore or build aiah-kvm and configure /dev/kvm permissions.
+          (
+            node scripts/boot/metal/restore-caches.mts \
+              --job --key "$kvm_key" --path "$kvm_dir" --ensure-dir --hit-file "$kvm_hit_file" --ready-file "$kvm_ready" || true
+            kvm_hit=$(cat "$kvm_hit_file" 2>/dev/null || echo false)
+            mkdir -p "$kvm_dir"
+            if [[ "${kvm_hit:-false}" == "true" && -x "$kvm_dir/aiah-kvm" ]]; then
+              bash scripts/boot/metal/setup-kvm.sh --udev-only
+            else
+              nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
+              node .vowen/scripts/cache/save.mts --key "$kvm_key" --path "$kvm_dir" || true
+            fi
+          ) &
+          kvm_pid=$!
+
+          # 2. Verify clang toolchain and compile AIAH_MODEL_GEMMA4 guest ELF.
+          (
+            packages=()
+            command -v gcc >/dev/null || packages+=(gcc)
+            command -v clang >/dev/null || packages+=(clang)
+            if (( ${#packages[@]} )); then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            fi
+            node -e 'import("./scripts/boot/metal/build/release.mts").then(m => m.buildGuest(process.argv[1], "gemma4"))' "$gemma4_guest"
+          ) &
+          elf_pid=$!
+
+          # 3. Extract pinned llama-server runtime from GHCR for 0-ULP reference parity.
+          (
+            runtime=$(awk '$1 == "runtime" {print $2}' scripts/smolmaxxing/images.pin)
+            root="$RUNNER_TEMP/runtime"
+            mkdir -p "$root"
+            source scripts/boot/ghcr.sh
+            ghcr_connect "$runtime"
+            cd "$root"
+            digest_img=${runtime##*@}
+            curl --retry 2 -fsS -H "Authorization: Bearer $auth" \
+              -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "$registry/manifests/$digest_img" -o manifest.json
+            echo "${digest_img#sha256:}  manifest.json" | sha256sum -c -
+            layer=$(jq -er '.layers[0].digest | select(test("^sha256:[0-9a-f]{64}$"))' manifest.json)
+            ghcr_extract_layer "$layer"
+          ) &
+          runtime_pid=$!
+
+          # 4. Resolve and parallel-range download a real Gemma 4 E2B GGUF (Q4_0 / Q8_0).
+          GEMMA4_OUT_PATH="$gemma4_guest/model.gguf" node -e '
+            (async () => {
+              const { open, rename, rm } = require("node:fs/promises");
+              const outPath = process.env.GEMMA4_OUT_PATH;
+              const tmpPath = outPath + ".part";
+              const repos = [
+                "ggml-org/gemma-4-E2B-it-GGUF",
+                "unsloth/gemma-4-E2B-it-GGUF",
+                "bartowski/google_gemma-4-E2B-it-GGUF",
+              ];
+              const prefs = [
+                /q4_0\.gguf$/i,
+                /q8_0\.gguf$/i,
+              ];
+              const maxBytes = 4 * 1024 ** 3;
+              let chosen = null;
+              for (const repo of repos) {
+                try {
+                  const r = await fetch(`https://huggingface.co/api/models/${repo}/tree/main`, {
+                    signal: AbortSignal.timeout(20000),
+                  });
+                  if (!r.ok) continue;
+                  const entries = await r.json();
+                  if (!Array.isArray(entries)) continue;
+                  const files = entries.filter(e =>
+                    e && e.type === "file" && typeof e.path === "string" &&
+                    e.path.toLowerCase().endsWith(".gguf") &&
+                    !e.path.includes("/") &&
+                    !/mmproj/i.test(e.path) &&
+                    !/-\d{5}-of-\d{5}\.gguf$/i.test(e.path) &&
+                    typeof e.size === "number" && e.size > 0 && e.size <= maxBytes
+                  );
+                  for (const re of prefs) {
+                    const hit = files.find(f => re.test(f.path));
+                    if (hit) {
+                      chosen = {
+                        repo,
+                        path: hit.path,
+                        size: hit.size,
+                        url: `https://huggingface.co/${repo}/resolve/main/${encodeURIComponent(hit.path)}`,
+                      };
+                      break;
+                    }
+                  }
+                  if (chosen) break;
+                } catch {}
+              }
+              if (!chosen) {
+                throw new Error("Could not resolve a compatible Gemma 4 E2B GGUF (Q4_0/Q8_0) from HuggingFace");
+              }
+              console.log(`Resolved Gemma 4 GGUF: ${chosen.repo}/${chosen.path} (${(chosen.size / 1024 ** 3).toFixed(2)} GiB)`);
+              let directUrl = chosen.url;
+              try {
+                const head = await fetch(chosen.url, { method: "HEAD", redirect: "follow", signal: AbortSignal.timeout(20000) });
+                if (head.ok && head.url && /^https?:\/\//.test(head.url)) directUrl = head.url;
+              } catch {}
+              const chunkSize = 32 * 1024 * 1024;
+              const jobs = [];
+              for (let off = 0; off < chosen.size; off += chunkSize) {
+                const end = Math.min(chosen.size - 1, off + chunkSize - 1);
+                jobs.push({ start: off, end });
+              }
+              const fh = await open(tmpPath, "w+", 0o600);
+              try {
+                await fh.truncate(chosen.size);
+                let nextIdx = 0;
+                const workerCount = Math.min(12, jobs.length);
+                const runWorker = async () => {
+                  for (;;) {
+                    const idx = nextIdx++;
+                    if (idx >= jobs.length) return;
+                    const job = jobs[idx];
+                    const expectedLen = job.end - job.start + 1;
+                    let activeUrl = directUrl;
+                    let buf = null;
+                    for (let attempt = 0; attempt < 4; attempt++) {
+                      try {
+                        const res = await fetch(activeUrl, {
+                          headers: { Range: `bytes=${job.start}-${job.end}` },
+                          signal: AbortSignal.timeout(60000),
+                        });
+                        if ((res.status === 400 || res.status === 403) && activeUrl !== chosen.url) {
+                          await res.body?.cancel();
+                          activeUrl = chosen.url;
+                          continue;
+                        }
+                        if (res.status !== 206) {
+                          await res.body?.cancel();
+                          throw new Error(`HTTP ${res.status}`);
+                        }
+                        const data = Buffer.from(await res.arrayBuffer());
+                        if (data.length !== expectedLen) {
+                          throw new Error(`Short chunk ${data.length} != ${expectedLen}`);
+                        }
+                        buf = data;
+                        break;
+                      } catch (err) {
+                        if (attempt === 3) throw err;
+                        await new Promise(r => setTimeout(r, 500 * 2 ** attempt));
+                      }
+                    }
+                    let written = 0;
+                    while (written < buf.length) {
+                      const w = await fh.write(buf, written, buf.length - written, job.start + written);
+                      if (w.bytesWritten <= 0) throw new Error("Short write staging Gemma 4 GGUF");
+                      written += w.bytesWritten;
+                    }
+                  }
+                };
+                await Promise.all(Array.from({ length: workerCount }, runWorker));
+              } catch (err) {
+                await fh.close().catch(() => {});
+                await rm(tmpPath, { force: true }).catch(() => {});
+                throw err;
+              }
+              await fh.close();
+              await rename(tmpPath, outPath);
+              console.log(`Downloaded Gemma 4 GGUF to ${outPath}`);
+            })().catch(err => {
+              console.error(err);
+              process.exit(1);
+            });
+          ' &
+          dl_pid=$!
+
+          wait "$kvm_pid" "$elf_pid" "$runtime_pid" "$dl_pid"
+      - name: Run Gemma 4 E2B bare-metal 0-ULP parity and throughput check
+        run: |
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+            scripts/boot/metal/check/gemma4.mts \
+            --guest-dir "$GEMMA4_GUEST" \
+            --model "$GEMMA4_GUEST/model.gguf" \
             --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
