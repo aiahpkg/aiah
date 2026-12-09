@@ -50,6 +50,10 @@ _Static_assert(DRAFT_CACHE_BASE == DRAFT_MODEL_BASE + 0x40000000ULL,
 // Qwen3.5-4B: 8 full-attention layers * 2 (K+V) * 4 kv_heads * 256 head_dim * 2B (fp16)
 #define CACHE_GLOBAL_BYTES(context)                                            \
   ((uint64_t)(context) * 1024ULL * 2ULL * 8ULL * 2ULL)
+#elif AIAH_MODEL_FAMILY == 3
+// OLMoE-1B-7B: 16 full-attention layers * 2 (K+V) * 16 kv_heads * 128 head_dim * 2B (fp16)
+#define CACHE_GLOBAL_BYTES(context)                                            \
+  ((uint64_t)(context) * 2048ULL * 2ULL * 16ULL * 2ULL)
 #else
 // Gemma 4 E2B: 3 global layers * 2 (K+V) * 1 kv_head * 512 head_dim * 2B (fp16)
 #define CACHE_GLOBAL_BYTES(context)                                            \

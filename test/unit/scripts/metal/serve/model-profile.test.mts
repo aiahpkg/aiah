@@ -31,6 +31,7 @@ import {
   MODEL_BASE_BYTES,
   MODEL_FAMILY_PROFILES,
   MODEL_MAX_BYTES,
+  MOE_PROFILE,
   mtpCacheLayout,
   mtpRamSlotSlices,
   mtpSlot0Slices,
@@ -167,6 +168,7 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     // Re-exports from serve.mts match constants.mts identity.
     expect(serveEntry.QWEN35_PROFILE).toBe(QWEN35_PROFILE)
     expect(serveEntry.GEMMA4_PROFILE).toBe(GEMMA4_PROFILE)
+    expect(serveEntry.MOE_PROFILE).toBe(MOE_PROFILE)
     expect(serveEntry.MODEL_FAMILY_PROFILES).toBe(MODEL_FAMILY_PROFILES)
     expect(serveEntry.DEFAULT_MODEL_FAMILY_PROFILE).toBe(
       DEFAULT_MODEL_FAMILY_PROFILE,
@@ -827,5 +829,73 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     expect(
       computeRamResidentMoeBudget(moeProfile, { freeRunnerRamBytes: -1 }).fits,
     ).toBe(false)
+  })
+
+  it('defines and resolves MOE_PROFILE (OLMoE / Qwen3-MoE) and computes its RAM-resident budget', () => {
+    const gib = 1024 ** 3
+    expect(Object.isFrozen(MOE_PROFILE)).toBe(true)
+    expect(Object.isFrozen(MOE_PROFILE.cache)).toBe(true)
+    expect(Object.isFrozen(MOE_PROFILE.moe)).toBe(true)
+    expect(MODEL_FAMILY_PROFILES.moe).toBe(MOE_PROFILE)
+    expect(MOE_PROFILE.id).toBe('moe')
+    expect(MOE_PROFILE.kernelFamilyId).toBe(3)
+    expect(MOE_PROFILE.displayName).toBe('OLMoE-1B-7B / Qwen3-MoE')
+    expect(MOE_PROFILE.context).toBe(4096)
+    expect(MOE_PROFILE.defaultContext).toBe(4096)
+    expect(MOE_PROFILE.vocabSize).toBe(50_304)
+    expect(MOE_PROFILE.prefixCacheAbi).toBe('moe-ram-v1')
+    expect(MOE_PROFILE.mtp).toBeNull()
+    expect(MOE_PROFILE.cache.fullLayers).toBe(16)
+    expect(MOE_PROFILE.cache.localLayers).toBe(0)
+    expect(MOE_PROFILE.cache.attnHeads).toBe(16)
+    expect(MOE_PROFILE.cache.kvHeads).toBe(16)
+    expect(MOE_PROFILE.cache.headDim).toBe(128)
+    expect(MOE_PROFILE.cache.kvDim).toBe(2048)
+    expect(MOE_PROFILE.cache.headSliceCount).toBe(512)
+    expect(MOE_PROFILE.cache.headRowBytes).toBe(256)
+    expect(MOE_PROFILE.moe).toEqual({
+      numExperts: 64,
+      activeExperts: 8,
+      expertFfnDim: 1024,
+      sharedExpertDim: 0,
+      routerGating: 'softmax',
+      normTopkProb: false,
+      hasRouterBias: false,
+      maxModelBytes: 6 * gib,
+    })
+
+    // Architecture & family resolution.
+    expect(resolveModelFamilyProfile('moe')).toBe(MOE_PROFILE)
+    expect(resolveModelFamilyProfile('olmoe')).toBe(MOE_PROFILE)
+    expect(resolveModelFamilyProfile('OLMoE')).toBe(MOE_PROFILE)
+    expect(resolveModelFamilyProfile('qwen3moe')).toBe(MOE_PROFILE)
+    expect(resolveModelFamilyProfile('qwen3_moe')).toBe(MOE_PROFILE)
+    expect(resolveModelFamilyProfile('qwen35moe')).toBe(MOE_PROFILE)
+    expect(tryResolveModelFamilyProfile('olmoe')).toBe(MOE_PROFILE)
+    expect(tryResolveModelFamilyProfile('qwen3moe')).toBe(MOE_PROFILE)
+    expect(tryResolveModelFamilyProfile('moe')).toBe(MOE_PROFILE)
+
+    // RAM-resident budget for MOE_PROFILE (6 GiB default model + 512 MiB KV cache).
+    const budget = computeRamResidentMoeBudget(MOE_PROFILE, {
+      freeRunnerRamBytes: 8 * gib,
+    })
+    const expectedCache = 16 * 2 * 4096 * 2048 * 2 + 16 * 4096 * 4
+    expect(budget.modelBytes).toBe(6 * gib)
+    expect(budget.cacheBytes).toBe(expectedCache)
+    expect(budget.draftBytes).toBe(0)
+    expect(budget.totalBytes).toBe(6 * gib + expectedCache)
+    expect(budget.fitsModelWindow).toBe(true)
+    expect(budget.fitsRunnerRam).toBe(true)
+    expect(budget.fits).toBe(true)
+    expect(budget.headroomWindowBytes).toBe(6 * gib)
+    expect(budget.headroomRunnerRamBytes).toBe(8 * gib - budget.totalBytes)
+
+    // Runner RAM too tight fails cleanly.
+    const tight = computeRamResidentMoeBudget(MOE_PROFILE, {
+      freeRunnerRamBytes: 6 * gib,
+    })
+    expect(tight.fitsModelWindow).toBe(true)
+    expect(tight.fitsRunnerRam).toBe(false)
+    expect(tight.fits).toBe(false)
   })
 })

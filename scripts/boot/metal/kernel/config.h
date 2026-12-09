@@ -12,6 +12,7 @@
 // model_checkpoint, model_forward).
 #define AIAH_MODEL_QWEN35 1
 #define AIAH_MODEL_GEMMA4 2
+#define AIAH_MODEL_MOE 3
 
 #ifndef AIAH_MODEL_FAMILY
 #define AIAH_MODEL_FAMILY AIAH_MODEL_QWEN35
@@ -61,6 +62,26 @@
 #define AIAH_EOS_ID_0 1u
 #define AIAH_EOS_ID_1 50u
 #define AIAH_EOS_ID_2 106u
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+#define AIAH_MODEL_NAME "OLMoE-1B-7B / Qwen3-MoE"
+#define AIAH_ENABLE_Q6_K 1
+#define AIAH_ENABLE_Q4_K 1
+#define AIAH_ENABLE_Q8_0 1
+#define AIAH_ENABLE_Q4_0 1
+#define AIAH_ENABLE_BF16 0
+#define AIAH_ENABLE_DELTANET 0
+#define AIAH_ENABLE_GQA_GATED 0
+#define AIAH_ENABLE_GQA_SWA 0
+#define AIAH_ENABLE_PLE 0
+#define AIAH_ENABLE_SWIGLU 1
+#define AIAH_ENABLE_GEGLU 0
+#define AIAH_ENABLE_PARTIAL_ROPE 0
+#define AIAH_ENABLE_MOE 1
+#define AIAH_ENABLE_BATCH_PREFILL 1
+#define AIAH_PREFILL_BATCH 64
+#define AIAH_EOS_ID_0 50279u
+#define AIAH_EOS_ID_1 151645u
+#define AIAH_EOS_ID_2 151643u
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
 #endif

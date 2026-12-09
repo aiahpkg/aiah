@@ -1,7 +1,7 @@
 // Publisher entry point. Normal launches always consume the GHCR pin.
 // Builds the bare-metal guest kernel for the configured model family
-// (AIAH_MODEL_FAMILY=qwen35 by default; gemma4 optional) with section GC so
-// unused model families and quantizations emit zero bytes into the ELF.
+// (AIAH_MODEL_FAMILY=qwen35 by default; gemma4 and moe optional) with section GC
+// so unused model families and quantizations emit zero bytes into the ELF.
 import { execFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'

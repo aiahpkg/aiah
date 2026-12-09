@@ -15,6 +15,8 @@
 #endif
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
 #include "gemma4.c"
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+#include "moe_model.c"
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
 #endif
@@ -1059,6 +1061,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       if (*s++ != '=')
         fail();
       model_index();
+      n_vocab = model_vocab_size();
       use_avx2 = enable_simd();
       init_half();
       print("Aiah weights ready (" AIAH_MODEL_NAME ")\n");
