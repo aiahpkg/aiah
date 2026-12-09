@@ -7664,7 +7664,7 @@ dot_q8_0_tile_batch_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
   }
 }
 
-__attribute__((target("avx2"))) AIAH_API void
+__attribute__((target("avx2,fma"))) AIAH_API void
 dot_q8_0_4tok_avx2(const uint8_t *p, unsigned width, unsigned b0, float *o0,
                    float *o1, float *o2, float *o3) {
   const int8_t *x0 = act_q8_0_batch[b0 + 0];
@@ -7683,10 +7683,22 @@ dot_q8_0_4tok_avx2(const uint8_t *p, unsigned width, unsigned b0, float *o0,
     float dw = half_value[d_bits];
     __m256i w = _mm256_loadu_si256((const __m256i *)(p + 2));
     __m256i aw = _mm256_abs_epi8(w);
-    t0 += (dw * s0[bi]) * (float)q8_0_avx2_block_sum(aw, w, x0 + i);
-    t1 += (dw * s1[bi]) * (float)q8_0_avx2_block_sum(aw, w, x1 + i);
-    t2 += (dw * s2[bi]) * (float)q8_0_avx2_block_sum(aw, w, x2 + i);
-    t3 += (dw * s3[bi]) * (float)q8_0_avx2_block_sum(aw, w, x3 + i);
+    t0 = _mm_cvtss_f32(
+        _mm_fmadd_ss(_mm_set_ss(dw * s0[bi]),
+                     _mm_set_ss((float)q8_0_avx2_block_sum(aw, w, x0 + i)),
+                     _mm_set_ss(t0)));
+    t1 = _mm_cvtss_f32(
+        _mm_fmadd_ss(_mm_set_ss(dw * s1[bi]),
+                     _mm_set_ss((float)q8_0_avx2_block_sum(aw, w, x1 + i)),
+                     _mm_set_ss(t1)));
+    t2 = _mm_cvtss_f32(
+        _mm_fmadd_ss(_mm_set_ss(dw * s2[bi]),
+                     _mm_set_ss((float)q8_0_avx2_block_sum(aw, w, x2 + i)),
+                     _mm_set_ss(t2)));
+    t3 = _mm_cvtss_f32(
+        _mm_fmadd_ss(_mm_set_ss(dw * s3[bi]),
+                     _mm_set_ss((float)q8_0_avx2_block_sum(aw, w, x3 + i)),
+                     _mm_set_ss(t3)));
     p += 34;
   }
   *o0 = t0;
@@ -8617,7 +8629,7 @@ dot_q8_0_tile_batch_avx512_vnni(const uint8_t *base, size_t row_bytes,
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c"))) AIAH_API void
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q8_0_4tok_avx512_vnni(const uint8_t *p, unsigned width, unsigned b0,
                           float *o0, float *o1, float *o2, float *o3) {
   const int8_t *x0 = act_q8_0_batch[b0 + 0];
@@ -8640,23 +8652,31 @@ dot_q8_0_4tok_avx512_vnni(const uint8_t *p, unsigned width, unsigned b0,
     int32_t a0, a1;
     q8_0_vnni_dot2(aw, neg, _mm512_load_si512((const void *)(x0 + i)), &a0,
                    &a1);
-    t0 += (dw0 * sc0[bi + 0u]) * (float)a0;
-    t0 += (dw1 * sc0[bi + 1u]) * (float)a1;
+    t0 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw0 * sc0[bi + 0u]),
+                                    _mm_set_ss((float)a0), _mm_set_ss(t0)));
+    t0 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw1 * sc0[bi + 1u]),
+                                    _mm_set_ss((float)a1), _mm_set_ss(t0)));
 
     q8_0_vnni_dot2(aw, neg, _mm512_load_si512((const void *)(x1 + i)), &a0,
                    &a1);
-    t1 += (dw0 * sc1[bi + 0u]) * (float)a0;
-    t1 += (dw1 * sc1[bi + 1u]) * (float)a1;
+    t1 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw0 * sc1[bi + 0u]),
+                                    _mm_set_ss((float)a0), _mm_set_ss(t1)));
+    t1 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw1 * sc1[bi + 1u]),
+                                    _mm_set_ss((float)a1), _mm_set_ss(t1)));
 
     q8_0_vnni_dot2(aw, neg, _mm512_load_si512((const void *)(x2 + i)), &a0,
                    &a1);
-    t2 += (dw0 * sc2[bi + 0u]) * (float)a0;
-    t2 += (dw1 * sc2[bi + 1u]) * (float)a1;
+    t2 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw0 * sc2[bi + 0u]),
+                                    _mm_set_ss((float)a0), _mm_set_ss(t2)));
+    t2 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw1 * sc2[bi + 1u]),
+                                    _mm_set_ss((float)a1), _mm_set_ss(t2)));
 
     q8_0_vnni_dot2(aw, neg, _mm512_load_si512((const void *)(x3 + i)), &a0,
                    &a1);
-    t3 += (dw0 * sc3[bi + 0u]) * (float)a0;
-    t3 += (dw1 * sc3[bi + 1u]) * (float)a1;
+    t3 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw0 * sc3[bi + 0u]),
+                                    _mm_set_ss((float)a0), _mm_set_ss(t3)));
+    t3 = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dw1 * sc3[bi + 1u]),
+                                    _mm_set_ss((float)a1), _mm_set_ss(t3)));
 
     p += 68;
   }
@@ -8782,7 +8802,7 @@ static inline void dot_q8_0_4tok(const uint8_t *p, unsigned width, unsigned b0,
     dot_q8_0_4tok_avx512_vnni(p, width, b0, o0, o1, o2, o3);
     return;
   }
-  if (use_avx2) {
+  if (use_avx2 && use_fma) {
     dot_q8_0_4tok_avx2(p, width, b0, o0, o1, o2, o3);
     return;
   }
@@ -10901,8 +10921,12 @@ silu_mul_avx512(float *dst, const float *g, const float *u, unsigned n) {
     __m512 uv = _mm512_loadu_ps(u + i);
     _mm512_storeu_ps(dst + i, _mm512_mul_ps(silu_avx512(gv), uv));
   }
-  for (; i < n; i++)
-    dst[i] = silu_f(g[i]) * u[i];
+  if (i < n) {
+    __mmask16 m = (__mmask16)((1u << (n - i)) - 1u);
+    __m512 gv = _mm512_maskz_loadu_ps(m, g + i);
+    __m512 uv = _mm512_maskz_loadu_ps(m, u + i);
+    _mm512_mask_storeu_ps(dst + i, m, _mm512_mul_ps(silu_avx512(gv), uv));
+  }
 }
 
 __attribute__((target("avx2,fma"))) static inline void
@@ -10913,8 +10937,18 @@ silu_mul_avx2(float *dst, const float *g, const float *u, unsigned n) {
     __m256 uv = _mm256_loadu_ps(u + i);
     _mm256_storeu_ps(dst + i, _mm256_mul_ps(silu_avx2(gv), uv));
   }
-  for (; i < n; i++)
-    dst[i] = silu_f(g[i]) * u[i];
+  if (i < n) {
+    unsigned rem = n - i;
+    float gt[8] = {0.0f}, ut[8] = {0.0f}, dt[8];
+    for (unsigned k = 0u; k < rem; k++) {
+      gt[k] = g[i + k];
+      ut[k] = u[i + k];
+    }
+    _mm256_storeu_ps(
+        dt, _mm256_mul_ps(silu_avx2(_mm256_loadu_ps(gt)), _mm256_loadu_ps(ut)));
+    for (unsigned k = 0u; k < rem; k++)
+      dst[i + k] = dt[k];
+  }
 }
 #endif
 
