@@ -495,7 +495,7 @@ async function inspectSnapshotHeader(
     const hdr = await readExact(fh, 32, 0)
     const magic = hdr.subarray(0, 8).toString('ascii')
     const version = hdr.readUInt32LE(8)
-    const flags = hdr.readUInt32LE(16)
+    const flags = hdr.readUInt32LE(12)
     assert.equal(
       magic,
       SNAPSHOT_V2_MAGIC,
