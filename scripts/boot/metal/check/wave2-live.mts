@@ -3,6 +3,9 @@
 //    (--snapshot-cow) boot latency & exact greedy token parity.
 // 2. SAMPLER_MULTIREQ 4-way lockstep batching (OP_RUN_LOCKSTEP across slots
 //    1..4 in ONE shared weight read) vs 4x serial execution exact parity.
+// 3. SAMPLER_MULTIREQ 4-way Shared-Prefix Radix KV + Speculative Lockstep
+//    (OP_PREFILL_SHARED + OP_SNAPSHOT_DN_SLOT + OP_RUN_LOCKSTEP_SPEC +
+//    OP_COMMIT_SPEC with mixed accept/reject rollback) vs 4x serial parity.
 import assert from 'node:assert/strict'
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
@@ -18,8 +21,12 @@ import { parseArgs } from 'node:util'
 import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
+  MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
   MULTIREQ_OP_RUN_LOCKSTEP,
+  MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+  MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
@@ -65,6 +72,24 @@ const DIVERGENT_PROMPTS: ReadonlyArray<readonly number[]> = [
   ],
 ]
 
+// 32-token shared Qwen3.5 prefix + 4 distinct 8-token suffixes (40 tokens each)
+// for Shared-Prefix Radix KV + Speculative Lockstep verification:
+// "<|im_start|>user\nWhat is 22 + 2?\nWhat is 35 + 5?\nWhat is 7 + 1 + "
+// followed by "{2|5|8|9}?<|im_end|>\n<|im_start|>assistant\n<think>".
+const RADIX_SHARED_PREFIX: readonly number[] = [
+  248_045, 846, 198,
+  3710, 369, 220, 17, 17, 478, 220, 17, 30, 198,
+  3710, 369, 220, 18, 20, 478, 220, 20, 30, 198,
+  3710, 369, 220, 22, 478, 220, 16, 478, 220,
+]
+
+const RADIX_SUFFIXES: ReadonlyArray<readonly number[]> = [
+  [17, 30, 248_046, 198, 248_045, 74_455, 198, 248_068],
+  [20, 30, 248_046, 198, 248_045, 74_455, 198, 248_068],
+  [23, 30, 248_046, 198, 248_045, 74_455, 198, 248_068],
+  [24, 30, 248_046, 198, 248_045, 74_455, 198, 248_068],
+]
+
 interface Wave2Config {
   readonly guestDir: string
   readonly modelPath: string
@@ -74,6 +99,7 @@ interface Wave2Config {
   readonly decodeSteps: number
   readonly skipSnapshot: boolean
   readonly skipLockstep: boolean
+  readonly skipRadixSpec: boolean
   readonly summaryFile: string | undefined
 }
 
@@ -101,6 +127,25 @@ interface LockstepCheckResult {
   readonly speedup: number
 }
 
+interface RadixSpecCheckResult {
+  readonly sharedPrefixLen: number
+  readonly suffixLen: number
+  readonly decodeSteps: number
+  readonly serialTotalMs: number
+  readonly radixSpecTotalMs: number
+  readonly sharedPrefillMs: number
+  readonly snapshotDnMs: number
+  readonly suffixWaveMs: number
+  readonly decodeWaves: number
+  readonly radixSpecDecodeWaveMs: readonly number[]
+  readonly radixSpecDecodeCycles: readonly number[]
+  readonly acceptedDrafts: number
+  readonly rejectedDrafts: number
+  readonly serialTokens: ReadonlyArray<readonly number[]>
+  readonly radixSpecTokens: ReadonlyArray<readonly number[]>
+  readonly speedup: number
+}
+
 function parsePositiveInt(raw: string, flag: string): number {
   const value = Number(raw)
   if (!Number.isInteger(value) || value < 1) {
@@ -123,6 +168,7 @@ function parseCliArgs(argv: readonly string[]): Wave2Config {
       'summary-file': { type: 'string' },
       'skip-snapshot': { type: 'boolean', default: false },
       'skip-lockstep': { type: 'boolean', default: false },
+      'skip-radix-spec': { type: 'boolean', default: false },
     },
   })
   const guestDir = values['guest-dir'] ? resolve(values['guest-dir']) : ''
@@ -169,6 +215,7 @@ function parseCliArgs(argv: readonly string[]): Wave2Config {
     decodeSteps,
     skipSnapshot: Boolean(values['skip-snapshot']),
     skipLockstep: Boolean(values['skip-lockstep']),
+    skipRadixSpec: Boolean(values['skip-radix-spec']),
     summaryFile,
   }
 }
@@ -720,10 +767,359 @@ async function verifyFourWayLockstep(
   }
 }
 
+interface RadixSpecDecodeLoopResult {
+  readonly decodeWaves: number
+  readonly decodeWaveMs: readonly number[]
+  readonly decodeCycles: readonly number[]
+  readonly acceptedDrafts: number
+  readonly rejectedDrafts: number
+}
+
+function buildRadixDecodeWaveBatch(
+  radixSpecTokens: ReadonlyArray<readonly number[]>,
+  serialTokens: ReadonlyArray<readonly number[]>,
+  slotIds: readonly number[],
+  positions: readonly number[],
+  decodeSteps: number,
+  decodeWaves: number,
+): {
+  readonly activeReqs: number[]
+  readonly activeSlots: number[]
+  readonly basePositions: number[]
+  readonly tokenCounts: number[]
+  readonly packedTokens: number[]
+  readonly plannedDrafts: Array<number | undefined>
+} {
+  const activeReqs: number[] = []
+  const activeSlots: number[] = []
+  const basePositions: number[] = []
+  const tokenCounts: number[] = []
+  const packedTokens: number[] = []
+  const plannedDrafts: Array<number | undefined> = []
+
+  for (let r = 0; r < 4; r++) {
+    const have = radixSpecTokens[r]!.length
+    const remaining = decodeSteps - have
+    if (remaining <= 0) {
+      continue
+    }
+    const rootTok = radixSpecTokens[r]![have - 1]!
+    activeReqs.push(r)
+    activeSlots.push(slotIds[r]!)
+    basePositions.push(positions[r]!)
+    if (remaining >= 2) {
+      const wantAccept = (r + decodeWaves) % 2 === 0
+      const expectedNext = serialTokens[r]![have]!
+      const draftTok = wantAccept
+        ? expectedNext
+        : expectedNext === 17
+          ? 18
+          : 17
+      tokenCounts.push(2)
+      packedTokens.push(rootTok, draftTok)
+      plannedDrafts.push(draftTok)
+    } else {
+      tokenCounts.push(1)
+      packedTokens.push(rootTok)
+      plannedDrafts.push(undefined)
+    }
+  }
+
+  return {
+    activeReqs,
+    activeSlots,
+    basePositions,
+    tokenCounts,
+    packedTokens,
+    plannedDrafts,
+  }
+}
+
+async function runRadixSpecDecodeWaves(
+  vm: WarmVmHandle,
+  sharedPrefixLen: number,
+  decodeSteps: number,
+  slotIds: readonly number[],
+  serialTokens: ReadonlyArray<readonly number[]>,
+  radixSpecTokens: number[][],
+  positions: number[],
+): Promise<RadixSpecDecodeLoopResult> {
+  const decodeWaveMs: number[] = []
+  const decodeCycles: number[] = []
+  let decodeWaves = 0
+  let acceptedDrafts = 0
+  let rejectedDrafts = 0
+
+  while (radixSpecTokens.some(seq => seq.length < decodeSteps)) {
+    const batch = buildRadixDecodeWaveBatch(
+      radixSpecTokens,
+      serialTokens,
+      slotIds,
+      positions,
+      decodeSteps,
+      decodeWaves,
+    )
+    const wave = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: batch.activeSlots.length,
+      sharedPrefixLen,
+      totalTokens: batch.packedTokens.length,
+      slotIds: batch.activeSlots,
+      basePositions: batch.basePositions,
+      tokenCounts: batch.tokenCounts,
+      tokens: batch.packedTokens,
+    })
+    assert.equal(
+      wave.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_RUN_LOCKSTEP_SPEC decode wave ${String(decodeWaves)} failed with status ${String(wave.output.status)}`,
+    )
+    assert.equal(
+      wave.output.nanMask,
+      0,
+      `NaN detected in 4-way Radix KV + spec decode wave ${String(decodeWaves)}`,
+    )
+    decodeWaves += 1
+    decodeWaveMs.push(Math.round(wave.elapsedMs * 10) / 10)
+    decodeCycles.push(wave.output.waveCycles)
+
+    const acceptCounts: number[] = []
+    let tokOff = 0
+    for (let i = 0; i < batch.activeReqs.length; i++) {
+      const r = batch.activeReqs[i]!
+      const cnt = batch.tokenCounts[i]!
+      const draftTok = batch.plannedDrafts[i]
+      const pred0 = wave.output.argmaxOut[tokOff]!
+      radixSpecTokens[r]!.push(pred0)
+      if (cnt === 2 && draftTok !== undefined && pred0 === draftTok) {
+        radixSpecTokens[r]!.push(wave.output.argmaxOut[tokOff + 1]!)
+        acceptCounts.push(2)
+        positions[r]! += 2
+        acceptedDrafts += 1
+      } else {
+        acceptCounts.push(1)
+        positions[r]! += 1
+        if (cnt === 2) {
+          rejectedDrafts += 1
+        }
+      }
+      tokOff += cnt
+    }
+
+    const commit = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_COMMIT_SPEC,
+      nReqs: batch.activeSlots.length,
+      sharedPrefixLen,
+      totalTokens: 0,
+      slotIds: batch.activeSlots,
+      tokenCounts: acceptCounts,
+    })
+    assert.equal(
+      commit.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_COMMIT_SPEC decode wave ${String(decodeWaves - 1)} failed with status ${String(commit.output.status)}`,
+    )
+  }
+
+  return {
+    decodeWaves,
+    decodeWaveMs,
+    decodeCycles,
+    acceptedDrafts,
+    rejectedDrafts,
+  }
+}
+
+async function verifyFourWayRadixSpec(
+  config: Wave2Config,
+  mappedBytes: number,
+  ramSize: number,
+): Promise<RadixSpecCheckResult> {
+  const vm = await startWarmVm({ config, mappedBytes, ramSize })
+  try {
+    const sharedPrefixLen = RADIX_SHARED_PREFIX.length
+    const suffixLen = RADIX_SUFFIXES[0]!.length
+    assert.equal(sharedPrefixLen, 32)
+    assert.equal(suffixLen, 8)
+
+    const fullPrompts = RADIX_SUFFIXES.map(suffix => {
+      assert.equal(suffix.length, suffixLen)
+      return [...RADIX_SHARED_PREFIX, ...suffix]
+    })
+
+    const serialTokens: number[][] = []
+    let serialTotalMs = 0
+    for (const prompt of fullPrompts) {
+      const res = await vm.runSerial(prompt, config.decodeSteps)
+      assert.equal(
+        res.tokens.length,
+        config.decodeSteps,
+        `Radix serial prompt generated ${String(res.tokens.length)} tokens, expected ${String(config.decodeSteps)}`,
+      )
+      serialTokens.push(res.tokens)
+      serialTotalMs += res.elapsedMs
+    }
+
+    const slotIds = [1, 2, 3, 4]
+    const radixSpecTokens: number[][] = [[], [], [], []]
+    const positions = [
+      sharedPrefixLen + suffixLen,
+      sharedPrefixLen + suffixLen,
+      sharedPrefixLen + suffixLen,
+      sharedPrefixLen + suffixLen,
+    ]
+    const radixStart = performance.now()
+
+    // 1. Prefill the 32-token shared prefix ONCE into slot 0 (zero duplicated
+    //    prefix compute across the 4 divergent requests).
+    const prefillShared = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_PREFILL_SHARED,
+      nReqs: 1,
+      sharedPrefixLen: 0,
+      totalTokens: sharedPrefixLen,
+      slotIds: [0],
+      basePositions: [0],
+      tokenCounts: [sharedPrefixLen],
+      tokens: RADIX_SHARED_PREFIX,
+    })
+    assert.equal(
+      prefillShared.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_PREFILL_SHARED failed with status ${String(prefillShared.output.status)}`,
+    )
+    assert.equal(
+      prefillShared.output.nanMask,
+      0,
+      'NaN detected in OP_PREFILL_SHARED',
+    )
+
+    // 2. Snapshot live slot-0 DeltaNet + conv1d state into slots 1..4 in ONE
+    //    IPC round-trip (leaving shared prefix KV in slot 0 without copying).
+    const snapshotDn = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_SNAPSHOT_DN_SLOT,
+      nReqs: 4,
+      sharedPrefixLen,
+      totalTokens: 0,
+      slotIds,
+    })
+    assert.equal(
+      snapshotDn.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_SNAPSHOT_DN_SLOT failed with status ${String(snapshotDn.output.status)}`,
+    )
+    assert.equal(
+      snapshotDn.output.nanMask,
+      0,
+      'NaN detected in OP_SNAPSHOT_DN_SLOT',
+    )
+
+    // 3. Prefill all 4 private 8-token suffixes in ONE OP_RUN_LOCKSTEP_SPEC
+    //    wave (32 packed tokens total) + OP_COMMIT_SPEC.
+    const suffixWave = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: 4,
+      sharedPrefixLen,
+      totalTokens: 4 * suffixLen,
+      slotIds,
+      basePositions: [
+        sharedPrefixLen,
+        sharedPrefixLen,
+        sharedPrefixLen,
+        sharedPrefixLen,
+      ],
+      tokenCounts: [suffixLen, suffixLen, suffixLen, suffixLen],
+      tokens: RADIX_SUFFIXES.flat(),
+    })
+    assert.equal(
+      suffixWave.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_RUN_LOCKSTEP_SPEC suffix prefill failed with status ${String(suffixWave.output.status)}`,
+    )
+    assert.equal(
+      suffixWave.output.nanMask,
+      0,
+      `NaN detected in 4-way Radix KV suffix wave (nanMask=${String(suffixWave.output.nanMask)})`,
+    )
+
+    const suffixCommit = await vm.runMultiReqWave({
+      op: MULTIREQ_OP_COMMIT_SPEC,
+      nReqs: 4,
+      sharedPrefixLen,
+      totalTokens: 0,
+      slotIds,
+      tokenCounts: [suffixLen, suffixLen, suffixLen, suffixLen],
+    })
+    assert.equal(
+      suffixCommit.output.status,
+      MULTIREQ_STATUS_DONE,
+      `OP_COMMIT_SPEC suffix commit failed with status ${String(suffixCommit.output.status)}`,
+    )
+
+    for (let r = 0; r < 4; r++) {
+      radixSpecTokens[r]!.push(
+        suffixWave.output.argmaxOut[r * suffixLen + (suffixLen - 1)]!,
+      )
+    }
+
+    // 4. Speculative lockstep decode waves (2 tokens per request where >= 2
+    //    tokens remain: 1 root + 1 draft, exercising BOTH accept and reject
+    //    rollback paths across concurrent slots) + exact OP_COMMIT_SPEC.
+    const decodeLoop = await runRadixSpecDecodeWaves(
+      vm,
+      sharedPrefixLen,
+      config.decodeSteps,
+      slotIds,
+      serialTokens,
+      radixSpecTokens,
+      positions,
+    )
+
+    const radixSpecTotalMs = performance.now() - radixStart
+    if (config.decodeSteps >= 3) {
+      assert.ok(
+        decodeLoop.acceptedDrafts > 0 && decodeLoop.rejectedDrafts > 0,
+        `Expected both accept (${String(decodeLoop.acceptedDrafts)}) and reject (${String(decodeLoop.rejectedDrafts)}) spec paths to execute`,
+      )
+    }
+    for (let r = 0; r < 4; r++) {
+      assert.deepEqual(
+        radixSpecTokens[r],
+        serialTokens[r],
+        `4-way Radix KV + spec slot ${String(r + 1)} diverged from serial execution`,
+      )
+    }
+
+    const speedup =
+      radixSpecTotalMs > 0 ? serialTotalMs / radixSpecTotalMs : 0
+
+    return {
+      sharedPrefixLen,
+      suffixLen,
+      decodeSteps: config.decodeSteps,
+      serialTotalMs: Math.round(serialTotalMs * 10) / 10,
+      radixSpecTotalMs: Math.round(radixSpecTotalMs * 10) / 10,
+      sharedPrefillMs: Math.round(prefillShared.elapsedMs * 10) / 10,
+      snapshotDnMs: Math.round(snapshotDn.elapsedMs * 10) / 10,
+      suffixWaveMs: Math.round(suffixWave.elapsedMs * 10) / 10,
+      decodeWaves: decodeLoop.decodeWaves,
+      radixSpecDecodeWaveMs: decodeLoop.decodeWaveMs,
+      radixSpecDecodeCycles: decodeLoop.decodeCycles,
+      acceptedDrafts: decodeLoop.acceptedDrafts,
+      rejectedDrafts: decodeLoop.rejectedDrafts,
+      serialTokens,
+      radixSpecTokens,
+      speedup: Math.round(speedup * 100) / 100,
+    }
+  } finally {
+    await vm.close()
+  }
+}
+
 async function appendSummary(
   summaryFile: string | undefined,
   snapshot: SnapshotCheckResult | undefined,
   lockstep: LockstepCheckResult | undefined,
+  radixSpec: RadixSpecCheckResult | undefined,
 ): Promise<void> {
   if (!summaryFile) {
     return
@@ -740,6 +1136,11 @@ async function appendSummary(
   if (lockstep) {
     lines.push(
       `| 4-Way \`SAMPLER_MULTIREQ\` Lockstep | PASS | \`${lockstep.lockstepAvgWaveMs} ms/wave\` (\`${lockstep.lockstepTotalMs} ms\` vs \`${lockstep.serialTotalMs} ms\` 4x serial, \`${lockstep.speedup}x\`) | \`4/4\` slots exact |`,
+    )
+  }
+  if (radixSpec) {
+    lines.push(
+      `| 4-Way Radix KV + Spec Wave (\`${radixSpec.sharedPrefixLen}+${radixSpec.suffixLen}\`) | PASS | \`${radixSpec.radixSpecTotalMs} ms\` vs \`${radixSpec.serialTotalMs} ms\` 4x serial (\`${radixSpec.speedup}x\`; accept=\`${radixSpec.acceptedDrafts}\`, reject=\`${radixSpec.rejectedDrafts}\`) | \`4/4\` slots exact |`,
     )
   }
   lines.push('')
@@ -772,6 +1173,14 @@ async function main(): Promise<void> {
     )
   }
 
+  let radixSpecResult: RadixSpecCheckResult | undefined
+  if (!config.skipRadixSpec) {
+    radixSpecResult = await verifyFourWayRadixSpec(config, mappedBytes, ramSize)
+    console.log(
+      `4-way Radix KV + spec wave: ${radixSpecResult.radixSpecTotalMs} ms total vs 4x serial ${radixSpecResult.serialTotalMs} ms (${radixSpecResult.speedup}x speedup; shared=${radixSpecResult.sharedPrefillMs} ms, snap=${radixSpecResult.snapshotDnMs} ms, suffix=${radixSpecResult.suffixWaveMs} ms, accept=${radixSpecResult.acceptedDrafts}, reject=${radixSpecResult.rejectedDrafts}) — 4/4 slots 0-ULP exact`,
+    )
+  }
+
   console.log(
     JSON.stringify({
       wave2Live: {
@@ -779,10 +1188,16 @@ async function main(): Promise<void> {
         context: config.context,
         snapshot: snapshotResult,
         lockstep: lockstepResult,
+        radixSpec: radixSpecResult,
       },
     }),
   )
-  await appendSummary(config.summaryFile, snapshotResult, lockstepResult)
+  await appendSummary(
+    config.summaryFile,
+    snapshotResult,
+    lockstepResult,
+    radixSpecResult,
+  )
 }
 
 await main()

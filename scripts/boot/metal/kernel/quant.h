@@ -9943,6 +9943,24 @@ static inline int smp_next_range_static80(unsigned tid, unsigned total,
   return 1;
 }
 
+static inline void lm_top2_update(unsigned *best_id, float *best_val,
+                                  float *second_val, int *found, unsigned id,
+                                  float v) {
+  if (*found == 0) {
+    *best_val = v;
+    *best_id = id;
+    *found = 1;
+  } else if (v > *best_val || (v == *best_val && id < *best_id)) {
+    *second_val = *best_val;
+    *best_val = v;
+    *best_id = id;
+    *found = 2;
+  } else if (*found == 1 || v > *second_val) {
+    *second_val = v;
+    *found = 2;
+  }
+}
+
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
 #if AIAH_DEF_AVX512
 __attribute__((noinline,
@@ -9951,10 +9969,12 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
                                unsigned width, unsigned start, unsigned end,
                                float *out, int ignore_eos,
                                unsigned *best_id_io, float *best_val_io,
-                               int *found_io, int *nan_io) {
+                               float *second_val_io, int *found_io,
+                               int *nan_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
+  float local_second_val = *second_val_io;
   int local_found = *found_io;
   int local_nan = *nan_io;
   int used_stream = 0;
@@ -9986,8 +10006,9 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
     if (nan_m)
       local_nan = 1;
     __mmask16 cand_m =
-        local_found
-            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_best_val), _CMP_GE_OQ)
+        (local_found >= 2)
+            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_second_val),
+                                 _CMP_GE_OQ)
             : (nan_m ^ (uint16_t)0xffffu);
     if (__builtin_expect(cand_m != 0u, 0)) {
       for (unsigned k = 0u; k < 16u; k++) {
@@ -9997,12 +10018,8 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        }
+        lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                       &local_found, id, v);
       }
     }
   }
@@ -10018,15 +10035,12 @@ matvec_q6k_16rows_track_avx512(const uint8_t *base, size_t row_bytes,
     }
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    }
+    lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                   &local_found, r, v);
   }
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
+  *second_val_io = local_second_val;
   *found_io = local_found;
   *nan_io = local_nan;
 }
@@ -10042,11 +10056,13 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
                                         unsigned width, unsigned start,
                                         unsigned end, float *out,
                                         int ignore_eos, unsigned *best_id_io,
-                                        float *best_val_io, int *found_io,
+                                        float *best_val_io,
+                                        float *second_val_io, int *found_io,
                                         int *nan_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
+  float local_second_val = *second_val_io;
   int local_found = *found_io;
   int local_nan = *nan_io;
   int used_stream = 0;
@@ -10079,8 +10095,9 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
     if (nan_m)
       local_nan = 1;
     __mmask16 cand_m =
-        local_found
-            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_best_val), _CMP_GE_OQ)
+        (local_found >= 2)
+            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_second_val),
+                                 _CMP_GE_OQ)
             : (nan_m ^ (uint16_t)0xffffu);
     if (__builtin_expect(cand_m != 0u, 0)) {
       for (unsigned k = 0u; k < 16u; k++) {
@@ -10090,12 +10107,8 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        }
+        lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                       &local_found, id, v);
       }
     }
   }
@@ -10112,15 +10125,12 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
     }
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    }
+    lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                   &local_found, r, v);
   }
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
+  *second_val_io = local_second_val;
   *found_io = local_found;
   *nan_io = local_nan;
 }
@@ -10129,12 +10139,12 @@ matvec_q6k_16rows_track_slot0_u8_avx512(const uint8_t *base, size_t row_bytes,
 extern void matvec_q6k_16rows_track_avx512(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
     unsigned end, float *out, int ignore_eos, unsigned *best_id_io,
-    float *best_val_io, int *found_io, int *nan_io);
+    float *best_val_io, float *second_val_io, int *found_io, int *nan_io);
 #if AIAH_ENABLE_BATCH_PREFILL
 extern void matvec_q6k_16rows_track_slot0_u8_avx512(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
     unsigned end, float *out, int ignore_eos, unsigned *best_id_io,
-    float *best_val_io, int *found_io, int *nan_io);
+    float *best_val_io, float *second_val_io, int *found_io, int *nan_io);
 #endif
 #endif // AIAH_DEF_AVX512
 
@@ -10143,10 +10153,12 @@ __attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
                             unsigned width, unsigned start, unsigned end,
                             float *out, int ignore_eos, unsigned *best_id_io,
-                            float *best_val_io, int *found_io, int *nan_io) {
+                            float *best_val_io, float *second_val_io,
+                            int *found_io, int *nan_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
+  float local_second_val = *second_val_io;
   int local_found = *found_io;
   int local_nan = *nan_io;
   int used_stream = 0;
@@ -10171,9 +10183,9 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
     if (nan_m)
       local_nan = 1;
     int cand_m =
-        local_found
+        (local_found >= 2)
             ? _mm256_movemask_ps(_mm256_cmp_ps(
-                  vb, _mm256_set1_ps(local_best_val), _CMP_GE_OQ))
+                  vb, _mm256_set1_ps(local_second_val), _CMP_GE_OQ))
             : (nan_m ^ 0xff);
     if (__builtin_expect(cand_m != 0, 0)) {
       for (unsigned k = 0u; k < 8u; k++) {
@@ -10183,12 +10195,8 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        }
+        lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                       &local_found, id, v);
       }
     }
   }
@@ -10204,15 +10212,12 @@ matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
     }
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    }
+    lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                   &local_found, r, v);
   }
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
+  *second_val_io = local_second_val;
   *found_io = local_found;
   *nan_io = local_nan;
 }
@@ -10226,10 +10231,12 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
                                      unsigned width, unsigned start,
                                      unsigned end, float *out, int ignore_eos,
                                      unsigned *best_id_io, float *best_val_io,
-                                     int *found_io, int *nan_io) {
+                                     float *second_val_io, int *found_io,
+                                     int *nan_io) {
   unsigned r = start;
   unsigned local_best_id = *best_id_io;
   float local_best_val = *best_val_io;
+  float local_second_val = *second_val_io;
   int local_found = *found_io;
   int local_nan = *nan_io;
   int used_stream = 0;
@@ -10254,9 +10261,9 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
     if (nan_m)
       local_nan = 1;
     int cand_m =
-        local_found
+        (local_found >= 2)
             ? _mm256_movemask_ps(_mm256_cmp_ps(
-                  vb, _mm256_set1_ps(local_best_val), _CMP_GE_OQ))
+                  vb, _mm256_set1_ps(local_second_val), _CMP_GE_OQ))
             : (nan_m ^ 0xff);
     if (__builtin_expect(cand_m != 0, 0)) {
       for (unsigned k = 0u; k < 8u; k++) {
@@ -10266,12 +10273,8 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
         unsigned id = r + k;
         if (ignore_eos && aiah_is_eos_id(id))
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        }
+        lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                       &local_found, id, v);
       }
     }
   }
@@ -10288,15 +10291,12 @@ matvec_q6k_8rows_track_slot0_u8_avx2(const uint8_t *base, size_t row_bytes,
     }
     if (ignore_eos && aiah_is_eos_id(r))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && r < local_best_id)) {
-      local_best_val = v;
-      local_best_id = r;
-      local_found = 1;
-    }
+    lm_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                   &local_found, r, v);
   }
   *best_id_io = local_best_id;
   *best_val_io = local_best_val;
+  *second_val_io = local_second_val;
   *found_io = local_found;
   *nan_io = local_nan;
 }
@@ -10306,13 +10306,14 @@ extern void matvec_q6k_8rows_track_avx2(const uint8_t *base, size_t row_bytes,
                                         unsigned width, unsigned start,
                                         unsigned end, float *out,
                                         int ignore_eos, unsigned *best_id_io,
-                                        float *best_val_io, int *found_io,
+                                        float *best_val_io,
+                                        float *second_val_io, int *found_io,
                                         int *nan_io);
 #if AIAH_ENABLE_BATCH_PREFILL
 extern void matvec_q6k_8rows_track_slot0_u8_avx2(
     const uint8_t *base, size_t row_bytes, unsigned width, unsigned start,
     unsigned end, float *out, int ignore_eos, unsigned *best_id_io,
-    float *best_val_io, int *found_io, int *nan_io);
+    float *best_val_io, float *second_val_io, int *found_io, int *nan_io);
 #endif
 #endif // AIAH_DEF_AVX2
 #endif
@@ -10471,6 +10472,8 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
   unsigned chunk = rows > 8192u ? 512u : (rows <= 64u ? 8u : 32u);
   unsigned local_best_id = 0;
   float local_best_val = -1e30f;
+  float local_second_val = -1e30f;
+  (void)local_second_val;
   int local_found = 0;
   int local_nan = 0;
   int did_static = 0;
@@ -10492,26 +10495,29 @@ matvec_worker_direct(unsigned tid, Tensor t, float *out,
         tracked_inline = 1;
         matvec_q6k_16rows_track_slot0_u8_avx512(
             base, row_bytes, t.width, start, end, out, ignore_eos,
-            &local_best_id, &local_best_val, &local_found, &local_nan);
+            &local_best_id, &local_best_val, &local_second_val, &local_found,
+            &local_nan);
       } else if (track == 2 && quant_batch_u8_act && use_avx2 && use_fma &&
                  use_f16c) {
         tracked_inline = 1;
         matvec_q6k_8rows_track_slot0_u8_avx2(
             base, row_bytes, t.width, start, end, out, ignore_eos,
-            &local_best_id, &local_best_val, &local_found, &local_nan);
+            &local_best_id, &local_best_val, &local_second_val, &local_found,
+            &local_nan);
       } else
 #endif
       if (track && use_avx512_vnni) {
         tracked_inline = 1;
         matvec_q6k_16rows_track_avx512(base, row_bytes, t.width, start, end,
                                        out, ignore_eos, &local_best_id,
-                                       &local_best_val, &local_found,
-                                       &local_nan);
+                                       &local_best_val, &local_second_val,
+                                       &local_found, &local_nan);
       } else if (track && use_avx2 && use_fma && use_f16c) {
         tracked_inline = 1;
         matvec_q6k_8rows_track_avx2(base, row_bytes, t.width, start, end, out,
                                     ignore_eos, &local_best_id, &local_best_val,
-                                    &local_found, &local_nan);
+                                    &local_second_val, &local_found,
+                                    &local_nan);
       } else
 #endif
       if (track && !out) {
@@ -11474,6 +11480,8 @@ AIAH_API float *mv_lm_slot0_logits;
 AIAH_API int mv_lm_slot0_has_i8;
 AIAH_API unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
 AIAH_API float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
+AIAH_API float mv_lm_second_val[QUANT_SPEC_MAX_BATCH];
+AIAH_API float mv_lm_slot_margin[QUANT_SPEC_MAX_BATCH];
 AIAH_API int mv_lm_found[QUANT_SPEC_MAX_BATCH];
 AIAH_API int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
 // B3 Exact Early-Mismatch Slot Pruning state:
@@ -11505,6 +11513,8 @@ extern float *mv_lm_slot0_logits;
 extern int mv_lm_slot0_has_i8;
 extern unsigned mv_lm_best_id[QUANT_SPEC_MAX_BATCH];
 extern float mv_lm_best_val[QUANT_SPEC_MAX_BATCH];
+extern float mv_lm_second_val[QUANT_SPEC_MAX_BATCH];
+extern float mv_lm_slot_margin[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_found[QUANT_SPEC_MAX_BATCH];
 extern int mv_lm_nan[QUANT_SPEC_MAX_BATCH];
 extern MvLmActiveLimitLine mv_lm_active_limit_line
@@ -12862,7 +12872,8 @@ lm_update_tile16_avx512(unsigned r_base,
                         const float lm_tile[16][AIAH_PREFILL_BATCH],
                         unsigned batch_n, int ignore_eos, float *slot0,
                         uint64_t forced_skip_mask, unsigned *local_id,
-                        float *local_val, int *local_found, int *local_nan) {
+                        float *local_val, float *local_second_val,
+                        int *local_found, int *local_nan) {
   if (slot0) {
     __m512 v0 = _mm512_setr_ps(
         lm_tile[0][0], lm_tile[1][0], lm_tile[2][0], lm_tile[3][0],
@@ -12877,6 +12888,7 @@ lm_update_tile16_avx512(unsigned r_base,
   unsigned eos_mask = ignore_eos ? aiah_eos_tile_mask(r_base, 16u) : 0u;
   const __m512i zero_i = _mm512_setzero_si512();
   const __m512i one_i = _mm512_set1_epi32(1);
+  const __m512i two_i = _mm512_set1_epi32(2);
   for (unsigned b0 = 0u; b0 < batch_n; b0 += 16u) {
     unsigned rem = batch_n - b0;
     __mmask16 m = (rem >= 16u) ? (__mmask16)0xffffu
@@ -12886,9 +12898,11 @@ lm_update_tile16_avx512(unsigned r_base,
     if (!m)
       continue;
     __m512 best_v = _mm512_maskz_loadu_ps(m, local_val + b0);
+    __m512 second_v = _mm512_maskz_loadu_ps(m, local_second_val + b0);
     __m512i best_id = _mm512_maskz_loadu_epi32(m, local_id + b0);
-    __mmask16 found_m = _mm512_mask_cmpneq_epi32_mask(
-        m, _mm512_maskz_loadu_epi32(m, local_found + b0), zero_i);
+    __m512i found_cnt = _mm512_maskz_loadu_epi32(m, local_found + b0);
+    __mmask16 found_m = _mm512_mask_cmpneq_epi32_mask(m, found_cnt, zero_i);
+    __mmask16 found2_m = _mm512_mask_cmpge_epi32_mask(m, found_cnt, two_i);
     __mmask16 nan_m = 0;
     for (unsigned rr = 0u; rr < 16u; rr++) {
       __m512 v = _mm512_loadu_ps(lm_tile[rr] + b0);
@@ -12896,23 +12910,40 @@ lm_update_tile16_avx512(unsigned r_base,
       nan_m |= rnan;
       if ((eos_mask >> rr) & 1u)
         continue;
-      __mmask16 unfound = (m & (__mmask16)~rnan) & (__mmask16)~found_m;
-      __mmask16 ge = _mm512_mask_cmp_ps_mask(found_m, v, best_v, _CMP_GE_OQ);
-      __mmask16 cand = ge | unfound;
+      __mmask16 valid_m = m & (__mmask16)~rnan;
+      __mmask16 need2 = valid_m & (__mmask16)~found2_m;
+      __mmask16 ge2 = _mm512_mask_cmp_ps_mask(found2_m & valid_m, v, second_v,
+                                              _CMP_GE_OQ);
+      __mmask16 cand = ge2 | need2;
       if (__builtin_expect(cand != 0u, 0)) {
         __m512i rid_v = _mm512_set1_epi32((int)(r_base + rr));
-        __mmask16 gt = _mm512_mask_cmp_ps_mask(ge, v, best_v, _CMP_GT_OQ);
-        __mmask16 eq = _mm512_mask_cmp_ps_mask(ge, v, best_v, _CMP_EQ_OQ);
-        __mmask16 lt_id = _mm512_mask_cmplt_epu32_mask(eq, rid_v, best_id);
-        __mmask16 upd = unfound | gt | lt_id;
-        best_v = _mm512_mask_mov_ps(best_v, upd, v);
-        best_id = _mm512_mask_mov_epi32(best_id, upd, rid_v);
-        found_m |= upd;
+        __mmask16 unfound = valid_m & (__mmask16)~found_m;
+        __mmask16 f_cand = cand & found_m;
+        __mmask16 gt_best =
+            _mm512_mask_cmp_ps_mask(f_cand, v, best_v, _CMP_GT_OQ);
+        __mmask16 eq_best =
+            _mm512_mask_cmp_ps_mask(f_cand, v, best_v, _CMP_EQ_OQ);
+        __mmask16 lt_id = _mm512_mask_cmplt_epu32_mask(eq_best, rid_v, best_id);
+        __mmask16 upd_best = unfound | gt_best | lt_id;
+        __mmask16 demote = upd_best & found_m;
+        __mmask16 not_best = f_cand & (__mmask16)~upd_best;
+        __mmask16 gt_sec = _mm512_mask_cmp_ps_mask(
+            not_best & found2_m, v, second_v, _CMP_GT_OQ);
+        __mmask16 upd_sec_direct = (not_best & (__mmask16)~found2_m) | gt_sec;
+        second_v = _mm512_mask_mov_ps(second_v, demote, best_v);
+        second_v = _mm512_mask_mov_ps(second_v, upd_sec_direct, v);
+        best_v = _mm512_mask_mov_ps(best_v, upd_best, v);
+        best_id = _mm512_mask_mov_epi32(best_id, upd_best, rid_v);
+        found2_m |= demote | upd_sec_direct;
+        found_m |= upd_best;
       }
     }
     _mm512_mask_storeu_ps(local_val + b0, m, best_v);
+    _mm512_mask_storeu_ps(local_second_val + b0, m, second_v);
     _mm512_mask_storeu_epi32(local_id + b0, m, best_id);
-    _mm512_mask_storeu_epi32(local_found + b0, found_m, one_i);
+    __m512i out_found = _mm512_mask_mov_epi32(zero_i, found_m, one_i);
+    out_found = _mm512_mask_mov_epi32(out_found, found2_m, two_i);
+    _mm512_mask_storeu_epi32(local_found + b0, m, out_found);
     if (__builtin_expect(nan_m != 0u, 0))
       _mm512_mask_storeu_epi32(local_nan + b0, nan_m, one_i);
   }
@@ -12922,7 +12953,8 @@ __attribute__((noinline, target("avx512f"))) static void
 lm_update_tbuf16_avx512(unsigned r_base, const float t_buf[][16],
                         unsigned batch_n, int ignore_eos, float *slot0,
                         uint64_t forced_skip_mask, unsigned *local_id,
-                        float *local_val, int *local_found, int *local_nan) {
+                        float *local_val, float *local_second_val,
+                        int *local_found, int *local_nan) {
   if (slot0) {
     __m512 v0 = _mm512_load_ps(t_buf[0]);
     if (((uintptr_t)(slot0 + r_base) & 63u) == 0u)
@@ -12941,22 +12973,17 @@ lm_update_tbuf16_avx512(unsigned r_base, const float t_buf[][16],
     if (nan_m)
       local_nan[b] = 1;
     __mmask16 cand_m =
-        local_found[b]
-            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_val[b]), _CMP_GE_OQ)
+        (local_found[b] >= 2)
+            ? _mm512_cmp_ps_mask(vb, _mm512_set1_ps(local_second_val[b]),
+                                 _CMP_GE_OQ)
             : (__mmask16)(~nan_m);
     cand_m &= (__mmask16)~(eos_mask | nan_m);
     if (__builtin_expect(cand_m != 0u, 0)) {
       for (unsigned rr = 0u; rr < 16u; rr++) {
         if (!((cand_m >> rr) & 1u))
           continue;
-        float v_ = t_buf[b][rr];
-        unsigned rid_ = r_base + rr;
-        if (!local_found[b] || v_ > local_val[b] ||
-            (v_ == local_val[b] && rid_ < local_id[b])) {
-          local_val[b] = v_;
-          local_id[b] = rid_;
-          local_found[b] = 1;
-        }
+        lm_top2_update(&local_id[b], &local_val[b], &local_second_val[b],
+                       &local_found[b], r_base + rr, t_buf[b][rr]);
       }
     }
   }
@@ -12982,11 +13009,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
   float vals1[QUANT_SPEC_MAX_BATCH] __attribute__((aligned(64)));
   unsigned local_id[QUANT_SPEC_MAX_BATCH];
   float local_val[QUANT_SPEC_MAX_BATCH];
+  float local_second_val[QUANT_SPEC_MAX_BATCH];
   int local_found[QUANT_SPEC_MAX_BATCH];
   int local_nan[QUANT_SPEC_MAX_BATCH];
   for (unsigned b = 0u; b < batch_n; b++) {
     local_id[b] = 0u;
     local_val[b] = -1e30f;
+    local_second_val[b] = -1e30f;
     local_found[b] = 0;
     local_nan[b] = 0;
   }
@@ -13008,12 +13037,8 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
       }                                                                        \
       if (skip_)                                                               \
         continue;                                                              \
-      if (!local_found[b_] || v_ > local_val[b_] ||                            \
-          (v_ == local_val[b_] && rid_ < local_id[b_])) {                      \
-        local_val[b_] = v_;                                                    \
-        local_id[b_] = rid_;                                                   \
-        local_found[b_] = 1;                                                   \
-      }                                                                        \
+      lm_top2_update(&local_id[b_], &local_val[b_], &local_second_val[b_],     \
+                     &local_found[b_], rid_, v_);                              \
     }                                                                          \
   } while (0)
 
@@ -13090,12 +13115,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
           if (slot0_i8) {
             matvec_q6k_16rows_track_avx512(base, row_bytes, t.width, r, end,
                                            slot0, ignore_eos, &local_id[0],
-                                           &local_val[0], &local_found[0],
-                                           &local_nan[0]);
+                                           &local_val[0], &local_second_val[0],
+                                           &local_found[0], &local_nan[0]);
           } else {
             matvec_q6k_16rows_track_slot0_u8_avx512(
                 base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                &local_id[0], &local_val[0], &local_found[0], &local_nan[0]);
+                &local_id[0], &local_val[0], &local_second_val[0],
+                &local_found[0], &local_nan[0]);
           }
           continue;
         }
@@ -13114,13 +13140,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
               if (slot0_i8) {
                 matvec_q6k_16rows_track_avx512(
                     base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                    &local_id[0], &local_val[0], &local_found[0],
-                    &local_nan[0]);
+                    &local_id[0], &local_val[0], &local_second_val[0],
+                    &local_found[0], &local_nan[0]);
               } else {
                 matvec_q6k_16rows_track_slot0_u8_avx512(
                     base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                    &local_id[0], &local_val[0], &local_found[0],
-                    &local_nan[0]);
+                    &local_id[0], &local_val[0], &local_second_val[0],
+                    &local_found[0], &local_nan[0]);
               }
               r = end;
               break;
@@ -13164,7 +13190,7 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
             }
             lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
                                     forced_skip, local_id, local_val,
-                                    local_found, local_nan);
+                                    local_second_val, local_found, local_nan);
             if (cur_n > 1u)
               (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                    local_found);
@@ -13187,13 +13213,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
               if (slot0_i8) {
                 matvec_q6k_16rows_track_avx512(
                     base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                    &local_id[0], &local_val[0], &local_found[0],
-                    &local_nan[0]);
+                    &local_id[0], &local_val[0], &local_second_val[0],
+                    &local_found[0], &local_nan[0]);
               } else {
                 matvec_q6k_16rows_track_slot0_u8_avx512(
                     base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                    &local_id[0], &local_val[0], &local_found[0],
-                    &local_nan[0]);
+                    &local_id[0], &local_val[0], &local_second_val[0],
+                    &local_found[0], &local_nan[0]);
               }
               r = end;
               break;
@@ -13219,7 +13245,7 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
                   16u);
               lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
                                       forced_skip, local_id, local_val,
-                                      local_found, local_nan);
+                                      local_second_val, local_found, local_nan);
             } else if (cur_n <= 16u) {
               dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, t.width, cur_n,
                                                  p4, row_bytes, out4);
@@ -13239,13 +13265,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
                 __builtin_memcpy(&t_buf[b][12], out4[b], 16u);
               lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
                                       forced_skip, local_id, local_val,
-                                      local_found, local_nan);
+                                      local_second_val, local_found, local_nan);
             } else {
               dot_q6_k_tile_batch_avx512_vnni(p0, row_bytes, 16u, t.width,
                                               cur_n, lm_tile);
               lm_update_tile16_avx512(r, lm_tile, cur_n, ignore_eos, slot0,
                                       forced_skip, local_id, local_val,
-                                      local_found, local_nan);
+                                      local_second_val, local_found, local_nan);
             }
             if (cur_n > 1u)
               (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
@@ -13311,13 +13337,15 @@ merge_results_avx512:
       continue;
     if (local_nan[b])
       mv_lm_nan[b] = 1;
-    if (local_found[b] &&
-        (!mv_lm_found[b] || local_val[b] > mv_lm_best_val[b] ||
-         (local_val[b] == mv_lm_best_val[b] &&
-          local_id[b] < mv_lm_best_id[b]))) {
-      mv_lm_best_val[b] = local_val[b];
-      mv_lm_best_id[b] = local_id[b];
-      mv_lm_found[b] = 1;
+    if (local_found[b] >= 1) {
+      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                     &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
+                     local_val[b]);
+    }
+    if (local_found[b] >= 2) {
+      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                     &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
+                     local_second_val[b]);
     }
   }
   __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
@@ -14426,7 +14454,8 @@ lm_update_tile8_avx2(unsigned r_base,
                      const float lm_tile[8][AIAH_PREFILL_BATCH],
                      unsigned batch_n, int ignore_eos, float *slot0,
                      uint64_t forced_skip_mask, unsigned *local_id,
-                     float *local_val, int *local_found, int *local_nan) {
+                     float *local_val, float *local_second_val,
+                     int *local_found, int *local_nan) {
   if (slot0) {
     __m256 vs0 = _mm256_setr_ps(
         lm_tile[0][0], lm_tile[1][0], lm_tile[2][0], lm_tile[3][0],
@@ -14437,23 +14466,18 @@ lm_update_tile8_avx2(unsigned r_base,
       _mm256_storeu_ps(slot0 + r_base, vs0);
   }
   unsigned eos_mask = ignore_eos ? aiah_eos_tile_mask(r_base, 8u) : 0u;
-  const __m256i zero_i = _mm256_setzero_si256();
-  const __m256i all_ones = _mm256_set1_epi32(-1);
-  const __m256i one_i = _mm256_set1_epi32(1);
-  const __m256i sign_flip = _mm256_set1_epi32((int)0x80000000u);
   unsigned b0 = 0u;
   for (; b0 + 7u < batch_n; b0 += 8u) {
     unsigned skip_byte = (unsigned)((forced_skip_mask >> b0) & 0xffu);
     if (skip_byte == 0xffu)
       continue;
     int active_bits = (int)(~skip_byte & 0xffu);
-    __m256 best_v = _mm256_loadu_ps(local_val + b0);
-    __m256i best_id = _mm256_loadu_si256((const __m256i *)(local_id + b0));
-    __m256i f_raw = _mm256_loadu_si256((const __m256i *)(local_found + b0));
-    __m256i found_vec =
-        _mm256_xor_si256(_mm256_cmpeq_epi32(f_raw, zero_i), all_ones);
-    int found_bits =
-        _mm256_movemask_ps(_mm256_castsi256_ps(found_vec)) & active_bits;
+    __m256 second_v = _mm256_loadu_ps(local_second_val + b0);
+    int found2_bits = 0;
+    for (unsigned k = 0u; k < 8u; k++) {
+      if (((active_bits >> k) & 1) && local_found[b0 + k] >= 2)
+        found2_bits |= (1 << k);
+    }
     int nan_bits = 0;
     for (unsigned rr = 0u; rr < 8u; rr++) {
       __m256 v = _mm256_loadu_ps(lm_tile[rr] + b0);
@@ -14462,65 +14486,30 @@ lm_update_tile8_avx2(unsigned r_base,
       nan_bits |= rnan_bits;
       if ((eos_mask >> rr) & 1u)
         continue;
-      int unfound_bits = (active_bits & ~rnan_bits) & ~found_bits;
-      __m256 ge_v = _mm256_cmp_ps(v, best_v, _CMP_GE_OQ);
-      int ge_bits = _mm256_movemask_ps(ge_v) & found_bits;
-      int cand_bits = ge_bits | unfound_bits;
+      int valid_bits = active_bits & ~rnan_bits;
+      int need2_bits = valid_bits & ~found2_bits;
+      int ge2_bits =
+          _mm256_movemask_ps(_mm256_cmp_ps(v, second_v, _CMP_GE_OQ)) &
+          found2_bits & valid_bits;
+      int cand_bits = ge2_bits | need2_bits;
       if (__builtin_expect(cand_bits != 0, 0)) {
-        __m256i rid_v = _mm256_set1_epi32((int)(r_base + rr));
-        __m256 gt_v = _mm256_cmp_ps(v, best_v, _CMP_GT_OQ);
-        __m256 eq_v = _mm256_cmp_ps(v, best_v, _CMP_EQ_OQ);
-        __m256i lt_id_v = _mm256_cmpgt_epi32(
-            _mm256_xor_si256(best_id, sign_flip),
-            _mm256_xor_si256(rid_v, sign_flip));
-        __m256i eq_lt_v =
-            _mm256_and_si256(_mm256_castps_si256(eq_v), lt_id_v);
-        __m256i found_upd_v = _mm256_and_si256(
-            found_vec,
-            _mm256_or_si256(_mm256_castps_si256(gt_v), eq_lt_v));
-        __m256i unfound_upd_v = _mm256_andnot_si256(
-            _mm256_or_si256(found_vec, _mm256_castps_si256(rnan_v)), all_ones);
-        __m256i upd_v = _mm256_or_si256(found_upd_v, unfound_upd_v);
-        if (__builtin_expect(skip_byte != 0u, 0)) {
-          static const int32_t bit_lut[8] __attribute__((aligned(32))) = {
-              1, 2, 4, 8, 16, 32, 64, 128};
-          __m256i bl = _mm256_load_si256((const __m256i *)bit_lut);
-          __m256i am = _mm256_cmpeq_epi32(
-              _mm256_and_si256(_mm256_set1_epi32(active_bits), bl), bl);
-          upd_v = _mm256_and_si256(upd_v, am);
+        unsigned rid = r_base + rr;
+        for (unsigned k = 0u; k < 8u; k++) {
+          if (!((cand_bits >> k) & 1))
+            continue;
+          unsigned b = b0 + k;
+          lm_top2_update(&local_id[b], &local_val[b], &local_second_val[b],
+                         &local_found[b], rid, lm_tile[rr][b]);
+          if (local_found[b] >= 2)
+            found2_bits |= (1 << k);
         }
-        best_v = _mm256_blendv_ps(best_v, v, _mm256_castsi256_ps(upd_v));
-        best_id = _mm256_blendv_epi8(best_id, rid_v, upd_v);
-        found_vec = _mm256_or_si256(found_vec, upd_v);
-        found_bits |=
-            _mm256_movemask_ps(_mm256_castsi256_ps(upd_v)) & active_bits;
+        second_v = _mm256_loadu_ps(local_second_val + b0);
       }
     }
-    if (__builtin_expect(skip_byte == 0u, 1)) {
-      _mm256_storeu_ps(local_val + b0, best_v);
-      _mm256_storeu_si256((__m256i *)(local_id + b0), best_id);
-      _mm256_storeu_si256((__m256i *)(local_found + b0),
-                          _mm256_and_si256(found_vec, one_i));
-      if (__builtin_expect(nan_bits != 0, 0)) {
-        for (unsigned k = 0u; k < 8u; k++)
-          if ((nan_bits >> k) & 1)
-            local_nan[b0 + k] = 1;
-      }
-    } else {
-      float bv[8] __attribute__((aligned(32)));
-      unsigned bi[8] __attribute__((aligned(32)));
-      _mm256_store_ps(bv, best_v);
-      _mm256_store_si256((__m256i *)bi, best_id);
-      for (unsigned k = 0u; k < 8u; k++) {
-        if (!((active_bits >> k) & 1))
-          continue;
-        local_val[b0 + k] = bv[k];
-        local_id[b0 + k] = bi[k];
-        if ((found_bits >> k) & 1)
-          local_found[b0 + k] = 1;
+    if (__builtin_expect(nan_bits != 0, 0)) {
+      for (unsigned k = 0u; k < 8u; k++)
         if ((nan_bits >> k) & 1)
           local_nan[b0 + k] = 1;
-      }
     }
   }
   for (unsigned b = b0; b < batch_n; b++) {
@@ -14528,6 +14517,7 @@ lm_update_tile8_avx2(unsigned r_base,
       continue;
     unsigned bid = local_id[b];
     float bval = local_val[b];
+    float bsec = local_second_val[b];
     int bfound = local_found[b];
     int bnan = local_nan[b];
     for (unsigned rr = 0u; rr < 8u; rr++) {
@@ -14538,15 +14528,11 @@ lm_update_tile8_avx2(unsigned r_base,
       }
       if ((eos_mask >> rr) & 1u)
         continue;
-      unsigned rid = r_base + rr;
-      if (!bfound || v > bval || (v == bval && rid < bid)) {
-        bval = v;
-        bid = rid;
-        bfound = 1;
-      }
+      lm_top2_update(&bid, &bval, &bsec, &bfound, r_base + rr, v);
     }
     local_id[b] = bid;
     local_val[b] = bval;
+    local_second_val[b] = bsec;
     local_found[b] = bfound;
     local_nan[b] = bnan;
   }
@@ -14555,7 +14541,8 @@ lm_update_tile8_avx2(unsigned r_base,
 __attribute__((noinline, target("avx2"))) static void
 lm_update_tbuf8_avx2(unsigned r_base, const float t_buf[][8], unsigned batch_n,
                      int ignore_eos, float *slot0, uint64_t forced_skip_mask,
-                     unsigned *local_id, float *local_val, int *local_found,
+                     unsigned *local_id, float *local_val,
+                     float *local_second_val, int *local_found,
                      int *local_nan) {
   if (slot0) {
     __m256 vs0 = _mm256_load_ps(t_buf[0]);
@@ -14575,23 +14562,17 @@ lm_update_tbuf8_avx2(unsigned r_base, const float t_buf[][8], unsigned batch_n,
     if (nan_m)
       local_nan[b] = 1;
     int cand_m =
-        local_found[b]
-            ? _mm256_movemask_ps(
-                  _mm256_cmp_ps(vb, _mm256_set1_ps(local_val[b]), _CMP_GE_OQ))
+        (local_found[b] >= 2)
+            ? _mm256_movemask_ps(_mm256_cmp_ps(
+                  vb, _mm256_set1_ps(local_second_val[b]), _CMP_GE_OQ))
             : (nan_m ^ 0xff);
     cand_m &= ~(eos_mask | nan_m);
     if (__builtin_expect(cand_m != 0, 0)) {
       for (unsigned rr = 0u; rr < 8u; rr++) {
         if (!((cand_m >> rr) & 1))
           continue;
-        float v_ = t_buf[b][rr];
-        unsigned rid_ = r_base + rr;
-        if (!local_found[b] || v_ > local_val[b] ||
-            (v_ == local_val[b] && rid_ < local_id[b])) {
-          local_val[b] = v_;
-          local_id[b] = rid_;
-          local_found[b] = 1;
-        }
+        lm_top2_update(&local_id[b], &local_val[b], &local_second_val[b],
+                       &local_found[b], r_base + rr, t_buf[b][rr]);
       }
     }
   }
@@ -14618,11 +14599,13 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
   float vals1[QUANT_SPEC_MAX_BATCH] __attribute__((aligned(64)));
   unsigned local_id[QUANT_SPEC_MAX_BATCH];
   float local_val[QUANT_SPEC_MAX_BATCH];
+  float local_second_val[QUANT_SPEC_MAX_BATCH];
   int local_found[QUANT_SPEC_MAX_BATCH];
   int local_nan[QUANT_SPEC_MAX_BATCH];
   for (unsigned b = 0u; b < batch_n; b++) {
     local_id[b] = 0u;
     local_val[b] = -1e30f;
+    local_second_val[b] = -1e30f;
     local_found[b] = 0;
     local_nan[b] = 0;
   }
@@ -14644,12 +14627,8 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
       }                                                                        \
       if (skip_)                                                               \
         continue;                                                              \
-      if (!local_found[b_] || v_ > local_val[b_] ||                            \
-          (v_ == local_val[b_] && rid_ < local_id[b_])) {                      \
-        local_val[b_] = v_;                                                    \
-        local_id[b_] = rid_;                                                   \
-        local_found[b_] = 1;                                                   \
-      }                                                                        \
+      lm_top2_update(&local_id[b_], &local_val[b_], &local_second_val[b_],     \
+                     &local_found[b_], rid_, v_);                              \
     }                                                                          \
   } while (0)
 
@@ -14738,12 +14717,13 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
             if (slot0_i8) {
               matvec_q6k_8rows_track_avx2(base, row_bytes, t.width, r, end,
                                           slot0, ignore_eos, &local_id[0],
-                                          &local_val[0], &local_found[0],
-                                          &local_nan[0]);
+                                          &local_val[0], &local_second_val[0],
+                                          &local_found[0], &local_nan[0]);
             } else {
               matvec_q6k_8rows_track_slot0_u8_avx2(
                   base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                  &local_id[0], &local_val[0], &local_found[0], &local_nan[0]);
+                  &local_id[0], &local_val[0], &local_second_val[0],
+                  &local_found[0], &local_nan[0]);
             }
             continue;
           }
@@ -14761,13 +14741,13 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
                 if (slot0_i8) {
                   matvec_q6k_8rows_track_avx2(
                       base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                      &local_id[0], &local_val[0], &local_found[0],
-                      &local_nan[0]);
+                      &local_id[0], &local_val[0], &local_second_val[0],
+                      &local_found[0], &local_nan[0]);
                 } else {
                   matvec_q6k_8rows_track_slot0_u8_avx2(
                       base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                      &local_id[0], &local_val[0], &local_found[0],
-                      &local_nan[0]);
+                      &local_id[0], &local_val[0], &local_second_val[0],
+                      &local_found[0], &local_nan[0]);
                 }
                 r = end;
                 break;
@@ -14782,7 +14762,7 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
                                                p8, row_bytes, &t_buf[0][4], 8u);
               lm_update_tbuf8_avx2(r, t_buf, cur_n, ignore_eos, slot0,
                                    forced_skip, local_id, local_val,
-                                   local_found, local_nan);
+                                   local_second_val, local_found, local_nan);
               if (cur_n > 1u)
                 (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                      local_found);
@@ -14804,13 +14784,13 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
                 if (slot0_i8) {
                   matvec_q6k_8rows_track_avx2(
                       base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                      &local_id[0], &local_val[0], &local_found[0],
-                      &local_nan[0]);
+                      &local_id[0], &local_val[0], &local_second_val[0],
+                      &local_found[0], &local_nan[0]);
                 } else {
                   matvec_q6k_8rows_track_slot0_u8_avx2(
                       base, row_bytes, t.width, r, end, slot0, ignore_eos,
-                      &local_id[0], &local_val[0], &local_found[0],
-                      &local_nan[0]);
+                      &local_id[0], &local_val[0], &local_second_val[0],
+                      &local_found[0], &local_nan[0]);
                 }
                 r = end;
                 break;
@@ -14829,14 +14809,14 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
                                                  8u);
                 lm_update_tbuf8_avx2(r, t_buf, cur_n, ignore_eos, slot0,
                                      forced_skip, local_id, local_val,
-                                     local_found, local_nan);
+                                     local_second_val, local_found, local_nan);
               } else {
                 dot_q6_k_tile_batch_avx2(base + (size_t)r * row_bytes,
                                          row_bytes, 8u, t.width, cur_n,
                                          lm_tile);
                 lm_update_tile8_avx2(r, lm_tile, cur_n, ignore_eos, slot0,
                                      forced_skip, local_id, local_val,
-                                     local_found, local_nan);
+                                     local_second_val, local_found, local_nan);
               }
               if (cur_n > 1u)
                 (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
@@ -14919,13 +14899,15 @@ merge_results_avx2:
       continue;
     if (local_nan[b])
       mv_lm_nan[b] = 1;
-    if (local_found[b] &&
-        (!mv_lm_found[b] || local_val[b] > mv_lm_best_val[b] ||
-         (local_val[b] == mv_lm_best_val[b] &&
-          local_id[b] < mv_lm_best_id[b]))) {
-      mv_lm_best_val[b] = local_val[b];
-      mv_lm_best_id[b] = local_id[b];
-      mv_lm_found[b] = 1;
+    if (local_found[b] >= 1) {
+      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                     &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
+                     local_val[b]);
+    }
+    if (local_found[b] >= 2) {
+      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                     &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
+                     local_second_val[b]);
     }
   }
   __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
@@ -15279,6 +15261,7 @@ matvec_batch_lm_head_prepared(Tensor t, unsigned batch_n, unsigned *argmax_out,
   for (unsigned b = 0u; b < batch_n; b++) {
     mv_lm_best_id[b] = 0u;
     mv_lm_best_val[b] = -1e30f;
+    mv_lm_second_val[b] = -1e30f;
     mv_lm_found[b] = 0;
     mv_lm_nan[b] = 0;
   }

@@ -28,7 +28,11 @@ import { fileURLToPath } from 'node:url'
 import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
-  MULTIREQ_OP_RUN_LOCKSTEP,
+  MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_PREFILL_SHARED,
+  MULTIREQ_OP_RESET_SLOT,
+  MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+  MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
@@ -300,6 +304,7 @@ export interface MetalAdapterOptions {
   nodeBin?: string | undefined
   kvmBin?: string | null | undefined
   maxConcurrentRequests?: number | undefined
+  maxBatchSize?: number | undefined
   maxBatchQueueSize?: number | undefined
   batchCoalesceWindowMs?: number | undefined
   batchExecutor?:
@@ -1268,23 +1273,125 @@ function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
   return rawTokens as number[]
 }
 
+const MULTIREQ_MAX_SPEC_TOTAL = 32
+const MULTIREQ_MAX_SPEC_PER_REQ = 8
+const MULTIREQ_SHARED_PREFIX_MIN_LEN = 16
+const MULTIREQ_SPEC_MAX_DRAFT = 4
+const MULTIREQ_HISTORY_MAX_LEN = 2048
+
+interface BatchMultiReqSlotState {
+  readonly slotId: number
+  pos: number
+  sharedPrefixLen: number
+  promptConsumed: number
+  lastToken: number
+  readonly history: number[]
+  initialized: boolean
+}
+
+function tokenSlicesEqual(
+  a: readonly number[],
+  b: readonly number[],
+): boolean {
+  if (a.length !== b.length) {
+    return false
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false
+    }
+  }
+  return true
+}
+
+function appendBoundedHistory(
+  history: number[],
+  added: readonly number[],
+): void {
+  for (let i = 0; i < added.length; i++) {
+    history.push(added[i]!)
+  }
+  if (history.length > MULTIREQ_HISTORY_MAX_LEN) {
+    history.splice(0, history.length - MULTIREQ_HISTORY_MAX_LEN)
+  }
+}
+
+function matchNgramTail(
+  history: readonly number[],
+  order: number,
+  maxDraft: number,
+): number[] {
+  const n = history.length
+  if (n <= order) {
+    return []
+  }
+  const tailStart = n - order
+  for (let i = tailStart - 1; i >= 0; i--) {
+    let matched = true
+    for (let j = 0; j < order; j++) {
+      if (history[i + j] !== history[tailStart + j]) {
+        matched = false
+        break
+      }
+    }
+    if (matched) {
+      const start = i + order
+      const end = Math.min(n, start + maxDraft)
+      return history.slice(start, end)
+    }
+  }
+  return []
+}
+
+function buildMultiReqNgramDrafts(
+  history: readonly number[],
+  maxDraft: number,
+): number[] {
+  if (maxDraft <= 0 || history.length < 3) {
+    return []
+  }
+  const tri = matchNgramTail(history, 3, maxDraft)
+  if (tri.length > 0) {
+    return tri
+  }
+  return matchNgramTail(history, 2, maxDraft)
+}
+
+function groupBySharedPrefix<T extends { readonly state: BatchMultiReqSlotState }>(
+  items: readonly T[],
+): Array<{ readonly sharedPrefixLen: number; readonly items: T[] }> {
+  const byPrefix = new Map<number, T[]>()
+  for (const item of items) {
+    const key = item.state.sharedPrefixLen
+    let list = byPrefix.get(key)
+    if (list === undefined) {
+      list = []
+      byPrefix.set(key, list)
+    }
+    list.push(item)
+  }
+  const groups: Array<{ readonly sharedPrefixLen: number; readonly items: T[] }> =
+    []
+  for (const [sharedPrefixLen, groupItems] of byPrefix) {
+    groups.push({ sharedPrefixLen, items: groupItems })
+  }
+  return groups
+}
+
 function resolveMaxConcurrentRequests(
   options: MetalAdapterOptions,
   env: NodeJS.ProcessEnv,
 ): number {
-  if (
-    options.maxConcurrentRequests !== undefined &&
-    Number.isFinite(options.maxConcurrentRequests)
-  ) {
-    return Math.max(
-      1,
-      Math.min(
-        MAX_CONCURRENT_REQUESTS,
-        Math.trunc(options.maxConcurrentRequests),
-      ),
-    )
+  const explicit = options.maxConcurrentRequests ?? options.maxBatchSize
+  if (explicit !== undefined && Number.isFinite(explicit)) {
+    return Math.max(1, Math.min(MAX_CONCURRENT_REQUESTS, Math.trunc(explicit)))
   }
-  const raw = env['AIAH_METAL_MAX_BATCH']?.trim()
+  const concurrencyRaw = env['AIAH_METAL_BATCH_CONCURRENCY']?.trim()
+  const maxBatchRaw = env['AIAH_METAL_MAX_BATCH']?.trim()
+  const raw =
+    concurrencyRaw !== undefined && concurrencyRaw.length > 0
+      ? concurrencyRaw
+      : maxBatchRaw
   if (raw !== undefined && DECIMAL_RE.test(raw)) {
     const parsed = Number.parseInt(raw, 10)
     if (Number.isSafeInteger(parsed) && parsed >= 1) {
@@ -2055,8 +2162,9 @@ export class MetalAdapter {
   >()
   private readonly _batchMultiReqSlots = new Map<
     string,
-    { pos: number; lastToken: number }
+    BatchMultiReqSlotState
   >()
+  private _batchSharedPrefixTokens: readonly number[] = []
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
@@ -3033,7 +3141,6 @@ export class MetalAdapter {
       return await this._batchExecutor.executeWave(batch)
     }
     const canMultiReq =
-      this._warmSamplerFd !== null &&
       this.canUseWarmGuest() &&
       (batch.length > 1 ||
         batch.some(h => this._batchMultiReqSlots.has(h.requestId))) &&
@@ -3044,78 +3151,482 @@ export class MetalAdapter {
     return await this._executeBatchWaveFallback(batch)
   }
 
-  private _computeBatchSharedPrefixLen(
-    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
-  ): number {
-    if (batch.length < 2) {
-      return 0
+  private async _runMultiReqChecked(
+    packet: MultiReqWaveInput,
+    label: string,
+  ): Promise<MultiReqWaveOutput> {
+    const out = await this.runWarmMultiReqWave(packet)
+    if (out.status !== MULTIREQ_STATUS_DONE || out.nanMask !== 0) {
+      throw new AdapterError(
+        `Warm guest multi-request ${label} failed (status=${out.status}, nanMask=${out.nanMask})`,
+        502,
+        'guest_error',
+      )
     }
-    const firstTokens = batch[0]!.request.tokens
-    let shared = firstTokens.length
-    for (let i = 1; i < batch.length; i++) {
-      shared = Math.min(shared, tokenLcp(firstTokens, batch[i]!.request.tokens))
+    return out
+  }
+
+  private _effectivePromptTokens(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+  ): readonly number[] {
+    return handle.request.tokens.length > 0
+      ? handle.request.tokens
+      : [this._endoftextTokenId]
+  }
+
+  private async _prefillSharedPrefixSlot0(
+    prefixTokens: readonly number[],
+  ): Promise<void> {
+    for (
+      let offset = 0;
+      offset < prefixTokens.length;
+      offset += MULTIREQ_MAX_SPEC_TOTAL
+    ) {
+      const chunk = prefixTokens.slice(
+        offset,
+        offset + MULTIREQ_MAX_SPEC_TOTAL,
+      )
+      await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_PREFILL_SHARED,
+          nReqs: 1,
+          sharedPrefixLen: 0,
+          totalTokens: chunk.length,
+          slotIds: [0],
+          basePositions: [offset],
+          tokenCounts: [chunk.length],
+          tokens: chunk,
+        },
+        'OP_PREFILL_SHARED',
+      )
     }
-    return shared
+  }
+
+  private _planNewBatchSlotPrefixes(
+    newHandles: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+    hasExistingSlots: boolean,
+  ): {
+    readonly sharedPrefix: readonly number[]
+    readonly perHandlePrefixLen: number[]
+  } {
+    const prompts = newHandles.map(h => this._effectivePromptTokens(h))
+    if (hasExistingSlots) {
+      const loaded = this._batchSharedPrefixTokens
+      if (loaded.length < MULTIREQ_SHARED_PREFIX_MIN_LEN) {
+        return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
+      }
+      const perHandlePrefixLen = prompts.map(prompt =>
+        prompt.length > loaded.length &&
+        tokenLcp(prompt, loaded) >= loaded.length
+          ? loaded.length
+          : 0,
+      )
+      return { sharedPrefix: loaded, perHandlePrefixLen }
+    }
+    if (prompts.length < 2) {
+      return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
+    }
+    const first = prompts[0]!
+    let shared = first.length
+    let minLen = first.length
+    for (let i = 1; i < prompts.length; i++) {
+      const cur = prompts[i]!
+      shared = Math.min(shared, tokenLcp(first, cur))
+      minLen = Math.min(minLen, cur.length)
+    }
+    const candidate = Math.min(shared, minLen - 1)
+    if (candidate < MULTIREQ_SHARED_PREFIX_MIN_LEN) {
+      return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
+    }
+    return {
+      sharedPrefix: first.slice(0, candidate),
+      perHandlePrefixLen: prompts.map(() => candidate),
+    }
+  }
+
+  private async _admitNewBatchMultiReqSlots(
+    newHandles: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+    hasExistingSlots: boolean,
+  ): Promise<
+    Array<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+      readonly prompt: readonly number[]
+    }>
+  > {
+    const { sharedPrefix, perHandlePrefixLen } = this._planNewBatchSlotPrefixes(
+      newHandles,
+      hasExistingSlots,
+    )
+    if (
+      sharedPrefix.length > 0 &&
+      !tokenSlicesEqual(sharedPrefix, this._batchSharedPrefixTokens)
+    ) {
+      await this._prefillSharedPrefixSlot0(sharedPrefix)
+      this._batchSharedPrefixTokens = sharedPrefix
+    }
+
+    const snapshotSlotIds: number[] = []
+    const resetSlotIds: number[] = []
+    for (let i = 0; i < newHandles.length; i++) {
+      const slotId = newHandles[i]!.slotId
+      if (perHandlePrefixLen[i]! > 0) {
+        snapshotSlotIds.push(slotId)
+      } else {
+        resetSlotIds.push(slotId)
+      }
+    }
+    if (snapshotSlotIds.length > 0) {
+      await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_SNAPSHOT_DN_SLOT,
+          nReqs: snapshotSlotIds.length,
+          sharedPrefixLen: sharedPrefix.length,
+          totalTokens: 0,
+          slotIds: snapshotSlotIds,
+        },
+        'OP_SNAPSHOT_DN_SLOT',
+      )
+    }
+    for (const slotId of resetSlotIds) {
+      await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_RESET_SLOT,
+          nReqs: 1,
+          sharedPrefixLen: 0,
+          totalTokens: 0,
+          slotIds: [slotId],
+        },
+        'OP_RESET_SLOT',
+      )
+    }
+
+    const admitted: Array<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+      readonly prompt: readonly number[]
+    }> = []
+    for (let i = 0; i < newHandles.length; i++) {
+      const handle = newHandles[i]!
+      const prompt = this._effectivePromptTokens(handle)
+      const prefixLen = perHandlePrefixLen[i]!
+      const history: number[] = []
+      if (prefixLen > 0) {
+        appendBoundedHistory(history, prompt.slice(0, prefixLen))
+      }
+      const state: BatchMultiReqSlotState = {
+        slotId: handle.slotId,
+        pos: prefixLen,
+        sharedPrefixLen: prefixLen,
+        promptConsumed: prefixLen,
+        lastToken: this._endoftextTokenId,
+        history,
+        initialized: false,
+      }
+      this._batchMultiReqSlots.set(handle.requestId, state)
+      admitted.push({ handle, state, prompt })
+    }
+    return admitted
+  }
+
+  private async _prefillBatchMultiReqSuffixGroup(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+      readonly prompt: readonly number[]
+    }>,
+    resultsByRequestId: Map<string, BatchStepResult<number>>,
+  ): Promise<void> {
+    while (true) {
+      const pending = groupItems.filter(
+        item => item.state.promptConsumed < item.prompt.length,
+      )
+      if (pending.length === 0) {
+        break
+      }
+      const slotIds: number[] = []
+      const basePositions: number[] = []
+      const tokenCounts: number[] = []
+      const packedTokens: number[] = []
+      const chunks: Array<readonly number[]> = []
+      let totalRemainingCap = MULTIREQ_MAX_SPEC_TOTAL
+
+      for (let i = 0; i < pending.length; i++) {
+        const item = pending[i]!
+        const slotsLeft = pending.length - i - 1
+        const maxForThisSlot = Math.min(
+          MULTIREQ_MAX_SPEC_PER_REQ,
+          totalRemainingCap - slotsLeft,
+        )
+        const remaining = item.prompt.length - item.state.promptConsumed
+        const cnt = Math.min(maxForThisSlot, remaining)
+        const chunk = item.prompt.slice(
+          item.state.promptConsumed,
+          item.state.promptConsumed + cnt,
+        )
+        slotIds.push(item.handle.slotId)
+        basePositions.push(item.state.pos)
+        tokenCounts.push(cnt)
+        for (const tok of chunk) {
+          packedTokens.push(tok)
+        }
+        chunks.push(chunk)
+        totalRemainingCap -= cnt
+      }
+
+      const waveOut = await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+          nReqs: pending.length,
+          sharedPrefixLen,
+          totalTokens: packedTokens.length,
+          slotIds,
+          basePositions,
+          tokenCounts,
+          tokens: packedTokens,
+        },
+        'OP_RUN_LOCKSTEP_SPEC',
+      )
+      if (waveOut.argmaxOut.length < packedTokens.length) {
+        throw new AdapterError(
+          `Warm guest suffix prefill returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
+          502,
+          'guest_error',
+        )
+      }
+      await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_COMMIT_SPEC,
+          nReqs: pending.length,
+          sharedPrefixLen,
+          totalTokens: 0,
+          slotIds,
+          tokenCounts,
+        },
+        'OP_COMMIT_SPEC',
+      )
+
+      let tokOff = 0
+      for (let i = 0; i < pending.length; i++) {
+        const { handle, state, prompt } = pending[i]!
+        const cnt = tokenCounts[i]!
+        const chunk = chunks[i]!
+        state.pos += cnt
+        state.promptConsumed += cnt
+        appendBoundedHistory(state.history, chunk)
+        if (state.promptConsumed >= prompt.length) {
+          const token0 = waveOut.argmaxOut[tokOff + cnt - 1]!
+          state.lastToken = token0
+          state.initialized = true
+          appendBoundedHistory(state.history, [token0])
+          const isStop = this._stopTokenIds.has(token0)
+          const hitMax = handle.tokensGenerated + 1 >= handle.request.count
+          resultsByRequestId.set(handle.requestId, {
+            token: token0,
+            tokens: [token0],
+            done: isStop || hitMax,
+            finishReason: isStop ? 'stop' : hitMax ? 'length' : undefined,
+          })
+        }
+        tokOff += cnt
+      }
+    }
+  }
+
+  private _verifySpecSlotOutput(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+    argmaxOut: readonly number[],
+    tokOff: number,
+    cnt: number,
+    drafts: readonly number[],
+  ): {
+    readonly accepted: number[]
+    readonly done: boolean
+    readonly finishReason: string | undefined
+  } {
+    const remainingBudget = Math.max(
+      1,
+      handle.request.count - handle.tokensGenerated,
+    )
+    const accepted: number[] = []
+    let done = false
+    let finishReason: string | undefined
+    for (let k = 0; k < cnt; k++) {
+      const pred = argmaxOut[tokOff + k]!
+      accepted.push(pred)
+      if (this._stopTokenIds.has(pred)) {
+        done = true
+        finishReason = 'stop'
+        break
+      }
+      if (accepted.length >= remainingBudget) {
+        done = true
+        finishReason = 'length'
+        break
+      }
+      if (k < drafts.length && pred === drafts[k]) {
+        continue
+      }
+      break
+    }
+    return { accepted, done, finishReason }
+  }
+
+  private async _decodeBatchMultiReqGroup(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+    resultsByRequestId: Map<string, BatchStepResult<number>>,
+  ): Promise<void> {
+    const slotIds: number[] = []
+    const basePositions: number[] = []
+    const tokenCounts: number[] = []
+    const packedTokens: number[] = []
+    const plannedDrafts: number[][] = []
+    let remainingTotal = MULTIREQ_MAX_SPEC_TOTAL
+
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      const remainingBudget = Math.max(
+        1,
+        handle.request.count - handle.tokensGenerated,
+      )
+      const slotsAfter = groupItems.length - i - 1
+      const maxPosDraft = Math.max(0, this.context - 1 - state.pos)
+      const maxTotalDraft = Math.max(0, remainingTotal - 1 - slotsAfter)
+      const maxDraft = Math.min(
+        MULTIREQ_SPEC_MAX_DRAFT,
+        remainingBudget - 1,
+        maxPosDraft,
+        maxTotalDraft,
+        MULTIREQ_MAX_SPEC_PER_REQ - 1,
+      )
+      const drafts = buildMultiReqNgramDrafts(state.history, maxDraft)
+      const cnt = 1 + drafts.length
+      slotIds.push(handle.slotId)
+      basePositions.push(state.pos)
+      tokenCounts.push(cnt)
+      packedTokens.push(state.lastToken)
+      for (const draftTok of drafts) {
+        packedTokens.push(draftTok)
+      }
+      plannedDrafts.push(drafts)
+      remainingTotal -= cnt
+    }
+
+    const waveOut = await this._runMultiReqChecked(
+      {
+        op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+        nReqs: groupItems.length,
+        sharedPrefixLen,
+        totalTokens: packedTokens.length,
+        slotIds,
+        basePositions,
+        tokenCounts,
+        tokens: packedTokens,
+      },
+      'OP_RUN_LOCKSTEP_SPEC',
+    )
+    if (waveOut.argmaxOut.length < packedTokens.length) {
+      throw new AdapterError(
+        `Warm guest speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
+        502,
+        'guest_error',
+      )
+    }
+
+    const acceptCounts: number[] = []
+    const verified: Array<{
+      readonly accepted: number[]
+      readonly done: boolean
+      readonly finishReason: string | undefined
+    }> = []
+    let tokOff = 0
+    for (let i = 0; i < groupItems.length; i++) {
+      const cnt = tokenCounts[i]!
+      const outcome = this._verifySpecSlotOutput(
+        groupItems[i]!.handle,
+        waveOut.argmaxOut,
+        tokOff,
+        cnt,
+        plannedDrafts[i]!,
+      )
+      verified.push(outcome)
+      acceptCounts.push(outcome.accepted.length)
+      tokOff += cnt
+    }
+
+    await this._runMultiReqChecked(
+      {
+        op: MULTIREQ_OP_COMMIT_SPEC,
+        nReqs: groupItems.length,
+        sharedPrefixLen,
+        totalTokens: 0,
+        slotIds,
+        tokenCounts: acceptCounts,
+      },
+      'OP_COMMIT_SPEC',
+    )
+
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      const { accepted, done, finishReason } = verified[i]!
+      state.pos += accepted.length
+      state.lastToken = accepted[accepted.length - 1]!
+      appendBoundedHistory(state.history, accepted)
+      resultsByRequestId.set(handle.requestId, {
+        token: accepted[0]!,
+        tokens: accepted,
+        done,
+        finishReason,
+      })
+    }
   }
 
   private async _executeBatchWaveMultiReq(
     batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
   ): Promise<ReadonlyArray<BatchStepResult<number>>> {
-    const slotIds: number[] = []
-    const basePositions: number[] = []
-    const tokenCounts: number[] = []
-    const tokens: number[] = []
+    const newHandles: Array<BatchSlotHandle<BatchCompletionRequest>> = []
+    const decodeItems: Array<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }> = []
     for (const handle of batch) {
-      const state = this._batchMultiReqSlots.get(handle.requestId)
-      const pos = state !== undefined ? state.pos : handle.pos
-      const currentToken =
-        state !== undefined
-          ? state.lastToken
-          : handle.request.tokens.length > 0
-            ? handle.request.tokens[handle.request.tokens.length - 1]!
-            : this._endoftextTokenId
-      slotIds.push(handle.slotId)
-      basePositions.push(pos)
-      tokenCounts.push(1)
-      tokens.push(currentToken)
+      const existing = this._batchMultiReqSlots.get(handle.requestId)
+      if (existing === undefined || !existing.initialized) {
+        newHandles.push(handle)
+      } else {
+        decodeItems.push({ handle, state: existing })
+      }
     }
-    const waveOut = await this.runWarmMultiReqWave({
-      op: MULTIREQ_OP_RUN_LOCKSTEP,
-      nReqs: batch.length,
-      sharedPrefixLen: this._computeBatchSharedPrefixLen(batch),
-      totalTokens: tokens.length,
-      slotIds,
-      basePositions,
-      tokenCounts,
-      tokens,
-    })
-    if (
-      waveOut.status !== MULTIREQ_STATUS_DONE ||
-      waveOut.argmaxOut.length < batch.length
-    ) {
-      throw new AdapterError(
-        `Warm guest multi-request wave failed (status=${waveOut.status})`,
-        502,
-        'guest_error',
+
+    const resultsByRequestId = new Map<string, BatchStepResult<number>>()
+    if (newHandles.length > 0) {
+      const admitted = await this._admitNewBatchMultiReqSlots(
+        newHandles,
+        decodeItems.length > 0,
       )
+      for (const group of groupBySharedPrefix(admitted)) {
+        await this._prefillBatchMultiReqSuffixGroup(
+          group.sharedPrefixLen,
+          group.items,
+          resultsByRequestId,
+        )
+      }
     }
-    const results: Array<BatchStepResult<number>> = []
-    for (let i = 0; i < batch.length; i++) {
-      const handle = batch[i]!
-      const token = waveOut.argmaxOut[i]!
-      this._batchMultiReqSlots.set(handle.requestId, {
-        pos: basePositions[i]! + 1,
-        lastToken: token,
-      })
-      const isStop = this._stopTokenIds.has(token)
-      const hitMax = handle.tokensGenerated + 1 >= handle.request.count
-      results.push({
-        token,
-        done: isStop || hitMax,
-        finishReason: isStop ? 'stop' : hitMax ? 'length' : undefined,
-      })
+    if (decodeItems.length > 0) {
+      for (const group of groupBySharedPrefix(decodeItems)) {
+        await this._decodeBatchMultiReqGroup(
+          group.sharedPrefixLen,
+          group.items,
+          resultsByRequestId,
+        )
+      }
     }
-    return results
+    return batch.map(handle => resultsByRequestId.get(handle.requestId)!)
   }
 
   private async _executeBatchWaveFallback(
@@ -3165,6 +3676,9 @@ export class MetalAdapter {
   ): Promise<void> {
     this._batchFallbackBuffers.delete(handle.requestId)
     this._batchMultiReqSlots.delete(handle.requestId)
+    if (this._batchMultiReqSlots.size === 0) {
+      this._batchSharedPrefixTokens = []
+    }
     if (this._batchExecutor?.onSlotRelease !== undefined) {
       await this._batchExecutor.onSlotRelease(handle, reason)
     }
@@ -3962,6 +4476,7 @@ export class MetalAdapter {
     this._pendingDiffTrie = null
     this._diffTrieWritten = false
     this._batchMultiReqSlots.clear()
+    this._batchSharedPrefixTokens = []
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
     reader?.close()

@@ -67,6 +67,8 @@ interface MetalRunResult {
   readonly tokens: readonly number[]
   readonly isa: string | undefined
   readonly onlineCpus: number | undefined
+  readonly specEvents: number | undefined
+  readonly specAccepted: number | undefined
 }
 
 function parsePositiveInt(raw: string, flag: string): number {
@@ -428,10 +430,14 @@ async function readGuestTokens(
   readonly tokens: number[]
   readonly firstTokenMs: number | undefined
   readonly lastTokenMs: number | undefined
+  readonly specEvents: number | undefined
+  readonly specAccepted: number | undefined
 }> {
   const tokens: number[] = []
   let firstTokenMs: number | undefined
   let lastTokenMs: number | undefined
+  let specEvents: number | undefined
+  let specAccepted: number | undefined
   for (;;) {
     const next = await iter.next()
     if (next.done) {
@@ -439,7 +445,13 @@ async function readGuestTokens(
     }
     const line = next.value
     if (line.trim() === 'request-done') {
-      return { tokens, firstTokenMs, lastTokenMs }
+      return { tokens, firstTokenMs, lastTokenMs, specEvents, specAccepted }
+    }
+    const specMatch = /^spec-stats (\d+) (\d+)$/.exec(line)
+    if (specMatch) {
+      specEvents = Number(specMatch[1])
+      specAccepted = Number(specMatch[2])
+      continue
     }
     const match = /^token (\d+)$/.exec(line)
     if (match) {
@@ -460,6 +472,8 @@ function summarizeMetalTiming(params: {
   readonly lastTokenMs: number | undefined
   readonly isa: string | undefined
   readonly onlineCpus: number | undefined
+  readonly specEvents: number | undefined
+  readonly specAccepted: number | undefined
 }): MetalRunResult {
   const ttftMs = params.firstTokenMs ?? params.totalMs
   const decodeSpanMs =
@@ -483,6 +497,8 @@ function summarizeMetalTiming(params: {
     tokens: params.tokens,
     isa: params.isa,
     onlineCpus: params.onlineCpus,
+    specEvents: params.specEvents,
+    specAccepted: params.specAccepted,
   }
 }
 
@@ -548,10 +564,8 @@ async function runMetalMoe(
 
     const reqStarted = performance.now()
     vm.stdin!.write('go\n')
-    const { tokens, firstTokenMs, lastTokenMs } = await readGuestTokens(
-      iter,
-      reqStarted,
-    )
+    const { tokens, firstTokenMs, lastTokenMs, specEvents, specAccepted } =
+      await readGuestTokens(iter, reqStarted)
     const totalMs = performance.now() - reqStarted
     lines.close()
     try {
@@ -570,6 +584,8 @@ async function runMetalMoe(
       lastTokenMs,
       isa,
       onlineCpus,
+      specEvents,
+      specAccepted,
     })
   } finally {
     await samplerFile.close().catch(() => {})
@@ -633,6 +649,11 @@ async function appendSummary(
           `| \`llama-server\` decode | ${reference.llamaDecodeTokS.toFixed(1)} tok/s |`,
         ]
       : []),
+    ...(metal.specEvents !== undefined
+      ? [
+          `| N-gram spec verify | ${String(metal.specEvents)} events, ${String(metal.specAccepted ?? 0)} accepted |`,
+        ]
+      : []),
     `| 0-ULP Parity | ${parityCell} |`,
     '',
   ]
@@ -686,6 +707,12 @@ async function main(): Promise<void> {
         decodeTokS: metal.decodeTokS,
         overallTokS: metal.overallTokS,
         llamaDecodeTokS: reference?.llamaDecodeTokS,
+        ...(metal.specEvents !== undefined
+          ? {
+              specEvents: metal.specEvents,
+              specAccepted: metal.specAccepted ?? 0,
+            }
+          : {}),
         zeroUlpParity: reference !== undefined ? 'pass' : 'skipped',
         tokens: metal.tokens,
         textPreview: reference?.referenceText.slice(0, 160),

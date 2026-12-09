@@ -19,9 +19,11 @@ import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
   MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
   MULTIREQ_OP_RUN_LOCKSTEP,
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+  MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_ERROR,
@@ -35,6 +37,10 @@ import {
   SAMPLER_PHASE_CYCLES_OFFSET,
   writeDiffTrieToShm,
   writeMultiReqPacketToShm,
+} from '../../../../../scripts/boot/metal/guest.mts'
+import type {
+  MultiReqWaveInput,
+  MultiReqWaveOutput,
 } from '../../../../../scripts/boot/metal/guest.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import type {
@@ -677,6 +683,8 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     expect(MULTIREQ_OP_RUN_LOCKSTEP).toBe(2)
     expect(MULTIREQ_OP_RUN_LOCKSTEP_SPEC).toBe(3)
     expect(MULTIREQ_OP_COMMIT_SPEC).toBe(4)
+    expect(MULTIREQ_OP_SNAPSHOT_DN_SLOT).toBe(5)
+    expect(MULTIREQ_OP_PREFILL_SHARED).toBe(6)
     expect(MULTIREQ_STATUS_DONE).toBe(2)
     expect(MULTIREQ_STATUS_ERROR).toBe(3)
 
@@ -779,6 +787,39 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     expect(shmRead.slotIds).toEqual([1, 2])
     expect(shmRead.basePositions).toEqual([10, 20])
     expect(shmRead.tokens).toEqual([55, 66])
+
+    // OP_SNAPSHOT_DN_SLOT (5) and OP_PREFILL_SHARED (6) round-trip cleanly.
+    const snapEncoded = encodeMultiReqPacket({
+      op: MULTIREQ_OP_SNAPSHOT_DN_SLOT,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      totalTokens: 0,
+      slotIds: [1, 2, 3, 4],
+    })
+    expect(snapEncoded.byteLength).toBe(344)
+    const snapDecoded = decodeMultiReqPacket(snapEncoded)
+    expect(snapDecoded.op).toBe(MULTIREQ_OP_SNAPSHOT_DN_SLOT)
+    expect(snapDecoded.nReqs).toBe(4)
+    expect(snapDecoded.totalTokens).toBe(0)
+    expect(snapDecoded.slotIds).toEqual([1, 2, 3, 4])
+
+    const prefillTokens = Array.from({ length: 32 }, (_, idx) => 100 + idx)
+    const prefillEncoded = encodeMultiReqPacket({
+      op: MULTIREQ_OP_PREFILL_SHARED,
+      nReqs: 1,
+      sharedPrefixLen: 0,
+      totalTokens: 32,
+      slotIds: [0],
+      basePositions: [0],
+      tokenCounts: [32],
+      tokens: prefillTokens,
+    })
+    expect(prefillEncoded.byteLength).toBe(344)
+    const prefillDecoded = decodeMultiReqPacket(prefillEncoded)
+    expect(prefillDecoded.op).toBe(MULTIREQ_OP_PREFILL_SHARED)
+    expect(prefillDecoded.totalTokens).toBe(32)
+    expect(prefillDecoded.basePositions).toEqual([0])
+    expect(prefillDecoded.tokens).toEqual(prefillTokens)
 
     // Bounds checks throw RangeError.
     expect(() => decodeMultiReqPacket(new Uint8Array(343))).toThrow(RangeError)
@@ -1016,26 +1057,251 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     ])
     expect(resA.text).toBe('101,102')
     expect(resB.text).toBe('201,202')
-    expect(seenSentinels).toEqual([
-      MULTIREQ_PERSISTENT_SENTINEL,
-      MULTIREQ_PERSISTENT_SENTINEL,
-      MULTIREQ_PERSISTENT_SENTINEL,
-    ])
-    // Wave 1 fed prompt last tokens [100, 200] at basePositions [3, 3] with sharedPrefixLen=2.
+    // 1 direct wave + 2 OP_RESET_SLOT (LCP=2 < 16) + suffix SPEC/COMMIT + decode SPEC/COMMIT = 7 packets.
+    expect(seenSentinels).toHaveLength(7)
+    expect(seenSentinels.every(s => s === MULTIREQ_PERSISTENT_SENTINEL)).toBe(
+      true,
+    )
     expect(seenPackets[1]).toEqual({
-      op: MULTIREQ_OP_RUN_LOCKSTEP,
+      op: MULTIREQ_OP_RESET_SLOT,
+      slotIds: [1],
+      basePositions: [0],
+      tokens: [],
+      sharedPrefixLen: 0,
+    })
+    expect(seenPackets[2]).toEqual({
+      op: MULTIREQ_OP_RESET_SLOT,
+      slotIds: [2],
+      basePositions: [0],
+      tokens: [],
+      sharedPrefixLen: 0,
+    })
+    // Wave 1 prefilled full private prompts [10,20,100] and [10,20,200] at basePositions [0, 0].
+    expect(seenPackets[3]).toEqual({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      slotIds: [1, 2],
+      basePositions: [0, 0],
+      tokens: [10, 20, 100, 10, 20, 200],
+      sharedPrefixLen: 0,
+    })
+    expect(seenPackets[4]?.op).toBe(MULTIREQ_OP_COMMIT_SPEC)
+    // Wave 2 advanced per-slot positions to [3, 3] and fed Wave 1's Token 0 outputs [101, 201].
+    expect(seenPackets[5]).toEqual({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
       slotIds: [1, 2],
       basePositions: [3, 3],
-      tokens: [100, 200],
-      sharedPrefixLen: 2,
-    })
-    // Wave 2 advanced per-slot positions to [4, 4] and fed Wave 1's argmax outputs [101, 201].
-    expect(seenPackets[2]).toEqual({
-      op: MULTIREQ_OP_RUN_LOCKSTEP,
-      slotIds: [1, 2],
-      basePositions: [4, 4],
       tokens: [101, 201],
-      sharedPrefixLen: 2,
+      sharedPrefixLen: 0,
+    })
+    expect(seenPackets[6]?.op).toBe(MULTIREQ_OP_COMMIT_SPEC)
+  })
+
+  it('runs 4-way Shared-Prefix Radix KV + lockstep suffix prefill + speculative decode accept/reject rollback via AIAH_METAL_BATCH_CONCURRENCY=4', async () => {
+    const sharedPrefix = Array.from({ length: 32 }, (_, idx) => 1000 + idx)
+    const promptByKey: Record<string, readonly number[]> = {
+      R1: [...sharedPrefix, 5001, 5011, 5021, 5031, 1000, 1001],
+      R2: [...sharedPrefix, 5002, 5012, 5022, 5032, 1000, 1001],
+      R3: [...sharedPrefix, 5003, 5013, 5023, 5033, 1000, 1001],
+      R4: [...sharedPrefix, 5004, 5014, 5024, 5034, 1000, 1001],
+    }
+
+    const calls: MultiReqWaveInput[] = []
+    let specWaveIndex = 0
+
+    class MockRadixMultiReqAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+        let argmaxOut: number[] = []
+        if (packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC) {
+          specWaveIndex += 1
+          if (specWaveIndex === 1) {
+            // Suffix prefill wave: every slot's last prompt token (1001) predicts Token 0 = 1002
+            // so history ends with [..., 1000, 1001, 1002], triggering n-gram drafts [1003..1006].
+            argmaxOut = (packet.tokens ?? []).map(tok => tok + 1)
+          } else if (specWaveIndex === 2) {
+            // 4-way speculative decode wave (tokenCounts = [5, 4, 3, 5] = 17 tokens):
+            // - Slot 1 (5): full accept + bonus (acceptCount = 5) -> [1003, 1004, 1005, 1006, 1007]
+            // - Slot 2 (4): 1 draft accepted, 2nd rejected + correction (acceptCount = 2) -> [1003, 9000]
+            // - Slot 3 (3): 1st draft rejected + correction (acceptCount = 1) -> [7001]
+            // - Slot 4 (5): 1 draft accepted, EOS hit at k=1 (acceptCount = 2) -> [1003, 248_044]
+            argmaxOut = [
+              1003, 1004, 1005, 1006, 1007,
+              1003, 9000, 8888, 7777,
+              7001, 7002, 7003,
+              1003, 248_044, 1005, 1006, 1007,
+            ]
+          } else {
+            // Subsequent decode waves for remaining Slots 2 & 3 (no n-gram match, 1 token each).
+            argmaxOut = (packet.tokens ?? []).map(tok => tok + 1)
+          }
+        }
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...(packet.tokens ?? [])],
+          argmaxOut,
+          waveCycles: 12_345,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new MockRadixMultiReqAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'R1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    expect(adapter.maxConcurrentRequests).toBe(4)
+    expect(adapter.batchScheduler).not.toBeNull()
+
+    const [r1, r2, r3, r4] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'R1' }],
+        max_tokens: 6,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'R2' }],
+        max_tokens: 5,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'R3' }],
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'R4' }],
+        max_tokens: 6,
+      }),
+    ])
+
+    // Exact 0-ULP greedy outputs across all 4 concurrent requests:
+    // Slot 1: Token 0 (1002) + full 5-token spec accept [1003..1007] (done in 2 waves!)
+    expect(r1.text).toBe('1002,1003,1004,1005,1006,1007')
+    // Slot 2: Token 0 (1002) + partial spec [1003, 9000] + 2 normal steps [9001, 9002]
+    expect(r2.text).toBe('1002,1003,9000,9001,9002')
+    // Slot 3: Token 0 (1002) + rejected spec correction [7001] + 2 normal steps [7002, 7003]
+    expect(r3.text).toBe('1002,7001,7002,7003')
+    // Slot 4: Token 0 (1002) + [1003, EOS(248_044)] (EOS stripped cleanly during detokenize)
+    expect(r4.text).toBe('1002,1003')
+
+    // 1. OP_PREFILL_SHARED called ONCE for the 32-token shared prefix into slot 0.
+    const prefillCalls = calls.filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)
+    expect(prefillCalls).toHaveLength(1)
+    expect(prefillCalls[0]).toMatchObject({
+      op: MULTIREQ_OP_PREFILL_SHARED,
+      nReqs: 1,
+      sharedPrefixLen: 0,
+      totalTokens: 32,
+      slotIds: [0],
+      basePositions: [0],
+      tokenCounts: [32],
+      tokens: sharedPrefix,
+    })
+
+    // 2. OP_SNAPSHOT_DN_SLOT called ONCE across all 4 slots (and 0 OP_RESET_SLOT calls).
+    const snapshotCalls = calls.filter(
+      c => c.op === MULTIREQ_OP_SNAPSHOT_DN_SLOT,
+    )
+    expect(snapshotCalls).toHaveLength(1)
+    expect(snapshotCalls[0]).toMatchObject({
+      op: MULTIREQ_OP_SNAPSHOT_DN_SLOT,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      totalTokens: 0,
+      slotIds: [1, 2, 3, 4],
+    })
+    expect(calls.filter(c => c.op === MULTIREQ_OP_RESET_SLOT)).toHaveLength(0)
+
+    // 3. Suffix prefill wave + commit: 4 x 6 private tokens at basePos=32, sharedPrefixLen=32.
+    const specCalls = calls.filter(c => c.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC)
+    const commitCalls = calls.filter(c => c.op === MULTIREQ_OP_COMMIT_SPEC)
+    expect(specCalls[0]).toMatchObject({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      totalTokens: 24,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [32, 32, 32, 32],
+      tokenCounts: [6, 6, 6, 6],
+    })
+    expect(commitCalls[0]).toMatchObject({
+      op: MULTIREQ_OP_COMMIT_SPEC,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      totalTokens: 0,
+      slotIds: [1, 2, 3, 4],
+      tokenCounts: [6, 6, 6, 6],
+    })
+
+    // 4. Speculative decode wave 2: n-gram drafts produced [5, 4, 3, 5] tokens (capped by remainingBudget-1).
+    expect(specCalls[1]).toMatchObject({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [38, 38, 38, 38],
+    })
+    expect(specCalls[1]!.tokenCounts).toEqual([5, 4, 3, 5])
+    // Exact OP_COMMIT_SPEC acceptCounts: Slot 1=5 (full accept), Slot 2=2 (partial), Slot 3=1 (reject), Slot 4=2 (EOS).
+    expect(commitCalls[1]).toMatchObject({
+      op: MULTIREQ_OP_COMMIT_SPEC,
+      nReqs: 4,
+      sharedPrefixLen: 32,
+      totalTokens: 0,
+      slotIds: [1, 2, 3, 4],
+      tokenCounts: [5, 2, 1, 2],
+    })
+
+    // 5. Wave 3 continues only Slots 2 & 3 at exact rolled-back positions [40, 39] with [9000, 7001].
+    expect(specCalls[2]).toMatchObject({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: 2,
+      sharedPrefixLen: 32,
+      slotIds: [2, 3],
+      basePositions: [40, 39],
+      tokenCounts: [1, 1],
+      tokens: [9000, 7001],
+    })
+    expect(commitCalls[2]).toMatchObject({
+      op: MULTIREQ_OP_COMMIT_SPEC,
+      nReqs: 2,
+      sharedPrefixLen: 32,
+      slotIds: [2, 3],
+      tokenCounts: [1, 1],
     })
   })
 })

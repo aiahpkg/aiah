@@ -445,6 +445,138 @@ describe('ContinuousBatchScheduler', () => {
     ])
     expect(scheduler.getTelemetry().totalRejected).toBe(1)
   })
+
+  it('emits multi-token BatchStepResult.tokens sequentially with maxTokens clamping and onToken early-stop', async () => {
+    const observedHandles: Array<{
+      readonly id: string
+      readonly pos: number
+      readonly tokensGenerated: number
+      readonly stepIndex: number
+    }> = []
+    const executor: ContinuousBatchExecutor<
+      { readonly id: string; readonly waves: ReadonlyArray<readonly number[]> },
+      number
+    > = {
+      async executeWave(batch) {
+        return batch.map(handle => {
+          observedHandles.push({
+            id: handle.request.id,
+            pos: handle.pos,
+            tokensGenerated: handle.tokensGenerated,
+            stepIndex: handle.stepIndex,
+          })
+          const waveIdx = handle.tokensGenerated === 0 ? 0 : 1
+          const chunk = handle.request.waves[waveIdx] ?? [999]
+          const isLast = waveIdx + 1 >= handle.request.waves.length
+          return {
+            token: chunk[0]!,
+            tokens: chunk,
+            done: isLast,
+            finishReason: isLast ? 'stop' : undefined,
+          }
+        })
+      },
+    }
+
+    const scheduler = new ContinuousBatchScheduler(executor, {
+      maxBatchSize: 4,
+      maxQueueSize: 4,
+      coalesceWindowMs: 2,
+    })
+
+    const r1Events: Array<{ tok: number; idx: number }> = []
+    const r2Events: Array<{ tok: number; idx: number }> = []
+    const r3Events: Array<{ tok: number; idx: number }> = []
+
+    const [r1, r2, r3] = await Promise.all([
+      scheduler.submit(
+        {
+          id: 'multi-full',
+          waves: [
+            [100, 101, 102],
+            [103, 104],
+          ],
+        },
+        {
+          startPos: 10,
+          maxTokens: 10,
+          onToken: (tok, idx) => {
+            r1Events.push({ tok, idx })
+          },
+        },
+      ),
+      scheduler.submit(
+        {
+          id: 'max-clamped',
+          waves: [[200, 201, 202, 203]],
+        },
+        {
+          startPos: 20,
+          maxTokens: 2,
+          onToken: (tok, idx) => {
+            r2Events.push({ tok, idx })
+          },
+        },
+      ),
+      scheduler.submit(
+        {
+          id: 'early-stop',
+          waves: [
+            [300, 301, 302],
+            [303, 304],
+          ],
+        },
+        {
+          startPos: 30,
+          maxTokens: 10,
+          onToken: (tok, idx) => {
+            r3Events.push({ tok, idx })
+            return idx < 1
+          },
+        },
+      ),
+    ])
+
+    expect(r1.tokens).toEqual([100, 101, 102, 103, 104])
+    expect(r1.finishReason).toBe('stop')
+    expect(r1.wavesParticipated).toBe(2)
+    expect(r1Events).toEqual([
+      { tok: 100, idx: 0 },
+      { tok: 101, idx: 1 },
+      { tok: 102, idx: 2 },
+      { tok: 103, idx: 3 },
+      { tok: 104, idx: 4 },
+    ])
+    // Wave 2 saw pos advanced by all 3 tokens emitted in wave 1 (10 -> 13).
+    expect(
+      observedHandles.filter(h => h.id === 'multi-full'),
+    ).toEqual([
+      { id: 'multi-full', pos: 10, tokensGenerated: 0, stepIndex: 0 },
+      { id: 'multi-full', pos: 13, tokensGenerated: 3, stepIndex: 3 },
+    ])
+
+    // maxTokens=2 clamped [200, 201, 202, 203] to [200, 201] with finishReason='length'.
+    expect(r2.tokens).toEqual([200, 201])
+    expect(r2.finishReason).toBe('length')
+    expect(r2Events).toEqual([
+      { tok: 200, idx: 0 },
+      { tok: 201, idx: 1 },
+    ])
+
+    // onToken returning false at idx=1 stopped emission after [300, 301].
+    expect(r3.tokens).toEqual([300, 301])
+    expect(r3.finishReason).toBe('stop')
+    expect(r3.wavesParticipated).toBe(1)
+    expect(r3Events).toEqual([
+      { tok: 300, idx: 0 },
+      { tok: 301, idx: 1 },
+    ])
+
+    const telemetry = scheduler.getTelemetry()
+    expect(telemetry.totalWaves).toBe(2)
+    expect(telemetry.totalTokenSteps).toBe(9)
+    expect(telemetry.estimatedWeightReadSavingsPct).toBeGreaterThan(75)
+  })
 })
 
 describe('MetalAdapter + HTTP server continuous batching integration', () => {
@@ -665,5 +797,28 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     }
     expect(metricsJson.max_concurrent_requests).toBe(4)
     expect(metricsJson.batching.totalWaves).toBe(8)
+  })
+
+  it('enables ContinuousBatchScheduler when AIAH_METAL_BATCH_CONCURRENCY=4 while default leaves it off', () => {
+    const defaultAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        env: {},
+        tokenizer: () => ({}),
+      }),
+    )
+    expect(defaultAdapter.maxConcurrentRequests).toBe(1)
+    expect(defaultAdapter.batchScheduler).toBeNull()
+
+    const enabledAdapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        tokenizer: () => ({}),
+      }),
+    )
+    expect(enabledAdapter.maxConcurrentRequests).toBe(4)
+    expect(enabledAdapter.batchScheduler).not.toBeNull()
+    expect(enabledAdapter.batchScheduler?.maxBatchSize).toBe(4)
   })
 })

@@ -6710,6 +6710,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
       argmax_out[b] =
           (draft_tokens && b + 1u < batch_n) ? draft_tokens[b] : 0u;
       nan_out[b] = 0;
+      mv_lm_slot_margin[b] = 0.0f;
     }
     if (slot0_best_val_out)
       *slot0_best_val_out = 0.0f;
@@ -6737,9 +6738,13 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     for (unsigned b = 0u; b + 1u < batch_n; b++) {
       argmax_out[b] = draft_tokens[b];
       nan_out[b] = 0;
+      mv_lm_slot_margin[b] = 0.0f;
     }
     argmax_out[batch_n - 1u] = model_argmax_valid ? model_argmax_id : 0u;
     nan_out[batch_n - 1u] = model_argmax_has_nan;
+    mv_lm_slot_margin[batch_n - 1u] =
+        (model_argmax_valid && !model_argmax_has_nan) ? model_argmax_margin
+                                                      : 0.0f;
     if (model_argmax_valid)
       mv_lm_record_recent(model_argmax_id);
     if (slot0_best_val_out)
@@ -6791,6 +6796,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   for (unsigned b = 0; b < lm_n; b++) {
     mv_lm_best_id[b] = 0u;
     mv_lm_best_val[b] = -1e30f;
+    mv_lm_second_val[b] = -1e30f;
     mv_lm_found[b] = 0;
     mv_lm_nan[b] = 0;
   }
@@ -6809,17 +6815,29 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   dn_restore_state_src = (const float *)0;
   dn_restore_conv_src = (const float *)0;
   qwen_spec_record = 0;
+  unsigned active_lim =
+      __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
+  if (active_lim > lm_n)
+    active_lim = lm_n;
   if (skip0) {
     argmax_out[0] = draft_tokens[0];
     nan_out[0] = 0;
+    mv_lm_slot_margin[0] = 0.0f;
     for (unsigned s = 0u; s < lm_n; s++) {
       if ((orig_forced_mask & (1ull << (s + 1u))) != 0ull) {
         argmax_out[s + 1u] =
             (s + 1u < batch_n - 1u) ? draft_tokens[s + 1u] : 0u;
         nan_out[s + 1u] = 0;
+        mv_lm_slot_margin[s + 1u] = 0.0f;
       } else {
         argmax_out[s + 1u] = mv_lm_found[s] ? mv_lm_best_id[s] : 0u;
         nan_out[s + 1u] = mv_lm_nan[s];
+        mv_lm_slot_margin[s + 1u] =
+            (s < active_lim && mv_lm_found[s] >= 2 && !mv_lm_nan[s] &&
+             mv_lm_second_val[s] > -1e29f &&
+             mv_lm_best_val[s] > mv_lm_second_val[s])
+                ? (mv_lm_best_val[s] - mv_lm_second_val[s])
+                : 0.0f;
       }
     }
   } else {
@@ -6828,16 +6846,19 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
         argmax_out[b] =
             (draft_tokens && b + 1u < batch_n) ? draft_tokens[b] : 0u;
         nan_out[b] = 0;
+        mv_lm_slot_margin[b] = 0.0f;
       } else {
         argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
         nan_out[b] = mv_lm_nan[b];
+        mv_lm_slot_margin[b] =
+            (b < active_lim && mv_lm_found[b] >= 2 && !mv_lm_nan[b] &&
+             mv_lm_second_val[b] > -1e29f &&
+             mv_lm_best_val[b] > mv_lm_second_val[b])
+                ? (mv_lm_best_val[b] - mv_lm_second_val[b])
+                : 0.0f;
       }
     }
   }
-  unsigned active_lim =
-      __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-  if (active_lim > lm_n)
-    active_lim = lm_n;
   for (unsigned b = 0; b < active_lim; b++) {
     if (mv_lm_found[b])
       mv_lm_record_recent(mv_lm_best_id[b]);
@@ -7685,6 +7706,7 @@ static void model_forward_multi_req_worker(unsigned tid) {
       for (unsigned b = 0u; b < n; b++) {
         mv_lm_best_id[b] = 0u;
         mv_lm_best_val[b] = -1e30f;
+        mv_lm_second_val[b] = -1e30f;
         mv_lm_found[b] = 0;
         mv_lm_nan[b] = 0;
       }
@@ -8520,6 +8542,7 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
       for (unsigned b = 0u; b < total; b++) {
         mv_lm_best_id[b] = 0u;
         mv_lm_best_val[b] = -1e30f;
+        mv_lm_second_val[b] = -1e30f;
         mv_lm_found[b] = 0;
         mv_lm_nan[b] = 0;
       }

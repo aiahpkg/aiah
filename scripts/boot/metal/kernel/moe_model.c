@@ -1269,9 +1269,9 @@ model_forward_batch_last_logits(const unsigned *tokens, unsigned batch_n,
 
 static __attribute__((unused)) void
 model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
-                         unsigned start_pos, float *logits_out,
-                         unsigned *argmax_out, uint32_t *nan_mask_lo,
-                         uint32_t *nan_mask_hi) {
+                         unsigned start_pos, unsigned *argmax_out,
+                         int *nan_out, float *slot0_logits, int ignore_eos,
+                         float *slot0_best_val_out) {
   if (batch_n == 0u || batch_n > MOE_MAX_BATCH_MODEL ||
       start_pos + batch_n > moe_active_context)
     fail();
@@ -1284,84 +1284,59 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
 
   Tensor lm = moe_lm_head_tensor();
   unsigned n_vocab = moe_n_vocab;
-  int ignore_eos = model_argmax_ignore_eos;
-  uint64_t nan_mask = 0ull;
+  unsigned best_id[MOE_MAX_BATCH_MODEL];
+  float best_v[MOE_MAX_BATCH_MODEL];
+  int found[MOE_MAX_BATCH_MODEL];
+  int has_nan[MOE_MAX_BATCH_MODEL];
+  for (unsigned b = 0u; b < batch_n; b++) {
+    best_id[b] = 0u;
+    best_v[b] = -1e30f;
+    found[b] = 0;
+    has_nan[b] = 0;
+  }
 
-  if (logits_out != (float *)0) {
-    moe_matvec_batch(lm, moe_normed[0], MOE_MAX_HIDDEN, logits_out, n_vocab,
-                     batch_n);
-    memcpy(vocab_logits, logits_out, (size_t)n_vocab * sizeof(float));
+  moe_prepare_batch_for_type(lm.type, moe_normed[0], MOE_MAX_HIDDEN, moe_hidden,
+                             batch_n);
+  size_t row_bytes = tensor_row_bytes(lm.width, lm.type);
+  for (unsigned r0 = 0u; r0 < n_vocab; r0 += MOE_LM_TILE_ROWS) {
+    unsigned r_cnt = n_vocab - r0;
+    if (r_cnt > MOE_LM_TILE_ROWS)
+      r_cnt = MOE_LM_TILE_ROWS;
+    Tensor tile_t = lm;
+    tile_t.offset = lm.offset + (uint64_t)r0 * row_bytes;
+    tile_t.rows = r_cnt;
+    moe_matvec_batch_prepared(tile_t, moe_normed[0], MOE_MAX_HIDDEN,
+                              moe_lm_tile[0], MOE_LM_TILE_ROWS, batch_n);
+    if (slot0_logits != (float *)0) {
+      memcpy(slot0_logits + r0, moe_lm_tile[0], (size_t)r_cnt * sizeof(float));
+    }
     for (unsigned b = 0u; b < batch_n; b++) {
-      const float *row = logits_out + (size_t)b * n_vocab;
-      unsigned best_id = 0u;
-      float best_v = -1e30f;
-      int has_nan = 0;
-      for (unsigned v = 0u; v < n_vocab; v++) {
-        float val = row[v];
+      const float *row = moe_lm_tile[b];
+      for (unsigned j = 0u; j < r_cnt; j++) {
+        unsigned v = r0 + j;
+        float val = row[j];
         if (val != val) {
-          has_nan = 1;
+          has_nan[b] = 1;
           continue;
         }
         if (ignore_eos && model_end_of_generation(v))
           continue;
-        if (val > best_v) {
-          best_v = val;
-          best_id = v;
+        if (!found[b] || val > best_v[b]) {
+          best_v[b] = val;
+          best_id[b] = v;
+          found[b] = 1;
         }
       }
-      if (argmax_out)
-        argmax_out[b] = best_id;
-      if (has_nan)
-        nan_mask |= (1ull << b);
-    }
-  } else {
-    unsigned best_id[MOE_MAX_BATCH_MODEL];
-    float best_v[MOE_MAX_BATCH_MODEL];
-    for (unsigned b = 0u; b < batch_n; b++) {
-      best_id[b] = 0u;
-      best_v[b] = -1e30f;
-    }
-    moe_prepare_batch_for_type(lm.type, moe_normed[0], MOE_MAX_HIDDEN,
-                               moe_hidden, batch_n);
-    size_t row_bytes = tensor_row_bytes(lm.width, lm.type);
-    for (unsigned r0 = 0u; r0 < n_vocab; r0 += MOE_LM_TILE_ROWS) {
-      unsigned r_cnt = n_vocab - r0;
-      if (r_cnt > MOE_LM_TILE_ROWS)
-        r_cnt = MOE_LM_TILE_ROWS;
-      Tensor tile_t = lm;
-      tile_t.offset = lm.offset + (uint64_t)r0 * row_bytes;
-      tile_t.rows = r_cnt;
-      moe_matvec_batch_prepared(tile_t, moe_normed[0], MOE_MAX_HIDDEN,
-                                moe_lm_tile[0], MOE_LM_TILE_ROWS, batch_n);
-      memcpy(vocab_logits + r0, moe_lm_tile[0], (size_t)r_cnt * sizeof(float));
-      for (unsigned b = 0u; b < batch_n; b++) {
-        const float *row = moe_lm_tile[b];
-        for (unsigned j = 0u; j < r_cnt; j++) {
-          unsigned v = r0 + j;
-          float val = row[j];
-          if (val != val) {
-            nan_mask |= (1ull << b);
-            continue;
-          }
-          if (ignore_eos && model_end_of_generation(v))
-            continue;
-          if (val > best_v[b]) {
-            best_v[b] = val;
-            best_id[b] = v;
-          }
-        }
-      }
-    }
-    if (argmax_out) {
-      for (unsigned b = 0u; b < batch_n; b++)
-        argmax_out[b] = best_id[b];
     }
   }
-
-  if (nan_mask_lo)
-    *nan_mask_lo = (uint32_t)(nan_mask & 0xffffffffull);
-  if (nan_mask_hi)
-    *nan_mask_hi = (uint32_t)(nan_mask >> 32);
+  for (unsigned b = 0u; b < batch_n; b++) {
+    if (argmax_out)
+      argmax_out[b] = best_id[b];
+    if (nan_out)
+      nan_out[b] = has_nan[b];
+  }
+  if (slot0_best_val_out)
+    *slot0_best_val_out = found[0] ? best_v[0] : 0.0f;
 }
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_MOE

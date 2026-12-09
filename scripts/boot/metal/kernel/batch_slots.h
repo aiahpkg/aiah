@@ -29,6 +29,8 @@ enum {
   AIAH_MULTIREQ_OP_RUN_LOCKSTEP = 2u,
   AIAH_MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3u,
   AIAH_MULTIREQ_OP_COMMIT_SPEC = 4u,
+  AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5u,
+  AIAH_MULTIREQ_OP_PREFILL_SHARED = 6u,
 };
 
 // Multi-request shared-memory status values.
@@ -179,7 +181,7 @@ _Static_assert(offsetof(MultiReqShmHeader, argmax_out) == 80u,
 typedef struct {
   uint32_t magic;                                    // 0: 0x4D525131 ("MRQ1")
   uint32_t version;                                  // 4: 1
-  uint32_t op;                                       // 8: 1..4
+  uint32_t op;                                       // 8: 1..6
   uint32_t status;                                   // 12: 0..3
   uint32_t n_reqs;                                   // 16: 1..4
   uint32_t shared_prefix_len;                        // 20: 0..active_context
