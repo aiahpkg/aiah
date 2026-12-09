@@ -2469,27 +2469,17 @@ void record_tail_and_publish_draft(
           cands.push_back({h, start, rem});
         }
       }
-      const bool prefer_longest = m >= 2u;
       while (!cands.empty()) {
         size_t pick_pos = 0;
         size_t pick_rem = cands[0].rem;
         for (size_t i = 1; i < cands.size(); ++i) {
-          if (prefer_longest) {
-            if (cands[i].rem > pick_rem) {
-              pick_rem = cands[i].rem;
-              pick_pos = i;
-            }
-          } else if (cands[i].rem + 2u < pick_rem) {
+          if (cands[i].rem + 2u < pick_rem) {
             pick_rem = cands[i].rem;
             pick_pos = i;
           }
         }
         const HintMatch match = cands[pick_pos];
         cands.erase(cands.begin() + static_cast<std::ptrdiff_t>(pick_pos));
-        if (prefer_longest && best_k >= 2u &&
-            std::min<size_t>(kMaxGrammarDraft, match.rem) <= best_k) {
-          break;
-        }
         const auto &seq = sampler_state.grammar_hints[match.hint_idx];
         const size_t start = match.start;
         const uint32_t tok0 = seq[start];
@@ -2538,20 +2528,10 @@ void record_tail_and_publish_draft(
           llama_sampler_free(gclone);
         }
         if (k >= 2u) {
-          if (!prefer_longest) {
-            best_k = k;
-            for (uint32_t i = 0; i < k; ++i)
-              best_draft[i] = seq[start + i];
-            break;
-          }
-          if (k > best_k) {
-            best_k = k;
-            for (uint32_t i = 0; i < k; ++i)
-              best_draft[i] = seq[start + i];
-            if (best_k >= std::min<size_t>(kMaxGrammarDraft, match.rem)) {
-              break;
-            }
-          }
+          best_k = k;
+          for (uint32_t i = 0; i < k; ++i)
+            best_draft[i] = seq[start + i];
+          break;
         }
         if (gclone != nullptr && k == 1u) {
           failed_pairs.push_back({tok0, tok1});

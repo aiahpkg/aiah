@@ -2763,7 +2763,7 @@ function defineSuite(
     )
 
     testCase(
-      'prefers longest valid continuation for m >= 2 while preserving shortest-with-slack for m == 1 and exact forced_mask on draft slots >= 1',
+      'preserves shortest-with-slack across single/double newline post-</think> hints and exact forced_mask on draft slots >= 1',
       async () => {
         const endThinkId = readyInfo['end_think_id']
         if (typeof endThinkId !== 'number') {
@@ -2855,7 +2855,9 @@ function defineSuite(
           const shortDouble = await tokenizeFrag(
             '</think>\n\n{"verdict":"no finding"}',
           )
-          const shortSinglePrefix = await tokenizeFrag('</think>\n{"verdict":')
+          const longSingle = await tokenizeFrag(
+            '</think>\n{"verdict":"regression","contract":"","explanation":""}',
+          )
           const fullSingleNoFinding = await tokenizeFrag(
             '</think>\n{"verdict":"no finding"}',
           )
@@ -2872,12 +2874,12 @@ function defineSuite(
             draft_hints: [
               longDouble,
               shortDouble,
-              shortSinglePrefix,
+              longSingle,
               fullSingleNoFinding,
             ],
           })
 
-          // Step 1: m == 1 (</think>) MUST still prefer the shorter no-finding branch over long regression branch.
+          // Step 1: m == 1 (</think>) MUST prefer the earlier shortDouble no-finding branch over long branches.
           setHotLogit(endThinkId)
           assert.deepEqual(await request({ op: 'sample' }), {
             token: endThinkId,
@@ -2889,8 +2891,7 @@ function defineSuite(
           )
 
           // Step 2: Emit single '\n' so emitted_tail ends with [</think>, '\n'] (m == 2).
-          // Even though shortSinglePrefix appears earlier and is shorter, m >= 2 MUST pick
-          // the longest valid continuation (fullSingleNoFinding)!
+          // Even though longSingle appears earlier, shortest-with-slack MUST pick fullSingleNoFinding.
           setHotLogit(singleNewlineToks[0]!)
           assert.deepEqual(await request({ op: 'sample' }), {
             token: singleNewlineToks[0]!,
