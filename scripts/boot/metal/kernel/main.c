@@ -556,6 +556,55 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
   return 0;
 }
 
+// Last-resort diff-aware unique prompt anchor drafter (0 ms, zero allocation):
+// When neural draft (MTP) and regular n-gram both return 0, check whether the
+// trailing 2-gram (prev, last) ends on a rare token (>= 1000) and occurs
+// uniquely in the prompt with at least 2 continuation tokens.
+static unsigned lookup_unique_prompt_anchor_draft(const uint32_t *hist,
+                                                  unsigned len,
+                                                  unsigned prompt_count,
+                                                  unsigned max_k,
+                                                  unsigned *draft_out) {
+  if (len < 2u || prompt_count < 3u || max_k < 2u)
+    return 0u;
+  uint32_t last = hist[len - 1u];
+  uint32_t prev = hist[len - 2u];
+  if (last < 1000u)
+    return 0u;
+  unsigned p_cap = prompt_count < len ? prompt_count : len;
+  if (p_cap < 3u)
+    return 0u;
+  unsigned matches = 0u;
+  unsigned match_idx = 0u;
+  for (unsigned i = 1u; i + 1u < p_cap; i++) {
+    if (hist[i] == last && hist[i - 1u] == prev) {
+      matches++;
+      if (matches > 1u)
+        return 0u;
+      match_idx = i;
+    }
+  }
+  if (matches != 1u)
+    return 0u;
+  unsigned avail = p_cap - (match_idx + 1u);
+  if (avail < 2u)
+    return 0u;
+  unsigned cap = max_k < 4u ? max_k : 4u;
+  if (avail < cap)
+    cap = avail;
+  unsigned n_vocab = model_vocab_size();
+  unsigned k = 0u;
+  while (k < cap) {
+    uint32_t tok = hist[match_idx + 1u + k];
+    if (tok >= n_vocab)
+      break;
+    draft_out[k++] = tok;
+    if (model_end_of_generation(tok))
+      break;
+  }
+  return k >= 2u ? k : 0u;
+}
+
 static unsigned lookup_hint_after_end_think(uint32_t *out, unsigned max_k) {
   if (!end_think_token || !draft_hint_count || !max_k)
     return 0u;
@@ -1902,6 +1951,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
                       b3_spliced = (splice_k > 0u);
                     }
                   }
+                }
+              }
+              // Priority 4 (last resort): Diff-aware unique prompt anchor
+              // drafter (0 ms). Only runs when neural draft (MTP) and regular
+              // n-gram both returned 0 (never appends after MTP).
+              if (draft_k == 0u && max_k >= 2u) {
+                draft_k = lookup_unique_prompt_anchor_draft(
+                    token_hist, hist_len, prompt_count, max_k, draft);
+                if (draft_k >= 2u) {
+                  match_len = 2u;
+                  from_persist = 0;
                 }
               }
             }

@@ -270,6 +270,212 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
   return 0;
 }
 
+#define SNAPSHOT_MAGIC_LEN 16U
+#define SNAPSHOT_VERSION 1U
+
+static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
+    'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
+    'P', '_', 'V', '1', 0,   0,   0,   0,
+};
+
+typedef struct {
+  uint8_t magic[SNAPSHOT_MAGIC_LEN];
+  uint32_t version;
+  uint32_t flags;
+  uint64_t model_bytes;
+  uint64_t cache_bytes;
+  uint64_t draft_cache_bytes;
+  uint64_t reserved[2];
+} SnapshotHeader;
+
+_Static_assert(sizeof(SnapshotHeader) == 64,
+               "SnapshotHeader must be exactly 64 bytes");
+
+static int load_ram_snapshot(const char *path, uint64_t model_bytes,
+                             uint8_t *cache_ptr, uint64_t cache_ram_bytes,
+                             uint8_t *draft_cache_ptr,
+                             uint64_t draft_cache_bytes_mapped) {
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-load '%s': %s (continuing cold)\n",
+            path, strerror(errno));
+    return -1;
+  }
+  struct stat st;
+  if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      (uint64_t)st.st_size < sizeof(SnapshotHeader)) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': invalid snapshot file (continuing cold)\n",
+            path);
+    close(fd);
+    return -1;
+  }
+  SnapshotHeader hdr;
+  if (pread_exact(fd, &hdr, sizeof(hdr), 0) < 0) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': failed reading header: %s (continuing cold)\n",
+            path, strerror(errno));
+    close(fd);
+    return -1;
+  }
+  if (memcmp(hdr.magic, SNAPSHOT_MAGIC, SNAPSHOT_MAGIC_LEN) != 0 ||
+      hdr.version != SNAPSHOT_VERSION || hdr.flags != 0U ||
+      hdr.reserved[0] != 0ULL || hdr.reserved[1] != 0ULL) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': invalid header magic/version (continuing cold)\n",
+            path);
+    close(fd);
+    return -1;
+  }
+  if (hdr.model_bytes != model_bytes || hdr.cache_bytes > cache_ram_bytes ||
+      hdr.draft_cache_bytes > draft_cache_bytes_mapped ||
+      (hdr.draft_cache_bytes > 0ULL && draft_cache_ptr == NULL)) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': layout mismatch (model=%" PRIu64
+            "/%" PRIu64 ", cache=%" PRIu64 "/%" PRIu64 ", draft=%" PRIu64
+            "/%" PRIu64 ") (continuing cold)\n",
+            path, hdr.model_bytes, model_bytes, hdr.cache_bytes,
+            cache_ram_bytes, hdr.draft_cache_bytes, draft_cache_bytes_mapped);
+    close(fd);
+    return -1;
+  }
+  if (hdr.cache_bytes > (uint64_t)INT64_MAX - sizeof(SnapshotHeader) ||
+      hdr.draft_cache_bytes >
+          (uint64_t)INT64_MAX - sizeof(SnapshotHeader) - hdr.cache_bytes) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': snapshot size overflow (continuing cold)\n",
+            path);
+    close(fd);
+    return -1;
+  }
+  uint64_t expected_size =
+      sizeof(SnapshotHeader) + hdr.cache_bytes + hdr.draft_cache_bytes;
+  if ((uint64_t)st.st_size != expected_size) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': size mismatch (file=%" PRIu64
+            ", expected=%" PRIu64 ") (continuing cold)\n",
+            path, (uint64_t)st.st_size, expected_size);
+    close(fd);
+    return -1;
+  }
+  if (hdr.cache_bytes > 0ULL &&
+      pread_exact(fd, cache_ptr, (size_t)hdr.cache_bytes,
+                  (off_t)sizeof(SnapshotHeader)) < 0) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': failed reading cache payload: %s (continuing cold)\n",
+            path, strerror(errno));
+    memset(cache_ptr, 0, (size_t)hdr.cache_bytes);
+    close(fd);
+    return -1;
+  }
+  if (hdr.draft_cache_bytes > 0ULL &&
+      pread_exact(fd, draft_cache_ptr, (size_t)hdr.draft_cache_bytes,
+                  (off_t)(sizeof(SnapshotHeader) + hdr.cache_bytes)) < 0) {
+    fprintf(stderr,
+            "aiah-kvm: --snapshot-load '%s': failed reading draft cache payload: %s (continuing cold)\n",
+            path, strerror(errno));
+    if (hdr.cache_bytes > 0ULL) {
+      memset(cache_ptr, 0, (size_t)hdr.cache_bytes);
+    }
+    memset(draft_cache_ptr, 0, (size_t)hdr.draft_cache_bytes);
+    close(fd);
+    return -1;
+  }
+  close(fd);
+  return 0;
+}
+
+static int save_ram_snapshot(const char *path, uint64_t model_bytes,
+                             const uint8_t *cache_ptr,
+                             uint64_t cache_ram_bytes,
+                             const uint8_t *draft_cache_ptr,
+                             uint64_t draft_cache_bytes_mapped) {
+  uint64_t draft_bytes_out =
+      (draft_cache_ptr != NULL) ? draft_cache_bytes_mapped : 0ULL;
+  if (cache_ram_bytes > (uint64_t)INT64_MAX - sizeof(SnapshotHeader) ||
+      draft_bytes_out >
+          (uint64_t)INT64_MAX - sizeof(SnapshotHeader) - cache_ram_bytes) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save '%s': snapshot size overflow\n",
+            path);
+    return -1;
+  }
+  size_t path_len = strlen(path);
+  char pid_suffix[32];
+  int slen = snprintf(pid_suffix, sizeof(pid_suffix), ".tmp.%ld",
+                      (long)getpid());
+  if (slen <= 0 || (size_t)slen >= sizeof(pid_suffix) ||
+      path_len > SIZE_MAX - (size_t)slen - 1U) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save path too long\n");
+    return -1;
+  }
+  char *tmp_path = (char *)malloc(path_len + (size_t)slen + 1U);
+  if (tmp_path == NULL) {
+    perror("malloc snapshot tmp path");
+    return -1;
+  }
+  memcpy(tmp_path, path, path_len);
+  memcpy(tmp_path + path_len, pid_suffix, (size_t)slen + 1U);
+
+  int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save open '%s': %s\n", tmp_path,
+            strerror(errno));
+    free(tmp_path);
+    return -1;
+  }
+
+  SnapshotHeader hdr;
+  memset(&hdr, 0, sizeof(hdr));
+  memcpy(hdr.magic, SNAPSHOT_MAGIC, SNAPSHOT_MAGIC_LEN);
+  hdr.version = SNAPSHOT_VERSION;
+  hdr.flags = 0U;
+  hdr.model_bytes = model_bytes;
+  hdr.cache_bytes = cache_ram_bytes;
+  hdr.draft_cache_bytes = draft_bytes_out;
+
+  int ok = 1;
+  if (pwrite_exact(fd, &hdr, sizeof(hdr), 0) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save write header '%s': %s\n",
+            tmp_path, strerror(errno));
+    ok = 0;
+  }
+  if (ok && cache_ram_bytes > 0ULL &&
+      pwrite_exact(fd, cache_ptr, (size_t)cache_ram_bytes,
+                   (off_t)sizeof(SnapshotHeader)) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save write cache '%s': %s\n",
+            tmp_path, strerror(errno));
+    ok = 0;
+  }
+  if (ok && draft_bytes_out > 0ULL &&
+      pwrite_exact(fd, draft_cache_ptr, (size_t)draft_bytes_out,
+                   (off_t)(sizeof(SnapshotHeader) + cache_ram_bytes)) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save write draft cache '%s': %s\n",
+            tmp_path, strerror(errno));
+    ok = 0;
+  }
+  if (close(fd) != 0) {
+    if (ok) {
+      fprintf(stderr, "aiah-kvm: --snapshot-save close '%s': %s\n", tmp_path,
+              strerror(errno));
+    }
+    ok = 0;
+  }
+  if (!ok) {
+    (void)unlink(tmp_path);
+    free(tmp_path);
+    return -1;
+  }
+  if (rename(tmp_path, path) < 0) {
+    fprintf(stderr, "aiah-kvm: --snapshot-save rename '%s' -> '%s': %s\n",
+            tmp_path, path, strerror(errno));
+    (void)unlink(tmp_path);
+    free(tmp_path);
+    return -1;
+  }
+  free(tmp_path);
+  return 0;
+}
+
 static int host_supports_avx2(void) {
   static int cached = -1;
   if (cached < 0) {
@@ -1371,6 +1577,8 @@ int main(int argc, char **argv) {
   const char *sampler_file = NULL;
   const char *sampler_ipc_sock = NULL;
   const char *high_ram_file = NULL;
+  const char *snapshot_load_path = NULL;
+  const char *snapshot_save_path = NULL;
   const char *cmdline = "";
   uint64_t token_base = DEFAULT_TOKEN_BASE;
   uint64_t model_base = DEFAULT_MODEL_BASE;
@@ -1457,6 +1665,18 @@ int main(int argc, char **argv) {
       sampler_ipc_sock = val;
     } else if (strcmp(arg, "--high-ram-file") == 0) {
       high_ram_file = val;
+    } else if (strcmp(arg, "--snapshot-load") == 0) {
+      if (val[0] == '\0') {
+        fprintf(stderr, "aiah-kvm: --snapshot-load requires a non-empty path\n");
+        return 1;
+      }
+      snapshot_load_path = val;
+    } else if (strcmp(arg, "--snapshot-save") == 0) {
+      if (val[0] == '\0') {
+        fprintf(stderr, "aiah-kvm: --snapshot-save requires a non-empty path\n");
+        return 1;
+      }
+      snapshot_save_path = val;
     } else if (strcmp(arg, "--vcpus") == 0) {
       if (parse_int(val, &vcpus) < 0 || vcpus < 1 || vcpus > MAX_VCPUS) {
         fprintf(stderr, "aiah-kvm: --vcpus must be 1..%d\n", MAX_VCPUS);
@@ -1753,6 +1973,12 @@ int main(int argc, char **argv) {
     g_draft_cache_bytes = draft_cache_bytes;
   }
 
+  if (snapshot_load_path != NULL) {
+    (void)load_ram_snapshot(snapshot_load_path, mapped_bytes, cache_ptr,
+                            cache_ram_bytes, (uint8_t *)draft_cache_ptr,
+                            g_draft_cache_bytes);
+  }
+
   uint64_t entry = 0;
   if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
     return 1;
@@ -1999,6 +2225,12 @@ int main(int argc, char **argv) {
     pthread_join(g_vcpus[i].thread, NULL);
   }
   flush_stdout();
+  int status = atomic_load_explicit(&g_exit_code, memory_order_acquire);
+  if (snapshot_save_path != NULL && status == 0) {
+    (void)save_ram_snapshot(snapshot_save_path, mapped_bytes, cache_ptr,
+                            cache_ram_bytes, (const uint8_t *)draft_cache_ptr,
+                            g_draft_cache_bytes);
+  }
   if (draft_cache_ptr != NULL) {
     g_draft_cache_ptr = NULL;
     g_draft_cache_bytes = 0;
@@ -2014,5 +2246,5 @@ int main(int argc, char **argv) {
     (void)close(g_sampler_ipc_fd);
     g_sampler_ipc_fd = -1;
   }
-  return atomic_load_explicit(&g_exit_code, memory_order_acquire);
+  return status;
 }
