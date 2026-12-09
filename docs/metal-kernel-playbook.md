@@ -513,3 +513,13 @@ When onboarding any new model family, mirror it cleanly across all 5 browser tou
 | **Live `Q6K_TILE4` A/B (`repack_tile4=true`)** | `48350015667` / `48350007983` | `avx512-vnni`, 4 vCPUs | Repack `1.30 s`; `metal-check` `~113 ms/tok` 1-tok; Review Call 1 **`14.56 s`** (`+6.0%`), Replays **`1.14 s`** (`+3.1–4.3%`) → **keep opt-in** | **100% 0-ULP exact** (`62/221/174/308` spec) |
 | **Live `rdtsc` Review Baseline (AVX2)** | `48349997894` | `avx2-f16c`, 4 vCPUs | Call 1 **`26.49 s`** (`10.7 tok/s`), Call 3 **`4.53 s`**, Replays **`2.53–2.57 s`** (`22.5 tok/s`); Call 1 cycles: `90.8%` `spec_verify`, `7.0%` `mtp_draft`, `2.1%` `prefill`, `0.07%` `sampler_wait` | Exact review + tool pass |
 
+### Roadmap 2 → 1 → 3 Real-Silicon Benchmarks (`5e57c37` / `60c8d24`)
+
+| Feature / Check | CI Run | Silicon / ISA | Measured Result | 0-ULP Parity |
+| :--- | :--- | :--- | :--- | :--- |
+| **Gemma 4 E2B (`gemma-4-E2B-it-Q4_0`, 2.65 GiB)** | `48362558867` | `avx2-f16c`, 4 vCPUs | **`25.3 ms`** boot, **`162.1 ms`** TTFT, **`37.0 tok/s`** prefill, **`12.1 tok/s`** decode (`22 s` total CI job) | **PASS** (`[9079,236761,106]` exact vs `llama-server`) |
+| **4-Way Shared-Prefix Radix KV + Speculative Lockstep** | `48367125067` | `avx512-vnni`, 4 vCPUs | **`1,443.7 ms`** vs **`3,196.5 ms`** 4× serial (**`2.21×` speedup**; shared 32-tok `463.6 ms`, DN snap `40.4 ms`, 4×8 suffix wave `563.7 ms`, spec decode `162.3–169.6 ms/wave`, `accept=4, reject=2`) | **4/4 slots exact** (`OP_PREFILL_SHARED` + `OP_SNAPSHOT_DN_SLOT` + `OP_RUN_LOCKSTEP_SPEC` + `OP_COMMIT_SPEC`) |
+| **Live `spec_verify` Top-2 Margin `adaptive_mtp_horizon`** | `48367125067` | `avx512-vnni`, 4 vCPUs | Call 1 **`13.43 s`** (`21.4 tok/s`, **`+3.4%`**, `draft_hit_pct` `56.5% → 59.0%`), Call 4 **`4.50 s`** (**`-3.75%`**, `draft_hit_pct` `84.6% → 91.8%`), Replays **`1.09 s`** (`53.1 tok/s`); **0 ZMM spills** | Exact oracle + review + tool pass |
+| **Sparse MoE N-Gram Speculative Verify (`OLMoE-1B-7B-Q4_0`)** | `48367132340` | `avx2-f16c`, 4 vCPUs | **`30.0 ms`** boot, **`25.0 tok/s`** decode (`+4.6%` vs `23.9 tok/s` unspec; `specEvents: 4`, `specAccepted: 8`, `33 s` total CI job) | **32/32 tokens exact** vs `llama-server` |
+
+
