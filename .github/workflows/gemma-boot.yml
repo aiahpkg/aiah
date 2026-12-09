@@ -219,7 +219,7 @@ jobs:
             fi
           }
           fetch_tarball \
-            | tar -xz --strip-components=1 --wildcards '*/scripts' '*/.vowen' '*/.github/actions/vowen'
+            | tar -xz --strip-components=1 --wildcards '*/scripts' '*/src' '*/.vowen' '*/.github/actions/vowen'
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
         env:
@@ -1087,7 +1087,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          weights=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 6144 metal)
+          weights=$(AIAH_METAL_DISABLE_DRAFT=true AIAH_WEIGHTS_MODEL_BYTES=6442450944 bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096 metal)
           moe_guest="$weights/moe"
           mkdir -p "$moe_guest"
           kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"

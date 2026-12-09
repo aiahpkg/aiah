@@ -2,6 +2,9 @@
 # Select a fresh directory for a single hosted boot. Leave room for the server or VM.
 set -euo pipefail
 { read -r _; read -r _; read -r _; read -r _; read -r size; } < scripts/smolmaxxing/model.pin
+if [[ -n ${AIAH_WEIGHTS_MODEL_BYTES:-} ]]; then
+  size=$AIAH_WEIGHTS_MODEL_BYTES
+fi
 draft_size=0
 mode=${3:-direct}
 if [[ $mode == metal && ${AIAH_METAL_DISABLE_DRAFT:-false} != true ]]; then
