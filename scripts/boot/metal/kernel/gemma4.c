@@ -20,7 +20,6 @@ enum {
   GEMMA_GLOBAL_LAYERS = 3,
   GEMMA_VOCAB = 262144,
   GEMMA_FFN_MAX = 12288,
-  GEMMA_LM_TILE_ROWS = 256,
 };
 
 typedef struct {
@@ -37,6 +36,15 @@ static float g_final_softcap = 30.0f;
 static double g_rope_inv_local[GEMMA_LOCAL / 2];
 static double g_rope_inv_global[128];
 static int g_rope_inv_ready;
+
+// Cached per-position sin/cos tables for 1-token decode (shared read-only
+// across all 4 vCPUs and all 35 layers inside the single-epoch worker).
+static float g_rope_sin_local[GEMMA_LOCAL / 2] __attribute__((aligned(64)));
+static float g_rope_cos_local[GEMMA_LOCAL / 2] __attribute__((aligned(64)));
+static float g_rope_sin_global[128] __attribute__((aligned(64)));
+static float g_rope_cos_global[128] __attribute__((aligned(64)));
+static unsigned g_rope_cache_pos;
+static int g_rope_cache_valid;
 
 // Batched activation buffers (slot 0 aliases single-token decode paths to
 // keep total .bss lean, well below the 56 MiB sampler_logits boundary).
@@ -61,8 +69,6 @@ static float g_v_batch[AIAH_PREFILL_BATCH][GEMMA_MAX_HEAD]
 static float g_gate_batch[AIAH_PREFILL_BATCH][GEMMA_FFN_MAX]
     __attribute__((aligned(64)));
 static float g_up_batch[AIAH_PREFILL_BATCH][GEMMA_FFN_MAX]
-    __attribute__((aligned(64)));
-static float g_lm_tile[AIAH_PREFILL_BATCH][GEMMA_LM_TILE_ROWS]
     __attribute__((aligned(64)));
 static float vocab_logits[GEMMA_VOCAB] __attribute__((aligned(64)));
 
@@ -127,13 +133,625 @@ static inline float gemma_apply_softcap(float v) {
   return g_final_softcap * ((e - 1.0f) / (e + 1.0f));
 }
 
-static void gemma_rms(float *out, const float *in, unsigned n, const float *w) {
-  float sum = 0.0f;
-  for (unsigned i = 0; i < n; i++)
+// ---------------------------------------------------------------------------
+// Vectorized AVX-512 / AVX2 math, activation, norm, and attention primitives
+// ---------------------------------------------------------------------------
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx512f,fma"))) static void
+gemma_rms_unit_avx512(float *out, const float *in, unsigned n) {
+  __m512 acc0 = _mm512_setzero_ps();
+  __m512 acc1 = _mm512_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 32u <= n; i += 32u) {
+    __m512 v0 = _mm512_loadu_ps(in + i);
+    __m512 v1 = _mm512_loadu_ps(in + i + 16u);
+    acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+    acc1 = _mm512_fmadd_ps(v1, v1, acc1);
+  }
+  for (; i + 16u <= n; i += 16u) {
+    __m512 v0 = _mm512_loadu_ps(in + i);
+    acc0 = _mm512_fmadd_ps(v0, v0, acc0);
+  }
+  float sum = _mm512_reduce_add_ps(_mm512_add_ps(acc0, acc1));
+  for (; i < n; i++)
     sum += in[i] * in[i];
   float inv = 1.0f / root(sum / (float)n + 1e-6f);
-  for (unsigned i = 0; i < n; i++)
-    out[i] = in[i] * inv * (w ? w[i] : 1.0f);
+  __m512 vinv = _mm512_set1_ps(inv);
+  i = 0u;
+  for (; i + 16u <= n; i += 16u)
+    _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(in + i), vinv));
+  for (; i < n; i++)
+    out[i] = in[i] * inv;
+}
+
+__attribute__((target("avx2,fma"))) static void
+gemma_rms_unit_avx2(float *out, const float *in, unsigned n) {
+  __m256 acc0 = _mm256_setzero_ps();
+  __m256 acc1 = _mm256_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m256 v0 = _mm256_loadu_ps(in + i);
+    __m256 v1 = _mm256_loadu_ps(in + i + 8u);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+  }
+  for (; i + 8u <= n; i += 8u) {
+    __m256 v0 = _mm256_loadu_ps(in + i);
+    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
+  }
+  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  for (; i < n; i++)
+    sum += in[i] * in[i];
+  float inv = 1.0f / root(sum / (float)n + 1e-6f);
+  __m256 vinv = _mm256_set1_ps(inv);
+  i = 0u;
+  for (; i + 8u <= n; i += 8u)
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(in + i), vinv));
+  for (; i < n; i++)
+    out[i] = in[i] * inv;
+}
+
+__attribute__((target("avx512f,fma"))) static void
+gemma_gelu_mul_avx512(float *dst, const float *gate, const float *up,
+                      unsigned n) {
+  const __m512 c_1595 = _mm512_set1_ps(1.5957691216f);
+  const __m512 c_0447 = _mm512_set1_ps(0.044715f);
+  const __m512 one = _mm512_set1_ps(1.0f);
+  const __m512 zero = _mm512_setzero_ps();
+  const __m512 neg16 = _mm512_set1_ps(-16.0f);
+  const __m512 pos16 = _mm512_set1_ps(16.0f);
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m512 v = _mm512_loadu_ps(gate + i);
+    __m512 u = _mm512_loadu_ps(up + i);
+    __m512 v2 = _mm512_mul_ps(v, v);
+    __m512 inner = _mm512_add_ps(one, _mm512_mul_ps(c_0447, v2));
+    __m512 z = _mm512_mul_ps(_mm512_mul_ps(c_1595, v), inner);
+    __mmask16 lo_m = _mm512_cmp_ps_mask(z, neg16, _CMP_LT_OQ);
+    __mmask16 hi_m = _mm512_cmp_ps_mask(z, pos16, _CMP_GT_OQ);
+    __m512 zc = _mm512_min_ps(_mm512_max_ps(z, neg16), pos16);
+    __m512 e = exp_avx512(_mm512_sub_ps(zero, zc));
+    __m512 g = _mm512_div_ps(v, _mm512_add_ps(one, e));
+    g = _mm512_mask_mov_ps(g, lo_m, zero);
+    g = _mm512_mask_mov_ps(g, hi_m, v);
+    _mm512_storeu_ps(dst + i, _mm512_mul_ps(g, u));
+  }
+  for (; i < n; i++)
+    dst[i] = gemma_gelu(gate[i]) * up[i];
+}
+
+__attribute__((target("avx2,fma"))) static void
+gemma_gelu_mul_avx2(float *dst, const float *gate, const float *up,
+                    unsigned n) {
+  const __m256 c_1595 = _mm256_set1_ps(1.5957691216f);
+  const __m256 c_0447 = _mm256_set1_ps(0.044715f);
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 zero = _mm256_setzero_ps();
+  const __m256 neg16 = _mm256_set1_ps(-16.0f);
+  const __m256 pos16 = _mm256_set1_ps(16.0f);
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m256 v = _mm256_loadu_ps(gate + i);
+    __m256 u = _mm256_loadu_ps(up + i);
+    __m256 v2 = _mm256_mul_ps(v, v);
+    __m256 inner = _mm256_add_ps(one, _mm256_mul_ps(c_0447, v2));
+    __m256 z = _mm256_mul_ps(_mm256_mul_ps(c_1595, v), inner);
+    __m256 lo_m = _mm256_cmp_ps(z, neg16, _CMP_LT_OQ);
+    __m256 hi_m = _mm256_cmp_ps(z, pos16, _CMP_GT_OQ);
+    __m256 zc = _mm256_min_ps(_mm256_max_ps(z, neg16), pos16);
+    __m256 e = exp_avx2(_mm256_sub_ps(zero, zc));
+    __m256 g = _mm256_div_ps(v, _mm256_add_ps(one, e));
+    g = _mm256_blendv_ps(g, zero, lo_m);
+    g = _mm256_blendv_ps(g, v, hi_m);
+    _mm256_storeu_ps(dst + i, _mm256_mul_ps(g, u));
+  }
+  for (; i < n; i++)
+    dst[i] = gemma_gelu(gate[i]) * up[i];
+}
+
+__attribute__((target("avx512f,fma"))) static void
+gemma_apply_softcap_vec_avx512(float *buf, unsigned n, float cap) {
+  const __m512 vcap = _mm512_set1_ps(cap);
+  const __m512 vncap = _mm512_set1_ps(-cap);
+  const __m512 pos10 = _mm512_set1_ps(10.0f);
+  const __m512 neg10 = _mm512_set1_ps(-10.0f);
+  const __m512 two = _mm512_set1_ps(2.0f);
+  const __m512 one = _mm512_set1_ps(1.0f);
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m512 v = _mm512_loadu_ps(buf + i);
+    __mmask16 is_nan = _mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+    __m512 sc = _mm512_div_ps(v, vcap);
+    __mmask16 hi_m = _mm512_cmp_ps_mask(sc, pos10, _CMP_GT_OQ);
+    __mmask16 lo_m = _mm512_cmp_ps_mask(sc, neg10, _CMP_LT_OQ);
+    __m512 scc = _mm512_min_ps(_mm512_max_ps(sc, neg10), pos10);
+    __m512 e = exp_avx512(_mm512_mul_ps(two, scc));
+    __m512 res = _mm512_mul_ps(
+        vcap, _mm512_div_ps(_mm512_sub_ps(e, one), _mm512_add_ps(e, one)));
+    res = _mm512_mask_mov_ps(res, hi_m, vcap);
+    res = _mm512_mask_mov_ps(res, lo_m, vncap);
+    res = _mm512_mask_mov_ps(res, is_nan, v);
+    _mm512_storeu_ps(buf + i, res);
+  }
+  for (; i < n; i++)
+    buf[i] = gemma_apply_softcap(buf[i]);
+}
+
+__attribute__((target("avx2,fma"))) static void
+gemma_apply_softcap_vec_avx2(float *buf, unsigned n, float cap) {
+  const __m256 vcap = _mm256_set1_ps(cap);
+  const __m256 vncap = _mm256_set1_ps(-cap);
+  const __m256 pos10 = _mm256_set1_ps(10.0f);
+  const __m256 neg10 = _mm256_set1_ps(-10.0f);
+  const __m256 two = _mm256_set1_ps(2.0f);
+  const __m256 one = _mm256_set1_ps(1.0f);
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m256 v = _mm256_loadu_ps(buf + i);
+    __m256 is_nan = _mm256_cmp_ps(v, v, _CMP_UNORD_Q);
+    __m256 sc = _mm256_div_ps(v, vcap);
+    __m256 hi_m = _mm256_cmp_ps(sc, pos10, _CMP_GT_OQ);
+    __m256 lo_m = _mm256_cmp_ps(sc, neg10, _CMP_LT_OQ);
+    __m256 scc = _mm256_min_ps(_mm256_max_ps(sc, neg10), pos10);
+    __m256 e = exp_avx2(_mm256_mul_ps(two, scc));
+    __m256 res = _mm256_mul_ps(
+        vcap, _mm256_div_ps(_mm256_sub_ps(e, one), _mm256_add_ps(e, one)));
+    res = _mm256_blendv_ps(res, vcap, hi_m);
+    res = _mm256_blendv_ps(res, vncap, lo_m);
+    res = _mm256_blendv_ps(res, v, is_nan);
+    _mm256_storeu_ps(buf + i, res);
+  }
+  for (; i < n; i++)
+    buf[i] = gemma_apply_softcap(buf[i]);
+}
+
+__attribute__((target("avx512f"))) static void
+gemma_vec_add_avx512(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u)
+    _mm512_storeu_ps(
+        dst + i, _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i)));
+  for (; i < n; i++)
+    dst[i] += src[i];
+}
+
+__attribute__((target("avx2"))) static void
+gemma_vec_add_avx2(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u)
+    _mm256_storeu_ps(
+        dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i)));
+  for (; i < n; i++)
+    dst[i] += src[i];
+}
+
+__attribute__((target("avx512f"))) static void
+gemma_vec_add_scale_avx512(float *dst, const float *src, float scale,
+                           unsigned n) {
+  __m512 vs = _mm512_set1_ps(scale);
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m512 sum = _mm512_add_ps(_mm512_loadu_ps(dst + i), _mm512_loadu_ps(src + i));
+    _mm512_storeu_ps(dst + i, _mm512_mul_ps(sum, vs));
+  }
+  for (; i < n; i++)
+    dst[i] = (dst[i] + src[i]) * scale;
+}
+
+__attribute__((target("avx2"))) static void
+gemma_vec_add_scale_avx2(float *dst, const float *src, float scale,
+                         unsigned n) {
+  __m256 vs = _mm256_set1_ps(scale);
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m256 sum = _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_loadu_ps(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_mul_ps(sum, vs));
+  }
+  for (; i < n; i++)
+    dst[i] = (dst[i] + src[i]) * scale;
+}
+
+__attribute__((target("avx512f,f16c"))) static void
+gemma_store_f16_avx512(uint16_t *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m256i h = _mm512_cvtps_ph(_mm512_loadu_ps(src + i),
+                                _MM_FROUND_TO_NEAREST_INT);
+    _mm256_storeu_si256((__m256i *)(dst + i), h);
+  }
+  for (; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+__attribute__((target("avx2,f16c"))) static void
+gemma_store_f16_avx2(uint16_t *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i),
+                                _MM_FROUND_TO_NEAREST_INT);
+    _mm_storeu_si128((__m128i *)(dst + i), h);
+  }
+  for (; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+__attribute__((target("avx512f,f16c"))) static void
+gemma_round_f16_to_f32_avx512(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m256i h = _mm512_cvtps_ph(_mm512_loadu_ps(src + i),
+                                _MM_FROUND_TO_NEAREST_INT);
+    _mm512_storeu_ps(dst + i, _mm512_cvtph_ps(h));
+  }
+  for (; i < n; i++)
+    dst[i] = half_value[float_half(src[i])];
+}
+
+__attribute__((target("avx2,f16c"))) static void
+gemma_round_f16_to_f32_avx2(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m128i h = _mm256_cvtps_ph(_mm256_loadu_ps(src + i),
+                                _MM_FROUND_TO_NEAREST_INT);
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h));
+  }
+  for (; i < n; i++)
+    dst[i] = half_value[float_half(src[i])];
+}
+
+__attribute__((target("avx512f"))) static void
+gemma_rope_apply_avx512(float *v, unsigned half, unsigned rot,
+                        const float *sin_tbl, const float *cos_tbl) {
+  unsigned i = 0u;
+  for (; i + 16u <= rot; i += 16u) {
+    __m512 a = _mm512_loadu_ps(v + i);
+    __m512 b = _mm512_loadu_ps(v + i + half);
+    __m512 s = _mm512_loadu_ps(sin_tbl + i);
+    __m512 c = _mm512_loadu_ps(cos_tbl + i);
+    _mm512_storeu_ps(v + i,
+                     _mm512_sub_ps(_mm512_mul_ps(a, c), _mm512_mul_ps(b, s)));
+    _mm512_storeu_ps(v + i + half,
+                     _mm512_add_ps(_mm512_mul_ps(a, s), _mm512_mul_ps(b, c)));
+  }
+  for (; i < rot; i++) {
+    float a = v[i], b = v[i + half], s = sin_tbl[i], c = cos_tbl[i];
+    v[i] = a * c - b * s;
+    v[i + half] = a * s + b * c;
+  }
+}
+
+__attribute__((target("avx2"))) static void
+gemma_rope_apply_avx2(float *v, unsigned half, unsigned rot,
+                      const float *sin_tbl, const float *cos_tbl) {
+  unsigned i = 0u;
+  for (; i + 8u <= rot; i += 8u) {
+    __m256 a = _mm256_loadu_ps(v + i);
+    __m256 b = _mm256_loadu_ps(v + i + half);
+    __m256 s = _mm256_loadu_ps(sin_tbl + i);
+    __m256 c = _mm256_loadu_ps(cos_tbl + i);
+    _mm256_storeu_ps(v + i,
+                     _mm256_sub_ps(_mm256_mul_ps(a, c), _mm256_mul_ps(b, s)));
+    _mm256_storeu_ps(v + i + half,
+                     _mm256_add_ps(_mm256_mul_ps(a, s), _mm256_mul_ps(b, c)));
+  }
+  for (; i < rot; i++) {
+    float a = v[i], b = v[i + half], s = sin_tbl[i], c = cos_tbl[i];
+    v[i] = a * c - b * s;
+    v[i + half] = a * s + b * c;
+  }
+}
+
+__attribute__((target("avx512f,fma"))) static float
+gemma_dot_f32_avx512(const float *a, const float *b, unsigned n) {
+  __m512 s0 = _mm512_setzero_ps();
+  __m512 s1 = _mm512_setzero_ps();
+  unsigned d = 0u;
+  for (; d + 32u <= n; d += 32u) {
+    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + d), _mm512_loadu_ps(b + d), s0);
+    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(a + d + 16u),
+                         _mm512_loadu_ps(b + d + 16u), s1);
+  }
+  for (; d + 16u <= n; d += 16u)
+    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(a + d), _mm512_loadu_ps(b + d), s0);
+  float dot = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+  for (; d < n; d++)
+    dot += a[d] * b[d];
+  return dot;
+}
+
+__attribute__((target("avx2,fma"))) static float
+gemma_dot_f32_avx2(const float *a, const float *b, unsigned n) {
+  __m256 s0 = _mm256_setzero_ps();
+  __m256 s1 = _mm256_setzero_ps();
+  unsigned d = 0u;
+  for (; d + 16u <= n; d += 16u) {
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8u),
+                         _mm256_loadu_ps(b + d + 8u), s1);
+  }
+  for (; d + 8u <= n; d += 8u)
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
+  float dot = hsum8_ps_core(_mm256_add_ps(s0, s1));
+  for (; d < n; d++)
+    dot += a[d] * b[d];
+  return dot;
+}
+
+__attribute__((target("avx512f,fma,f16c"))) static float
+gemma_dot_f16_avx512(const float *q, const uint16_t *k, unsigned n) {
+  __m512 s0 = _mm512_setzero_ps();
+  __m512 s1 = _mm512_setzero_ps();
+  unsigned d = 0u;
+  for (; d + 32u <= n; d += 32u) {
+    __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(k + d)));
+    __m512 k1 =
+        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(k + d + 16u)));
+    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), k0, s0);
+    s1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d + 16u), k1, s1);
+  }
+  for (; d + 16u <= n; d += 16u) {
+    __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(k + d)));
+    s0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + d), k0, s0);
+  }
+  float dot = _mm512_reduce_add_ps(_mm512_add_ps(s0, s1));
+  for (; d < n; d++)
+    dot += q[d] * half_value[k[d]];
+  return dot;
+}
+
+__attribute__((target("avx2,fma,f16c"))) static float
+gemma_dot_f16_avx2(const float *q, const uint16_t *k, unsigned n) {
+  __m256 s0 = _mm256_setzero_ps();
+  __m256 s1 = _mm256_setzero_ps();
+  unsigned d = 0u;
+  for (; d + 16u <= n; d += 16u) {
+    __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
+    __m256 k1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), k0, s0);
+    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), k1, s1);
+  }
+  for (; d + 8u <= n; d += 8u) {
+    __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
+    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), k0, s0);
+  }
+  float dot = hsum8_ps_core(_mm256_add_ps(s0, s1));
+  for (; d < n; d++)
+    dot += q[d] * half_value[k[d]];
+  return dot;
+}
+
+__attribute__((target("avx512f,fma"))) static void
+gemma_axpy_f32_avx512(float *o, const float *v, float w, unsigned n) {
+  __m512 vw = _mm512_set1_ps(w);
+  unsigned d = 0u;
+  for (; d + 32u <= n; d += 32u) {
+    _mm512_storeu_ps(
+        o + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(v + d), _mm512_loadu_ps(o + d)));
+    _mm512_storeu_ps(o + d + 16u,
+                     _mm512_fmadd_ps(vw, _mm512_loadu_ps(v + d + 16u),
+                                     _mm512_loadu_ps(o + d + 16u)));
+  }
+  for (; d + 16u <= n; d += 16u)
+    _mm512_storeu_ps(
+        o + d, _mm512_fmadd_ps(vw, _mm512_loadu_ps(v + d), _mm512_loadu_ps(o + d)));
+  for (; d < n; d++)
+    o[d] += w * v[d];
+}
+
+__attribute__((target("avx2,fma"))) static void
+gemma_axpy_f32_avx2(float *o, const float *v, float w, unsigned n) {
+  __m256 vw = _mm256_set1_ps(w);
+  unsigned d = 0u;
+  for (; d + 16u <= n; d += 16u) {
+    _mm256_storeu_ps(
+        o + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d), _mm256_loadu_ps(o + d)));
+    _mm256_storeu_ps(o + d + 8u,
+                     _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d + 8u),
+                                     _mm256_loadu_ps(o + d + 8u)));
+  }
+  for (; d + 8u <= n; d += 8u)
+    _mm256_storeu_ps(
+        o + d, _mm256_fmadd_ps(vw, _mm256_loadu_ps(v + d), _mm256_loadu_ps(o + d)));
+  for (; d < n; d++)
+    o[d] += w * v[d];
+}
+
+__attribute__((target("avx512f,fma,f16c"))) static void
+gemma_axpy_f16_avx512(float *o, const uint16_t *v, float w, unsigned n) {
+  __m512 vw = _mm512_set1_ps(w);
+  unsigned d = 0u;
+  for (; d + 32u <= n; d += 32u) {
+    __m512 v0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(v + d)));
+    __m512 v1 =
+        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(v + d + 16u)));
+    _mm512_storeu_ps(o + d, _mm512_fmadd_ps(vw, v0, _mm512_loadu_ps(o + d)));
+    _mm512_storeu_ps(o + d + 16u,
+                     _mm512_fmadd_ps(vw, v1, _mm512_loadu_ps(o + d + 16u)));
+  }
+  for (; d + 16u <= n; d += 16u) {
+    __m512 v0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(v + d)));
+    _mm512_storeu_ps(o + d, _mm512_fmadd_ps(vw, v0, _mm512_loadu_ps(o + d)));
+  }
+  for (; d < n; d++)
+    o[d] += w * half_value[v[d]];
+}
+
+__attribute__((target("avx2,fma,f16c"))) static void
+gemma_axpy_f16_avx2(float *o, const uint16_t *v, float w, unsigned n) {
+  __m256 vw = _mm256_set1_ps(w);
+  unsigned d = 0u;
+  for (; d + 16u <= n; d += 16u) {
+    __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d)));
+    __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d + 8u)));
+    _mm256_storeu_ps(o + d, _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(o + d)));
+    _mm256_storeu_ps(o + d + 8u,
+                     _mm256_fmadd_ps(vw, v1, _mm256_loadu_ps(o + d + 8u)));
+  }
+  for (; d + 8u <= n; d += 8u) {
+    __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d)));
+    _mm256_storeu_ps(o + d, _mm256_fmadd_ps(vw, v0, _mm256_loadu_ps(o + d)));
+  }
+  for (; d < n; d++)
+    o[d] += w * half_value[v[d]];
+}
+
+__attribute__((target("avx512f,fma"))) static float
+gemma_softmax_exp_avx512(float *scores, unsigned len, float max_s) {
+  __m512 vmax = _mm512_set1_ps(max_s);
+  __m512 vsum = _mm512_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 16u <= len; i += 16u) {
+    __m512 e = exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores + i), vmax));
+    _mm512_storeu_ps(scores + i, e);
+    vsum = _mm512_add_ps(vsum, e);
+  }
+  float sum = _mm512_reduce_add_ps(vsum);
+  for (; i < len; i++) {
+    float e = exponential(scores[i] - max_s);
+    scores[i] = e;
+    sum += e;
+  }
+  return sum;
+}
+
+__attribute__((target("avx2,fma"))) static float
+gemma_softmax_exp_avx2(float *scores, unsigned len, float max_s) {
+  __m256 vmax = _mm256_set1_ps(max_s);
+  __m256 vsum = _mm256_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 8u <= len; i += 8u) {
+    __m256 e = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + i), vmax));
+    _mm256_storeu_ps(scores + i, e);
+    vsum = _mm256_add_ps(vsum, e);
+  }
+  float sum = hsum8_ps_core(vsum);
+  for (; i < len; i++) {
+    float e = exponential(scores[i] - max_s);
+    scores[i] = e;
+    sum += e;
+  }
+  return sum;
+}
+#endif // !AIAH_HOST_TEST
+
+static inline void gemma_rms(float *out, const float *in, unsigned n,
+                             const float *w) {
+  if (w) {
+    rms_norm(out, in, w, n, 1e-6f);
+    return;
+  }
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 32u) {
+    gemma_rms_unit_avx512(out, in, n);
+    return;
+  }
+  if (use_avx2 && use_fma && n >= 16u) {
+    gemma_rms_unit_avx2(out, in, n);
+    return;
+  }
+#endif
+  float sum = 0.0f;
+  for (unsigned i = 0u; i < n; i++)
+    sum += in[i] * in[i];
+  float inv = 1.0f / root(sum / (float)n + 1e-6f);
+  for (unsigned i = 0u; i < n; i++)
+    out[i] = in[i] * inv;
+}
+
+static inline void gemma_gelu_mul(float *dst, const float *gate,
+                                  const float *up, unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_gelu_mul_avx512(dst, gate, up, n);
+    return;
+  }
+  if (use_avx2 && use_fma && n >= 8u) {
+    gemma_gelu_mul_avx2(dst, gate, up, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] = gemma_gelu(gate[i]) * up[i];
+}
+
+static inline void gemma_apply_softcap_vec(float *buf, unsigned n) {
+  if (g_final_softcap <= 0.0f)
+    return;
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_apply_softcap_vec_avx512(buf, n, g_final_softcap);
+    return;
+  }
+  if (use_avx2 && use_fma && n >= 8u) {
+    gemma_apply_softcap_vec_avx2(buf, n, g_final_softcap);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    buf[i] = gemma_apply_softcap(buf[i]);
+}
+
+static inline void gemma_vec_add(float *dst, const float *src, unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_vec_add_avx512(dst, src, n);
+    return;
+  }
+  if (use_avx2 && n >= 8u) {
+    gemma_vec_add_avx2(dst, src, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] += src[i];
+}
+
+static inline void gemma_vec_add_scale(float *dst, const float *src,
+                                       float scale, unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_vec_add_scale_avx512(dst, src, scale, n);
+    return;
+  }
+  if (use_avx2 && n >= 8u) {
+    gemma_vec_add_scale_avx2(dst, src, scale, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] = (dst[i] + src[i]) * scale;
+}
+
+static inline void gemma_store_f16_vec(uint16_t *dst, const float *src,
+                                       unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_store_f16_avx512(dst, src, n);
+    return;
+  }
+  if (use_avx2 && use_f16c && n >= 8u) {
+    gemma_store_f16_avx2(dst, src, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+static inline void gemma_round_f16_to_f32_vec(float *dst, const float *src,
+                                              unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    gemma_round_f16_to_f32_avx512(dst, src, n);
+    return;
+  }
+  if (use_avx2 && use_f16c && n >= 8u) {
+    gemma_round_f16_to_f32_avx2(dst, src, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] = half_value[float_half(src[i])];
 }
 
 static void gemma_dequant_row(Tensor t, unsigned row, float *out) {
@@ -141,18 +759,18 @@ static void gemma_dequant_row(Tensor t, unsigned row, float *out) {
   if (t.type == GGML_TYPE_Q4_0) {
     dequant_row_q4_0(p, out, t.width);
   } else if (t.type == GGML_TYPE_Q8_0) {
-    for (unsigned i = 0; i < t.width; i += 32) {
+    for (unsigned i = 0u; i < t.width; i += 32u) {
       uint16_t d_bits;
       __builtin_memcpy(&d_bits, p, sizeof(d_bits));
       float d = half_value[d_bits];
       const int8_t *qs = (const int8_t *)(p + 2);
-      for (unsigned j = 0; j < 32; j++)
+      for (unsigned j = 0u; j < 32u; j++)
         out[i + j] = (float)qs[j] * d;
       p += 34;
     }
   } else if (t.type == GGML_TYPE_BF16) {
     const uint16_t *w = (const uint16_t *)p;
-    for (unsigned i = 0; i < t.width; i++)
+    for (unsigned i = 0u; i < t.width; i++)
       out[i] = as_float((uint32_t)w[i] << 16);
   } else {
     fail();
@@ -171,6 +789,20 @@ static void gemma_init_rope_inv(void) {
               : (double)power_d(1000000.0, -(double)(2u * i) / 256.0);
   }
   g_rope_inv_ready = 1;
+}
+
+static void gemma_prepare_rope_cache(unsigned pos) {
+  if (!g_rope_inv_ready)
+    gemma_init_rope_inv();
+  double p = (double)pos;
+  for (unsigned i = 0u; i < GEMMA_LOCAL / 2u; i++)
+    sincos_f(p * g_rope_inv_local[i], &g_rope_sin_local[i],
+             &g_rope_cos_local[i]);
+  for (unsigned i = 0u; i < 128u; i++)
+    sincos_f(p * g_rope_inv_global[i], &g_rope_sin_global[i],
+             &g_rope_cos_global[i]);
+  g_rope_cache_pos = pos;
+  g_rope_cache_valid = 1;
 }
 
 static void gemma_register_tensor(const char *name, Tensor t) {
@@ -294,6 +926,7 @@ static void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
       avail_slots > max_slots ? max_slots : (unsigned)avail_slots;
   g_active_context = ctx;
   g_spec_valid = 0;
+  g_rope_cache_valid = 0;
   uintptr_t ptr = storage_base;
   for (unsigned i = 0; i < GEMMA_GLOBAL_LAYERS; i++) {
     g_global_keys[i] = (uint16_t *)ptr;
@@ -330,11 +963,31 @@ static void gemma_rope(float *v, unsigned n, unsigned pos, int full) {
     gemma_init_rope_inv();
   unsigned half = n / 2u;
   unsigned rot = full ? 128u : half;
+  if (g_rope_cache_valid && g_rope_cache_pos == pos && rot == 128u) {
+    const float *sin_tbl = full ? g_rope_sin_global : g_rope_sin_local;
+    const float *cos_tbl = full ? g_rope_cos_global : g_rope_cos_local;
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni) {
+      gemma_rope_apply_avx512(v, half, rot, sin_tbl, cos_tbl);
+      return;
+    }
+    if (use_avx2) {
+      gemma_rope_apply_avx2(v, half, rot, sin_tbl, cos_tbl);
+      return;
+    }
+#endif
+    for (unsigned i = 0u; i < rot; i++) {
+      float a = v[i], b = v[i + half], s = sin_tbl[i], c = cos_tbl[i];
+      v[i] = a * c - b * s;
+      v[i + half] = a * s + b * c;
+    }
+    return;
+  }
   const double *inv_tbl =
       (rot == 128u) ? (full ? g_rope_inv_global : g_rope_inv_local) : 0;
   const float *freqs =
       (!inv_tbl && full && g_frequencies.width) ? tensor_f32(g_frequencies) : 0;
-  for (unsigned i = 0; i < rot; i++) {
+  for (unsigned i = 0u; i < rot; i++) {
     double inv =
         inv_tbl
             ? inv_tbl[i]
@@ -375,50 +1028,160 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
   gemma_rope(qh, n, pos, full);
   unsigned start =
       (!full && pos >= GEMMA_LOCAL_WINDOW) ? (pos - GEMMA_LOCAL_WINDOW + 1u) : 0u;
+#ifndef AIAH_HOST_TEST
+  unsigned len = pos - start + 1u;
+#endif
   int is_global = (source % 5u == 4u);
   unsigned gi = source / 5u;
   unsigned li = source - gi;
   unsigned batch_end = pos0 + batch_n;
   float max_s = -1e30f;
-  for (unsigned t = start; t <= pos; t++) {
-    float dot = 0.0f;
-    if (is_global) {
-      const uint16_t *kt = g_global_keys[gi] + (size_t)t * GEMMA_MAX_HEAD;
-      for (unsigned d = 0; d < n; d++)
-        dot += qh[d] * half_value[kt[d]];
-    } else {
-      const float *kt =
-          (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-              ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-              : gemma_local_k(source, t);
-      for (unsigned d = 0; d < n; d++)
-        dot += qh[d] * kt[d];
+
+  if (is_global) {
+    const uint16_t *k_base = g_global_keys[gi];
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni) {
+      for (unsigned t = start; t <= pos; t++) {
+        float dot =
+            gemma_dot_f16_avx512(qh, k_base + (size_t)t * GEMMA_MAX_HEAD, n);
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
+    } else if (use_avx2 && use_fma && use_f16c) {
+      for (unsigned t = start; t <= pos; t++) {
+        float dot =
+            gemma_dot_f16_avx2(qh, k_base + (size_t)t * GEMMA_MAX_HEAD, n);
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
+    } else
+#endif
+    {
+      for (unsigned t = start; t <= pos; t++) {
+        const uint16_t *kt = k_base + (size_t)t * GEMMA_MAX_HEAD;
+        float dot = 0.0f;
+        for (unsigned d = 0u; d < n; d++)
+          dot += qh[d] * half_value[kt[d]];
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
     }
-    scores[t] = dot;
-    if (dot > max_s)
-      max_s = dot;
+  } else {
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni) {
+      for (unsigned t = start; t <= pos; t++) {
+        const float *kt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_k(source, t);
+        float dot = gemma_dot_f32_avx512(qh, kt, n);
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
+    } else if (use_avx2 && use_fma) {
+      for (unsigned t = start; t <= pos; t++) {
+        const float *kt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_k(source, t);
+        float dot = gemma_dot_f32_avx2(qh, kt, n);
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
+    } else
+#endif
+    {
+      for (unsigned t = start; t <= pos; t++) {
+        const float *kt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_k(source, t);
+        float dot = 0.0f;
+        for (unsigned d = 0u; d < n; d++)
+          dot += qh[d] * kt[d];
+        scores[t] = dot;
+        if (dot > max_s)
+          max_s = dot;
+      }
+    }
   }
-  float sum_exp = 0.0f;
-  for (unsigned t = start; t <= pos; t++) {
-    scores[t] = exponential(scores[t] - max_s);
-    sum_exp += scores[t];
+
+  float sum_exp;
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && len >= 16u) {
+    sum_exp = gemma_softmax_exp_avx512(scores + start, len, max_s);
+  } else if (use_avx2 && use_fma && len >= 8u) {
+    sum_exp = gemma_softmax_exp_avx2(scores + start, len, max_s);
+  } else
+#endif
+  {
+    sum_exp = 0.0f;
+    for (unsigned t = start; t <= pos; t++) {
+      scores[t] = exponential(scores[t] - max_s);
+      sum_exp += scores[t];
+    }
   }
-  for (unsigned d = 0; d < n; d++)
-    oh[d] = 0.0f;
+
+  memset(oh, 0, (size_t)n * sizeof(float));
   float inv = 1.0f / sum_exp;
-  for (unsigned t = start; t <= pos; t++) {
-    float w = scores[t] * inv;
-    if (is_global) {
-      const uint16_t *vt = g_global_values[gi] + (size_t)t * GEMMA_MAX_HEAD;
-      for (unsigned d = 0; d < n; d++)
-        oh[d] += w * half_value[vt[d]];
-    } else {
-      const float *vt =
-          (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-              ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-              : gemma_local_v(source, t);
-      for (unsigned d = 0; d < n; d++)
-        oh[d] += w * vt[d];
+  if (is_global) {
+    const uint16_t *v_base = g_global_values[gi];
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni) {
+      for (unsigned t = start; t <= pos; t++) {
+        gemma_axpy_f16_avx512(oh, v_base + (size_t)t * GEMMA_MAX_HEAD,
+                              scores[t] * inv, n);
+      }
+    } else if (use_avx2 && use_fma && use_f16c) {
+      for (unsigned t = start; t <= pos; t++) {
+        gemma_axpy_f16_avx2(oh, v_base + (size_t)t * GEMMA_MAX_HEAD,
+                            scores[t] * inv, n);
+      }
+    } else
+#endif
+    {
+      for (unsigned t = start; t <= pos; t++) {
+        float w = scores[t] * inv;
+        const uint16_t *vt = v_base + (size_t)t * GEMMA_MAX_HEAD;
+        for (unsigned d = 0u; d < n; d++)
+          oh[d] += w * half_value[vt[d]];
+      }
+    }
+  } else {
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni) {
+      for (unsigned t = start; t <= pos; t++) {
+        const float *vt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_v(source, t);
+        gemma_axpy_f32_avx512(oh, vt, scores[t] * inv, n);
+      }
+    } else if (use_avx2 && use_fma) {
+      for (unsigned t = start; t <= pos; t++) {
+        const float *vt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_v(source, t);
+        gemma_axpy_f32_avx2(oh, vt, scores[t] * inv, n);
+      }
+    } else
+#endif
+    {
+      for (unsigned t = start; t <= pos; t++) {
+        float w = scores[t] * inv;
+        const float *vt =
+            (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
+                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
+                : gemma_local_v(source, t);
+        for (unsigned d = 0u; d < n; d++)
+          oh[d] += w * vt[d];
+      }
     }
   }
 }
@@ -480,18 +1243,557 @@ static void gemma_run_attention(const float *qn, unsigned source, int full,
   }
 }
 
+// ---------------------------------------------------------------------------
+// Fused Q4_0 / Q8_0 / BF16 1-token matvec, GeGLU, and LM-head workers
+// ---------------------------------------------------------------------------
+static inline void gemma_prepare_multi_input(const Tensor *ts, unsigned count,
+                                             const float *in) {
+  int did_q8_0 = 0;
+  int did_bf16 = 0;
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t ty = ts[i].type;
+    if (ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q8_0) {
+      if (!did_q8_0) {
+        prepare_q8_0(in, ts[i].width);
+        did_q8_0 = 1;
+      }
+    } else if (ty == GGML_TYPE_BF16) {
+      if (!did_bf16) {
+        prepare_input_for_type(GGML_TYPE_BF16, in, ts[i].width);
+        did_bf16 = 1;
+      }
+    } else {
+      prepare_input_for_type(ty, in, ts[i].width);
+    }
+  }
+}
+
+static inline void gemma_matvec_rows_1tok_dst(Tensor t, unsigned r_start,
+                                              unsigned r_end, float *dst) {
+  size_t row_bytes = tensor_row_bytes(t.width, t.type);
+  const uint8_t *base = weights_base + t.offset;
+  unsigned r = r_start;
+  unsigned o = 0u;
+  if (t.type == GGML_TYPE_Q4_0) {
+    for (; r + 3u < r_end; r += 4u, o += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      dot_q4_0_4rows(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                     p0 + row_bytes * 3u, t.width, &dst[o], &dst[o + 1u],
+                     &dst[o + 2u], &dst[o + 3u]);
+    }
+    for (; r < r_end; r++, o++)
+      dst[o] = dot_q4_0(base + (size_t)r * row_bytes, t.width);
+  } else if (t.type == GGML_TYPE_Q8_0) {
+    for (; r + 3u < r_end; r += 4u, o += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < r_end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+      dot_q8_0_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                        p0 + row_bytes * 3u, t.width, np0, row_bytes, &dst[o],
+                        &dst[o + 1u], &dst[o + 2u], &dst[o + 3u]);
+    }
+    for (; r + 1u < r_end; r += 2u, o += 2u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      dot_q8_0_2rows(p0, p0 + row_bytes, t.width, &dst[o], &dst[o + 1u]);
+    }
+    if (r < r_end)
+      dst[o] = dot_q8_0(base + (size_t)r * row_bytes, t.width);
+  } else if (t.type == GGML_TYPE_BF16) {
+    for (; r + 3u < r_end; r += 4u, o += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      dot_bf16_4rows((const uint16_t *)p0, (const uint16_t *)(p0 + row_bytes),
+                     (const uint16_t *)(p0 + row_bytes * 2u),
+                     (const uint16_t *)(p0 + row_bytes * 3u), t.width, &dst[o],
+                     &dst[o + 1u], &dst[o + 2u], &dst[o + 3u]);
+    }
+    for (; r < r_end; r++, o++)
+      dst[o] =
+          dot_bf16((const uint16_t *)(base + (size_t)r * row_bytes), t.width);
+  } else {
+    for (; r < r_end; r++, o++)
+      dst[o] = matvec_row_dot(t, r);
+  }
+}
+
+static void gemma_matvec_1tok_direct(unsigned tid, Tensor t, float *out) {
+  unsigned rows = t.rows;
+  unsigned chunk = rows > 8192u ? 512u : (rows <= 64u ? 8u : 32u);
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 4u, chunk, &did_static, &start, &end))
+    gemma_matvec_rows_1tok_dst(t, start, end, out + start);
+}
+
+static void gemma_per_proj_1tok_direct(unsigned tid, Tensor proj, float *out,
+                                       float r_hid) {
+  unsigned rows = proj.rows;
+  unsigned chunk = 64u;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 4u, chunk, &did_static, &start, &end)) {
+    gemma_matvec_rows_1tok_dst(proj, start, end, out + start);
+    for (unsigned j = start; j < end; j++)
+      out[j] /= r_hid;
+  }
+}
+
+static void gemma_matvec_multi_1tok_direct(unsigned tid, unsigned count,
+                                           const Tensor *ts,
+                                           float *const *outs) {
+  unsigned offsets[4];
+  unsigned total = 0u;
+  for (unsigned i = 0u; i < count; i++) {
+    offsets[i] = total;
+    total += ts[i].rows;
+  }
+  offsets[count] = total;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, total, 4u, 32u, &did_static, &start, &end)) {
+    unsigned idx = start;
+    while (idx < end) {
+      unsigned ti = 0u;
+      while (ti + 1u < count && idx >= offsets[ti + 1u])
+        ti++;
+      unsigned t_end = offsets[ti + 1u];
+      unsigned sub_end = end < t_end ? end : t_end;
+      unsigned r = idx - offsets[ti];
+      unsigned r_end = sub_end - offsets[ti];
+      gemma_matvec_rows_1tok_dst(ts[ti], r, r_end, outs[ti] + r);
+      idx = sub_end;
+    }
+  }
+}
+
+static void gemma_ffn_geglu_1tok_direct(unsigned tid, Tensor tg, Tensor tu,
+                                        float *out) {
+  unsigned rows = tg.rows;
+  float gbuf[64] __attribute__((aligned(64)));
+  float ubuf[64] __attribute__((aligned(64)));
+  int did_static = 0;
+  unsigned range_start, range_end;
+  while (
+      smp_next_range(tid, rows, 64u, 64u, &did_static, &range_start, &range_end)) {
+    for (unsigned s = range_start; s < range_end; s += 64u) {
+      unsigned e = s + 64u;
+      if (e > range_end)
+        e = range_end;
+      unsigned cnt = e - s;
+      gemma_matvec_rows_1tok_dst(tg, s, e, gbuf);
+      gemma_matvec_rows_1tok_dst(tu, s, e, ubuf);
+      gemma_gelu_mul(out + s, gbuf, ubuf, cnt);
+    }
+  }
+}
+
+// Parallel 4-vCPU 1-token LM head:
+// - When logits_out == 0 (greedy decode): skips 1 MiB logit writes AND skips
+//   262,144 softcap exp() calls (tanh(v / cap) is strictly monotonic; caller
+//   applies softcap once to the single winner model_argmax_val).
+// - When logits_out != 0 (host sampler): writes directly into logits_out,
+//   applies vectorized softcap in L1/L2 across all 4 vCPUs, and computes
+//   exact argmax + NaN detection in the same pass.
+static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
+  Tensor t = g_embeddings;
+  unsigned n_vocab = t.rows;
+  size_t row_bytes = tensor_row_bytes(t.width, t.type);
+  const uint8_t *base = weights_base + t.offset;
+  int ignore_eos = model_argmax_ignore_eos;
+  unsigned local_best_id = 0u;
+  float local_best_val = -1e30f;
+  int local_found = 0;
+  int local_nan = 0;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, n_vocab, 4u, 512u, &did_static, &start, &end)) {
+    if (logits_out != (float *)0) {
+      gemma_matvec_rows_1tok_dst(t, start, end, logits_out + start);
+      gemma_apply_softcap_vec(logits_out + start, end - start);
+      for (unsigned i = start; i < end; i++) {
+        float v = logits_out[i];
+        if (v != v) {
+          local_nan = 1;
+          continue;
+        }
+        if (ignore_eos && aiah_is_eos_id(i))
+          continue;
+        if (!local_found || v > local_best_val ||
+            (v == local_best_val && i < local_best_id)) {
+          local_best_val = v;
+          local_best_id = i;
+          local_found = 1;
+        }
+      }
+    } else {
+      unsigned r = start;
+      if (t.type == GGML_TYPE_Q8_0) {
+        for (; r + 3u < end; r += 4u) {
+          float b4[4];
+          const uint8_t *p0 = base + (size_t)r * row_bytes;
+          const uint8_t *np0 =
+              (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+          dot_q8_0_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                            p0 + row_bytes * 3u, t.width, np0, row_bytes,
+                            &b4[0], &b4[1], &b4[2], &b4[3]);
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = b4[k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found || v > local_best_val ||
+                (v == local_best_val && id < local_best_id)) {
+              local_best_val = v;
+              local_best_id = id;
+              local_found = 1;
+            }
+          }
+        }
+        for (; r < end; r++) {
+          float v = dot_q8_0(base + (size_t)r * row_bytes, t.width);
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(r))
+            continue;
+          if (!local_found || v > local_best_val ||
+              (v == local_best_val && r < local_best_id)) {
+            local_best_val = v;
+            local_best_id = r;
+            local_found = 1;
+          }
+        }
+      } else if (t.type == GGML_TYPE_Q4_0) {
+        for (; r + 3u < end; r += 4u) {
+          float b4[4];
+          const uint8_t *p0 = base + (size_t)r * row_bytes;
+          dot_q4_0_4rows(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                         p0 + row_bytes * 3u, t.width, &b4[0], &b4[1], &b4[2],
+                         &b4[3]);
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = b4[k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found || v > local_best_val ||
+                (v == local_best_val && id < local_best_id)) {
+              local_best_val = v;
+              local_best_id = id;
+              local_found = 1;
+            }
+          }
+        }
+        for (; r < end; r++) {
+          float v = dot_q4_0(base + (size_t)r * row_bytes, t.width);
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(r))
+            continue;
+          if (!local_found || v > local_best_val ||
+              (v == local_best_val && r < local_best_id)) {
+            local_best_val = v;
+            local_best_id = r;
+            local_found = 1;
+          }
+        }
+      } else {
+        for (; r < end; r++) {
+          float v = matvec_row_dot(t, r);
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(r))
+            continue;
+          if (!local_found || v > local_best_val ||
+              (v == local_best_val && r < local_best_id)) {
+            local_best_val = v;
+            local_best_id = r;
+            local_found = 1;
+          }
+        }
+      }
+    }
+  }
+  while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+  if (local_nan)
+    model_argmax_has_nan = 1;
+  if (local_found &&
+      (!model_argmax_valid || local_best_val > model_argmax_val ||
+       (local_best_val == model_argmax_val &&
+        local_best_id < model_argmax_id))) {
+    model_argmax_val = local_best_val;
+    model_argmax_id = local_best_id;
+    model_argmax_valid = 1;
+  }
+  __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
+}
+
+static void gemma_lm_head_1tok_worker(unsigned tid) {
+  gemma_lm_head_1tok_direct(tid, model_logits_dst);
+}
+
+static void gemma_compute_single_logits(unsigned slot) {
+  gemma_rms(g_normed_batch[0], g_x_batch[slot], GEMMA_HIDDEN,
+            tensor_f32(g_output_norm));
+  prepare_input_for_type(g_embeddings.type, g_normed_batch[0],
+                         g_embeddings.width);
+  model_argmax_valid = 0;
+  model_argmax_id = 0u;
+  model_argmax_val = -1e30f;
+  model_argmax_has_nan = 0;
+  mv_argmax_lock = 0u;
+  run_parallel_tid(gemma_lm_head_1tok_worker);
+  if (model_logits_dst == (float *)0 && model_argmax_valid)
+    model_argmax_val = gemma_apply_softcap(model_argmax_val);
+}
+
+// ---------------------------------------------------------------------------
+// Persistent single-epoch 1-token forward worker (0 extra epoch dispatches
+// across all 35 layers + per_layer_model_proj + LM head).
+// ---------------------------------------------------------------------------
+static unsigned g_1tok_token;
+static unsigned g_1tok_pos;
+static int g_1tok_compute_logits;
+
+static void gemma_1tok_epoch_worker(unsigned tid) {
+  unsigned sense = 0u;
+  unsigned token = g_1tok_token;
+  unsigned pos = g_1tok_pos;
+  int compute_logits = g_1tok_compute_logits;
+  unsigned depth = compute_logits ? GEMMA_LAYERS : GEMMA_KV_LAYERS;
+  Tensor proj = g_per_projection;
+  proj.rows =
+      GEMMA_LOCAL * (compute_logits ? GEMMA_LAYERS : (GEMMA_KV_LAYERS - 1u));
+  float r_hid = root((float)GEMMA_HIDDEN);
+  float r_loc = root((float)GEMMA_LOCAL);
+  float inv_r2 = 1.0f / root(2.0f);
+  int par_attn = (g_scores_slots >= ap_workers + 1u);
+
+  if (tid == 0u) {
+    gemma_dequant_row(g_embeddings, token, g_x);
+    for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
+      g_x[j] *= r_hid;
+    gemma_dequant_row(g_per_embeddings, token, g_per_token);
+    gemma_prepare_rope_cache(pos);
+    g_spec_valid = 0;
+    prepare_input_for_type(proj.type, g_x, proj.width);
+  }
+  smp_barrier_reset(&sense);
+
+  gemma_per_proj_1tok_direct(tid, proj, g_per_input, r_hid);
+  smp_barrier_reset(&sense);
+
+  for (unsigned il = 0u; il < depth; il++) {
+    const GemmaLayer *l = &gemma_layers[il];
+    unsigned n = l->attn_q.rows / GEMMA_HEADS;
+    int full = (n == GEMMA_MAX_HEAD);
+    unsigned source = il < GEMMA_KV_LAYERS ? il : (full ? 14u : 13u);
+    int cache_only = (!compute_logits) && (il + 1u == depth);
+
+    Tensor qkv_t[3];
+    float *qkv_out[3];
+    unsigned qkv_n = 0u;
+    if (il == source) {
+      if (!cache_only) {
+        qkv_t[qkv_n] = l->attn_q;
+        qkv_out[qkv_n++] = g_q;
+      }
+      qkv_t[qkv_n] = l->attn_k;
+      qkv_out[qkv_n++] = g_k_batch[0];
+      if (l->attn_v.width) {
+        qkv_t[qkv_n] = l->attn_v;
+        qkv_out[qkv_n++] = g_v_batch[0];
+      }
+    } else {
+      qkv_t[0] = l->attn_q;
+      qkv_out[0] = g_q;
+      qkv_n = 1u;
+    }
+
+    if (tid == 0u) {
+      gemma_rms(g_normed, g_x, GEMMA_HIDDEN, tensor_f32(l->attn_norm));
+      gemma_prepare_multi_input(qkv_t, qkv_n, g_normed);
+    }
+    smp_barrier_reset(&sense);
+
+    if (qkv_n > 1u)
+      gemma_matvec_multi_1tok_direct(tid, qkv_n, qkv_t, qkv_out);
+    else
+      gemma_matvec_1tok_direct(tid, qkv_t[0], qkv_out[0]);
+    smp_barrier_reset(&sense);
+
+    if (il == source) {
+      if (tid == 0u) {
+        if (!l->attn_v.width)
+          memcpy(g_v_batch[0], g_k_batch[0], (size_t)n * sizeof(float));
+        gemma_rms(g_v_batch[0], g_v_batch[0], n, 0);
+        gemma_rms(g_k_batch[0], g_k_batch[0], n, tensor_f32(l->attn_k_norm));
+        gemma_rope(g_k_batch[0], n, pos, full);
+        if (source % 5u == 4u) {
+          unsigned gi = source / 5u;
+          uint16_t *kd = g_global_keys[gi] + (size_t)pos * GEMMA_MAX_HEAD;
+          uint16_t *vd = g_global_values[gi] + (size_t)pos * GEMMA_MAX_HEAD;
+          gemma_store_f16_vec(kd, g_k_batch[0], n);
+          gemma_store_f16_vec(vd, g_v_batch[0], n);
+        } else {
+          float *kd = gemma_local_k(source, pos);
+          float *vd = gemma_local_v(source, pos);
+          gemma_round_f16_to_f32_vec(kd, g_k_batch[0], n);
+          gemma_round_f16_to_f32_vec(vd, g_v_batch[0], n);
+        }
+      }
+      smp_barrier_reset(&sense);
+      if (cache_only)
+        return;
+    }
+
+    const float *qn = tensor_f32(l->attn_q_norm);
+    if (par_attn) {
+      float *scores = g_scores + (size_t)tid * g_active_context;
+      for (;;) {
+        unsigned h = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (h >= GEMMA_HEADS)
+          break;
+        gemma_attn_head_compute(g_q + h * n, g_attended + h * n, scores, qn,
+                                source, full, n, pos, pos, 1u);
+      }
+    } else if (tid == 0u) {
+      for (unsigned h = 0u; h < GEMMA_HEADS; h++) {
+        gemma_attn_head_compute(g_q + h * n, g_attended + h * n, g_scores, qn,
+                                source, full, n, pos, pos, 1u);
+      }
+    }
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u)
+      prepare_input_for_type(l->attn_output.type, g_attended,
+                             l->attn_output.width);
+    smp_barrier_reset(&sense);
+
+    gemma_matvec_1tok_direct(tid, l->attn_output, g_tmp);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u) {
+      gemma_rms(g_tmp, g_tmp, GEMMA_HIDDEN,
+                tensor_f32(l->post_attention_norm));
+      add_rms_norm(g_x, g_tmp, g_normed, tensor_f32(l->ffn_norm), GEMMA_HIDDEN,
+                   1e-6f);
+      Tensor ffn_pair[2] = {l->ffn_gate, l->ffn_up};
+      gemma_prepare_multi_input(ffn_pair, 2u, g_normed);
+    }
+    smp_barrier_reset(&sense);
+
+    gemma_ffn_geglu_1tok_direct(tid, l->ffn_gate, l->ffn_up, g_up);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u)
+      prepare_input_for_type(l->ffn_down.type, g_up, l->ffn_down.width);
+    smp_barrier_reset(&sense);
+
+    gemma_matvec_1tok_direct(tid, l->ffn_down, g_tmp);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u) {
+      gemma_rms(g_tmp, g_tmp, GEMMA_HIDDEN, tensor_f32(l->post_ffw_norm));
+      gemma_vec_add(g_x, g_tmp, GEMMA_HIDDEN);
+      float *part = g_per_input + il * GEMMA_LOCAL;
+      gemma_rms(part, part, GEMMA_LOCAL, tensor_f32(g_per_norm));
+      const float *ptok = g_per_token + il * GEMMA_LOCAL;
+      for (unsigned j = 0u; j < GEMMA_LOCAL; j++)
+        part[j] = (part[j] + r_loc * ptok[j]) * inv_r2;
+      prepare_input_for_type(l->inp_gate.type, g_x, l->inp_gate.width);
+    }
+    smp_barrier_reset(&sense);
+
+    gemma_matvec_1tok_direct(tid, l->inp_gate, g_gate);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u) {
+      const float *part = g_per_input + il * GEMMA_LOCAL;
+      gemma_gelu_mul(g_gate, g_gate, part, GEMMA_LOCAL);
+      prepare_input_for_type(l->proj.type, g_gate, l->proj.width);
+    }
+    smp_barrier_reset(&sense);
+
+    gemma_matvec_1tok_direct(tid, l->proj, g_tmp);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u) {
+      gemma_rms(g_tmp, g_tmp, GEMMA_HIDDEN, tensor_f32(l->post_norm));
+      float lscale = tensor_f32(l->layer_output_scale)[0];
+      gemma_vec_add_scale(g_x, g_tmp, lscale, GEMMA_HIDDEN);
+    }
+    // Next iteration's tid==0 block (or LM-head prep below) reads g_x on tid==0
+    // before the barrier, so no extra barrier is needed here.
+  }
+
+  if (compute_logits) {
+    if (tid == 0u) {
+      gemma_rms(g_normed, g_x, GEMMA_HIDDEN, tensor_f32(g_output_norm));
+      prepare_input_for_type(g_embeddings.type, g_normed, g_embeddings.width);
+      model_argmax_valid = 0;
+      model_argmax_id = 0u;
+      model_argmax_val = -1e30f;
+      model_argmax_has_nan = 0;
+      mv_argmax_lock = 0u;
+    }
+    smp_barrier_reset(&sense);
+    gemma_lm_head_1tok_direct(tid, model_logits_dst);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Batched forward path (prefill + speculative verification)
+// ---------------------------------------------------------------------------
+typedef struct {
+  unsigned b_off;
+  unsigned active_n;
+  unsigned ffn_dim;
+} GemmaBatchGegluCtx;
+
+static GemmaBatchGegluCtx g_batch_geglu_ctx;
+
+static void gemma_batch_geglu_worker(void) {
+  unsigned b_off = g_batch_geglu_ctx.b_off;
+  unsigned active_n = g_batch_geglu_ctx.active_n;
+  unsigned ffn_dim = g_batch_geglu_ctx.ffn_dim;
+  for (;;) {
+    unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+    if (bi >= active_n)
+      break;
+    unsigned b = b_off + bi;
+    gemma_gelu_mul(g_up_batch[b], g_gate_batch[b], g_up_batch[b], ffn_dim);
+  }
+}
+
 // Run Gemma 4 transformer layers for `batch_n` tokens starting at `pos0`.
 //   mode == 0: prefix-only KV cache fill (layers 0..GEMMA_KV_LAYERS-1, returns
 //              after writing KV on layer GEMMA_KV_LAYERS-1).
 //   mode == 1: full prefill + last-token logits (all tokens through KV layers;
 //              only last token `batch_n - 1` completes layer 14 rest + 15..34).
-//   mode == 2: all `batch_n` tokens through all 35 layers (1-token decode with
-//              logits or speculative verification).
-static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
+//   mode == 2: all `batch_n` tokens through all 35 layers (speculative
+//              verification).
+static void gemma_run_layers(const unsigned *tokens, unsigned batch_n,
                              unsigned pos0, int mode) {
   if (batch_n == 0u || batch_n > AIAH_PREFILL_BATCH ||
       pos0 + batch_n > g_active_context)
     fail();
+  g_rope_cache_valid = 0;
   float r_hid = root((float)GEMMA_HIDDEN);
   for (unsigned b = 0u; b < batch_n; b++) {
     gemma_dequant_row(g_embeddings, tokens[b], g_x_batch[b]);
@@ -547,12 +1849,20 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
 
     if (il == source) {
       if (kv_n == 1u) {
-        matvec(l->attn_k, g_normed_batch[0], g_k_batch[0]);
+        prepare_input_for_type(l->attn_k.type, g_normed_batch[0], GEMMA_HIDDEN);
+        matvec_prepared(l->attn_k, g_k_batch[0]);
         if (l->attn_v.width) {
-          matvec(l->attn_v, g_normed_batch[0], g_v_batch[0]);
+          if (l->attn_v.type != l->attn_k.type &&
+              !((l->attn_v.type == GGML_TYPE_Q4_0 ||
+                 l->attn_v.type == GGML_TYPE_Q8_0) &&
+                (l->attn_k.type == GGML_TYPE_Q4_0 ||
+                 l->attn_k.type == GGML_TYPE_Q8_0))) {
+            prepare_input_for_type(l->attn_v.type, g_normed_batch[0],
+                                   GEMMA_HIDDEN);
+          }
+          matvec_prepared(l->attn_v, g_v_batch[0]);
         } else {
-          for (unsigned j = 0u; j < n; j++)
-            g_v_batch[0][j] = g_k_batch[0][j];
+          memcpy(g_v_batch[0], g_k_batch[0], (size_t)n * sizeof(float));
         }
       } else {
         prepare_batch_for_type(l->attn_k.type, g_normed_batch[0], GEMMA_HIDDEN,
@@ -570,8 +1880,7 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
           matvec_batch_prepared(l->attn_v, g_v_batch[0], GEMMA_MAX_HEAD, kv_n);
         } else {
           for (unsigned b = 0u; b < kv_n; b++)
-            for (unsigned j = 0u; j < n; j++)
-              g_v_batch[b][j] = g_k_batch[b][j];
+            memcpy(g_v_batch[b], g_k_batch[b], (size_t)n * sizeof(float));
         }
       }
 
@@ -587,10 +1896,8 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
         if (is_global) {
           uint16_t *kd = g_global_keys[gi] + (size_t)pos * GEMMA_MAX_HEAD;
           uint16_t *vd = g_global_values[gi] + (size_t)pos * GEMMA_MAX_HEAD;
-          for (unsigned j = 0u; j < n; j++) {
-            kd[j] = float_half(g_k_batch[b][j]);
-            vd[j] = float_half(g_v_batch[b][j]);
-          }
+          gemma_store_f16_vec(kd, g_k_batch[b], n);
+          gemma_store_f16_vec(vd, g_v_batch[b], n);
         } else {
           float *kd = gemma_local_k(source, pos);
           float *vd = gemma_local_v(source, pos);
@@ -601,10 +1908,8 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
                  (size_t)GEMMA_LOCAL * sizeof(float));
           memcpy(g_spec_local_v_save[li][b], vd,
                  (size_t)GEMMA_LOCAL * sizeof(float));
-          for (unsigned j = 0u; j < n; j++) {
-            kd[j] = half_value[float_half(g_k_batch[b][j])];
-            vd[j] = half_value[float_half(g_v_batch[b][j])];
-          }
+          gemma_round_f16_to_f32_vec(kd, g_k_batch[b], n);
+          gemma_round_f16_to_f32_vec(vd, g_v_batch[b], n);
         }
       }
     }
@@ -639,21 +1944,23 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
     const float *fn = tensor_f32(l->ffn_norm);
     for (unsigned b = b_off; b < b_off + active_n; b++) {
       gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pan);
-      for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
-        g_x_batch[b][j] += g_tmp_batch[b][j];
+      add_rms_norm(g_x_batch[b], g_tmp_batch[b], g_normed_batch[b], fn,
+                   GEMMA_HIDDEN, 1e-6f);
 
       float *part = g_per_input_batch[b] + il * GEMMA_LOCAL;
       gemma_rms(part, part, GEMMA_LOCAL, pn);
       const float *ptok = g_per_token_batch[b] + il * GEMMA_LOCAL;
       for (unsigned j = 0u; j < GEMMA_LOCAL; j++)
         part[j] = (part[j] + r_loc * ptok[j]) * inv_r2;
-
-      gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, fn);
     }
 
     if (active_n == 1u) {
-      matvec(l->ffn_gate, g_normed_batch[b_off], g_gate_batch[b_off]);
-      matvec(l->ffn_up, g_normed_batch[b_off], g_up_batch[b_off]);
+      Tensor ffn_pair[2] = {l->ffn_gate, l->ffn_up};
+      gemma_prepare_multi_input(ffn_pair, 2u, g_normed_batch[b_off]);
+      matvec_prepared(l->ffn_gate, g_gate_batch[b_off]);
+      matvec_prepared(l->ffn_up, g_up_batch[b_off]);
+      gemma_gelu_mul(g_up_batch[b_off], g_gate_batch[b_off], g_up_batch[b_off],
+                     l->ffn_up.rows);
     } else {
       prepare_batch_for_type(l->ffn_gate.type, g_normed_batch[b_off],
                              GEMMA_HIDDEN, active_n, GEMMA_HIDDEN);
@@ -665,11 +1972,16 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
       }
       matvec_batch_prepared(l->ffn_up, g_up_batch[b_off], GEMMA_FFN_MAX,
                             active_n);
-    }
-
-    for (unsigned b = b_off; b < b_off + active_n; b++) {
-      for (unsigned j = 0u; j < l->ffn_up.rows; j++)
-        g_up_batch[b][j] *= gemma_gelu(g_gate_batch[b][j]);
+      if (ap_workers && active_n >= 4u) {
+        g_batch_geglu_ctx.b_off = b_off;
+        g_batch_geglu_ctx.active_n = active_n;
+        g_batch_geglu_ctx.ffn_dim = l->ffn_up.rows;
+        run_parallel(gemma_batch_geglu_worker);
+      } else {
+        for (unsigned b = b_off; b < b_off + active_n; b++)
+          gemma_gelu_mul(g_up_batch[b], g_gate_batch[b], g_up_batch[b],
+                         l->ffn_up.rows);
+      }
     }
 
     if (active_n == 1u) {
@@ -682,8 +1994,7 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
     const float *pfn = tensor_f32(l->post_ffw_norm);
     for (unsigned b = b_off; b < b_off + active_n; b++) {
       gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pfn);
-      for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
-        g_x_batch[b][j] += g_tmp_batch[b][j];
+      gemma_vec_add(g_x_batch[b], g_tmp_batch[b], GEMMA_HIDDEN);
     }
 
     if (active_n == 1u) {
@@ -695,8 +2006,7 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
 
     for (unsigned b = b_off; b < b_off + active_n; b++) {
       const float *part = g_per_input_batch[b] + il * GEMMA_LOCAL;
-      for (unsigned j = 0u; j < GEMMA_LOCAL; j++)
-        g_gate_batch[b][j] = gemma_gelu(g_gate_batch[b][j]) * part[j];
+      gemma_gelu_mul(g_gate_batch[b], g_gate_batch[b], part, GEMMA_LOCAL);
     }
 
     if (active_n == 1u) {
@@ -710,32 +2020,203 @@ static void gemma_run_layers(const uint32_t *tokens, unsigned batch_n,
     float lscale = tensor_f32(l->layer_output_scale)[0];
     for (unsigned b = b_off; b < b_off + active_n; b++) {
       gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, postn);
-      for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
-        g_x_batch[b][j] = (g_x_batch[b][j] + g_tmp_batch[b][j]) * lscale;
+      gemma_vec_add_scale(g_x_batch[b], g_tmp_batch[b], lscale, GEMMA_HIDDEN);
     }
   }
 }
 
-static void gemma_compute_single_logits(unsigned slot) {
-  gemma_rms(g_normed_batch[0], g_x_batch[slot], GEMMA_HIDDEN,
-            tensor_f32(g_output_norm));
-  matvec(g_embeddings, g_normed_batch[0], vocab_logits);
-  unsigned n_vocab = g_embeddings.rows;
-  if (g_final_softcap > 0.0f) {
-    for (unsigned i = 0u; i < n_vocab; i++)
-      vocab_logits[i] = gemma_apply_softcap(vocab_logits[i]);
+// ---------------------------------------------------------------------------
+// Single-dispatch 4-vCPU batched speculative LM head
+// ---------------------------------------------------------------------------
+typedef struct {
+  unsigned batch_n;
+  int ignore_eos;
+  float *slot0_logits;
+  unsigned best_id[AIAH_PREFILL_BATCH];
+  float best_val[AIAH_PREFILL_BATCH];
+  int found[AIAH_PREFILL_BATCH];
+  int has_nan[AIAH_PREFILL_BATCH];
+} GemmaSpecLmCtx;
+
+static GemmaSpecLmCtx g_spec_lm_ctx;
+
+static void gemma_lm_head_batch_spec_worker(unsigned tid) {
+  Tensor t = g_embeddings;
+  unsigned n_vocab = t.rows;
+  unsigned batch_n = g_spec_lm_ctx.batch_n;
+  int ignore_eos = g_spec_lm_ctx.ignore_eos;
+  float *slot0 = g_spec_lm_ctx.slot0_logits;
+#ifndef AIAH_HOST_TEST
+  size_t row_bytes = tensor_row_bytes(t.width, t.type);
+  const uint8_t *base = weights_base + t.offset;
+#endif
+
+  unsigned local_id[AIAH_PREFILL_BATCH];
+  float local_val[AIAH_PREFILL_BATCH];
+  int local_found[AIAH_PREFILL_BATCH];
+  int local_nan[AIAH_PREFILL_BATCH];
+  for (unsigned b = 0u; b < batch_n; b++) {
+    local_id[b] = 0u;
+    local_val[b] = -1e30f;
+    local_found[b] = 0;
+    local_nan[b] = 0;
   }
+
+  float t4[AIAH_PREFILL_BATCH][4] __attribute__((aligned(16)));
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, n_vocab, 4u, 512u, &did_static, &start, &end)) {
+    unsigned r = start;
+#ifndef AIAH_HOST_TEST
+    if (t.type == GGML_TYPE_Q8_0 && batch_n <= 16u &&
+        (t.width & 63u) == 0u && t.width <= QUANT_Q8_0_T_MAX_WIDTH &&
+        (use_avx512_vnni || (use_avx2 && use_fma && use_f16c))) {
+      for (; r + 3u < end; r += 4u) {
+        const uint8_t *p0 = base + (size_t)r * row_bytes;
+        const uint8_t *np0 =
+            (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+        if (use_avx512_vnni) {
+          dot_q8_0_4rows_spec_strided_avx512_vnni(
+              p0, row_bytes, t.width, batch_n, np0, row_bytes, &t4[0][0], 4u);
+        } else {
+          dot_q8_0_4rows_spec_strided_avx2(p0, row_bytes, t.width, batch_n, np0,
+                                           row_bytes, &t4[0][0], 4u);
+        }
+        if (slot0 != (float *)0) {
+          slot0[r + 0u] = t4[0][0];
+          slot0[r + 1u] = t4[0][1];
+          slot0[r + 2u] = t4[0][2];
+          slot0[r + 3u] = t4[0][3];
+        }
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = t4[b][k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found[b] || v > local_val[b] ||
+                (v == local_val[b] && id < local_id[b])) {
+              local_val[b] = v;
+              local_id[b] = id;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+    } else if (t.type == GGML_TYPE_Q4_0 &&
+               (use_avx512_vnni || (use_avx2 && use_f16c))) {
+      for (; r + 3u < end; r += 4u) {
+        const uint8_t *p0 = base + (size_t)r * row_bytes;
+        if (use_avx512_vnni) {
+          dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, t.width, batch_n,
+                                           &t4[0][0], 4u);
+        } else {
+          dot_q4_0_4rows_batch_avx2(p0, row_bytes, t.width, batch_n, &t4[0][0],
+                                    4u);
+        }
+        if (slot0 != (float *)0) {
+          slot0[r + 0u] = t4[0][0];
+          slot0[r + 1u] = t4[0][1];
+          slot0[r + 2u] = t4[0][2];
+          slot0[r + 3u] = t4[0][3];
+        }
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = t4[b][k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found[b] || v > local_val[b] ||
+                (v == local_val[b] && id < local_id[b])) {
+              local_val[b] = v;
+              local_id[b] = id;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+    }
+#endif
+    for (; r < end; r += 4u) {
+      unsigned r_end = r + 4u;
+      if (r_end > end)
+        r_end = end;
+      unsigned cnt = r_end - r;
+      matvec_batch_range_direct(t, r, r_end, &t4[0][0], r, 4u, batch_n);
+      if (slot0 != (float *)0) {
+        for (unsigned k = 0u; k < cnt; k++)
+          slot0[r + k] = t4[0][k];
+      }
+      for (unsigned b = 0u; b < batch_n; b++) {
+        for (unsigned k = 0u; k < cnt; k++) {
+          float v = t4[b][k];
+          unsigned id = r + k;
+          if (v != v) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(id))
+            continue;
+          if (!local_found[b] || v > local_val[b] ||
+              (v == local_val[b] && id < local_id[b])) {
+            local_val[b] = v;
+            local_id[b] = id;
+            local_found[b] = 1;
+          }
+        }
+      }
+    }
+    if (slot0 != (float *)0)
+      gemma_apply_softcap_vec(slot0 + start, end - start);
+  }
+
+  while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+  for (unsigned b = 0u; b < batch_n; b++) {
+    if (local_nan[b])
+      g_spec_lm_ctx.has_nan[b] = 1;
+    if (local_found[b] &&
+        (!g_spec_lm_ctx.found[b] || local_val[b] > g_spec_lm_ctx.best_val[b] ||
+         (local_val[b] == g_spec_lm_ctx.best_val[b] &&
+          local_id[b] < g_spec_lm_ctx.best_id[b]))) {
+      g_spec_lm_ctx.best_val[b] = local_val[b];
+      g_spec_lm_ctx.best_id[b] = local_id[b];
+      g_spec_lm_ctx.found[b] = 1;
+    }
+  }
+  __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
 }
 
+// ---------------------------------------------------------------------------
+// Shared model family entry points (9-symbol contract + batch/spec verify)
+// ---------------------------------------------------------------------------
 static void model_forward(unsigned token, unsigned pos, int compute_logits) {
-  uint32_t tok = token;
-  gemma_run_layers(&tok, 1u, pos, compute_logits ? 2 : 0);
+  if (pos >= g_active_context)
+    fail();
+  g_1tok_token = token;
+  g_1tok_pos = pos;
+  g_1tok_compute_logits = compute_logits;
   model_argmax_valid = 0;
-  if (compute_logits)
-    gemma_compute_single_logits(0u);
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(gemma_1tok_epoch_worker);
+  g_rope_cache_valid = 0;
+  if (compute_logits && model_logits_dst == (float *)0 && model_argmax_valid)
+    model_argmax_val = gemma_apply_softcap(model_argmax_val);
 }
 
-static void model_forward_batch_ex(const uint32_t *tokens, unsigned n,
+static void model_forward_batch_ex(const unsigned *tokens, unsigned n,
                                    unsigned pos0, int compute_last_logits) {
   gemma_run_layers(tokens, n, pos0, compute_last_logits ? 1 : 0);
   model_argmax_valid = 0;
@@ -743,137 +2224,78 @@ static void model_forward_batch_ex(const uint32_t *tokens, unsigned n,
     gemma_compute_single_logits(n - 1u);
 }
 
-static void model_forward_batch(const uint32_t *tokens, unsigned n,
+static void model_forward_batch(const unsigned *tokens, unsigned n,
                                 unsigned pos0) {
   model_forward_batch_ex(tokens, n, pos0, 0);
 }
 
 static __attribute__((unused)) void
-model_forward_batch_last_logits(const uint32_t *tokens, unsigned n,
+model_forward_batch_last_logits(const unsigned *tokens, unsigned n,
                                 unsigned pos0) {
   model_forward_batch_ex(tokens, n, pos0, 1);
 }
 
 static __attribute__((unused)) void
-model_forward_batch_spec(const uint32_t *tokens, unsigned n, unsigned pos0,
-                         float *logits_out, uint32_t *argmax_out,
-                         uint32_t *nan_mask_lo, uint32_t *nan_mask_hi) {
-  gemma_run_layers(tokens, n, pos0, 2);
+model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
+                         unsigned start_pos, unsigned *argmax_out,
+                         int *nan_out, float *slot0_logits, int ignore_eos,
+                         float *slot0_best_val_out) {
+  if (batch_n == 0u || batch_n > AIAH_PREFILL_BATCH ||
+      start_pos + batch_n > g_active_context)
+    fail();
+  gemma_run_layers(tokens, batch_n, start_pos, 2);
   model_argmax_valid = 0;
 
   const float *on = tensor_f32(g_output_norm);
-  for (unsigned b = 0u; b < n; b++)
+  for (unsigned b = 0u; b < batch_n; b++)
     gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, on);
 
-  unsigned n_vocab = g_embeddings.rows;
-  int ignore_eos = model_argmax_ignore_eos;
-  uint64_t nan_mask = 0ull;
+  prepare_batch_for_type(g_embeddings.type, g_normed_batch[0], GEMMA_HIDDEN,
+                         batch_n, GEMMA_HIDDEN);
 
-  if (logits_out != (float *)0) {
-    if (n == 1u) {
-      matvec(g_embeddings, g_normed_batch[0], logits_out);
-    } else {
-      matvec_batch(g_embeddings, g_normed_batch[0], GEMMA_HIDDEN, logits_out,
-                   n_vocab, n);
-    }
-    for (unsigned b = 0u; b < n; b++) {
-      float *row = logits_out + (size_t)b * n_vocab;
-      unsigned best_id = 0u;
-      float best_v = -1e30f;
-      int found = 0;
-      int has_nan = 0;
-      for (unsigned v = 0u; v < n_vocab; v++) {
-        float val = gemma_apply_softcap(row[v]);
-        row[v] = val;
-        if (val != val) {
-          has_nan = 1;
-          continue;
-        }
-        if (ignore_eos && model_end_of_generation(v))
-          continue;
-        if (!found || val > best_v) {
-          best_v = val;
-          best_id = v;
-          found = 1;
-        }
-      }
-      if (argmax_out)
-        argmax_out[b] = best_id;
-      if (has_nan)
-        nan_mask |= (1ull << b);
-    }
-    memcpy(vocab_logits, logits_out, (size_t)n_vocab * sizeof(float));
-  } else {
-    unsigned best_id[AIAH_PREFILL_BATCH];
-    float best_v[AIAH_PREFILL_BATCH];
-    int found[AIAH_PREFILL_BATCH];
-    for (unsigned b = 0u; b < n; b++) {
-      best_id[b] = 0u;
-      best_v[b] = -1e30f;
-      found[b] = 0;
-    }
-    prepare_batch_for_type(g_embeddings.type, g_normed_batch[0], GEMMA_HIDDEN,
-                           n, GEMMA_HIDDEN);
-    size_t row_bytes = tensor_row_bytes(g_embeddings.width, g_embeddings.type);
-    for (unsigned r0 = 0u; r0 < n_vocab; r0 += GEMMA_LM_TILE_ROWS) {
-      unsigned r_cnt = n_vocab - r0;
-      if (r_cnt > GEMMA_LM_TILE_ROWS)
-        r_cnt = GEMMA_LM_TILE_ROWS;
-      Tensor tile_t = g_embeddings;
-      tile_t.offset = g_embeddings.offset + (uint64_t)r0 * row_bytes;
-      tile_t.rows = r_cnt;
-      matvec_batch_prepared(tile_t, g_lm_tile[0], GEMMA_LM_TILE_ROWS, n);
-      for (unsigned b = 0u; b < n; b++) {
-        float *row = g_lm_tile[b];
-        for (unsigned j = 0u; j < r_cnt; j++) {
-          unsigned v = r0 + j;
-          float val = gemma_apply_softcap(row[j]);
-          row[j] = val;
-          if (val != val) {
-            nan_mask |= (1ull << b);
-            continue;
-          }
-          if (ignore_eos && model_end_of_generation(v))
-            continue;
-          if (!found[b] || val > best_v[b]) {
-            best_v[b] = val;
-            best_id[b] = v;
-            found[b] = 1;
-          }
-        }
-      }
-      memcpy(vocab_logits + r0, g_lm_tile[0], (size_t)r_cnt * sizeof(float));
-    }
-    if (argmax_out) {
-      for (unsigned b = 0u; b < n; b++)
-        argmax_out[b] = best_id[b];
-    }
+  g_spec_lm_ctx.batch_n = batch_n;
+  g_spec_lm_ctx.ignore_eos = ignore_eos;
+  g_spec_lm_ctx.slot0_logits = slot0_logits;
+  for (unsigned b = 0u; b < batch_n; b++) {
+    g_spec_lm_ctx.best_id[b] = 0u;
+    g_spec_lm_ctx.best_val[b] = -1e30f;
+    g_spec_lm_ctx.found[b] = 0;
+    g_spec_lm_ctx.has_nan[b] = 0;
   }
+  mv_argmax_lock = 0u;
+  run_parallel_tid(gemma_lm_head_batch_spec_worker);
 
-  if (nan_mask_lo)
-    *nan_mask_lo = (uint32_t)(nan_mask & 0xffffffffu);
-  if (nan_mask_hi)
-    *nan_mask_hi = (uint32_t)(nan_mask >> 32);
+  for (unsigned b = 0u; b < batch_n; b++) {
+    if (argmax_out)
+      argmax_out[b] = g_spec_lm_ctx.best_id[b];
+    if (nan_out)
+      nan_out[b] = g_spec_lm_ctx.has_nan[b];
+  }
+  if (slot0_best_val_out) {
+    *slot0_best_val_out =
+        g_spec_lm_ctx.found[0] ? gemma_apply_softcap(g_spec_lm_ctx.best_val[0])
+                               : 0.0f;
+  }
 }
 
-static __attribute__((unused)) void model_spec_rollback(unsigned accepted_pos) {
+static __attribute__((unused)) void
+model_spec_rollback(unsigned pos, unsigned k, unsigned batch_n) {
   if (!g_spec_valid)
     return;
   unsigned pos0 = g_spec_pos0;
   unsigned n = g_spec_n;
   g_spec_valid = 0;
-  if (accepted_pos >= pos0 + n)
+  if (k >= batch_n || pos != pos0 || batch_n != n)
     return;
-  unsigned b_start = accepted_pos > pos0 ? (accepted_pos - pos0) : 0u;
-  unsigned wipe_from = pos0 + b_start;
-  unsigned wipe_n = n - b_start;
+  unsigned wipe_from = pos0 + k;
+  unsigned wipe_n = batch_n - k;
   // Restore overwritten sliding-window local KV slots in O(n * 12) bytes.
   for (unsigned li = 0u; li < GEMMA_LOCAL_LAYERS; li++) {
     float *k_layer =
         g_local_keys + (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
     float *v_layer =
         g_local_values + (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
-    for (unsigned b = b_start; b < n; b++) {
+    for (unsigned b = k; b < batch_n; b++) {
       unsigned slot = (pos0 + b) % GEMMA_LOCAL_WINDOW;
       memcpy(k_layer + (size_t)slot * GEMMA_LOCAL, g_spec_local_k_save[li][b],
              (size_t)GEMMA_LOCAL * sizeof(float));

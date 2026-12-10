@@ -1527,6 +1527,7 @@ jobs:
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
             --prompt "The capital of France is" \
+            --ignore-eos \
             --count 32
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''

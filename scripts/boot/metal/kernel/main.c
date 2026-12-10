@@ -24,7 +24,8 @@
 
 #define AIAH_ENABLE_NGRAM_SPEC                                                 \
   ((AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 ||                                  \
-    AIAH_MODEL_FAMILY == AIAH_MODEL_MOE) &&                                    \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                     \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4) &&                                 \
    AIAH_ENABLE_BATCH_PREFILL)
 
 #define SAMPLER_LOGITS ((float *)(uintptr_t)SAMPLER_LOGITS_BASE)
@@ -1980,7 +1981,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
             break;
           }
         }
-#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                   \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
         if (!need_cp1 && !need_cp2) {
           unsigned total_remain = prompt_count - pos;
           if (total_remain >= 2u && total_remain <= AIAH_PREFILL_BATCH) {
@@ -2794,7 +2796,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
           }
         }
       }
-#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE && AIAH_ENABLE_BATCH_PREFILL
+#elif (AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                  \
+       AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4) &&                              \
+    AIAH_ENABLE_BATCH_PREFILL
       {
         unsigned cur_token = select_token(ignore_eos, sampler_enabled);
         if (sampler_enabled && in_thinking && end_think_token > 0u) {
@@ -2809,7 +2813,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0u;
         unsigned spec_max_k = 7u;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
         unsigned last_spec_unique = 0u;
+#endif
         unsigned guest_spec_events = 0u;
         unsigned guest_spec_accepted = 0u;
         while (emitted < count && !model_end_of_generation(cur_token)) {
@@ -2818,10 +2824,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
             break;
           unsigned remain = count - emitted;
           enum {
-            MOE_SPEC_MAX_DRAFT = 12u,
-            MOE_SPEC_MAX_BATCH = MOE_SPEC_MAX_DRAFT + 1u
+            NGRAM_SPEC_MAX_DRAFT = 12u,
+            NGRAM_SPEC_MAX_BATCH = NGRAM_SPEC_MAX_DRAFT + 1u
           };
-          unsigned draft[MOE_SPEC_MAX_DRAFT];
+          unsigned draft[NGRAM_SPEC_MAX_DRAFT];
           unsigned draft_k = 0u;
           unsigned match_len = 0u;
           int from_persist = 0;
@@ -2831,17 +2837,19 @@ void aiah_main(unsigned magic, const unsigned *info) {
                (!ignore_eos &&
                 __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) == 1u));
           if (can_spec) {
-            unsigned max_k_cap = MOE_SPEC_MAX_DRAFT;
+            unsigned max_k_cap = NGRAM_SPEC_MAX_DRAFT;
             if (remain - 1u < max_k_cap)
               max_k_cap = remain - 1u;
             if (active_context - pos - 1u < max_k_cap)
               max_k_cap = active_context - pos - 1u;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             if (last_spec_unique > 0u) {
               unsigned exp_cap = moe_adaptive_draft_limit(
                   last_spec_unique, moe_top_k, moe_n_experts, max_k_cap);
               if (exp_cap < max_k_cap)
                 max_k_cap = exp_cap;
             }
+#endif
             unsigned max_k = spec_max_k < max_k_cap ? spec_max_k : max_k_cap;
             if (max_k >= 1u) {
               unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
@@ -2866,12 +2874,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
           int from_2gram = (match_len == 2u);
           if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {
             unsigned batch_n = 1u + draft_k;
-            unsigned verify_toks[MOE_SPEC_MAX_BATCH];
+            unsigned verify_toks[NGRAM_SPEC_MAX_BATCH];
             verify_toks[0] = cur_token;
             for (unsigned d = 0u; d < draft_k; d++)
               verify_toks[1u + d] = draft[d];
-            unsigned argmax_out[MOE_SPEC_MAX_BATCH];
-            int nan_out[MOE_SPEC_MAX_BATCH];
+            unsigned argmax_out[NGRAM_SPEC_MAX_BATCH];
+            int nan_out[NGRAM_SPEC_MAX_BATCH];
             float spec_best_val0 = 0.0f;
             float *spec_logits_dst =
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
@@ -2884,8 +2892,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                        (int)ignore_eos, &spec_best_val0);
               phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
             }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             last_spec_unique = moe_last_batch_max_unique;
-            unsigned accepted[MOE_SPEC_MAX_BATCH];
+#endif
+            unsigned accepted[NGRAM_SPEC_MAX_BATCH];
             unsigned k = 0u;
             if (!sampler_enabled) {
               k = verify_spec_nosampler(batch_n, argmax_out, draft, nan_out,
@@ -2909,7 +2919,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             else if (spec_cooldown > 0u)
               spec_cooldown--;
             if (k >= 6u)
-              spec_max_k = MOE_SPEC_MAX_DRAFT;
+              spec_max_k = NGRAM_SPEC_MAX_DRAFT;
             else if (k < 4u)
               spec_max_k = 7u;
             for (unsigned m = 0u; m < k; m++) {
@@ -2927,14 +2937,23 @@ void aiah_main(unsigned magic, const unsigned *info) {
               if (model_end_of_generation(cur_token) || emitted >= count)
                 break;
             }
-            // Pure standard KV cache: advancing pos by k automatically
-            // overwrites any rejected KV slots pos+k..pos+batch_n-1 on the
-            // next pass, and causal attention strictly attends to 0..p.
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
+            if (k < batch_n) {
+              uint64_t t_rb0 = aiah_rdtsc();
+              model_spec_rollback(pos, k, batch_n);
+              phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_rb0);
+            }
+#endif
+            // Advance pos by k accepted tokens (for MoE, linear KV overwrites
+            // rejected slots; for Gemma 4, rollback above restored overwritten
+            // local SWA ring slots 0-ULP exact).
             pos += k;
           } else {
             if (spec_cooldown > 0u)
               spec_cooldown--;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             last_spec_unique = 0u;
+#endif
             model_logits_dst =
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
                     ? SAMPLER_LOGITS

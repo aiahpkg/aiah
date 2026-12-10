@@ -140,7 +140,24 @@ static MoeExpertGroup moe_expert_grp __attribute__((aligned(64)));
 
 static float moe_rope_inv_freq[MOE_MAX_HEAD_DIM / 2u]
     __attribute__((aligned(64)));
+static float moe_rope_cos[MOE_MAX_BATCH_MODEL][MOE_MAX_HEAD_DIM / 2u]
+    __attribute__((aligned(64)));
+static float moe_rope_sin[MOE_MAX_BATCH_MODEL][MOE_MAX_HEAD_DIM / 2u]
+    __attribute__((aligned(64)));
 static float moe_lm_tile[MOE_MAX_BATCH_MODEL][MOE_LM_TILE_ROWS]
+    __attribute__((aligned(64)));
+
+// Per-vCPU L1d/L2-private expert FFN scratch buffers (zero large stack arrays
+// on AP stacks; 148 KiB total .bss, 64-byte aligned, zero false sharing).
+static float moe_exp_g_tid[MAX_WORKERS][MOE_MAX_FFN]
+    __attribute__((aligned(64)));
+static float moe_exp_u_tid[MAX_WORKERS][MOE_MAX_FFN]
+    __attribute__((aligned(64)));
+static int8_t moe_exp_q8_tid[MAX_WORKERS][MOE_MAX_FFN]
+    __attribute__((aligned(64)));
+static float moe_exp_q8_scale_tid[MAX_WORKERS][MOE_MAX_FFN / 32u]
+    __attribute__((aligned(64)));
+static int32_t moe_exp_q8_xsum_tid[MAX_WORKERS][MOE_MAX_FFN / 32u]
     __attribute__((aligned(64)));
 
 static float vocab_logits[MOE_MAX_VOCAB] __attribute__((aligned(64)));
@@ -255,6 +272,88 @@ static float *moe_mv_out;
 static unsigned moe_mv_out_stride;
 static unsigned moe_mv_batch_n;
 
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx512f,avx512vl,fma"))) static float
+moe_dot_f32_avx512(const float *w, const float *x, unsigned width) {
+  __m512 a0 = _mm512_setzero_ps();
+  __m512 a1 = _mm512_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 32u <= width; i += 32u) {
+    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w + i), _mm512_loadu_ps(x + i), a0);
+    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(w + i + 16u),
+                         _mm512_loadu_ps(x + i + 16u), a1);
+  }
+  for (; i + 16u <= width; i += 16u)
+    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(w + i), _mm512_loadu_ps(x + i), a0);
+  float sum = hsum16_ps(_mm512_add_ps(a0, a1));
+  for (; i < width; i++)
+    sum += w[i] * x[i];
+  return sum;
+}
+
+__attribute__((target("avx2,fma"))) static float
+moe_dot_f32_avx2(const float *w, const float *x, unsigned width) {
+  __m256 a0 = _mm256_setzero_ps();
+  __m256 a1 = _mm256_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 16u <= width; i += 16u) {
+    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
+    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8u),
+                         _mm256_loadu_ps(x + i + 8u), a1);
+  }
+  for (; i + 8u <= width; i += 8u)
+    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
+  float sum = hsum8_ps_core(_mm256_add_ps(a0, a1));
+  for (; i < width; i++)
+    sum += w[i] * x[i];
+  return sum;
+}
+
+__attribute__((target("avx512f,avx512vl,fma,f16c"))) static float
+moe_dot_f16_avx512(const uint16_t *w, const float *x, unsigned width) {
+  __m512 a0 = _mm512_setzero_ps();
+  __m512 a1 = _mm512_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 32u <= width; i += 32u) {
+    __m512 w0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(w + i)));
+    __m512 w1 =
+        _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(w + i + 16u)));
+    a0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + i), a0);
+    a1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + i + 16u), a1);
+  }
+  for (; i + 16u <= width; i += 16u) {
+    __m512 w0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(w + i)));
+    a0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(x + i), a0);
+  }
+  float sum = hsum16_ps(_mm512_add_ps(a0, a1));
+  for (; i < width; i++)
+    sum += half_value[w[i]] * x[i];
+  return sum;
+}
+
+__attribute__((target("avx2,fma,f16c"))) static float
+moe_dot_f16_avx2(const uint16_t *w, const float *x, unsigned width) {
+  __m256 a0 = _mm256_setzero_ps();
+  __m256 a1 = _mm256_setzero_ps();
+  unsigned i = 0u;
+  for (; i + 16u <= width; i += 16u) {
+    __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i)));
+    __m256 w1 =
+        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8u)));
+    a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), a0);
+    a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + i + 8u), a1);
+  }
+  for (; i + 8u <= width; i += 8u) {
+    __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i)));
+    a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), a0);
+  }
+  float sum = hsum8_ps_core(_mm256_add_ps(a0, a1));
+  for (; i < width; i++)
+    sum += half_value[w[i]] * x[i];
+  return sum;
+}
+#endif
+
 static void moe_matvec_fp_range(Tensor t, const float *in_base,
                                 unsigned in_stride, float *out_base,
                                 unsigned out_stride, unsigned batch_n,
@@ -263,6 +362,28 @@ static void moe_matvec_fp_range(Tensor t, const float *in_base,
   size_t row_bytes = tensor_row_bytes(width, t.type);
   const uint8_t *base = weights_base + t.offset;
   if (t.type == GGML_TYPE_F32) {
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni && width >= 32u) {
+      for (unsigned r = start; r < end; r++) {
+        const float *w = (const float *)(base + (size_t)r * row_bytes);
+        for (unsigned b = 0u; b < batch_n; b++) {
+          const float *x = in_base + (size_t)b * in_stride;
+          out_base[(size_t)b * out_stride + r] = moe_dot_f32_avx512(w, x, width);
+        }
+      }
+      return;
+    }
+    if (use_avx2 && use_fma && width >= 16u) {
+      for (unsigned r = start; r < end; r++) {
+        const float *w = (const float *)(base + (size_t)r * row_bytes);
+        for (unsigned b = 0u; b < batch_n; b++) {
+          const float *x = in_base + (size_t)b * in_stride;
+          out_base[(size_t)b * out_stride + r] = moe_dot_f32_avx2(w, x, width);
+        }
+      }
+      return;
+    }
+#endif
     for (unsigned r = start; r < end; r++) {
       const float *w = (const float *)(base + (size_t)r * row_bytes);
       for (unsigned b = 0u; b < batch_n; b++) {
@@ -274,6 +395,28 @@ static void moe_matvec_fp_range(Tensor t, const float *in_base,
       }
     }
   } else if (t.type == GGML_TYPE_F16) {
+#ifndef AIAH_HOST_TEST
+    if (use_avx512_vnni && width >= 32u) {
+      for (unsigned r = start; r < end; r++) {
+        const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
+        for (unsigned b = 0u; b < batch_n; b++) {
+          const float *x = in_base + (size_t)b * in_stride;
+          out_base[(size_t)b * out_stride + r] = moe_dot_f16_avx512(w, x, width);
+        }
+      }
+      return;
+    }
+    if (use_avx2 && use_fma && use_f16c && width >= 16u) {
+      for (unsigned r = start; r < end; r++) {
+        const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
+        for (unsigned b = 0u; b < batch_n; b++) {
+          const float *x = in_base + (size_t)b * in_stride;
+          out_base[(size_t)b * out_stride + r] = moe_dot_f16_avx2(w, x, width);
+        }
+      }
+      return;
+    }
+#endif
     for (unsigned r = start; r < end; r++) {
       const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
       for (unsigned b = 0u; b < batch_n; b++) {
@@ -853,24 +996,474 @@ model_spec_rollback(unsigned start_pos, unsigned accept_steps,
 }
 
 // ---------------------------------------------------------------------------
-// Attention + RoPE + FP16 KV Cache (strictly 0-ULP shared 1-token / batch path)
+// SIMD vector helpers (residual add, F16C KV store, RoPE, SwiGLU)
 // ---------------------------------------------------------------------------
-static inline void moe_apply_rope_vec(float *v, unsigned pos) {
-  unsigned half = moe_rope_dim / 2u;
-  for (unsigned d = 0u; d < half; d++) {
-    float s, c;
-    sincos_f((double)pos * (double)moe_rope_inv_freq[d], &s, &c);
-    float a = v[d];
-    float b = v[d + half];
+#ifndef AIAH_HOST_TEST
+__attribute__((target("avx512f"))) static void
+moe_add_inplace_avx512(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 32u <= n; i += 32u) {
+    _mm512_storeu_ps(dst + i,
+                     _mm512_add_ps(_mm512_loadu_ps(dst + i),
+                                   _mm512_loadu_ps(src + i)));
+    _mm512_storeu_ps(dst + i + 16u,
+                     _mm512_add_ps(_mm512_loadu_ps(dst + i + 16u),
+                                   _mm512_loadu_ps(src + i + 16u)));
+  }
+  for (; i + 16u <= n; i += 16u) {
+    _mm512_storeu_ps(dst + i,
+                     _mm512_add_ps(_mm512_loadu_ps(dst + i),
+                                   _mm512_loadu_ps(src + i)));
+  }
+  for (; i < n; i++)
+    dst[i] += src[i];
+}
+
+__attribute__((target("avx2"))) static void
+moe_add_inplace_avx2(float *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    _mm256_storeu_ps(dst + i,
+                     _mm256_add_ps(_mm256_loadu_ps(dst + i),
+                                   _mm256_loadu_ps(src + i)));
+    _mm256_storeu_ps(dst + i + 8u,
+                     _mm256_add_ps(_mm256_loadu_ps(dst + i + 8u),
+                                   _mm256_loadu_ps(src + i + 8u)));
+  }
+  for (; i + 8u <= n; i += 8u) {
+    _mm256_storeu_ps(dst + i,
+                     _mm256_add_ps(_mm256_loadu_ps(dst + i),
+                                   _mm256_loadu_ps(src + i)));
+  }
+  for (; i < n; i++)
+    dst[i] += src[i];
+}
+
+__attribute__((target("avx512f,f16c"))) static void
+moe_f32_to_f16_avx512(uint16_t *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 16u <= n; i += 16u) {
+    __m256i h =
+        _mm512_cvtps_ph(_mm512_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+    _mm256_storeu_si256((__m256i *)(dst + i), h);
+  }
+  for (; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+__attribute__((target("avx2,f16c"))) static void
+moe_f32_to_f16_avx2(uint16_t *dst, const float *src, unsigned n) {
+  unsigned i = 0u;
+  for (; i + 8u <= n; i += 8u) {
+    __m128i h =
+        _mm256_cvtps_ph(_mm256_loadu_ps(src + i), _MM_FROUND_TO_NEAREST_INT);
+    _mm_storeu_si128((__m128i *)(dst + i), h);
+  }
+  for (; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+__attribute__((target("avx512f"))) static void
+moe_apply_rope_vec_avx512(float *v, const float *cos_t, const float *sin_t,
+                          unsigned half) {
+  unsigned d = 0u;
+  for (; d + 16u <= half; d += 16u) {
+    __m512 va = _mm512_loadu_ps(v + d);
+    __m512 vb = _mm512_loadu_ps(v + d + half);
+    __m512 vc = _mm512_loadu_ps(cos_t + d);
+    __m512 vs = _mm512_loadu_ps(sin_t + d);
+    _mm512_storeu_ps(v + d,
+                     _mm512_sub_ps(_mm512_mul_ps(va, vc), _mm512_mul_ps(vb, vs)));
+    _mm512_storeu_ps(v + d + half,
+                     _mm512_add_ps(_mm512_mul_ps(va, vs), _mm512_mul_ps(vb, vc)));
+  }
+  for (; d < half; d++) {
+    float a = v[d], b = v[d + half], c = cos_t[d], s = sin_t[d];
     v[d] = a * c - b * s;
     v[d + half] = a * s + b * c;
   }
 }
 
+__attribute__((target("avx2"))) static void
+moe_apply_rope_vec_avx2(float *v, const float *cos_t, const float *sin_t,
+                        unsigned half) {
+  unsigned d = 0u;
+  for (; d + 8u <= half; d += 8u) {
+    __m256 va = _mm256_loadu_ps(v + d);
+    __m256 vb = _mm256_loadu_ps(v + d + half);
+    __m256 vc = _mm256_loadu_ps(cos_t + d);
+    __m256 vs = _mm256_loadu_ps(sin_t + d);
+    _mm256_storeu_ps(v + d,
+                     _mm256_sub_ps(_mm256_mul_ps(va, vc), _mm256_mul_ps(vb, vs)));
+    _mm256_storeu_ps(v + d + half,
+                     _mm256_add_ps(_mm256_mul_ps(va, vs), _mm256_mul_ps(vb, vc)));
+  }
+  for (; d < half; d++) {
+    float a = v[d], b = v[d + half], c = cos_t[d], s = sin_t[d];
+    v[d] = a * c - b * s;
+    v[d + half] = a * s + b * c;
+  }
+}
+#endif
+
+static inline void moe_add_inplace(float *dst, const float *src, unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    moe_add_inplace_avx512(dst, src, n);
+    return;
+  }
+  if (use_avx2 && n >= 8u) {
+    moe_add_inplace_avx2(dst, src, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] += src[i];
+}
+
+static inline void moe_f32_to_f16(uint16_t *dst, const float *src, unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && n >= 16u) {
+    moe_f32_to_f16_avx512(dst, src, n);
+    return;
+  }
+  if (use_avx2 && use_f16c && n >= 8u) {
+    moe_f32_to_f16_avx2(dst, src, n);
+    return;
+  }
+#endif
+  for (unsigned i = 0u; i < n; i++)
+    dst[i] = float_half(src[i]);
+}
+
+static inline void moe_silu_mul(float *dst, const float *g, const float *u,
+                                unsigned n) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni) {
+    silu_mul_avx512(dst, g, u, n);
+    return;
+  }
+  if (use_avx2 && use_fma) {
+    silu_mul_avx2(dst, g, u, n);
+    return;
+  }
+#endif
+  for (unsigned k = 0u; k < n; k++)
+    dst[k] = silu_f(g[k]) * u[k];
+}
+
+// ---------------------------------------------------------------------------
+// Attention + RoPE + FP16 KV Cache (strictly 0-ULP shared 1-token / batch path)
+// ---------------------------------------------------------------------------
+static inline void moe_apply_rope_vec(float *v, const float *cos_t,
+                                      const float *sin_t) {
+  unsigned half = moe_rope_dim / 2u;
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && half >= 16u) {
+    moe_apply_rope_vec_avx512(v, cos_t, sin_t, half);
+    return;
+  }
+  if (use_avx2 && half >= 8u) {
+    moe_apply_rope_vec_avx2(v, cos_t, sin_t, half);
+    return;
+  }
+#endif
+  for (unsigned d = 0u; d < half; d++) {
+    float a = v[d];
+    float b = v[d + half];
+    float c = cos_t[d];
+    float s = sin_t[d];
+    v[d] = a * c - b * s;
+    v[d + half] = a * s + b * c;
+  }
+}
+
+#ifndef AIAH_HOST_TEST
+__attribute__((noinline, target("avx512f,avx512vl,fma,f16c"))) static void
+moe_attn_head_compute_avx512(const float *__restrict__ qh,
+                             const uint16_t *__restrict__ k_head_base,
+                             const uint16_t *__restrict__ v_head_base,
+                             unsigned pos, unsigned head_dim, float scale,
+                             float *__restrict__ scores,
+                             float *__restrict__ oh) {
+  unsigned len = pos + 1u;
+  float max_s = -1e30f;
+  for (unsigned t = 0u; t < len; t++) {
+    const uint16_t *kt = k_head_base + (size_t)t * head_dim;
+    if (t + 2u < len)
+      __builtin_prefetch(kt + (size_t)2u * head_dim, 0, 1);
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    unsigned d = 0u;
+    for (; d + 32u <= head_dim; d += 32u) {
+      __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d)));
+      __m512 k1 =
+          _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d + 16u)));
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d), k0, a0);
+      a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d + 16u), k1, a1);
+    }
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d)));
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d), k0, a0);
+    }
+    float dot = hsum16_ps(_mm512_add_ps(a0, a1));
+    for (; d < head_dim; d++)
+      dot += qh[d] * half_value[kt[d]];
+    dot *= scale;
+    scores[t] = dot;
+    if (dot > max_s)
+      max_s = dot;
+  }
+
+  __m512 vmax = _mm512_set1_ps(max_s);
+  __m512 vsum = _mm512_setzero_ps();
+  unsigned t = 0u;
+  for (; t + 16u <= len; t += 16u) {
+    __m512 w = exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores + t), vmax));
+    _mm512_storeu_ps(scores + t, w);
+    vsum = _mm512_add_ps(vsum, w);
+  }
+  float sum_exp = hsum16_ps(vsum);
+  for (; t < len; t++) {
+    float e = exponential(scores[t] - max_s);
+    scores[t] = e;
+    sum_exp += e;
+  }
+
+  float inv = 1.0f / sum_exp;
+  unsigned blk = 0u;
+  for (; blk + 128u <= head_dim; blk += 128u) {
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps();
+    __m512 o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim + blk;
+      if (ti + 2u < len)
+        __builtin_prefetch(vt + (size_t)2u * head_dim, 0, 1);
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 0u))),
+          o0);
+      o1 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 16u))),
+          o1);
+      o2 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 32u))),
+          o2);
+      o3 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 48u))),
+          o3);
+      o4 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 64u))),
+          o4);
+      o5 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 80u))),
+          o5);
+      o6 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 96u))),
+          o6);
+      o7 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 112u))),
+          o7);
+    }
+    _mm512_storeu_ps(oh + blk + 0u, o0);
+    _mm512_storeu_ps(oh + blk + 16u, o1);
+    _mm512_storeu_ps(oh + blk + 32u, o2);
+    _mm512_storeu_ps(oh + blk + 48u, o3);
+    _mm512_storeu_ps(oh + blk + 64u, o4);
+    _mm512_storeu_ps(oh + blk + 80u, o5);
+    _mm512_storeu_ps(oh + blk + 96u, o6);
+    _mm512_storeu_ps(oh + blk + 112u, o7);
+  }
+  for (; blk + 64u <= head_dim; blk += 64u) {
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim + blk;
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 0u))),
+          o0);
+      o1 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 16u))),
+          o1);
+      o2 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 32u))),
+          o2);
+      o3 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 48u))),
+          o3);
+    }
+    _mm512_storeu_ps(oh + blk + 0u, o0);
+    _mm512_storeu_ps(oh + blk + 16u, o1);
+    _mm512_storeu_ps(oh + blk + 32u, o2);
+    _mm512_storeu_ps(oh + blk + 48u, o3);
+  }
+  for (; blk + 16u <= head_dim; blk += 16u) {
+    __m512 o0 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim + blk;
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)vt)), o0);
+    }
+    _mm512_storeu_ps(oh + blk, o0);
+  }
+  if (blk < head_dim) {
+    for (unsigned d = blk; d < head_dim; d++)
+      oh[d] = 0.0f;
+    for (unsigned ti = 0u; ti < len; ti++) {
+      float w = scores[ti] * inv;
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim;
+      for (unsigned d = blk; d < head_dim; d++)
+        oh[d] += w * half_value[vt[d]];
+    }
+  }
+}
+
+__attribute__((noinline, target("avx2,fma"))) static float
+moe_exp_sub_sum_avx2(float *__restrict__ scores, unsigned len, float max_s) {
+  __m256 vmax = _mm256_set1_ps(max_s);
+  __m256 vsum = _mm256_setzero_ps();
+  unsigned t = 0u;
+  for (; t + 8u <= len; t += 8u) {
+    __m256 w = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + t), vmax));
+    _mm256_storeu_ps(scores + t, w);
+    vsum = _mm256_add_ps(vsum, w);
+  }
+  float sum_exp = hsum8_ps_core(vsum);
+  for (; t < len; t++) {
+    float e = exponential(scores[t] - max_s);
+    scores[t] = e;
+    sum_exp += e;
+  }
+  return sum_exp;
+}
+
+__attribute__((noinline, target("avx2,fma,f16c"))) static void
+moe_attn_head_compute_avx2(const float *__restrict__ qh,
+                           const uint16_t *__restrict__ k_head_base,
+                           const uint16_t *__restrict__ v_head_base,
+                           unsigned pos, unsigned head_dim, float scale,
+                           float *__restrict__ scores,
+                           float *__restrict__ oh) {
+  unsigned len = pos + 1u;
+  float max_s = -1e30f;
+  for (unsigned t = 0u; t < len; t++) {
+    const uint16_t *kt = k_head_base + (size_t)t * head_dim;
+    if (t + 2u < len)
+      __builtin_prefetch(kt + (size_t)2u * head_dim, 0, 1);
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    unsigned d = 0u;
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
+      __m256 k1 =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k1, a1);
+    }
+    for (; d + 8u <= head_dim; d += 8u) {
+      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+    }
+    float dot = hsum8_ps_core(_mm256_add_ps(a0, a1));
+    for (; d < head_dim; d++)
+      dot += qh[d] * half_value[kt[d]];
+    dot *= scale;
+    scores[t] = dot;
+    if (dot > max_s)
+      max_s = dot;
+  }
+
+  float sum_exp = moe_exp_sub_sum_avx2(scores, len, max_s);
+
+  float inv = 1.0f / sum_exp;
+  unsigned blk = 0u;
+  for (; blk + 64u <= head_dim; blk += 64u) {
+    __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
+    __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
+    __m256 o4 = _mm256_setzero_ps(), o5 = _mm256_setzero_ps();
+    __m256 o6 = _mm256_setzero_ps(), o7 = _mm256_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim + blk;
+      if (ti + 2u < len)
+        __builtin_prefetch(vt + (size_t)2u * head_dim, 0, 1);
+      __m256 vw = _mm256_set1_ps(scores[ti] * inv);
+      o0 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 0u))),
+          o0);
+      o1 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 8u))),
+          o1);
+      o2 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 16u))),
+          o2);
+      o3 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 24u))),
+          o3);
+      o4 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 32u))),
+          o4);
+      o5 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 40u))),
+          o5);
+      o6 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 48u))),
+          o6);
+      o7 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 56u))),
+          o7);
+    }
+    _mm256_storeu_ps(oh + blk + 0u, o0);
+    _mm256_storeu_ps(oh + blk + 8u, o1);
+    _mm256_storeu_ps(oh + blk + 16u, o2);
+    _mm256_storeu_ps(oh + blk + 24u, o3);
+    _mm256_storeu_ps(oh + blk + 32u, o4);
+    _mm256_storeu_ps(oh + blk + 40u, o5);
+    _mm256_storeu_ps(oh + blk + 48u, o6);
+    _mm256_storeu_ps(oh + blk + 56u, o7);
+  }
+  for (; blk + 8u <= head_dim; blk += 8u) {
+    __m256 o0 = _mm256_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim + blk;
+      __m256 vw = _mm256_set1_ps(scores[ti] * inv);
+      o0 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)vt)), o0);
+    }
+    _mm256_storeu_ps(oh + blk, o0);
+  }
+  if (blk < head_dim) {
+    for (unsigned d = blk; d < head_dim; d++)
+      oh[d] = 0.0f;
+    for (unsigned ti = 0u; ti < len; ti++) {
+      float w = scores[ti] * inv;
+      const uint16_t *vt = v_head_base + (size_t)ti * head_dim;
+      for (unsigned d = blk; d < head_dim; d++)
+        oh[d] += w * half_value[vt[d]];
+    }
+  }
+}
+#endif
+
 static void moe_attn_head_compute(const float *qh, const uint16_t *k_head_base,
                                   const uint16_t *v_head_base, unsigned pos,
                                   unsigned head_dim, float scale, float *scores,
                                   float *oh) {
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && head_dim >= 16u) {
+    moe_attn_head_compute_avx512(qh, k_head_base, v_head_base, pos, head_dim,
+                                 scale, scores, oh);
+    return;
+  }
+  if (use_avx2 && use_fma && use_f16c && head_dim >= 8u) {
+    moe_attn_head_compute_avx2(qh, k_head_base, v_head_base, pos, head_dim,
+                               scale, scores, oh);
+    return;
+  }
+#endif
   float max_s = -1e30f;
   for (unsigned t = 0u; t <= pos; t++) {
     const uint16_t *kt = k_head_base + (size_t)t * head_dim;
@@ -946,23 +1539,34 @@ static void moe_attention_batch(unsigned il, unsigned batch_n,
   for (unsigned b = 0u; b < batch_n; b++)
     rms_norm(moe_normed[b], moe_x[b], an_w, hidden, moe_rms_eps);
 
-  // Q, K, V projections (reuse activation quantization when types match).
-  moe_prepare_batch_for_type(l->attn_q.type, moe_normed[0], MOE_MAX_HIDDEN,
-                             hidden, batch_n);
-  moe_matvec_batch_prepared(l->attn_q, moe_normed[0], MOE_MAX_HIDDEN,
-                            moe_scratch.attn.q[0], MOE_MAX_HIDDEN, batch_n);
-  if (l->attn_k.type != l->attn_q.type) {
-    moe_prepare_batch_for_type(l->attn_k.type, moe_normed[0], MOE_MAX_HIDDEN,
+  // Q, K, V projections: fuse into ONE matvec_multi barrier for 1-token decode
+  // when Q/K/V share a quantized weight type (3 barriers -> 1 barrier/layer).
+  if (batch_n == 1u && l->attn_q.type == l->attn_k.type &&
+      l->attn_q.type == l->attn_v.type && l->attn_q.type != GGML_TYPE_F32 &&
+      l->attn_q.type != GGML_TYPE_F16) {
+    prepare_input_for_type(l->attn_q.type, moe_normed[0], hidden);
+    const Tensor qkv_ts[3] = {l->attn_q, l->attn_k, l->attn_v};
+    float *const qkv_outs[3] = {moe_scratch.attn.q[0], moe_scratch.attn.k[0],
+                                moe_scratch.attn.v[0]};
+    matvec_multi_prepared(3u, qkv_ts, qkv_outs);
+  } else {
+    moe_prepare_batch_for_type(l->attn_q.type, moe_normed[0], MOE_MAX_HIDDEN,
                                hidden, batch_n);
+    moe_matvec_batch_prepared(l->attn_q, moe_normed[0], MOE_MAX_HIDDEN,
+                              moe_scratch.attn.q[0], MOE_MAX_HIDDEN, batch_n);
+    if (l->attn_k.type != l->attn_q.type) {
+      moe_prepare_batch_for_type(l->attn_k.type, moe_normed[0], MOE_MAX_HIDDEN,
+                                 hidden, batch_n);
+    }
+    moe_matvec_batch_prepared(l->attn_k, moe_normed[0], MOE_MAX_HIDDEN,
+                              moe_scratch.attn.k[0], MOE_MAX_HIDDEN, batch_n);
+    if (l->attn_v.type != l->attn_k.type) {
+      moe_prepare_batch_for_type(l->attn_v.type, moe_normed[0], MOE_MAX_HIDDEN,
+                                 hidden, batch_n);
+    }
+    moe_matvec_batch_prepared(l->attn_v, moe_normed[0], MOE_MAX_HIDDEN,
+                              moe_scratch.attn.v[0], MOE_MAX_HIDDEN, batch_n);
   }
-  moe_matvec_batch_prepared(l->attn_k, moe_normed[0], MOE_MAX_HIDDEN,
-                            moe_scratch.attn.k[0], MOE_MAX_HIDDEN, batch_n);
-  if (l->attn_v.type != l->attn_k.type) {
-    moe_prepare_batch_for_type(l->attn_v.type, moe_normed[0], MOE_MAX_HIDDEN,
-                               hidden, batch_n);
-  }
-  moe_matvec_batch_prepared(l->attn_v, moe_normed[0], MOE_MAX_HIDDEN,
-                            moe_scratch.attn.v[0], MOE_MAX_HIDDEN, batch_n);
 
   // Optional QKV biases (Qwen2-MoE) + optional QK-norm (OLMoE full-width OR
   // Qwen3-MoE per-head depending on tensor ne[0]) + RoPE + FP16 KV store.
@@ -983,18 +1587,12 @@ static void moe_attention_batch(unsigned il, unsigned batch_n,
     float *q_tok = moe_scratch.attn.q[b];
     float *k_tok = moe_scratch.attn.k[b];
     float *v_tok = moe_scratch.attn.v[b];
-    if (qb) {
-      for (unsigned i = 0u; i < q_dim; i++)
-        q_tok[i] += qb[i];
-    }
-    if (kb) {
-      for (unsigned i = 0u; i < kv_dim; i++)
-        k_tok[i] += kb[i];
-    }
-    if (vb) {
-      for (unsigned i = 0u; i < kv_dim; i++)
-        v_tok[i] += vb[i];
-    }
+    if (qb)
+      moe_add_inplace(q_tok, qb, q_dim);
+    if (kb)
+      moe_add_inplace(k_tok, kb, kv_dim);
+    if (vb)
+      moe_add_inplace(v_tok, vb, kv_dim);
     if (qn) {
       if (l->attn_q_norm.width == q_dim) {
         rms_norm(q_tok, q_tok, qn, q_dim, moe_rms_eps);
@@ -1017,20 +1615,20 @@ static void moe_attention_batch(unsigned il, unsigned batch_n,
         fail();
       }
     }
+    const float *cos_t = moe_rope_cos[b];
+    const float *sin_t = moe_rope_sin[b];
     for (unsigned h = 0u; h < n_heads; h++)
-      moe_apply_rope_vec(q_tok + (size_t)h * head_dim, pos);
+      moe_apply_rope_vec(q_tok + (size_t)h * head_dim, cos_t, sin_t);
     for (unsigned kvh = 0u; kvh < n_kv; kvh++) {
       float *kh = k_tok + (size_t)kvh * head_dim;
       const float *vh = v_tok + (size_t)kvh * head_dim;
-      moe_apply_rope_vec(kh, pos);
+      moe_apply_rope_vec(kh, cos_t, sin_t);
       uint16_t *kd = moe_kv_k[il] + (size_t)kvh * kv_head_stride +
                      (size_t)pos * head_dim;
       uint16_t *vd = moe_kv_v[il] + (size_t)kvh * kv_head_stride +
                      (size_t)pos * head_dim;
-      for (unsigned d = 0u; d < head_dim; d++) {
-        kd[d] = float_half(kh[d]);
-        vd[d] = float_half(vh[d]);
-      }
+      moe_f32_to_f16(kd, kh, head_dim);
+      moe_f32_to_f16(vd, vh, head_dim);
     }
   }
 
@@ -1046,12 +1644,134 @@ static void moe_attention_batch(unsigned il, unsigned batch_n,
     moe_attn_heads_worker(0u);
   }
 
-  // Output projection + residual add.
+  // Output projection + vectorized residual add.
   moe_matvec_batch(l->attn_output, moe_scratch.attn.attended[0], MOE_MAX_HIDDEN,
                    moe_tmp[0], MOE_MAX_HIDDEN, batch_n);
-  for (unsigned b = 0u; b < batch_n; b++) {
-    for (unsigned i = 0u; i < hidden; i++)
-      moe_x[b][i] += moe_tmp[b][i];
+  for (unsigned b = 0u; b < batch_n; b++)
+    moe_add_inplace(moe_x[b], moe_tmp[b], hidden);
+}
+
+// ---------------------------------------------------------------------------
+// Parallel Expert-Level FFN Worker (1 SMP barrier per layer for m == 1 experts)
+// ---------------------------------------------------------------------------
+static inline int moe_type_supports_local_q8_0(uint32_t type) {
+  return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0;
+}
+
+static void moe_matvec_local_q8_0(Tensor t, const int8_t *x_arr,
+                                  const float *s_arr, const int32_t *xs_arr,
+                                  float *out) {
+  unsigned rows = t.rows;
+  unsigned width = t.width;
+  size_t row_bytes = tensor_row_bytes(width, t.type);
+  const uint8_t *base = weights_base + t.offset;
+  unsigned r = 0u;
+  if (t.type == GGML_TYPE_Q4_0) {
+    for (; r + 3u < rows; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      dot_q4_0_4rows_at(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                        p0 + row_bytes * 3u, x_arr, s_arr, xs_arr, width,
+                        &out[r], &out[r + 1u], &out[r + 2u], &out[r + 3u]);
+    }
+    for (; r < rows; r++)
+      out[r] = dot_q4_0_at(base + (size_t)r * row_bytes, x_arr, s_arr, xs_arr,
+                           width);
+    return;
+  }
+  if (t.type == GGML_TYPE_Q8_0) {
+    for (; r + 3u < rows; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      dot_q8_0_4rows_at(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                        p0 + row_bytes * 3u, x_arr, s_arr, xs_arr, width,
+                        &out[r], &out[r + 1u], &out[r + 2u], &out[r + 3u]);
+    }
+    for (; r < rows; r++)
+      out[r] =
+          dot_q8_0_vec_at(base + (size_t)r * row_bytes, x_arr, s_arr, width);
+    return;
+  }
+  fail();
+}
+
+static unsigned moe_exp_cur_layer;
+static uint32_t moe_exp_m1_start;
+static uint32_t moe_exp_m1_end;
+
+// Runs ALL m == 1 active experts in parallel across vCPUs (0 large stack arrays:
+// per-vCPU L1d-private scratch lives in static .bss indexed by tid).
+static void moe_experts_m1_worker(unsigned tid) {
+  const MoeLayer *l = &moe_layers[moe_exp_cur_layer];
+  unsigned hidden = moe_hidden;
+  unsigned top_k = moe_top_k;
+  unsigned ffn_dim = l->ffn_gate_exps.rows;
+  size_t rank_stride = (size_t)hidden + 16u;
+  uint32_t start = moe_exp_m1_start;
+  uint32_t end = moe_exp_m1_end;
+  uint32_t nw = ap_workers + 1u;
+
+  float *g_loc = moe_exp_g_tid[tid];
+  float *u_loc = moe_exp_u_tid[tid];
+  int8_t *q8_loc = moe_exp_q8_tid[tid];
+  float *sc_loc = moe_exp_q8_scale_tid[tid];
+  int32_t *xs_loc = moe_exp_q8_xsum_tid[tid];
+
+  for (;;) {
+    uint32_t rel = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+    uint32_t ai = start + rel;
+    if (ai >= end)
+      break;
+    uint32_t e = moe_expert_grp.active_experts[ai];
+    uint16_t off = moe_expert_grp.group_offset[e];
+    uint32_t b = moe_expert_grp.tok_idx[off];
+    uint32_t r = moe_expert_grp.tok_rank[off];
+
+    Tensor t_gate = tensor3d_slice(&l->ffn_gate_exps, e);
+    Tensor t_up = tensor3d_slice(&l->ffn_up_exps, e);
+    Tensor t_down = tensor3d_slice(&l->ffn_down_exps, e);
+
+    // Prefetch up weights into L2 before gate projection.
+    const uint8_t *pu = weights_base + t_up.offset;
+    for (size_t cl = 0u; cl < 256u; cl += 64u) {
+      if (cl < (size_t)l->ffn_up_exps.expert_stride)
+        __builtin_prefetch(pu + cl, 0, 2);
+    }
+
+    const int8_t *x_in = act_q8_0_batch[b];
+    const float *s_in = act_q8_0_scale_batch[b];
+    const int32_t *xs_in = act_q8_0_xsum_batch[b];
+
+    moe_matvec_local_q8_0(t_gate, x_in, s_in, xs_in, g_loc);
+
+    // Prefetch down weights into L2 before up projection.
+    const uint8_t *pd = weights_base + t_down.offset;
+    for (size_t cl = 0u; cl < 256u; cl += 64u) {
+      if (cl < (size_t)l->ffn_down_exps.expert_stride)
+        __builtin_prefetch(pd + cl, 0, 2);
+    }
+
+    moe_matvec_local_q8_0(t_up, x_in, s_in, xs_in, u_loc);
+
+    // L1d-local vectorized SwiGLU + thread-local Q8_0 activation quantization.
+    moe_silu_mul(g_loc, g_loc, u_loc, ffn_dim);
+    prepare_q8_0_into(g_loc, q8_loc, sc_loc, xs_loc, ffn_dim);
+
+    // Prefetch next expert likely claimed by this vCPU before down projection.
+    if (ai + nw < end) {
+      uint32_t next_e = moe_expert_grp.active_experts[ai + nw];
+      Tensor ng = tensor3d_slice(&l->ffn_gate_exps, next_e);
+      Tensor nu = tensor3d_slice(&l->ffn_up_exps, next_e);
+      const uint8_t *png = weights_base + ng.offset;
+      const uint8_t *pnu = weights_base + nu.offset;
+      for (size_t cl = 0u; cl < 256u; cl += 64u) {
+        if (cl < (size_t)l->ffn_gate_exps.expert_stride)
+          __builtin_prefetch(png + cl, 0, 2);
+        if (cl < (size_t)l->ffn_up_exps.expert_stride)
+          __builtin_prefetch(pnu + cl, 0, 2);
+      }
+    }
+
+    float *dst = moe_rank_out + ((size_t)b * top_k + r) * rank_stride;
+    moe_matvec_local_q8_0(t_down, q8_loc, sc_loc, xs_loc, dst);
   }
 }
 
@@ -1088,10 +1808,29 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
   moe_total_expert_loads += (uint64_t)moe_expert_grp.n_active;
   moe_total_routed_evals += (uint64_t)batch_n * (uint64_t)top_k;
 
-  // 3. Stream each active expert ONCE from DRAM across all m tokens routed to
-  //    it, in hot-expert (group_count descending) order with L2 prefetching of
-  //    the next active expert's gate/up slices.
-  for (uint32_t ai = 0u; ai < moe_expert_grp.n_active; ai++) {
+  // 3. Partition active experts (already sorted by group_count descending):
+  //    - [0 .. m1_start): coalesced batched experts (m >= 2), or all experts
+  //      when weight types are Q6_K/Q4_K or tail count < nw.
+  //    - [m1_start .. n_active): all m == 1 experts executed in ONE parallel
+  //      SMP pass (eliminates 368/384 SMP barriers/token on OLMoE 1-tok!).
+  uint32_t n_active = moe_expert_grp.n_active;
+  uint32_t m1_start = n_active;
+  int can_local_m1 = moe_type_supports_local_q8_0(l->ffn_gate_exps.type) &&
+                     moe_type_supports_local_q8_0(l->ffn_up_exps.type) &&
+                     moe_type_supports_local_q8_0(l->ffn_down_exps.type);
+  if (can_local_m1) {
+    uint32_t first_m1 = 0u;
+    while (first_m1 < n_active &&
+           moe_expert_grp.group_count[moe_expert_grp.active_experts[first_m1]] >
+               1u) {
+      first_m1++;
+    }
+    uint32_t n_m1 = n_active - first_m1;
+    if (n_m1 > 0u && (n_m1 >= ap_workers + 1u || !ap_workers))
+      m1_start = first_m1;
+  }
+
+  for (uint32_t ai = 0u; ai < m1_start; ai++) {
     uint32_t e = moe_expert_grp.active_experts[ai];
     uint16_t off = moe_expert_grp.group_offset[e];
     uint16_t m = moe_expert_grp.group_count[e];
@@ -1102,7 +1841,7 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
 
     // Software L2 prefetch on the first 4 cache lines (256 B) of expert[ai + 1]
     // gate_exps and up_exps slices before computing expert[ai]'s projections.
-    if (ai + 1u < moe_expert_grp.n_active) {
+    if (ai + 1u < m1_start) {
       uint32_t next_e = moe_expert_grp.active_experts[ai + 1u];
       Tensor next_gate = tensor3d_slice(&l->ffn_gate_exps, next_e);
       Tensor next_up = tensor3d_slice(&l->ffn_up_exps, next_e);
@@ -1140,12 +1879,10 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
                               MOE_MAX_HIDDEN, moe_scratch.ffn.exp_up[0],
                               MOE_MAX_FFN, m);
 
-    // SwiGLU activation: silu(gate) * up (strictly 0-ULP scalar match).
+    // Vectorized SwiGLU activation: silu(gate) * up (0-ULP with m == 1 worker).
     for (uint32_t j = 0u; j < m; j++) {
-      float *g = moe_scratch.ffn.exp_gate[j];
-      const float *u = moe_scratch.ffn.exp_up[j];
-      for (unsigned k = 0u; k < ffn_dim; k++)
-        g[k] = silu_f(g[k]) * u[k];
+      moe_silu_mul(moe_scratch.ffn.exp_gate[j], moe_scratch.ffn.exp_gate[j],
+                   moe_scratch.ffn.exp_up[j], ffn_dim);
     }
 
     // Batched down projection + scatter into strided rank_out slots.
@@ -1159,26 +1896,66 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
     }
   }
 
+  // Parallel per-vCPU dispatch for all m == 1 experts (1 SMP barrier total!).
+  if (m1_start < n_active) {
+    if (batch_n == 1u) {
+      prepare_q8_0_into(moe_normed[0], act_q8_0_batch[0],
+                        act_q8_0_scale_batch[0], act_q8_0_xsum_batch[0],
+                        hidden);
+    } else {
+      uint64_t tok_mask = 0ull;
+      for (uint32_t ai = m1_start; ai < n_active; ai++) {
+        uint32_t e = moe_expert_grp.active_experts[ai];
+        uint16_t off = moe_expert_grp.group_offset[e];
+        tok_mask |= 1ull << moe_expert_grp.tok_idx[off];
+      }
+      if (__builtin_popcountll(tok_mask) >= 4 && ap_workers) {
+        prepare_q4_0_batch(moe_normed[0], MOE_MAX_HIDDEN, batch_n, hidden);
+      } else {
+        while (tok_mask) {
+          unsigned b = (unsigned)__builtin_ctzll(tok_mask);
+          tok_mask &= tok_mask - 1ull;
+          prepare_q8_0_into(moe_normed[b], act_q8_0_batch[b],
+                            act_q8_0_scale_batch[b], act_q8_0_xsum_batch[b],
+                            hidden);
+        }
+      }
+    }
+    moe_exp_cur_layer = il;
+    moe_exp_m1_start = m1_start;
+    moe_exp_m1_end = n_active;
+    run_parallel_tid(moe_experts_m1_worker);
+  }
+
   // 4. Optional shared expert (with optional sigmoid gate).
   const float *shared_ptr = (const float *)0;
   if (l->ffn_gate_shexp.width != 0u) {
     unsigned sh_dim = l->ffn_gate_shexp.rows;
-    moe_prepare_batch_for_type(l->ffn_gate_shexp.type, moe_normed[0],
-                               MOE_MAX_HIDDEN, hidden, batch_n);
-    moe_matvec_batch_prepared(l->ffn_gate_shexp, moe_normed[0], MOE_MAX_HIDDEN,
-                              moe_scratch.ffn.exp_gate[0], MOE_MAX_FFN,
-                              batch_n);
-    if (l->ffn_up_shexp.type != l->ffn_gate_shexp.type) {
-      moe_prepare_batch_for_type(l->ffn_up_shexp.type, moe_normed[0],
+    if (batch_n == 1u && l->ffn_gate_shexp.type == l->ffn_up_shexp.type &&
+        l->ffn_gate_shexp.type != GGML_TYPE_F32 &&
+        l->ffn_gate_shexp.type != GGML_TYPE_F16) {
+      prepare_input_for_type(l->ffn_gate_shexp.type, moe_normed[0], hidden);
+      const Tensor sh_ts[2] = {l->ffn_gate_shexp, l->ffn_up_shexp};
+      float *const sh_outs[2] = {moe_scratch.ffn.exp_gate[0],
+                                 moe_scratch.ffn.exp_up[0]};
+      matvec_multi_prepared(2u, sh_ts, sh_outs);
+    } else {
+      moe_prepare_batch_for_type(l->ffn_gate_shexp.type, moe_normed[0],
                                  MOE_MAX_HIDDEN, hidden, batch_n);
+      moe_matvec_batch_prepared(l->ffn_gate_shexp, moe_normed[0],
+                                MOE_MAX_HIDDEN, moe_scratch.ffn.exp_gate[0],
+                                MOE_MAX_FFN, batch_n);
+      if (l->ffn_up_shexp.type != l->ffn_gate_shexp.type) {
+        moe_prepare_batch_for_type(l->ffn_up_shexp.type, moe_normed[0],
+                                   MOE_MAX_HIDDEN, hidden, batch_n);
+      }
+      moe_matvec_batch_prepared(l->ffn_up_shexp, moe_normed[0], MOE_MAX_HIDDEN,
+                                moe_scratch.ffn.exp_up[0], MOE_MAX_FFN,
+                                batch_n);
     }
-    moe_matvec_batch_prepared(l->ffn_up_shexp, moe_normed[0], MOE_MAX_HIDDEN,
-                              moe_scratch.ffn.exp_up[0], MOE_MAX_FFN, batch_n);
     for (unsigned b = 0u; b < batch_n; b++) {
-      float *g = moe_scratch.ffn.exp_gate[b];
-      const float *u = moe_scratch.ffn.exp_up[b];
-      for (unsigned k = 0u; k < sh_dim; k++)
-        g[k] = silu_f(g[k]) * u[k];
+      moe_silu_mul(moe_scratch.ffn.exp_gate[b], moe_scratch.ffn.exp_gate[b],
+                   moe_scratch.ffn.exp_up[b], sh_dim);
     }
     moe_matvec_batch(l->ffn_down_shexp, moe_scratch.ffn.exp_gate[0],
                      MOE_MAX_FFN, moe_scratch.ffn.shared_out[0], MOE_MAX_HIDDEN,
@@ -1201,10 +1978,8 @@ static void moe_ffn_batch(unsigned il, unsigned batch_n) {
   moe_weighted_reduce_add_shared_strided(
       moe_rank_out, rank_stride, &moe_route_res, shared_ptr, MOE_MAX_HIDDEN,
       batch_n, top_k, hidden, moe_tmp[0], MOE_MAX_HIDDEN);
-  for (unsigned b = 0u; b < batch_n; b++) {
-    for (unsigned i = 0u; i < hidden; i++)
-      moe_x[b][i] += moe_tmp[b][i];
-  }
+  for (unsigned b = 0u; b < batch_n; b++)
+    moe_add_inplace(moe_x[b], moe_tmp[b], hidden);
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,10 +1993,16 @@ static void moe_run_layers(const unsigned *tokens, unsigned batch_n,
   moe_last_batch_max_unique = 0u;
   moe_last_batch_sum_unique = 0u;
 
+  unsigned half = moe_rope_dim / 2u;
   for (unsigned b = 0u; b < batch_n; b++) {
     if (tokens[b] >= moe_n_vocab)
       fail();
     moe_dequant_row(moe_embeddings, tokens[b], moe_x[b]);
+    unsigned pos = start_pos + b;
+    for (unsigned d = 0u; d < half; d++) {
+      sincos_f((double)pos * (double)moe_rope_inv_freq[d], &moe_rope_sin[b][d],
+               &moe_rope_cos[b][d]);
+    }
   }
   for (unsigned il = 0u; il < moe_n_layers; il++) {
     moe_attention_batch(il, batch_n, start_pos);
@@ -1233,14 +2014,31 @@ static inline Tensor moe_lm_head_tensor(void) {
   return moe_output.width ? moe_output : moe_embeddings;
 }
 
+static void moe_run_lm_head_1tok(const float *x_in) {
+  rms_norm(moe_normed[0], x_in, tensor_f32(moe_output_norm), moe_hidden,
+           moe_rms_eps);
+  Tensor lm = moe_lm_head_tensor();
+#ifndef AIAH_HOST_TEST
+  if (lm.type != GGML_TYPE_F32 && lm.type != GGML_TYPE_F16 &&
+      (!model_argmax_ignore_eos ||
+       ((!moe_has_gguf_eos || aiah_is_eos_id(moe_gguf_eos_id)) &&
+        (!moe_has_gguf_eot || aiah_is_eos_id(moe_gguf_eot_id))))) {
+    float *lm_out = model_logits_dst
+                        ? model_logits_dst
+                        : (lm.type == GGML_TYPE_Q8_0 ? vocab_logits
+                                                     : (float *)0);
+    matvec_lm_head(lm, moe_normed[0], lm_out);
+    return;
+  }
+#endif
+  moe_matvec(lm, moe_normed[0], vocab_logits);
+}
+
 static void model_forward(unsigned token, unsigned pos, int compute_logits) {
   moe_run_layers(&token, 1u, pos);
   model_argmax_valid = 0;
-  if (compute_logits) {
-    rms_norm(moe_normed[0], moe_x[0], tensor_f32(moe_output_norm), moe_hidden,
-             moe_rms_eps);
-    moe_matvec(moe_lm_head_tensor(), moe_normed[0], vocab_logits);
-  }
+  if (compute_logits)
+    moe_run_lm_head_1tok(moe_x[0]);
 }
 
 static void model_forward_batch_ex(const unsigned *tokens, unsigned batch_n,
@@ -1248,12 +2046,8 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned batch_n,
                                    int compute_last_logits) {
   moe_run_layers(tokens, batch_n, start_pos);
   model_argmax_valid = 0;
-  if (compute_last_logits) {
-    unsigned last = batch_n - 1u;
-    rms_norm(moe_normed[0], moe_x[last], tensor_f32(moe_output_norm),
-             moe_hidden, moe_rms_eps);
-    moe_matvec(moe_lm_head_tensor(), moe_normed[0], vocab_logits);
-  }
+  if (compute_last_logits)
+    moe_run_lm_head_1tok(moe_x[batch_n - 1u]);
 }
 
 static void model_forward_batch(const unsigned *tokens, unsigned batch_n,
@@ -1265,6 +2059,138 @@ static __attribute__((unused)) void
 model_forward_batch_last_logits(const unsigned *tokens, unsigned batch_n,
                                 unsigned start_pos) {
   model_forward_batch_ex(tokens, batch_n, start_pos, 1);
+}
+
+// 1-barrier parallel Q4_0 speculative LM-head worker (replaces 197 tiled SMP
+// barriers with 1 barrier and parallelizes argmax across all vCPUs).
+static Tensor moe_spec_lm_t;
+static unsigned moe_spec_lm_batch_n;
+static float *moe_spec_lm_slot0;
+static int moe_spec_lm_ignore_eos;
+static unsigned moe_spec_best_id[MOE_MAX_BATCH_MODEL];
+static float moe_spec_best_v[MOE_MAX_BATCH_MODEL];
+static int moe_spec_found[MOE_MAX_BATCH_MODEL];
+static int moe_spec_has_nan[MOE_MAX_BATCH_MODEL];
+
+static void moe_lm_spec_q4_0_worker(unsigned tid) {
+  Tensor lm = moe_spec_lm_t;
+  unsigned n_vocab = lm.rows;
+  unsigned width = lm.width;
+  unsigned batch_n = moe_spec_lm_batch_n;
+  float *slot0 = moe_spec_lm_slot0;
+  int ignore_eos = moe_spec_lm_ignore_eos;
+  size_t row_bytes = tensor_row_bytes(width, lm.type);
+  const uint8_t *base = weights_base + lm.offset;
+
+  unsigned local_best_id[MOE_MAX_BATCH_MODEL];
+  float local_best_v[MOE_MAX_BATCH_MODEL];
+  int local_found[MOE_MAX_BATCH_MODEL];
+  int local_nan[MOE_MAX_BATCH_MODEL];
+  for (unsigned b = 0u; b < batch_n; b++) {
+    local_best_id[b] = 0u;
+    local_best_v[b] = -1e30f;
+    local_found[b] = 0;
+    local_nan[b] = 0;
+  }
+
+  float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
+  float tmp1[MOE_MAX_BATCH_MODEL] __attribute__((aligned(16)));
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, n_vocab, 4u, 512u, &did_static, &start, &end)) {
+    unsigned r = start;
+    for (; r + 3u < end; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+#ifndef AIAH_HOST_TEST
+      if (use_avx512_vnni) {
+        dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, width, batch_n,
+                                         &tmp4[0][0], 4u);
+      } else if (use_avx2 && use_fma && use_f16c) {
+        dot_q4_0_4rows_batch_avx2(p0, row_bytes, width, batch_n, &tmp4[0][0],
+                                  4u);
+      } else
+#endif
+      {
+        for (unsigned k = 0u; k < 4u; k++) {
+          dot_q4_0_batch_scalar(p0 + (size_t)k * row_bytes, width, batch_n,
+                                tmp1);
+          for (unsigned b = 0u; b < batch_n; b++)
+            tmp4[b][k] = tmp1[b];
+        }
+      }
+      if (slot0) {
+        slot0[r + 0u] = tmp4[0][0];
+        slot0[r + 1u] = tmp4[0][1];
+        slot0[r + 2u] = tmp4[0][2];
+        slot0[r + 3u] = tmp4[0][3];
+      }
+      for (unsigned b = 0u; b < batch_n; b++) {
+        for (unsigned k = 0u; k < 4u; k++) {
+          unsigned v = r + k;
+          float val = tmp4[b][k];
+          if (val != val) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && model_end_of_generation(v))
+            continue;
+          if (!local_found[b] || val > local_best_v[b] ||
+              (val == local_best_v[b] && v < local_best_id[b])) {
+            local_best_v[b] = val;
+            local_best_id[b] = v;
+            local_found[b] = 1;
+          }
+        }
+      }
+    }
+    for (; r < end; r++) {
+      const uint8_t *p = base + (size_t)r * row_bytes;
+#ifndef AIAH_HOST_TEST
+      if (use_avx512_vnni)
+        dot_q4_0_batch_avx512_vnni(p, width, batch_n, tmp1);
+      else if (use_avx2 && use_fma && use_f16c)
+        dot_q4_0_batch_avx2(p, width, batch_n, tmp1);
+      else
+#endif
+        dot_q4_0_batch_scalar(p, width, batch_n, tmp1);
+      if (slot0)
+        slot0[r] = tmp1[0];
+      for (unsigned b = 0u; b < batch_n; b++) {
+        float val = tmp1[b];
+        if (val != val) {
+          local_nan[b] = 1;
+          continue;
+        }
+        if (ignore_eos && model_end_of_generation(r))
+          continue;
+        if (!local_found[b] || val > local_best_v[b] ||
+            (val == local_best_v[b] && r < local_best_id[b])) {
+          local_best_v[b] = val;
+          local_best_id[b] = r;
+          local_found[b] = 1;
+        }
+      }
+    }
+  }
+
+  while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
+#ifndef AIAH_HOST_TEST
+    __asm__ volatile("pause");
+#endif
+  }
+  for (unsigned b = 0u; b < batch_n; b++) {
+    if (local_nan[b])
+      moe_spec_has_nan[b] = 1;
+    if (local_found[b] &&
+        (!moe_spec_found[b] || local_best_v[b] > moe_spec_best_v[b] ||
+         (local_best_v[b] == moe_spec_best_v[b] &&
+          local_best_id[b] < moe_spec_best_id[b]))) {
+      moe_spec_best_v[b] = local_best_v[b];
+      moe_spec_best_id[b] = local_best_id[b];
+      moe_spec_found[b] = 1;
+    }
+  }
+  __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
 }
 
 static __attribute__((unused)) void
@@ -1284,6 +2210,32 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
 
   Tensor lm = moe_lm_head_tensor();
   unsigned n_vocab = moe_n_vocab;
+
+  if (lm.type == GGML_TYPE_Q4_0) {
+    prepare_q4_0_batch(moe_normed[0], MOE_MAX_HIDDEN, batch_n, moe_hidden);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      moe_spec_best_id[b] = 0u;
+      moe_spec_best_v[b] = -1e30f;
+      moe_spec_found[b] = 0;
+      moe_spec_has_nan[b] = 0;
+    }
+    moe_spec_lm_t = lm;
+    moe_spec_lm_batch_n = batch_n;
+    moe_spec_lm_slot0 = slot0_logits;
+    moe_spec_lm_ignore_eos = ignore_eos;
+    mv_argmax_lock = 0u;
+    run_parallel_tid(moe_lm_spec_q4_0_worker);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (argmax_out)
+        argmax_out[b] = moe_spec_best_id[b];
+      if (nan_out)
+        nan_out[b] = moe_spec_has_nan[b];
+    }
+    if (slot0_best_val_out)
+      *slot0_best_val_out = moe_spec_found[0] ? moe_spec_best_v[0] : 0.0f;
+    return;
+  }
+
   unsigned best_id[MOE_MAX_BATCH_MODEL];
   float best_v[MOE_MAX_BATCH_MODEL];
   int found[MOE_MAX_BATCH_MODEL];
