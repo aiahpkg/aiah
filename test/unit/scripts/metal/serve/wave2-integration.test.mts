@@ -19,6 +19,7 @@ import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
   MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_DRAFT_MTP_BATCH,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
   MULTIREQ_OP_RUN_LOCKSTEP,
@@ -1133,10 +1134,8 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
             // - Slot 3 (3): 1st draft rejected + correction (acceptCount = 1) -> [7001]
             // - Slot 4 (5): 1 draft accepted, EOS hit at k=1 (acceptCount = 2) -> [1003, 248_044]
             argmaxOut = [
-              1003, 1004, 1005, 1006, 1007,
-              1003, 9000, 8888, 7777,
-              7001, 7002, 7003,
-              1003, 248_044, 1005, 1006, 1007,
+              1003, 1004, 1005, 1006, 1007, 1003, 9000, 8888, 7777, 7001, 7002,
+              7003, 1003, 248_044, 1005, 1006, 1007,
             ]
           } else {
             // Subsequent decode waves for remaining Slots 2 & 3 (no n-gram match, 1 token each).
@@ -1303,5 +1302,346 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
       slotIds: [2, 3],
       tokenCounts: [1, 1],
     })
+  })
+
+  it('dispatches batched 4-slot MULTIREQ_OP_DRAFT_MTP_BATCH before lockstep target verification on novel tokens and preserves deterministic proofs', async () => {
+    expect(MULTIREQ_OP_DRAFT_MTP_BATCH).toBe(7)
+    const encoded = encodeMultiReqPacket({
+      op: MULTIREQ_OP_DRAFT_MTP_BATCH,
+      nReqs: 4,
+      sharedPrefixLen: 16,
+      totalTokens: 4,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [20, 20, 20, 20],
+      tokenCounts: [4, 4, 4, 4],
+      tokens: [100, 200, 300, 400],
+    })
+    const decoded = decodeMultiReqPacket(encoded)
+    expect(decoded.op).toBe(MULTIREQ_OP_DRAFT_MTP_BATCH)
+    expect(decoded.slotIds).toEqual([1, 2, 3, 4])
+    expect(decoded.tokenCounts).toEqual([4, 4, 4, 4])
+    expect(decoded.tokens).toEqual([100, 200, 300, 400])
+
+    const sharedPrefix = Array.from({ length: 16 }, (_, idx) => 100 + idx)
+    const promptByKey: Record<string, readonly number[]> = {
+      T1: [...sharedPrefix, 1001, 1002],
+      T2: [...sharedPrefix, 2001, 2002],
+      T3: [...sharedPrefix, 3001, 3002],
+      T4: [...sharedPrefix, 4001, 4002],
+    }
+
+    const calls: MultiReqWaveInput[] = []
+    const simulateMtpDraft = (
+      packet: MultiReqWaveInput,
+      nReqs: number,
+    ): { readonly counts: number[]; readonly drafts: number[] } => {
+      const counts: number[] = []
+      const drafts: number[] = []
+      for (let r = 0; r < nReqs; r++) {
+        const root = packet.tokens?.[r] ?? 0
+        const cap = Math.min(3, packet.tokenCounts?.[r] ?? 0)
+        counts.push(cap)
+        for (let d = 1; d <= cap; d++) {
+          drafts.push(root + d)
+        }
+      }
+      return { counts, drafts }
+    }
+
+    class MockMtpMultiReqAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      protected override canUseWarmMultiReqMtp(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        let totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+        let tokenCounts = [...(packet.tokenCounts ?? [])]
+        let argmaxOut: number[] = []
+        if (packet.op === MULTIREQ_OP_DRAFT_MTP_BATCH) {
+          const { counts, drafts } = simulateMtpDraft(packet, nReqs)
+          tokenCounts = counts
+          totalTokens = drafts.length
+          argmaxOut = drafts
+        } else if (packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC) {
+          // Exact target verification: every token predicts tok + 1, EXCEPT slot 3's
+          // 2nd draft token (3005) diverges to 3999 to exercise mid-batch rollback!
+          argmaxOut = (packet.tokens ?? []).map(tok =>
+            tok === 3004 ? 3999 : tok + 1,
+          )
+        }
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts,
+          tokens: [...(packet.tokens ?? [])],
+          argmaxOut,
+          waveCycles: 9000,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new MockMtpMultiReqAdapter({
+        guestDir: 'unused',
+        elfSha256: SAMPLE_ELF_SHA,
+        modelSha256: SAMPLE_MODEL_SHA,
+        mtpSha256: SAMPLE_MTP_SHA,
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'T1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    const [r1, r2, r3, r4] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'T1' }],
+        max_tokens: 5,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'T2' }],
+        max_tokens: 5,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'T3' }],
+        max_tokens: 5,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'T4' }],
+        max_tokens: 5,
+      }),
+    ])
+
+    // All 4 slots receive exact target outputs:
+    // Slots 1, 2, 4 accept all 3 MTP drafts + bonus token in 1 wave!
+    expect(r1.text).toBe('1003,1004,1005,1006,1007')
+    expect(r2.text).toBe('2003,2004,2005,2006,2007')
+    // Slot 3 rejects 2nd draft (3005 -> 3999), rolls back cleanly, then finishes [4000, 4001]!
+    expect(r3.text).toBe('3003,3004,3999,4000,4001')
+    expect(r4.text).toBe('4003,4004,4005,4006,4007')
+
+    // Batched MTP draft wave was issued across all 4 slots in ONE shared packet!
+    const mtpCalls = calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH)
+    expect(mtpCalls.length).toBeGreaterThanOrEqual(1)
+    expect(mtpCalls[0]).toMatchObject({
+      op: MULTIREQ_OP_DRAFT_MTP_BATCH,
+      nReqs: 4,
+      sharedPrefixLen: 16,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [18, 18, 18, 18],
+      tokens: [1003, 2003, 3003, 4003],
+    })
+
+    // Deterministic X-Aiah-Proof receipts are attached and verify cleanly against exact inputs!
+    expect(r1.proof).toBeDefined()
+    expect(
+      verifyInferenceReceipt(r1.proof!, {
+        elfSha256: SAMPLE_ELF_SHA,
+        modelSha256: SAMPLE_MODEL_SHA,
+        mtpSha256: SAMPLE_MTP_SHA,
+        isa: r1.proof!.isa,
+        prompt: 'T1',
+        output: r1.text,
+        outputTokens: [1003, 1004, 1005, 1006, 1007],
+        zeroUlp: true,
+      }),
+    ).toBe(true)
+    expect(r3.proof).toBeDefined()
+    expect(
+      verifyInferenceReceipt(r3.proof!, {
+        elfSha256: SAMPLE_ELF_SHA,
+        modelSha256: SAMPLE_MODEL_SHA,
+        mtpSha256: SAMPLE_MTP_SHA,
+        isa: r3.proof!.isa,
+        prompt: 'T3',
+        output: r3.text,
+        outputTokens: [3003, 3004, 3999, 4000, 4001],
+        zeroUlp: true,
+      }),
+    ).toBe(true)
+  })
+
+  it('enriches warm SHM diff_trie from response_format.json_schema while skipping non-diff non-schema prompts', async () => {
+    const adapter = registerAdapter(
+      new DeterministicTestAdapter({
+        env: {},
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+      }),
+    )
+
+    // Plain prose prompt with no response_format must return null (0 regressions on non-diff prompts).
+    const plain = await adapter.prepareDiffTrieForPrompt(
+      'Explain why the sky appears blue during the afternoon.',
+    )
+    expect(plain).toBeNull()
+
+    // Structured Call 1 / Call 3 Pullfrog json_schema review builds a non-empty valid TRIE buffer.
+    const schemaFormat = {
+      type: 'json_schema' as const,
+      json_schema: {
+        name: 'review',
+        strict: true,
+        schema: {
+          type: 'object',
+          required: ['file', 'line', 'severity', 'message'],
+          properties: {
+            file: { type: 'string' },
+            line: { type: 'integer' },
+            severity: { type: 'string', enum: ['high', 'medium', 'low'] },
+            message: { type: 'string' },
+          },
+        },
+      },
+    }
+    const packed = await adapter.prepareDiffTrieForPrompt(
+      'Review this PR change and output structured JSON findings.',
+      schemaFormat,
+    )
+    expect(packed).not.toBeNull()
+    expect(packed!.byteLength).toBeGreaterThan(16)
+    const view = new DataView(
+      packed!.buffer,
+      packed!.byteOffset,
+      packed!.byteLength,
+    )
+    expect(view.getUint32(0, true)).toBe(DIFF_TRIE_MAGIC)
+    expect(view.getUint32(8, true)).toBeGreaterThan(0)
+  })
+
+  it('gracefully falls back to n-gram + target verification when OP_DRAFT_MTP_BATCH returns STATUS_ERROR', async () => {
+    const calls: MultiReqWaveInput[] = []
+    const sharedPrefix = Array.from({ length: 16 }, (_v, idx) => 100 + idx)
+    const promptByKey: Record<string, number[]> = {
+      F1: [...sharedPrefix, 501, 502],
+      F2: [...sharedPrefix, 601, 602],
+    }
+
+    class FallbackMtpMultiReqAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      enableWarmMtpForTest(): void {
+        ;(this as unknown as { _warmMtpReady: boolean })._warmMtpReady = true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        if (packet.op === MULTIREQ_OP_DRAFT_MTP_BATCH) {
+          return {
+            magic: MULTIREQ_PERSISTENT_SENTINEL,
+            version: 1,
+            op: packet.op,
+            status: MULTIREQ_STATUS_ERROR,
+            nReqs,
+            sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+            totalTokens: 0,
+            nanMask: 0,
+            slotIds: [...packet.slotIds],
+            basePositions: [...(packet.basePositions ?? [])],
+            tokenCounts: [],
+            tokens: [],
+            argmaxOut: [],
+            waveCycles: 0,
+          }
+        }
+        const argmaxOut =
+          packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+            ? (packet.tokens ?? []).map(tok => tok + 1)
+            : []
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens: packet.totalTokens ?? packet.tokens?.length ?? 0,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...(packet.tokens ?? [])],
+          argmaxOut,
+          waveCycles: 4000,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new FallbackMtpMultiReqAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'F1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+    adapter.enableWarmMtpForTest()
+
+    const [r1, r2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'F1' }],
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'F2' }],
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(r1.text).toBe('503,504,505,506')
+    expect(r2.text).toBe('603,604,605,606')
+    // OP_DRAFT_MTP_BATCH was attempted once, failed gracefully, and disabled itself for subsequent waves.
+    const mtpCalls = calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH)
+    expect(mtpCalls.length).toBe(1)
   })
 })

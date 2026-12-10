@@ -216,6 +216,7 @@ static unsigned qwen_active_context;
 // NULL when MTP is disabled -> single untaken branch, zero overhead.
 AIAH_API uint16_t *qwen_capture_h_f16;
 AIAH_API unsigned qwen_capture_h_max;
+AIAH_API uint16_t *qwen_multireq_capture_h_f16[AIAH_MAX_CONCURRENT_REQS];
 #if AIAH_ENABLE_BATCH_PREFILL && !defined(AIAH_HOST_TEST)
 // +64 B (+16 floats) stagger per head eliminates 16-way L1d set conflicts
 // across the 16 score streams (4112 * 4 = 16,448 B vs exact 16 KiB alias).
@@ -226,6 +227,7 @@ static float fa4_scores[MAX_WORKERS][4][4][QWEN_FA4_STRIDE]
 #else
 extern uint16_t *qwen_capture_h_f16;
 extern unsigned qwen_capture_h_max;
+extern uint16_t *qwen_multireq_capture_h_f16[AIAH_MAX_CONCURRENT_REQS];
 #endif
 
 #define QWEN_DN_STATE_ELEMS                                                    \
@@ -6929,7 +6931,7 @@ AIAH_API void model_multireq_snapshot_dn_slot(unsigned slot_id) {
 // t in [0..prefix_len-1] from v_shared_head and t in [prefix_len..len-1] from
 // v_priv_head + (t - prefix_len) * QWEN_HEAD_DIM in identical sequential FMA
 // order to accum4_v_gated_f16_avx512.
-__attribute__((noinline, target("avx512f,fma,f16c"))) static void
+__attribute__((noinline, target("avx512f,fma,f16c"))) AIAH_API void
 accum4_v_gated_split_f16_avx512(
     float *o0, float *o1, float *o2, float *o3, const uint16_t *v_shared_head,
     const uint16_t *v_priv_head, unsigned prefix_len, const float *sc0,
@@ -7042,7 +7044,7 @@ accum4_v_gated_split_f16_avx512(
   }
 }
 
-__attribute__((noinline, target("avx2,fma,f16c"))) static void
+__attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 accum4_v_gated_split_f16_avx2(
     float *o0, float *o1, float *o2, float *o3, const uint16_t *v_shared_head,
     const uint16_t *v_priv_head, unsigned prefix_len, const float *sc0,
@@ -7641,6 +7643,17 @@ static void model_forward_multi_req_worker(unsigned tid) {
   for (unsigned b = tid; b < n; b += nw) {
     add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], on, QWEN_HIDDEN,
                  QWEN_RMS_EPS);
+    unsigned slot_id = plan->slot_ids[b];
+    unsigned pos_b = plan->positions[b];
+    if (slot_id >= 1u && slot_id <= AIAH_MAX_CONCURRENT_REQS &&
+        pos_b >= plan->shared_prefix_len) {
+      unsigned rel_pos = pos_b - plan->shared_prefix_len;
+      uint16_t *cap_dst = qwen_multireq_capture_h_f16[slot_id - 1u];
+      if (cap_dst && rel_pos < QWEN_RAM_CACHE_MAX_TOKENS) {
+        store_kv_f16(cap_dst + (size_t)rel_pos * QWEN_HIDDEN, normed_batch[b],
+                     QWEN_HIDDEN);
+      }
+    }
     if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
       prepare_q8_0_batch_slot(normed_batch[b], b, qwen_embeddings.width);
     } else {
@@ -7767,6 +7780,14 @@ AIAH_API void model_forward_batch_multi_req(const MultiReqBatchPlan *plan,
     model_logits_dst = saved_dst;
     if (slot_id > 0u) {
       model_checkpoint_slot(0, slot_id, pos + 1u);
+      if (slot_id <= AIAH_MAX_CONCURRENT_REQS &&
+          qwen_multireq_capture_h_f16[slot_id - 1u] && qwen_capture_h_f16 &&
+          pos < QWEN_RAM_CACHE_MAX_TOKENS && pos < qwen_capture_h_max) {
+        copy_bytes_single(qwen_multireq_capture_h_f16[slot_id - 1u] +
+                              (size_t)pos * QWEN_HIDDEN,
+                          qwen_capture_h_f16 + (size_t)pos * QWEN_HIDDEN,
+                          (size_t)QWEN_HIDDEN * sizeof(uint16_t));
+      }
     }
     if (argmax_out)
       argmax_out[0] = model_argmax_valid ? model_argmax_id : 0u;
@@ -8477,6 +8498,18 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
   for (unsigned b = tid; b < total; b += nw) {
     add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], on, QWEN_HIDDEN,
                  QWEN_RMS_EPS);
+    unsigned r_tok = plan->req_of_tok[b];
+    unsigned slot_id = plan->slot_ids[r_tok];
+    unsigned pos_b = plan->positions[b];
+    if (slot_id >= 1u && slot_id <= AIAH_MAX_CONCURRENT_REQS &&
+        pos_b >= plan->shared_prefix_len) {
+      unsigned rel_pos = pos_b - plan->shared_prefix_len;
+      uint16_t *cap_dst = qwen_multireq_capture_h_f16[slot_id - 1u];
+      if (cap_dst && rel_pos < QWEN_RAM_CACHE_MAX_TOKENS) {
+        store_kv_f16(cap_dst + (size_t)rel_pos * QWEN_HIDDEN, normed_batch[b],
+                     QWEN_HIDDEN);
+      }
+    }
     if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
       prepare_q8_0_batch_slot(normed_batch[b], b, qwen_embeddings.width);
     } else {
@@ -8754,6 +8787,12 @@ extern void accum4_v_gated_f16_avx512(float *o0, float *o1, float *o2,
                                       float inv3, const float *g0,
                                       const float *g1, const float *g2,
                                       const float *g3, unsigned len);
+extern void accum4_v_gated_split_f16_avx512(
+    float *o0, float *o1, float *o2, float *o3, const uint16_t *v_shared_head,
+    const uint16_t *v_priv_head, unsigned prefix_len, const float *sc0,
+    const float *sc1, const float *sc2, const float *sc3, float inv0,
+    float inv1, float inv2, float inv3, const float *g0, const float *g1,
+    const float *g2, const float *g3, unsigned len);
 extern float exp_sub_sum_avx512(float *sc, unsigned len, float max_s);
 extern void f32_to_f16_avx512(uint16_t *dst, const float *src, unsigned n);
 extern void apply_rope_heads_avx512(float *vec, unsigned n_heads,
@@ -8774,6 +8813,12 @@ extern void accum4_v_gated_f16_avx2(float *o0, float *o1, float *o2, float *o3,
                                     float inv2, float inv3, const float *g0,
                                     const float *g1, const float *g2,
                                     const float *g3, unsigned len);
+extern void accum4_v_gated_split_f16_avx2(
+    float *o0, float *o1, float *o2, float *o3, const uint16_t *v_shared_head,
+    const uint16_t *v_priv_head, unsigned prefix_len, const float *sc0,
+    const float *sc1, const float *sc2, const float *sc3, float inv0,
+    float inv1, float inv2, float inv3, const float *g0, const float *g1,
+    const float *g2, const float *g3, unsigned len);
 extern void f32_to_f16_avx2(uint16_t *dst, const float *src, unsigned n);
 extern void apply_rope_heads_avx2(float *vec, unsigned n_heads,
                                   const float *cos_t, const float *sin_t);

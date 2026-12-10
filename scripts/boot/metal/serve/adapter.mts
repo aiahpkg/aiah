@@ -29,6 +29,7 @@ import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
   MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_DRAFT_MTP_BATCH,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
@@ -163,7 +164,7 @@ const SAMPLER_DIFF_TRIE_OFFSET = 131_072
 const SAMPLER_DIFF_TRIE_MAX_BYTES = DIFF_TRIE_MAX_BYTES
 const DIFF_TRIE_HEADER_BYTES = 16
 const DIFF_TRIE_CACHE_MAX_ENTRIES = 16
-const DIFF_TRIE_MAX_CANDIDATES = 64
+const DIFF_TRIE_MAX_CANDIDATES = 96
 const DIFF_TRIE_INDIVIDUAL_CAP = 32
 const DIFF_TRIE_MIN_PROMPT_CHARS = 32
 const ROOFLINE_RING_CAPACITY = 64
@@ -2307,6 +2308,7 @@ export class MetalAdapter {
   private _pendingDiffTrie: Uint8Array | null = null
   private _diffTrieWritten = false
   private readonly _diffTrieCache = new Map<string, Uint8Array>()
+  private _warmMtpReady = false
 
   static resolveDraftModelPath(
     guestDir: string,
@@ -2485,14 +2487,23 @@ export class MetalAdapter {
 
   async prepareDiffTrieForPrompt(
     promptText: string,
+    responseFormat?: ResponseFormat | null,
   ): Promise<Uint8Array | null> {
-    if (this._isDiffTrieDisabled() || !looksLikeCodeOrDiff(promptText)) {
+    const hasJsonSchema =
+      responseFormat !== undefined &&
+      responseFormat !== null &&
+      responseFormat.type === 'json_schema'
+    if (
+      this._isDiffTrieDisabled() ||
+      (!looksLikeCodeOrDiff(promptText) && !hasJsonSchema)
+    ) {
       this._clearPendingDiffTrie()
       return null
     }
     const candidates = extractDiffTrieCandidates(
       promptText,
       DIFF_TRIE_MAX_CANDIDATES,
+      responseFormat,
     )
     if (candidates.length === 0) {
       this._clearPendingDiffTrie()
@@ -3577,6 +3588,149 @@ export class MetalAdapter {
     return { accepted, done, finishReason }
   }
 
+  protected canUseWarmMultiReqMtp(): boolean {
+    const raw = (
+      this._env['AIAH_METAL_DISABLE_MULTIREQ_MTP'] ?? ''
+    ).toLowerCase()
+    if (raw === '1' || raw === 'true') {
+      return false
+    }
+    return this._warmMtpReady
+  }
+
+  private async _draftMultiReqMtpBatch(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+    indices: readonly number[],
+    maxDraftCaps: readonly number[],
+  ): Promise<Map<number, number[]>> {
+    const draftsByIndex = new Map<number, number[]>()
+    if (indices.length === 0) {
+      return draftsByIndex
+    }
+    const slotIds: number[] = []
+    const basePositions: number[] = []
+    const tokenCounts: number[] = []
+    const rootTokens: number[] = []
+    for (const idx of indices) {
+      const { handle, state } = groupItems[idx]!
+      slotIds.push(handle.slotId)
+      basePositions.push(state.pos)
+      tokenCounts.push(maxDraftCaps[idx]!)
+      rootTokens.push(state.lastToken)
+    }
+    const out = await this.runWarmMultiReqWave({
+      op: MULTIREQ_OP_DRAFT_MTP_BATCH,
+      nReqs: indices.length,
+      sharedPrefixLen,
+      totalTokens: rootTokens.length,
+      slotIds,
+      basePositions,
+      tokenCounts,
+      tokens: rootTokens,
+    })
+    if (out.status !== MULTIREQ_STATUS_DONE || out.nanMask !== 0) {
+      // Graceful fallback: disable multi-req MTP drafting for this guest
+      // session and let n-gram + exact target verification proceed.
+      this._warmMtpReady = false
+      return draftsByIndex
+    }
+    let off = 0
+    for (let m = 0; m < indices.length; m++) {
+      const idx = indices[m]!
+      const cnt = Math.min(
+        out.tokenCounts[m] ?? 0,
+        maxDraftCaps[idx]!,
+        Math.max(0, out.argmaxOut.length - off),
+      )
+      if (cnt > 0) {
+        draftsByIndex.set(idx, out.argmaxOut.slice(off, off + cnt))
+      }
+      off += out.tokenCounts[m] ?? 0
+    }
+    return draftsByIndex
+  }
+
+  private _computeSlotMaxDraft(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+    state: BatchMultiReqSlotState,
+    slotsAfter: number,
+    remainingBudgetTotal: number,
+  ): number {
+    const maxReasoningDraft =
+      state.inThinking && state.endThinkToken > 0
+        ? Math.max(0, state.reasoningBudget - state.reasoningTokens)
+        : MULTIREQ_SPEC_MAX_DRAFT
+    if (maxReasoningDraft === 0) {
+      return 0
+    }
+    const remainingBudget = Math.max(
+      1,
+      handle.request.count - handle.tokensGenerated,
+    )
+    const maxPosDraft = Math.max(0, this.context - 1 - state.pos)
+    const maxTotalDraft = Math.max(0, remainingBudgetTotal - 1 - slotsAfter)
+    return Math.min(
+      MULTIREQ_SPEC_MAX_DRAFT,
+      maxReasoningDraft,
+      remainingBudget - 1,
+      maxPosDraft,
+      maxTotalDraft,
+      MULTIREQ_MAX_SPEC_PER_REQ - 1,
+    )
+  }
+
+  private async _planBatchMultiReqDrafts(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+  ): Promise<{
+    readonly maxDraftCaps: number[]
+    readonly candidateDrafts: number[][]
+  }> {
+    const maxDraftCaps: number[] = []
+    const candidateDrafts: number[][] = []
+    const mtpNeedIndices: number[] = []
+    let remainingBudgetTotal = MULTIREQ_MAX_SPEC_TOTAL
+
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      const maxDraft = this._computeSlotMaxDraft(
+        handle,
+        state,
+        groupItems.length - i - 1,
+        remainingBudgetTotal,
+      )
+      const ngramDrafts = buildMultiReqNgramDrafts(state.history, maxDraft)
+      maxDraftCaps.push(maxDraft)
+      candidateDrafts.push(ngramDrafts)
+      if (ngramDrafts.length < 2 && maxDraft >= 1 && state.pos >= 1) {
+        mtpNeedIndices.push(i)
+      }
+      remainingBudgetTotal -= 1 + maxDraft
+    }
+
+    if (mtpNeedIndices.length > 0 && this.canUseWarmMultiReqMtp()) {
+      const mtpDrafts = await this._draftMultiReqMtpBatch(
+        sharedPrefixLen,
+        groupItems,
+        mtpNeedIndices,
+        maxDraftCaps,
+      )
+      for (const [idx, drafts] of mtpDrafts.entries()) {
+        if (drafts.length > candidateDrafts[idx]!.length) {
+          candidateDrafts[idx] = drafts
+        }
+      }
+    }
+    return { maxDraftCaps, candidateDrafts }
+  }
+
   private async _decodeBatchMultiReqGroup(
     sharedPrefixLen: number,
     groupItems: ReadonlyArray<{
@@ -3585,6 +3739,9 @@ export class MetalAdapter {
     }>,
     resultsByRequestId: Map<string, BatchStepResult<number>>,
   ): Promise<void> {
+    const { maxDraftCaps, candidateDrafts } =
+      await this._planBatchMultiReqDrafts(sharedPrefixLen, groupItems)
+
     const slotIds: number[] = []
     const basePositions: number[] = []
     const tokenCounts: number[] = []
@@ -3594,26 +3751,16 @@ export class MetalAdapter {
 
     for (let i = 0; i < groupItems.length; i++) {
       const { handle, state } = groupItems[i]!
-      const remainingBudget = Math.max(
-        1,
-        handle.request.count - handle.tokensGenerated,
-      )
       const slotsAfter = groupItems.length - i - 1
-      const maxPosDraft = Math.max(0, this.context - 1 - state.pos)
-      const maxTotalDraft = Math.max(0, remainingTotal - 1 - slotsAfter)
-      const maxDraft =
-        state.inThinking &&
-        state.endThinkToken > 0 &&
-        state.reasoningTokens >= state.reasoningBudget
-          ? 0
-          : Math.min(
-              MULTIREQ_SPEC_MAX_DRAFT,
-              remainingBudget - 1,
-              maxPosDraft,
-              maxTotalDraft,
-              MULTIREQ_MAX_SPEC_PER_REQ - 1,
-            )
-      const drafts = buildMultiReqNgramDrafts(state.history, maxDraft)
+      const maxAllowed = Math.max(
+        0,
+        Math.min(
+          maxDraftCaps[i]!,
+          remainingTotal - 1 - slotsAfter,
+          MULTIREQ_MAX_SPEC_PER_REQ - 1,
+        ),
+      )
+      const drafts = candidateDrafts[i]!.slice(0, maxAllowed)
       const cnt = 1 + drafts.length
       slotIds.push(handle.slotId)
       basePositions.push(state.pos)
@@ -4639,6 +4786,7 @@ export class MetalAdapter {
     this._warmReader = null
     this._warmVcpus = null
     this._warmIsa = null
+    this._warmMtpReady = false
     this._pendingHintTokens = []
     this._pendingHintKey = null
     this._pendingClearHints = false
@@ -4861,6 +5009,8 @@ export class MetalAdapter {
         this._warmVcpus = 1
       } else if (line.startsWith('ISA: ')) {
         this._warmIsa = line.slice('ISA: '.length).trim()
+      } else if (line.trim() === 'Draft model ready (Qwen3.5-4B-MTP)') {
+        this._warmMtpReady = true
       } else if (line.trim() === 'guest-ready') {
         return true
       }
@@ -6349,7 +6499,10 @@ export class MetalAdapter {
       validated.messages,
     )
     if (this.canUseWarmGuest()) {
-      await this.prepareDiffTrieForPrompt(req.promptText)
+      await this.prepareDiffTrieForPrompt(
+        req.promptText,
+        validated.responseFormat,
+      )
     }
     this.prefixCache.machine.markStarted()
     this._pendingReasoningBudget = reasoningBudget

@@ -31,6 +31,7 @@ enum {
   AIAH_MULTIREQ_OP_COMMIT_SPEC = 4u,
   AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5u,
   AIAH_MULTIREQ_OP_PREFILL_SHARED = 6u,
+  AIAH_MULTIREQ_OP_DRAFT_MTP_BATCH = 7u,
 };
 
 // Multi-request shared-memory status values.

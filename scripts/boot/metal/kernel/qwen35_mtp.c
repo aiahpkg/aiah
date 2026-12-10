@@ -164,6 +164,29 @@ static unsigned mtp_last_base_pos;
 // Autoregressive FP32 hidden state passed between consecutive draft steps d->d+1.
 static float mtp_h_state[MTP_HIDDEN] __attribute__((aligned(64)));
 
+// Multi-request batched MTP state (4 concurrent slots in SAMPLER_MULTIREQ).
+// Buffers allocated in DRAFT_CACHE_BASE strictly AFTER mtp_packed_sl_rows so
+// zero persistent MtpPersistHeader / mtpCacheLayout offsets change.
+enum {
+  MTP_MR_PRIV_KV_SLOTS = MTP_RAM_CACHE_MAX_TOKENS + MTP_SPEC_MAX_K + 16u,
+};
+static uint16_t *mtp_mr_target_h_f16[AIAH_MAX_CONCURRENT_REQS];
+static uint16_t *mtp_mr_kv_k[AIAH_MAX_CONCURRENT_REQS];
+static uint16_t *mtp_mr_kv_v[AIAH_MAX_CONCURRENT_REQS];
+static int mtp_mr_ready;
+static uint32_t mtp_mr_shared_tok[MTP_RAM_CACHE_MAX_TOKENS];
+static unsigned mtp_mr_shared_tok_len;
+static unsigned mtp_mr_shared_kv_filled;
+static uint32_t mtp_mr_slot_tok[AIAH_MAX_CONCURRENT_REQS]
+                               [MTP_RAM_CACHE_MAX_TOKENS];
+static unsigned mtp_mr_slot_tok_len[AIAH_MAX_CONCURRENT_REQS];
+static unsigned mtp_mr_slot_shared_len[AIAH_MAX_CONCURRENT_REQS];
+static unsigned mtp_mr_slot_kv_start[AIAH_MAX_CONCURRENT_REQS];
+static unsigned mtp_mr_slot_priv_base[AIAH_MAX_CONCURRENT_REQS];
+static unsigned mtp_mr_slot_pos[AIAH_MAX_CONCURRENT_REQS];
+static float mtp_mr_h_state[AIAH_MAX_CONCURRENT_REQS][MTP_HIDDEN]
+    __attribute__((aligned(64)));
+
 static inline uintptr_t mtp_align64(uintptr_t ptr) {
   return (ptr + 63u) & ~(uintptr_t)63u;
 }
@@ -511,6 +534,40 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
   mtp_packed_sl_count = 0u;
   mtp_special_dyn_count = MTP_SPECIAL_COUNT;
 
+  // Optional 4-slot batched multi-request MTP buffers (~36.5 MiB inside the
+  // 1 GiB DRAFT_CACHE_BASE window), placed strictly AFTER mtp_packed_sl_rows.
+  size_t mr_h_bytes =
+      (size_t)MTP_RAM_CACHE_MAX_TOKENS * MTP_HIDDEN * sizeof(uint16_t);
+  size_t mr_kv_bytes = (size_t)MTP_KV_HEADS * (size_t)MTP_MR_PRIV_KV_SLOTS *
+                       MTP_HEAD_DIM * sizeof(uint16_t);
+  size_t mr_slot_bytes =
+      mtp_align64(mr_h_bytes) + 2u * mtp_align64(mr_kv_bytes);
+  if (ptr + (size_t)AIAH_MAX_CONCURRENT_REQS * mr_slot_bytes <= end_limit) {
+    for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+      mtp_mr_target_h_f16[s] = (uint16_t *)ptr;
+      ptr = mtp_align64(ptr + mr_h_bytes);
+      mtp_mr_kv_k[s] = (uint16_t *)ptr;
+      ptr = mtp_align64(ptr + mr_kv_bytes);
+      mtp_mr_kv_v[s] = (uint16_t *)ptr;
+      ptr = mtp_align64(ptr + mr_kv_bytes);
+      mtp_mr_slot_tok_len[s] = 0u;
+      mtp_mr_slot_shared_len[s] = 0u;
+      mtp_mr_slot_kv_start[s] = 0u;
+      mtp_mr_slot_priv_base[s] = 0u;
+      mtp_mr_slot_pos[s] = 0u;
+    }
+    mtp_mr_shared_tok_len = 0u;
+    mtp_mr_shared_kv_filled = 0u;
+    mtp_mr_ready = 1;
+  } else {
+    for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+      mtp_mr_target_h_f16[s] = (uint16_t *)0;
+      mtp_mr_kv_k[s] = (uint16_t *)0;
+      mtp_mr_kv_v[s] = (uint16_t *)0;
+    }
+    mtp_mr_ready = 0;
+  }
+
   // Pre-pack the 9 fixed special token rows from 4B's embeddings into slots 0..8.
   for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
     uint32_t tok = mtp_special_tokens[i];
@@ -529,6 +586,7 @@ static inline void mtp_reset_state(void) {
   mtp_kv_start = 0u;
   mtp_pos = 0u;
   mtp_last_base_pos = 0u;
+  mtp_mr_shared_kv_filled = 0u;
   mtp_clear_slot0_meta();
 }
 
@@ -538,12 +596,14 @@ static inline void mtp_set_kv_window_start(unsigned start_pos) {
   mtp_kv_start = start_pos;
   mtp_pos = start_pos;
   mtp_last_base_pos = start_pos;
+  mtp_mr_shared_kv_filled = 0u;
   mtp_clear_slot0_meta();
 }
 
 static inline void mtp_restore_disk_slot0(unsigned tokens) {
   if (!mtp_enabled)
     return;
+  mtp_mr_shared_kv_filled = 0u;
   if (mtp_persist_meta && mtp_persist_meta->magic == MTP_PERSIST_MAGIC &&
       mtp_persist_meta->version == MTP_PERSIST_VERSION &&
       mtp_persist_meta->slot0.tokens == tokens &&
@@ -1648,6 +1708,7 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
                              int ignore_eos, unsigned *draft_out) {
   if (!mtp_enabled || !k_want || !pos || pos >= mtp_active_context)
     return 0u;
+  mtp_mr_shared_kv_filled = 0u;
   if (k_want > MTP_SPEC_MAX_K)
     k_want = MTP_SPEC_MAX_K;
   unsigned max_fit = mtp_active_context - pos;
@@ -1789,6 +1850,7 @@ static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
   }
   unsigned idx = slot - 1u;
   if (restore) {
+    mtp_mr_shared_kv_filled = 0u;
     mtp_clear_slot0_meta();
     if (mtp_ram_slot_tokens[idx] != tokens) {
       // Check host-hydrated MtpPersistHeader for disk-loaded RAM slot hit.
@@ -1853,6 +1915,987 @@ static void mtp_checkpoint_slot(int restore, unsigned slot, unsigned tokens,
     mtp_persist_meta->ram_slots[idx].tokens = tokens;
     mtp_persist_meta->ram_slots[idx].kv_start = mtp_kv_start;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Batched 4-Slot Multi-Request MTP Drafting (SAMPLER_MULTIREQ)
+// Reads the 99 MiB MTP weights + 32 MiB shortlist ONCE across all active slots
+// (1..4) per draft step d = 0..k-1 while preserving strict per-slot KV
+// isolation (shared prefix KV in mtp_kv_k/v + private suffix KV in
+// mtp_mr_kv_k/v[slot]) and 0.000 ms rollback (d >= 1 temporary slots never
+// advance mtp_mr_slot_pos).
+// ---------------------------------------------------------------------------
+static inline void mtp_multireq_record_shared(unsigned base_pos,
+                                              const unsigned *toks,
+                                              unsigned n) {
+  if (!mtp_enabled || !mtp_mr_ready || !toks)
+    return;
+  if (base_pos == 0u) {
+    mtp_mr_shared_tok_len = 0u;
+    mtp_mr_shared_kv_filled = 0u;
+  }
+  for (unsigned k = 0u; k < n; k++) {
+    unsigned p = base_pos + k;
+    uint32_t tok = toks[k];
+    if (p < MTP_RAM_CACHE_MAX_TOKENS)
+      mtp_mr_shared_tok[p] = tok;
+    mtp_dyn_add_token(tok);
+  }
+  if (base_pos + n > mtp_mr_shared_tok_len)
+    mtp_mr_shared_tok_len = base_pos + n;
+}
+
+static inline void mtp_multireq_reset_slot(unsigned slot_id) {
+  if (!mtp_enabled || !mtp_mr_ready || slot_id == 0u ||
+      slot_id > AIAH_MAX_CONCURRENT_REQS)
+    return;
+  unsigned s = slot_id - 1u;
+  mtp_mr_slot_tok_len[s] = 0u;
+  mtp_mr_slot_shared_len[s] = 0u;
+  mtp_mr_slot_kv_start[s] = 0u;
+  mtp_mr_slot_priv_base[s] = 0u;
+  mtp_mr_slot_pos[s] = 0u;
+}
+
+static inline void mtp_multireq_snapshot_slot(unsigned slot_id,
+                                              unsigned shared_prefix_len) {
+  if (!mtp_enabled || !mtp_mr_ready || slot_id == 0u ||
+      slot_id > AIAH_MAX_CONCURRENT_REQS)
+    return;
+  unsigned s = slot_id - 1u;
+  mtp_mr_slot_tok_len[s] = 0u;
+  mtp_mr_slot_shared_len[s] = shared_prefix_len;
+  if (shared_prefix_len > 0u && shared_prefix_len <= mtp_mr_shared_tok_len &&
+      shared_prefix_len <= MTP_RAM_CACHE_MAX_TOKENS) {
+    mtp_mr_slot_kv_start[s] = 0u;
+    mtp_mr_slot_priv_base[s] = shared_prefix_len - 1u;
+    mtp_mr_slot_pos[s] = shared_prefix_len - 1u;
+  } else {
+    mtp_mr_slot_kv_start[s] = shared_prefix_len;
+    mtp_mr_slot_priv_base[s] = shared_prefix_len;
+    mtp_mr_slot_pos[s] = shared_prefix_len;
+  }
+}
+
+static inline void mtp_multireq_record_slot_token(unsigned slot_id,
+                                                  unsigned shared_prefix_len,
+                                                  unsigned pos, uint32_t tok) {
+  if (!mtp_enabled || !mtp_mr_ready || slot_id == 0u ||
+      slot_id > AIAH_MAX_CONCURRENT_REQS)
+    return;
+  unsigned s = slot_id - 1u;
+  if (pos >= shared_prefix_len) {
+    unsigned rel = pos - shared_prefix_len;
+    if (rel < MTP_RAM_CACHE_MAX_TOKENS) {
+      while (mtp_mr_slot_tok_len[s] < rel)
+        mtp_mr_slot_tok[s][mtp_mr_slot_tok_len[s]++] = MTP_VOCAB;
+      mtp_mr_slot_tok[s][rel] = tok;
+      if (rel + 1u > mtp_mr_slot_tok_len[s])
+        mtp_mr_slot_tok_len[s] = rel + 1u;
+    }
+  }
+  mtp_dyn_add_token(tok);
+}
+
+static inline const uint16_t *mtp_mr_target_h_ptr(unsigned slot_idx,
+                                                  unsigned pos) {
+  unsigned shared_len = mtp_mr_slot_shared_len[slot_idx];
+  if (pos < shared_len)
+    return mtp_target_h_f16 + (size_t)pos * MTP_HIDDEN;
+  return mtp_mr_target_h_f16[slot_idx] + (size_t)(pos - shared_len) * MTP_HIDDEN;
+}
+
+typedef struct {
+  uint8_t slot_idx;
+  uint32_t pos;
+  uint32_t next_tok;
+} MtpMrKvFillItem;
+
+static MtpMrKvFillItem mtp_mr_kv_items[AIAH_PREFILL_BATCH];
+static unsigned mtp_mr_kv_count;
+
+static void mtp_mr_kv_fill_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned batch_n = mtp_mr_kv_count;
+  unsigned sense = 0u;
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+  const float *emb_norm_w = tensor_f32(mtp_pre_fc_norm_emb);
+  const float *hid_norm_w = tensor_f32(mtp_pre_fc_norm_hid);
+
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    const MtpMrKvFillItem *it = &mtp_mr_kv_items[b];
+    dequant_row_q6_k(
+        mtp_qwen_emb_base + (size_t)it->next_tok * MTP_EMBD_ROW_BYTES, tmp,
+        MTP_HIDDEN);
+    rms_norm(tmp, tmp, emb_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
+    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+      prepare_q8_k_batch_block(tmp + bi * 256u, bi, b);
+
+    mtp_load_f16_to_f32(tmp, mtp_mr_target_h_ptr(it->slot_idx, it->pos),
+                        MTP_HIDDEN);
+    rms_norm(tmp, tmp, hid_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
+    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+      prepare_q8_k_batch_block(tmp + bi * 256u, (MTP_HIDDEN / 256u) + bi, b);
+
+    for (unsigned d = 0u; d < MTP_ROPE_HALF; d++) {
+      sincos_f((double)it->pos * (double)rope_inv_freq[d],
+               &rope_sin_batch[b][d], &rope_cos_batch[b][d]);
+    }
+  }
+  smp_barrier_reset(&sense);
+
+  matvec_batch_worker_direct(tid, mtp_fc, &x_batch[0][0], MTP_HIDDEN, batch_n);
+  smp_barrier_reset(&sense);
+
+  const float *in_ln = tensor_f32(mtp_input_ln);
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    rms_norm(tmp, x_batch[b], in_ln, MTP_HIDDEN, QWEN_RMS_EPS);
+    prepare_q8_k_batch_slot(tmp, b, MTP_HIDDEN);
+  }
+  if (tid == 0u) {
+    mv_batch_n = batch_n;
+    mv_multi_t[0] = mtp_k_proj;
+    mv_multi_t[1] = mtp_v_proj;
+    mv_multi_out[0] = &qwen_scratch_c.full.k[0][0];
+    mv_multi_out[1] = &qwen_scratch_c.full.v[0][0];
+    mv_multi_strides[0] = MTP_KV_DIM;
+    mv_multi_strides[1] = MTP_KV_DIM;
+    mv_multi_offsets[0] = 0u;
+    mv_multi_offsets[1] = mtp_k_proj.rows;
+    mv_multi_offsets[2] = mtp_k_proj.rows + mtp_v_proj.rows;
+    mv_multi_count = 2u;
+  }
+  smp_barrier_reset(&sense);
+
+  matvec_batch_multi_worker(tid);
+  smp_barrier_reset(&sense);
+
+  size_t priv_head_stride = (size_t)MTP_MR_PRIV_KV_SLOTS * MTP_HEAD_DIM;
+  const float *kn = tensor_f32(mtp_k_norm);
+  for (unsigned kvh = tid; kvh < MTP_KV_HEADS; kvh += nw) {
+    for (unsigned b = 0u; b < batch_n; b++) {
+      const MtpMrKvFillItem *it = &mtp_mr_kv_items[b];
+      unsigned s = it->slot_idx;
+      unsigned priv_idx = it->pos - mtp_mr_slot_priv_base[s];
+      float *kh_p = qwen_scratch_c.full.k[b] + kvh * MTP_HEAD_DIM;
+      rms_norm(kh_p, kh_p, kn, MTP_HEAD_DIM, QWEN_RMS_EPS);
+      apply_partial_rope_heads(kh_p, 1u, rope_cos_batch[b], rope_sin_batch[b]);
+      uint16_t *k_dst = mtp_mr_kv_k[s] + (size_t)kvh * priv_head_stride +
+                        (size_t)priv_idx * MTP_HEAD_DIM;
+      uint16_t *v_dst = mtp_mr_kv_v[s] + (size_t)kvh * priv_head_stride +
+                        (size_t)priv_idx * MTP_HEAD_DIM;
+      store_kv_f16(k_dst, kh_p, MTP_HEAD_DIM);
+      store_kv_f16(v_dst, qwen_scratch_c.full.v[b] + kvh * MTP_HEAD_DIM,
+                   MTP_HEAD_DIM);
+    }
+  }
+}
+
+// Batched multi-request shortlist LM head (reads Q6_K rows ONCE across all
+// active slots b = 0..batch_n-1, tracking exact top-2 per slot for margin).
+static unsigned mtp_mr_lm_best_id[MAX_WORKERS + 1u][AIAH_MAX_CONCURRENT_REQS];
+static float mtp_mr_lm_best_val[MAX_WORKERS + 1u][AIAH_MAX_CONCURRENT_REQS];
+static float mtp_mr_lm_second_val[MAX_WORKERS + 1u][AIAH_MAX_CONCURRENT_REQS];
+static unsigned mtp_mr_lm_found[MAX_WORKERS + 1u][AIAH_MAX_CONCURRENT_REQS];
+
+static inline void mtp_mr_top2_update(unsigned *best_id, float *best_val,
+                                      float *second_val, unsigned *found,
+                                      unsigned id, float v) {
+  if (*found == 0u) {
+    *best_id = id;
+    *best_val = v;
+    *found = 1u;
+  } else if (v > *best_val || (v == *best_val && id < *best_id)) {
+    *second_val = *best_val;
+    *best_val = v;
+    *best_id = id;
+    *found = 2u;
+  } else if (*found == 1u || v > *second_val) {
+    *second_val = v;
+    *found = 2u;
+  }
+}
+
+__attribute__((noinline)) static void
+mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
+  unsigned nw = ap_workers + 1u;
+  int ignore_eos = mtp_lm_ignore_eos;
+  unsigned packed_n = mtp_packed_sl_count;
+  const uint8_t *base = packed_n ? mtp_packed_sl_rows : mtp_qwen_emb_base;
+  unsigned p1_rows = packed_n ? packed_n : MTP_SHORTLIST_BASE;
+  const size_t row_bytes = MTP_EMBD_ROW_BYTES;
+
+  unsigned local_best_id[AIAH_MAX_CONCURRENT_REQS];
+  float local_best_val[AIAH_MAX_CONCURRENT_REQS];
+  float local_second_val[AIAH_MAX_CONCURRENT_REQS];
+  unsigned local_found[AIAH_MAX_CONCURRENT_REQS];
+  for (unsigned b = 0u; b < batch_n; b++) {
+    local_best_id[b] = 0u;
+    local_best_val[b] = -1e30f;
+    local_second_val[b] = -1e30f;
+    local_found[b] = 0u;
+  }
+
+  float out4[AIAH_MAX_CONCURRENT_REQS][4] __attribute__((aligned(16)));
+  float out1[AIAH_MAX_CONCURRENT_REQS] __attribute__((aligned(16)));
+
+  // Pass 1: packed ASCII/English shortlist or contiguous 0..15343 base rows.
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, p1_rows, 4u, 256u, &did_static, &start, &end)) {
+    unsigned r = start;
+    for (; r + 3u < end; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+      if (use_avx512_vnni) {
+        if (quant_batch_u8_act) {
+          dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+              p0, row_bytes, MTP_HIDDEN, batch_n, np0, row_bytes, &out4[0][0],
+              4u);
+        } else {
+          dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, MTP_HIDDEN, batch_n,
+                                             np0, row_bytes, out4);
+        }
+      } else if (use_avx2 && use_fma && use_f16c) {
+        dot_q6_k_4rows_spec_strided_avx2(p0, row_bytes, MTP_HIDDEN, batch_n,
+                                         np0, row_bytes, &out4[0][0], 4u);
+      } else
+#endif
+      {
+        (void)np0;
+        for (unsigned k = 0u; k < 4u; k++) {
+          dot_q6_k_batch_scalar(p0 + (size_t)k * row_bytes, MTP_HIDDEN, batch_n,
+                                out1);
+          for (unsigned b = 0u; b < batch_n; b++)
+            out4[b][k] = out1[b];
+        }
+      }
+      for (unsigned b = 0u; b < batch_n; b++) {
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = out4[b][k];
+          if (v != v)
+            continue;
+          unsigned id = packed_n ? mtp_packed_sl_ids[r + k] : (r + k);
+          if (ignore_eos && model_end_of_generation(id))
+            continue;
+          mtp_mr_top2_update(&local_best_id[b], &local_best_val[b],
+                             &local_second_val[b], &local_found[b], id, v);
+        }
+      }
+    }
+    for (; r < end; r++) {
+      dot_q6_k_batch_row(base + (size_t)r * row_bytes, MTP_HIDDEN, batch_n,
+                         out1);
+      unsigned id = packed_n ? mtp_packed_sl_ids[r] : r;
+      if (ignore_eos && model_end_of_generation(id))
+        continue;
+      for (unsigned b = 0u; b < batch_n; b++) {
+        float v = out1[b];
+        if (v != v)
+          continue;
+        mtp_mr_top2_update(&local_best_id[b], &local_best_val[b],
+                           &local_second_val[b], &local_found[b], id, v);
+      }
+    }
+  }
+
+  // Pass 2: 9 special + up to 1,024 dynamic prompt/output tokens.
+  unsigned dyn_n = mtp_dyn_count;
+  unsigned per = (dyn_n + nw - 1u) / nw;
+  unsigned ds = tid * per;
+  unsigned de = ds + per;
+  if (de > dyn_n)
+    de = dyn_n;
+  unsigned r = ds;
+  for (; r + 3u < de; r += 4u) {
+    const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
+    const uint8_t *np0 =
+        (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+    if (use_avx512_vnni) {
+      if (quant_batch_u8_act) {
+        dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+            p0, row_bytes, MTP_HIDDEN, batch_n, np0, row_bytes, &out4[0][0],
+            4u);
+      } else {
+        dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, MTP_HIDDEN, batch_n,
+                                           np0, row_bytes, out4);
+      }
+    } else if (use_avx2 && use_fma && use_f16c) {
+      dot_q6_k_4rows_spec_strided_avx2(p0, row_bytes, MTP_HIDDEN, batch_n, np0,
+                                       row_bytes, &out4[0][0], 4u);
+    } else
+#endif
+    {
+      (void)np0;
+      for (unsigned k = 0u; k < 4u; k++) {
+        dot_q6_k_batch_scalar(p0 + (size_t)k * row_bytes, MTP_HIDDEN, batch_n,
+                              out1);
+        for (unsigned b = 0u; b < batch_n; b++)
+          out4[b][k] = out1[b];
+      }
+    }
+    for (unsigned b = 0u; b < batch_n; b++) {
+      for (unsigned k = 0u; k < 4u; k++) {
+        float v = out4[b][k];
+        if (v != v)
+          continue;
+        unsigned id = mtp_dyn_ids[r + k];
+        if (ignore_eos && model_end_of_generation(id))
+          continue;
+        mtp_mr_top2_update(&local_best_id[b], &local_best_val[b],
+                           &local_second_val[b], &local_found[b], id, v);
+      }
+    }
+  }
+  for (; r < de; r++) {
+    dot_q6_k_batch_row(mtp_dyn_rows + (size_t)r * row_bytes, MTP_HIDDEN,
+                       batch_n, out1);
+    unsigned id = mtp_dyn_ids[r];
+    if (ignore_eos && model_end_of_generation(id))
+      continue;
+    for (unsigned b = 0u; b < batch_n; b++) {
+      float v = out1[b];
+      if (v != v)
+        continue;
+      mtp_mr_top2_update(&local_best_id[b], &local_best_val[b],
+                         &local_second_val[b], &local_found[b], id, v);
+    }
+  }
+
+  for (unsigned b = 0u; b < batch_n; b++) {
+    mtp_mr_lm_best_id[tid][b] = local_best_id[b];
+    mtp_mr_lm_best_val[tid][b] = local_best_val[b];
+    mtp_mr_lm_second_val[tid][b] = local_second_val[b];
+    mtp_mr_lm_found[tid][b] = local_found[b];
+  }
+}
+
+typedef struct {
+  unsigned batch_n;
+  int use_f32_h;
+  unsigned req_idx[AIAH_MAX_CONCURRENT_REQS];
+  unsigned slot_idx[AIAH_MAX_CONCURRENT_REQS];
+  unsigned pos[AIAH_MAX_CONCURRENT_REQS];
+  unsigned tok[AIAH_MAX_CONCURRENT_REQS];
+} MtpMrStepCtx;
+
+static MtpMrStepCtx mtp_mr_step_ctx;
+
+__attribute__((noinline)) static void
+mtp_full_attn_batch_multireq_worker(unsigned tid, unsigned batch_n) {
+  unsigned nw = ap_workers + 1u;
+  size_t live_head_stride = (size_t)mtp_active_context * MTP_HEAD_DIM;
+  size_t priv_head_stride = (size_t)MTP_MR_PRIV_KV_SLOTS * MTP_HEAD_DIM;
+  const float *qn = tensor_f32(mtp_q_norm);
+  const float *kn = tensor_f32(mtp_k_norm);
+
+  for (unsigned kvh = tid; kvh < MTP_KV_HEADS; kvh += nw) {
+    unsigned h0 = kvh * 4u;
+    const uint16_t *k_shared_base = mtp_kv_k + (size_t)kvh * live_head_stride;
+    const uint16_t *v_shared_base = mtp_kv_v + (size_t)kvh * live_head_stride;
+
+    for (unsigned b = 0u; b < batch_n; b++) {
+      unsigned s = mtp_mr_step_ctx.slot_idx[b];
+      unsigned pos = mtp_mr_step_ctx.pos[b];
+      unsigned kv_start = mtp_mr_slot_kv_start[s];
+      unsigned priv_base = mtp_mr_slot_priv_base[s];
+      if (kv_start > pos)
+        kv_start = pos;
+      unsigned priv_idx = pos - priv_base;
+      uint16_t *k_priv_head = mtp_mr_kv_k[s] + (size_t)kvh * priv_head_stride;
+      uint16_t *v_priv_head = mtp_mr_kv_v[s] + (size_t)kvh * priv_head_stride;
+
+      float *kh_p = qwen_scratch_c.full.k[b] + kvh * MTP_HEAD_DIM;
+      rms_norm(kh_p, kh_p, kn, MTP_HEAD_DIM, QWEN_RMS_EPS);
+      apply_partial_rope_heads(kh_p, 1u, rope_cos_batch[b], rope_sin_batch[b]);
+      store_kv_f16(k_priv_head + (size_t)priv_idx * MTP_HEAD_DIM, kh_p,
+                   MTP_HEAD_DIM);
+      store_kv_f16(v_priv_head + (size_t)priv_idx * MTP_HEAD_DIM,
+                   qwen_scratch_c.full.v[b] + kvh * MTP_HEAD_DIM, MTP_HEAD_DIM);
+
+      for (unsigned g = 0u; g < 4u; g++) {
+        unsigned h = h0 + g;
+        const float *src_q =
+            qwen_scratch_a.q_full[b] + h * (MTP_HEAD_DIM * 2u);
+        float *dst_q = qwen_scratch_b.full.q[b] + h * MTP_HEAD_DIM;
+        rms_norm(dst_q, src_q, qn, MTP_HEAD_DIM, QWEN_RMS_EPS);
+      }
+      apply_partial_rope_heads(qwen_scratch_b.full.q[b] + h0 * MTP_HEAD_DIM, 4u,
+                               rope_cos_batch[b], rope_sin_batch[b]);
+
+      unsigned prefix_len =
+          (priv_base > kv_start) ? (priv_base - kv_start) : 0u;
+      unsigned suffix_len = (pos + 1u) - (kv_start + prefix_len);
+      unsigned len = prefix_len + suffix_len;
+      const uint16_t *k_sh = k_shared_base + (size_t)kv_start * MTP_HEAD_DIM;
+      const uint16_t *v_sh = v_shared_base + (size_t)kv_start * MTP_HEAD_DIM;
+
+      float *sc0 = mtp_attn_scores + (size_t)(h0 + 0u) * mtp_active_context;
+      float *sc1 = mtp_attn_scores + (size_t)(h0 + 1u) * mtp_active_context;
+      float *sc2 = mtp_attn_scores + (size_t)(h0 + 2u) * mtp_active_context;
+      float *sc3 = mtp_attn_scores + (size_t)(h0 + 3u) * mtp_active_context;
+      const float *g0 =
+          qwen_scratch_a.q_full[b] + (h0 + 0u) * (MTP_HEAD_DIM * 2u) +
+          MTP_HEAD_DIM;
+      const float *g1 =
+          qwen_scratch_a.q_full[b] + (h0 + 1u) * (MTP_HEAD_DIM * 2u) +
+          MTP_HEAD_DIM;
+      const float *g2 =
+          qwen_scratch_a.q_full[b] + (h0 + 2u) * (MTP_HEAD_DIM * 2u) +
+          MTP_HEAD_DIM;
+      const float *g3 =
+          qwen_scratch_a.q_full[b] + (h0 + 3u) * (MTP_HEAD_DIM * 2u) +
+          MTP_HEAD_DIM;
+      float *o0 = qwen_scratch_c.full.attended[b] + (h0 + 0u) * MTP_HEAD_DIM;
+      float *o1 = qwen_scratch_c.full.attended[b] + (h0 + 1u) * MTP_HEAD_DIM;
+      float *o2 = qwen_scratch_c.full.attended[b] + (h0 + 2u) * MTP_HEAD_DIM;
+      float *o3 = qwen_scratch_c.full.attended[b] + (h0 + 3u) * MTP_HEAD_DIM;
+
+#ifndef AIAH_HOST_TEST
+      if (use_avx512_vnni) {
+        const float *q0 = qwen_scratch_b.full.q[b] + (h0 + 0u) * MTP_HEAD_DIM;
+        const float *q1 = qwen_scratch_b.full.q[b] + (h0 + 1u) * MTP_HEAD_DIM;
+        const float *q2 = qwen_scratch_b.full.q[b] + (h0 + 2u) * MTP_HEAD_DIM;
+        const float *q3 = qwen_scratch_b.full.q[b] + (h0 + 3u) * MTP_HEAD_DIM;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+        for (unsigned t = 0u; t < prefix_len; t++) {
+          float d0, d1, d2, d3;
+          dot4_f32_f16_avx512(q0, q1, q2, q3, k_sh + (size_t)t * MTP_HEAD_DIM,
+                              &d0, &d1, &d2, &d3);
+          float s0 = d0 * QWEN_ATTN_SCALE, s1 = d1 * QWEN_ATTN_SCALE;
+          float s2 = d2 * QWEN_ATTN_SCALE, s3 = d3 * QWEN_ATTN_SCALE;
+          sc0[t] = s0; sc1[t] = s1; sc2[t] = s2; sc3[t] = s3;
+          if (s0 > m0) m0 = s0;
+          if (s1 > m1) m1 = s1;
+          if (s2 > m2) m2 = s2;
+          if (s3 > m3) m3 = s3;
+        }
+        for (unsigned u = 0u; u < suffix_len; u++) {
+          unsigned t = prefix_len + u;
+          float d0, d1, d2, d3;
+          dot4_f32_f16_avx512(q0, q1, q2, q3,
+                              k_priv_head + (size_t)u * MTP_HEAD_DIM, &d0, &d1,
+                              &d2, &d3);
+          float s0 = d0 * QWEN_ATTN_SCALE, s1 = d1 * QWEN_ATTN_SCALE;
+          float s2 = d2 * QWEN_ATTN_SCALE, s3 = d3 * QWEN_ATTN_SCALE;
+          sc0[t] = s0; sc1[t] = s1; sc2[t] = s2; sc3[t] = s3;
+          if (s0 > m0) m0 = s0;
+          if (s1 > m1) m1 = s1;
+          if (s2 > m2) m2 = s2;
+          if (s3 > m3) m3 = s3;
+        }
+        float inv0 = 1.0f / exp_sub_sum_avx512(sc0, len, m0);
+        float inv1 = 1.0f / exp_sub_sum_avx512(sc1, len, m1);
+        float inv2 = 1.0f / exp_sub_sum_avx512(sc2, len, m2);
+        float inv3 = 1.0f / exp_sub_sum_avx512(sc3, len, m3);
+        if (prefix_len == 0u) {
+          accum4_v_gated_f16_avx512(o0, o1, o2, o3, v_priv_head, sc0, sc1, sc2,
+                                    sc3, inv0, inv1, inv2, inv3, g0, g1, g2, g3,
+                                    len);
+        } else {
+          accum4_v_gated_split_f16_avx512(o0, o1, o2, o3, v_sh, v_priv_head,
+                                          prefix_len, sc0, sc1, sc2, sc3, inv0,
+                                          inv1, inv2, inv3, g0, g1, g2, g3,
+                                          len);
+        }
+        for (unsigned g = 0u; g < 4u; g++) {
+          unsigned h = h0 + g;
+          prepare_q8_k_batch_block_alt(
+              qwen_scratch_c.full.attended[b] + h * MTP_HEAD_DIM, h, b);
+        }
+        continue;
+      }
+      if (use_avx2 && use_fma && use_f16c) {
+        const float *q0 = qwen_scratch_b.full.q[b] + (h0 + 0u) * MTP_HEAD_DIM;
+        const float *q1 = qwen_scratch_b.full.q[b] + (h0 + 1u) * MTP_HEAD_DIM;
+        const float *q2 = qwen_scratch_b.full.q[b] + (h0 + 2u) * MTP_HEAD_DIM;
+        const float *q3 = qwen_scratch_b.full.q[b] + (h0 + 3u) * MTP_HEAD_DIM;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+        for (unsigned t = 0u; t < prefix_len; t++) {
+          float d0, d1, d2, d3;
+          dot4_f32_f16_avx2(q0, q1, q2, q3, k_sh + (size_t)t * MTP_HEAD_DIM,
+                            &d0, &d1, &d2, &d3);
+          float s0 = d0 * QWEN_ATTN_SCALE, s1 = d1 * QWEN_ATTN_SCALE;
+          float s2 = d2 * QWEN_ATTN_SCALE, s3 = d3 * QWEN_ATTN_SCALE;
+          sc0[t] = s0; sc1[t] = s1; sc2[t] = s2; sc3[t] = s3;
+          if (s0 > m0) m0 = s0;
+          if (s1 > m1) m1 = s1;
+          if (s2 > m2) m2 = s2;
+          if (s3 > m3) m3 = s3;
+        }
+        for (unsigned u = 0u; u < suffix_len; u++) {
+          unsigned t = prefix_len + u;
+          float d0, d1, d2, d3;
+          dot4_f32_f16_avx2(q0, q1, q2, q3,
+                            k_priv_head + (size_t)u * MTP_HEAD_DIM, &d0, &d1,
+                            &d2, &d3);
+          float s0 = d0 * QWEN_ATTN_SCALE, s1 = d1 * QWEN_ATTN_SCALE;
+          float s2 = d2 * QWEN_ATTN_SCALE, s3 = d3 * QWEN_ATTN_SCALE;
+          sc0[t] = s0; sc1[t] = s1; sc2[t] = s2; sc3[t] = s3;
+          if (s0 > m0) m0 = s0;
+          if (s1 > m1) m1 = s1;
+          if (s2 > m2) m2 = s2;
+          if (s3 > m3) m3 = s3;
+        }
+        float inv0 = 1.0f / exp_sub_sum_avx2(sc0, len, m0);
+        float inv1 = 1.0f / exp_sub_sum_avx2(sc1, len, m1);
+        float inv2 = 1.0f / exp_sub_sum_avx2(sc2, len, m2);
+        float inv3 = 1.0f / exp_sub_sum_avx2(sc3, len, m3);
+        if (prefix_len == 0u) {
+          accum4_v_gated_f16_avx2(o0, o1, o2, o3, v_priv_head, sc0, sc1, sc2,
+                                  sc3, inv0, inv1, inv2, inv3, g0, g1, g2, g3,
+                                  len);
+        } else {
+          accum4_v_gated_split_f16_avx2(o0, o1, o2, o3, v_sh, v_priv_head,
+                                        prefix_len, sc0, sc1, sc2, sc3, inv0,
+                                        inv1, inv2, inv3, g0, g1, g2, g3, len);
+        }
+        for (unsigned g = 0u; g < 4u; g++) {
+          unsigned h = h0 + g;
+          prepare_q8_k_batch_block_alt(
+              qwen_scratch_c.full.attended[b] + h * MTP_HEAD_DIM, h, b);
+        }
+        continue;
+      }
+#endif
+      (void)sc0; (void)sc1; (void)sc2; (void)sc3;
+      (void)g0; (void)g1; (void)g2; (void)g3;
+      (void)o0; (void)o1; (void)o2; (void)o3;
+      for (unsigned g = 0u; g < 4u; g++) {
+        unsigned h = h0 + g;
+        float *sc = mtp_attn_scores + (size_t)h * mtp_active_context;
+        const float *qh = qwen_scratch_b.full.q[b] + h * MTP_HEAD_DIM;
+        float max_s = -1e30f;
+        for (unsigned t = 0u; t < len; t++) {
+          const uint16_t *kt =
+              t < prefix_len
+                  ? (k_sh + (size_t)t * MTP_HEAD_DIM)
+                  : (k_priv_head + (size_t)(t - prefix_len) * MTP_HEAD_DIM);
+          float dot = 0.0f;
+          for (unsigned d = 0u; d < MTP_HEAD_DIM; d++)
+            dot += qh[d] * half_value[kt[d]];
+          float s_val = dot * QWEN_ATTN_SCALE;
+          sc[t] = s_val;
+          if (s_val > max_s)
+            max_s = s_val;
+        }
+        float sum_exp = 0.0f;
+        for (unsigned t = 0u; t < len; t++) {
+          float w = exponential(sc[t] - max_s);
+          sc[t] = w;
+          sum_exp += w;
+        }
+        float inv_sum = 1.0f / sum_exp;
+        float *out_h = qwen_scratch_c.full.attended[b] + h * MTP_HEAD_DIM;
+        for (unsigned d = 0u; d < MTP_HEAD_DIM; d++)
+          out_h[d] = 0.0f;
+        for (unsigned t = 0u; t < len; t++) {
+          float w = sc[t] * inv_sum;
+          const uint16_t *vt =
+              t < prefix_len
+                  ? (v_sh + (size_t)t * MTP_HEAD_DIM)
+                  : (v_priv_head + (size_t)(t - prefix_len) * MTP_HEAD_DIM);
+          for (unsigned d = 0u; d < MTP_HEAD_DIM; d++)
+            out_h[d] += w * half_value[vt[d]];
+        }
+        const float *gh =
+            qwen_scratch_a.q_full[b] + h * (MTP_HEAD_DIM * 2u) + MTP_HEAD_DIM;
+        for (unsigned d = 0u; d < MTP_HEAD_DIM; d++)
+          out_h[d] *= sigmoid_f(gh[d]);
+        prepare_q8_k_batch_block_alt(out_h, h, b);
+      }
+    }
+  }
+}
+
+static void mtp_mr_step_batch_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned batch_n = mtp_mr_step_ctx.batch_n;
+  int use_f32_h = mtp_mr_step_ctx.use_f32_h;
+  unsigned sense = 0u;
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+  const float *emb_norm_w = tensor_f32(mtp_pre_fc_norm_emb);
+  const float *hid_norm_w = tensor_f32(mtp_pre_fc_norm_hid);
+
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    unsigned tok = mtp_mr_step_ctx.tok[b];
+    unsigned pos = mtp_mr_step_ctx.pos[b];
+    unsigned r = mtp_mr_step_ctx.req_idx[b];
+    unsigned s = mtp_mr_step_ctx.slot_idx[b];
+
+    dequant_row_q6_k(mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES, tmp,
+                     MTP_HIDDEN);
+    rms_norm(tmp, tmp, emb_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
+    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+      prepare_q8_k_batch_block(tmp + bi * 256u, bi, b);
+
+    if (use_f32_h) {
+      rms_norm(tmp, mtp_mr_h_state[r], hid_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
+    } else {
+      mtp_load_f16_to_f32(tmp, mtp_mr_target_h_ptr(s, pos), MTP_HIDDEN);
+      rms_norm(tmp, tmp, hid_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
+    }
+    for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
+      prepare_q8_k_batch_block(tmp + bi * 256u, (MTP_HIDDEN / 256u) + bi, b);
+
+    for (unsigned d = 0u; d < MTP_ROPE_HALF; d++) {
+      sincos_f((double)pos * (double)rope_inv_freq[d], &rope_sin_batch[b][d],
+               &rope_cos_batch[b][d]);
+    }
+  }
+  smp_barrier_reset(&sense);
+
+  // 1. Batched fc across all active slots (1 weight read).
+  matvec_batch_worker_direct(tid, mtp_fc, &x_batch[0][0], MTP_HIDDEN, batch_n);
+  smp_barrier_reset(&sense);
+
+  // 2. input_ln + fused Q/K/V projection (1 weight read).
+  const float *in_ln = tensor_f32(mtp_input_ln);
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    rms_norm(normed_batch[b], x_batch[b], in_ln, MTP_HIDDEN, QWEN_RMS_EPS);
+    prepare_q8_k_batch_slot(normed_batch[b], b, MTP_HIDDEN);
+  }
+  if (tid == 0u) {
+    mv_batch_n = batch_n;
+    mv_multi_t[0] = mtp_q_proj;
+    mv_multi_t[1] = mtp_k_proj;
+    mv_multi_t[2] = mtp_v_proj;
+    mv_multi_out[0] = &qwen_scratch_a.q_full[0][0];
+    mv_multi_out[1] = &qwen_scratch_c.full.k[0][0];
+    mv_multi_out[2] = &qwen_scratch_c.full.v[0][0];
+    mv_multi_strides[0] = QWEN_Q_FULL_STRIDE;
+    mv_multi_strides[1] = MTP_KV_DIM;
+    mv_multi_strides[2] = MTP_KV_DIM;
+    mv_multi_offsets[0] = 0u;
+    mv_multi_offsets[1] = mtp_q_proj.rows;
+    mv_multi_offsets[2] = mtp_q_proj.rows + mtp_k_proj.rows;
+    mv_multi_offsets[3] = mtp_q_proj.rows + mtp_k_proj.rows + mtp_v_proj.rows;
+    mv_multi_count = 3u;
+  }
+  smp_barrier_reset(&sense);
+
+  matvec_batch_multi_worker(tid);
+  smp_barrier_reset(&sense);
+
+  // 3. Per-slot split shared/private KV full attention + alt Q8_K prep.
+  mtp_full_attn_batch_multireq_worker(tid, batch_n);
+  smp_barrier_reset_swap_q8k_batch(&sense);
+
+  // 4. o_proj (1 weight read).
+  matvec_batch_worker_direct(tid, mtp_o_proj, &tmp_batch[0][0], MTP_HIDDEN,
+                             batch_n);
+  smp_barrier_reset(&sense);
+
+  // 5. post_attn_ln + SwiGLU gate/up (1 weight read).
+  const float *pn = tensor_f32(mtp_post_attn_ln);
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], pn, MTP_HIDDEN,
+                 QWEN_RMS_EPS);
+    prepare_q8_k_batch_slot(normed_batch[b], b, MTP_HIDDEN);
+  }
+  smp_barrier_reset(&sense);
+
+  matvec_batch_swiglu_worker_direct(tid, mtp_gate_proj, mtp_up_proj,
+                                    &qwen_scratch_a.ffn_gate[0][0], MTP_FFN,
+                                    batch_n, 1);
+  smp_barrier_reset_swap_q8k_batch(&sense);
+
+  // 6. down_proj (1 weight read).
+  matvec_batch_worker_direct(tid, mtp_down_proj, &tmp_batch[0][0], MTP_HIDDEN,
+                             batch_n);
+  smp_barrier_reset(&sense);
+
+  // 7. final_norm + save per-slot autoregressive h_state + batched shortlist.
+  const float *fn = tensor_f32(mtp_final_norm);
+  for (unsigned b = tid; b < batch_n; b += nw) {
+    unsigned r = mtp_mr_step_ctx.req_idx[b];
+    add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], fn, MTP_HIDDEN,
+                 QWEN_RMS_EPS);
+    copy_bytes_single(mtp_mr_h_state[r], normed_batch[b],
+                      MTP_HIDDEN * sizeof(float));
+    prepare_q8_k_batch_slot(normed_batch[b], b, MTP_HIDDEN);
+  }
+  smp_barrier_reset(&sense);
+
+  mtp_lm_head_shortlist_batch_worker(tid, batch_n);
+}
+
+static unsigned mtp_draft_batch_multireq(
+    uint32_t n_reqs, uint32_t shared_prefix_len, const uint32_t *slot_ids,
+    const uint32_t *base_positions, const uint32_t *cur_tokens,
+    const uint32_t *max_draft_counts, int ignore_eos,
+    uint32_t *draft_counts_out, uint32_t *drafts_out) {
+  if (!draft_counts_out || !drafts_out || n_reqs == 0u ||
+      n_reqs > AIAH_MAX_CONCURRENT_REQS)
+    return 0u;
+  for (uint32_t r = 0u; r < n_reqs; r++)
+    draft_counts_out[r] = 0u;
+  if (!mtp_enabled || !mtp_mr_ready || !slot_ids || !base_positions ||
+      !cur_tokens || !max_draft_counts)
+    return 0u;
+
+  unsigned max_k_req[AIAH_MAX_CONCURRENT_REQS];
+  unsigned max_steps = 0u;
+  for (uint32_t r = 0u; r < n_reqs; r++) {
+    uint32_t sid = slot_ids[r];
+    uint32_t bp = base_positions[r];
+    unsigned mk = max_draft_counts[r];
+    if (sid == 0u || sid > AIAH_MAX_CONCURRENT_REQS || bp == 0u ||
+        bp < shared_prefix_len || bp + 1u >= mtp_active_context ||
+        cur_tokens[r] >= MTP_VOCAB) {
+      max_k_req[r] = 0u;
+      continue;
+    }
+    unsigned s = sid - 1u;
+    if (mtp_mr_slot_shared_len[s] != shared_prefix_len) {
+      max_k_req[r] = 0u;
+      continue;
+    }
+    // Verify target hidden state at bp - 1 is within captured FP16 buffer bounds
+    // and cap draft horizon so target verification stays within RAM cache slots.
+    unsigned h_pos = bp - 1u;
+    if (h_pos < shared_prefix_len) {
+      if (h_pos >= mtp_active_context) {
+        max_k_req[r] = 0u;
+        continue;
+      }
+    } else if (h_pos - shared_prefix_len >= MTP_RAM_CACHE_MAX_TOKENS) {
+      max_k_req[r] = 0u;
+      continue;
+    }
+    unsigned rel_bp = bp - shared_prefix_len;
+    if (rel_bp + 1u >= MTP_RAM_CACHE_MAX_TOKENS) {
+      max_k_req[r] = 0u;
+      continue;
+    }
+    if (mk > AIAH_MULTIREQ_MAX_SPEC_PER_REQ - 1u)
+      mk = AIAH_MULTIREQ_MAX_SPEC_PER_REQ - 1u;
+    unsigned fit_ctx = mtp_active_context - 1u - bp;
+    if (mk > fit_ctx)
+      mk = fit_ctx;
+    unsigned fit_ram = MTP_RAM_CACHE_MAX_TOKENS - 1u - rel_bp;
+    if (mk > fit_ram)
+      mk = fit_ram;
+    unsigned priv_base = mtp_mr_slot_priv_base[s];
+    if (h_pos < priv_base || (h_pos - priv_base) >= MTP_MR_PRIV_KV_SLOTS) {
+      max_k_req[r] = 0u;
+      continue;
+    }
+    unsigned fit_priv = MTP_MR_PRIV_KV_SLOTS - (h_pos - priv_base);
+    if (mk > fit_priv)
+      mk = fit_priv;
+    max_k_req[r] = mk;
+    if (mk > max_steps)
+      max_steps = mk;
+    if (mk > 0u)
+      mtp_dyn_add_token(cur_tokens[r]);
+  }
+  if (max_steps == 0u)
+    return 0u;
+
+  // Phase A: lazily fill shared prefix MTP KV [0 .. shared_prefix_len - 2] ONCE.
+  if (shared_prefix_len > 1u && shared_prefix_len <= mtp_mr_shared_tok_len &&
+      shared_prefix_len <= MTP_RAM_CACHE_MAX_TOKENS &&
+      shared_prefix_len <= mtp_active_context &&
+      mtp_mr_shared_kv_filled < shared_prefix_len - 1u) {
+    mtp_kv_start = 0u;
+    mtp_pos = mtp_mr_shared_kv_filled;
+    mtp_kv_fill_only(mtp_mr_shared_tok, shared_prefix_len - 1u);
+    mtp_mr_shared_kv_filled = shared_prefix_len - 1u;
+  }
+
+  const uint8_t *saved_wb = weights_base;
+  int saved_u8 = quant_batch_u8_act;
+  mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
+  weights_base = mtp_weights_base;
+  int all_q6k = (mtp_fc.type == GGML_TYPE_Q6_K &&
+                 mtp_q_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_k_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_v_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_o_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_gate_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_up_proj.type == GGML_TYPE_Q6_K &&
+                 mtp_down_proj.type == GGML_TYPE_Q6_K);
+  quant_batch_u8_act =
+      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) && all_q6k) ? 1
+                                                                          : 0;
+  mtp_lm_ignore_eos = ignore_eos;
+
+  // Phase B: batched target-backed KV catch-up across all active slots up to
+  // base_positions[r] - 2 (reading mtp_fc/k_proj/v_proj ONCE per chunk).
+  for (uint32_t r = 0u; r < n_reqs; r++) {
+    if (max_k_req[r] == 0u)
+      continue;
+    unsigned s = slot_ids[r] - 1u;
+    unsigned target_kv_pos = base_positions[r] - 1u;
+    if (mtp_mr_slot_pos[s] > target_kv_pos)
+      mtp_mr_slot_pos[s] = target_kv_pos;
+    if (mtp_mr_slot_pos[s] < mtp_mr_slot_priv_base[s])
+      mtp_mr_slot_pos[s] = mtp_mr_slot_priv_base[s];
+  }
+  for (;;) {
+    unsigned n_items = 0u;
+    for (uint32_t r = 0u; r < n_reqs && n_items < AIAH_PREFILL_BATCH; r++) {
+      if (max_k_req[r] == 0u)
+        continue;
+      unsigned s = slot_ids[r] - 1u;
+      unsigned target_kv_pos = base_positions[r] - 1u;
+      unsigned shared_len = mtp_mr_slot_shared_len[s];
+      while (mtp_mr_slot_pos[s] < target_kv_pos &&
+             n_items < AIAH_PREFILL_BATCH) {
+        unsigned p = mtp_mr_slot_pos[s];
+        unsigned next_p = p + 1u;
+        int h_ok = (p < shared_len)
+                       ? (p < mtp_active_context)
+                       : ((p - shared_len) < MTP_RAM_CACHE_MAX_TOKENS);
+        uint32_t ntok = MTP_VOCAB;
+        if (h_ok) {
+          if (next_p < shared_len && next_p < mtp_mr_shared_tok_len &&
+              next_p < MTP_RAM_CACHE_MAX_TOKENS) {
+            ntok = mtp_mr_shared_tok[next_p];
+          } else if (next_p >= shared_len &&
+                     (next_p - shared_len) < mtp_mr_slot_tok_len[s] &&
+                     (next_p - shared_len) < MTP_RAM_CACHE_MAX_TOKENS) {
+            ntok = mtp_mr_slot_tok[s][next_p - shared_len];
+          }
+        }
+        if (ntok >= MTP_VOCAB) {
+          // Missing token history or uncaptured hidden state: discard any
+          // queued partial catch-up for slot `s` and start a clean window at
+          // target_kv_pos so attention never reads uninitialized KV holes.
+          unsigned dst_i = 0u;
+          for (unsigned src_i = 0u; src_i < n_items; src_i++) {
+            if (mtp_mr_kv_items[src_i].slot_idx != (uint8_t)s)
+              mtp_mr_kv_items[dst_i++] = mtp_mr_kv_items[src_i];
+          }
+          n_items = dst_i;
+          mtp_mr_slot_kv_start[s] = target_kv_pos;
+          mtp_mr_slot_priv_base[s] = target_kv_pos;
+          mtp_mr_slot_pos[s] = target_kv_pos;
+          break;
+        }
+        mtp_mr_kv_items[n_items].slot_idx = (uint8_t)s;
+        mtp_mr_kv_items[n_items].pos = p;
+        mtp_mr_kv_items[n_items].next_tok = ntok;
+        n_items++;
+        mtp_mr_slot_pos[s] = p + 1u;
+      }
+    }
+    if (n_items == 0u)
+      break;
+    mtp_mr_kv_count = n_items;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(mtp_mr_kv_fill_worker);
+  }
+
+  // Phase C: batched autoregressive MTP steps d = 0 .. max_steps - 1.
+  uint32_t per_slot_drafts[AIAH_MAX_CONCURRENT_REQS]
+                          [AIAH_MULTIREQ_MAX_SPEC_PER_REQ];
+  uint32_t per_slot_k[AIAH_MAX_CONCURRENT_REQS] = {0u};
+  float per_slot_conf[AIAH_MAX_CONCURRENT_REQS];
+  int per_slot_active[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t per_slot_tok[AIAH_MAX_CONCURRENT_REQS];
+  for (uint32_t r = 0u; r < n_reqs; r++) {
+    per_slot_conf[r] = 1.0f;
+    per_slot_active[r] = (max_k_req[r] > 0u) ? 1 : 0;
+    per_slot_tok[r] = cur_tokens[r];
+  }
+
+  unsigned nw = ap_workers + 1u;
+  for (unsigned d = 0u; d < max_steps; d++) {
+    unsigned batch_n = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      if (!per_slot_active[r] || d >= max_k_req[r])
+        continue;
+      mtp_mr_step_ctx.req_idx[batch_n] = r;
+      mtp_mr_step_ctx.slot_idx[batch_n] = slot_ids[r] - 1u;
+      mtp_mr_step_ctx.pos[batch_n] = (base_positions[r] - 1u) + d;
+      mtp_mr_step_ctx.tok[batch_n] = per_slot_tok[r];
+      batch_n++;
+    }
+    if (batch_n == 0u)
+      break;
+    mtp_mr_step_ctx.batch_n = batch_n;
+    mtp_mr_step_ctx.use_f32_h = (d > 0u) ? 1 : 0;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(mtp_mr_step_batch_worker);
+
+    // Step d == 0 wrote exact target-backed KV at base_positions[r] - 1;
+    // advance committed mtp_mr_slot_pos[s] to base_positions[r]. Temporary
+    // steps d >= 1 never advance mtp_mr_slot_pos[s] (0.000 ms rollback!).
+    if (d == 0u) {
+      for (unsigned b = 0u; b < batch_n; b++) {
+        unsigned r = mtp_mr_step_ctx.req_idx[b];
+        unsigned s = mtp_mr_step_ctx.slot_idx[b];
+        mtp_mr_slot_pos[s] = base_positions[r];
+      }
+    }
+
+    for (unsigned b = 0u; b < batch_n; b++) {
+      unsigned r = mtp_mr_step_ctx.req_idx[b];
+      unsigned best_id = 0u;
+      float best_val = -1e30f;
+      float second_val = -1e30f;
+      unsigned found = 0u;
+      for (unsigned t = 0u; t < nw; t++) {
+        unsigned tf = mtp_mr_lm_found[t][b];
+        if (!tf)
+          continue;
+        mtp_mr_top2_update(&best_id, &best_val, &second_val, &found,
+                           mtp_mr_lm_best_id[t][b], mtp_mr_lm_best_val[t][b]);
+        if (tf >= 2u) {
+          float sv = mtp_mr_lm_second_val[t][b];
+          if (found == 1u || sv > second_val) {
+            second_val = sv;
+            found = 2u;
+          }
+        }
+      }
+      if (!found || best_id >= MTP_VOCAB) {
+        per_slot_active[r] = 0;
+        continue;
+      }
+      float margin_d =
+          (found >= 2u)
+              ? (best_val > second_val ? (best_val - second_val) : 0.0f)
+              : 10.0f;
+      per_slot_drafts[r][per_slot_k[r]++] = best_id;
+      per_slot_tok[r] = best_id;
+
+      if (model_end_of_generation(best_id) ||
+          (mtp_end_think_token > 0u && best_id == mtp_end_think_token) ||
+          per_slot_k[r] >= max_k_req[r]) {
+        per_slot_active[r] = 0;
+      } else {
+        if (d == 0u)
+          per_slot_conf[r] = sigmoid_f(margin_d);
+        else
+          per_slot_conf[r] *= 0.94f * sigmoid_f(margin_d);
+        if (!(margin_d >= 0.65f && per_slot_conf[r] >= 0.24f))
+          per_slot_active[r] = 0;
+      }
+    }
+  }
+
+  quant_batch_u8_act = saved_u8;
+  weights_base = saved_wb;
+
+  unsigned total_drafted = 0u;
+  for (uint32_t r = 0u; r < n_reqs; r++) {
+    uint32_t k = per_slot_k[r];
+    if (total_drafted + k > AIAH_MULTIREQ_MAX_SPEC_TOTAL)
+      k = AIAH_MULTIREQ_MAX_SPEC_TOTAL - total_drafted;
+    draft_counts_out[r] = k;
+    for (uint32_t j = 0u; j < k; j++)
+      drafts_out[total_drafted + j] = per_slot_drafts[r][j];
+    total_drafted += k;
+  }
+  return total_drafted;
 }
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL

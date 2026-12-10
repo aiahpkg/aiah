@@ -30,6 +30,10 @@ const MIN_CANDIDATE_CHARS = 3
 const MAX_CANDIDATE_CHARS = 256
 const MAX_UINT32 = 0xff_ff_ff_ff
 const MAX_UINT16 = 0xff_ff
+const MAX_SCHEMA_WALK_DEPTH = 8
+const MAX_SCHEMA_WALK_NODES = 128
+const MAX_SCHEMA_ENUM_VALUES = 16
+const MAX_JSON_UNESCAPE_CHARS = 262_144
 
 interface CandidateStats {
   count: number
@@ -175,6 +179,401 @@ function extractJsonKeys(promptText: string, add: AddCandidate): void {
   }
 }
 
+function extractHunkHeaders(lines: readonly string[], add: AddCandidate): void {
+  const hunkRe = /^(@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@)(?:\s+(.*))?$/
+  for (const line of lines) {
+    if (!line.startsWith('@@ ')) {
+      continue
+    }
+    const match = hunkRe.exec(line)
+    if (match === null) {
+      continue
+    }
+    if (match[1] !== undefined) {
+      add(match[1], 4)
+    }
+    const context = match[2]?.trim()
+    if (context !== undefined && context.length >= 4 && context.length <= 180) {
+      add(context, 5)
+    }
+  }
+}
+
+function extractIdentifierPaths(promptText: string, add: AddCandidate): void {
+  const dottedRe =
+    /\b([A-Za-z_$][A-Za-z0-9_$]*(?:\??\.[A-Za-z_$][A-Za-z0-9_$]+){1,4})\b/g
+  for (const match of promptText.matchAll(dottedRe)) {
+    const ident = match[1]
+    if (ident !== undefined && ident.length >= 5 && ident.length <= 96) {
+      add(ident, 4)
+    }
+  }
+
+  const scopedRe =
+    /\b([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]+){1,4})\b/g
+  for (const match of promptText.matchAll(scopedRe)) {
+    const ident = match[1]
+    if (ident !== undefined && ident.length >= 5 && ident.length <= 96) {
+      add(ident, 4)
+    }
+  }
+
+  const compoundRe = /\b([A-Za-z_$][A-Za-z0-9_$]{7,63})\b/g
+  for (const match of promptText.matchAll(compoundRe)) {
+    const ident = match[1]
+    if (
+      ident !== undefined &&
+      (ident.includes('_') || /[a-z][A-Z]/.test(ident))
+    ) {
+      add(ident, 3)
+    }
+  }
+}
+
+function maybeUnescapeJsonDiff(promptText: string): string | null {
+  if (
+    promptText.length > MAX_JSON_UNESCAPE_CHARS ||
+    !promptText.includes('\\n')
+  ) {
+    return null
+  }
+  const hasEscapedDiff =
+    promptText.includes('diff --git ') ||
+    promptText.includes('+++ b/') ||
+    promptText.includes('--- a/') ||
+    promptText.includes('@@ ')
+  if (!hasEscapedDiff) {
+    return null
+  }
+  return promptText.replace(/\\(r\\n|n|t|"|\\)/g, (_m, seq: string) => {
+    if (seq === 'r\\n' || seq === 'n') {
+      return '\n'
+    }
+    if (seq === 't') {
+      return '\t'
+    }
+    if (seq === '"') {
+      return '"'
+    }
+    return '\\'
+  })
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function schemaValueOpener(propSchema: unknown): string {
+  if (!isPlainRecord(propSchema)) {
+    return ''
+  }
+  if (typeof propSchema['const'] === 'string') {
+    return '"'
+  }
+  const rawEnum = propSchema['enum']
+  if (
+    Array.isArray(rawEnum) &&
+    rawEnum.length > 0 &&
+    rawEnum.every(v => typeof v === 'string')
+  ) {
+    return '"'
+  }
+  const rawType = propSchema['type']
+  const primary = Array.isArray(rawType)
+    ? rawType.find(t => t !== 'null')
+    : rawType
+  if (primary === 'string') {
+    return '"'
+  }
+  if (primary === 'array') {
+    return '['
+  }
+  if (primary === 'object') {
+    return '{'
+  }
+  return ''
+}
+
+function unwrapSchemaRoot(
+  responseFormat: unknown,
+): Record<string, unknown> | null {
+  if (!isPlainRecord(responseFormat)) {
+    return null
+  }
+  if (responseFormat['type'] === 'json_schema') {
+    const envelope = responseFormat['json_schema']
+    if (isPlainRecord(envelope) && isPlainRecord(envelope['schema'])) {
+      return envelope['schema']
+    }
+    return null
+  }
+  if (
+    Object.hasOwn(responseFormat, 'properties') ||
+    Object.hasOwn(responseFormat, 'oneOf') ||
+    Object.hasOwn(responseFormat, 'anyOf') ||
+    Object.hasOwn(responseFormat, 'allOf') ||
+    Object.hasOwn(responseFormat, 'items') ||
+    Object.hasOwn(responseFormat, '$defs') ||
+    Object.hasOwn(responseFormat, 'definitions')
+  ) {
+    return responseFormat
+  }
+  return null
+}
+
+interface SchemaPropertyCtx {
+  readonly key: string
+  readonly keyJson: string
+  readonly isFirstRequired: boolean
+  readonly isSingleClosedObject: boolean
+  readonly prevWasString: boolean
+  readonly nextKeyJson: string | undefined
+  readonly nextOpener: string
+}
+
+function firstRequiredObjectProperty(
+  schema: unknown,
+): { readonly keyJson: string; readonly opener: string } | null {
+  if (!isPlainRecord(schema)) {
+    return null
+  }
+  const rawProps = schema['properties']
+  if (!isPlainRecord(rawProps)) {
+    return null
+  }
+  const rawRequired = Array.isArray(schema['required'])
+    ? (schema['required'].filter(k => typeof k === 'string') as string[])
+    : []
+  const firstKey = orderedSchemaPropertyKeys(rawProps, rawRequired)[0]
+  if (firstKey === undefined || firstKey.length === 0 || firstKey.length > 64) {
+    return null
+  }
+  return {
+    keyJson: JSON.stringify(firstKey),
+    opener: schemaValueOpener(rawProps[firstKey]),
+  }
+}
+
+function recordLiteralPropertyValue(
+  ctx: SchemaPropertyCtx,
+  valJson: string,
+  add: AddCandidate,
+): void {
+  add(`${ctx.keyJson}:${valJson}`, 6)
+  if (ctx.isSingleClosedObject) {
+    add(`{${ctx.keyJson}:${valJson}}`, 7)
+  } else if (ctx.nextKeyJson !== undefined) {
+    const tail = `${ctx.keyJson}:${valJson},${ctx.nextKeyJson}:${ctx.nextOpener}`
+    add(ctx.isFirstRequired ? `{${tail}` : tail, ctx.isFirstRequired ? 7 : 6)
+  }
+}
+
+function recordPropertyConstAndEnumCandidates(
+  ctx: SchemaPropertyCtx,
+  propSchema: Record<string, unknown>,
+  add: AddCandidate,
+): void {
+  const constVal = propSchema['const']
+  if (
+    typeof constVal === 'string' &&
+    constVal.length > 0 &&
+    constVal.length <= 64
+  ) {
+    recordLiteralPropertyValue(ctx, JSON.stringify(constVal), add)
+  }
+  const enumVals = propSchema['enum']
+  if (!Array.isArray(enumVals)) {
+    return
+  }
+  const cap = Math.min(enumVals.length, MAX_SCHEMA_ENUM_VALUES)
+  for (let i = 0; i < cap; i++) {
+    const item = enumVals[i]
+    if (typeof item !== 'string' || item.length === 0 || item.length > 64) {
+      continue
+    }
+    const itemJson = JSON.stringify(item)
+    recordLiteralPropertyValue(ctx, itemJson, add)
+    if (item.length >= 3) {
+      add(itemJson, 5)
+    }
+  }
+}
+
+function recordPropertySchemaCandidates(
+  ctx: SchemaPropertyCtx,
+  propSchema: unknown,
+  add: AddCandidate,
+): void {
+  const opener = schemaValueOpener(propSchema)
+  add(`${ctx.keyJson}:${opener}`, 6)
+  if (opener !== '') {
+    add(`${ctx.keyJson}:`, 5)
+  }
+  add(
+    ctx.isFirstRequired
+      ? `{${ctx.keyJson}:${opener}`
+      : `,${ctx.keyJson}:${opener}`,
+    6,
+  )
+  if (!ctx.isFirstRequired && ctx.prevWasString) {
+    add(`",${ctx.keyJson}:${opener}`, 6)
+  }
+  if (!isPlainRecord(propSchema)) {
+    return
+  }
+  if (opener === '[' && Object.hasOwn(propSchema, 'items')) {
+    const firstItem = firstRequiredObjectProperty(propSchema['items'])
+    if (firstItem !== null) {
+      const arrayPrefix = `${ctx.keyJson}:[{${firstItem.keyJson}:${firstItem.opener}`
+      add(arrayPrefix, 7)
+      if (ctx.isFirstRequired) {
+        add(`{${arrayPrefix}`, 7)
+      }
+    }
+  }
+  recordPropertyConstAndEnumCandidates(ctx, propSchema, add)
+}
+
+function orderedSchemaPropertyKeys(
+  rawProps: Record<string, unknown>,
+  required: readonly string[],
+): string[] {
+  const ordered: string[] = []
+  const seen = new Set<string>()
+  for (const k of required) {
+    if (Object.hasOwn(rawProps, k) && !seen.has(k)) {
+      seen.add(k)
+      ordered.push(k)
+    }
+  }
+  for (const k of Object.keys(rawProps)) {
+    if (!seen.has(k)) {
+      seen.add(k)
+      ordered.push(k)
+    }
+  }
+  return ordered
+}
+
+function walkSchemaProperties(
+  node: Record<string, unknown>,
+  rawProps: Record<string, unknown>,
+  depth: number,
+  budget: { remaining: number },
+  add: AddCandidate,
+): void {
+  const rawRequired = Array.isArray(node['required'])
+    ? (node['required'].filter(k => typeof k === 'string') as string[])
+    : []
+  const orderedKeys = orderedSchemaPropertyKeys(rawProps, rawRequired)
+  const isSingleClosedObject =
+    orderedKeys.length === 1 &&
+    rawRequired.length === 1 &&
+    node['additionalProperties'] === false
+
+  for (let i = 0; i < orderedKeys.length; i++) {
+    const key = orderedKeys[i]!
+    if (key.length === 0 || key.length > 64) {
+      continue
+    }
+    const propSchema = rawProps[key]
+    const prevKey = i > 0 ? orderedKeys[i - 1] : undefined
+    const prevWasString =
+      prevKey !== undefined && schemaValueOpener(rawProps[prevKey]) === '"'
+    const nextKey = orderedKeys[i + 1]
+    const nextOpener =
+      nextKey !== undefined ? schemaValueOpener(rawProps[nextKey]) : ''
+    recordPropertySchemaCandidates(
+      {
+        key,
+        keyJson: JSON.stringify(key),
+        isFirstRequired: i === 0 && rawRequired.includes(key),
+        isSingleClosedObject,
+        prevWasString,
+        nextKeyJson:
+          nextKey !== undefined ? JSON.stringify(nextKey) : undefined,
+        nextOpener,
+      },
+      propSchema,
+      add,
+    )
+    walkSchemaCandidates(propSchema, depth + 1, budget, add)
+  }
+}
+
+function walkSchemaCandidates(
+  node: unknown,
+  depth: number,
+  budget: { remaining: number },
+  add: AddCandidate,
+): void {
+  if (
+    depth > MAX_SCHEMA_WALK_DEPTH ||
+    budget.remaining <= 0 ||
+    !isPlainRecord(node)
+  ) {
+    return
+  }
+  budget.remaining -= 1
+
+  for (const branchKey of ['oneOf', 'anyOf', 'allOf'] as const) {
+    const branches = node[branchKey]
+    if (Array.isArray(branches)) {
+      for (const branch of branches) {
+        walkSchemaCandidates(branch, depth + 1, budget, add)
+      }
+    }
+  }
+
+  for (const defsKey of ['$defs', 'definitions'] as const) {
+    const defs = node[defsKey]
+    if (isPlainRecord(defs)) {
+      for (const defSchema of Object.values(defs)) {
+        walkSchemaCandidates(defSchema, depth + 1, budget, add)
+      }
+    }
+  }
+
+  const rawProps = node['properties']
+  if (isPlainRecord(rawProps)) {
+    walkSchemaProperties(node, rawProps, depth, budget, add)
+  }
+  if (Object.hasOwn(node, 'items')) {
+    walkSchemaCandidates(node['items'], depth + 1, budget, add)
+  }
+  if (isPlainRecord(node['additionalProperties'])) {
+    walkSchemaCandidates(node['additionalProperties'], depth + 1, budget, add)
+  }
+}
+
+/**
+ * Extracts deterministic JSON key-colon-quote patterns, enum/const transitions,
+ * and closed-object skeletons from a `response_format.json_schema` envelope or
+ * raw JSON schema object.
+ */
+export function extractSchemaTrieCandidates(
+  responseFormat: unknown,
+  maxCandidates = DEFAULT_MAX_CANDIDATES,
+): string[] {
+  const root = unwrapSchemaRoot(responseFormat)
+  if (root === null || maxCandidates <= 0) {
+    return []
+  }
+  const limit = Math.floor(maxCandidates)
+  if (!Number.isFinite(limit) || limit <= 0) {
+    return []
+  }
+  const candidates = new Map<string, CandidateStats>()
+  const add: AddCandidate = (raw, weight) => {
+    addNormalizedCandidate(candidates, raw, weight)
+  }
+  walkSchemaCandidates(root, 0, { remaining: MAX_SCHEMA_WALK_NODES }, add)
+  return Array.from(candidates.entries())
+    .toSorted(compareCandidates)
+    .slice(0, limit)
+    .map(([text]) => text)
+}
+
 function specificityScore(text: string): number {
   let bonus = Math.min(text.length, 48) * 0.25
   if (text.includes('/')) {
@@ -213,18 +612,21 @@ function compareCandidates(
 }
 
 /**
- * Extracts high-value code and PR-review spans from a prompt or unified diff,
+ * Extracts high-value code, hunk, symbol, schema, and PR-review spans from a
+ * prompt or unified diff (plus optional `response_format.json_schema`),
  * deduplicated and prioritized by frequency and specificity.
  */
 export function extractDiffTrieCandidates(
   promptText: string,
   maxCandidates = DEFAULT_MAX_CANDIDATES,
+  responseFormat?: unknown,
 ): string[] {
-  if (promptText.length === 0 || maxCandidates <= 0) {
-    return []
-  }
   const limit = Math.floor(maxCandidates)
   if (!Number.isFinite(limit) || limit <= 0) {
+    return []
+  }
+  const schemaRoot = unwrapSchemaRoot(responseFormat)
+  if (promptText.length === 0 && schemaRoot === null) {
     return []
   }
 
@@ -233,13 +635,36 @@ export function extractDiffTrieCandidates(
     addNormalizedCandidate(candidates, raw, weight)
   }
 
-  const lines = promptText.split(/\r?\n/)
-  extractDiffHeaderPaths(lines, add)
-  extractChangedHunkLines(lines, add)
-  extractBacktickSpans(promptText, add)
-  extractFilePaths(promptText, add)
-  extractDeclarations(lines, add)
-  extractJsonKeys(promptText, add)
+  if (promptText.length > 0) {
+    const lines = promptText.split(/\r?\n/)
+    extractDiffHeaderPaths(lines, add)
+    extractHunkHeaders(lines, add)
+    extractChangedHunkLines(lines, add)
+    extractBacktickSpans(promptText, add)
+    extractFilePaths(promptText, add)
+    extractDeclarations(lines, add)
+    extractIdentifierPaths(promptText, add)
+    extractJsonKeys(promptText, add)
+
+    const unescaped = maybeUnescapeJsonDiff(promptText)
+    if (unescaped !== null) {
+      const unescapedLines = unescaped.split(/\r?\n/)
+      extractDiffHeaderPaths(unescapedLines, add)
+      extractHunkHeaders(unescapedLines, add)
+      extractChangedHunkLines(unescapedLines, add)
+      extractDeclarations(unescapedLines, add)
+      extractIdentifierPaths(unescaped, add)
+    }
+  }
+
+  if (schemaRoot !== null) {
+    walkSchemaCandidates(
+      schemaRoot,
+      0,
+      { remaining: MAX_SCHEMA_WALK_NODES },
+      add,
+    )
+  }
 
   return Array.from(candidates.entries())
     .toSorted(compareCandidates)

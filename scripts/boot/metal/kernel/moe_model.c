@@ -176,6 +176,27 @@ static uint16_t *moe_kv_v[MOE_MAX_LAYERS];
 static float *moe_scores;
 static unsigned moe_active_context;
 
+// Zero-weight Top-2 Self-Speculative Decoding shortlist state (~21 KiB .bss).
+// Scores contiguous ASCII/common base rows [0 .. MOE_DRAFT_SHORTLIST_BASE - 1]
+// plus up to MOE_DRAFT_DYN_CAP prompt/emitted/EOS token IDs directly in-place
+// on moe_output / moe_embeddings with zero extra model weights (0 MB download).
+enum {
+  MOE_DRAFT_TOP_K = 2u,
+  MOE_DRAFT_SHORTLIST_BASE = 8192u,
+  MOE_DRAFT_DYN_CAP = 512u,
+  MOE_DRAFT_BITMAP_BYTES = (MOE_MAX_VOCAB + 7u) / 8u,
+  MOE_SELF_SPEC_MAX_K = 4u,
+};
+
+static uint32_t moe_draft_dyn_ids[MOE_DRAFT_DYN_CAP];
+static uint8_t moe_draft_dyn_bitmap[MOE_DRAFT_BITMAP_BYTES];
+static unsigned moe_draft_dyn_count;
+static unsigned moe_draft_dyn_evict_idx;
+static unsigned moe_draft_tid_best_id[MAX_WORKERS + 1u];
+static float moe_draft_tid_best_val[MAX_WORKERS + 1u];
+static float moe_draft_tid_second_val[MAX_WORKERS + 1u];
+static unsigned moe_draft_tid_found[MAX_WORKERS + 1u];
+
 // ---------------------------------------------------------------------------
 // 9-symbol model contract helpers
 // ---------------------------------------------------------------------------
@@ -188,6 +209,47 @@ static inline int model_end_of_generation(unsigned id) {
 }
 
 static inline unsigned model_vocab_size(void) { return moe_n_vocab; }
+
+static inline __attribute__((unused)) void
+moe_draft_dyn_add_token(uint32_t tok) {
+  if (tok < MOE_DRAFT_SHORTLIST_BASE || tok >= moe_n_vocab ||
+      tok >= MOE_MAX_VOCAB)
+    return;
+  uint32_t byte_i = tok >> 3;
+  uint8_t bit = (uint8_t)(1u << (tok & 7u));
+  if (moe_draft_dyn_bitmap[byte_i] & bit)
+    return;
+  unsigned slot;
+  if (moe_draft_dyn_count < MOE_DRAFT_DYN_CAP) {
+    slot = moe_draft_dyn_count++;
+  } else {
+    if (moe_draft_dyn_evict_idx >= MOE_DRAFT_DYN_CAP)
+      moe_draft_dyn_evict_idx = 0u;
+    slot = moe_draft_dyn_evict_idx++;
+    if (moe_draft_dyn_evict_idx >= MOE_DRAFT_DYN_CAP)
+      moe_draft_dyn_evict_idx = 0u;
+    uint32_t old_tok = moe_draft_dyn_ids[slot];
+    if (old_tok < MOE_MAX_VOCAB)
+      moe_draft_dyn_bitmap[old_tok >> 3] &= (uint8_t)~(1u << (old_tok & 7u));
+  }
+  moe_draft_dyn_bitmap[byte_i] |= bit;
+  moe_draft_dyn_ids[slot] = tok;
+}
+
+static inline __attribute__((unused)) void moe_draft_dyn_reset(void) {
+  zero_bytes_single(moe_draft_dyn_bitmap, sizeof(moe_draft_dyn_bitmap));
+  moe_draft_dyn_count = 0u;
+  moe_draft_dyn_evict_idx = 0u;
+  if (moe_has_gguf_eos)
+    moe_draft_dyn_add_token(moe_gguf_eos_id);
+  if (moe_has_gguf_eot)
+    moe_draft_dyn_add_token(moe_gguf_eot_id);
+  moe_draft_dyn_add_token(AIAH_EOS_ID_0);
+  moe_draft_dyn_add_token(AIAH_EOS_ID_1);
+#ifdef AIAH_EOS_ID_2
+  moe_draft_dyn_add_token(AIAH_EOS_ID_2);
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Innovation #2: Expert-Budget Speculative Horizon Helper
@@ -1837,9 +1899,10 @@ static inline void moe_weighted_reduce_tok_b(unsigned b,
 // pass with 32-row L1d-fused Gate+Up+SwiGLU+Q8_0_4x8 strips (0 per-expert
 // barriers, 0 gather copies, 0 redundant input quantization).
 static void moe_experts_local_direct(unsigned tid, const MoeLayer *l,
-                                     uint32_t start, uint32_t end) {
+                                     uint32_t start, uint32_t end,
+                                     unsigned eff_top_k) {
   unsigned hidden = moe_hidden;
-  unsigned top_k = moe_top_k;
+  unsigned top_k = eff_top_k;
   unsigned ffn_dim = l->ffn_gate_exps.rows;
   size_t rank_stride = (size_t)hidden + 16u;
   uint32_t nw = ap_workers + 1u;
@@ -2360,15 +2423,127 @@ static void moe_lm_spec_worker(unsigned tid) {
   __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
 }
 
+// Compact ASCII/shortlist 1-token LM head for Top-2 self-speculative drafting
+// (zero extra weights: scans base rows [0 .. min(8192, n_vocab)) + up to 512
+// dynamic prompt/output/EOS token IDs, tracking exact top-2 logit margin).
+static inline void moe_top2_update(unsigned *best_id, float *best_val,
+                                   float *second_val, unsigned *found,
+                                   unsigned id, float v) {
+  if (*found == 0u) {
+    *best_id = id;
+    *best_val = v;
+    *found = 1u;
+  } else if (v > *best_val || (v == *best_val && id < *best_id)) {
+    *second_val = *best_val;
+    *best_val = v;
+    *best_id = id;
+    *found = 2u;
+  } else if (*found == 1u || v > *second_val) {
+    *second_val = v;
+    *found = 2u;
+  }
+}
+
+__attribute__((noinline)) static void
+moe_lm_head_shortlist_1tok_direct(unsigned tid, Tensor lm, int ignore_eos) {
+  unsigned nw = ap_workers + 1u;
+  unsigned n_vocab = lm.rows;
+  unsigned p1_rows =
+      n_vocab < MOE_DRAFT_SHORTLIST_BASE ? n_vocab : MOE_DRAFT_SHORTLIST_BASE;
+  unsigned local_best_id = 0u;
+  float local_best_val = -1e30f;
+  float local_second_val = -1e30f;
+  unsigned local_found = 0u;
+  int did_static = 0;
+  unsigned start, end;
+  unsigned align =
+      (lm.type == GGML_TYPE_F32 || lm.type == GGML_TYPE_F16) ? 1u : 4u;
+
+  while (smp_next_range(tid, p1_rows, align, 256u, &did_static, &start, &end)) {
+    for (unsigned s = start; s < end; s += 64u) {
+      unsigned e = s + 64u;
+      if (e > end)
+        e = end;
+      float lbuf[64] __attribute__((aligned(64)));
+      moe_matvec_rows_1tok_dst(lm, s, e, moe_normed[0], lbuf);
+      unsigned cnt = e - s;
+      for (unsigned k = 0u; k < cnt; k++) {
+        float v = lbuf[k];
+        if (v != v)
+          continue;
+        unsigned id = s + k;
+        if (ignore_eos && model_end_of_generation(id))
+          continue;
+        moe_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                        &local_found, id, v);
+      }
+    }
+  }
+
+  unsigned dyn_n = moe_draft_dyn_count;
+  unsigned per = (dyn_n + nw - 1u) / nw;
+  unsigned ds = tid * per;
+  unsigned de = ds + per;
+  if (de > dyn_n)
+    de = dyn_n;
+  for (unsigned i = ds; i < de; i++) {
+    unsigned id = moe_draft_dyn_ids[i];
+    if (id >= n_vocab || (ignore_eos && model_end_of_generation(id)))
+      continue;
+    float v = 0.0f;
+    moe_matvec_rows_1tok_dst(lm, id, id + 1u, moe_normed[0], &v);
+    if (v != v)
+      continue;
+    moe_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                    &local_found, id, v);
+  }
+
+  moe_draft_tid_best_id[tid] = local_best_id;
+  moe_draft_tid_best_val[tid] = local_best_val;
+  moe_draft_tid_second_val[tid] = local_second_val;
+  moe_draft_tid_found[tid] = local_found;
+}
+
+static unsigned moe_draft_lm_reduce_top2(float *margin_out) {
+  unsigned nw = ap_workers + 1u;
+  unsigned best_id = 0u;
+  float best_val = -1e30f;
+  float second_val = -1e30f;
+  unsigned found = 0u;
+  for (unsigned t = 0u; t < nw; t++) {
+    unsigned tf = moe_draft_tid_found[t];
+    if (!tf)
+      continue;
+    moe_top2_update(&best_id, &best_val, &second_val, &found,
+                    moe_draft_tid_best_id[t], moe_draft_tid_best_val[t]);
+    if (tf >= 2u) {
+      float sv = moe_draft_tid_second_val[t];
+      if (found == 1u || sv > second_val) {
+        second_val = sv;
+        found = 2u;
+      }
+    }
+  }
+  if (margin_out) {
+    *margin_out =
+        (found >= 2u)
+            ? (best_val > second_val ? (best_val - second_val) : 0.0f)
+            : 10.0f;
+  }
+  return found ? best_id : moe_n_vocab;
+}
+
 // ---------------------------------------------------------------------------
 // Persistent single-epoch MoE forward worker (1 run_parallel_tid across all
-// layers + router + fused experts + shared expert + 1-tok or spec LM head).
+// layers + router + fused experts + shared expert + 1-tok/spec/draft LM head).
 // ---------------------------------------------------------------------------
 typedef struct {
   const unsigned *tokens;
   unsigned batch_n;
   unsigned start_pos;
-  int mode; // 0 = layers only, 1 = layers + 1-tok LM head, 2 = layers + spec LM
+  int mode; // 0 = layers only, 1 = 1-tok LM, 2 = spec LM, 3 = top-2 draft LM
+  unsigned draft_top_k;
+  int draft_ignore_eos;
 } MoeBatchCtx;
 
 static MoeBatchCtx moe_batch_ctx;
@@ -2389,6 +2564,11 @@ static void moe_forward_batch_worker(unsigned tid) {
   unsigned kv_dim = moe_kv_dim;
   unsigned n_experts = moe_n_experts;
   unsigned top_k = moe_top_k;
+  unsigned eff_top_k =
+      (mode == 3 && moe_batch_ctx.draft_top_k > 0u &&
+       moe_batch_ctx.draft_top_k < top_k)
+          ? moe_batch_ctx.draft_top_k
+          : top_k;
   unsigned half = moe_rope_dim / 2u;
   unsigned group_sz = n_heads / n_kv;
   size_t kv_head_stride = (size_t)moe_active_context * head_dim;
@@ -2396,7 +2576,7 @@ static void moe_forward_batch_worker(unsigned tid) {
   float attn_scale = 1.0f / root((float)head_dim);
   float *scores = moe_scores + (size_t)tid * moe_active_context;
 
-  if (tid == 0u) {
+  if (tid == 0u && mode != 3) {
     moe_last_batch_max_unique = 0u;
     moe_last_batch_sum_unique = 0u;
   }
@@ -2635,13 +2815,33 @@ static void moe_forward_batch_worker(unsigned tid) {
                                : (const float *)0;
       moe_route_batch(moe_router_logits[0], MOE_MAX_EXPERTS, rbias,
                       &moe_router_cfg, batch_n, &moe_route_res);
-      moe_group_tokens_sorted(&moe_route_res, batch_n, n_experts, top_k,
+      if (eff_top_k < top_k) {
+        // Rescale kept top-2 expert weights to match full top-K residual mass
+        // (works identically for both OLMoE unnormalized softmax and Qwen-MoE
+        // normalized top-K weights).
+        for (unsigned b = 0u; b < batch_n; b++) {
+          float w_full = 0.0f;
+          for (unsigned r = 0u; r < top_k; r++)
+            w_full += moe_route_res.expert_weights[b][r];
+          float w_sub = 0.0f;
+          for (unsigned r = 0u; r < eff_top_k; r++)
+            w_sub += moe_route_res.expert_weights[b][r];
+          if (w_sub > 0.0f) {
+            float scale = w_full / w_sub;
+            for (unsigned r = 0u; r < eff_top_k; r++)
+              moe_route_res.expert_weights[b][r] *= scale;
+          }
+        }
+      }
+      moe_group_tokens_sorted(&moe_route_res, batch_n, n_experts, eff_top_k,
                               &moe_expert_grp);
-      if (moe_expert_grp.n_active > moe_last_batch_max_unique)
-        moe_last_batch_max_unique = moe_expert_grp.n_active;
-      moe_last_batch_sum_unique += moe_expert_grp.n_active;
+      if (mode != 3) {
+        if (moe_expert_grp.n_active > moe_last_batch_max_unique)
+          moe_last_batch_max_unique = moe_expert_grp.n_active;
+        moe_last_batch_sum_unique += moe_expert_grp.n_active;
+      }
       moe_total_expert_loads += (uint64_t)moe_expert_grp.n_active;
-      moe_total_routed_evals += (uint64_t)batch_n * (uint64_t)top_k;
+      moe_total_routed_evals += (uint64_t)batch_n * (uint64_t)eff_top_k;
 
       uint32_t n_active = moe_expert_grp.n_active;
       uint32_t coop_end = n_active;
@@ -2670,7 +2870,7 @@ static void moe_forward_batch_worker(unsigned tid) {
 
     if (can_local) {
       if (coop_end < n_active) {
-        moe_experts_local_direct(tid, l, coop_end, n_active);
+        moe_experts_local_direct(tid, l, coop_end, n_active, eff_top_k);
         smp_barrier_reset(&sense);
       }
       for (uint32_t ai = 0u; ai < coop_end; ai++) {
@@ -2746,7 +2946,7 @@ static void moe_forward_batch_worker(unsigned tid) {
               uint32_t b = moe_expert_grp.tok_idx[off + j];
               uint32_t r = moe_expert_grp.tok_rank[off + j];
               float *dst =
-                  moe_rank_out + ((size_t)b * top_k + r) * rank_stride + r0;
+                  moe_rank_out + ((size_t)b * eff_top_k + r) * rank_stride + r0;
               memcpy(dst, moe_scratch.ffn.exp_down[j] + r0,
                      (size_t)cnt * sizeof(float));
             }
@@ -2824,7 +3024,7 @@ static void moe_forward_batch_worker(unsigned tid) {
               uint32_t b = moe_expert_grp.tok_idx[off + j];
               uint32_t r = moe_expert_grp.tok_rank[off + j];
               float *dst =
-                  moe_rank_out + ((size_t)b * top_k + r) * rank_stride + r0;
+                  moe_rank_out + ((size_t)b * eff_top_k + r) * rank_stride + r0;
               memcpy(dst, moe_scratch.ffn.exp_down[j] + r0,
                      (size_t)cnt * sizeof(float));
             }
@@ -2922,7 +3122,7 @@ static void moe_forward_batch_worker(unsigned tid) {
         break;
       const float *srow = shared_ptr ? moe_scratch.ffn.shared_out[b]
                                      : (const float *)0;
-      moe_weighted_reduce_tok_b(b, srow, top_k, hidden, rank_stride,
+      moe_weighted_reduce_tok_b(b, srow, eff_top_k, hidden, rank_stride,
                                 moe_tmp[b]);
       moe_add_inplace(moe_x[b], moe_tmp[b], hidden);
     }
@@ -2969,6 +3169,15 @@ static void moe_forward_batch_worker(unsigned tid) {
       mv_argmax_lock = 0u;
     smp_barrier_reset(&sense);
     moe_lm_spec_worker(tid);
+  } else if (mode == 3) {
+    Tensor lm = moe_lm_head_tensor();
+    if (tid == 0u) {
+      rms_norm(moe_normed[0], moe_x[0], tensor_f32(moe_output_norm), hidden,
+               moe_rms_eps);
+      moe_prepare_slot_for_type(lm.type, moe_normed[0], 0u, lm.width, 1u);
+    }
+    smp_barrier_reset(&sense);
+    moe_lm_head_shortlist_1tok_direct(tid, lm, moe_batch_ctx.draft_ignore_eos);
   }
 }
 
@@ -2979,6 +3188,8 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
   moe_batch_ctx.batch_n = 1u;
   moe_batch_ctx.start_pos = pos;
   moe_batch_ctx.mode = compute_logits ? 1 : 0;
+  moe_batch_ctx.draft_top_k = 0u;
+  moe_batch_ctx.draft_ignore_eos = 0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -2995,6 +3206,8 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned batch_n,
   moe_batch_ctx.batch_n = batch_n;
   moe_batch_ctx.start_pos = start_pos;
   moe_batch_ctx.mode = compute_last_logits ? 1 : 0;
+  moe_batch_ctx.draft_top_k = 0u;
+  moe_batch_ctx.draft_ignore_eos = 0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -3025,6 +3238,8 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   moe_batch_ctx.batch_n = batch_n;
   moe_batch_ctx.start_pos = start_pos;
   moe_batch_ctx.mode = 2;
+  moe_batch_ctx.draft_top_k = 0u;
+  moe_batch_ctx.draft_ignore_eos = 0;
   moe_spec_lm_t = lm;
   moe_spec_lm_batch_n = batch_n;
   moe_spec_lm_slot0 = slot0_logits;
@@ -3049,6 +3264,57 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   }
   if (slot0_best_val_out)
     *slot0_best_val_out = moe_spec_found[0] ? moe_spec_best_v[0] : 0.0f;
+}
+
+// Zero-weight Top-2 Self-Speculative Drafting for Top-8 (top_k >= 4) Sparse MoE:
+// runs up to `k_want` (3..4) fast draft steps routing only top-2 experts (25% of
+// top-8 expert DRAM) + compact ASCII/dynamic shortlist LM head. Only writes
+// temporary KV slots [start_pos .. start_pos + k_done - 1] which are completely
+// overwritten by the subsequent exact top-8 target verification pass
+// (`model_forward_batch_spec`), guaranteeing 100% 0-ULP bit-exact parity.
+static __attribute__((unused)) unsigned
+moe_self_spec_draft(unsigned cur_token, unsigned start_pos, unsigned k_want,
+                    int ignore_eos, unsigned *draft_out) {
+  if (moe_top_k < 4u || !k_want || !draft_out ||
+      start_pos + 1u >= moe_active_context)
+    return 0u;
+  if (k_want > MOE_SELF_SPEC_MAX_K)
+    k_want = MOE_SELF_SPEC_MAX_K;
+  unsigned max_fit = moe_active_context - start_pos - 1u;
+  if (k_want > max_fit)
+    k_want = max_fit;
+  if (!k_want)
+    return 0u;
+
+  unsigned tok = cur_token;
+  unsigned k_done = 0u;
+  for (unsigned d = 0u; d < k_want; d++) {
+    moe_batch_ctx.tokens = &tok;
+    moe_batch_ctx.batch_n = 1u;
+    moe_batch_ctx.start_pos = start_pos + d;
+    moe_batch_ctx.mode = 3;
+    moe_batch_ctx.draft_top_k = MOE_DRAFT_TOP_K;
+    moe_batch_ctx.draft_ignore_eos = ignore_eos;
+    model_argmax_valid = 0;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(moe_forward_batch_worker);
+
+    float margin = 0.0f;
+    unsigned next_tok = moe_draft_lm_reduce_top2(&margin);
+    if (next_tok >= moe_n_vocab) {
+      if (k_done == 0u)
+        model_spec_rollback(start_pos, 0u, 1u);
+      break;
+    }
+    draft_out[k_done++] = next_tok;
+    tok = next_tok;
+    if (model_end_of_generation(next_tok))
+      break;
+    if (d + 1u < k_want && margin < 0.50f)
+      break;
+  }
+  return k_done;
 }
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_MOE

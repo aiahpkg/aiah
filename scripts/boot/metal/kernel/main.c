@@ -1132,6 +1132,7 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
     }
     uint64_t t0 = aiah_rdtsc();
     model_multireq_reset_slot(slot_id);
+    mtp_multireq_reset_slot(slot_id);
     pkt->nan_mask = 0u;
     pkt->wave_cycles = aiah_rdtsc() - t0;
     __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
@@ -1202,8 +1203,13 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
     uint64_t t0 = aiah_rdtsc();
     model_forward_batch_multi_req(&plan, (float *)0, argmax_tmp, &nan_mask);
     uint64_t elapsed = aiah_rdtsc() - t0;
-    for (uint32_t r = 0u; r < n_reqs; r++)
+    for (uint32_t r = 0u; r < n_reqs; r++) {
       pkt->argmax_out[r] = argmax_tmp[r];
+      if (shared_prefix_len == 0u && plan.positions[r] == 0u)
+        mtp_multireq_reset_slot(plan.slot_ids[r]);
+      mtp_multireq_record_slot_token(plan.slot_ids[r], shared_prefix_len,
+                                     plan.positions[r], plan.tokens[r]);
+    }
     pkt->nan_mask = nan_mask;
     pkt->wave_cycles = elapsed;
     __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
@@ -1359,6 +1365,19 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
     }
     uint64_t t0 = aiah_rdtsc();
     model_multireq_spec_commit(accept_counts);
+    for (uint32_t r = 0u; r < multireq_last_splan.n_reqs; r++) {
+      uint32_t acc = accept_counts[r];
+      uint32_t sid = multireq_last_splan.slot_ids[r];
+      uint32_t off = multireq_last_splan.token_offsets[r];
+      uint32_t sp = multireq_last_splan.shared_prefix_len;
+      if (sp == 0u && multireq_last_splan.base_positions[r] == 0u)
+        mtp_multireq_reset_slot(sid);
+      for (uint32_t k = 0u; k < acc; k++) {
+        mtp_multireq_record_slot_token(
+            sid, sp, multireq_last_splan.positions[off + k],
+            multireq_last_splan.tokens[off + k]);
+      }
+    }
     pkt->nan_mask = 0u;
     pkt->wave_cycles = aiah_rdtsc() - t0;
     __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
@@ -1366,6 +1385,7 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
   }
   case AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT: {
     uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
     if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS) {
       pkt->nan_mask = 0u;
       pkt->wave_cycles = 0ull;
@@ -1388,6 +1408,7 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
     uint64_t t0 = aiah_rdtsc();
     for (uint32_t r = 0u; r < n_reqs; r++) {
       model_multireq_snapshot_dn_slot(slot_ids[r]);
+      mtp_multireq_snapshot_slot(slot_ids[r], shared_prefix_len);
     }
     multireq_has_last_spec = 0;
     pkt->nan_mask = 0u;
@@ -1429,11 +1450,74 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
     } else {
       model_forward_batch(toks, total_tokens, base_pos);
     }
+    mtp_multireq_record_shared(base_pos, toks, total_tokens);
     if (cache_clean_ptr)
       *cache_clean_ptr = 0;
     multireq_has_last_spec = 0;
     pkt->nan_mask = 0u;
     pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_DRAFT_MTP_BATCH: {
+    uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
+        shared_prefix_len > active_ctx) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t cur_tokens[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t max_drafts[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t seen_slots = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      uint32_t bp = pkt->base_positions[r];
+      uint32_t tok = pkt->tokens[r];
+      uint32_t mk = pkt->token_counts[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS ||
+          tok >= n_vocab || bp == 0u || bp < shared_prefix_len ||
+          bp >= active_ctx || mk > AIAH_MULTIREQ_MAX_SPEC_PER_REQ - 1u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      uint32_t slot_bit = 1u << (slot_id - 1u);
+      if ((seen_slots & slot_bit) != 0u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      seen_slots |= slot_bit;
+      slot_ids[r] = slot_id;
+      base_positions[r] = bp;
+      cur_tokens[r] = tok;
+      max_drafts[r] = mk;
+    }
+    uint32_t draft_counts_out[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    uint32_t drafts_out[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+    uint64_t t0 = aiah_rdtsc();
+    mtp_try_load_shortlist();
+    unsigned total_drafted = mtp_draft_batch_multireq(
+        n_reqs, shared_prefix_len, slot_ids, base_positions, cur_tokens,
+        max_drafts, 0, draft_counts_out, drafts_out);
+    uint64_t elapsed = aiah_rdtsc() - t0;
+    for (uint32_t r = 0u; r < n_reqs; r++)
+      pkt->token_counts[r] = draft_counts_out[r];
+    for (uint32_t t = 0u; t < total_drafted; t++)
+      pkt->argmax_out[t] = drafts_out[t];
+    pkt->total_tokens = total_drafted;
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = elapsed;
     __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
     return;
   }
@@ -1611,6 +1695,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
               mtp_try_load_shortlist();
               qwen_capture_h_f16 = mtp_target_h_f16;
               qwen_capture_h_max = active_context;
+              for (unsigned ms = 0u; ms < AIAH_MAX_CONCURRENT_REQS; ms++)
+                qwen_multireq_capture_h_f16[ms] = mtp_mr_target_h_f16[ms];
               print("Draft model ready (Qwen3.5-4B-MTP)\n");
             }
           }
@@ -1777,6 +1863,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_ENABLE_NGRAM_SPEC
       token_hist_reset(&hist_len);
 #endif
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+      moe_draft_dyn_reset();
+      if (end_think_token > 0u)
+        moe_draft_dyn_add_token(end_think_token);
+#endif
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       pending_draft_save_slot1 = 0u;
       pending_draft_save_cp1 = 0u;
@@ -1860,6 +1951,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
         token_hist_push(&hist_len, rtok);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(rtok);
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+        moe_draft_dyn_add_token(rtok);
 #endif
 #else
         (void)rtok;
@@ -2000,6 +2093,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
               }
               batch_tokens[bi] = tok;
               token_hist_push(&hist_len, tok);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+              moe_draft_dyn_add_token(tok);
+#endif
             }
             persist_hist_push_prompt_tail(token_hist, hist_len);
             model_logits_dst =
@@ -2050,6 +2146,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
           token_hist_push(&hist_len, tok);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
           neural_dyn_add_token(tok);
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+          moe_draft_dyn_add_token(tok);
 #endif
 #endif
         }
@@ -2136,6 +2234,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
         token_hist_push(&hist_len, final_token);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(final_token);
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+        moe_draft_dyn_add_token(final_token);
 #endif
         persist_hist_push_prompt_tail(token_hist, hist_len);
 #endif
@@ -2812,11 +2912,20 @@ void aiah_main(unsigned magic, const unsigned *info) {
         print_token_line(cur_token);
         unsigned emitted = 1u;
         token_hist_push(&hist_len, cur_token);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+        moe_draft_dyn_add_token(cur_token);
+#endif
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0u;
         unsigned spec_max_k = 7u;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
         unsigned last_spec_unique = 0u;
+        unsigned self_spec_k = 3u;
+        unsigned self_spec_cooldown = 0u;
+        unsigned self_spec_miss_streak = 0u;
+        unsigned self_spec_events = 0u;
+        unsigned self_spec_accepted = 0u;
+        unsigned self_spec_drafted = 0u;
 #endif
         unsigned guest_spec_events = 0u;
         unsigned guest_spec_accepted = 0u;
@@ -2833,6 +2942,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft_k = 0u;
           unsigned match_len = 0u;
           int from_persist = 0;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+          int from_self_spec = 0;
+#endif
           int can_spec =
               remain >= 2u && pos + 2u <= active_context &&
               (!sampler_enabled ||
@@ -2872,6 +2984,28 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 from_persist = 0;
               }
             }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            // Priority 3: Zero-weight MoE Top-2 Self-Speculative Drafting
+            // (25% of top-8 expert DRAM + compact shortlist LM head), verified
+            // by 1 expert-coalesced top-8 target pass for strict 0-ULP parity.
+            if (draft_k == 0u && moe_top_k >= 4u && max_k_cap >= 1u) {
+              if (self_spec_cooldown > 0u) {
+                self_spec_cooldown--;
+              } else {
+                unsigned ss_want =
+                    self_spec_k < max_k_cap ? self_spec_k : max_k_cap;
+                uint64_t t_ss0 = aiah_rdtsc();
+                draft_k = moe_self_spec_draft(cur_token, pos, ss_want,
+                                              (int)ignore_eos, draft);
+                phase_cycles_add(PHASE_IDX_MTP_DRAFT, aiah_rdtsc() - t_ss0);
+                if (draft_k >= 1u) {
+                  from_self_spec = 1;
+                  match_len = 0u;
+                  from_persist = 0;
+                }
+              }
+            }
+#endif
           }
           int from_2gram = (match_len == 2u);
           if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {
@@ -2913,17 +3047,41 @@ void aiah_main(unsigned magic, const unsigned *info) {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
-            int weak_draft = (from_2gram || (from_persist && match_len == 3u));
-            if (weak_draft && k == 1u)
-              spec_cooldown = spec_cooldown > 0u ? 2u : 1u;
-            else if (k > 1u)
-              spec_cooldown = 0u;
-            else if (spec_cooldown > 0u)
-              spec_cooldown--;
-            if (k >= 6u)
-              spec_max_k = NGRAM_SPEC_MAX_DRAFT;
-            else if (k < 4u)
-              spec_max_k = 7u;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            if (from_self_spec) {
+              self_spec_events++;
+              self_spec_accepted += k - 1u;
+              self_spec_drafted += draft_k;
+              if (k - 1u >= draft_k && draft_k >= self_spec_k &&
+                  self_spec_k < MOE_SELF_SPEC_MAX_K) {
+                self_spec_k = MOE_SELF_SPEC_MAX_K;
+                self_spec_miss_streak = 0u;
+              } else if (k == 1u) {
+                self_spec_k = 3u;
+                self_spec_miss_streak++;
+                if (self_spec_miss_streak >= 2u) {
+                  self_spec_cooldown = 2u;
+                  self_spec_miss_streak = 0u;
+                }
+              } else {
+                self_spec_miss_streak = 0u;
+              }
+            } else
+#endif
+            {
+              int weak_draft =
+                  (from_2gram || (from_persist && match_len == 3u));
+              if (weak_draft && k == 1u)
+                spec_cooldown = spec_cooldown > 0u ? 2u : 1u;
+              else if (k > 1u)
+                spec_cooldown = 0u;
+              else if (spec_cooldown > 0u)
+                spec_cooldown--;
+              if (k >= 6u)
+                spec_max_k = NGRAM_SPEC_MAX_DRAFT;
+              else if (k < 4u)
+                spec_max_k = 7u;
+            }
             for (unsigned m = 0u; m < k; m++) {
               cur_token = accepted[m];
               if (in_thinking && end_think_token > 0u) {
@@ -2935,20 +3093,21 @@ void aiah_main(unsigned magic, const unsigned *info) {
               print_token_line(cur_token);
               emitted++;
               token_hist_push(&hist_len, cur_token);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+              moe_draft_dyn_add_token(cur_token);
+#endif
               persist_hist_push(cur_token);
               if (model_end_of_generation(cur_token) || emitted >= count)
                 break;
             }
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
             if (k < batch_n) {
               uint64_t t_rb0 = aiah_rdtsc();
               model_spec_rollback(pos, k, batch_n);
               phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_rb0);
             }
-#endif
-            // Advance pos by k accepted tokens (for MoE, linear KV overwrites
-            // rejected slots; for Gemma 4, rollback above restored overwritten
-            // local SWA ring slots 0-ULP exact).
+            // Advance pos by k accepted tokens (rollback above wiped rejected
+            // KV slots for MoE and restored overwritten SWA ring slots for
+            // Gemma 4, guaranteeing 0-ULP exact state).
             pos += k;
           } else {
             if (spec_cooldown > 0u)
@@ -2976,6 +3135,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
             print_token_line(cur_token);
             emitted++;
             token_hist_push(&hist_len, cur_token);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            moe_draft_dyn_add_token(cur_token);
+#endif
             persist_hist_push(cur_token);
           }
         }
@@ -2986,6 +3148,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
           number(guest_spec_accepted);
           put('\n');
         }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+        if (self_spec_events > 0u) {
+          print("draft-stats ");
+          number(self_spec_events);
+          put(' ');
+          number(self_spec_accepted);
+          put(' ');
+          number(self_spec_drafted);
+          put('\n');
+        }
+#endif
       }
 #else
       for (unsigned i = 0; i < count; i++) {
