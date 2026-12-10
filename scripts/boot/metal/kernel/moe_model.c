@@ -2105,7 +2105,7 @@ static void moe_lm_spec_q4_0_worker(unsigned tid) {
       if (use_avx512_vnni) {
         dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, width, batch_n,
                                          &tmp4[0][0], 4u);
-      } else if (use_avx2 && use_fma && use_f16c) {
+      } else if (use_avx2 && use_f16c) {
         dot_q4_0_4rows_batch_avx2(p0, row_bytes, width, batch_n, &tmp4[0][0],
                                   4u);
       } else
@@ -2148,7 +2148,7 @@ static void moe_lm_spec_q4_0_worker(unsigned tid) {
 #ifndef AIAH_HOST_TEST
       if (use_avx512_vnni)
         dot_q4_0_batch_avx512_vnni(p, width, batch_n, tmp1);
-      else if (use_avx2 && use_fma && use_f16c)
+      else if (use_avx2 && use_f16c)
         dot_q4_0_batch_avx2(p, width, batch_n, tmp1);
       else
 #endif

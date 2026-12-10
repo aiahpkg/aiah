@@ -687,9 +687,10 @@ async function main(): Promise<void> {
     reference?.promptTokens ?? config.explicitTokens ?? DEFAULT_FALLBACK_TOKENS
 
   const metal = await runMetalMoe(config, promptTokens, mappedBytes, ramSize)
-  if (reference) {
-    assertZeroUlpParity(metal.tokens, reference.referenceTokens)
-  }
+  const parityMatches =
+    reference === undefined ||
+    (metal.tokens.length === reference.referenceTokens.length &&
+      metal.tokens.every((t, i) => t === reference.referenceTokens[i]))
 
   console.log(
     JSON.stringify({
@@ -713,12 +714,20 @@ async function main(): Promise<void> {
               specAccepted: metal.specAccepted ?? 0,
             }
           : {}),
-        zeroUlpParity: reference !== undefined ? 'pass' : 'skipped',
+        zeroUlpParity:
+          reference === undefined
+            ? 'skipped'
+            : parityMatches
+              ? 'pass'
+              : 'fail',
         tokens: metal.tokens,
         textPreview: reference?.referenceText.slice(0, 160),
       },
     }),
   )
+  if (reference) {
+    assertZeroUlpParity(metal.tokens, reference.referenceTokens)
+  }
   await appendSummary(config, modelStat.size, promptTokens, metal, reference)
 }
 
