@@ -271,5 +271,123 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
     expect(kvmSource).toContain('MADV_HUGEPAGE')
     expect(kvmSource).toContain('MADV_COLLAPSE')
     expect(kvmSource).toContain('REPACK_HUGE_PAGE_BYTES')
+    expect(kvmSource).toContain('--repack-in-place')
+    expect(kvmSource).toContain('--repack-cache')
+    expect(kvmSource).toContain('try_open_repack_cache_hit')
+    expect(kvmSource).toContain('build_repack_cache_atomic')
+    expect(kvmSource).toContain('repack_gguf_in_place_shared')
+
+    const repackHeader = readFileSync(
+      fileURLToPath(
+        new URL(
+          '../../../../scripts/boot/metal/kernel/q4_0_repack.h',
+          import.meta.url,
+        ),
+      ),
+      'utf8',
+    )
+    expect(repackHeader).toContain('_mm256_stream_si256')
+    expect(repackHeader).toContain('_mm_sfence()')
+    expect(repackHeader).toContain('q4_0_repack_matrix_to_4x8_inplace')
+  })
+
+  it('parses and forwards --repack-in-place and --repack-cache CLI/env options', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-repack-cli-'))
+    tempDirs.push(dir)
+    const model = join(dir, 'model.gguf')
+    writeFileSync(model, 'GGUF')
+    const cacheFile = join(dir, 'model.4x8.cache.gguf')
+
+    const baseArgs = [
+      '--guest-dir',
+      dir,
+      '--model',
+      model,
+      '--tokenizer-bin',
+      join(dir, 'aiah-metal-tokenizer'),
+    ]
+
+    const parsedInPlace = parseCliArgs([
+      ...baseArgs,
+      '--model-family',
+      'gemma4',
+      '--repack-in-place',
+    ])
+    expect(parsedInPlace.repackInPlace).toBe(true)
+    expect(parsedInPlace.repackCache).toBeNull()
+
+    const parsedCache = parseCliArgs([
+      ...baseArgs,
+      '--model-family',
+      'moe',
+      '--repack-cache',
+      cacheFile,
+    ])
+    expect(parsedCache.repackInPlace).toBeUndefined()
+    expect(parsedCache.repackCache).toBe(cacheFile)
+
+    expect(() =>
+      parseCliArgs([
+        ...baseArgs,
+        '--repack-in-place',
+        '--repack-cache',
+        cacheFile,
+      ]),
+    ).toThrow(CliError)
+
+    expect(() => parseCliArgs([...baseArgs, '--repack-cache', ''])).toThrow(
+      CliError,
+    )
+
+    const argsOf = (adapter: MetalAdapter) =>
+      (adapter as unknown as { _kvmFeatureArgs: string[] })._kvmFeatureArgs
+
+    const inPlaceAdapter = new MetalAdapter({
+      guestDir: dir,
+      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      model,
+      modelFamily: 'gemma4',
+      repackInPlace: true,
+      startWarmGuest: false,
+      env: {},
+    })
+    expect(argsOf(inPlaceAdapter)).toContain('--repack-q4-0')
+    expect(argsOf(inPlaceAdapter)).toContain('--repack-in-place')
+    expect(argsOf(inPlaceAdapter)).not.toContain('--repack-cache')
+
+    const cacheAdapter = new MetalAdapter({
+      guestDir: dir,
+      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      model,
+      modelFamily: 'moe',
+      repackCachePath: cacheFile,
+      startWarmGuest: false,
+      env: {},
+    })
+    const cacheArgs = argsOf(cacheAdapter)
+    expect(cacheArgs).toContain('--repack-q4-0')
+    expect(cacheArgs).toContain('--repack-cache')
+    expect(cacheArgs[cacheArgs.indexOf('--repack-cache') + 1]).toBe(cacheFile)
+    expect(cacheArgs).not.toContain('--repack-in-place')
+
+    const envInPlaceAdapter = new MetalAdapter({
+      guestDir: dir,
+      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      model,
+      modelFamily: 'gemma4',
+      startWarmGuest: false,
+      env: { AIAH_METAL_REPACK_IN_PLACE: '1' },
+    })
+    expect(argsOf(envInPlaceAdapter)).toContain('--repack-in-place')
+
+    const envCacheAdapter = new MetalAdapter({
+      guestDir: dir,
+      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      model,
+      modelFamily: 'moe',
+      startWarmGuest: false,
+      env: { AIAH_METAL_REPACK_CACHE: cacheFile },
+    })
+    expect(argsOf(envCacheAdapter)).toContain('--repack-cache')
   })
 })

@@ -5026,4 +5026,152 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       }
     }
   })
+
+  it('spawns aiah-kvm --snapshot-cow in parallel with tokenizer initialization before tokenizer resolves', async () => {
+    const fixture = createGuestFixture('parallel-cow-tok', 4096)
+    const snapshotPath = join(fixture.guestDir, 'warm.snap')
+    writeFileSync(snapshotPath, 'SNAP')
+    const events: string[] = []
+    let resolveTokenizer:
+      | ((tok: ReturnType<typeof makeNoopTokenizer>) => void)
+      | null = null
+    const tokPromise = new Promise<ReturnType<typeof makeNoopTokenizer>>(
+      resolve => {
+        resolveTokenizer = resolve
+      },
+    )
+
+    const cowSpawn: SpawnLike = (cmd, args) => {
+      events.push(`kvm-spawn:${cmd}:${args.includes('--snapshot-cow')}`)
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const createPromise = MetalAdapter.create({
+      guestDir: fixture.guestDir,
+      model: fixture.modelPath,
+      tokenizerBin: 'unused-tokenizer',
+      tokenizerFactory: async () => {
+        events.push('tok-start')
+        const tok = await tokPromise
+        events.push('tok-done')
+        return tok
+      },
+      context: DEFAULT_CONTEXT,
+      kvmBin: process.execPath,
+      devKvmPath: null,
+      startWarmGuest: true,
+      snapshotCowPath: snapshotPath,
+      spawnImpl: cowSpawn,
+      stdoutWrite: () => {},
+      env: {},
+    })
+
+    // Give microtasks/event loop a tick so both tokenizerFactory and KVM boot launch.
+    await new Promise(resolve => setTimeout(resolve, 25))
+    expect(events).toContain('tok-start')
+    expect(
+      events.some(e => e.startsWith('kvm-spawn:') && e.endsWith(':true')),
+    ).toBe(true)
+    expect(events).not.toContain('tok-done')
+
+    resolveTokenizer!(makeNoopTokenizer())
+    const adapter = registerAdapter(await createPromise)
+    expect(adapter.warmGuestAlive).toBe(true)
+    expect(events.indexOf('tok-done')).toBeGreaterThan(
+      events.findIndex(e => e.startsWith('kvm-spawn:')),
+    )
+    await adapter.close()
+  })
+
+  it('aborts in-flight parallel aiah-kvm --snapshot-cow boot cleanly without deadlock when tokenizerFactory rejects', async () => {
+    const fixture = createGuestFixture('parallel-cow-tok-fail', 4096)
+    const snapshotPath = join(fixture.guestDir, 'warm.snap')
+    writeFileSync(snapshotPath, 'SNAP')
+    let spawnedProc: FakeChildProcess | null = null
+
+    const hangingCowSpawn: SpawnLike = () => {
+      // Never emits guest-ready, simulating an in-flight CoW boot when
+      // tokenizer initialization rejects.
+      spawnedProc = new FakeChildProcess({ initialStdout: '' })
+      return asChildProcess(spawnedProc)
+    }
+
+    const t0 = Date.now()
+    await expect(
+      MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => {
+          await new Promise(resolve => setTimeout(resolve, 20))
+          throw new Error('synthetic tokenizer init failure')
+        },
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        snapshotCowPath: snapshotPath,
+        spawnImpl: hangingCowSpawn,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    ).rejects.toThrow('synthetic tokenizer init failure')
+
+    const elapsedMs = Date.now() - t0
+    expect(spawnedProc).not.toBeNull()
+    expect(spawnedProc!.killed).toBe(true)
+    expect(elapsedMs).toBeLessThan(1500)
+  })
+
+  it('honors explicit deferWarmGuest: true constructor option even when snapshotCowPath is set', async () => {
+    const fixture = createGuestFixture('defer-cow-explicit', 4096)
+    const snapshotPath = join(fixture.guestDir, 'warm.snap')
+    writeFileSync(snapshotPath, 'SNAP')
+    let spawnCount = 0
+
+    const cowSpawn: SpawnLike = () => {
+      spawnCount += 1
+      return asChildProcess(
+        new FakeChildProcess({
+          initialStdout:
+            'SMP workers ready: 4\nISA: avx512-vnni\nguest-ready\n',
+          onWrite: (data, proc) => {
+            if (data === 'quit\n') {
+              proc.finish(0)
+            }
+          },
+        }),
+      )
+    }
+
+    const adapter = registerAdapter(
+      await MetalAdapter.create({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        tokenizerBin: 'unused-tokenizer',
+        tokenizerFactory: async () => makeNoopTokenizer(),
+        context: DEFAULT_CONTEXT,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        deferWarmGuest: true,
+        snapshotCowPath: snapshotPath,
+        spawnImpl: cowSpawn,
+        stdoutWrite: () => {},
+        env: {},
+      }),
+    )
+    expect(spawnCount).toBe(0)
+    await adapter.close()
+  })
 })

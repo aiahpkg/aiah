@@ -1194,63 +1194,6 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
   }
 }
 
-typedef struct {
-  const float *qn;
-  unsigned source;
-  int full;
-  unsigned n;
-  unsigned pos0;
-  unsigned batch_n;
-  unsigned b_offset;
-  unsigned active_n;
-} GemmaAttnBatchCtx;
-
-static GemmaAttnBatchCtx g_attn_ctx;
-
-static void gemma_attn_batch_worker(unsigned tid) {
-  const GemmaAttnBatchCtx ctx = g_attn_ctx;
-  float *scores = g_scores + (size_t)tid * g_active_context;
-  unsigned total_tasks = ctx.active_n * GEMMA_HEADS;
-  for (;;) {
-    unsigned task = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
-    if (task >= total_tasks)
-      break;
-    unsigned bi = task / GEMMA_HEADS;
-    unsigned h = task % GEMMA_HEADS;
-    unsigned b = ctx.b_offset + bi;
-    gemma_attn_head_compute(g_q_batch[b] + h * ctx.n,
-                            g_attended_batch[b] + h * ctx.n, scores, ctx.qn,
-                            ctx.source, ctx.full, ctx.n, ctx.pos0 + b, ctx.pos0,
-                            ctx.batch_n);
-  }
-}
-
-static void gemma_run_attention(const float *qn, unsigned source, int full,
-                                unsigned n, unsigned pos0, unsigned batch_n,
-                                unsigned b_offset, unsigned active_n) {
-  if (ap_workers && g_scores_slots >= ap_workers + 1u &&
-      active_n * GEMMA_HEADS >= 8u) {
-    g_attn_ctx.qn = qn;
-    g_attn_ctx.source = source;
-    g_attn_ctx.full = full;
-    g_attn_ctx.n = n;
-    g_attn_ctx.pos0 = pos0;
-    g_attn_ctx.batch_n = batch_n;
-    g_attn_ctx.b_offset = b_offset;
-    g_attn_ctx.active_n = active_n;
-    run_parallel_tid(gemma_attn_batch_worker);
-    return;
-  }
-  for (unsigned bi = 0u; bi < active_n; bi++) {
-    unsigned b = b_offset + bi;
-    for (unsigned h = 0u; h < GEMMA_HEADS; h++) {
-      gemma_attn_head_compute(g_q_batch[b] + h * n,
-                              g_attended_batch[b] + h * n, g_scores, qn, source,
-                              full, n, pos0 + b, pos0, batch_n);
-    }
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Fused Q4_0 / Q8_0 / BF16 1-token matvec, GeGLU, and LM-head workers
 // ---------------------------------------------------------------------------
@@ -1284,19 +1227,9 @@ static inline void gemma_matvec_rows_1tok_dst(Tensor t, unsigned r_start,
   unsigned r = r_start;
   unsigned o = 0u;
   if (t.type == GGML_TYPE_Q4_0_4X8) {
-    size_t tile_bytes = row_bytes * 4u;
-    while (r < r_end && (r & 3u) != 0u) {
-      dst[o++] = matvec_row_dot(t, r++);
-    }
-    for (; r + 3u < r_end; r += 4u, o += 4u) {
-      const Q4_0_4x8Blk *blks =
-          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-      dot_q4_0_4x8_4rows(blks, t.width, &dst[o], &dst[o + 1u], &dst[o + 2u],
-                         &dst[o + 3u]);
-    }
-    for (; r < r_end; r++, o++) {
-      dst[o] = matvec_row_dot(t, r);
-    }
+    matvec_q4_0_4x8_range_packed_dst(base, row_bytes, r_start, r_end, t.width,
+                                     act_q8_0, act_q8_0_4x8, act_q8_0_scale,
+                                     act_q8_0_xsum, dst);
   } else if (t.type == GGML_TYPE_Q4_0) {
     for (; r + 3u < r_end; r += 4u, o += 4u) {
       const uint8_t *p0 = base + (size_t)r * row_bytes;
@@ -1491,28 +1424,18 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
           }
         }
       } else if (t.type == GGML_TYPE_Q4_0_4X8) {
-        size_t tile_bytes = row_bytes * 4u;
-        while (r < end && (r & 3u) != 0u) {
-          float v = matvec_row_dot(t, r);
-          if (v != v) {
-            local_nan = 1;
-          } else if (!(ignore_eos && aiah_is_eos_id(r)) &&
-                     (!local_found || v > local_best_val ||
-                      (v == local_best_val && r < local_best_id))) {
-            local_best_val = v;
-            local_best_id = r;
-            local_found = 1;
-          }
-          r++;
-        }
-        for (; r + 3u < end; r += 4u) {
-          float b4[4];
-          const Q4_0_4x8Blk *blks =
-              (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-          dot_q4_0_4x8_4rows(blks, t.width, &b4[0], &b4[1], &b4[2], &b4[3]);
-          for (unsigned k = 0u; k < 4u; k++) {
-            float v = b4[k];
-            unsigned id = r + k;
+        for (unsigned s = r; s < end; s += 64u) {
+          unsigned e = s + 64u;
+          if (e > end)
+            e = end;
+          float lbuf[64] __attribute__((aligned(64)));
+          matvec_q4_0_4x8_range_packed_dst(base, row_bytes, s, e, t.width,
+                                           act_q8_0, act_q8_0_4x8,
+                                           act_q8_0_scale, act_q8_0_xsum, lbuf);
+          unsigned cnt = e - s;
+          for (unsigned k = 0u; k < cnt; k++) {
+            float v = lbuf[k];
+            unsigned id = s + k;
             if (v != v) {
               local_nan = 1;
               continue;
@@ -1525,21 +1448,6 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
               local_best_id = id;
               local_found = 1;
             }
-          }
-        }
-        for (; r < end; r++) {
-          float v = matvec_row_dot(t, r);
-          if (v != v) {
-            local_nan = 1;
-            continue;
-          }
-          if (ignore_eos && aiah_is_eos_id(r))
-            continue;
-          if (!local_found || v > local_best_val ||
-              (v == local_best_val && r < local_best_id)) {
-            local_best_val = v;
-            local_best_id = r;
-            local_found = 1;
           }
         }
       } else if (t.type == GGML_TYPE_Q4_0) {
@@ -1616,25 +1524,6 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
     model_argmax_valid = 1;
   }
   __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
-}
-
-static void gemma_lm_head_1tok_worker(unsigned tid) {
-  gemma_lm_head_1tok_direct(tid, model_logits_dst);
-}
-
-static void gemma_compute_single_logits(unsigned slot) {
-  gemma_rms(g_normed_batch[0], g_x_batch[slot], GEMMA_HIDDEN,
-            tensor_f32(g_output_norm));
-  prepare_input_for_type(g_embeddings.type, g_normed_batch[0],
-                         g_embeddings.width);
-  model_argmax_valid = 0;
-  model_argmax_id = 0u;
-  model_argmax_val = -1e30f;
-  model_argmax_has_nan = 0;
-  mv_argmax_lock = 0u;
-  run_parallel_tid(gemma_lm_head_1tok_worker);
-  if (model_logits_dst == (float *)0 && model_argmax_valid)
-    model_argmax_val = gemma_apply_softcap(model_argmax_val);
 }
 
 // ---------------------------------------------------------------------------
@@ -1833,140 +1722,351 @@ static void gemma_1tok_epoch_worker(unsigned tid) {
 }
 
 // ---------------------------------------------------------------------------
-// Batched forward path (prefill + speculative verification)
+// Persistent single-epoch batched forward worker (prefill + spec verify + LM
+// head in ONE run_parallel_tid epoch across all 35 layers, fusing QKV and
+// Gate+Up+GeGLU and parallelizing norms, quantization, and KV writes).
 // ---------------------------------------------------------------------------
-typedef struct {
-  unsigned b_off;
-  unsigned active_n;
-  unsigned ffn_dim;
-} GemmaBatchGegluCtx;
+static inline void gemma_prepare_batch_slot(uint32_t ty, const float *in,
+                                            unsigned slot, unsigned width) {
+  if (ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q4_0_4X8) {
+    prepare_q8_0_4x8_into(in, act_q8_0_batch[slot], act_q8_0_4x8_batch[slot],
+                          act_q8_0_scale_batch[slot], act_q8_0_xsum_batch[slot],
+                          width);
+    return;
+  }
+  if (ty == GGML_TYPE_Q8_0) {
+    prepare_q8_0_batch_slot(in, slot, width);
+    return;
+  }
+  if (ty == GGML_TYPE_BF16)
+    return;
+  fail();
+}
 
-static GemmaBatchGegluCtx g_batch_geglu_ctx;
-
-static void gemma_batch_geglu_worker(void) {
-  unsigned b_off = g_batch_geglu_ctx.b_off;
-  unsigned active_n = g_batch_geglu_ctx.active_n;
-  unsigned ffn_dim = g_batch_geglu_ctx.ffn_dim;
-  for (;;) {
-    unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
-    if (bi >= active_n)
-      break;
-    unsigned b = b_off + bi;
-    gemma_gelu_mul(g_up_batch[b], g_gate_batch[b], g_up_batch[b], ffn_dim);
+static inline void gemma_prepare_multi_batch_slot(const Tensor *ts,
+                                                  unsigned count,
+                                                  const float *in,
+                                                  unsigned slot,
+                                                  unsigned active_n) {
+  if (active_n == 1u) {
+    gemma_prepare_multi_input(ts, count, in);
+    return;
+  }
+  int did_q4 = 0;
+  int did_q8 = 0;
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t ty = ts[i].type;
+    if (ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q4_0_4X8) {
+      if (!did_q4) {
+        prepare_q8_0_4x8_into(in, act_q8_0_batch[slot],
+                              act_q8_0_4x8_batch[slot],
+                              act_q8_0_scale_batch[slot],
+                              act_q8_0_xsum_batch[slot], ts[i].width);
+        did_q4 = 1;
+      }
+    } else if (ty == GGML_TYPE_Q8_0) {
+      if (!did_q8) {
+        if (!did_q4 || (ts[i].width <= QUANT_Q8_0_T_MAX_WIDTH &&
+                        (ts[i].width & 63u) == 0u)) {
+          prepare_q8_0_batch_slot(in, slot, ts[i].width);
+        }
+        did_q8 = 1;
+      }
+    } else if (ty != GGML_TYPE_BF16) {
+      fail();
+    }
   }
 }
 
-// Run Gemma 4 transformer layers for `batch_n` tokens starting at `pos0`.
-//   mode == 0: prefix-only KV cache fill (layers 0..GEMMA_KV_LAYERS-1, returns
-//              after writing KV on layer GEMMA_KV_LAYERS-1).
-//   mode == 1: full prefill + last-token logits (all tokens through KV layers;
-//              only last token `batch_n - 1` completes layer 14 rest + 15..34).
-//   mode == 2: all `batch_n` tokens through all 35 layers (speculative
-//              verification).
-static void gemma_run_layers(const unsigned *tokens, unsigned batch_n,
-                             unsigned pos0, int mode) {
-  if (batch_n == 0u || batch_n > AIAH_PREFILL_BATCH ||
-      pos0 + batch_n > g_active_context)
-    fail();
-  g_rope_cache_valid = 0;
-  float r_hid = root((float)GEMMA_HIDDEN);
-  for (unsigned b = 0u; b < batch_n; b++) {
-    gemma_dequant_row(g_embeddings, tokens[b], g_x_batch[b]);
-    for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
-      g_x_batch[b][j] *= r_hid;
-    gemma_dequant_row(g_per_embeddings, tokens[b], g_per_token_batch[b]);
+static inline void gemma_set_bf16_batch_ptr(const Tensor *ts, unsigned count,
+                                            const float *in_base,
+                                            unsigned in_stride) {
+  for (unsigned i = 0u; i < count; i++) {
+    if (ts[i].type == GGML_TYPE_BF16) {
+      act_bf16_batch_ptr = in_base;
+      act_bf16_batch_stride = in_stride;
+      return;
+    }
   }
+}
 
+static void gemma_matvec_batch_direct(unsigned tid, Tensor t, float *out_base,
+                                      unsigned out_stride, unsigned active_n) {
+  if (active_n == 1u) {
+    gemma_matvec_1tok_direct(tid, t, out_base);
+    return;
+  }
+  unsigned rows = t.rows;
+  unsigned chunk = rows > 4096u ? 64u : (rows <= 64u ? 8u : 32u);
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, rows, 4u, chunk, &did_static, &start, &end)) {
+    matvec_batch_range_direct(t, start, end, out_base, 0u, out_stride,
+                              active_n);
+  }
+}
+
+static void gemma_matvec_multi_batch_direct(unsigned tid, unsigned count,
+                                            const Tensor *ts,
+                                            float *const *outs,
+                                            const unsigned *strides,
+                                            unsigned active_n) {
+  if (active_n == 1u) {
+    gemma_matvec_multi_1tok_direct(tid, count, ts, outs);
+    return;
+  }
+  unsigned offsets[4];
+  unsigned total = 0u;
+  for (unsigned i = 0u; i < count; i++) {
+    offsets[i] = total;
+    total += ts[i].rows;
+  }
+  offsets[count] = total;
+  int did_static = 0;
+  unsigned start, end;
+  while (smp_next_range(tid, total, 4u, 32u, &did_static, &start, &end)) {
+    unsigned idx = start;
+    while (idx < end) {
+      unsigned ti = 0u;
+      while (ti + 1u < count && idx >= offsets[ti + 1u])
+        ti++;
+      unsigned t_end = offsets[ti + 1u];
+      unsigned sub_end = end < t_end ? end : t_end;
+      unsigned r = idx - offsets[ti];
+      unsigned r_end = sub_end - offsets[ti];
+      matvec_batch_range_direct(ts[ti], r, r_end, outs[ti], 0u, strides[ti],
+                                active_n);
+      idx = sub_end;
+    }
+  }
+}
+
+static void gemma_ffn_geglu_batch_direct(unsigned tid, Tensor tg, Tensor tu,
+                                         unsigned b_off, unsigned active_n) {
+  if (active_n == 1u) {
+    gemma_ffn_geglu_1tok_direct(tid, tg, tu, g_up_batch[b_off]);
+    return;
+  }
+  unsigned rows = tg.rows;
+  int did_static = 0;
+  unsigned range_start, range_end;
+  while (
+      smp_next_range(tid, rows, 64u, 64u, &did_static, &range_start, &range_end)) {
+    for (unsigned s = range_start; s < range_end; s += 64u) {
+      unsigned e = s + 64u;
+      if (e > range_end)
+        e = range_end;
+      unsigned cnt = e - s;
+      matvec_batch_range_direct(tg, s, e, g_gate_batch[b_off], 0u,
+                                GEMMA_FFN_MAX, active_n);
+      matvec_batch_range_direct(tu, s, e, g_up_batch[b_off], 0u, GEMMA_FFN_MAX,
+                                active_n);
+      for (unsigned bi = 0u; bi < active_n; bi++) {
+        unsigned b = b_off + bi;
+        gemma_gelu_mul(g_up_batch[b] + s, g_gate_batch[b] + s,
+                       g_up_batch[b] + s, cnt);
+      }
+    }
+  }
+}
+
+static void gemma_lm_head_batch_spec_worker(unsigned tid);
+
+typedef struct {
+  const unsigned *tokens;
+  unsigned batch_n;
+  unsigned pos0;
+  int mode;
+} GemmaBatchCtx;
+
+static GemmaBatchCtx g_batch_ctx;
+
+// Single-epoch Gemma 4 forward worker for `batch_n` tokens starting at `pos0`:
+//   mode == 0: prefix-only KV cache fill (layers 0..GEMMA_KV_LAYERS-1).
+//   mode == 1: full prefill + last-token logits (all tokens through KV layers;
+//              last token `batch_n - 1` completes post-KV layer 14 + 15..34 +
+//              1-token LM head).
+//   mode == 2: all `batch_n` tokens through all 35 layers + batched spec LM
+//              head.
+static void gemma_forward_batch_worker(unsigned tid) {
+  unsigned sense = 0u;
+  const unsigned *tokens = g_batch_ctx.tokens;
+  unsigned batch_n = g_batch_ctx.batch_n;
+  unsigned pos0 = g_batch_ctx.pos0;
+  int mode = g_batch_ctx.mode;
   unsigned depth = (mode == 0) ? GEMMA_KV_LAYERS : GEMMA_LAYERS;
   Tensor proj = g_per_projection;
   proj.rows =
       GEMMA_LOCAL * ((mode == 0) ? (GEMMA_KV_LAYERS - 1u) : GEMMA_LAYERS);
-  if (batch_n == 1u) {
-    matvec(proj, g_x_batch[0], g_per_input_batch[0]);
-  } else {
-    matvec_batch(proj, g_x_batch[0], GEMMA_HIDDEN, g_per_input_batch[0],
-                 GEMMA_LAYERS * GEMMA_LOCAL, batch_n);
-  }
-  for (unsigned b = 0u; b < batch_n; b++) {
-    for (unsigned j = 0u; j < proj.rows; j++)
-      g_per_input_batch[b][j] /= r_hid;
-  }
-
-  g_spec_pos0 = pos0;
-  g_spec_n = batch_n;
-  g_spec_valid = 1;
-
+  float r_hid = root((float)GEMMA_HIDDEN);
   float r_loc = root((float)GEMMA_LOCAL);
   float inv_r2 = 1.0f / root(2.0f);
+  int par_attn = (g_scores_slots >= ap_workers + 1u);
+
+  if (tid == 0u) {
+    if (!g_rope_inv_ready)
+      gemma_init_rope_inv();
+    g_rope_cache_valid = 0;
+    g_spec_pos0 = pos0;
+    g_spec_n = batch_n;
+    g_spec_valid = 1;
+    gemma_set_bf16_batch_ptr(&proj, 1u, g_x_batch[0], GEMMA_HIDDEN);
+  }
+  for (;;) {
+    unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+    if (b >= batch_n)
+      break;
+    gemma_dequant_row(g_embeddings, tokens[b], g_x_batch[b]);
+    for (unsigned j = 0u; j < GEMMA_HIDDEN; j++)
+      g_x_batch[b][j] *= r_hid;
+    gemma_dequant_row(g_per_embeddings, tokens[b], g_per_token_batch[b]);
+    if (batch_n == 1u)
+      prepare_input_for_type(proj.type, g_x_batch[0], proj.width);
+    else
+      gemma_prepare_batch_slot(proj.type, g_x_batch[b], b, proj.width);
+  }
+  smp_barrier_reset(&sense);
+
+  {
+    int did_static = 0;
+    unsigned start, end;
+    while (smp_next_range(tid, proj.rows, 4u, 64u, &did_static, &start, &end)) {
+      if (batch_n == 1u) {
+        gemma_matvec_rows_1tok_dst(proj, start, end,
+                                   g_per_input_batch[0] + start);
+        for (unsigned j = start; j < end; j++)
+          g_per_input_batch[0][j] /= r_hid;
+      } else {
+        matvec_batch_range_direct(proj, start, end, g_per_input_batch[0], 0u,
+                                  GEMMA_LAYERS * GEMMA_LOCAL, batch_n);
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned j = start; j < end; j++)
+            g_per_input_batch[b][j] /= r_hid;
+        }
+      }
+    }
+  }
+  smp_barrier_reset(&sense);
 
   for (unsigned il = 0u; il < depth; il++) {
     const GemmaLayer *l = &gemma_layers[il];
     unsigned n = l->attn_q.rows / GEMMA_HEADS;
-    int full = n == GEMMA_MAX_HEAD;
+    int full = (n == GEMMA_MAX_HEAD);
     unsigned source = il < GEMMA_KV_LAYERS ? il : (full ? 14u : 13u);
     int cache_only = (mode == 0) && (il + 1u == depth);
-    // In mode == 1 (last-token logits only), layers >= GEMMA_KV_LAYERS - 1
-    // only need post-KV computation for the last token `batch_n - 1`.
     int tail_single = (mode == 1) && (il + 1u >= GEMMA_KV_LAYERS);
     unsigned kv_n = (il == source) ? batch_n : 0u;
     unsigned b_off = tail_single ? (batch_n - 1u) : 0u;
     unsigned active_n = tail_single ? 1u : batch_n;
-    unsigned norm_b0 = (il == source) ? 0u : b_off;
-    unsigned norm_n = (il == source) ? batch_n : active_n;
-
     const float *an = tensor_f32(l->attn_norm);
-    for (unsigned b = norm_b0; b < norm_b0 + norm_n; b++)
-      gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, an);
 
-    uint32_t norm_prep_type = 0xffffffffu;
-    unsigned norm_prep_b0 = 0xffffffffu;
-    unsigned norm_prep_n = 0u;
+    if (il == source && !tail_single) {
+      Tensor qkv_t[3];
+      float *qkv_out[3];
+      unsigned qkv_stride[3];
+      unsigned qkv_n = 0u;
+      if (!cache_only) {
+        qkv_t[qkv_n] = l->attn_q;
+        qkv_out[qkv_n] = g_q_batch[0];
+        qkv_stride[qkv_n++] = GEMMA_HEADS * GEMMA_MAX_HEAD;
+      }
+      qkv_t[qkv_n] = l->attn_k;
+      qkv_out[qkv_n] = g_k_batch[0];
+      qkv_stride[qkv_n++] = GEMMA_MAX_HEAD;
+      if (l->attn_v.width) {
+        qkv_t[qkv_n] = l->attn_v;
+        qkv_out[qkv_n] = g_v_batch[0];
+        qkv_stride[qkv_n++] = GEMMA_MAX_HEAD;
+      }
+      if (tid == 0u)
+        gemma_set_bf16_batch_ptr(qkv_t, qkv_n, g_normed_batch[0], GEMMA_HIDDEN);
+      for (;;) {
+        unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (b >= batch_n)
+          break;
+        gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, an);
+        gemma_prepare_multi_batch_slot(qkv_t, qkv_n, g_normed_batch[b], b,
+                                       batch_n);
+      }
+      smp_barrier_reset(&sense);
+
+      if (qkv_n > 1u)
+        gemma_matvec_multi_batch_direct(tid, qkv_n, qkv_t, qkv_out, qkv_stride,
+                                        batch_n);
+      else
+        gemma_matvec_batch_direct(tid, qkv_t[0], qkv_out[0], qkv_stride[0],
+                                  batch_n);
+      smp_barrier_reset(&sense);
+    } else if (il == source) {
+      // tail_single == 1 on the final KV layer (mode == 1, batch_n > 1):
+      // compute K/V fused for all batch_n tokens, then Q for last token b_off.
+      Tensor kv_t[2];
+      float *kv_out[2];
+      unsigned kv_stride[2];
+      unsigned kv_cnt = 0u;
+      kv_t[kv_cnt] = l->attn_k;
+      kv_out[kv_cnt] = g_k_batch[0];
+      kv_stride[kv_cnt++] = GEMMA_MAX_HEAD;
+      if (l->attn_v.width) {
+        kv_t[kv_cnt] = l->attn_v;
+        kv_out[kv_cnt] = g_v_batch[0];
+        kv_stride[kv_cnt++] = GEMMA_MAX_HEAD;
+      }
+      if (tid == 0u)
+        gemma_set_bf16_batch_ptr(kv_t, kv_cnt, g_normed_batch[0], GEMMA_HIDDEN);
+      for (;;) {
+        unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (b >= batch_n)
+          break;
+        gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, an);
+        gemma_prepare_multi_batch_slot(kv_t, kv_cnt, g_normed_batch[b], b,
+                                       batch_n);
+      }
+      smp_barrier_reset(&sense);
+
+      if (kv_cnt > 1u)
+        gemma_matvec_multi_batch_direct(tid, kv_cnt, kv_t, kv_out, kv_stride,
+                                        batch_n);
+      else
+        gemma_matvec_batch_direct(tid, kv_t[0], kv_out[0], kv_stride[0],
+                                  batch_n);
+      smp_barrier_reset(&sense);
+    } else {
+      if (tid == 0u)
+        gemma_set_bf16_batch_ptr(&l->attn_q, 1u, g_normed_batch[b_off],
+                                 GEMMA_HIDDEN);
+      for (;;) {
+        unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (bi >= active_n)
+          break;
+        unsigned b = b_off + bi;
+        gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, an);
+        if (active_n == 1u)
+          prepare_input_for_type(l->attn_q.type, g_normed_batch[b],
+                                 l->attn_q.width);
+        else
+          gemma_prepare_batch_slot(l->attn_q.type, g_normed_batch[b], bi,
+                                   l->attn_q.width);
+      }
+      smp_barrier_reset(&sense);
+
+      gemma_matvec_batch_direct(tid, l->attn_q, g_q_batch[b_off],
+                                GEMMA_HEADS * GEMMA_MAX_HEAD, active_n);
+      smp_barrier_reset(&sense);
+    }
 
     if (il == source) {
-      if (kv_n == 1u) {
-        prepare_input_for_type(l->attn_k.type, g_normed_batch[0], GEMMA_HIDDEN);
-        matvec_prepared(l->attn_k, g_k_batch[0]);
-        if (l->attn_v.width) {
-          if (l->attn_v.type != l->attn_k.type &&
-              !((l->attn_v.type == GGML_TYPE_Q4_0 ||
-                 l->attn_v.type == GGML_TYPE_Q4_0_4X8 ||
-                 l->attn_v.type == GGML_TYPE_Q8_0) &&
-                (l->attn_k.type == GGML_TYPE_Q4_0 ||
-                 l->attn_k.type == GGML_TYPE_Q4_0_4X8 ||
-                 l->attn_k.type == GGML_TYPE_Q8_0))) {
-            prepare_input_for_type(l->attn_v.type, g_normed_batch[0],
-                                   GEMMA_HIDDEN);
-          }
-          matvec_prepared(l->attn_v, g_v_batch[0]);
-        } else {
-          memcpy(g_v_batch[0], g_k_batch[0], (size_t)n * sizeof(float));
-        }
-      } else {
-        prepare_batch_for_type(l->attn_k.type, g_normed_batch[0], GEMMA_HIDDEN,
-                               kv_n, GEMMA_HIDDEN);
-        norm_prep_type = l->attn_k.type;
-        norm_prep_b0 = 0u;
-        norm_prep_n = kv_n;
-        matvec_batch_prepared(l->attn_k, g_k_batch[0], GEMMA_MAX_HEAD, kv_n);
-        if (l->attn_v.width) {
-          if (l->attn_v.type != norm_prep_type) {
-            prepare_batch_for_type(l->attn_v.type, g_normed_batch[0],
-                                   GEMMA_HIDDEN, kv_n, GEMMA_HIDDEN);
-            norm_prep_type = l->attn_v.type;
-          }
-          matvec_batch_prepared(l->attn_v, g_v_batch[0], GEMMA_MAX_HEAD, kv_n);
-        } else {
-          for (unsigned b = 0u; b < kv_n; b++)
-            memcpy(g_v_batch[b], g_k_batch[b], (size_t)n * sizeof(float));
-        }
-      }
-
       const float *kn = tensor_f32(l->attn_k_norm);
       int is_global = (source % 5u == 4u);
       unsigned gi = source / 5u;
       unsigned li = source - gi;
-      for (unsigned b = 0u; b < kv_n; b++) {
+      for (;;) {
+        unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (b >= kv_n)
+          break;
         unsigned pos = pos0 + b;
+        if (!l->attn_v.width)
+          memcpy(g_v_batch[b], g_k_batch[b], (size_t)n * sizeof(float));
         gemma_rms(g_v_batch[b], g_v_batch[b], n, 0);
         gemma_rms(g_k_batch[b], g_k_batch[b], n, kn);
         gemma_rope(g_k_batch[b], n, pos, full);
@@ -1978,9 +2078,6 @@ static void gemma_run_layers(const unsigned *tokens, unsigned batch_n,
         } else {
           float *kd = gemma_local_k(source, pos);
           float *vd = gemma_local_v(source, pos);
-          // Save overwritten ring-buffer slot before storing the new token's
-          // K/V so both wrap-around attention and model_spec_rollback stay
-          // 0-ULP exact in O(batch_n * GEMMA_LOCAL_LAYERS) bytes.
           memcpy(g_spec_local_k_save[li][b], kd,
                  (size_t)GEMMA_LOCAL * sizeof(float));
           memcpy(g_spec_local_v_save[li][b], vd,
@@ -1989,116 +2086,212 @@ static void gemma_run_layers(const unsigned *tokens, unsigned batch_n,
           gemma_round_f16_to_f32_vec(vd, g_v_batch[b], n);
         }
       }
-    }
-    if (cache_only)
-      return;
-
-    if (active_n == 1u) {
-      matvec(l->attn_q, g_normed_batch[b_off], g_q_batch[b_off]);
-    } else {
-      if (l->attn_q.type != norm_prep_type || norm_prep_b0 != b_off ||
-          norm_prep_n != active_n) {
-        prepare_batch_for_type(l->attn_q.type, g_normed_batch[b_off],
-                               GEMMA_HIDDEN, active_n, GEMMA_HIDDEN);
+      if (tail_single && !cache_only && tid == 0u) {
+        prepare_input_for_type(l->attn_q.type, g_normed_batch[b_off],
+                               l->attn_q.width);
       }
-      matvec_batch_prepared(l->attn_q, g_q_batch[b_off],
-                            GEMMA_HEADS * GEMMA_MAX_HEAD, active_n);
+      smp_barrier_reset(&sense);
+      if (cache_only)
+        return;
+      if (tail_single) {
+        gemma_matvec_1tok_direct(tid, l->attn_q, g_q_batch[b_off]);
+        smp_barrier_reset(&sense);
+      }
     }
 
-    gemma_run_attention(tensor_f32(l->attn_q_norm), source, full, n, pos0,
-                        batch_n, b_off, active_n);
-
-    if (active_n == 1u) {
-      matvec(l->attn_output, g_attended_batch[b_off], g_tmp_batch[b_off]);
-    } else {
-      matvec_batch(l->attn_output, g_attended_batch[b_off],
-                   GEMMA_HEADS * GEMMA_MAX_HEAD, g_tmp_batch[b_off],
-                   GEMMA_HIDDEN, active_n);
+    const float *qn = tensor_f32(l->attn_q_norm);
+    if (par_attn) {
+      float *scores = g_scores + (size_t)tid * g_active_context;
+      unsigned total_tasks = active_n * GEMMA_HEADS;
+      for (;;) {
+        unsigned task = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (task >= total_tasks)
+          break;
+        unsigned bi = task / GEMMA_HEADS;
+        unsigned h = task % GEMMA_HEADS;
+        unsigned b = b_off + bi;
+        gemma_attn_head_compute(g_q_batch[b] + h * n,
+                                g_attended_batch[b] + h * n, scores, qn, source,
+                                full, n, pos0 + b, pos0, batch_n);
+      }
+    } else if (tid == 0u) {
+      for (unsigned bi = 0u; bi < active_n; bi++) {
+        unsigned b = b_off + bi;
+        for (unsigned h = 0u; h < GEMMA_HEADS; h++) {
+          gemma_attn_head_compute(g_q_batch[b] + h * n,
+                                  g_attended_batch[b] + h * n, g_scores, qn,
+                                  source, full, n, pos0 + b, pos0, batch_n);
+        }
+      }
     }
+    smp_barrier_reset(&sense);
 
-    const float *pan = tensor_f32(l->post_attention_norm);
-    const float *pn = tensor_f32(g_per_norm);
-    const float *fn = tensor_f32(l->ffn_norm);
-    for (unsigned b = b_off; b < b_off + active_n; b++) {
-      gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pan);
-      add_rms_norm(g_x_batch[b], g_tmp_batch[b], g_normed_batch[b], fn,
-                   GEMMA_HIDDEN, 1e-6f);
-
-      float *part = g_per_input_batch[b] + il * GEMMA_LOCAL;
-      gemma_rms(part, part, GEMMA_LOCAL, pn);
-      const float *ptok = g_per_token_batch[b] + il * GEMMA_LOCAL;
-      for (unsigned j = 0u; j < GEMMA_LOCAL; j++)
-        part[j] = (part[j] + r_loc * ptok[j]) * inv_r2;
+    if (tid == 0u)
+      gemma_set_bf16_batch_ptr(&l->attn_output, 1u, g_attended_batch[b_off],
+                               GEMMA_HEADS * GEMMA_MAX_HEAD);
+    for (;;) {
+      unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+      if (bi >= active_n)
+        break;
+      unsigned b = b_off + bi;
+      if (active_n == 1u)
+        prepare_input_for_type(l->attn_output.type, g_attended_batch[b],
+                               l->attn_output.width);
+      else
+        gemma_prepare_batch_slot(l->attn_output.type, g_attended_batch[b], bi,
+                                 l->attn_output.width);
     }
+    smp_barrier_reset(&sense);
 
-    if (active_n == 1u) {
+    gemma_matvec_batch_direct(tid, l->attn_output, g_tmp_batch[b_off],
+                              GEMMA_HIDDEN, active_n);
+    smp_barrier_reset(&sense);
+
+    {
+      const float *pan = tensor_f32(l->post_attention_norm);
+      const float *pn = tensor_f32(g_per_norm);
+      const float *fn = tensor_f32(l->ffn_norm);
       Tensor ffn_pair[2] = {l->ffn_gate, l->ffn_up};
-      gemma_prepare_multi_input(ffn_pair, 2u, g_normed_batch[b_off]);
-      matvec_prepared(l->ffn_gate, g_gate_batch[b_off]);
-      matvec_prepared(l->ffn_up, g_up_batch[b_off]);
-      gemma_gelu_mul(g_up_batch[b_off], g_gate_batch[b_off], g_up_batch[b_off],
-                     l->ffn_up.rows);
-    } else {
-      prepare_batch_for_type(l->ffn_gate.type, g_normed_batch[b_off],
-                             GEMMA_HIDDEN, active_n, GEMMA_HIDDEN);
-      matvec_batch_prepared(l->ffn_gate, g_gate_batch[b_off], GEMMA_FFN_MAX,
-                            active_n);
-      if (l->ffn_up.type != l->ffn_gate.type) {
-        prepare_batch_for_type(l->ffn_up.type, g_normed_batch[b_off],
-                               GEMMA_HIDDEN, active_n, GEMMA_HIDDEN);
-      }
-      matvec_batch_prepared(l->ffn_up, g_up_batch[b_off], GEMMA_FFN_MAX,
-                            active_n);
-      if (ap_workers && active_n >= 4u) {
-        g_batch_geglu_ctx.b_off = b_off;
-        g_batch_geglu_ctx.active_n = active_n;
-        g_batch_geglu_ctx.ffn_dim = l->ffn_up.rows;
-        run_parallel(gemma_batch_geglu_worker);
-      } else {
-        for (unsigned b = b_off; b < b_off + active_n; b++)
-          gemma_gelu_mul(g_up_batch[b], g_gate_batch[b], g_up_batch[b],
-                         l->ffn_up.rows);
+      if (tid == 0u)
+        gemma_set_bf16_batch_ptr(ffn_pair, 2u, g_normed_batch[b_off],
+                                 GEMMA_HIDDEN);
+      for (;;) {
+        unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (bi >= active_n)
+          break;
+        unsigned b = b_off + bi;
+        gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pan);
+        add_rms_norm(g_x_batch[b], g_tmp_batch[b], g_normed_batch[b], fn,
+                     GEMMA_HIDDEN, 1e-6f);
+        float *part = g_per_input_batch[b] + il * GEMMA_LOCAL;
+        gemma_rms(part, part, GEMMA_LOCAL, pn);
+        const float *ptok = g_per_token_batch[b] + il * GEMMA_LOCAL;
+        for (unsigned j = 0u; j < GEMMA_LOCAL; j++)
+          part[j] = (part[j] + r_loc * ptok[j]) * inv_r2;
+        gemma_prepare_multi_batch_slot(ffn_pair, 2u, g_normed_batch[b], bi,
+                                       active_n);
       }
     }
+    smp_barrier_reset(&sense);
 
-    if (active_n == 1u) {
-      matvec(l->ffn_down, g_up_batch[b_off], g_tmp_batch[b_off]);
-    } else {
-      matvec_batch(l->ffn_down, g_up_batch[b_off], GEMMA_FFN_MAX,
-                   g_tmp_batch[b_off], GEMMA_HIDDEN, active_n);
+    gemma_ffn_geglu_batch_direct(tid, l->ffn_gate, l->ffn_up, b_off, active_n);
+    smp_barrier_reset(&sense);
+
+    if (tid == 0u)
+      gemma_set_bf16_batch_ptr(&l->ffn_down, 1u, g_up_batch[b_off],
+                               GEMMA_FFN_MAX);
+    for (;;) {
+      unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+      if (bi >= active_n)
+        break;
+      unsigned b = b_off + bi;
+      if (active_n == 1u)
+        prepare_input_for_type(l->ffn_down.type, g_up_batch[b],
+                               l->ffn_down.width);
+      else
+        gemma_prepare_batch_slot(l->ffn_down.type, g_up_batch[b], bi,
+                                 l->ffn_down.width);
     }
+    smp_barrier_reset(&sense);
 
-    const float *pfn = tensor_f32(l->post_ffw_norm);
-    for (unsigned b = b_off; b < b_off + active_n; b++) {
-      gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pfn);
-      gemma_vec_add(g_x_batch[b], g_tmp_batch[b], GEMMA_HIDDEN);
+    gemma_matvec_batch_direct(tid, l->ffn_down, g_tmp_batch[b_off],
+                              GEMMA_HIDDEN, active_n);
+    smp_barrier_reset(&sense);
+
+    {
+      const float *pfn = tensor_f32(l->post_ffw_norm);
+      if (tid == 0u)
+        gemma_set_bf16_batch_ptr(&l->inp_gate, 1u, g_x_batch[b_off],
+                                 GEMMA_HIDDEN);
+      for (;;) {
+        unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (bi >= active_n)
+          break;
+        unsigned b = b_off + bi;
+        gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, pfn);
+        gemma_vec_add(g_x_batch[b], g_tmp_batch[b], GEMMA_HIDDEN);
+        if (active_n == 1u)
+          prepare_input_for_type(l->inp_gate.type, g_x_batch[b],
+                                 l->inp_gate.width);
+        else
+          gemma_prepare_batch_slot(l->inp_gate.type, g_x_batch[b], bi,
+                                   l->inp_gate.width);
+      }
     }
+    smp_barrier_reset(&sense);
 
-    if (active_n == 1u) {
-      matvec(l->inp_gate, g_x_batch[b_off], g_gate_batch[b_off]);
-    } else {
-      matvec_batch(l->inp_gate, g_x_batch[b_off], GEMMA_HIDDEN,
-                   g_gate_batch[b_off], GEMMA_FFN_MAX, active_n);
-    }
+    gemma_matvec_batch_direct(tid, l->inp_gate, g_gate_batch[b_off],
+                              GEMMA_FFN_MAX, active_n);
+    smp_barrier_reset(&sense);
 
-    for (unsigned b = b_off; b < b_off + active_n; b++) {
+    if (tid == 0u)
+      gemma_set_bf16_batch_ptr(&l->proj, 1u, g_gate_batch[b_off],
+                               GEMMA_FFN_MAX);
+    for (;;) {
+      unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+      if (bi >= active_n)
+        break;
+      unsigned b = b_off + bi;
       const float *part = g_per_input_batch[b] + il * GEMMA_LOCAL;
       gemma_gelu_mul(g_gate_batch[b], g_gate_batch[b], part, GEMMA_LOCAL);
+      if (active_n == 1u)
+        prepare_input_for_type(l->proj.type, g_gate_batch[b], l->proj.width);
+      else
+        gemma_prepare_batch_slot(l->proj.type, g_gate_batch[b], bi,
+                                 l->proj.width);
     }
+    smp_barrier_reset(&sense);
 
-    if (active_n == 1u) {
-      matvec(l->proj, g_gate_batch[b_off], g_tmp_batch[b_off]);
-    } else {
-      matvec_batch(l->proj, g_gate_batch[b_off], GEMMA_FFN_MAX,
-                   g_tmp_batch[b_off], GEMMA_HIDDEN, active_n);
-    }
+    gemma_matvec_batch_direct(tid, l->proj, g_tmp_batch[b_off], GEMMA_HIDDEN,
+                              active_n);
+    smp_barrier_reset(&sense);
 
-    const float *postn = tensor_f32(l->post_norm);
-    float lscale = tensor_f32(l->layer_output_scale)[0];
-    for (unsigned b = b_off; b < b_off + active_n; b++) {
-      gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, postn);
-      gemma_vec_add_scale(g_x_batch[b], g_tmp_batch[b], lscale, GEMMA_HIDDEN);
+    {
+      const float *postn = tensor_f32(l->post_norm);
+      float lscale = tensor_f32(l->layer_output_scale)[0];
+      for (;;) {
+        unsigned bi = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+        if (bi >= active_n)
+          break;
+        unsigned b = b_off + bi;
+        gemma_rms(g_tmp_batch[b], g_tmp_batch[b], GEMMA_HIDDEN, postn);
+        gemma_vec_add_scale(g_x_batch[b], g_tmp_batch[b], lscale, GEMMA_HIDDEN);
+      }
     }
+    smp_barrier_reset(&sense);
+  }
+
+  if (mode == 1) {
+    if (tid == 0u) {
+      gemma_rms(g_normed_batch[0], g_x_batch[batch_n - 1u], GEMMA_HIDDEN,
+                tensor_f32(g_output_norm));
+      prepare_input_for_type(g_embeddings.type, g_normed_batch[0],
+                             g_embeddings.width);
+      model_argmax_valid = 0;
+      model_argmax_id = 0u;
+      model_argmax_val = -1e30f;
+      model_argmax_has_nan = 0;
+      mv_argmax_lock = 0u;
+    }
+    smp_barrier_reset(&sense);
+    gemma_lm_head_1tok_direct(tid, model_logits_dst);
+  } else if (mode == 2) {
+    const float *on = tensor_f32(g_output_norm);
+    if (tid == 0u) {
+      gemma_set_bf16_batch_ptr(&g_embeddings, 1u, g_normed_batch[0],
+                               GEMMA_HIDDEN);
+      mv_argmax_lock = 0u;
+    }
+    for (;;) {
+      unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
+      if (b >= batch_n)
+        break;
+      gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, on);
+      gemma_prepare_batch_slot(g_embeddings.type, g_normed_batch[b], b,
+                               g_embeddings.width);
+    }
+    smp_barrier_reset(&sense);
+    gemma_lm_head_batch_spec_worker(tid);
   }
 }
 
@@ -2331,10 +2524,19 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
 
 static void model_forward_batch_ex(const unsigned *tokens, unsigned n,
                                    unsigned pos0, int compute_last_logits) {
-  gemma_run_layers(tokens, n, pos0, compute_last_logits ? 1 : 0);
+  if (n == 0u || n > AIAH_PREFILL_BATCH || pos0 + n > g_active_context)
+    fail();
+  g_batch_ctx.tokens = tokens;
+  g_batch_ctx.batch_n = n;
+  g_batch_ctx.pos0 = pos0;
+  g_batch_ctx.mode = compute_last_logits ? 1 : 0;
   model_argmax_valid = 0;
-  if (compute_last_logits)
-    gemma_compute_single_logits(n - 1u);
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(gemma_forward_batch_worker);
+  if (compute_last_logits && model_logits_dst == (float *)0 &&
+      model_argmax_valid)
+    model_argmax_val = gemma_apply_softcap(model_argmax_val);
 }
 
 static void model_forward_batch(const unsigned *tokens, unsigned n,
@@ -2356,16 +2558,10 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   if (batch_n == 0u || batch_n > AIAH_PREFILL_BATCH ||
       start_pos + batch_n > g_active_context)
     fail();
-  gemma_run_layers(tokens, batch_n, start_pos, 2);
-  model_argmax_valid = 0;
-
-  const float *on = tensor_f32(g_output_norm);
-  for (unsigned b = 0u; b < batch_n; b++)
-    gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, on);
-
-  prepare_batch_for_type(g_embeddings.type, g_normed_batch[0], GEMMA_HIDDEN,
-                         batch_n, GEMMA_HIDDEN);
-
+  g_batch_ctx.tokens = tokens;
+  g_batch_ctx.batch_n = batch_n;
+  g_batch_ctx.pos0 = start_pos;
+  g_batch_ctx.mode = 2;
   g_spec_lm_ctx.batch_n = batch_n;
   g_spec_lm_ctx.ignore_eos = ignore_eos;
   g_spec_lm_ctx.slot0_logits = slot0_logits;
@@ -2375,8 +2571,11 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     g_spec_lm_ctx.found[b] = 0;
     g_spec_lm_ctx.has_nan[b] = 0;
   }
+  model_argmax_valid = 0;
   mv_argmax_lock = 0u;
-  run_parallel_tid(gemma_lm_head_batch_spec_worker);
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(gemma_forward_batch_worker);
 
   for (unsigned b = 0u; b < batch_n; b++) {
     if (argmax_out)

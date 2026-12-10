@@ -54,6 +54,8 @@ const USAGE_TEXT = [
   '  --model-family NAME          Model family: qwen35, gemma4, or moe (default: AIAH_METAL_MODEL_FAMILY or qwen35)',
   '  --repack-q4-0                Enable parallel in-RAM Q4_0 4x8 nibble repack in aiah-kvm',
   '  --no-repack-q4-0             Disable automatic Q4_0 4x8 repack for gemma4/moe',
+  '  --repack-in-place            Repack disposable job-local /dev/shm GGUF in-place (MAP_SHARED, 0 extra RAM)',
+  '  --repack-cache PATH          Reuse or atomically build a pre-repacked GGUF cache file for 0 ms repeat repack',
   '  -h, --help                   Show this help message and exit',
 ].join('\n')
 
@@ -71,6 +73,8 @@ export interface ServeCliArgs {
   readonly snapshotSave: string | null
   readonly modelFamily: ModelFamilyId | null
   readonly repackQ4_0: boolean | undefined
+  readonly repackInPlace: boolean | undefined
+  readonly repackCache: string | null
 }
 
 export class CliError extends Error {
@@ -154,6 +158,8 @@ function parseRawCliValues(argv: readonly string[]): {
   'model-family'?: string | undefined
   'repack-q4-0'?: boolean | undefined
   'no-repack-q4-0'?: boolean | undefined
+  'repack-in-place'?: boolean | undefined
+  'repack-cache'?: string | undefined
   help?: boolean | undefined
 } {
   try {
@@ -176,6 +182,8 @@ function parseRawCliValues(argv: readonly string[]): {
         'model-family': { type: 'string' },
         'repack-q4-0': { type: 'boolean' },
         'no-repack-q4-0': { type: 'boolean' },
+        'repack-in-place': { type: 'boolean' },
+        'repack-cache': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }).values
@@ -234,6 +242,27 @@ function parseRepackQ4_0Option(
   return disable === true ? false : undefined
 }
 
+function parseRepackStorageOptions(
+  rawInPlace: boolean | undefined,
+  rawCache: string | undefined,
+): {
+  readonly repackInPlace: boolean | undefined
+  readonly repackCache: string | null
+} {
+  const repackInPlace = rawInPlace === true ? true : undefined
+  const repackCache = rawCache ?? null
+  if (repackInPlace === true && repackCache !== null) {
+    throw new CliError(
+      '--repack-in-place and --repack-cache are mutually exclusive',
+      2,
+    )
+  }
+  if (repackCache !== null && repackCache.trim().length === 0) {
+    throw new CliError('--repack-cache requires a non-empty path', 2)
+  }
+  return { repackInPlace, repackCache }
+}
+
 export function parseCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -255,6 +284,10 @@ export function parseCliArgs(
   const repackQ4_0 = parseRepackQ4_0Option(
     values['repack-q4-0'],
     values['no-repack-q4-0'],
+  )
+  const { repackInPlace, repackCache } = parseRepackStorageOptions(
+    values['repack-in-place'],
+    values['repack-cache'],
   )
   const context = parseIntOption(
     values.context,
@@ -289,6 +322,8 @@ export function parseCliArgs(
     snapshotSave: values['snapshot-save'] ?? null,
     modelFamily,
     repackQ4_0,
+    repackInPlace,
+    repackCache,
   }
 }
 
@@ -346,12 +381,16 @@ export async function main(argv?: readonly string[]): Promise<void> {
     model: args.model,
     draftModel: args.draftModel,
     startWarmGuest: true,
-    deferWarmGuest: true,
+    deferWarmGuest:
+      args.snapshotCow === null &&
+      !process.env['AIAH_METAL_SNAPSHOT_COW']?.trim(),
     waitForStageFile: args.waitForStageFile,
     snapshotCowPath: args.snapshotCow ?? undefined,
     snapshotSavePath: args.snapshotSave ?? undefined,
     modelFamily: args.modelFamily ?? undefined,
     repackQ4_0: args.repackQ4_0,
+    repackInPlace: args.repackInPlace,
+    repackCachePath: args.repackCache ?? undefined,
     asyncPersist: true,
   })
   const server = createServer(adapter)

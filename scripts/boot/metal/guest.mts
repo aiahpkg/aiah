@@ -2004,6 +2004,8 @@ export interface KvmFeatureOptions {
   readonly snapshotCowPath?: string | undefined
   readonly snapshotSavePath?: string | undefined
   readonly repackTile4?: boolean | undefined
+  readonly repackInPlace?: boolean | undefined
+  readonly repackCachePath?: string | undefined
   readonly env?: NodeJS.ProcessEnv | undefined
 }
 
@@ -2017,6 +2019,23 @@ export interface ShmPhaseCyclesReading extends PhaseCyclesSummary {
   readonly diffTrieDrafted: number
   readonly reserved: number
   readonly phaseCycles: PhaseCyclesSummary
+}
+
+function appendRepackStorageArgs(
+  args: string[],
+  options: KvmFeatureOptions,
+  env: NodeJS.ProcessEnv,
+): void {
+  const repackCachePath = (
+    options.repackCachePath ?? env['AIAH_METAL_REPACK_CACHE']
+  )?.trim()
+  if (repackCachePath) {
+    args.push('--repack-cache', repackCachePath)
+    return
+  }
+  if (options.repackInPlace ?? env['AIAH_METAL_REPACK_IN_PLACE'] === '1') {
+    args.push('--repack-in-place')
+  }
 }
 
 export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
@@ -2039,6 +2058,7 @@ export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
   if (repackTile4) {
     args.push('--repack-tile4')
   }
+  appendRepackStorageArgs(args, options, env)
   return args
 }
 
@@ -2502,6 +2522,8 @@ function parseGuestRunEnv(): GuestRunEnv {
       snapshotCowPath: process.env.AIAH_METAL_SNAPSHOT_COW,
       snapshotSavePath: process.env.AIAH_METAL_SNAPSHOT_SAVE,
       repackTile4: process.env.AIAH_METAL_REPACK_TILE4 === '1',
+      repackInPlace: process.env.AIAH_METAL_REPACK_IN_PLACE === '1',
+      repackCachePath: process.env.AIAH_METAL_REPACK_CACHE,
       env: process.env,
     },
   }

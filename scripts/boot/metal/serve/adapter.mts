@@ -318,6 +318,8 @@ export interface MetalAdapterOptions {
   snapshotSavePath?: string | undefined
   repackTile4?: boolean | undefined
   repackQ4_0?: boolean | undefined
+  repackInPlace?: boolean | undefined
+  repackCachePath?: string | undefined
 }
 
 export interface MetalAdapterInitOptions {
@@ -917,12 +919,34 @@ function resolveExplicitProofDigests(
   }
 }
 
+function appendWarmRepackStorageArgs(
+  extra: string[],
+  options: {
+    readonly repackInPlace?: boolean | undefined
+    readonly repackCachePath?: string | undefined
+  },
+  env: NodeJS.ProcessEnv,
+): void {
+  const repackCachePath = (
+    options.repackCachePath ?? env['AIAH_METAL_REPACK_CACHE']
+  )?.trim()
+  if (repackCachePath) {
+    extra.push('--repack-cache', repackCachePath)
+    return
+  }
+  if (options.repackInPlace ?? env['AIAH_METAL_REPACK_IN_PLACE'] === '1') {
+    extra.push('--repack-in-place')
+  }
+}
+
 function resolveWarmKvmFeatureArgs(
   options: {
     readonly snapshotCowPath?: string | undefined
     readonly snapshotSavePath?: string | undefined
     readonly repackTile4?: boolean | undefined
     readonly repackQ4_0?: boolean | undefined
+    readonly repackInPlace?: boolean | undefined
+    readonly repackCachePath?: string | undefined
   },
   env: NodeJS.ProcessEnv,
   profileId?: ModelFamilyProfile['id'] | undefined,
@@ -954,6 +978,7 @@ function resolveWarmKvmFeatureArgs(
   if (repackQ4_0) {
     extra.push('--repack-q4-0')
   }
+  appendWarmRepackStorageArgs(extra, options, env)
   return extra
 }
 
@@ -2211,7 +2236,12 @@ export class MetalAdapter {
   private readonly _explicitMtpSha256: string | null
   private readonly _kvmFeatureOptions: Pick<
     MetalAdapterOptions,
-    'repackQ4_0' | 'repackTile4' | 'snapshotCowPath' | 'snapshotSavePath'
+    | 'repackCachePath'
+    | 'repackInPlace'
+    | 'repackQ4_0'
+    | 'repackTile4'
+    | 'snapshotCowPath'
+    | 'snapshotSavePath'
   >
   private _kvmFeatureArgs: readonly string[]
 
@@ -2242,6 +2272,7 @@ export class MetalAdapter {
   private _warmReader: LineReader | null = null
   private _warmSamplerFd: number | null = null
   private _warmSamplerPath: string | null = null
+  private _warmShortlistWritten = false
   private _samplerIpcSockPath: string | null = null
   private _warmVcpus: number | null = null
   private _warmIsa: string | null = null
@@ -2361,6 +2392,8 @@ export class MetalAdapter {
       snapshotSavePath: options.snapshotSavePath,
       repackTile4: options.repackTile4,
       repackQ4_0: options.repackQ4_0,
+      repackInPlace: options.repackInPlace,
+      repackCachePath: options.repackCachePath,
     }
     this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(
       this._kvmFeatureOptions,
@@ -4416,11 +4449,57 @@ export class MetalAdapter {
     }
   }
 
+  private async _ensureWarmMtpShortlist(): Promise<void> {
+    if (
+      this._warmShortlistWritten ||
+      this._warmSamplerPath === null ||
+      this._tokenizer === null ||
+      !this.isMtpActive()
+    ) {
+      return
+    }
+    try {
+      await this.tokenizerRequest('write-shortlist', {
+        logits_path: this._warmSamplerPath,
+      })
+      this._warmShortlistWritten = true
+    } catch {}
+  }
+
   private async _initWithStageWait(
     modelPath: string,
     stageFilePath: string,
     startWarmDuringInit: boolean,
   ): Promise<void> {
+    const hasSnapshotCow = this._kvmFeatureArgs.includes('--snapshot-cow')
+    // When booting from a CoW snapshot with stage file already present, launch
+    // aiah-kvm --snapshot-cow in parallel with aiah-metal-tokenizer init.
+    if (hasSnapshotCow && startWarmDuringInit && existsSync(stageFilePath)) {
+      let resolveTokenizerInit!: () => void
+      const tokenizerInitDone = new Promise<void>(resolveDone => {
+        resolveTokenizerInit = resolveDone
+      })
+      this._tokenizerInitPromise = tokenizerInitDone
+      this._refreshModelMetadata(modelPath)
+      this.draftModelPath = MetalAdapter.resolveDraftModelPath(
+        this.guestDir,
+        this._explicitDraftModel,
+        this._env,
+      )
+      this._reserveSamplerIpcSockPath()
+      this.startWarmGuestBackground()
+      try {
+        await this._initTokenizer()
+      } finally {
+        if (this._tokenizerInitPromise === tokenizerInitDone) {
+          this._tokenizerInitPromise = null
+        }
+        resolveTokenizerInit()
+      }
+      await this._ensureWarmMtpShortlist()
+      this._loadPersistentCacheOnInit()
+      return
+    }
     // Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
     // up in parallel while guest ELF / MTP staging finishes.
     await this._initTokenizer()
@@ -4442,7 +4521,9 @@ export class MetalAdapter {
   private async _initWithoutStageWait(
     startWarmDuringInit: boolean,
   ): Promise<void> {
+    const hasSnapshotCow = this._kvmFeatureArgs.includes('--snapshot-cow')
     const deferWarmForCache =
+      !hasSnapshotCow &&
       this.prefixCache.prefixCacheDir !== null &&
       this._prefixReadyFilePath === null
     let resolveTokenizerInit!: () => void
@@ -4462,6 +4543,7 @@ export class MetalAdapter {
       }
       resolveTokenizerInit()
     }
+    await this._ensureWarmMtpShortlist()
     this._loadPersistentCacheOnInit()
     if (deferWarmForCache && startWarmDuringInit) {
       this.startWarmGuestBackground()
@@ -4487,6 +4569,12 @@ export class MetalAdapter {
     const pending = this._warmBootPromise
     if (pending === null) {
       return
+    }
+    if (this._closing) {
+      this._warmReader?.close()
+      if (this._warmProc !== null && !isChildExited(this._warmProc)) {
+        killChildGroup(this._warmProc, 'SIGKILL')
+      }
     }
     await Promise.race([pending, delay(WARM_BOOT_CLOSE_WAIT_MS)])
   }
@@ -4570,6 +4658,7 @@ export class MetalAdapter {
     this._warmSamplerFd = null
     safeUnlinkSync(this._warmSamplerPath)
     this._warmSamplerPath = null
+    this._warmShortlistWritten = false
   }
 
   private async _terminateWarmProc(proc: ChildProcess): Promise<void> {
@@ -4624,8 +4713,16 @@ export class MetalAdapter {
     const { proc, reader } = await this._spawnWarmGuest()
     this._warmProc = proc
     this._warmReader = reader
+    if (this._closing) {
+      await this._closeWarmGuestLocked()
+      throw new AdapterError(
+        'Persistent metal guest boot aborted during close',
+        502,
+        'guest_error',
+      )
+    }
     const ready = await this._readUntilGuestReady(reader)
-    if (!ready) {
+    if (!ready || this._closing) {
       await this._closeWarmGuestLocked()
       throw new AdapterError(
         'Persistent metal guest failed to boot',
@@ -4677,7 +4774,17 @@ export class MetalAdapter {
         'guest_error',
       )
     }
-    const modelFd = openSync(this.modelPath, 'r')
+    const wantRwModel = this._kvmFeatureArgs.includes('--repack-in-place')
+    let modelFd: number
+    if (wantRwModel) {
+      try {
+        modelFd = openSync(this.modelPath, 'r+')
+      } catch {
+        modelFd = openSync(this.modelPath, 'r')
+      }
+    } else {
+      modelFd = openSync(this.modelPath, 'r')
+    }
     let draftFd: number | null = null
     try {
       const modelSize = fstatSync(modelFd).size
@@ -4693,13 +4800,8 @@ export class MetalAdapter {
       )
       this._warmSamplerFd = samplerFile.fd
       this._warmSamplerPath = samplerFile.path
-      if (this._tokenizer !== null && this.isMtpActive()) {
-        try {
-          await this.tokenizerRequest('write-shortlist', {
-            logits_path: samplerFile.path,
-          })
-        } catch {}
-      }
+      this._warmShortlistWritten = false
+      await this._ensureWarmMtpShortlist()
       const samplerIpcSockPath = this._samplerIpcSockPath
       const args = buildWarmGuestArgs({
         guestDir: this.guestDir,
