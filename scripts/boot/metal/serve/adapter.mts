@@ -1288,6 +1288,10 @@ interface BatchMultiReqSlotState {
   lastToken: number
   readonly history: number[]
   initialized: boolean
+  inThinking: boolean
+  readonly reasoningBudget: number
+  reasoningTokens: number
+  readonly endThinkToken: number
 }
 
 function tokenSlicesEqual(
@@ -3315,6 +3319,15 @@ export class MetalAdapter {
       if (prefixLen > 0) {
         appendBoundedHistory(history, prompt.slice(0, prefixLen))
       }
+      const endThinkToken =
+        handle.request.promptOpensThink && this._endThinkTokenId !== null
+          ? this._endThinkTokenId
+          : 0
+      const reasoningBudget = handle.request.promptOpensThink
+        ? handle.request.count < 320
+          ? Math.min(256, Math.max(0, handle.request.count - 64))
+          : 256
+        : 0
       const state: BatchMultiReqSlotState = {
         slotId: handle.slotId,
         pos: prefixLen,
@@ -3323,6 +3336,10 @@ export class MetalAdapter {
         lastToken: this._endoftextTokenId,
         history,
         initialized: false,
+        inThinking: endThinkToken > 0,
+        reasoningBudget,
+        reasoningTokens: 0,
+        endThinkToken,
       }
       this._batchMultiReqSlots.set(handle.requestId, state)
       admitted.push({ handle, state, prompt })
@@ -3417,7 +3434,10 @@ export class MetalAdapter {
         state.promptConsumed += cnt
         appendBoundedHistory(state.history, chunk)
         if (state.promptConsumed >= prompt.length) {
-          const token0 = waveOut.argmaxOut[tokOff + cnt - 1]!
+          const token0 = this._applyBatchReasoningBudget(
+            state,
+            waveOut.argmaxOut[tokOff + cnt - 1]!,
+          )
           state.lastToken = token0
           state.initialized = true
           appendBoundedHistory(state.history, [token0])
@@ -3435,8 +3455,27 @@ export class MetalAdapter {
     }
   }
 
+  private _applyBatchReasoningBudget(
+    state: BatchMultiReqSlotState,
+    rawToken: number,
+  ): number {
+    if (state.inThinking && state.endThinkToken > 0) {
+      if (state.reasoningTokens >= state.reasoningBudget) {
+        state.inThinking = false
+        return state.endThinkToken
+      }
+      if (rawToken === state.endThinkToken) {
+        state.inThinking = false
+      } else {
+        state.reasoningTokens += 1
+      }
+    }
+    return rawToken
+  }
+
   private _verifySpecSlotOutput(
     handle: BatchSlotHandle<BatchCompletionRequest>,
+    state: BatchMultiReqSlotState,
     argmaxOut: readonly number[],
     tokOff: number,
     cnt: number,
@@ -3454,7 +3493,10 @@ export class MetalAdapter {
     let done = false
     let finishReason: string | undefined
     for (let k = 0; k < cnt; k++) {
-      const pred = argmaxOut[tokOff + k]!
+      const pred = this._applyBatchReasoningBudget(
+        state,
+        argmaxOut[tokOff + k]!,
+      )
       accepted.push(pred)
       if (this._stopTokenIds.has(pred)) {
         done = true
@@ -3498,13 +3540,18 @@ export class MetalAdapter {
       const slotsAfter = groupItems.length - i - 1
       const maxPosDraft = Math.max(0, this.context - 1 - state.pos)
       const maxTotalDraft = Math.max(0, remainingTotal - 1 - slotsAfter)
-      const maxDraft = Math.min(
-        MULTIREQ_SPEC_MAX_DRAFT,
-        remainingBudget - 1,
-        maxPosDraft,
-        maxTotalDraft,
-        MULTIREQ_MAX_SPEC_PER_REQ - 1,
-      )
+      const maxDraft =
+        state.inThinking &&
+        state.endThinkToken > 0 &&
+        state.reasoningTokens >= state.reasoningBudget
+          ? 0
+          : Math.min(
+              MULTIREQ_SPEC_MAX_DRAFT,
+              remainingBudget - 1,
+              maxPosDraft,
+              maxTotalDraft,
+              MULTIREQ_MAX_SPEC_PER_REQ - 1,
+            )
       const drafts = buildMultiReqNgramDrafts(state.history, maxDraft)
       const cnt = 1 + drafts.length
       slotIds.push(handle.slotId)
@@ -3550,6 +3597,7 @@ export class MetalAdapter {
       const cnt = tokenCounts[i]!
       const outcome = this._verifySpecSlotOutput(
         groupItems[i]!.handle,
+        groupItems[i]!.state,
         waveOut.argmaxOut,
         tokOff,
         cnt,
