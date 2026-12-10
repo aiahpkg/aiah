@@ -361,6 +361,48 @@ _Static_assert(sizeof(SnapshotHeaderV2Fields) <= SNAPSHOT_V2_HEADER_BYTES,
 _Static_assert(sizeof(SnapshotHeaderV2) == SNAPSHOT_V2_HEADER_BYTES,
                "SnapshotHeaderV2 must be exactly SNAPSHOT_V2_HEADER_BYTES");
 
+#ifdef __linux__
+static const char *detect_cpuid_isa_name(const struct kvm_cpuid2 *cpuid) {
+  uint32_t leaf1_c = 0u;
+  uint32_t leaf7_b = 0u;
+  uint32_t leaf7_c = 0u;
+  int has_leaf1 = 0;
+  int has_leaf7 = 0;
+  if (cpuid != NULL) {
+    for (uint32_t j = 0; j < cpuid->nent; j++) {
+      const struct kvm_cpuid_entry2 *e = &cpuid->entries[j];
+      if (e->function == 0x1U && !has_leaf1) {
+        leaf1_c = e->ecx;
+        has_leaf1 = 1;
+      } else if (e->function == 0x7U && e->index == 0U && !has_leaf7) {
+        leaf7_b = e->ebx;
+        leaf7_c = e->ecx;
+        has_leaf7 = 1;
+      }
+    }
+  }
+  int has_avx_xsave = has_leaf1 && ((leaf1_c & ((1u << 26) | (1u << 28))) ==
+                                    ((1u << 26) | (1u << 28)));
+  int has_avx2 = has_avx_xsave && has_leaf7 && ((leaf7_b & (1u << 5)) != 0u);
+  if (!has_avx2) {
+    return "ssse3";
+  }
+  int f16c = (leaf1_c & (1u << 29)) != 0u;
+  int fma = (leaf1_c & (1u << 12)) != 0u;
+  int avx512f = (leaf7_b & (1u << 16)) != 0u;
+  int avx512bw = (leaf7_b & (1u << 30)) != 0u;
+  int avx512vl = (leaf7_b & (1u << 31)) != 0u;
+  int avx512_vnni = (leaf7_c & (1u << 11)) != 0u;
+  if (avx512f && avx512bw && avx512vl && avx512_vnni && f16c && fma) {
+    return "avx512-vnni";
+  }
+  if (f16c) {
+    return "avx2-f16c";
+  }
+  return "avx2";
+}
+#endif
+
 static uint64_t snapshot_fnv1a_64(const uint8_t *data, size_t len) {
   uint64_t h = 0xcbf29ce484222325ULL;
   for (size_t i = 0; i < len; i++) {
@@ -3268,6 +3310,10 @@ int main(int argc, char **argv) {
     }
   }
 
+  const char *detected_isa = "unknown";
+#ifdef __linux__
+  detected_isa = detect_cpuid_isa_name(supported_cpuid);
+#endif
   free(vcpu_cpuid);
   free(supported_cpuid);
 
@@ -3361,10 +3407,25 @@ int main(int argc, char **argv) {
   if (g_persistent && snap_v2_warm_ready) {
     // Saved BSP RIP points at outl(0u, 0xf5) (Linux KVM advances RIP in
     // complete_fast_pio_out on the next KVM_RUN), so vcpu_loop will immediately
-    // re-execute outl(0u, 0xf5), flush "guest-ready\n", and block once in
-    // persistent_wait_for_go().
-    static const uint8_t ready_msg[] = "guest-ready\n";
-    append_stdout_bytes(ready_msg, sizeof(ready_msg) - 1U);
+    // re-execute outl(0u, 0xf5), flush this banner, and block once in
+    // persistent_wait_for_go(). Emit SMP/ISA lines before "guest-ready\n" so
+    // persistent hosts resuming via --snapshot-cow observe the exact same ISA
+    // (for X-Aiah-Proof and /metrics/roofline) and vCPU count as cold boots.
+    char ready_banner[128];
+    int banner_len =
+        vcpus > 1
+            ? snprintf(ready_banner, sizeof(ready_banner),
+                       "SMP workers ready: %d\nISA: %s\nguest-ready\n", vcpus,
+                       detected_isa)
+            : snprintf(ready_banner, sizeof(ready_banner),
+                       "SMP unavailable; using one CPU\nISA: %s\nguest-ready\n",
+                       detected_isa);
+    if (banner_len > 0 && (size_t)banner_len < sizeof(ready_banner)) {
+      append_stdout_bytes((const uint8_t *)ready_banner, (size_t)banner_len);
+    } else {
+      static const uint8_t ready_msg[] = "guest-ready\n";
+      append_stdout_bytes(ready_msg, sizeof(ready_msg) - 1U);
+    }
   }
   (void)vcpu_loop(&g_vcpus[0]);
 

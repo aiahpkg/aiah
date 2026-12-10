@@ -537,7 +537,7 @@ async function main(): Promise<void> {
         assert.equal(
           concurrentResults[i]!.receiptSha256,
           serialResults[i]!.receiptSha256,
-          `X-Aiah-Proof receiptSha256[${String(i)}] diverged between serial and 4-way concurrent HTTP`,
+          `X-Aiah-Proof receiptSha256[${String(i)}] diverged between serial (${serialResults[i]!.proofHeader}) and 4-way concurrent HTTP (${concurrentResults[i]!.proofHeader})`,
         )
       }
 
