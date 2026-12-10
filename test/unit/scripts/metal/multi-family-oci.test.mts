@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -251,5 +252,24 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
     )._applyTokenizerModelInfo()
     expect(autoAdapter.modelFamily).toBe('moe')
     expect(argsOf(autoAdapter)).toContain('--repack-q4-0')
+  })
+
+  it('preserves 2 MiB THP backing in aiah-kvm.c during Q4_0/Q6_K repacking (no MAP_PRIVATE file CoW)', () => {
+    const kvmSource = readFileSync(
+      fileURLToPath(
+        new URL('../../../../scripts/boot/metal/aiah-kvm.c', import.meta.url),
+      ),
+      'utf8',
+    )
+    // Must always map model_fd read-only MAP_SHARED (never writable MAP_PRIVATE
+    // file CoW, which splits 2 MiB hugepages into 4 KiB PTEs and triggers KVM
+    // 4 KiB EPT storms during prefill and cold-expert MoE decode).
+    expect(kvmSource).not.toMatch(
+      /need_repack\s*\?\s*MAP_PRIVATE\s*:\s*MAP_SHARED/,
+    )
+    expect(kvmSource).toContain('MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED')
+    expect(kvmSource).toContain('MADV_HUGEPAGE')
+    expect(kvmSource).toContain('MADV_COLLAPSE')
+    expect(kvmSource).toContain('REPACK_HUGE_PAGE_BYTES')
   })
 })

@@ -6,18 +6,83 @@
 // Pushes config + manifest with weight-coupling annotations and emits guest.pin.
 // Uses only Node built-in modules so the publish job needs no repo checkout or Docker.
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { appendFile, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
-import { resolveModelFamilyProfile } from './serve/model-profile.mts'
-import type { ModelFamilyId } from './serve/model-profile.mts'
+
+export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
+
+interface OciFamilyMeta {
+  readonly id: ModelFamilyId
+  readonly architectures: readonly string[]
+  readonly defaultTag: string
+  readonly prefixCacheAbi: string
+  readonly hasMtp: boolean
+}
+
+// Self-contained family metadata so publish-oci.mts runs 100% standalone
+// (zero relative repo imports; the CI publish job downloads only this file).
+const OCI_FAMILY_META: Readonly<Record<ModelFamilyId, OciFamilyMeta>> =
+  Object.freeze({
+    qwen35: Object.freeze({
+      id: 'qwen35',
+      architectures: Object.freeze(['qwen35', 'qwen3_5', 'qwen3.5']),
+      defaultTag: 'gemma-metal',
+      prefixCacheAbi: 'qwen35-4b-q6_k-prefix-v5',
+      hasMtp: true,
+    }),
+    gemma4: Object.freeze({
+      id: 'gemma4',
+      architectures: Object.freeze(['gemma4', 'gemma4e']),
+      defaultTag: 'gemma4-metal',
+      prefixCacheAbi: 'gemma4-e2b-prefix-v1',
+      hasMtp: false,
+    }),
+    moe: Object.freeze({
+      id: 'moe',
+      architectures: Object.freeze([
+        'olmoe',
+        'qwen3moe',
+        'qwen3_moe',
+        'qwen35moe',
+        'moe',
+      ]),
+      defaultTag: 'moe-metal',
+      prefixCacheAbi: 'moe-ram-v1',
+      hasMtp: false,
+    }),
+  })
+
+function resolveOciFamilyMeta(familyOrArch?: string | null): OciFamilyMeta {
+  if (
+    familyOrArch === undefined ||
+    familyOrArch === null ||
+    familyOrArch.trim().length === 0
+  ) {
+    return OCI_FAMILY_META.qwen35
+  }
+  const normalized = familyOrArch.trim().toLowerCase()
+  for (const meta of Object.values(OCI_FAMILY_META)) {
+    if (
+      meta.id === normalized ||
+      meta.architectures.some(arch => arch === normalized)
+    ) {
+      return meta
+    }
+  }
+  const supported = Object.keys(OCI_FAMILY_META).join(', ')
+  throw new Error(
+    `Unsupported metal model family or architecture: "${familyOrArch}" (supported: ${supported})`,
+  )
+}
 
 export const OCI_FAMILY_DEFAULT_TAGS: Readonly<Record<ModelFamilyId, string>> =
   Object.freeze({
-    qwen35: 'gemma-metal',
-    gemma4: 'gemma4-metal',
-    moe: 'moe-metal',
+    qwen35: OCI_FAMILY_META.qwen35.defaultTag,
+    gemma4: OCI_FAMILY_META.gemma4.defaultTag,
+    moe: OCI_FAMILY_META.moe.defaultTag,
   })
 
 export function defaultOciTagForFamily(family: ModelFamilyId): string {
@@ -403,12 +468,12 @@ function buildLayer0Entries(params: {
 
 function resolveEffectiveIncludeMtp(
   includeMtp: boolean | undefined,
-  profile: ReturnType<typeof resolveModelFamilyProfile> | undefined,
+  profile: OciFamilyMeta | undefined,
 ): boolean | undefined {
   if (includeMtp !== undefined) {
     return includeMtp
   }
-  return profile !== undefined && profile.mtp === null ? false : undefined
+  return profile !== undefined && !profile.hasMtp ? false : undefined
 }
 
 export async function buildOciImageFromGuestDir(
@@ -419,7 +484,7 @@ export async function buildOciImageFromGuestDir(
   const root = resolve(guestDir)
   const profile =
     options.family !== undefined
-      ? resolveModelFamilyProfile(options.family)
+      ? resolveOciFamilyMeta(options.family)
       : undefined
   const isNonQwen = profile !== undefined && profile.id !== 'qwen35'
   const effectiveIncludeMtp = resolveEffectiveIncludeMtp(
@@ -848,8 +913,7 @@ function resolvePublishCliDefaults(
     tag ??
     (family !== undefined ? defaultOciTagForFamily(family) : 'gemma-metal')
   const resolvedIncludeMtp =
-    includeMtp ??
-    (family === undefined || resolveModelFamilyProfile(family).mtp !== null)
+    includeMtp ?? (family === undefined || resolveOciFamilyMeta(family).hasMtp)
   return { tag: resolvedTag, includeMtp: resolvedIncludeMtp }
 }
 
@@ -867,7 +931,7 @@ function parseCliArgs(args: readonly string[]) {
     } else if (arg === '--no-mtp') {
       includeMtp = false
     } else if (arg === '--family') {
-      family = resolveModelFamilyProfile(args[++i] ?? '').id
+      family = resolveOciFamilyMeta(args[++i] ?? '').id
     } else if (arg === '--repo') {
       repo = args[++i] ?? ''
     } else if (arg === '--tag') {
@@ -932,9 +996,21 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
+function isDirectCliExecution(entryArg: string | undefined): boolean {
+  if (!entryArg) {
+    return false
+  }
+  const resolved = resolve(entryArg)
+  if (import.meta.url === pathToFileURL(resolved).href) {
+    return true
+  }
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(resolved)).href
+  } catch {
+    return false
+  }
+}
+
+if (isDirectCliExecution(process.argv[1])) {
   await main()
 }

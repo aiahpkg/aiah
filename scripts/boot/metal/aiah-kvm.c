@@ -920,7 +920,13 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
 #define GGML_TYPE_Q4_0 2U
 #define GGML_TYPE_Q6_K 14U
 #define REPACK_TILE4_MAX_THREADS 4
-#define REPACK_TILE4_STACK_SCRATCH (80U * 1024U)
+#define REPACK_HUGE_PAGE_BYTES (2ULL * 1024ULL * 1024ULL)
+#define REPACK_COPY_CHUNK_BYTES (2ULL * 1024ULL * 1024ULL)
+#define REPACK_2D_CHUNK_BYTES (4ULL * 1024ULL * 1024ULL)
+#define REPACK_SLICE_CHUNK 16U
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
 
 typedef struct {
   uint8_t *base;
@@ -1022,22 +1028,44 @@ static int gguf_skip_value(GgufCursor *c, uint32_t vtype, int depth) {
 }
 
 typedef struct {
-  uint8_t *type_ptr;
+  size_t type_offset;
   uint64_t data_offset;
-  uint8_t *data_ptr;
   unsigned width;
   unsigned rows;
   unsigned slices;
   size_t row_bytes;
-  size_t tile_bytes;
   size_t slice_bytes;
   size_t total_bytes;
   uint32_t target_type;
 } RepackTensorTask;
 
 typedef struct {
-  RepackTensorTask *tasks;
-  size_t num_tasks;
+  size_t start;
+  size_t end;
+} RepackDirtyInterval;
+
+typedef enum {
+  REPACK_WORK_COPY = 0,
+  REPACK_WORK_Q4_0_4X8 = 1,
+  REPACK_WORK_Q6K_TILE4 = 2,
+} RepackWorkKind;
+
+typedef struct {
+  RepackWorkKind kind;
+  size_t offset;
+  size_t len;
+  unsigned width;
+  unsigned rows;
+  unsigned slice_start;
+  unsigned slice_end;
+  size_t slice_bytes;
+} RepackWorkItem;
+
+typedef struct {
+  const uint8_t *src_base;
+  uint8_t *dst_base;
+  const RepackWorkItem *items;
+  size_t num_items;
   atomic_size_t next_idx;
   atomic_int error;
 } RepackWorkCtx;
@@ -1052,76 +1080,141 @@ static int compare_repack_task_offset(const void *a, const void *b) {
   return 0;
 }
 
+static int append_dirty_interval(RepackDirtyInterval **intervals,
+                                 size_t *num_intervals, size_t *cap_intervals,
+                                 size_t start, size_t end,
+                                 size_t mapped_bytes) {
+  if (start >= end || start >= mapped_bytes)
+    return 0;
+  if (end > mapped_bytes)
+    end = mapped_bytes;
+  const size_t hp = (size_t)REPACK_HUGE_PAGE_BYTES;
+  size_t a = start & ~(hp - 1u);
+  size_t b = (end > SIZE_MAX - (hp - 1u))
+                 ? mapped_bytes
+                 : ((end + hp - 1u) & ~(hp - 1u));
+  if (b > mapped_bytes)
+    b = mapped_bytes;
+  if (*num_intervals > 0u) {
+    RepackDirtyInterval *prev = &(*intervals)[*num_intervals - 1u];
+    if (a <= prev->end) {
+      if (b > prev->end)
+        prev->end = b;
+      return 0;
+    }
+  }
+  if (*num_intervals == *cap_intervals) {
+    size_t next_cap = (*cap_intervals == 0u) ? 32u : (*cap_intervals * 2u);
+    if (next_cap < *cap_intervals ||
+        next_cap > SIZE_MAX / sizeof(RepackDirtyInterval)) {
+      return -1;
+    }
+    RepackDirtyInterval *grown = (RepackDirtyInterval *)realloc(
+        *intervals, next_cap * sizeof(RepackDirtyInterval));
+    if (grown == NULL)
+      return -1;
+    *intervals = grown;
+    *cap_intervals = next_cap;
+  }
+  (*intervals)[(*num_intervals)++] = (RepackDirtyInterval){
+      .start = a,
+      .end = b,
+  };
+  return 0;
+}
+
+static int append_work_item(RepackWorkItem **items, size_t *num_items,
+                            size_t *cap_items, RepackWorkItem item) {
+  if (*num_items == *cap_items) {
+    size_t next_cap = (*cap_items == 0u) ? 64u : (*cap_items * 2u);
+    if (next_cap < *cap_items || next_cap > SIZE_MAX / sizeof(RepackWorkItem)) {
+      return -1;
+    }
+    RepackWorkItem *grown = (RepackWorkItem *)realloc(
+        *items, next_cap * sizeof(RepackWorkItem));
+    if (grown == NULL)
+      return -1;
+    *items = grown;
+    *cap_items = next_cap;
+  }
+  (*items)[(*num_items)++] = item;
+  return 0;
+}
+
+static int append_copy_range(RepackWorkItem **items, size_t *num_items,
+                             size_t *cap_items, size_t start, size_t end) {
+  while (start < end) {
+    size_t chunk = end - start;
+    if (chunk > (size_t)REPACK_COPY_CHUNK_BYTES)
+      chunk = (size_t)REPACK_COPY_CHUNK_BYTES;
+    if (append_work_item(items, num_items, cap_items,
+                         (RepackWorkItem){
+                             .kind = REPACK_WORK_COPY,
+                             .offset = start,
+                             .len = chunk,
+                         }) < 0) {
+      return -1;
+    }
+    start += chunk;
+  }
+  return 0;
+}
+
 static void *repack_tile4_worker(void *arg) {
   RepackWorkCtx *ctx = (RepackWorkCtx *)arg;
-  uint8_t stack_buf[REPACK_TILE4_STACK_SCRATCH];
-  uint8_t *heap_buf = NULL;
-  size_t heap_cap = 0;
 
   for (;;) {
     if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
       break;
     size_t idx =
         atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
-    if (idx >= ctx->num_tasks)
+    if (idx >= ctx->num_items)
       break;
-    const RepackTensorTask *t = &ctx->tasks[idx];
-    uint8_t *tile_buf = stack_buf;
-    if (t->tile_bytes > sizeof(stack_buf)) {
-      if (t->tile_bytes > heap_cap) {
-        uint8_t *grown = (uint8_t *)realloc(heap_buf, t->tile_bytes);
-        if (grown == NULL) {
+    const RepackWorkItem *item = &ctx->items[idx];
+    if (item->kind == REPACK_WORK_COPY) {
+      if (item->len > 0u) {
+        memcpy(ctx->dst_base + item->offset, ctx->src_base + item->offset,
+               item->len);
+      }
+    } else if (item->kind == REPACK_WORK_Q4_0_4X8) {
+      for (unsigned s = item->slice_start; s < item->slice_end; s++) {
+        size_t slice_off = item->offset + (size_t)s * item->slice_bytes;
+        if (q4_0_repack_matrix_to_4x8(ctx->src_base + slice_off, item->rows,
+                                      item->width,
+                                      ctx->dst_base + slice_off) != 0) {
           atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
           break;
         }
-        heap_buf = grown;
-        heap_cap = t->tile_bytes;
-      }
-      tile_buf = heap_buf;
-    }
-    if (t->target_type == (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8) {
-      for (unsigned s = 0u; s < t->slices; s++) {
-        uint8_t *slice_ptr = t->data_ptr + (size_t)s * t->slice_bytes;
-        for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q4_0_4X8_ROWS) {
-          uint8_t *group_ptr = slice_ptr + (size_t)r * t->row_bytes;
-          if (q4_0_repack_matrix_to_4x8(group_ptr,
-                                        (unsigned)AIAH_Q4_0_4X8_ROWS, t->width,
-                                        tile_buf) != 0) {
-            atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
-            break;
-          }
-          memcpy(group_ptr, tile_buf, t->tile_bytes);
-        }
-        if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
-          break;
       }
     } else {
-      for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q6K_TILE4_ROWS) {
-        uint8_t *group_ptr = t->data_ptr + (size_t)r * t->row_bytes;
-        if (q6k_repack_matrix_to_tile4(group_ptr,
-                                       (unsigned)AIAH_Q6K_TILE4_ROWS, t->width,
-                                       tile_buf) != 0) {
-          atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
-          break;
-        }
-        memcpy(group_ptr, tile_buf, t->tile_bytes);
+      if (q6k_repack_matrix_to_tile4(ctx->src_base + item->offset, item->rows,
+                                     item->width,
+                                     ctx->dst_base + item->offset) != 0) {
+        atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+        break;
       }
     }
-    if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
-      break;
-    uint32_t new_type = t->target_type;
-    memcpy(t->type_ptr, &new_type, sizeof(new_type));
   }
 
-  free(heap_buf);
   return NULL;
 }
 
-static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
+// Single-pass 2 MiB THP-preserving parallel GGUF v3 repacker:
+// - Untouched 2 MiB regions remain zero-copy MAP_SHARED over model_fd.
+// - Only 2 MiB-aligned intervals covering header type patches and repacked
+//   tensors are replaced with MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED +
+//   MADV_HUGEPAGE and populated in one out-of-place pass from a read-only
+//   MAP_SHARED alias of model_fd.
+// - Prevents Linux MAP_PRIVATE file CoW from splitting 2 MiB hugepages into
+//   hundreds of thousands of 4 KiB PTEs (which caused 4 KiB KVM EPT storms).
+static int repack_gguf_weights_parallel(int model_fd, uint8_t *base,
+                                        size_t mapped_bytes, size_t file_bytes,
                                         int n_threads, int do_q6k_tile4,
                                         int do_q4_0_4x8) {
-  if (base == NULL || file_bytes < 24u)
+  if (model_fd < 0 || base == NULL || mapped_bytes == 0u || file_bytes < 24u ||
+      file_bytes > mapped_bytes) {
     return -1;
+  }
   uint64_t t0 = monotonic_ns();
 
   GgufCursor c = {.base = base, .size = file_bytes, .pos = 0u};
@@ -1231,7 +1324,7 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
       free(tasks);
       return -1;
     }
-    uint8_t *type_ptr = c.base + c.pos;
+    size_t type_offset = c.pos;
     uint32_t ttype = 0;
     uint64_t data_offset = 0;
     if (gguf_read_u32(&c, &ttype) < 0 ||
@@ -1277,7 +1370,6 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
       free(tasks);
       return -1;
     }
-    size_t tile_bytes = row_bytes * tile_rows;
     size_t slice_bytes = (size_t)rows * row_bytes;
     if (slices > (uint64_t)(SIZE_MAX / slice_bytes)) {
       free(tasks);
@@ -1302,14 +1394,12 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
       cap_tasks = next_cap;
     }
     tasks[num_tasks++] = (RepackTensorTask){
-        .type_ptr = type_ptr,
+        .type_offset = type_offset,
         .data_offset = data_offset,
-        .data_ptr = NULL,
         .width = (unsigned)width,
         .rows = (unsigned)rows,
         .slices = (unsigned)slices,
         .row_bytes = row_bytes,
-        .tile_bytes = tile_bytes,
         .slice_bytes = slice_bytes,
         .total_bytes = total_bytes,
         .target_type = is_q6k ? (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4
@@ -1335,6 +1425,8 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
   }
 
   uint64_t total_repack_bytes = 0;
+  size_t min_type_off = SIZE_MAX;
+  size_t max_type_end = 0u;
   for (size_t i = 0; i < num_tasks; i++) {
     if (tasks[i].data_offset > (uint64_t)data_region ||
         tasks[i].total_bytes > data_region - (size_t)tasks[i].data_offset) {
@@ -1349,23 +1441,193 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
         return -1;
       }
     }
-    tasks[i].data_ptr = base + data_start + (size_t)tasks[i].data_offset;
+    if (tasks[i].type_offset < min_type_off)
+      min_type_off = tasks[i].type_offset;
+    if (tasks[i].type_offset + sizeof(uint32_t) > max_type_end)
+      max_type_end = tasks[i].type_offset + sizeof(uint32_t);
     total_repack_bytes += (uint64_t)tasks[i].total_bytes;
   }
 
+  if (num_tasks == 0u) {
+    free(tasks);
+    return 0;
+  }
+
+  // Merge 2 MiB-aligned dirty intervals covering header type patches and
+  // repacked tensors. Untouched 2 MiB regions remain zero-copy MAP_SHARED.
+  RepackDirtyInterval *intervals = NULL;
+  size_t num_intervals = 0u;
+  size_t cap_intervals = 0u;
+  if (append_dirty_interval(&intervals, &num_intervals, &cap_intervals,
+                            min_type_off, max_type_end, mapped_bytes) < 0) {
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+  for (size_t i = 0; i < num_tasks; i++) {
+    size_t t_start = data_start + (size_t)tasks[i].data_offset;
+    size_t t_end = t_start + tasks[i].total_bytes;
+    if (append_dirty_interval(&intervals, &num_intervals, &cap_intervals,
+                              t_start, t_end, mapped_bytes) < 0) {
+      free(intervals);
+      free(tasks);
+      return -1;
+    }
+  }
+
+  // Build flat parallel copy + single-pass repack work items covering 100% of
+  // every dirty interval with zero gaps and zero overlaps.
+  RepackWorkItem *items = NULL;
+  size_t num_items = 0u;
+  size_t cap_items = 0u;
+  size_t task_idx = 0u;
+  uint64_t total_anon_bytes = 0u;
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_end = intervals[k].end;
+    total_anon_bytes += (uint64_t)(iv_end - iv_start);
+    size_t copy_limit = iv_end < file_bytes ? iv_end : file_bytes;
+    size_t pos = iv_start;
+    while (task_idx < num_tasks) {
+      size_t t_start = data_start + (size_t)tasks[task_idx].data_offset;
+      size_t t_end = t_start + tasks[task_idx].total_bytes;
+      if (t_start >= iv_end)
+        break;
+      if (pos < t_start) {
+        size_t gap_end = t_start < copy_limit ? t_start : copy_limit;
+        if (append_copy_range(&items, &num_items, &cap_items, pos, gap_end) <
+            0) {
+          free(items);
+          free(intervals);
+          free(tasks);
+          return -1;
+        }
+      }
+      const RepackTensorTask *t = &tasks[task_idx];
+      if (t->slices > 1u) {
+        for (unsigned s = 0u; s < t->slices; s += (unsigned)REPACK_SLICE_CHUNK) {
+          unsigned s_end = (t->slices - s < (unsigned)REPACK_SLICE_CHUNK)
+                               ? t->slices
+                               : (s + (unsigned)REPACK_SLICE_CHUNK);
+          if (append_work_item(&items, &num_items, &cap_items,
+                               (RepackWorkItem){
+                                   .kind = REPACK_WORK_Q4_0_4X8,
+                                   .offset = t_start,
+                                   .len = (size_t)(s_end - s) * t->slice_bytes,
+                                   .width = t->width,
+                                   .rows = t->rows,
+                                   .slice_start = s,
+                                   .slice_end = s_end,
+                                   .slice_bytes = t->slice_bytes,
+                               }) < 0) {
+            free(items);
+            free(intervals);
+            free(tasks);
+            return -1;
+          }
+        }
+      } else {
+        RepackWorkKind kind =
+            (t->target_type == (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8)
+                ? REPACK_WORK_Q4_0_4X8
+                : REPACK_WORK_Q6K_TILE4;
+        size_t rows_per_chunk =
+            ((size_t)REPACK_2D_CHUNK_BYTES / t->row_bytes) & ~(size_t)3u;
+        if (rows_per_chunk < 4u)
+          rows_per_chunk = 4u;
+        if (rows_per_chunk > (size_t)t->rows)
+          rows_per_chunk = (size_t)t->rows;
+        unsigned chunk_step = (unsigned)rows_per_chunk;
+        for (unsigned r = 0u; r < t->rows; r += chunk_step) {
+          unsigned r_end = (t->rows - r < chunk_step) ? t->rows : (r + chunk_step);
+          unsigned chunk_rows = r_end - r;
+          size_t chunk_off = t_start + (size_t)r * t->row_bytes;
+          size_t chunk_bytes = (size_t)chunk_rows * t->row_bytes;
+          if (append_work_item(&items, &num_items, &cap_items,
+                               (RepackWorkItem){
+                                   .kind = kind,
+                                   .offset = chunk_off,
+                                   .len = chunk_bytes,
+                                   .width = t->width,
+                                   .rows = chunk_rows,
+                                   .slice_start = 0u,
+                                   .slice_end = 1u,
+                                   .slice_bytes = chunk_bytes,
+                               }) < 0) {
+            free(items);
+            free(intervals);
+            free(tasks);
+            return -1;
+          }
+        }
+      }
+      pos = t_end;
+      task_idx++;
+    }
+    if (pos < copy_limit) {
+      if (append_copy_range(&items, &num_items, &cap_items, pos, copy_limit) <
+          0) {
+        free(items);
+        free(intervals);
+        free(tasks);
+        return -1;
+      }
+    }
+  }
+
+  void *src_ptr = mmap(NULL, mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
+  if (src_ptr == MAP_FAILED) {
+    free(items);
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+#ifdef MADV_SEQUENTIAL
+  (void)madvise(src_ptr, mapped_bytes, MADV_SEQUENTIAL);
+#endif
+
+  int mapped_ok = 1;
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_len = intervals[k].end - iv_start;
+    void *r = mmap(base + iv_start, iv_len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (r == MAP_FAILED) {
+      mapped_ok = 0;
+      break;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(r, iv_len, MADV_HUGEPAGE);
+#endif
+  }
+  if (!mapped_ok) {
+    (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, model_fd,
+               0);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+    (void)munmap(src_ptr, mapped_bytes);
+    free(items);
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+
   int ok = 1;
-  if (num_tasks > 0u) {
+  if (num_items > 0u) {
     int threads = n_threads;
     if (threads < 1)
       threads = 1;
     if (threads > REPACK_TILE4_MAX_THREADS)
       threads = REPACK_TILE4_MAX_THREADS;
-    if ((size_t)threads > num_tasks)
-      threads = (int)num_tasks;
+    if ((size_t)threads > num_items)
+      threads = (int)num_items;
 
     RepackWorkCtx wctx;
-    wctx.tasks = tasks;
-    wctx.num_tasks = num_tasks;
+    wctx.src_base = (const uint8_t *)src_ptr;
+    wctx.dst_base = base;
+    wctx.items = items;
+    wctx.num_items = num_items;
     atomic_init(&wctx.next_idx, 0u);
     atomic_init(&wctx.error, 0);
 
@@ -1400,17 +1662,59 @@ static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
     }
   }
 
-  free(tasks);
-  if (!ok)
+  (void)munmap(src_ptr, mapped_bytes);
+  free(items);
+
+  if (!ok) {
+    (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, model_fd,
+               0);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+    free(intervals);
+    free(tasks);
     return -1;
+  }
+
+  // Patch GGUF tensor type fields in the header after all copy workers join.
+  for (size_t i = 0; i < num_tasks; i++) {
+    uint32_t new_type = tasks[i].target_type;
+    memcpy(base + tasks[i].type_offset, &new_type, sizeof(new_type));
+  }
+
+  // Synchronously collapse any 2 MiB PMDs that fell back to 4 KiB under
+  // transient fragmentation (no-op on already-THP PMDs on Linux 6.1+), then
+  // lock all repacked intervals read-only before KVM registration.
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_len = intervals[k].end - iv_start;
+    size_t huge_len = iv_len & ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
+    if (huge_len > 0u) {
+      (void)madvise(base + iv_start, huge_len, MADV_COLLAPSE);
+    }
+    if (mprotect(base + iv_start, iv_len, PROT_READ) < 0) {
+      (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED,
+                 model_fd, 0);
+#ifdef MADV_HUGEPAGE
+      (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+      free(intervals);
+      free(tasks);
+      return -1;
+    }
+  }
+
+  free(intervals);
+  free(tasks);
 
   uint64_t t1 = monotonic_ns();
   double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
   fprintf(stderr,
-          "aiah-kvm: repacked %u tensors (%.1f MiB, q6k=%d q4_0=%d) in "
-          "%.1f ms\n",
+          "aiah-kvm: repacked %u tensors (%.1f MiB, anon_thp=%.1f MiB, "
+          "q6k=%d q4_0=%d) in %.1f ms\n",
           (unsigned)num_tasks, (double)total_repack_bytes / (1024.0 * 1024.0),
-          do_q6k_tile4, do_q4_0_4x8, elapsed_ms);
+          (double)total_anon_bytes / (1024.0 * 1024.0), do_q6k_tile4,
+          do_q4_0_4x8, elapsed_ms);
   return 0;
 }
 
@@ -2996,9 +3300,8 @@ int main(int argc, char **argv) {
   g_snapshot_repack_flags =
       (repack_tile4 ? SNAPSHOT_V2_FLAG_REPACK_TILE4 : 0U) |
       (repack_q4_0 ? SNAPSHOT_V2_FLAG_REPACK_Q4_0 : 0U);
-  int model_prot = need_repack ? (PROT_READ | PROT_WRITE) : PROT_READ;
-  int model_flags = need_repack ? MAP_PRIVATE : MAP_SHARED;
-  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, model_prot, model_flags, model_fd, 0);
+  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, PROT_READ, MAP_SHARED,
+                                    model_fd, 0);
   if (model_ptr == MAP_FAILED) {
     perror("mmap model");
     if (snap_cow_fd >= 0) close(snap_cow_fd);
@@ -3012,18 +3315,14 @@ int main(int argc, char **argv) {
                               ? (size_t)model_st.st_size
                               : (size_t)mapped_bytes;
     int repack_threads = REPACK_TILE4_MAX_THREADS;
-    if (repack_gguf_weights_parallel((uint8_t *)model_ptr, repack_bytes,
+    if (repack_gguf_weights_parallel(model_fd, (uint8_t *)model_ptr,
+                                     (size_t)mapped_bytes, repack_bytes,
                                      repack_threads, repack_tile4,
                                      repack_q4_0) < 0) {
       g_snapshot_repack_flags = 0U;
       fprintf(stderr,
               "aiah-kvm: warning: in-RAM weight repack skipped (invalid or "
               "non-v3 GGUF)\n");
-    }
-    if (mprotect(model_ptr, (size_t)mapped_bytes, PROT_READ) < 0) {
-      perror("mprotect model PROT_READ");
-      if (snap_cow_fd >= 0) close(snap_cow_fd);
-      return 1;
     }
   }
   if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0) {

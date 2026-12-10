@@ -33,21 +33,44 @@ _Static_assert(offsetof(Q4_0_4x8Blk, qs) == 8, "Q4_0_4x8Blk.qs offset");
 // Repack 4 consecutive raw Q4_0 rows (src_base + rr * row_bytes, rr = 0..3)
 // into nb = width / 32 contiguous Q4_0_4x8Blk blocks at dst_4x8.
 // dst_4x8 must not overlap src_base.
-static inline void q4_0_repack_4rows_to_4x8(const uint8_t *src_base,
+static inline void q4_0_repack_4rows_to_4x8(const uint8_t *__restrict__ src_base,
                                             size_t row_bytes, unsigned width,
-                                            uint8_t *dst_4x8) {
+                                            uint8_t *__restrict__ dst_4x8) {
   unsigned nb = width / 32u;
+  const uint8_t *__restrict__ s0 = src_base;
+  const uint8_t *__restrict__ s1 = s0 + row_bytes;
+  const uint8_t *__restrict__ s2 = s1 + row_bytes;
+  const uint8_t *__restrict__ s3 = s2 + row_bytes;
+  uint8_t *__restrict__ dst = dst_4x8;
   for (unsigned bi = 0u; bi < nb; bi++) {
-    Q4_0_4x8Blk blk;
-    size_t boff = (size_t)bi * 18u;
-    for (unsigned rr = 0u; rr < 4u; rr++) {
-      const uint8_t *src = src_base + (size_t)rr * row_bytes + boff;
-      __builtin_memcpy(&blk.d[rr], src + 0u, 2u);
-      __builtin_memcpy(blk.qs + (size_t)rr * 8u, src + 2u, 8u);
-      __builtin_memcpy(blk.qs + 32u + (size_t)rr * 8u, src + 10u, 8u);
-    }
-    __builtin_memcpy(dst_4x8 + (size_t)bi * sizeof(Q4_0_4x8Blk), &blk,
-                     sizeof(Q4_0_4x8Blk));
+    uint16_t d[4];
+    uint64_t a0, a1, a2, a3, b0, b1, b2, b3;
+    __builtin_memcpy(&d[0], s0, 2u);
+    __builtin_memcpy(&d[1], s1, 2u);
+    __builtin_memcpy(&d[2], s2, 2u);
+    __builtin_memcpy(&d[3], s3, 2u);
+    __builtin_memcpy(&a0, s0 + 2u, 8u);
+    __builtin_memcpy(&a1, s1 + 2u, 8u);
+    __builtin_memcpy(&a2, s2 + 2u, 8u);
+    __builtin_memcpy(&a3, s3 + 2u, 8u);
+    __builtin_memcpy(&b0, s0 + 10u, 8u);
+    __builtin_memcpy(&b1, s1 + 10u, 8u);
+    __builtin_memcpy(&b2, s2 + 10u, 8u);
+    __builtin_memcpy(&b3, s3 + 10u, 8u);
+    __builtin_memcpy(dst + 0u, d, 8u);
+    __builtin_memcpy(dst + 8u, &a0, 8u);
+    __builtin_memcpy(dst + 16u, &a1, 8u);
+    __builtin_memcpy(dst + 24u, &a2, 8u);
+    __builtin_memcpy(dst + 32u, &a3, 8u);
+    __builtin_memcpy(dst + 40u, &b0, 8u);
+    __builtin_memcpy(dst + 48u, &b1, 8u);
+    __builtin_memcpy(dst + 56u, &b2, 8u);
+    __builtin_memcpy(dst + 64u, &b3, 8u);
+    s0 += 18u;
+    s1 += 18u;
+    s2 += 18u;
+    s3 += 18u;
+    dst += 72u;
   }
 }
 
