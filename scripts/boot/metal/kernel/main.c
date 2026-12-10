@@ -2369,6 +2369,44 @@ void aiah_main(unsigned magic, const unsigned *info) {
                          cur_token == end_think_token) {
                 draft_k = lookup_hint_after_end_think(draft, max_k_cap);
               }
+              // Priority 1.5: PR-Diff AST/Symbol Prefix Trie drafter (< 500 ns
+              // O(log N) binary search, zero allocation). Runs right after
+              // Grammar and ahead of O(hist_len) n-gram / neural MTP whenever
+              // SAMPLER_DIFF_TRIE holds DIFF_TRIE_MAGIC and yields a strong
+              // multi-token (valid_tk >= 2) unambiguous diff symbol/hunk
+              // continuation; strictly NEVER appends after MTP (Graveyard #171).
+              if (draft_k == 0u && hist_len >= 2u && max_k_cap >= 2u) {
+#ifndef AIAH_HOST_TEST
+                uint32_t trie_magic = 0u;
+                __builtin_memcpy(&trie_magic, SAMPLER_DIFF_TRIE,
+                                 sizeof(trie_magic));
+                if (trie_magic == DIFF_TRIE_MAGIC) {
+                  unsigned trie_cap = max_k_cap < 12u ? max_k_cap : 12u;
+                  uint32_t prev2 = token_hist[hist_len - 2u];
+                  uint32_t prev1 = token_hist[hist_len - 1u];
+                  unsigned tk = diff_trie_lookup(SAMPLER_DIFF_TRIE,
+                                                 DIFF_TRIE_MAX_BYTES, prev2,
+                                                 prev1, draft, trie_cap);
+                  unsigned valid_tk = 0u;
+                  while (valid_tk < tk) {
+                    uint32_t tok = draft[valid_tk];
+                    if (tok >= n_vocab)
+                      break;
+                    valid_tk++;
+                    if (model_end_of_generation(tok))
+                      break;
+                  }
+                  if (valid_tk >= 2u) {
+                    draft_k = valid_tk;
+                    match_len = 0u;
+                    from_persist = 0;
+                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_HITS, 1ull);
+                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_DRAFTED,
+                                     (uint64_t)valid_tk);
+                  }
+                }
+#endif
+              }
               // Priority 2: N-gram match (0 ms). When neural draft (MTP or 0.8B)
               // is active, accept strong 4+-gram matches (draft_k >= 2) and
               // prompt-copy-only 3-gram matches (draft_k >= 2, or >= 3 when
@@ -2446,42 +2484,6 @@ void aiah_main(unsigned magic, const unsigned *info) {
                       mtp_ext_prefix = orig_k;
                   }
                 }
-              }
-              // Priority 2.5: PR-Diff AST/Symbol Prefix Trie drafter (< 500 ns,
-              // zero allocation). Only runs when grammar & n-gram both missed
-              // (draft_k == 0) and SAMPLER_DIFF_TRIE holds DIFF_TRIE_MAGIC;
-              // strictly NEVER appends after MTP (Graveyard #171).
-              if (draft_k == 0u && hist_len >= 2u && max_k_cap >= 1u) {
-#ifndef AIAH_HOST_TEST
-                uint32_t trie_magic = 0u;
-                __builtin_memcpy(&trie_magic, SAMPLER_DIFF_TRIE,
-                                 sizeof(trie_magic));
-                if (trie_magic == DIFF_TRIE_MAGIC) {
-                  unsigned trie_cap = max_k_cap < 12u ? max_k_cap : 12u;
-                  uint32_t prev2 = token_hist[hist_len - 2u];
-                  uint32_t prev1 = token_hist[hist_len - 1u];
-                  unsigned tk = diff_trie_lookup(SAMPLER_DIFF_TRIE,
-                                                 DIFF_TRIE_MAX_BYTES, prev2,
-                                                 prev1, draft, trie_cap);
-                  unsigned valid_tk = 0u;
-                  while (valid_tk < tk) {
-                    uint32_t tok = draft[valid_tk];
-                    if (tok >= n_vocab)
-                      break;
-                    valid_tk++;
-                    if (model_end_of_generation(tok))
-                      break;
-                  }
-                  if (valid_tk >= 1u) {
-                    draft_k = valid_tk;
-                    match_len = 0u;
-                    from_persist = 0;
-                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_HITS, 1ull);
-                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_DRAFTED,
-                                     (uint64_t)valid_tk);
-                  }
-                }
-#endif
               }
               // Priority 3: Neural draft (native 4B MTP head or companion 0.8B,
               // confidence-gated dynamic K up to MTP_SPEC_MAX_K; flush deferred
