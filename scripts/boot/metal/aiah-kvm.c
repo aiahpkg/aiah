@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "elf32-loader.h"
+#include "kernel/q4_0_repack.h"
 #include "kernel/q6k_tile4.h"
 
 #ifndef MAP_NORESERVE
@@ -146,6 +147,7 @@ static uint64_t g_draft_cache_bytes = 0;
 static const char *g_snapshot_save_path = NULL;
 static uint64_t g_snapshot_entry_rip = 0;
 static uint64_t g_snapshot_model_bytes = 0;
+static uint32_t g_snapshot_repack_flags = 0U;
 static int g_snapshot_saved_at_ready = 0;
 
 static const char *g_sampler_ipc_sock = NULL;
@@ -299,6 +301,10 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
 #define SNAPSHOT_V2_FLAG_HAS_CACHE (1U << 3)
 #define SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE (1U << 4)
 #define SNAPSHOT_V2_FLAG_WARM_READY (1U << 5)
+#define SNAPSHOT_V2_FLAG_REPACK_TILE4 (1U << 6)
+#define SNAPSHOT_V2_FLAG_REPACK_Q4_0 (1U << 7)
+#define SNAPSHOT_V2_REPACK_MASK                                                \
+  (SNAPSHOT_V2_FLAG_REPACK_TILE4 | SNAPSHOT_V2_FLAG_REPACK_Q4_0)
 
 static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
     'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
@@ -803,6 +809,7 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
   if (draft_bytes_out > 0ULL) {
     hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE;
   }
+  hdr.f.flags |= (g_snapshot_repack_flags & SNAPSHOT_V2_REPACK_MASK);
 #ifdef __linux__
   if (save_vcpu && vcpu_ctxs != NULL && vcpu_count >= 1U &&
       vcpu_count <= (uint32_t)MAX_VCPUS) {
@@ -910,6 +917,7 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
 #define GGUF_MAGIC_LE 0x46554747U /* "GGUF" */
 #define GGUF_VERSION_3 3U
 #define GGUF_DEFAULT_ALIGNMENT 32ULL
+#define GGML_TYPE_Q4_0 2U
 #define GGML_TYPE_Q6_K 14U
 #define REPACK_TILE4_MAX_THREADS 4
 #define REPACK_TILE4_STACK_SCRATCH (80U * 1024U)
@@ -1019,9 +1027,12 @@ typedef struct {
   uint8_t *data_ptr;
   unsigned width;
   unsigned rows;
+  unsigned slices;
   size_t row_bytes;
   size_t tile_bytes;
+  size_t slice_bytes;
   size_t total_bytes;
+  uint32_t target_type;
 } RepackTensorTask;
 
 typedef struct {
@@ -1068,18 +1079,37 @@ static void *repack_tile4_worker(void *arg) {
       }
       tile_buf = heap_buf;
     }
-    for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q6K_TILE4_ROWS) {
-      uint8_t *group_ptr = t->data_ptr + (size_t)r * t->row_bytes;
-      if (q6k_repack_matrix_to_tile4(group_ptr, (unsigned)AIAH_Q6K_TILE4_ROWS,
-                                     t->width, tile_buf) != 0) {
-        atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
-        break;
+    if (t->target_type == (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8) {
+      for (unsigned s = 0u; s < t->slices; s++) {
+        uint8_t *slice_ptr = t->data_ptr + (size_t)s * t->slice_bytes;
+        for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q4_0_4X8_ROWS) {
+          uint8_t *group_ptr = slice_ptr + (size_t)r * t->row_bytes;
+          if (q4_0_repack_matrix_to_4x8(group_ptr,
+                                        (unsigned)AIAH_Q4_0_4X8_ROWS, t->width,
+                                        tile_buf) != 0) {
+            atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+            break;
+          }
+          memcpy(group_ptr, tile_buf, t->tile_bytes);
+        }
+        if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
+          break;
       }
-      memcpy(group_ptr, tile_buf, t->tile_bytes);
+    } else {
+      for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q6K_TILE4_ROWS) {
+        uint8_t *group_ptr = t->data_ptr + (size_t)r * t->row_bytes;
+        if (q6k_repack_matrix_to_tile4(group_ptr,
+                                       (unsigned)AIAH_Q6K_TILE4_ROWS, t->width,
+                                       tile_buf) != 0) {
+          atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+          break;
+        }
+        memcpy(group_ptr, tile_buf, t->tile_bytes);
+      }
     }
     if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
       break;
-    uint32_t new_type = (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4;
+    uint32_t new_type = t->target_type;
     memcpy(t->type_ptr, &new_type, sizeof(new_type));
   }
 
@@ -1087,8 +1117,9 @@ static void *repack_tile4_worker(void *arg) {
   return NULL;
 }
 
-static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
-                                    int n_threads) {
+static int repack_gguf_weights_parallel(uint8_t *base, size_t file_bytes,
+                                        int n_threads, int do_q6k_tile4,
+                                        int do_q4_0_4x8) {
   if (base == NULL || file_bytes < 24u)
     return -1;
   uint64_t t0 = monotonic_ns();
@@ -1209,35 +1240,50 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
       return -1;
     }
 
-    if (ttype != GGML_TYPE_Q6_K || n_dims != 2u) {
+    int is_q6k = (do_q6k_tile4 && ttype == GGML_TYPE_Q6_K && n_dims == 2u);
+    int is_q4_0 =
+        (do_q4_0_4x8 && ttype == GGML_TYPE_Q4_0 && (n_dims == 2u || n_dims == 3u));
+    if (!is_q6k && !is_q4_0) {
       continue;
     }
     if (gguf_name_eq(name, name_len, "token_embd.weight") ||
-        gguf_name_eq(name, name_len, "output.weight")) {
+        gguf_name_eq(name, name_len, "per_layer_token_embd.weight") ||
+        (is_q6k && gguf_name_eq(name, name_len, "output.weight"))) {
       continue;
     }
     uint64_t width = dims[0];
     uint64_t rows = dims[1];
-    if (width < (uint64_t)AIAH_Q6K_BLK_ELEMS ||
-        (width % (uint64_t)AIAH_Q6K_BLK_ELEMS) != 0ULL ||
-        rows < (uint64_t)AIAH_Q6K_TILE4_ROWS ||
-        (rows % (uint64_t)AIAH_Q6K_TILE4_ROWS) != 0ULL ||
-        width > (uint64_t)UINT32_MAX || rows > (uint64_t)UINT32_MAX) {
+    uint64_t slices = (n_dims == 3u) ? dims[2] : 1ULL;
+    uint64_t blk_elems =
+        is_q6k ? (uint64_t)AIAH_Q6K_BLK_ELEMS : (uint64_t)AIAH_Q4_0_BLK_ELEMS;
+    size_t blk_bytes =
+        is_q6k ? (size_t)AIAH_Q6K_BLK_BYTES : (size_t)AIAH_Q4_0_BLK_BYTES;
+    size_t tile_rows =
+        is_q6k ? (size_t)AIAH_Q6K_TILE4_ROWS : (size_t)AIAH_Q4_0_4X8_ROWS;
+    if (width < blk_elems || (width % blk_elems) != 0ULL ||
+        rows < (uint64_t)tile_rows || (rows % (uint64_t)tile_rows) != 0ULL ||
+        slices == 0ULL || width > (uint64_t)UINT32_MAX ||
+        rows > (uint64_t)UINT32_MAX || slices > (uint64_t)UINT32_MAX) {
       continue;
     }
-    uint64_t nb = width / (uint64_t)AIAH_Q6K_BLK_ELEMS;
-    if (nb > (uint64_t)(SIZE_MAX / (size_t)AIAH_Q6K_BLK_BYTES)) {
+    uint64_t nb = width / blk_elems;
+    if (nb > (uint64_t)(SIZE_MAX / blk_bytes)) {
       free(tasks);
       return -1;
     }
-    size_t row_bytes = (size_t)nb * (size_t)AIAH_Q6K_BLK_BYTES;
-    if (row_bytes > SIZE_MAX / (size_t)AIAH_Q6K_TILE4_ROWS ||
+    size_t row_bytes = (size_t)nb * blk_bytes;
+    if (row_bytes > SIZE_MAX / tile_rows ||
         rows > (uint64_t)(SIZE_MAX / row_bytes)) {
       free(tasks);
       return -1;
     }
-    size_t tile_bytes = row_bytes * (size_t)AIAH_Q6K_TILE4_ROWS;
-    size_t total_bytes = (size_t)rows * row_bytes;
+    size_t tile_bytes = row_bytes * tile_rows;
+    size_t slice_bytes = (size_t)rows * row_bytes;
+    if (slices > (uint64_t)(SIZE_MAX / slice_bytes)) {
+      free(tasks);
+      return -1;
+    }
+    size_t total_bytes = (size_t)slices * slice_bytes;
 
     if (num_tasks == cap_tasks) {
       size_t next_cap = cap_tasks == 0u ? 64u : cap_tasks * 2u;
@@ -1261,9 +1307,13 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
         .data_ptr = NULL,
         .width = (unsigned)width,
         .rows = (unsigned)rows,
+        .slices = (unsigned)slices,
         .row_bytes = row_bytes,
         .tile_bytes = tile_bytes,
+        .slice_bytes = slice_bytes,
         .total_bytes = total_bytes,
+        .target_type = is_q6k ? (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4
+                              : (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8,
     };
   }
 
@@ -1357,10 +1407,10 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
   uint64_t t1 = monotonic_ns();
   double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
   fprintf(stderr,
-          "aiah-kvm: repacked %u Q6_K tensors (%.1f MiB) to Q6K_TILE4 in "
+          "aiah-kvm: repacked %u tensors (%.1f MiB, q6k=%d q4_0=%d) in "
           "%.1f ms\n",
           (unsigned)num_tasks, (double)total_repack_bytes / (1024.0 * 1024.0),
-          elapsed_ms);
+          do_q6k_tile4, do_q4_0_4x8, elapsed_ms);
   return 0;
 }
 
@@ -2542,6 +2592,7 @@ int main(int argc, char **argv) {
   int vcpus = 1;
   int vcpus_explicit = 0;
   int repack_tile4 = -1;
+  int repack_q4_0 = -1;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -2555,6 +2606,14 @@ int main(int argc, char **argv) {
     }
     if (strcmp(arg, "--no-repack-tile4") == 0) {
       repack_tile4 = 0;
+      continue;
+    }
+    if (strcmp(arg, "--repack-q4-0") == 0) {
+      repack_q4_0 = 1;
+      continue;
+    }
+    if (strcmp(arg, "--no-repack-q4-0") == 0) {
+      repack_q4_0 = 0;
       continue;
     }
     if (i + 1 >= argc) {
@@ -2659,6 +2718,11 @@ int main(int argc, char **argv) {
   if (repack_tile4 < 0) {
     const char *env_repack = getenv("AIAH_METAL_REPACK_TILE4");
     repack_tile4 = (env_repack != NULL && strcmp(env_repack, "1") == 0) ? 1 : 0;
+  }
+  if (repack_q4_0 < 0) {
+    const char *env_repack_q4 = getenv("AIAH_METAL_REPACK_Q4_0");
+    repack_q4_0 =
+        (env_repack_q4 != NULL && strcmp(env_repack_q4, "1") == 0) ? 1 : 0;
   }
 
   if (snapshot_cow_path != NULL && snapshot_load_path != NULL) {
@@ -2928,8 +2992,12 @@ int main(int argc, char **argv) {
     if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
   }
-  int model_prot = repack_tile4 ? (PROT_READ | PROT_WRITE) : PROT_READ;
-  int model_flags = repack_tile4 ? MAP_PRIVATE : MAP_SHARED;
+  int need_repack = repack_tile4 || repack_q4_0;
+  g_snapshot_repack_flags =
+      (repack_tile4 ? SNAPSHOT_V2_FLAG_REPACK_TILE4 : 0U) |
+      (repack_q4_0 ? SNAPSHOT_V2_FLAG_REPACK_Q4_0 : 0U);
+  int model_prot = need_repack ? (PROT_READ | PROT_WRITE) : PROT_READ;
+  int model_flags = need_repack ? MAP_PRIVATE : MAP_SHARED;
   void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, model_prot, model_flags, model_fd, 0);
   if (model_ptr == MAP_FAILED) {
     perror("mmap model");
@@ -2939,16 +3007,18 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
 #endif
-  if (repack_tile4) {
+  if (need_repack) {
     size_t repack_bytes = (uint64_t)model_st.st_size < mapped_bytes
                               ? (size_t)model_st.st_size
                               : (size_t)mapped_bytes;
     int repack_threads = REPACK_TILE4_MAX_THREADS;
-    if (repack_gguf_q6k_to_tile4((uint8_t *)model_ptr, repack_bytes,
-                                 repack_threads) < 0) {
+    if (repack_gguf_weights_parallel((uint8_t *)model_ptr, repack_bytes,
+                                     repack_threads, repack_tile4,
+                                     repack_q4_0) < 0) {
+      g_snapshot_repack_flags = 0U;
       fprintf(stderr,
-              "aiah-kvm: warning: --repack-tile4 skipped (invalid or non-v3 "
-              "GGUF)\n");
+              "aiah-kvm: warning: in-RAM weight repack skipped (invalid or "
+              "non-v3 GGUF)\n");
     }
     if (mprotect(model_ptr, (size_t)mapped_bytes, PROT_READ) < 0) {
       perror("mprotect model PROT_READ");
@@ -3066,6 +3136,17 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (snap_v2_loaded) {
+    uint32_t snap_repack = snap_v2_hdr.f.flags & SNAPSHOT_V2_REPACK_MASK;
+    uint32_t expected_repack = g_snapshot_repack_flags & SNAPSHOT_V2_REPACK_MASK;
+    if (snap_repack != expected_repack) {
+      fprintf(stderr,
+              "aiah-kvm: snapshot weight-repack mismatch (snapshot=0x%x, "
+              "runtime=0x%x)\n",
+              snap_repack, expected_repack);
+      return 1;
+    }
+  }
   int snap_v2_warm_ready =
       (snap_v2_has_vcpu &&
        (snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_WARM_READY) != 0U);

@@ -4,6 +4,7 @@
  *   wires abort + stale-response tags.
  */
 
+import type { InferenceProof } from './proof.mts'
 import type { Message, SessionLike } from './types.mts'
 
 export const STREAM_ABORTED = Symbol('Stream aborted')
@@ -24,6 +25,7 @@ export interface StreamOptions {
 
 export interface StreamResult {
   aborted: boolean
+  proof?: InferenceProof | undefined
   raw: string
   requestId?: string | undefined
   stale: boolean
@@ -192,8 +194,10 @@ export async function streamPrompt(
     if (result === STREAM_ABORTED || abortSignal?.aborted) {
       return { aborted: true, raw: '', requestId, stale: false }
     }
+    const proof = session.lastProof?.()
     return {
       aborted: false,
+      ...(proof !== undefined ? { proof } : {}),
       raw: result,
       requestId,
       stale: false,
@@ -221,9 +225,11 @@ export async function streamPrompt(
     },
     abortSignal,
   )
+  const proof = session.lastProof?.()
 
   return {
     aborted,
+    ...(proof !== undefined ? { proof } : {}),
     raw,
     requestId,
     stale: false,

@@ -18,8 +18,10 @@ import { MetalAdapter } from './serve/adapter.mts'
 import {
   CONTEXT,
   DEFAULT_CONTEXT,
+  resolveModelFamilyProfile,
   validateLoopbackHost,
 } from './serve/constants.mts'
+import type { ModelFamilyId } from './serve/model-profile.mts'
 import { createServer, listenServer } from './serve/http-server.mts'
 
 export * from './serve/adapter.mts'
@@ -49,6 +51,9 @@ const USAGE_TEXT = [
   '  --pidfile PATH               Write server PID to this file immediately on startup',
   '  --snapshot-cow PATH          Boot warm guest via CoW fork from an AIAH_SNAP_V2 snapshot file',
   '  --snapshot-save PATH         Capture an AIAH_SNAP_V2 warm-ready snapshot at guest-ready',
+  '  --model-family NAME          Model family: qwen35, gemma4, or moe (default: AIAH_METAL_MODEL_FAMILY or qwen35)',
+  '  --repack-q4-0                Enable parallel in-RAM Q4_0 4x8 nibble repack in aiah-kvm',
+  '  --no-repack-q4-0             Disable automatic Q4_0 4x8 repack for gemma4/moe',
   '  -h, --help                   Show this help message and exit',
 ].join('\n')
 
@@ -64,6 +69,8 @@ export interface ServeCliArgs {
   readonly pidfile: string | null
   readonly snapshotCow: string | null
   readonly snapshotSave: string | null
+  readonly modelFamily: ModelFamilyId | null
+  readonly repackQ4_0: boolean | undefined
 }
 
 export class CliError extends Error {
@@ -144,6 +151,9 @@ function parseRawCliValues(argv: readonly string[]): {
   pidfile?: string | undefined
   'snapshot-cow'?: string | undefined
   'snapshot-save'?: string | undefined
+  'model-family'?: string | undefined
+  'repack-q4-0'?: boolean | undefined
+  'no-repack-q4-0'?: boolean | undefined
   help?: boolean | undefined
 } {
   try {
@@ -163,6 +173,9 @@ function parseRawCliValues(argv: readonly string[]): {
         pidfile: { type: 'string' },
         'snapshot-cow': { type: 'string' },
         'snapshot-save': { type: 'string' },
+        'model-family': { type: 'string' },
+        'repack-q4-0': { type: 'boolean' },
+        'no-repack-q4-0': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
     }).values
@@ -172,7 +185,59 @@ function parseRawCliValues(argv: readonly string[]): {
   }
 }
 
-export function parseCliArgs(argv: readonly string[]): ServeCliArgs {
+function parseFamilyContextBounds(
+  rawFamily: string | undefined,
+  envFamily: string | undefined,
+): {
+  modelFamily: ModelFamilyId | null
+  maxContext: number
+  defaultContext: number
+} {
+  const effectiveFamily =
+    rawFamily ??
+    (envFamily && envFamily.trim().length > 0 ? envFamily : undefined)
+  if (effectiveFamily === undefined) {
+    return {
+      modelFamily: null,
+      maxContext: CONTEXT,
+      defaultContext: DEFAULT_CONTEXT,
+    }
+  }
+  try {
+    const profile = resolveModelFamilyProfile(effectiveFamily)
+    return {
+      modelFamily: rawFamily !== undefined ? profile.id : null,
+      maxContext: profile.context,
+      defaultContext: profile.defaultContext,
+    }
+  } catch (error) {
+    throw new CliError(
+      error instanceof Error ? error.message : 'Invalid --model-family',
+      2,
+    )
+  }
+}
+
+function parseRepackQ4_0Option(
+  enable: boolean | undefined,
+  disable: boolean | undefined,
+): boolean | undefined {
+  if (enable === true && disable === true) {
+    throw new CliError(
+      '--repack-q4-0 and --no-repack-q4-0 are mutually exclusive',
+      2,
+    )
+  }
+  if (enable === true) {
+    return true
+  }
+  return disable === true ? false : undefined
+}
+
+export function parseCliArgs(
+  argv: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): ServeCliArgs {
   const values = parseRawCliValues(argv)
   if (values.help === true) {
     throw new CliError(USAGE_TEXT, 0)
@@ -183,12 +248,20 @@ export function parseCliArgs(argv: readonly string[]): ServeCliArgs {
     values['tokenizer-bin'],
     '--tokenizer-bin',
   )
+  const { modelFamily, maxContext, defaultContext } = parseFamilyContextBounds(
+    values['model-family'],
+    env['AIAH_METAL_MODEL_FAMILY'],
+  )
+  const repackQ4_0 = parseRepackQ4_0Option(
+    values['repack-q4-0'],
+    values['no-repack-q4-0'],
+  )
   const context = parseIntOption(
     values.context,
     '--context',
-    DEFAULT_CONTEXT,
+    defaultContext,
     1,
-    CONTEXT,
+    maxContext,
   )
   const port = parseIntOption(values.port, '--port', DEFAULT_PORT, 0, MAX_PORT)
   const rawHost = values.host ?? DEFAULT_HOST
@@ -214,6 +287,8 @@ export function parseCliArgs(argv: readonly string[]): ServeCliArgs {
     pidfile: values.pidfile ?? null,
     snapshotCow: values['snapshot-cow'] ?? null,
     snapshotSave: values['snapshot-save'] ?? null,
+    modelFamily,
+    repackQ4_0,
   }
 }
 
@@ -275,6 +350,8 @@ export async function main(argv?: readonly string[]): Promise<void> {
     waitForStageFile: args.waitForStageFile,
     snapshotCowPath: args.snapshotCow ?? undefined,
     snapshotSavePath: args.snapshotSave ?? undefined,
+    modelFamily: args.modelFamily ?? undefined,
+    repackQ4_0: args.repackQ4_0,
     asyncPersist: true,
   })
   const server = createServer(adapter)

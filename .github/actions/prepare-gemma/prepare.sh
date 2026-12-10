@@ -75,6 +75,10 @@ if [[ ${1:-} == save ]]; then
     ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_kvm_key" --path "$STATE_metal_kvm_save_dir" || true) &
     save_pids+=($!)
   fi
+  if [[ -n ${STATE_metal_snapshot_save_dir:-} && -n ${STATE_metal_snapshot_key:-} && -s "$STATE_metal_snapshot_save_dir/warm.snap" ]]; then
+    ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_snapshot_key" --path "$STATE_metal_snapshot_save_dir" || true) &
+    save_pids+=($!)
+  fi
   prefix_save_runner_temp="$RUNNER_TEMP"
   if [[ -d /dev/shm && -w /dev/shm ]]; then
     mem_avail_kb=0
@@ -130,6 +134,8 @@ if [[ ${1:-} == save ]]; then
   if [[ -n ${STATE_metal_prefix_slots_sig_file:-} ]]; then rm -f -- "$STATE_metal_prefix_slots_sig_file"; fi
   if [[ -n ${STATE_metal_bin_save_dir:-} && -d ${STATE_metal_bin_save_dir:-} ]]; then rm -rf -- "$STATE_metal_bin_save_dir"; fi
   if [[ -n ${STATE_metal_kvm_save_dir:-} && -d ${STATE_metal_kvm_save_dir:-} ]]; then rm -rf -- "$STATE_metal_kvm_save_dir"; fi
+  if [[ -n ${STATE_metal_snapshot_save_dir:-} && -d ${STATE_metal_snapshot_save_dir:-} ]]; then rm -rf -- "$STATE_metal_snapshot_save_dir"; fi
+  if [[ -n ${STATE_metal_snapshot_dir:-} && -d ${STATE_metal_snapshot_dir:-} ]]; then rm -rf -- "$STATE_metal_snapshot_dir"; fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -d ${STATE_metal_prefix_cache:-} ]]; then rm -rf -- "$STATE_metal_prefix_cache"; fi
   if [[ -n ${STATE_metal_prefix_slots_cache:-} && -d ${STATE_metal_prefix_slots_cache:-} ]]; then rm -rf -- "$STATE_metal_prefix_slots_cache"; fi
   if [[ -n ${STATE_metal_prefix_ready_file:-} ]]; then rm -f -- "$STATE_metal_prefix_ready_file"; fi
@@ -158,6 +164,26 @@ fi
 runtime=${INPUT_RUNTIME:-llama-server}
 if [[ $runtime != llama-server && $runtime != metal ]]; then
   echo 'runtime must be llama-server or metal.' >&2
+  exit 1
+fi
+if [[ -z ${AIAH_METAL_BATCH_CONCURRENCY:-} && -n ${INPUT_BATCH_CONCURRENCY:-} ]]; then
+  if [[ ! ${INPUT_BATCH_CONCURRENCY} =~ ^[1-4]$ ]]; then
+    echo "batch-concurrency must be an integer between 1 and 4, got '${INPUT_BATCH_CONCURRENCY}'." >&2
+    exit 1
+  fi
+  export AIAH_METAL_BATCH_CONCURRENCY="$INPUT_BATCH_CONCURRENCY"
+fi
+if [[ -z ${AIAH_METAL_MODEL_FAMILY:-} && -n ${INPUT_MODEL_FAMILY:-} ]]; then
+  _norm_family=$(printf '%s' "${INPUT_MODEL_FAMILY}" | tr '[:upper:]' '[:lower:]')
+  if [[ $_norm_family != qwen35 && $_norm_family != gemma4 && $_norm_family != moe ]]; then
+    echo "model-family must be qwen35, gemma4, or moe, got '${INPUT_MODEL_FAMILY}'." >&2
+    exit 1
+  fi
+  export AIAH_METAL_MODEL_FAMILY="$_norm_family"
+fi
+snapshot_cow_enabled=${INPUT_SNAPSHOT_COW:-false}
+if [[ $snapshot_cow_enabled != true && $snapshot_cow_enabled != false ]]; then
+  echo "snapshot-cow must be true or false, got '${snapshot_cow_enabled}'." >&2
   exit 1
 fi
 if [[ $runtime != metal ]]; then
@@ -479,10 +505,34 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
   prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
   prefix_slots_restore_key="metal-prefix-slots-v6-${abi_sha}-${digest}-${context}-"
   prefix_slots_key="${prefix_slots_restore_key}${GITHUB_RUN_ID:-local}"
-  read -r _ _ _ tok_sha _ < "$AIAH_ROOT/scripts/boot/metal/guest.pin"
+  read -r _ elf_sha _ tok_sha _ < "$AIAH_ROOT/scripts/boot/metal/guest.pin"
   bin_key="aiah-metal-tok-v1-${tok_sha}"
-  read -r kvm_sha _ < <(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/build/mtp-pack.c" | sha256sum)
+  read -r kvm_sha _ < <(cat "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/kernel/q6k_tile4.h" "$AIAH_ROOT/scripts/boot/metal/kernel/q4_0_repack.h" "$AIAH_ROOT/scripts/boot/metal/build/mtp-pack.c" | sha256sum)
   kvm_key="aiah-kvm-v1-${kvm_sha}"
+  metal_snapshot_dir=''
+  metal_snapshot_file=''
+  snap_key=''
+  snap_hit_file=''
+  snap_restore_ready=''
+  if [[ $snapshot_cow_enabled == true && -z ${AIAH_METAL_SNAPSHOT_COW:-} && -z ${AIAH_METAL_SNAPSHOT_SAVE:-} ]]; then
+    _snap_isa='scalar'
+    if [[ -r /proc/cpuinfo ]]; then
+      if grep -q -m1 -E '\bavx512_vnni\b' /proc/cpuinfo; then
+        _snap_isa='avx512vnni'
+      elif grep -q -m1 -E '\bavx2\b' /proc/cpuinfo; then
+        _snap_isa='avx2'
+      fi
+    fi
+    _snap_vcpus=$(nproc 2>/dev/null || echo 1)
+    _snap_repack="t${AIAH_METAL_REPACK_TILE4:-0}q${AIAH_METAL_REPACK_Q4_0:-auto}"
+    metal_snapshot_dir="$RUNNER_TEMP/aiah-metal-snapshot"
+    metal_snapshot_file="$metal_snapshot_dir/warm.snap"
+    snap_key="metal-snap-v2-${_target_family}-${_snap_isa}-v${_snap_vcpus}-${_snap_repack}-${elf_sha}-${digest}-${context}"
+    snap_hit_file="$RUNNER_TEMP/aiah-metal-snap.hit"
+    snap_restore_ready="$RUNNER_TEMP/aiah-metal-snap.ready"
+    rm -f "$snap_hit_file" "$snap_restore_ready"
+    echo "metal_snapshot_dir=$metal_snapshot_dir" >> "$GITHUB_STATE"
+  fi
   {
     echo "metal_prefix_cache=$metal_prefix_cache"
     echo "metal_prefix_key=$prefix_key"
@@ -506,6 +556,11 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     --job --key "$bin_key" --path "$metal_bin_dir" --ensure-dir --hit-file "$bin_hit_file" --ready-file "$guest_cache_ready"
     --job --key "$kvm_key" --path "$metal_kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready"
   )
+  if [[ -n $snap_key && -n $metal_snapshot_dir ]]; then
+    ext4_restore_args+=(
+      --job --key "$snap_key" --path "$metal_snapshot_dir" --ensure-dir --hit-file "$snap_hit_file" --ready-file "$snap_restore_ready"
+    )
+  fi
   rt_key=''
   if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
     read -r rt_sha _ < <(sha256sum "$AIAH_ROOT/pnpm-lock.yaml")
@@ -612,6 +667,18 @@ if [[ -n $fetch_pid ]]; then
           fi
         fi
         if [[ $tok_ready == true ]]; then
+          if [[ -n $snap_restore_ready && -n $metal_snapshot_file ]]; then
+            while [[ ! -f $snap_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            _snap_hit=false
+            read -r _snap_hit < "$snap_hit_file" 2>/dev/null || _snap_hit=false
+            if [[ $_snap_hit == true && -s $metal_snapshot_file ]]; then
+              AIAH_METAL_SNAPSHOT_COW="$metal_snapshot_file"
+            else
+              AIAH_METAL_SNAPSHOT_SAVE="$metal_snapshot_file"
+            fi
+          fi
           chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer" 2>/dev/null || true
           setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/serve.mts" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
           echo "$!" > "$early_serve_flag"
@@ -689,6 +756,25 @@ if [[ -n $metal_dir ]]; then
       echo "metal_kvm_save_dir=$metal_kvm_dir"
       echo "metal_kvm_key=$kvm_key"
     } >> "$GITHUB_STATE"
+  fi
+  if [[ -n $snap_key && -n $metal_snapshot_file ]]; then
+    if [[ -n $snap_restore_ready && -n $ext4_caches_restore_pid ]]; then
+      while [[ ! -f $snap_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
+        sleep 0.01
+      done
+    fi
+    snap_hit=false
+    read -r snap_hit < "$snap_hit_file" 2>/dev/null || snap_hit=false
+    rm -f "$snap_hit_file" "$snap_restore_ready"
+    if [[ "${snap_hit:-false}" == "true" && -s $metal_snapshot_file ]]; then
+      AIAH_METAL_SNAPSHOT_COW="$metal_snapshot_file"
+    else
+      AIAH_METAL_SNAPSHOT_SAVE="$metal_snapshot_file"
+      {
+        echo "metal_snapshot_save_dir=$metal_snapshot_dir"
+        echo "metal_snapshot_key=$snap_key"
+      } >> "$GITHUB_STATE"
+    fi
   fi
   # Release any early-started serve.mts (waiting on stage_ready_file) as soon as
   # staging, KVM build, and udev complete; prefix_restore_pid continues in

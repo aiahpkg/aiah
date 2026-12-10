@@ -961,7 +961,7 @@ static inline size_t tensor_row_bytes_safe(uint32_t width, uint32_t type) {
     return (width & 255u) == 0u ? ((size_t)width / 256u) * 144u : 0u;
   if (type == GGML_TYPE_Q8_0)
     return (width & 31u) == 0u ? ((size_t)width / 32u) * 34u : 0u;
-  if (type == GGML_TYPE_Q4_0)
+  if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_0_4X8)
     return (width & 31u) == 0u ? ((size_t)width / 32u) * 18u : 0u;
   if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F16)
     return (size_t)width * 2u;
@@ -979,6 +979,7 @@ static inline uint64_t tensor_row_bytes_for_type(uint32_t width,
   case GGML_TYPE_BF16:
     return (uint64_t)width * 2ull;
   case GGML_TYPE_Q4_0:
+  case GGML_TYPE_Q4_0_4X8:
     return (width & 31u) == 0u ? ((uint64_t)width / 32ull) * 18ull : 0ull;
   case GGML_TYPE_Q8_0:
     return (width & 31u) == 0u ? ((uint64_t)width / 32ull) * 34ull : 0ull;
@@ -1032,7 +1033,7 @@ static inline size_t tensor_row_bytes(uint32_t width, uint32_t type) {
     return ((size_t)width / 256u) * 144u;
   if (type == GGML_TYPE_Q8_0)
     return ((size_t)width / 32u) * 34u;
-  if (type == GGML_TYPE_Q4_0)
+  if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_0_4X8)
     return ((size_t)width / 32u) * 18u;
   if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F16)
     return (size_t)width * 2u;

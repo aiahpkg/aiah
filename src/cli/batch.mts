@@ -14,6 +14,7 @@ import { runTask } from './dispatch.mts'
 import { withTimeout } from './runtime.mts'
 import type { LineWriter } from './runtime.mts'
 import type { AiahModel } from '../model/index.mts'
+import type { InferenceProof } from '../proof.mts'
 
 export const BATCH_MANIFEST_SHAPE =
   '{"id":"<unique>","task":"<command>","input":<string or object>,"instruction":"<patch only>"}'
@@ -30,8 +31,8 @@ export interface BatchEntry {
 }
 
 export type BatchResultLine =
-  | { id: string; ok: true; value: unknown }
-  | { id: string; ok: false; error: string }
+  | { id: string; ok: true; proof?: InferenceProof | undefined; value: unknown }
+  | { id: string; ok: false; error: string; proof?: InferenceProof | undefined }
 
 export function isBatchTaskCommand(value: string): value is BatchTaskCommand {
   return (BATCH_TASK_COMMANDS as readonly string[]).includes(value)
@@ -168,12 +169,18 @@ export async function runBatchEntries(
         `aiah batch ${entry.id}: the ${entry.task} task`,
       )
       if (result.ok && result.data !== undefined) {
-        line = { id: entry.id, ok: true, value: result.data }
+        line = {
+          id: entry.id,
+          ok: true,
+          ...(result.proof !== undefined ? { proof: result.proof } : {}),
+          value: result.data,
+        }
       } else {
         line = {
           id: entry.id,
           ok: false,
           error: `the ${entry.task} reply failed validation — ${result.error ?? 'no parse error recorded'}`,
+          ...(result.proof !== undefined ? { proof: result.proof } : {}),
         }
       }
     } catch (e) {

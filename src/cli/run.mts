@@ -20,6 +20,8 @@ import {
 } from '../backends/registry.mts'
 import { preferredTaskBackend } from '../routing.mts'
 import { parseLockstepInput } from '../lockstep/validate.mts'
+import { formatProofBadge } from '../proof.mts'
+import { verifyProofPayload } from '../proof-verify.mts'
 import { parseJsonInput } from './dispatch.mts'
 import { createAiahModel, destroySession } from '../model/index.mts'
 import type { AiahModel } from '../model/index.mts'
@@ -275,7 +277,37 @@ export async function runCli(
   if (command === 'serve') {
     return await runConfiguredServe(context)
   }
+  if (command === 'verify-proof') {
+    return await runVerifyProofCommand(context)
+  }
   return await runInputCommand(context, command)
+}
+
+export async function runVerifyProofCommand(
+  context: CliContext,
+): Promise<number> {
+  const { args, options, stderr, stdout } = context
+  let input: string
+  try {
+    input = await readInputText(args, options.readStdin)
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      stderr(error.message)
+      return EXIT_USAGE
+    }
+    throw error
+  }
+  if (input.trim() === '') {
+    stderr('aiah verify-proof: the input is empty.')
+    return EXIT_USAGE
+  }
+  const result = verifyProofPayload(input)
+  stdout(JSON.stringify(result))
+  if (!result.ok) {
+    stderr(`aiah verify-proof: ${result.error ?? 'verification failed'}`)
+    return EXIT_TASK_FAILURE
+  }
+  return EXIT_OK
 }
 
 export async function runConfiguredServe(context: CliContext): Promise<number> {
@@ -318,7 +350,26 @@ export async function runConfiguredTask(
       `aiah ${command}: the ${backend.name} prompt`,
     )
     if (result.ok && result.data !== undefined) {
-      stdout(args.raw ? result.raw : JSON.stringify(result.data))
+      if (args.proof) {
+        stdout(
+          JSON.stringify({
+            data: result.data,
+            ...(result.proof !== undefined
+              ? {
+                  badge: formatProofBadge(result.proof),
+                  proof: result.proof,
+                }
+              : {}),
+          }),
+        )
+      } else {
+        stdout(args.raw ? result.raw : JSON.stringify(result.data))
+        if (result.proof !== undefined) {
+          stderr(
+            `X-Aiah-Proof: ${result.proof.rawHeader} (${formatProofBadge(result.proof)})`,
+          )
+        }
+      }
       return EXIT_OK
     }
     stderr(

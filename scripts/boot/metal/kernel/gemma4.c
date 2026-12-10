@@ -755,6 +755,14 @@ static inline void gemma_round_f16_to_f32_vec(float *dst, const float *src,
 }
 
 static void gemma_dequant_row(Tensor t, unsigned row, float *out) {
+  if (t.type == GGML_TYPE_Q4_0_4X8) {
+    size_t tile_bytes = tensor_row_bytes(t.width, t.type) * 4u;
+    const Q4_0_4x8Blk *blks =
+        (const Q4_0_4x8Blk *)(weights_base + t.offset +
+                              (size_t)(row >> 2) * tile_bytes);
+    dequant_row_q4_0_4x8(blks, row & 3u, out, t.width);
+    return;
+  }
   const uint8_t *p = tensor_row_addr(t, row);
   if (t.type == GGML_TYPE_Q4_0) {
     dequant_row_q4_0(p, out, t.width);
@@ -1252,7 +1260,8 @@ static inline void gemma_prepare_multi_input(const Tensor *ts, unsigned count,
   int did_bf16 = 0;
   for (unsigned i = 0u; i < count; i++) {
     uint32_t ty = ts[i].type;
-    if (ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q8_0) {
+    if (ty == GGML_TYPE_Q4_0 || ty == GGML_TYPE_Q4_0_4X8 ||
+        ty == GGML_TYPE_Q8_0) {
       if (!did_q8_0) {
         prepare_q8_0(in, ts[i].width);
         did_q8_0 = 1;
@@ -1274,7 +1283,21 @@ static inline void gemma_matvec_rows_1tok_dst(Tensor t, unsigned r_start,
   const uint8_t *base = weights_base + t.offset;
   unsigned r = r_start;
   unsigned o = 0u;
-  if (t.type == GGML_TYPE_Q4_0) {
+  if (t.type == GGML_TYPE_Q4_0_4X8) {
+    size_t tile_bytes = row_bytes * 4u;
+    while (r < r_end && (r & 3u) != 0u) {
+      dst[o++] = matvec_row_dot(t, r++);
+    }
+    for (; r + 3u < r_end; r += 4u, o += 4u) {
+      const Q4_0_4x8Blk *blks =
+          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+      dot_q4_0_4x8_4rows(blks, t.width, &dst[o], &dst[o + 1u], &dst[o + 2u],
+                         &dst[o + 3u]);
+    }
+    for (; r < r_end; r++, o++) {
+      dst[o] = matvec_row_dot(t, r);
+    }
+  } else if (t.type == GGML_TYPE_Q4_0) {
     for (; r + 3u < r_end; r += 4u, o += 4u) {
       const uint8_t *p0 = base + (size_t)r * row_bytes;
       dot_q4_0_4rows(p0, p0 + row_bytes, p0 + row_bytes * 2u,
@@ -1454,6 +1477,58 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
         }
         for (; r < end; r++) {
           float v = dot_q8_0(base + (size_t)r * row_bytes, t.width);
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(r))
+            continue;
+          if (!local_found || v > local_best_val ||
+              (v == local_best_val && r < local_best_id)) {
+            local_best_val = v;
+            local_best_id = r;
+            local_found = 1;
+          }
+        }
+      } else if (t.type == GGML_TYPE_Q4_0_4X8) {
+        size_t tile_bytes = row_bytes * 4u;
+        while (r < end && (r & 3u) != 0u) {
+          float v = matvec_row_dot(t, r);
+          if (v != v) {
+            local_nan = 1;
+          } else if (!(ignore_eos && aiah_is_eos_id(r)) &&
+                     (!local_found || v > local_best_val ||
+                      (v == local_best_val && r < local_best_id))) {
+            local_best_val = v;
+            local_best_id = r;
+            local_found = 1;
+          }
+          r++;
+        }
+        for (; r + 3u < end; r += 4u) {
+          float b4[4];
+          const Q4_0_4x8Blk *blks =
+              (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+          dot_q4_0_4x8_4rows(blks, t.width, &b4[0], &b4[1], &b4[2], &b4[3]);
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = b4[k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found || v > local_best_val ||
+                (v == local_best_val && id < local_best_id)) {
+              local_best_val = v;
+              local_best_id = id;
+              local_found = 1;
+            }
+          }
+        }
+        for (; r < end; r++) {
+          float v = matvec_row_dot(t, r);
           if (v != v) {
             local_nan = 1;
             continue;
@@ -1854,8 +1929,10 @@ static void gemma_run_layers(const unsigned *tokens, unsigned batch_n,
         if (l->attn_v.width) {
           if (l->attn_v.type != l->attn_k.type &&
               !((l->attn_v.type == GGML_TYPE_Q4_0 ||
+                 l->attn_v.type == GGML_TYPE_Q4_0_4X8 ||
                  l->attn_v.type == GGML_TYPE_Q8_0) &&
                 (l->attn_k.type == GGML_TYPE_Q4_0 ||
+                 l->attn_k.type == GGML_TYPE_Q4_0_4X8 ||
                  l->attn_k.type == GGML_TYPE_Q8_0))) {
             prepare_input_for_type(l->attn_v.type, g_normed_batch[0],
                                    GEMMA_HIDDEN);
@@ -2107,6 +2184,37 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid) {
           }
         }
       }
+    } else if (t.type == GGML_TYPE_Q4_0_4X8) {
+      size_t tile_bytes = row_bytes * 4u;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch(blks, t.width, batch_n, &t4[0][0], 4u);
+        if (slot0 != (float *)0) {
+          slot0[r + 0u] = t4[0][0];
+          slot0[r + 1u] = t4[0][1];
+          slot0[r + 2u] = t4[0][2];
+          slot0[r + 3u] = t4[0][3];
+        }
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = t4[b][k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found[b] || v > local_val[b] ||
+                (v == local_val[b] && id < local_id[b])) {
+              local_val[b] = v;
+              local_id[b] = id;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
     } else if (t.type == GGML_TYPE_Q4_0 &&
                (use_avx512_vnni || (use_avx2 && use_f16c))) {
       for (; r + 3u < end; r += 4u) {
@@ -2114,6 +2222,11 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid) {
         if (use_avx512_vnni) {
           dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, t.width, batch_n,
                                            &t4[0][0], 4u);
+        } else if (batch_n >= 5u && batch_n <= 8u) {
+          dot_q4_0_2rows_batch_avx2(p0, row_bytes, t.width, batch_n, &t4[0][0],
+                                    4u);
+          dot_q4_0_2rows_batch_avx2(p0 + row_bytes * 2u, row_bytes, t.width,
+                                    batch_n, &t4[0][2], 4u);
         } else {
           dot_q4_0_4rows_batch_avx2(p0, row_bytes, t.width, batch_n, &t4[0][0],
                                     4u);

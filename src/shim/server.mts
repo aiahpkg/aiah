@@ -21,6 +21,12 @@ import { errorMessage } from '@socketsecurity/lib/errors/message'
 import { readEnvBackend, selectBackend } from '../backends/registry.mts'
 import { awaitCancellable } from '../cancellation.mts'
 import { readJsonResponse } from '../json/response.mts'
+import {
+  parseInferenceProof,
+  PROOF_OF_INFERENCE_HEADER_NAME,
+  readProofFromHeaders,
+  type InferenceProof,
+} from '../proof.mts'
 import { createWithFallback } from '../session.mts'
 import {
   createLlamaServerBackend,
@@ -220,7 +226,7 @@ export async function handleChatCompletions(
     )
     return
   }
-  const { raw, truncated } = await promptOnceWithLimit(
+  const { proofHeader, raw, truncated } = await promptOnceWithLimit(
     state,
     messages,
     response,
@@ -241,7 +247,14 @@ export async function handleChatCompletions(
     completion.choices[0]!.finish_reason,
     parsed.tool_choice === 'required',
   )
-  writeJson(response, 200, completion)
+  writeJson(
+    response,
+    200,
+    completion,
+    proofHeader === undefined
+      ? undefined
+      : { [PROOF_OF_INFERENCE_HEADER_NAME]: proofHeader },
+  )
   logChatCompletion(requestState, completion)
 }
 
@@ -590,6 +603,40 @@ export function assertRequiredToolChoice(
   }
 }
 
+function resolveUpstreamProofHeader(
+  headers: Headers,
+  body: Record<string, unknown>,
+): Record<string, string> | undefined {
+  const proof =
+    readProofFromHeaders(headers) ??
+    (typeof body['x_aiah_proof'] === 'string'
+      ? (parseInferenceProof(body['x_aiah_proof']) ?? undefined)
+      : undefined)
+  return proof !== undefined
+    ? { [PROOF_OF_INFERENCE_HEADER_NAME]: proof.rawHeader }
+    : undefined
+}
+
+async function writeRemainingChatFrames(
+  frames: ReadonlyArray<Record<string, unknown>>,
+  includeUsage: boolean,
+  session: SessionLike,
+  writeFrame: (
+    frame: Record<string, unknown>,
+    semantic?: boolean,
+  ) => Promise<void>,
+): Promise<void> {
+  const sessionProof = session.lastProof?.()
+  const finishIndex = frames.length - (includeUsage ? 2 : 1)
+  for (let index = 1; index < frames.length; index++) {
+    const frame =
+      sessionProof !== undefined && index === frames.length - 1
+        ? { ...frames[index]!, x_aiah_proof: sessionProof.rawHeader }
+        : frames[index]!
+    await writeFrame(frame, index < finishIndex)
+  }
+}
+
 export async function handleNativeChatCompletion(
   state: ShimState,
   request: OpenAiChatRequest,
@@ -633,7 +680,12 @@ export async function handleNativeChatCompletion(
     })) as Record<string, unknown>
     signal.throwIfAborted()
     const metadata = validateNativeCompletion(completion, policy)
-    writeJson(response, 200, completion)
+    writeJson(
+      response,
+      200,
+      completion,
+      resolveUpstreamProofHeader(upstream.headers, completion),
+    )
     logNativeCompletion(state, metadata)
   } finally {
     response.off('close', disconnect)
@@ -872,9 +924,13 @@ export async function streamNativeChatCompletion(
     rawOutput: '',
     toolCalls: new Map(),
   }
+  const upstreamProof = readProofFromHeaders(upstream.headers)
   response.writeHead(200, {
     'cache-control': 'no-cache',
     'content-type': 'text/event-stream',
+    ...(upstreamProof !== undefined
+      ? { [PROOF_OF_INFERENCE_HEADER_NAME]: upstreamProof.rawHeader }
+      : {}),
   })
   let bodyEnded = false
   try {
@@ -1460,10 +1516,7 @@ export async function streamChatResponse(
       choice.message.content = choice.message.content.slice(emitted)
     }
     const frames = buildChatCompletionChunks(completion, { includeUsage })
-    const finishIndex = frames.length - (includeUsage ? 2 : 1)
-    for (let index = 1; index < frames.length; index++) {
-      await writeFrame(frames[index]!, index < finishIndex)
-    }
+    await writeRemainingChatFrames(frames, includeUsage, session, writeFrame)
     response.end('data: [DONE]\n\n')
     state.log(`  -> stream_duration_ms=${elapsed()}`)
     logChatCompletion(state, completion, content)
@@ -1539,7 +1592,7 @@ export async function handleMessages(
     )
     return
   }
-  const { raw, truncated } = await promptOnceWithLimit(
+  const { proofHeader, raw, truncated } = await promptOnceWithLimit(
     state,
     messages,
     response,
@@ -1554,7 +1607,14 @@ export async function handleMessages(
     message.stop_sequence = null
   }
   logAnthropicCompletion(state, message)
-  writeJson(response, 200, message)
+  writeJson(
+    response,
+    200,
+    message,
+    proofHeader === undefined
+      ? undefined
+      : { [PROOF_OF_INFERENCE_HEADER_NAME]: proofHeader },
+  )
 }
 
 export async function handleNativeAnthropicMessage(
@@ -1612,7 +1672,12 @@ export async function handleNativeAnthropicMessage(
       metadata,
       fallbackInputTokens,
     )
-    writeJson(response, 200, message)
+    writeJson(
+      response,
+      200,
+      message,
+      resolveUpstreamProofHeader(upstream.headers, completion),
+    )
     logAnthropicCompletion(state, message, 'native')
   } finally {
     response.off('close', disconnect)
@@ -1721,9 +1786,13 @@ export async function streamNativeAnthropicCompletion(
       await once(response, 'drain', { signal })
     }
   }
+  const upstreamProof = readProofFromHeaders(upstream.headers)
   response.writeHead(200, {
     'cache-control': 'no-cache',
     'content-type': 'text/event-stream',
+    ...(upstreamProof !== undefined
+      ? { [PROOF_OF_INFERENCE_HEADER_NAME]: upstreamProof.rawHeader }
+      : {}),
   })
   let bodyEnded = false
   try {
@@ -2481,6 +2550,7 @@ export async function promptOnce(
   state: ShimState,
   messages: Message[],
   abortSignal?: AbortSignal | undefined,
+  onProof?: ((proof: InferenceProof) => void) | undefined,
 ): Promise<string> {
   const session: SessionLike = await createWithFallback(state.factory, {
     ...(abortSignal === undefined ? {} : { abortSignal }),
@@ -2493,11 +2563,15 @@ export async function promptOnce(
       messages,
       abortSignal === undefined ? undefined : { abortSignal },
     )
-    if (abortSignal === undefined) {
-      return await pending
+    const result =
+      abortSignal === undefined
+        ? await pending
+        : await awaitCancellable(pending, abortSignal)
+    abortSignal?.throwIfAborted()
+    const proof = session.lastProof?.()
+    if (proof !== undefined) {
+      onProof?.(proof)
     }
-    const result = await awaitCancellable(pending, abortSignal)
-    abortSignal.throwIfAborted()
     return result
   } finally {
     destroySession(session)
@@ -2508,10 +2582,21 @@ export async function promptOnceWithLimit(
   state: ShimState,
   messages: Message[],
   response: ServerResponse,
-): Promise<{ raw: string; truncated: boolean }> {
+): Promise<{
+  proofHeader?: string | undefined
+  raw: string
+  truncated: boolean
+}> {
+  let capturedProof: InferenceProof | undefined
   try {
+    const raw = await promptOnceForRequest(state, messages, response, proof => {
+      capturedProof = proof
+    })
     return {
-      raw: await promptOnceForRequest(state, messages, response),
+      ...(capturedProof === undefined
+        ? {}
+        : { proofHeader: capturedProof.rawHeader }),
+      raw,
       truncated: false,
     }
   } catch (error) {
@@ -2570,6 +2655,7 @@ export async function promptOnceForRequest(
   state: ShimState,
   messages: Message[],
   response: ServerResponse,
+  onProof?: ((proof: InferenceProof) => void) | undefined,
 ): Promise<string> {
   const controller = new AbortController()
   const disconnect = (): void => {
@@ -2579,7 +2665,7 @@ export async function promptOnceForRequest(
   }
   response.once('close', disconnect)
   try {
-    const result = await promptOnce(state, messages, controller.signal)
+    const result = await promptOnce(state, messages, controller.signal, onProof)
     controller.signal.throwIfAborted()
     return result
   } finally {
@@ -2765,8 +2851,12 @@ export function writeJson(
   response: ServerResponse,
   status: number,
   payload: unknown,
+  extraHeaders?: Readonly<Record<string, string>> | undefined,
 ): void {
   const text = JSON.stringify(payload)
-  response.writeHead(status, { 'content-type': 'application/json' })
+  response.writeHead(status, {
+    'content-type': 'application/json',
+    ...extraHeaders,
+  })
   response.end(text)
 }

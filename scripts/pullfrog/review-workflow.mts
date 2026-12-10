@@ -7,6 +7,10 @@ import { appendFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { isMainModule } from '../../src/is-main-module.mts'
+import {
+  formatProofCommentBadge,
+  parseInferenceProof,
+} from '../../src/proof.mts'
 import { checkRegression } from './check/regression.mts'
 
 const commitSha = /^[0-9a-f]{40}$/
@@ -163,6 +167,22 @@ export function runNativeShadowReview(
   }
 }
 
+export function extractProofBadgeFromDiagnostics(
+  output: string,
+): string | undefined {
+  const lines = output.split(/\r?\n/)
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!.trim()
+    if (line.toLowerCase().startsWith('x-aiah-proof:')) {
+      const parsed = parseInferenceProof(line)
+      if (parsed !== null) {
+        return formatProofCommentBadge(parsed)
+      }
+    }
+  }
+  return undefined
+}
+
 // oxlint-disable-next-line complexity -- resolves mode, runs isolated review, and preserves partial results for GitHub summaries.
 export function runReviewWorkflow(
   sourceEnv = process.env,
@@ -251,7 +271,18 @@ export function runReviewWorkflow(
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-  appendFileSync(summary, '## ' + heading + '\n\n<pre>' + escaped + '</pre>\n')
+  const proofBadge = diagnosticsOnly
+    ? extractProofBadgeFromDiagnostics(output)
+    : undefined
+  appendFileSync(
+    summary,
+    '## ' +
+      heading +
+      '\n\n<pre>' +
+      escaped +
+      '</pre>\n' +
+      (proofBadge !== undefined ? '\n' + proofBadge + '\n' : ''),
+  )
   logDiagnostics(report)
   if (failed) {
     throw new Error(

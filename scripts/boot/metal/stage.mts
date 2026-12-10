@@ -20,7 +20,14 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 import { download } from '../../smolmaxxing/download-model.mts'
-import { resolveModelFamilyProfile } from './serve/model-profile.mts'
+import {
+  resolveModelFamilyProfile,
+  type ModelFamilyId,
+} from './serve/model-profile.mts'
+
+export function guestPinFileForFamily(family: ModelFamilyId): string {
+  return family === 'qwen35' ? 'guest.pin' : `guest-${family}.pin`
+}
 
 const execute = promisify(execFile)
 export const activeProfile = resolveModelFamilyProfile(
@@ -812,6 +819,92 @@ async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
       JSON.stringify({ modelPath, identity: identity(before) }),
       { mode: 0o600 },
     )
+  } finally {
+    await file.close()
+  }
+}
+
+export interface StagedFamilyGuest {
+  readonly dir: string
+  readonly family: ModelFamilyId
+  readonly modelPath: string
+  readonly modelSha256: string
+  readonly modelBytes: number
+  readonly prefixCacheAbi: string
+}
+
+/**
+ * Stages a persistent bare-metal guest directory for any supported model family
+ * (`qwen35`, `gemma4`, or `moe`) against a local verified GGUF file without
+ * hardcoding Qwen3.5's `model.pin` size or digest. Writes `model.sha256`,
+ * `<modelSha256>.json`, and `model-family.json` so `serve.mts` boots with full
+ * prefix cache and deterministic `X-Aiah-Proof` receipts.
+ */
+export async function stageFamilyGuest(
+  dir: string,
+  modelPathInput: string,
+  family: ModelFamilyId,
+  provision?: (dir: string, family: ModelFamilyId) => Promise<void>,
+): Promise<StagedFamilyGuest> {
+  const profile = resolveModelFamilyProfile(family)
+  const resolvedModelPath = await realpath(modelPathInput)
+  const file = await open(resolvedModelPath, 'r')
+  try {
+    const before = await file.stat({ bigint: true })
+    const actualBytes = Number(before.size)
+    assertModelSizeWithinWindow(
+      actualBytes,
+      profile.modelWindowBytes,
+      profile.displayName,
+    )
+    const hash = createHash('sha256')
+    for await (const chunk of file.createReadStream({
+      autoClose: false,
+      start: 0,
+      highWaterMark: 1024 ** 2,
+    })) {
+      hash.update(chunk)
+    }
+    const modelSha256 = hash.digest('hex')
+    if (identity(await file.stat({ bigint: true })) !== identity(before)) {
+      throw new Error('Model file changed during staging')
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    if (provision !== undefined) {
+      await provision(dir, profile.id)
+    }
+    await Promise.all([
+      writeFile(join(dir, 'model.sha256'), `${modelSha256}\n`, { mode: 0o644 }),
+      writeFile(
+        join(dir, `${modelSha256}.json`),
+        JSON.stringify({
+          modelPath: resolvedModelPath,
+          identity: identity(before),
+          family: profile.id,
+          modelBytes: actualBytes,
+        }),
+        { mode: 0o600 },
+      ),
+      writeFile(
+        join(dir, 'model-family.json'),
+        JSON.stringify({
+          family: profile.id,
+          displayName: profile.displayName,
+          prefixCacheAbi: profile.prefixCacheAbi,
+          modelSha256,
+          modelBytes: actualBytes,
+        }),
+        { mode: 0o644 },
+      ),
+    ])
+    return {
+      dir,
+      family: profile.id,
+      modelPath: resolvedModelPath,
+      modelSha256,
+      modelBytes: actualBytes,
+      prefixCacheAbi: profile.prefixCacheAbi,
+    }
   } finally {
     await file.close()
   }

@@ -28,7 +28,17 @@ describe('metal review runtime wiring', () => {
     ])
 
     expect(definition).toMatch(/runtime:[\s\S]*?default: 'llama-server'/)
+    expect(definition).toMatch(/batch-concurrency:/)
+    expect(definition).toMatch(/snapshot-cow:[\s\S]*?default: 'false'/)
+    expect(definition).toMatch(/model-family:/)
     expect(script).toContain('INPUT_RUNTIME:-llama-server')
+    expect(script).toContain('INPUT_BATCH_CONCURRENCY')
+    expect(script).toContain('INPUT_SNAPSHOT_COW')
+    expect(script).toContain(
+      'metal-snap-v2-${_target_family}-${_snap_isa}-v${_snap_vcpus}',
+    )
+    expect(script).toContain('kernel/q4_0_repack.h')
+    expect(script).toContain('kernel/q6k_tile4.h')
     expect(script).toContain('DOCKER_CONFIG="$metal_docker_config"')
     expect(script).toContain('--tokenizer-bin "$metal_bin"')
     expect(script).not.toContain('--helper-url')
@@ -216,7 +226,12 @@ describe('metal review runtime wiring', () => {
     expect(pullfrogWorkflow).toContain(
       "vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal'",
     )
+    expect(pullfrogWorkflow).toContain(
+      "batch-concurrency: ${{ inputs.review != '' && '4' || '' }}",
+    )
+    expect(pullfrogWorkflow).toContain("AIAH_METAL_BATCH_CONCURRENCY: '4'")
     expect(automationWorkflow).toMatch(/runtime:[\s\S]*?default: 'metal'/)
+    expect(automationWorkflow).toContain("batch-concurrency: '4'")
     expect(automationWorkflow).toContain(
       "inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal')",
     )

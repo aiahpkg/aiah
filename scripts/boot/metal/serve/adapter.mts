@@ -317,6 +317,7 @@ export interface MetalAdapterOptions {
   snapshotCowPath?: string | undefined
   snapshotSavePath?: string | undefined
   repackTile4?: boolean | undefined
+  repackQ4_0?: boolean | undefined
 }
 
 export interface MetalAdapterInitOptions {
@@ -921,8 +922,10 @@ function resolveWarmKvmFeatureArgs(
     readonly snapshotCowPath?: string | undefined
     readonly snapshotSavePath?: string | undefined
     readonly repackTile4?: boolean | undefined
+    readonly repackQ4_0?: boolean | undefined
   },
   env: NodeJS.ProcessEnv,
+  profileId?: ModelFamilyProfile['id'] | undefined,
 ): string[] {
   const snapshotCowPath = (
     options.snapshotCowPath ?? env['AIAH_METAL_SNAPSHOT_COW']
@@ -932,6 +935,12 @@ function resolveWarmKvmFeatureArgs(
   )?.trim()
   const repackTile4 =
     options.repackTile4 ?? env['AIAH_METAL_REPACK_TILE4'] === '1'
+  const isQ4Family = profileId === 'gemma4' || profileId === 'moe'
+  const repackQ4_0 =
+    options.repackQ4_0 ??
+    (env['AIAH_METAL_REPACK_Q4_0'] !== undefined
+      ? env['AIAH_METAL_REPACK_Q4_0'] === '1'
+      : isQ4Family)
   const extra: string[] = []
   if (snapshotCowPath) {
     extra.push('--snapshot-cow', snapshotCowPath)
@@ -941,6 +950,9 @@ function resolveWarmKvmFeatureArgs(
   }
   if (repackTile4) {
     extra.push('--repack-tile4')
+  }
+  if (repackQ4_0) {
+    extra.push('--repack-q4-0')
   }
   return extra
 }
@@ -1294,10 +1306,7 @@ interface BatchMultiReqSlotState {
   readonly endThinkToken: number
 }
 
-function tokenSlicesEqual(
-  a: readonly number[],
-  b: readonly number[],
-): boolean {
+function tokenSlicesEqual(a: readonly number[], b: readonly number[]): boolean {
   if (a.length !== b.length) {
     return false
   }
@@ -1362,7 +1371,9 @@ function buildMultiReqNgramDrafts(
   return matchNgramTail(history, 2, maxDraft)
 }
 
-function groupBySharedPrefix<T extends { readonly state: BatchMultiReqSlotState }>(
+function groupBySharedPrefix<
+  T extends { readonly state: BatchMultiReqSlotState },
+>(
   items: readonly T[],
 ): Array<{ readonly sharedPrefixLen: number; readonly items: T[] }> {
   const byPrefix = new Map<number, T[]>()
@@ -1375,8 +1386,10 @@ function groupBySharedPrefix<T extends { readonly state: BatchMultiReqSlotState 
     }
     list.push(item)
   }
-  const groups: Array<{ readonly sharedPrefixLen: number; readonly items: T[] }> =
-    []
+  const groups: Array<{
+    readonly sharedPrefixLen: number
+    readonly items: T[]
+  }> = []
   for (const [sharedPrefixLen, groupItems] of byPrefix) {
     groups.push({ sharedPrefixLen, items: groupItems })
   }
@@ -2196,7 +2209,11 @@ export class MetalAdapter {
   private readonly _explicitElfSha256: string | null
   private readonly _explicitModelSha256: string | null
   private readonly _explicitMtpSha256: string | null
-  private readonly _kvmFeatureArgs: readonly string[]
+  private readonly _kvmFeatureOptions: Pick<
+    MetalAdapterOptions,
+    'repackQ4_0' | 'repackTile4' | 'snapshotCowPath' | 'snapshotSavePath'
+  >
+  private _kvmFeatureArgs: readonly string[]
 
   private _profile: ModelFamilyProfile
   private _vocabSize: number
@@ -2332,7 +2349,6 @@ export class MetalAdapter {
     this._explicitElfSha256 = digests.elfSha256
     this._explicitModelSha256 = digests.modelSha256
     this._explicitMtpSha256 = digests.mtpSha256
-    this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(options, this._env)
     const explicitFamily =
       options.modelFamily ?? this._env['AIAH_METAL_MODEL_FAMILY']
     this._hasExplicitProfile =
@@ -2340,6 +2356,17 @@ export class MetalAdapter {
       (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
     this._profile =
       options.modelProfile ?? resolveModelFamilyProfile(explicitFamily)
+    this._kvmFeatureOptions = {
+      snapshotCowPath: options.snapshotCowPath,
+      snapshotSavePath: options.snapshotSavePath,
+      repackTile4: options.repackTile4,
+      repackQ4_0: options.repackQ4_0,
+    }
+    this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(
+      this._kvmFeatureOptions,
+      this._env,
+      this._profile.id,
+    )
     this._vocabSize = this._profile.vocabSize
     this._stopTokenIds = this._profile.defaultStopTokenIds
     this._endoftextTokenId = this._profile.defaultEndoftextTokenId
@@ -2528,6 +2555,10 @@ export class MetalAdapter {
 
   get profile(): ModelFamilyProfile {
     return this._profile
+  }
+
+  get modelFamily(): ModelFamilyProfile['id'] {
+    return this._profile.id
   }
 
   get vocabSize(): number {
@@ -3187,10 +3218,7 @@ export class MetalAdapter {
       offset < prefixTokens.length;
       offset += MULTIREQ_MAX_SPEC_TOTAL
     ) {
-      const chunk = prefixTokens.slice(
-        offset,
-        offset + MULTIREQ_MAX_SPEC_TOTAL,
-      )
+      const chunk = prefixTokens.slice(offset, offset + MULTIREQ_MAX_SPEC_TOTAL)
       await this._runMultiReqChecked(
         {
           op: MULTIREQ_OP_PREFILL_SHARED,
@@ -3909,6 +3937,11 @@ export class MetalAdapter {
       const detected = tryResolveModelFamilyProfile(info.architecture)
       if (detected !== null) {
         this._profile = detected
+        this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(
+          this._kvmFeatureOptions,
+          this._env,
+          this._profile.id,
+        )
       }
     }
     this._vocabSize = info.vocabSize

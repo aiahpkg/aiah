@@ -243,6 +243,14 @@ static void moe_dequant_row(Tensor t, unsigned row, float *out) {
   }
 #endif
 #if AIAH_ENABLE_Q4_0
+  if (t.type == GGML_TYPE_Q4_0_4X8) {
+    size_t tile_bytes = tensor_row_bytes(t.width, t.type) * 4u;
+    const Q4_0_4x8Blk *blks =
+        (const Q4_0_4x8Blk *)(weights_base + t.offset +
+                              (size_t)(row >> 2) * tile_bytes);
+    dequant_row_q4_0_4x8(blks, row & 3u, out, t.width);
+    return;
+  }
   if (t.type == GGML_TYPE_Q4_0) {
     dequant_row_q4_0(p, out, t.width);
     return;
@@ -1655,7 +1663,8 @@ static void moe_attention_batch(unsigned il, unsigned batch_n,
 // Parallel Expert-Level FFN Worker (1 SMP barrier per layer for m == 1 experts)
 // ---------------------------------------------------------------------------
 static inline int moe_type_supports_local_q8_0(uint32_t type) {
-  return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0;
+  return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_0_4X8 ||
+         type == GGML_TYPE_Q8_0;
 }
 
 static void moe_matvec_local_q8_0(Tensor t, const int8_t *x_arr,
@@ -1666,6 +1675,11 @@ static void moe_matvec_local_q8_0(Tensor t, const int8_t *x_arr,
   size_t row_bytes = tensor_row_bytes(width, t.type);
   const uint8_t *base = weights_base + t.offset;
   unsigned r = 0u;
+  if (t.type == GGML_TYPE_Q4_0_4X8) {
+    matvec_q4_0_4x8_range_at(base, row_bytes, 0u, rows, width, x_arr, s_arr,
+                             xs_arr, out);
+    return;
+  }
   if (t.type == GGML_TYPE_Q4_0) {
     matvec_q4_0_range_at(base, row_bytes, 0u, rows, width, x_arr, s_arr, xs_arr,
                          out);
@@ -2087,7 +2101,67 @@ static void moe_lm_spec_worker(unsigned tid) {
     local_nan[b] = 0;
   }
 
-  if (lm.type == GGML_TYPE_Q4_0) {
+  if (lm.type == GGML_TYPE_Q4_0_4X8) {
+    float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
+    float tmp1[MOE_MAX_BATCH_MODEL] __attribute__((aligned(16)));
+    size_t tile_bytes = row_bytes * 4u;
+    int did_static = 0;
+    unsigned start, end;
+    while (smp_next_range(tid, n_vocab, 4u, 512u, &did_static, &start, &end)) {
+      unsigned r = start;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch(blks, width, batch_n, &tmp4[0][0], 4u);
+        if (slot0) {
+          slot0[r + 0u] = tmp4[0][0];
+          slot0[r + 1u] = tmp4[0][1];
+          slot0[r + 2u] = tmp4[0][2];
+          slot0[r + 3u] = tmp4[0][3];
+        }
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned k = 0u; k < 4u; k++) {
+            unsigned v = r + k;
+            float val = tmp4[b][k];
+            if (val != val) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && model_end_of_generation(v))
+              continue;
+            if (!local_found[b] || val > local_best_v[b] ||
+                (val == local_best_v[b] && v < local_best_id[b])) {
+              local_best_v[b] = val;
+              local_best_id[b] = v;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+      for (; r < end; r++) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_1row_batch_scalar(blks, r & 3u, width, batch_n, tmp1);
+        if (slot0)
+          slot0[r] = tmp1[0];
+        for (unsigned b = 0u; b < batch_n; b++) {
+          float val = tmp1[b];
+          if (val != val) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && model_end_of_generation(r))
+            continue;
+          if (!local_found[b] || val > local_best_v[b] ||
+              (val == local_best_v[b] && r < local_best_id[b])) {
+            local_best_v[b] = val;
+            local_best_id[b] = r;
+            local_found[b] = 1;
+          }
+        }
+      }
+    }
+  } else if (lm.type == GGML_TYPE_Q4_0) {
     float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
     float tmp1[MOE_MAX_BATCH_MODEL] __attribute__((aligned(16)));
     int did_static = 0;
@@ -2101,8 +2175,15 @@ static void moe_lm_spec_worker(unsigned tid) {
           dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, width, batch_n,
                                            &tmp4[0][0], 4u);
         } else if (use_avx2 && use_f16c) {
-          dot_q4_0_4rows_batch_avx2(p0, row_bytes, width, batch_n, &tmp4[0][0],
-                                    4u);
+          if (batch_n >= 5u && batch_n <= 8u) {
+            dot_q4_0_2rows_batch_avx2(p0, row_bytes, width, batch_n,
+                                      &tmp4[0][0], 4u);
+            dot_q4_0_2rows_batch_avx2(p0 + row_bytes * 2u, row_bytes, width,
+                                      batch_n, &tmp4[0][2], 4u);
+          } else {
+            dot_q4_0_4rows_batch_avx2(p0, row_bytes, width, batch_n,
+                                      &tmp4[0][0], 4u);
+          }
         } else
 #endif
         {
@@ -2121,6 +2202,48 @@ static void moe_lm_spec_worker(unsigned tid) {
         }
         for (unsigned b = 0u; b < batch_n; b++) {
           for (unsigned k = 0u; k < 4u; k++) {
+            unsigned v = r + k;
+            float val = tmp4[b][k];
+            if (val != val) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && model_end_of_generation(v))
+              continue;
+            if (!local_found[b] || val > local_best_v[b] ||
+                (val == local_best_v[b] && v < local_best_id[b])) {
+              local_best_v[b] = val;
+              local_best_id[b] = v;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+      for (; r + 1u < end; r += 2u) {
+        const uint8_t *p0 = base + (size_t)r * row_bytes;
+#ifndef AIAH_HOST_TEST
+        if (use_avx512_vnni) {
+          dot_q4_0_2rows_batch_avx512_vnni(p0, row_bytes, width, batch_n,
+                                           &tmp4[0][0], 4u);
+        } else if (use_avx2 && use_f16c) {
+          dot_q4_0_2rows_batch_avx2(p0, row_bytes, width, batch_n, &tmp4[0][0],
+                                    4u);
+        } else
+#endif
+        {
+          for (unsigned k = 0u; k < 2u; k++) {
+            dot_q4_0_batch_scalar(p0 + (size_t)k * row_bytes, width, batch_n,
+                                  tmp1);
+            for (unsigned b = 0u; b < batch_n; b++)
+              tmp4[b][k] = tmp1[b];
+          }
+        }
+        if (slot0) {
+          slot0[r + 0u] = tmp4[0][0];
+          slot0[r + 1u] = tmp4[0][1];
+        }
+        for (unsigned b = 0u; b < batch_n; b++) {
+          for (unsigned k = 0u; k < 2u; k++) {
             unsigned v = r + k;
             float val = tmp4[b][k];
             if (val != val) {

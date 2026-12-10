@@ -4,6 +4,8 @@
  *   options that work in both browser and Node.
  */
 
+import type { InferenceProof } from './proof.mts'
+
 /**
  * A single conversational turn. Mirrors the Prompt API's message shape but is
  * owned here so the Node mock and browser paths stay aligned.
@@ -30,6 +32,11 @@ export interface SessionLike {
   clone?(): SessionLike | Promise<SessionLike>
   contextStatus?(): SessionContextStatus | Promise<SessionContextStatus>
   destroy?(): void
+  /**
+   * Returns the `X-Aiah-Proof` cryptographic receipt captured on the most
+   * recent completion or stream from this session, when emitted by the server.
+   */
+  lastProof?(): InferenceProof | undefined
   prompt(
     messages: Message[],
     options?:
@@ -117,6 +124,11 @@ export interface TaskResult<T> {
    */
   model?: string | undefined
   ok: boolean
+  /**
+   * Deterministic `X-Aiah-Proof` receipt captured from the inference server,
+   * when emitted.
+   */
+  proof?: InferenceProof | undefined
   raw: string
 }
 

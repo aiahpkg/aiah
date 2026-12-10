@@ -522,11 +522,13 @@ async function runMetalGemma4(
     const cmdline =
       `tokens= count=1 ignore_eos=0 context=${config.context} ` +
       `sampler=0 vcpus=${config.vcpus} reuse=0 save=0 persistent=1`
+    const repackQ4_0 = process.env['AIAH_METAL_REPACK_Q4_0'] !== '0'
     const bootStarted = performance.now()
     const vm = spawn(
       config.kvmBin,
       [
         '--persistent',
+        ...(repackQ4_0 ? ['--repack-q4-0'] : []),
         '--kernel',
         join(config.guestDir, 'aiah-metal.elf'),
         '--token-base',

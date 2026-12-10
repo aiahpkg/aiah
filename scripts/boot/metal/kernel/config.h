@@ -122,7 +122,8 @@ enum {
   GGML_TYPE_Q4_K = 12,
   GGML_TYPE_Q6_K = 14,
   GGML_TYPE_BF16 = 30,
-  GGML_TYPE_Q6_K_TILE4 = 128
+  GGML_TYPE_Q6_K_TILE4 = 128,
+  GGML_TYPE_Q4_0_4X8 = 129
 };
 
 // Optional 5-TU parallel compilation support (A7 + Round 32B AMX):

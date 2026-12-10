@@ -206,6 +206,7 @@ export async function promptStructured<T>(
   const attempts = (opts.retries ?? 2) + 1
   let lastError = 'model returned no parseable response'
   let lastRaw = ''
+  let lastProof: TaskResult<T>['proof']
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     opts.abortSignal?.throwIfAborted()
     const raw = await session.prompt(
@@ -213,6 +214,7 @@ export async function promptStructured<T>(
       Object.keys(promptOptions).length === 0 ? undefined : promptOptions,
     )
     opts.abortSignal?.throwIfAborted()
+    lastProof = session.lastProof?.()
     const merged = mergePrefill(opts.prefill, raw)
     lastRaw = merged
     if (merged.trim() === '') {
@@ -225,12 +227,22 @@ export async function promptStructured<T>(
         opts.schema,
         opts.synonymMap,
       )
-      return { data, ok: true, raw: merged }
+      return {
+        data,
+        ok: true,
+        ...(lastProof !== undefined ? { proof: lastProof } : {}),
+        raw: merged,
+      }
     } catch (error) {
       lastError = errorMessage(error)
     }
   }
-  return { error: lastError, ok: false, raw: lastRaw }
+  return {
+    error: lastError,
+    ok: false,
+    ...(lastProof !== undefined ? { proof: lastProof } : {}),
+    raw: lastRaw,
+  }
 }
 
 /**

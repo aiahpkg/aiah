@@ -15,9 +15,15 @@ export const CLI_COMMANDS = [
   'batch',
   ...TASK_NAMES,
   'serve',
+  'verify-proof',
 ].toSorted()
 
-export type CliCommand = TaskCommand | 'backends' | 'batch' | 'serve'
+export type CliCommand =
+  | TaskCommand
+  | 'backends'
+  | 'batch'
+  | 'serve'
+  | 'verify-proof'
 
 export interface CliArgs {
   backend: BackendName | undefined
@@ -26,6 +32,7 @@ export interface CliArgs {
   input: string | undefined
   instruction: string | undefined
   port: number | undefined
+  proof: boolean
   raw: boolean
   timeoutMs: number | undefined
 }
@@ -64,6 +71,9 @@ export function assignCliArgument(
       break
     case '--port':
       args.port = parseCliPort(takeCliValue(flag, inline, next))
+      break
+    case '--proof':
+      args.proof = true
       break
     case '--raw':
       args.raw = true
@@ -105,6 +115,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     input: undefined,
     instruction: undefined,
     port: undefined,
+    proof: false,
     raw: false,
     timeoutMs: undefined,
   }
@@ -176,6 +187,7 @@ export function usageText(): string {
       name => `  ${name.padEnd(22)}${TASK_COMMANDS[name].description}`,
     ),
     '  serve                 listen on loopback for Anthropic Messages and OpenAI chat requests',
+    '  verify-proof          verify an X-Aiah-Proof header or Proof-of-Inference receipt offline',
     '',
     'Options:',
     `  --backend <name>      pick a backend: ${backendNames.join(', ')};`,
@@ -184,6 +196,7 @@ export function usageText(): string {
     '  --input <path>        read input from a file instead of stdin',
     '  --instruction <text>  the change patch should make; required for patch',
     '  --port <n>            loopback port for serve; default 8402, 0 picks a free port',
+    '  --proof               include X-Aiah-Proof receipt and badge envelope in JSON output',
     '  --raw                 print the raw model reply instead of the parsed JSON',
     '  --timeout <ms>        per-prompt budget; default 120000, env AIAH_TIMEOUT_MS',
     '  -h, --help            show this help',
@@ -191,6 +204,30 @@ export function usageText(): string {
     'Exit codes: 0 success, 1 model or task failure, 2 usage error,',
     '69 no backend available — CI steps treat 69 as a clean skip.',
   ].join('\n')
+}
+
+function validateCommandFlagConflicts(args: CliArgs): void {
+  if (args.raw && args.command === 'batch') {
+    throw new CliUsageError(
+      'aiah: --raw does not apply to the batch command — batch output is always JSONL.',
+    )
+  }
+  if (args.raw && args.proof) {
+    throw new CliUsageError('aiah: --proof cannot be combined with --raw.')
+  }
+  if (
+    args.proof &&
+    (args.command === 'backends' ||
+      args.command === 'batch' ||
+      args.command === 'serve' ||
+      args.command === 'verify-proof')
+  ) {
+    throw new CliUsageError(
+      args.command === 'verify-proof'
+        ? 'aiah: --proof does not apply to verify-proof — pass the receipt on stdin or via --input.'
+        : `aiah: --proof only applies to task commands, not ${args.command}.`,
+    )
+  }
 }
 
 export function validateCliArgs(args: CliArgs): void {
@@ -221,9 +258,5 @@ export function validateCliArgs(args: CliArgs): void {
       `aiah: --port only applies to the serve command, not ${args.command}.`,
     )
   }
-  if (args.raw && args.command === 'batch') {
-    throw new CliUsageError(
-      'aiah: --raw does not apply to the batch command — batch output is always JSONL.',
-    )
-  }
+  validateCommandFlagConflicts(args)
 }

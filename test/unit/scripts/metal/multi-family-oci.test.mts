@@ -1,0 +1,255 @@
+import { createHash } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import {
+  buildOciImageFromGuestDir,
+  defaultOciTagForFamily,
+  publishOciImage,
+} from '../../../../scripts/boot/metal/publish-oci.mts'
+import {
+  CliError,
+  parseCliArgs,
+} from '../../../../scripts/boot/metal/serve.mts'
+import { MetalAdapter } from '../../../../scripts/boot/metal/serve/adapter.mts'
+import {
+  guestPinFileForFamily,
+  stageFamilyGuest,
+} from '../../../../scripts/boot/metal/stage.mts'
+
+describe('multi-family OCI packaging, staging, and persistent serve wiring (gemma4 & moe)', () => {
+  const tempDirs: string[] = []
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['gemma4', 'gemma4-metal', 'gemma4-e2b-prefix-v1', 'LICENSE-gemma4'],
+    ['moe', 'moe-metal', 'moe-ram-v1', 'LICENSE-olmoe'],
+  ] as const)(
+    'packages %s as a deterministic 2-layer OCI guest with family annotations and no MTP requirement',
+    async (family, expectedTag, expectedPrefixAbi, familyLicense) => {
+      const work = mkdtempSync(join(tmpdir(), `aiah-oci-${family}-`))
+      tempDirs.push(work)
+
+      const modelSha = 'b'.repeat(64)
+      writeFileSync(
+        join(work, 'aiah-metal.elf'),
+        Buffer.concat([Buffer.from('\x7fELF'), Buffer.alloc(64, 7)]),
+      )
+      writeFileSync(join(work, 'LICENSE'), 'MIT\n', 'utf8')
+      writeFileSync(join(work, familyLicense), `${family} license\n`, 'utf8')
+      writeFileSync(join(work, 'model.sha256'), `${modelSha}\n`, 'utf8')
+      writeFileSync(
+        join(work, 'aiah-metal-tokenizer'),
+        Buffer.from('#!/bin/sh\necho tok\n'),
+      )
+
+      expect(defaultOciTagForFamily(family)).toBe(expectedTag)
+      expect(guestPinFileForFamily(family)).toBe(`guest-${family}.pin`)
+
+      const built = await buildOciImageFromGuestDir(work, {}, { family })
+      expect(built.family).toBe(family)
+      expect(built.layers).toHaveLength(2)
+      expect(built.mtpSha256).toBeUndefined()
+
+      const manifest = JSON.parse(built.manifestBytes.toString('utf8')) as {
+        annotations?: Record<string, string>
+      }
+      expect(manifest.annotations?.['org.aiah.model.family']).toBe(family)
+      expect(manifest.annotations?.['org.aiah.prefix.abi']).toBe(
+        expectedPrefixAbi,
+      )
+      expect(manifest.annotations?.['org.aiah.model.sha256']).toBe(modelSha)
+
+      const layer0Tar = gunzipSync(built.layers[0]!.blobBytes).toString('utf8')
+      expect(layer0Tar).toContain('model-family.txt')
+      expect(layer0Tar).toContain(familyLicense)
+
+      const dry = await publishOciImage({
+        guestDir: work,
+        repo: 'aiahpkg/aiah-llama',
+        family,
+        dryRun: true,
+      })
+      expect(dry.pin.split(' ')).toHaveLength(4)
+      expect(dry.digest).toBe(built.manifestDigest)
+    },
+  )
+
+  it('stages gemma4 and moe local GGUFs with model.sha256 and model-family.json', async () => {
+    const work = mkdtempSync(join(tmpdir(), 'aiah-stage-family-'))
+    tempDirs.push(work)
+
+    const ggufPath = join(work, 'dummy.gguf')
+    const payload = Buffer.from('GGUF\x03\x00\x00\x00dummy-model-weights')
+    writeFileSync(ggufPath, payload)
+    const expectedSha = createHash('sha256').update(payload).digest('hex')
+
+    const guestDir = join(work, 'guest-moe')
+    const staged = await stageFamilyGuest(
+      guestDir,
+      ggufPath,
+      'moe',
+      async dir => {
+        writeFileSync(join(dir, 'aiah-metal.elf'), Buffer.from('\x7fELF'))
+      },
+    )
+
+    expect(staged.family).toBe('moe')
+    expect(staged.modelSha256).toBe(expectedSha)
+    expect(staged.modelBytes).toBe(payload.length)
+    expect(readFileSync(join(guestDir, 'model.sha256'), 'utf8').trim()).toBe(
+      expectedSha,
+    )
+    const meta = JSON.parse(
+      readFileSync(join(guestDir, 'model-family.json'), 'utf8'),
+    ) as { family: string; prefixCacheAbi: string; modelSha256: string }
+    expect(meta).toMatchObject({
+      family: 'moe',
+      prefixCacheAbi: 'moe-ram-v1',
+      modelSha256: expectedSha,
+    })
+  })
+
+  it('parses serve.mts --model-family and --repack-q4-0 flags with per-family context bounds', () => {
+    const gemmaArgs = parseCliArgs([
+      '--guest-dir',
+      '/tmp/guest',
+      '--model',
+      '/tmp/gemma4.gguf',
+      '--tokenizer-bin',
+      '/tmp/tok',
+      '--model-family',
+      'gemma4',
+      '--repack-q4-0',
+      '--context',
+      '8192',
+    ])
+    expect(gemmaArgs.modelFamily).toBe('gemma4')
+    expect(gemmaArgs.repackQ4_0).toBe(true)
+    expect(gemmaArgs.context).toBe(8192)
+
+    const moeArgs = parseCliArgs([
+      '--guest-dir',
+      '/tmp/guest',
+      '--model',
+      '/tmp/olmoe.gguf',
+      '--tokenizer-bin',
+      '/tmp/tok',
+      '--model-family',
+      'moe',
+      '--no-repack-q4-0',
+    ])
+    expect(moeArgs.modelFamily).toBe('moe')
+    expect(moeArgs.repackQ4_0).toBe(false)
+    expect(moeArgs.context).toBe(4096)
+
+    // MoE context limit is 4096; 8192 must be rejected cleanly.
+    expect(() =>
+      parseCliArgs([
+        '--guest-dir',
+        '/tmp/guest',
+        '--model',
+        '/tmp/olmoe.gguf',
+        '--tokenizer-bin',
+        '/tmp/tok',
+        '--model-family',
+        'moe',
+        '--context',
+        '8192',
+      ]),
+    ).toThrow(CliError)
+
+    // Environment AIAH_METAL_MODEL_FAMILY=moe also enforces MoE's 4096 context ceiling.
+    expect(() =>
+      parseCliArgs(
+        [
+          '--guest-dir',
+          '/tmp/guest',
+          '--model',
+          '/tmp/olmoe.gguf',
+          '--tokenizer-bin',
+          '/tmp/tok',
+          '--context',
+          '8192',
+        ],
+        { AIAH_METAL_MODEL_FAMILY: 'moe' },
+      ),
+    ).toThrow(CliError)
+
+    // Mutually exclusive repack flags throw CliError.
+    expect(() =>
+      parseCliArgs([
+        '--guest-dir',
+        '/tmp/guest',
+        '--model',
+        '/tmp/olmoe.gguf',
+        '--tokenizer-bin',
+        '/tmp/tok',
+        '--repack-q4-0',
+        '--no-repack-q4-0',
+      ]),
+    ).toThrow(CliError)
+  })
+
+  it('configures MetalAdapter modelFamily and automatic --repack-q4-0 gating for gemma4/moe only', () => {
+    const baseOpts = {
+      guestDir: '/tmp/guest',
+      tokenizerBin: '/tmp/tok',
+      model: '/tmp/model.gguf',
+      startWarmGuest: false,
+      env: {},
+    }
+    const qwen = new MetalAdapter({ ...baseOpts, modelFamily: 'qwen35' })
+    const gemma4 = new MetalAdapter({ ...baseOpts, modelFamily: 'gemma4' })
+    const moe = new MetalAdapter({ ...baseOpts, modelFamily: 'moe' })
+    const moeNoRepack = new MetalAdapter({
+      ...baseOpts,
+      modelFamily: 'moe',
+      repackQ4_0: false,
+    })
+
+    expect(qwen.modelFamily).toBe('qwen35')
+    expect(gemma4.modelFamily).toBe('gemma4')
+    expect(moe.modelFamily).toBe('moe')
+
+    // Access internal kvm feature args to verify exact gating without spawning KVM.
+    const argsOf = (a: MetalAdapter) =>
+      (a as unknown as { _kvmFeatureArgs: string[] })._kvmFeatureArgs
+    expect(argsOf(qwen)).not.toContain('--repack-q4-0')
+    expect(argsOf(gemma4)).toContain('--repack-q4-0')
+    expect(argsOf(moe)).toContain('--repack-q4-0')
+    expect(argsOf(moeNoRepack)).not.toContain('--repack-q4-0')
+
+    // Auto-detected gemma4/moe family via GGUF tokenizer info also enables --repack-q4-0.
+    const autoAdapter = new MetalAdapter({
+      ...baseOpts,
+      tokenizer: {
+        modelInfo: {
+          architecture: 'olmoe',
+          vocabSize: 50_304,
+          eogIds: new Set([50_279]),
+          endoftextId: 50_279,
+          endoftextText: '<|endoftext|>',
+          endThinkId: null,
+        },
+        request: async () => ({}),
+        close: async () => undefined,
+      } as unknown as ConstructorParameters<
+        typeof MetalAdapter
+      >[0]['tokenizer'],
+    })
+    ;(
+      autoAdapter as unknown as { _applyTokenizerModelInfo: () => void }
+    )._applyTokenizerModelInfo()
+    expect(autoAdapter.modelFamily).toBe('moe')
+    expect(argsOf(autoAdapter)).toContain('--repack-q4-0')
+  })
+})
