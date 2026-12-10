@@ -47,6 +47,8 @@ const USAGE_TEXT = [
   `  --context N                  Context window 1..${CONTEXT} (default: ${DEFAULT_CONTEXT})`,
   '  --wait-for-stage-file PATH   Poll until this stage-ready file appears before booting warm guest',
   '  --pidfile PATH               Write server PID to this file immediately on startup',
+  '  --snapshot-cow PATH          Boot warm guest via CoW fork from an AIAH_SNAP_V2 snapshot file',
+  '  --snapshot-save PATH         Capture an AIAH_SNAP_V2 warm-ready snapshot at guest-ready',
   '  -h, --help                   Show this help message and exit',
 ].join('\n')
 
@@ -60,6 +62,8 @@ export interface ServeCliArgs {
   readonly context: number
   readonly waitForStageFile: string | null
   readonly pidfile: string | null
+  readonly snapshotCow: string | null
+  readonly snapshotSave: string | null
 }
 
 export class CliError extends Error {
@@ -138,6 +142,8 @@ function parseRawCliValues(argv: readonly string[]): {
   context?: string | undefined
   'wait-for-stage-file'?: string | undefined
   pidfile?: string | undefined
+  'snapshot-cow'?: string | undefined
+  'snapshot-save'?: string | undefined
   help?: boolean | undefined
 } {
   try {
@@ -155,6 +161,8 @@ function parseRawCliValues(argv: readonly string[]): {
         context: { type: 'string' },
         'wait-for-stage-file': { type: 'string' },
         pidfile: { type: 'string' },
+        'snapshot-cow': { type: 'string' },
+        'snapshot-save': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }).values
@@ -204,6 +212,8 @@ export function parseCliArgs(argv: readonly string[]): ServeCliArgs {
     context,
     waitForStageFile: values['wait-for-stage-file'] ?? null,
     pidfile: values.pidfile ?? null,
+    snapshotCow: values['snapshot-cow'] ?? null,
+    snapshotSave: values['snapshot-save'] ?? null,
   }
 }
 
@@ -263,6 +273,8 @@ export async function main(argv?: readonly string[]): Promise<void> {
     startWarmGuest: true,
     deferWarmGuest: true,
     waitForStageFile: args.waitForStageFile,
+    snapshotCowPath: args.snapshotCow ?? undefined,
+    snapshotSavePath: args.snapshotSave ?? undefined,
     asyncPersist: true,
   })
   const server = createServer(adapter)

@@ -560,10 +560,12 @@ function handleRooflineMetricsGet(
 ): number {
   if (searchParams?.get('format') === 'json') {
     const records = adapter.getRooflineRecords?.() ?? []
+    const batching = adapter.getBatchTelemetry?.() ?? null
     sendJson(res, 200, {
       status: 'ok',
       count: records.length,
       records,
+      ...(batching !== null ? { batching } : {}),
     })
     return 200
   }

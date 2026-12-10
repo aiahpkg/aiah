@@ -418,6 +418,7 @@ interface CompletionRequestContext {
   readonly prefixWaitMs: number
   readonly startedAt: number
   readonly rooflineSeqBefore: number
+  readonly isBatched?: boolean | undefined
   readonly onText: OnTextCallback | undefined
   readonly onTool: OnToolCallback | undefined
   readonly signal: AbortSignal | undefined
@@ -3750,6 +3751,7 @@ export class MetalAdapter {
       prefixWaitMs: 0,
       startedAt,
       rooflineSeqBefore,
+      isBatched: true,
       onText: callbacks?.onText,
       onTool: callbacks?.onTool,
       signal: callbacks?.signal,
@@ -6387,7 +6389,7 @@ export class MetalAdapter {
     outputTokenCount: number,
     proof: InferenceReceipt | undefined,
   ): void {
-    if (this._rooflineSeq > req.rooflineSeqBefore) {
+    if (req.isBatched !== true && this._rooflineSeq > req.rooflineSeqBefore) {
       if (proof !== undefined && this._rooflineRecords.length > 0) {
         const lastIdx = this._rooflineRecords.length - 1
         this._rooflineRecords[lastIdx] = {
@@ -6398,11 +6400,23 @@ export class MetalAdapter {
       return
     }
     const totalMs = round1(Math.max(0, performance.now() - req.startedAt))
+    const decodeTokS =
+      outputTokenCount > 0 && totalMs > 0
+        ? round1((outputTokenCount * 1000) / totalMs)
+        : undefined
+    const shmCounters =
+      this._warmSamplerFd !== null
+        ? readWarmShmPhaseCounters(this._warmSamplerFd)
+        : null
     this._pushRooflineRecord({
       inputTokens: req.tokens.length,
       reusedPrefixTokens: this.prefixCache.lastCachedTokens,
       outputTokens: outputTokenCount,
       totalMs,
+      ...(decodeTokS !== undefined ? { decodeTokS } : {}),
+      ...(shmCounters?.phaseCycles !== undefined
+        ? { phaseCycles: shmCounters.phaseCycles }
+        : {}),
       ...(proof !== undefined
         ? { proofReceiptSha256: proof.receiptSha256 }
         : {}),

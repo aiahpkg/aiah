@@ -979,6 +979,11 @@ jobs:
         run: |
           sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
             scripts/boot/metal/check/wave2-live.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf"
+      - name: Run live 4-way HTTP batching, X-Aiah-Proof, /metrics/roofline, CoW restart & diff_trie check
+        if: inputs.sweep == 'publish-metal'
+        run: |
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+            scripts/boot/metal/check/http-batch-live.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer"
       - name: Stage the tested guest
         if: inputs.sweep == 'publish-metal'
         run: |
