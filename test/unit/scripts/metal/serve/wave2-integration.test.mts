@@ -1644,4 +1644,143 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     const mtpCalls = calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH)
     expect(mtpCalls.length).toBe(1)
   })
+
+  it('auto-enables MULTIREQ_OP_DRAFT_MTP_BATCH on --snapshot-cow resume when CoW ready banner emits Draft model ready (Qwen3.5-4B-MTP)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-cow-mtp-batch-'))
+    cleanupDirs.push(dir)
+    const modelPath = join(dir, 'model.gguf')
+    const snapshotPath = join(dir, 'warm.snap')
+    writeFileSync(join(dir, 'aiah-metal.elf'), 'ELF')
+    writeFileSync(modelPath, Buffer.alloc(4096, 1))
+    writeFileSync(snapshotPath, 'SNAP')
+
+    const calls: MultiReqWaveInput[] = []
+    const sharedPrefix = Array.from({ length: 16 }, (_v, idx) => 100 + idx)
+    const promptByKey: Record<string, number[]> = {
+      C1: [...sharedPrefix, 701, 702],
+      C2: [...sharedPrefix, 801, 802],
+    }
+
+    const cowSpawn: SpawnLike = () =>
+      new FakeWarmGuestProc(
+        'SMP workers ready: 4\nISA: avx512-vnni\nDraft model ready (Qwen3.5-4B-MTP)\nguest-ready\n',
+        () => {},
+      ) as unknown as ChildProcess
+
+    const buildCowMtpDraftOutput = (
+      packet: MultiReqWaveInput,
+      nReqs: number,
+    ): MultiReqWaveOutput => {
+      const rootTokens = packet.tokens ?? []
+      const maxDrafts = packet.tokenCounts ?? []
+      const draftCountsOut: number[] = []
+      const draftsOut: number[] = []
+      for (let r = 0; r < nReqs; r++) {
+        const k = Math.min(maxDrafts[r] ?? 0, 2)
+        draftCountsOut.push(k)
+        const root = rootTokens[r] ?? 0
+        for (let d = 1; d <= k; d++) {
+          draftsOut.push(root + d)
+        }
+      }
+      return {
+        magic: MULTIREQ_PERSISTENT_SENTINEL,
+        version: 1,
+        op: packet.op,
+        status: MULTIREQ_STATUS_DONE,
+        nReqs,
+        sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+        totalTokens: draftsOut.length,
+        nanMask: 0,
+        slotIds: [...packet.slotIds],
+        basePositions: [...(packet.basePositions ?? [])],
+        tokenCounts: draftCountsOut,
+        tokens: [...rootTokens],
+        argmaxOut: draftsOut,
+        waveCycles: 1200,
+      }
+    }
+
+    class CowMtpBatchAdapter extends MetalAdapter {
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        if (packet.op === MULTIREQ_OP_DRAFT_MTP_BATCH) {
+          return buildCowMtpDraftOutput(packet, nReqs)
+        }
+        const tokens = packet.tokens ?? []
+        const argmaxOut =
+          packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+            ? tokens.map(tok => tok + 1)
+            : []
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens: packet.totalTokens ?? tokens.length,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...tokens],
+          argmaxOut,
+          waveCycles: 4000,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new CowMtpBatchAdapter({
+        guestDir: dir,
+        model: modelPath,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        snapshotCowPath: snapshotPath,
+        spawnImpl: cowSpawn,
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'C1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+    await adapter.init()
+    await adapter.startWarmGuestBackground()
+
+    const [r1, r2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'C1' }],
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'C2' }],
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(r1.text).toBe('703,704,705,706')
+    expect(r2.text).toBe('803,804,805,806')
+    const mtpCalls = calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH)
+    expect(mtpCalls.length).toBeGreaterThanOrEqual(1)
+    await adapter.close()
+  })
 })

@@ -515,9 +515,13 @@ async function runMetalMoe(
   const samplerFile = await open(samplerPath, 'w+', 0o600)
   try {
     await samplerFile.truncate(LOW_RAM_BYTES)
+    const moeSelfSpec =
+      process.env['AIAH_METAL_MOE_SELF_SPEC'] === '1' ||
+      process.env['AIAH_METAL_MOE_SELF_SPEC']?.toLowerCase() === 'true'
     const cmdline =
       `tokens= count=1 ignore_eos=0 context=${config.context} ` +
-      `sampler=0 vcpus=${config.vcpus} reuse=0 save=0 persistent=1`
+      `sampler=0 vcpus=${config.vcpus} reuse=0 save=0 persistent=1` +
+      (moeSelfSpec ? ' moe_self_spec=1' : '')
     const repackQ4_0 = process.env['AIAH_METAL_REPACK_Q4_0'] !== '0'
     const bootStarted = performance.now()
     const vm = spawn(

@@ -2793,6 +2793,10 @@ async function runGuestVm(
       env.saveTokens +
       (env.checkpointStride !== undefined
         ? ' stride=' + env.checkpointStride
+        : '') +
+      (process.env.AIAH_METAL_MOE_SELF_SPEC === '1' ||
+      process.env.AIAH_METAL_MOE_SELF_SPEC?.toLowerCase() === 'true'
+        ? ' moe_self_spec=1'
         : '')
     const useNativeKvm =
       kvm && kvmBin !== undefined && process.env.AIAH_METAL_VMM !== 'qemu'

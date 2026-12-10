@@ -1080,6 +1080,7 @@ function buildWarmGuestArgs(params: {
   readonly highRamPath: string | null
   readonly persistEnabled: boolean
   readonly vcpus: number
+  readonly moeSelfSpec?: boolean | undefined
   readonly extraFeatureArgs?: readonly string[] | undefined
 }): string[] {
   let cmdline =
@@ -1087,6 +1088,9 @@ function buildWarmGuestArgs(params: {
     `sampler=0 vcpus=${params.vcpus} reuse=0 save=0 persistent=1`
   if (params.hasDraft && params.draftBytes > 0) {
     cmdline += ` draft_bytes=${params.draftBytes}`
+  }
+  if (params.moeSelfSpec) {
+    cmdline += ' moe_self_spec=1'
   }
   const args: string[] = [
     '--persistent',
@@ -4966,6 +4970,9 @@ export class MetalAdapter {
           this.prefixCache.prefixCacheDir !== null ||
           this.prefixCache.slotsCacheDir !== null,
         vcpus: resolveVcpus(this._env),
+        moeSelfSpec:
+          this._env['AIAH_METAL_MOE_SELF_SPEC'] === '1' ||
+          this._env['AIAH_METAL_MOE_SELF_SPEC']?.toLowerCase() === 'true',
         extraFeatureArgs: this._kvmFeatureArgs,
       })
       const stdio: StdioOptions =

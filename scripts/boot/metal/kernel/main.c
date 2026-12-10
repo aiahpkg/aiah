@@ -140,6 +140,9 @@ static unsigned reuse_slot, save_ram_slot;
 static unsigned save_checkpoint_2, save_ram_slot_2;
 static unsigned skip_slot0;
 static unsigned persistent_mode;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+static unsigned moe_self_spec_enabled;
+#endif
 
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
 static inline int token_in_safe_think_bitmap(uint32_t tok) {
@@ -1649,6 +1652,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
       save_checkpoint = decimal(&s);
       persistent_mode = 0;
       draft_model_bytes = 0;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+      moe_self_spec_enabled = 0u;
+#endif
       while (*s == ' ') {
         s++;
         const char *kstart = s;
@@ -1663,6 +1669,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
           draft_model_bytes = decimal_u64(&s);
         } else if (str_key_equals(kstart, klen, "stride")) {
           checkpoint_stride = decimal(&s);
+        } else if (str_key_equals(kstart, klen, "moe_self_spec")) {
+          unsigned flag = decimal(&s);
+          if (flag > 1u)
+            fail();
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+          moe_self_spec_enabled = flag;
+#endif
         } else {
           fail();
         }
@@ -1864,9 +1877,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
       token_hist_reset(&hist_len);
 #endif
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-      moe_draft_dyn_reset();
-      if (end_think_token > 0u)
-        moe_draft_dyn_add_token(end_think_token);
+      if (moe_self_spec_enabled) {
+        moe_draft_dyn_reset();
+        if (end_think_token > 0u)
+          moe_draft_dyn_add_token(end_think_token);
+      }
 #endif
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       pending_draft_save_slot1 = 0u;
@@ -1952,7 +1967,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(rtok);
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-        moe_draft_dyn_add_token(rtok);
+        if (moe_self_spec_enabled)
+          moe_draft_dyn_add_token(rtok);
 #endif
 #else
         (void)rtok;
@@ -2094,7 +2110,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
               batch_tokens[bi] = tok;
               token_hist_push(&hist_len, tok);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-              moe_draft_dyn_add_token(tok);
+              if (moe_self_spec_enabled)
+                moe_draft_dyn_add_token(tok);
 #endif
             }
             persist_hist_push_prompt_tail(token_hist, hist_len);
@@ -2147,7 +2164,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
           neural_dyn_add_token(tok);
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-          moe_draft_dyn_add_token(tok);
+          if (moe_self_spec_enabled)
+            moe_draft_dyn_add_token(tok);
 #endif
 #endif
         }
@@ -2235,7 +2253,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(final_token);
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-        moe_draft_dyn_add_token(final_token);
+        if (moe_self_spec_enabled)
+          moe_draft_dyn_add_token(final_token);
 #endif
         persist_hist_push_prompt_tail(token_hist, hist_len);
 #endif
@@ -2913,7 +2932,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
         unsigned emitted = 1u;
         token_hist_push(&hist_len, cur_token);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-        moe_draft_dyn_add_token(cur_token);
+        if (moe_self_spec_enabled)
+          moe_draft_dyn_add_token(cur_token);
 #endif
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0u;
@@ -2985,10 +3005,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
               }
             }
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-            // Priority 3: Zero-weight MoE Top-2 Self-Speculative Drafting
-            // (25% of top-8 expert DRAM + compact shortlist LM head), verified
-            // by 1 expert-coalesced top-8 target pass for strict 0-ULP parity.
-            if (draft_k == 0u && moe_top_k >= 4u && max_k_cap >= 1u) {
+            // Priority 3: Opt-in zero-weight MoE Top-2 Self-Speculative
+            // Drafting (25% of top-8 expert DRAM + compact shortlist LM head),
+            // verified by 1 expert-coalesced top-8 target pass for strict
+            // 0-ULP parity. Gated off by default (enable via moe_self_spec=1)
+            // because verifying k+1 tokens on 64-expert MoE reads ~1.7-2.2x
+            // unique experts on top of draft passes and regresses throughput.
+            if (moe_self_spec_enabled && draft_k == 0u && moe_top_k >= 4u &&
+                max_k_cap >= 1u) {
               if (self_spec_cooldown > 0u) {
                 self_spec_cooldown--;
               } else {
@@ -3094,7 +3118,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
               emitted++;
               token_hist_push(&hist_len, cur_token);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-              moe_draft_dyn_add_token(cur_token);
+              if (moe_self_spec_enabled)
+                moe_draft_dyn_add_token(cur_token);
 #endif
               persist_hist_push(cur_token);
               if (model_end_of_generation(cur_token) || emitted >= count)
@@ -3136,7 +3161,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
             emitted++;
             token_hist_push(&hist_len, cur_token);
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
-            moe_draft_dyn_add_token(cur_token);
+            if (moe_self_spec_enabled)
+              moe_draft_dyn_add_token(cur_token);
 #endif
             persist_hist_push(cur_token);
           }

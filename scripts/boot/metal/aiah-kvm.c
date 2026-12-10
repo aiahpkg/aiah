@@ -88,6 +88,11 @@ static atomic_int g_exit_code = 1;
 static pthread_mutex_t g_stdout_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_stdout_buf[STDOUT_BUF_CAP];
 static size_t g_stdout_len = 0;
+static const char MTP_READY_BANNER_LINE[] = "Draft model ready (Qwen3.5-4B-MTP)";
+static char g_stdout_line_buf[64];
+static size_t g_stdout_line_len = 0;
+static int g_stdout_line_overflow = 0;
+static atomic_int g_guest_mtp_ready = 0;
 
 static void sigusr1_handler(int sig) {
   (void)sig;
@@ -124,6 +129,22 @@ static void append_stdout_bytes(const uint8_t *data, size_t count) {
   pthread_mutex_lock(&g_stdout_lock);
   for (size_t i = 0; i < count; i++) {
     char c = (char)data[i];
+    if (c == '\n') {
+      if (!g_stdout_line_overflow &&
+          g_stdout_line_len == sizeof(MTP_READY_BANNER_LINE) - 1U &&
+          memcmp(g_stdout_line_buf, MTP_READY_BANNER_LINE,
+                 sizeof(MTP_READY_BANNER_LINE) - 1U) == 0) {
+        atomic_store_explicit(&g_guest_mtp_ready, 1, memory_order_release);
+      }
+      g_stdout_line_len = 0;
+      g_stdout_line_overflow = 0;
+    } else if (c != '\r') {
+      if (g_stdout_line_len < sizeof(g_stdout_line_buf)) {
+        g_stdout_line_buf[g_stdout_line_len++] = c;
+      } else {
+        g_stdout_line_overflow = 1;
+      }
+    }
     g_stdout_buf[g_stdout_len++] = c;
     if (c == '\n' || g_stdout_len == STDOUT_BUF_CAP) {
       flush_stdout_locked();
@@ -303,8 +324,11 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
 #define SNAPSHOT_V2_FLAG_WARM_READY (1U << 5)
 #define SNAPSHOT_V2_FLAG_REPACK_TILE4 (1U << 6)
 #define SNAPSHOT_V2_FLAG_REPACK_Q4_0 (1U << 7)
+#define SNAPSHOT_V2_FLAG_MTP_READY (1U << 8)
+#define SNAPSHOT_V2_FLAG_MTP_KNOWN (1U << 9)
 #define SNAPSHOT_V2_REPACK_MASK                                                \
   (SNAPSHOT_V2_FLAG_REPACK_TILE4 | SNAPSHOT_V2_FLAG_REPACK_Q4_0)
+#define AIAH_MTP_MAGIC 0x3150544DU /* "MTP1" */
 
 static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
     'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
@@ -501,6 +525,30 @@ static int snapshot_v2_validate_header(const SnapshotHeaderV2 *hdr,
     return -1;
   }
   return 0;
+}
+
+static int snapshot_v2_should_emit_mtp_ready(const SnapshotHeaderV2 *hdr,
+                                             int use_draft,
+                                             const void *draft_ptr,
+                                             uint64_t draft_bytes,
+                                             uint64_t draft_cache_bytes) {
+  if (hdr == NULL || !use_draft || draft_ptr == NULL || draft_bytes < 4ULL ||
+      (hdr->f.flags & SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE) == 0U ||
+      hdr->f.draft_cache_bytes == 0ULL ||
+      hdr->f.draft_cache_bytes > draft_cache_bytes) {
+    return 0;
+  }
+  uint32_t dmagic = 0U;
+  memcpy(&dmagic, draft_ptr, sizeof(dmagic));
+  if (dmagic != AIAH_MTP_MAGIC) {
+    return 0;
+  }
+  if ((hdr->f.flags & SNAPSHOT_V2_FLAG_MTP_KNOWN) != 0U) {
+    return (hdr->f.flags & SNAPSHOT_V2_FLAG_MTP_READY) != 0U ? 1 : 0;
+  }
+  // Backwards compatibility for V2 snapshots saved before
+  // SNAPSHOT_V2_FLAG_MTP_KNOWN: active draft cache + MTP1 magic implies MTP.
+  return 1;
 }
 
 static int open_cow_snapshot_v2(const char *path, uint64_t low_ram_size,
@@ -808,6 +856,11 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
   }
   if (draft_bytes_out > 0ULL) {
     hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE;
+  }
+  hdr.f.flags |= SNAPSHOT_V2_FLAG_MTP_KNOWN;
+  if (draft_bytes_out > 0ULL &&
+      atomic_load_explicit(&g_guest_mtp_ready, memory_order_acquire) != 0) {
+    hdr.f.flags |= SNAPSHOT_V2_FLAG_MTP_READY;
   }
   hdr.f.flags |= (g_snapshot_repack_flags & SNAPSHOT_V2_REPACK_MASK);
 #ifdef __linux__
@@ -4200,18 +4253,24 @@ int main(int argc, char **argv) {
     // Saved BSP RIP points at outl(0u, 0xf5) (Linux KVM advances RIP in
     // complete_fast_pio_out on the next KVM_RUN), so vcpu_loop will immediately
     // re-execute outl(0u, 0xf5), flush this banner, and block once in
-    // persistent_wait_for_go(). Emit SMP/ISA lines before "guest-ready\n" so
-    // persistent hosts resuming via --snapshot-cow observe the exact same ISA
-    // (for X-Aiah-Proof and /metrics/roofline) and vCPU count as cold boots.
-    char ready_banner[128];
+    // persistent_wait_for_go(). Emit SMP/ISA lines (and the MTP draft ready
+    // line when the snapshot includes an active MTP draft cache) before
+    // "guest-ready\n" so persistent hosts resuming via --snapshot-cow observe
+    // the exact same ISA (for X-Aiah-Proof and /metrics/roofline), vCPU count,
+    // and MTP capability (for batched OP_DRAFT_MTP_BATCH) as cold boots.
+    int snap_mtp_ready = snapshot_v2_should_emit_mtp_ready(
+        &snap_v2_hdr, use_draft, draft_ptr, draft_bytes, draft_cache_bytes);
+    const char *draft_line =
+        snap_mtp_ready ? "Draft model ready (Qwen3.5-4B-MTP)\n" : "";
+    char ready_banner[256];
     int banner_len =
         vcpus > 1
             ? snprintf(ready_banner, sizeof(ready_banner),
-                       "SMP workers ready: %d\nISA: %s\nguest-ready\n", vcpus,
-                       detected_isa)
+                       "SMP workers ready: %d\nISA: %s\n%sguest-ready\n",
+                       vcpus, detected_isa, draft_line)
             : snprintf(ready_banner, sizeof(ready_banner),
-                       "SMP unavailable; using one CPU\nISA: %s\nguest-ready\n",
-                       detected_isa);
+                       "SMP unavailable; using one CPU\nISA: %s\n%sguest-ready\n",
+                       detected_isa, draft_line);
     if (banner_len > 0 && (size_t)banner_len < sizeof(ready_banner)) {
       append_stdout_bytes((const uint8_t *)ready_banner, (size_t)banner_len);
     } else {
