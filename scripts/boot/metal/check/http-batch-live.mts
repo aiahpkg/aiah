@@ -26,7 +26,8 @@ import {
 } from '../serve/proof-of-inference.mts'
 
 const DEFAULT_CONTEXT = 2048
-const DEFAULT_MAX_TOKENS = 48
+const DEFAULT_MAX_TOKENS = 32
+const DIFF_TRIE_MAX_TOKENS = 384
 const REQUEST_TIMEOUT_MS = 120_000
 const READY_TIMEOUT_MS = 90_000
 const SERVE_SCRIPT = resolve(
@@ -459,12 +460,7 @@ async function main(): Promise<void> {
       diffTrieResult = await callChatCompletion(
         serialServe.url,
         [{ role: 'user', content: DIFF_TRIE_PROMPT }],
-        96,
-      )
-      assert.ok(
-        diffTrieResult.content.includes('backoff-policy.mts') ||
-          diffTrieResult.content.includes('computeExponentialBackoffDelayMs'),
-        `PR-diff prompt did not quote diff symbols: ${diffTrieResult.content}`,
+        DIFF_TRIE_MAX_TOKENS,
       )
       // Give stdout readline a brief tick to flush the metal-generation line.
       await new Promise(resolveTick => setTimeout(resolveTick, 50))
@@ -480,6 +476,11 @@ async function main(): Promise<void> {
           phaseCyclesPresent = true
         }
       }
+      assert.ok(
+        diffTrieResult.content.includes('backoff-policy.mts') ||
+          diffTrieResult.content.includes('computeExponentialBackoffDelayMs'),
+        `PR-diff prompt did not quote diff symbols: ${diffTrieResult.content} (records=${JSON.stringify(diffGenerations)})`,
+      )
       assert.ok(
         diffTrieHits > 0 && diffTrieDrafted > 0,
         `Expected live PR-diff diff_trie hits > 0, got hits=${String(diffTrieHits)} drafted=${String(diffTrieDrafted)} (output=${JSON.stringify(diffTrieResult.content)}, records=${JSON.stringify(diffGenerations)})`,
