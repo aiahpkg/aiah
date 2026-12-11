@@ -476,7 +476,11 @@ jobs:
           oracle_restore_ready="$RUNNER_TEMP/oracle.ready"
           tok_hit_file="$RUNNER_TEMP/tok.hit"
           tok_restore_ready="$RUNNER_TEMP/tok.ready"
-          rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$rt_hit_file" "$rt_restore_ready" "$oracle_hit_file" "$oracle_restore_ready" "$tok_hit_file" "$tok_restore_ready"
+          serve_bundle_sha=$( (LC_ALL=C ls -1 scripts/boot/metal/serve.mts scripts/boot/metal/serve/*.mts scripts/boot/metal/guest.mts scripts/boot/metal/stage.mts scripts/smolmaxxing/download-model.mts src/is-main-module.mts | xargs sha256sum) | sha256sum | awk '{print $1}' )
+          serve_bundle_key="aiah-metal-serve-v1-${serve_bundle_sha}"
+          serve_bundle_hit_file="$RUNNER_TEMP/serve-bundle.hit"
+          serve_bundle_ready="$RUNNER_TEMP/serve-bundle.ready"
+          rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$rt_hit_file" "$rt_restore_ready" "$oracle_hit_file" "$oracle_restore_ready" "$tok_hit_file" "$tok_restore_ready" "$serve_bundle_hit_file" "$serve_bundle_ready"
 
           # Restore all ext4-targeted caches concurrently in one Node process using
           # real ext4 RUNNER_TEMP; each job touches its ready-file on completion.
@@ -485,9 +489,48 @@ jobs:
               --job --key "$kvm_key" --path "$kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready" \
               --job --key "$rt_key" --path node_modules --hit-file "$rt_hit_file" --ready-file "$rt_restore_ready" \
               --job --key "$oracle_key" --path "$oracle_dir" --hit-file "$oracle_hit_file" --ready-file "$oracle_restore_ready" \
-              --job --key "$tok_key" --path "$tok_dir" --hit-file "$tok_hit_file" --ready-file "$tok_restore_ready" || true
+              --job --key "$tok_key" --path "$tok_dir" --hit-file "$tok_hit_file" --ready-file "$tok_restore_ready" \
+              --job --key "$serve_bundle_key" --path dist --ensure-dir --hit-file "$serve_bundle_hit_file" --ready-file "$serve_bundle_ready" || true
           ) &
           caches_restore_pid=$!
+
+          # 0. Build and cache dist/metal-serve.mjs in background on cache miss so
+          #    http-batch-live.mts and prepare-gemma skip ~150-180 ms Node TS stripping.
+          (
+            while [[ ! -f $serve_bundle_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
+              sleep 0.01
+            done
+            serve_bundle_hit=$(cat "$serve_bundle_hit_file" 2>/dev/null || echo false)
+            if [[ "${serve_bundle_hit:-false}" != "true" || ! -s dist/metal-serve.mjs ]]; then
+              rd_ver=$(awk -F: '/^[[:space:]]*'\''?rolldown'\''?:/ { gsub(/[^0-9.]/, "", $2); if ($2 != "") { print $2; exit } }' pnpm-workspace.yaml)
+              rd_tmp=$(mktemp -d)
+              if npm install --prefix "$rd_tmp" --no-save --ignore-scripts --no-audit --no-fund "rolldown@${rd_ver:-latest}" >/dev/null 2>&1; then
+                RD_TMP="$rd_tmp" node -e '
+                  (async () => {
+                    const { pathToFileURL } = require("node:url");
+                    const { join } = require("node:path");
+                    const { build } = await import(pathToFileURL(join(process.env.RD_TMP, "node_modules/rolldown/dist/index.mjs")).href);
+                    await build({
+                      input: "scripts/boot/metal/serve.mts",
+                      platform: "node",
+                      external: ["@sinclair/typebox"],
+                      treeshake: true,
+                      output: {
+                        dir: "dist",
+                        entryFileNames: "metal-serve.mjs",
+                        format: "esm",
+                        codeSplitting: false,
+                        minify: false,
+                        sourcemap: false,
+                      },
+                    });
+                  })().catch(err => { console.error(err); process.exit(1); });
+                ' && chmod 0755 dist/metal-serve.mjs && node .vowen/scripts/cache/save.mts --key "$serve_bundle_key" --path dist || true
+              fi
+              rm -rf -- "$rd_tmp"
+            fi
+          ) &
+          serve_bundle_pid=$!
 
           # 1. Verify preinstalled compiler toolchain (clang + GNU ld/objcopy are preinstalled on ubuntu-24.04).
           (
@@ -736,6 +779,7 @@ jobs:
 
           wait "$caches_restore_pid" || true
           if [[ -n "$mtp_reuse_pid" ]]; then wait "$mtp_reuse_pid" || true; fi
+          wait "$serve_bundle_pid" || true
           wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
           rm -rf -- "$prepacked_mtp_dir"
           echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
@@ -845,8 +889,12 @@ jobs:
           tok_test_pid=$!
           # The runner owns the log. Only the child needs the KVM group.
           # shellcheck disable=SC2024
+          serve_entry='scripts/boot/metal/serve.mts'
+          if [[ -s dist/metal-serve.mjs ]]; then
+            serve_entry='dist/metal-serve.mjs'
+          fi
           setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$PREFIX_SLOTS_CACHE_DIR" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" \
-            node scripts/boot/metal/serve.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
+            node "$serve_entry" --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
             --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
           stop_serve() {
@@ -1299,6 +1347,7 @@ jobs:
             --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
+            --repack-in-place \
             --prompt "The capital of France is" \
             --count 32
       - name: Release the job's weight mount
@@ -1541,6 +1590,7 @@ jobs:
             --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
+            --repack-in-place \
             --prompt "The capital of France is" \
             --ignore-eos \
             --count 32

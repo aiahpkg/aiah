@@ -561,6 +561,18 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
       --job --key "$snap_key" --path "$metal_snapshot_dir" --ensure-dir --hit-file "$snap_hit_file" --ready-file "$snap_restore_ready"
     )
   fi
+  serve_bundle_hit_file=''
+  serve_bundle_ready=''
+  if [[ ! -s $AIAH_ROOT/dist/metal-serve.mjs ]]; then
+    serve_bundle_sha=$( (cd "$AIAH_ROOT" && LC_ALL=C ls -1 scripts/boot/metal/serve.mts scripts/boot/metal/serve/*.mts scripts/boot/metal/guest.mts scripts/boot/metal/stage.mts scripts/smolmaxxing/download-model.mts src/is-main-module.mts | xargs sha256sum) | sha256sum | awk '{print $1}' )
+    serve_bundle_key="aiah-metal-serve-v1-${serve_bundle_sha}"
+    serve_bundle_hit_file="$RUNNER_TEMP/aiah-metal-serve.hit"
+    serve_bundle_ready="$RUNNER_TEMP/aiah-metal-serve.ready"
+    rm -f "$serve_bundle_hit_file" "$serve_bundle_ready"
+    ext4_restore_args+=(
+      --job --key "$serve_bundle_key" --path dist --ensure-dir --hit-file "$serve_bundle_hit_file" --ready-file "$serve_bundle_ready"
+    )
+  fi
   rt_key=''
   if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
     read -r rt_sha _ < <(sha256sum "$AIAH_ROOT/pnpm-lock.yaml")
@@ -679,12 +691,22 @@ if [[ -n $fetch_pid ]]; then
               AIAH_METAL_SNAPSHOT_SAVE="$metal_snapshot_file"
             fi
           fi
+          if [[ -n $serve_bundle_ready ]]; then
+            for ((_sbw=0; _sbw<50; _sbw++)); do
+              if [[ -f $serve_bundle_ready ]] || ! kill -0 "$ext4_caches_restore_pid" 2>/dev/null; then break; fi
+              sleep 0.01
+            done
+          fi
           chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer" 2>/dev/null || true
           serve_entry="$AIAH_ROOT/scripts/boot/metal/serve.mts"
-          if [[ -f $AIAH_ROOT/dist/metal-serve.mjs ]]; then
+          if [[ -s $AIAH_ROOT/dist/metal-serve.mjs ]]; then
             serve_entry="$AIAH_ROOT/dist/metal-serve.mjs"
           fi
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+          repack_in_place_env="${AIAH_METAL_REPACK_IN_PLACE:-}"
+          if [[ -z $repack_in_place_env && -z ${AIAH_METAL_REPACK_CACHE:-} && -z ${AIAH_MODEL_CACHE_DIR:-} && ${INPUT_CACHE:-false} != true ]]; then
+            repack_in_place_env=1
+          fi
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
           echo "$!" > "$early_serve_flag"
           exit 0
         fi
@@ -745,7 +767,7 @@ if [[ -n $metal_dir ]]; then
   read -r bin_hit < "$bin_hit_file" 2>/dev/null || bin_hit=false
   kvm_hit=false
   read -r kvm_hit < "$kvm_hit_file" 2>/dev/null || kvm_hit=false
-  rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$tok_ready_file" "$kvm_ready_file" "$udev_ready" "$weights_ready" "$range0_ready" "$fetch_done_file"
+  rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$tok_ready_file" "$kvm_ready_file" "$udev_ready" "$weights_ready" "$range0_ready" "$fetch_done_file" ${serve_bundle_hit_file:+"$serve_bundle_hit_file"} ${serve_bundle_ready:+"$serve_bundle_ready"}
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
     AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
   fi
@@ -799,10 +821,14 @@ if [[ -n $metal_dir ]]; then
       install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
     fi
     serve_entry="$AIAH_ROOT/scripts/boot/metal/serve.mts"
-    if [[ -f $AIAH_ROOT/dist/metal-serve.mjs ]]; then
+    if [[ -s $AIAH_ROOT/dist/metal-serve.mjs ]]; then
       serve_entry="$AIAH_ROOT/dist/metal-serve.mjs"
     fi
-    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+    repack_in_place_env="${AIAH_METAL_REPACK_IN_PLACE:-}"
+    if [[ -z $repack_in_place_env && -z ${AIAH_METAL_REPACK_CACHE:-} && -z ${AIAH_MODEL_CACHE_DIR:-} && ${INPUT_CACHE:-false} != true ]]; then
+      repack_in_place_env=1
+    fi
+    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
     metal_pid=$!
   fi
   echo "metal_pid=$metal_pid" >> "$GITHUB_STATE"

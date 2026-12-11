@@ -957,6 +957,8 @@ static inline void gguf_r_skip(GgufReader *r, uint32_t type) {
 static inline size_t tensor_row_bytes_safe(uint32_t width, uint32_t type) {
   if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4)
     return (width & 255u) == 0u ? ((size_t)width / 256u) * 210u : 0u;
+  if (type == GGML_TYPE_Q5_K)
+    return (width & 255u) == 0u ? ((size_t)width / 256u) * 176u : 0u;
   if (type == GGML_TYPE_Q4_K)
     return (width & 255u) == 0u ? ((size_t)width / 256u) * 144u : 0u;
   if (type == GGML_TYPE_Q8_0)
@@ -985,6 +987,8 @@ static inline uint64_t tensor_row_bytes_for_type(uint32_t width,
     return (width & 31u) == 0u ? ((uint64_t)width / 32ull) * 34ull : 0ull;
   case GGML_TYPE_Q4_K:
     return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 144ull : 0ull;
+  case GGML_TYPE_Q5_K:
+    return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 176ull : 0ull;
   case GGML_TYPE_Q6_K:
   case GGML_TYPE_Q6_K_TILE4:
     return (width & 255u) == 0u ? ((uint64_t)width / 256ull) * 210ull : 0ull;
@@ -1029,6 +1033,8 @@ static inline const float *tensor_f32(Tensor t) {
 static inline size_t tensor_row_bytes(uint32_t width, uint32_t type) {
   if (type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4)
     return ((size_t)width / 256u) * 210u;
+  if (type == GGML_TYPE_Q5_K)
+    return ((size_t)width / 256u) * 176u;
   if (type == GGML_TYPE_Q4_K)
     return ((size_t)width / 256u) * 144u;
   if (type == GGML_TYPE_Q8_0)

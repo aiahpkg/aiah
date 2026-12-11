@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync } from 'node:fs'
 import { appendFile, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -204,6 +204,86 @@ async function stopProcess(proc: ChildProcess): Promise<void> {
   })
 }
 
+interface TokenizerSidecarHandle {
+  readonly controlSock: string
+  readonly samplerIpcSock: string
+  readonly startMs: number
+  stop: () => Promise<void>
+}
+
+async function startTokenizerSidecar(
+  config: HttpBatchCheckConfig,
+  workDir: string,
+  vocabCachePath: string,
+): Promise<TokenizerSidecarHandle | null> {
+  const controlSock = join(workDir, 'tokenizer-ctrl.sock')
+  const samplerIpcSock = join(workDir, 'tokenizer-sampler.sock')
+  const startedAt = performance.now()
+  const proc = spawn(
+    config.tokenizerBin,
+    [
+      '--model',
+      config.modelPath,
+      '--vocab-cache',
+      vocabCachePath,
+      '--control-sock',
+      controlSock,
+      '--sampler-ipc-sock',
+      samplerIpcSock,
+    ],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
+  const stdoutLines = createInterface({ input: proc.stdout! })
+  const stderrTail: string[] = []
+  const stderrLines = createInterface({ input: proc.stderr! })
+  stderrLines.on('line', line => {
+    stderrTail.push(line)
+    if (stderrTail.length > 30) {
+      stderrTail.shift()
+    }
+  })
+  const ok = await new Promise<boolean>(resolveReady => {
+    let settled = false
+    const done = (val: boolean): void => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolveReady(val)
+      }
+    }
+    const timer = setTimeout(() => done(false), 30_000)
+    stdoutLines.on('line', line => {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>
+        if (parsed['ready'] === true) {
+          done(true)
+        }
+      } catch {}
+    })
+    proc.once('exit', () => done(false))
+    proc.once('error', () => done(false))
+  })
+  if (!ok) {
+    stdoutLines.close()
+    stderrLines.close()
+    await stopProcess(proc)
+    return null
+  }
+  const startMs = performance.now() - startedAt
+  return {
+    controlSock,
+    samplerIpcSock,
+    startMs,
+    stop: async () => {
+      stdoutLines.close()
+      stderrLines.close()
+      await stopProcess(proc)
+    },
+  }
+}
+
 async function spawnServe(
   config: HttpBatchCheckConfig,
   opts: {
@@ -212,6 +292,7 @@ async function spawnServe(
     readonly snapshotSave?: string
     readonly snapshotCow?: string
     readonly vocabCache?: string
+    readonly tokenizerSock?: string
   },
 ): Promise<SpawnedServeHandle> {
   const args = [
@@ -235,6 +316,9 @@ async function spawnServe(
   }
   if (opts.vocabCache) {
     args.push('--vocab-cache', opts.vocabCache)
+  }
+  if (opts.tokenizerSock) {
+    args.push('--tokenizer-sock', opts.tokenizerSock)
   }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -427,7 +511,7 @@ async function appendSummary(
   await appendFile(summaryFile, lines.join('\n') + '\n', 'utf8')
 }
 
-function assertLivePrerequisites(config: LiveConfig): void {
+function assertLivePrerequisites(config: HttpBatchCheckConfig): void {
   assert.equal(
     process.platform,
     'linux',
@@ -464,6 +548,57 @@ function summarizeDiffTrieGenerations(
   return { diffTrieHits, diffTrieDrafted, phaseCyclesPresent }
 }
 
+async function verifyRooflineEndpoints(
+  baseUrl: string,
+  expectedMinCount: number,
+): Promise<RooflineJsonResponse> {
+  const rooflineJsonRes = await fetch(
+    new URL('/metrics/roofline?format=json', baseUrl),
+    { signal: AbortSignal.timeout(10_000) },
+  )
+  assert.equal(
+    rooflineJsonRes.status,
+    200,
+    'GET /metrics/roofline?format=json failed',
+  )
+  const rooflineJson = (await rooflineJsonRes.json()) as RooflineJsonResponse
+  assert.equal(rooflineJson.status, 'ok')
+  assert.ok(
+    rooflineJson.count >= expectedMinCount,
+    `Expected >= ${String(expectedMinCount)} roofline records, got ${String(rooflineJson.count)}`,
+  )
+  assert.ok(
+    rooflineJson.batching && rooflineJson.batching.maxBatchSizeObserved >= 2,
+    'Expected batching telemetry on /metrics/roofline?format=json',
+  )
+  for (const rec of rooflineJson.records) {
+    assert.equal(
+      typeof rec['proofReceiptSha256'],
+      'string',
+      `Missing proofReceiptSha256 on roofline record: ${JSON.stringify(rec)}`,
+    )
+  }
+
+  const rooflineMdRes = await fetch(new URL('/metrics/roofline', baseUrl), {
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(rooflineMdRes.status, 200, 'GET /metrics/roofline failed')
+  const rooflineMarkdown = await rooflineMdRes.text()
+  assert.ok(
+    rooflineMarkdown.includes('## Aiah Metal Roofline X-Ray'),
+    'Missing Roofline X-Ray heading in GET /metrics/roofline Markdown',
+  )
+  assert.ok(
+    rooflineMarkdown.includes('**Proof-of-Inference:** `0-ULP`'),
+    'Missing 0-ULP Proof-of-Inference badge in GET /metrics/roofline Markdown',
+  )
+  assert.ok(
+    rooflineMarkdown.includes('| **Total** |'),
+    'Missing Total row in GET /metrics/roofline Markdown',
+  )
+  return rooflineJson
+}
+
 async function main(): Promise<void> {
   const config = parseCliArgs(process.argv.slice(2))
   assertLivePrerequisites(config)
@@ -473,7 +608,13 @@ async function main(): Promise<void> {
   )
   const snapshotPath = join(workDir, 'warm-v2.snap')
   const vocabCachePath = join(workDir, 'vocab.cache')
+  let sidecar: TokenizerSidecarHandle | null = null
   try {
+    // Keep one warm persistent tokenizer sidecar across both Phase 1 and Phase 2
+    // so CoW-forked serve.mts skips vocab/template loading (~150-180 ms).
+    sidecar = await startTokenizerSidecar(config, workDir, vocabCachePath)
+    const tokenizerSock = sidecar?.controlSock
+
     // -------------------------------------------------------------------------
     // Phase 1: Serial baseline + --snapshot-save + live PR-diff diff_trie
     // -------------------------------------------------------------------------
@@ -481,6 +622,7 @@ async function main(): Promise<void> {
       batchConcurrency: 1,
       snapshotSave: snapshotPath,
       vocabCache: vocabCachePath,
+      ...(tokenizerSock ? { tokenizerSock } : {}),
     })
     const serialResults: ChatCallResult[] = []
     let serialWallMs = 0
@@ -547,12 +689,12 @@ async function main(): Promise<void> {
       batchCoalesceMs: 50,
       snapshotCow: snapshotPath,
       vocabCache: vocabCachePath,
+      ...(tokenizerSock ? { tokenizerSock } : {}),
     })
     let concurrentResults: ChatCallResult[] = []
     let concurrentWallMs = 0
     let batching: BatchTelemetryJson
     let rooflineJson: RooflineJsonResponse
-    let rooflineMarkdown = ''
     try {
       const concurrentStarted = performance.now()
       concurrentResults = await Promise.all(
@@ -615,51 +757,9 @@ async function main(): Promise<void> {
         `Expected estimatedWeightReadSavingsPct > 0, got ${String(batching.estimatedWeightReadSavingsPct)}`,
       )
 
-      const rooflineJsonRes = await fetch(
-        new URL('/metrics/roofline?format=json', batchServe.url),
-        { signal: AbortSignal.timeout(10_000) },
-      )
-      assert.equal(
-        rooflineJsonRes.status,
-        200,
-        'GET /metrics/roofline?format=json failed',
-      )
-      rooflineJson = (await rooflineJsonRes.json()) as RooflineJsonResponse
-      assert.equal(rooflineJson.status, 'ok')
-      assert.ok(
-        rooflineJson.count >= CONCURRENT_USER_PROMPTS.length,
-        `Expected >= 4 roofline records, got ${String(rooflineJson.count)}`,
-      )
-      assert.ok(
-        rooflineJson.batching &&
-          rooflineJson.batching.maxBatchSizeObserved >= 2,
-        'Expected batching telemetry on /metrics/roofline?format=json',
-      )
-      for (const rec of rooflineJson.records) {
-        assert.equal(
-          typeof rec['proofReceiptSha256'],
-          'string',
-          `Missing proofReceiptSha256 on roofline record: ${JSON.stringify(rec)}`,
-        )
-      }
-
-      const rooflineMdRes = await fetch(
-        new URL('/metrics/roofline', batchServe.url),
-        { signal: AbortSignal.timeout(10_000) },
-      )
-      assert.equal(rooflineMdRes.status, 200, 'GET /metrics/roofline failed')
-      rooflineMarkdown = await rooflineMdRes.text()
-      assert.ok(
-        rooflineMarkdown.includes('## Aiah Metal Roofline X-Ray'),
-        'Missing Roofline X-Ray heading in GET /metrics/roofline Markdown',
-      )
-      assert.ok(
-        rooflineMarkdown.includes('**Proof-of-Inference:** `0-ULP`'),
-        'Missing 0-ULP Proof-of-Inference badge in GET /metrics/roofline Markdown',
-      )
-      assert.ok(
-        rooflineMarkdown.includes('| **Total** |'),
-        'Missing Total row in GET /metrics/roofline Markdown',
+      rooflineJson = await verifyRooflineEndpoints(
+        batchServe.url,
+        CONCURRENT_USER_PROMPTS.length,
       )
     } finally {
       await batchServe.stop()
@@ -669,6 +769,8 @@ async function main(): Promise<void> {
     const speedup = serialWallMs / Math.max(1, concurrentWallMs)
     const report = {
       isa,
+      serveEntry: basename(SERVE_SCRIPT),
+      tokenizerSidecar: sidecar !== null,
       serialWallMs: Math.round(serialWallMs * 10) / 10,
       concurrentWallMs: Math.round(concurrentWallMs * 10) / 10,
       speedup: Math.round(speedup * 100) / 100,
@@ -686,6 +788,9 @@ async function main(): Promise<void> {
     console.log(JSON.stringify({ httpBatchLiveVerification: report }))
     await appendSummary(config.summaryFile, report)
   } finally {
+    if (sidecar !== null) {
+      await sidecar.stop().catch(() => {})
+    }
     await rm(workDir, { recursive: true, force: true }).catch(() => {})
   }
 }

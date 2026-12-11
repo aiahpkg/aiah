@@ -3454,6 +3454,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                      : 0u;
                 gemma_spec_set_prune_cap(r_rem);
               }
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+              if (in_thinking && end_think_token > 0u &&
+                  end_think_token < n_vocab) {
+                unsigned r_rem = (reasoning_tokens < reasoning_budget)
+                                     ? (reasoning_budget - reasoning_tokens)
+                                     : 0u;
+                moe_spec_set_prune_cap(r_rem);
+              }
 #endif
               uint64_t t_sv0 = aiah_rdtsc();
               model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,

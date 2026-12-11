@@ -156,7 +156,11 @@ import {
   PrefixCacheState,
   StateTransitionError,
 } from './state.mts'
-import { LineReader, TokenizerProcess } from './tokenizer.mts'
+import {
+  LineReader,
+  TokenizerProcess,
+  TokenizerSocketClient,
+} from './tokenizer.mts'
 import type { TokenizerClient, TokenizerFn } from './tokenizer.mts'
 
 const DEFAULT_LOCK_TIMEOUT_MS = 2000
@@ -298,6 +302,7 @@ export interface MetalAdapterOptions {
   model?: string | null | undefined
   draftModel?: string | null | undefined
   tokenizerBin?: string | null | undefined
+  tokenizerSock?: string | null | undefined
   vocabCachePath?: string | null | undefined
   context?: number | undefined
   modelFamily?: string | null | undefined
@@ -927,6 +932,14 @@ function resolveVocabCachePath(
   env: NodeJS.ProcessEnv,
 ): string | null {
   const raw = options.vocabCachePath ?? env['AIAH_METAL_VOCAB_CACHE'] ?? null
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+}
+
+function resolveTokenizerSockPath(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw = options.tokenizerSock ?? env['AIAH_METAL_TOKENIZER_SOCK'] ?? null
   return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
 }
 
@@ -2269,6 +2282,7 @@ export class MetalAdapter {
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
+  private readonly _tokenizerSockPath: string | null
   private readonly _vocabCachePath: string | null
   private readonly _waitForStageFilePath: string | null
   private readonly _prefixReadyFilePath: string | null
@@ -2333,6 +2347,7 @@ export class MetalAdapter {
   private _warmSamplerPath: string | null = null
   private _warmShortlistWritten = false
   private _samplerIpcSockPath: string | null = null
+  private _ownsSamplerIpcSock = false
   private _warmVcpus: number | null = null
   private _warmIsa: string | null = null
   private readonly _warmBootLock = new AsyncLock()
@@ -2416,6 +2431,7 @@ export class MetalAdapter {
       this._env,
     )
     this._tokenizerBin = options.tokenizerBin ?? null
+    this._tokenizerSockPath = resolveTokenizerSockPath(options, this._env)
     this._vocabCachePath = resolveVocabCachePath(options, this._env)
     this._tokenizer = options.tokenizer ?? null
     this._tokenizerFactory = options.tokenizerFactory
@@ -2845,8 +2861,11 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
-    safeUnlinkSync(this._samplerIpcSockPath)
+    if (this._ownsSamplerIpcSock) {
+      safeUnlinkSync(this._samplerIpcSockPath)
+    }
     this._samplerIpcSockPath = null
+    this._ownsSamplerIpcSock = false
     this.prefixCache.invalidate()
     this._releaseHighRam()
   }
@@ -4663,6 +4682,7 @@ export class MetalAdapter {
       `aiah-metal-tok-${process.pid}-${randomBytes(6).toString('hex')}.sock`,
     )
     this._samplerIpcSockPath = sockPath
+    this._ownsSamplerIpcSock = true
     return sockPath
   }
 
@@ -4671,16 +4691,35 @@ export class MetalAdapter {
       this._applyTokenizerModelInfo()
       return
     }
-    if (this._tokenizerBin === null || this.modelPath === null) {
-      throw new Error('tokenizerBin and model are required to start tokenizer')
-    }
     if (this._tokenizerFactory !== undefined) {
+      if (this._tokenizerBin === null || this.modelPath === null) {
+        throw new Error(
+          'tokenizerBin and model are required to start tokenizer',
+        )
+      }
       this._tokenizer = await this._tokenizerFactory(
         this._tokenizerBin,
         this.modelPath,
       )
       this._applyTokenizerModelInfo()
       return
+    }
+    if (this._tokenizerSockPath !== null) {
+      try {
+        const client = await TokenizerSocketClient.connect(
+          this._tokenizerSockPath,
+        )
+        this._tokenizer = client
+        this._samplerIpcSockPath = client.samplerIpcSock
+        this._ownsSamplerIpcSock = false
+        this._applyTokenizerModelInfo()
+        return
+      } catch {
+        // Sidecar socket unavailable or stale: fall back cleanly to spawning.
+      }
+    }
+    if (this._tokenizerBin === null || this.modelPath === null) {
+      throw new Error('tokenizerBin and model are required to start tokenizer')
     }
     const sockPath = this._reserveSamplerIpcSockPath()
     const vocabCachePath = this._vocabCachePath
@@ -4713,6 +4752,7 @@ export class MetalAdapter {
       } catch {
         safeUnlinkSync(sockPath)
         this._samplerIpcSockPath = null
+        this._ownsSamplerIpcSock = false
       }
     }
     if (vocabCachePath !== null) {
@@ -5235,8 +5275,11 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
-    safeUnlinkSync(this._samplerIpcSockPath)
+    if (this._ownsSamplerIpcSock) {
+      safeUnlinkSync(this._samplerIpcSockPath)
+    }
     this._samplerIpcSockPath = null
+    this._ownsSamplerIpcSock = false
     this._releaseHighRam()
   }
 

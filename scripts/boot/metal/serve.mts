@@ -58,6 +58,7 @@ const USAGE_TEXT = [
   '  --repack-in-place            Repack disposable job-local /dev/shm GGUF in-place (MAP_SHARED, 0 extra RAM)',
   '  --repack-cache PATH          Reuse or atomically build a pre-repacked GGUF cache file for 0 ms repeat repack',
   '  --vocab-cache PATH           Serialized tokenizer vocab/grammar index cache for fast warm restarts',
+  '  --tokenizer-sock PATH        Attach to a persistent warm aiah-metal-tokenizer Unix control socket (with spawn fallback)',
   '  -h, --help                   Show this help message and exit',
 ].join('\n')
 
@@ -78,6 +79,7 @@ export interface ServeCliArgs {
   readonly repackInPlace: boolean | undefined
   readonly repackCache: string | null
   readonly vocabCache: string | null
+  readonly tokenizerSock: string | null
 }
 
 export class CliError extends Error {
@@ -164,6 +166,7 @@ function parseRawCliValues(argv: readonly string[]): {
   'repack-in-place'?: boolean | undefined
   'repack-cache'?: string | undefined
   'vocab-cache'?: string | undefined
+  'tokenizer-sock'?: string | undefined
   help?: boolean | undefined
 } {
   try {
@@ -189,6 +192,7 @@ function parseRawCliValues(argv: readonly string[]): {
         'repack-in-place': { type: 'boolean' },
         'repack-cache': { type: 'string' },
         'vocab-cache': { type: 'string' },
+        'tokenizer-sock': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }).values
@@ -333,6 +337,10 @@ export function parseCliArgs(
       values['vocab-cache'] && values['vocab-cache'].trim().length > 0
         ? values['vocab-cache'].trim()
         : null,
+    tokenizerSock:
+      values['tokenizer-sock'] && values['tokenizer-sock'].trim().length > 0
+        ? values['tokenizer-sock'].trim()
+        : null,
   }
 }
 
@@ -387,6 +395,7 @@ function buildAdapterOptions(args: ServeCliArgs) {
     repackInPlace: args.repackInPlace,
     repackCachePath: args.repackCache ?? undefined,
     vocabCachePath: args.vocabCache ?? undefined,
+    tokenizerSock: args.tokenizerSock ?? undefined,
     asyncPersist: true,
   }
 }

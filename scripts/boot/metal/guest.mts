@@ -2942,6 +2942,21 @@ async function runGuestFetchMtp(dir: string): Promise<void> {
   ])
 }
 
+async function openModelFdForRun(
+  modelPath: string,
+  repackInPlace: boolean,
+  repackCachePath: string | undefined,
+): Promise<FileHandle> {
+  if (repackInPlace && !repackCachePath) {
+    try {
+      return await open(modelPath, 'r+')
+    } catch {
+      return open(modelPath, 'r')
+    }
+  }
+  return open(modelPath, 'r')
+}
+
 async function runGuestVm(
   dir: string,
   input: string,
@@ -2963,7 +2978,11 @@ async function runGuestVm(
     : 1
   const descriptor = join(dir, modelDigest + '.json')
   const saved = JSON.parse(await readFile(descriptor, 'utf8'))
-  const file = await open(saved.modelPath, 'r')
+  const file = await openModelFdForRun(
+    saved.modelPath,
+    env.kvmFeatures.repackInPlace,
+    env.kvmFeatures.repackCachePath,
+  )
   const tokenDir = await mkdtemp(join(tmpdir(), 'aiah-metal-'))
   try {
     if (identity(await file.stat({ bigint: true })) !== saved.identity) {

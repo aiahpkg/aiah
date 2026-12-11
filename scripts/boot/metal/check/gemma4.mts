@@ -17,6 +17,13 @@ import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline'
 import { parseArgs } from 'node:util'
 
+import type { FourWayMultiReqResult } from './multireq-verify.mts'
+import {
+  openModelForKvm,
+  resolveRepackStorageArgs,
+  verifyFourWayMultiReqOnWarmVm,
+} from './multireq-verify.mts'
+
 const LOW_RAM_BYTES = 64 * 1024 * 1024
 const LOW_RAM_LIMIT = 2048 * 1024 * 1024
 const MODEL_BASE = 4 * 1024 * 1024 * 1024
@@ -48,6 +55,9 @@ interface Gemma4CheckConfig {
   readonly context: number
   readonly vcpus: number
   readonly ignoreEos: boolean
+  readonly repackInPlace: boolean | undefined
+  readonly repackCache: string | undefined
+  readonly skipMultireq: boolean
   readonly summaryFile: string | undefined
 }
 
@@ -71,6 +81,7 @@ interface MetalRunResult {
   readonly onlineCpus: number | undefined
   readonly specEvents: number | undefined
   readonly specAccepted: number | undefined
+  readonly multireq: FourWayMultiReqResult | undefined
 }
 
 function parsePositiveInt(raw: string, flag: string): number {
@@ -129,6 +140,9 @@ function parseCliArgs(argv: readonly string[]): Gemma4CheckConfig {
       context: { type: 'string' },
       vcpus: { type: 'string' },
       'ignore-eos': { type: 'boolean', default: false },
+      'repack-in-place': { type: 'boolean' },
+      'repack-cache': { type: 'string' },
+      'skip-multireq': { type: 'boolean', default: false },
       'summary-file': { type: 'string' },
     },
   })
@@ -172,6 +186,9 @@ function parseCliArgs(argv: readonly string[]): Gemma4CheckConfig {
     ),
     vcpus: Math.max(1, Math.min(vcpus, MAX_VCPUS)),
     ignoreEos: Boolean(values['ignore-eos']),
+    repackInPlace: values['repack-in-place'],
+    repackCache: resolveOptionalPath(values['repack-cache']),
+    skipMultireq: Boolean(values['skip-multireq']),
     summaryFile:
       resolveOptionalPath(values['summary-file']) ??
       (process.env['GITHUB_STEP_SUMMARY'] || undefined),
@@ -478,6 +495,7 @@ function summarizeMetalTiming(params: {
   readonly onlineCpus: number | undefined
   readonly specEvents: number | undefined
   readonly specAccepted: number | undefined
+  readonly multireq: FourWayMultiReqResult | undefined
 }): MetalRunResult {
   const ttftMs = params.firstTokenMs ?? params.totalMs
   const decodeSpanMs =
@@ -503,6 +521,7 @@ function summarizeMetalTiming(params: {
     onlineCpus: params.onlineCpus,
     specEvents: params.specEvents,
     specAccepted: params.specAccepted,
+    multireq: params.multireq,
   }
 }
 
@@ -515,7 +534,16 @@ async function runMetalGemma4(
   const tempBase = process.env['RUNNER_TEMP'] || tmpdir()
   const workDir = await mkdtemp(join(tempBase, 'aiah-gemma4-check-'))
   const samplerPath = join(workDir, 'sampler.bin')
-  const modelFile = await open(config.modelPath, 'r')
+  const repackStorage = resolveRepackStorageArgs({
+    modelPath: config.modelPath,
+    repackInPlace: config.repackInPlace,
+    repackCache: config.repackCache,
+    llamaServer: config.llamaServer,
+  })
+  const { file: modelFile } = await openModelForKvm(
+    config.modelPath,
+    repackStorage.repackInPlace,
+  )
   const samplerFile = await open(samplerPath, 'w+', 0o600)
   try {
     await samplerFile.truncate(LOW_RAM_BYTES)
@@ -528,7 +556,7 @@ async function runMetalGemma4(
       config.kvmBin,
       [
         '--persistent',
-        ...(repackQ4_0 ? ['--repack-q4-0'] : []),
+        ...(repackQ4_0 ? ['--repack-q4-0', ...repackStorage.args] : []),
         '--kernel',
         join(config.guestDir, 'aiah-metal.elf'),
         '--token-base',
@@ -573,13 +601,24 @@ async function runMetalGemma4(
     const { tokens, firstTokenMs, lastTokenMs, specEvents, specAccepted } =
       await readGuestTokens(iter, reqStarted)
     const totalMs = performance.now() - reqStarted
+    assert.ok(tokens.length > 0, 'AIAH_MODEL_GEMMA4 guest generated 0 tokens')
+
+    const multireq = config.skipMultireq
+      ? undefined
+      : await verifyFourWayMultiReqOnWarmVm({
+          vmStdin: vm.stdin!,
+          iter,
+          samplerFile,
+          promptTokens,
+          sampleTokens: tokens,
+        })
+
     lines.close()
     try {
       vm.stdin?.write('quit\n')
       vm.stdin?.end()
     } catch {}
     await stopProcess(vm)
-    assert.ok(tokens.length > 0, 'AIAH_MODEL_GEMMA4 guest generated 0 tokens')
 
     return summarizeMetalTiming({
       promptLen: promptTokens.length,
@@ -592,6 +631,7 @@ async function runMetalGemma4(
       onlineCpus,
       specEvents,
       specAccepted,
+      multireq,
     })
   } finally {
     await samplerFile.close().catch(() => {})
@@ -663,6 +703,11 @@ async function appendSummary(
         ]
       : []),
     `| 0-ULP Parity | ${parityCell} |`,
+    ...(metal.multireq !== undefined
+      ? [
+          `| 4-Way \`SAMPLER_MULTIREQ\` (B3) | PASS (\`4\` slots × \`${String(metal.multireq.decodeSteps)}\` tok 0-ULP, \`${String(metal.multireq.acceptedDrafts)}\` acc / \`${String(metal.multireq.rejectedDrafts)}\` rej, \`${metal.multireq.multireqMs.toFixed(1)}\` ms vs \`${metal.multireq.serialMs.toFixed(1)}\` ms serial) |`,
+        ]
+      : []),
     '',
   ]
   if (reference?.referenceText) {
@@ -723,6 +768,7 @@ async function main(): Promise<void> {
             }
           : {}),
         zeroUlpParity: reference !== undefined ? 'pass' : 'skipped',
+        ...(metal.multireq !== undefined ? { multireq: metal.multireq } : {}),
         tokens: metal.tokens,
         textPreview: reference?.referenceText.slice(0, 160),
       },

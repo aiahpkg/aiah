@@ -3583,22 +3583,28 @@ int main(int argc, char **argv) {
     repack_q4_0 =
         (env_repack_q4 != NULL && strcmp(env_repack_q4, "1") == 0) ? 1 : 0;
   }
-  if (repack_in_place < 0) {
-    const char *env_repack_ip = getenv("AIAH_METAL_REPACK_IN_PLACE");
-    repack_in_place =
-        (env_repack_ip != NULL && strcmp(env_repack_ip, "1") == 0) ? 1 : 0;
+  int cli_repack_in_place = (repack_in_place > 0);
+  int cli_repack_cache = (repack_cache_path != NULL);
+  if (cli_repack_in_place && cli_repack_cache) {
+    fprintf(stderr,
+            "aiah-kvm: --repack-in-place and --repack-cache are mutually "
+            "exclusive\n");
+    return 1;
   }
-  if (repack_cache_path == NULL) {
+  if (repack_cache_path == NULL && !cli_repack_in_place) {
     const char *env_repack_cache = getenv("AIAH_METAL_REPACK_CACHE");
     if (env_repack_cache != NULL && env_repack_cache[0] != '\0') {
       repack_cache_path = env_repack_cache;
     }
   }
-  if (repack_in_place && repack_cache_path != NULL) {
-    fprintf(stderr,
-            "aiah-kvm: --repack-in-place and --repack-cache are mutually "
-            "exclusive\n");
-    return 1;
+  if (repack_in_place < 0) {
+    if (repack_cache_path != NULL) {
+      repack_in_place = 0;
+    } else {
+      const char *env_repack_ip = getenv("AIAH_METAL_REPACK_IN_PLACE");
+      repack_in_place =
+          (env_repack_ip != NULL && strcmp(env_repack_ip, "1") == 0) ? 1 : 0;
+    }
   }
 
   if (snapshot_cow_path != NULL && snapshot_load_path != NULL) {

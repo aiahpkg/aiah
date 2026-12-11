@@ -2432,7 +2432,10 @@ typedef struct {
   float *slot0_logits;
   unsigned prune_start;
   unsigned prune_end;
+  int multireq_prune_mode;
   unsigned active_limit __attribute__((aligned(64)));
+  uint64_t slot_prune __attribute__((aligned(64)));
+  uint64_t prune_suffix_mask[AIAH_PREFILL_BATCH];
   unsigned draft_tok[AIAH_PREFILL_BATCH];
   float draft_logit[AIAH_PREFILL_BATCH];
   int draft_valid[AIAH_PREFILL_BATCH];
@@ -2460,6 +2463,23 @@ static inline void gemma_lm_shrink_active_limit(unsigned new_lim) {
   }
 }
 
+static inline uint64_t gemma_lm_cur_skip_mask(void) {
+  if (__builtin_expect(g_spec_lm_ctx.multireq_prune_mode == 0, 1))
+    return 0ull;
+  return __atomic_load_n(&g_spec_lm_ctx.slot_prune, __ATOMIC_RELAXED);
+}
+
+static inline unsigned gemma_lm_effective_cur_n(unsigned cur_n,
+                                                uint64_t skip_mask) {
+  if (__builtin_expect(skip_mask == 0ull, 1) || cur_n == 0u)
+    return cur_n;
+  uint64_t mask = (cur_n >= 64u) ? ~0ull : ((1ull << cur_n) - 1ull);
+  uint64_t rem = mask & ~skip_mask;
+  if (!rem)
+    return 0u;
+  return 64u - (unsigned)__builtin_clzll(rem);
+}
+
 static inline unsigned gemma_lm_check_prune(unsigned cur_n,
                                             const unsigned *local_id,
                                             const float *local_val,
@@ -2468,6 +2488,31 @@ static inline unsigned gemma_lm_check_prune(unsigned cur_n,
   unsigned p_end = g_spec_lm_ctx.prune_end;
   if (cur_n <= 1u || p_start >= p_end)
     return cur_n;
+  if (__builtin_expect(g_spec_lm_ctx.multireq_prune_mode != 0, 0)) {
+    uint64_t slot_prune =
+        __atomic_load_n(&g_spec_lm_ctx.slot_prune, __ATOMIC_RELAXED);
+    unsigned lim = (p_end < cur_n) ? p_end : cur_n;
+    for (unsigned b = p_start; b < lim; b++) {
+      uint64_t smask = g_spec_lm_ctx.prune_suffix_mask[b];
+      if (!smask || ((slot_prune >> b) & 1ull) ||
+          ((slot_prune & smask) == smask) || !g_spec_lm_ctx.draft_valid[b] ||
+          !local_found[b]) {
+        continue;
+      }
+      unsigned dtok = g_spec_lm_ctx.draft_tok[b];
+      if (local_id[b] == dtok)
+        continue;
+      float dval = g_spec_lm_ctx.draft_logit[b];
+      if (local_val[b] > dval ||
+          (local_val[b] == dval && local_id[b] < dtok)) {
+        slot_prune =
+            __atomic_fetch_or(&g_spec_lm_ctx.slot_prune, smask,
+                              __ATOMIC_RELAXED) |
+            smask;
+      }
+    }
+    return gemma_lm_effective_cur_n(cur_n, slot_prune);
+  }
   if (p_end > cur_n - 1u)
     p_end = cur_n - 1u;
   for (unsigned b = p_start; b < p_end; b++) {
@@ -2517,11 +2562,14 @@ static float gemma_spec_eval_draft_row(Tensor t, unsigned row, unsigned b) {
 
 static inline void gemma_lm_spec_scan_range(
     Tensor t, const uint8_t *base, size_t row_bytes, unsigned start,
-    unsigned end, int ignore_eos, float *slot0, unsigned *cur_n_io,
-    unsigned *local_id, float *local_val, int *local_found, int *local_nan) {
+    unsigned end, int ignore_eos, float *slot0, uint64_t skip_now,
+    unsigned *cur_n_io, unsigned *local_id, float *local_val, int *local_found,
+    int *local_nan) {
   float t4[AIAH_PREFILL_BATCH][4] __attribute__((aligned(16)));
   float lbuf[64] __attribute__((aligned(64)));
   unsigned cur_n = *cur_n_io;
+  if (cur_n == 0u)
+    return;
   unsigned r = start;
 #ifndef AIAH_HOST_TEST
   if (cur_n == 1u && t.type == GGML_TYPE_Q8_0) {
@@ -2614,6 +2662,8 @@ static inline void gemma_lm_spec_scan_range(
         slot0[r + 3u] = t4[0][3];
       }
       for (unsigned b = 0u; b < cur_n; b++) {
+        if ((skip_now >> b) & 1ull)
+          continue;
         for (unsigned k = 0u; k < 4u; k++) {
           float v = t4[b][k];
           unsigned id = r + k;
@@ -2645,6 +2695,8 @@ static inline void gemma_lm_spec_scan_range(
         slot0[r + 3u] = t4[0][3];
       }
       for (unsigned b = 0u; b < cur_n; b++) {
+        if ((skip_now >> b) & 1ull)
+          continue;
         for (unsigned k = 0u; k < 4u; k++) {
           float v = t4[b][k];
           unsigned id = r + k;
@@ -2684,6 +2736,8 @@ static inline void gemma_lm_spec_scan_range(
         slot0[r + 3u] = t4[0][3];
       }
       for (unsigned b = 0u; b < cur_n; b++) {
+        if ((skip_now >> b) & 1ull)
+          continue;
         for (unsigned k = 0u; k < 4u; k++) {
           float v = t4[b][k];
           unsigned id = r + k;
@@ -2719,6 +2773,8 @@ static inline void gemma_lm_spec_scan_range(
         slot0[r + k] = t4[0][k];
     }
     for (unsigned b = 0u; b < cur_n; b++) {
+      if ((skip_now >> b) & 1ull)
+        continue;
       for (unsigned k = 0u; k < cnt; k++) {
         float v = t4[b][k];
         unsigned id = r + k;
@@ -2742,8 +2798,9 @@ static inline void gemma_lm_spec_scan_range(
   if (cur_n > 1u) {
     unsigned pruned =
         gemma_lm_check_prune(cur_n, local_id, local_val, local_found);
-    unsigned shared_lim =
-        __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+    unsigned shared_lim = gemma_lm_effective_cur_n(
+        __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED),
+        gemma_lm_cur_skip_mask());
     *cur_n_io = pruned < shared_lim ? pruned : shared_lim;
   }
 }
@@ -2763,9 +2820,13 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid, unsigned *sense) {
   // 262,144-row vocabulary so rejected suffix slots prune within <1% of vocab.
   unsigned p_start = g_spec_lm_ctx.prune_start;
   unsigned p_end = g_spec_lm_ctx.prune_end;
+  int mr_prune = g_spec_lm_ctx.multireq_prune_mode;
   if (p_start < p_end) {
     for (unsigned b = p_start + tid; b < p_end; b += nw) {
-      unsigned dtok = g_batch_ctx.tokens[b + 1u];
+      if (mr_prune && g_spec_lm_ctx.prune_suffix_mask[b] == 0ull)
+        continue;
+      unsigned dtok =
+          mr_prune ? g_spec_lm_ctx.draft_tok[b] : g_batch_ctx.tokens[b + 1u];
       if (dtok < n_vocab && !(ignore_eos && aiah_is_eos_id(dtok))) {
         float dv = gemma_spec_eval_draft_row(t, dtok, b);
         if (dv == dv) {
@@ -2804,13 +2865,17 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid, unsigned *sense) {
       unsigned e = s + 128u;
       if (e > p1_e)
         e = p1_e;
-      unsigned shared_lim =
-          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+      uint64_t skip_now = gemma_lm_cur_skip_mask();
+      unsigned shared_lim = gemma_lm_effective_cur_n(
+          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED),
+          skip_now);
       if (shared_lim < cur_n)
         cur_n = shared_lim;
+      if (cur_n == 0u)
+        break;
       gemma_lm_spec_scan_range(t, base, row_bytes, s, e, ignore_eos, slot0,
-                               &cur_n, local_id, local_val, local_found,
-                               local_nan);
+                               skip_now, &cur_n, local_id, local_val,
+                               local_found, local_nan);
     }
   }
 
@@ -2826,26 +2891,36 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid, unsigned *sense) {
       unsigned e = s + step;
       if (e > re)
         e = re;
-      unsigned shared_lim =
-          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+      uint64_t skip_now = gemma_lm_cur_skip_mask();
+      unsigned shared_lim = gemma_lm_effective_cur_n(
+          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED),
+          skip_now);
       if (shared_lim < cur_n)
         cur_n = shared_lim;
+      if (cur_n == 0u)
+        break;
       gemma_lm_spec_scan_range(t, base, row_bytes, s, e, ignore_eos, slot0,
-                               &cur_n, local_id, local_val, local_found,
-                               local_nan);
+                               skip_now, &cur_n, local_id, local_val,
+                               local_found, local_nan);
     }
+    if (cur_n == 0u)
+      break;
   }
 
+  uint64_t final_skip = gemma_lm_cur_skip_mask();
   while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
 #ifndef AIAH_HOST_TEST
     __asm__ volatile("pause");
 #endif
   }
-  unsigned merge_n =
-      __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+  unsigned merge_n = gemma_lm_effective_cur_n(
+      __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED),
+      final_skip);
   if (merge_n > cur_n)
     merge_n = cur_n;
   for (unsigned b = 0u; b < merge_n; b++) {
+    if ((final_skip >> b) & 1ull)
+      continue;
     if (local_nan[b])
       g_spec_lm_ctx.has_nan[b] = 1;
     if (local_found[b] &&
@@ -2935,8 +3010,11 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   g_spec_prune_cap = 0xffffffffu;
   g_spec_lm_ctx.prune_start = p_start;
   g_spec_lm_ctx.prune_end = p_end;
+  g_spec_lm_ctx.multireq_prune_mode = 0;
   g_spec_lm_ctx.active_limit = batch_n;
+  g_spec_lm_ctx.slot_prune = 0ull;
   for (unsigned b = 0u; b < batch_n; b++) {
+    g_spec_lm_ctx.prune_suffix_mask[b] = 0ull;
     g_spec_lm_ctx.draft_tok[b] = 0u;
     g_spec_lm_ctx.draft_logit[b] = 0.0f;
     g_spec_lm_ctx.draft_valid[b] = 0;
@@ -3126,8 +3204,11 @@ static void model_forward_batch_multi_req_spec_impl(
   g_spec_lm_ctx.slot0_logits = (float *)0;
   g_spec_lm_ctx.prune_start = 0u;
   g_spec_lm_ctx.prune_end = 0u;
+  g_spec_lm_ctx.multireq_prune_mode = 0;
   g_spec_lm_ctx.active_limit = total;
+  g_spec_lm_ctx.slot_prune = 0ull;
   for (unsigned b = 0u; b < total; b++) {
+    g_spec_lm_ctx.prune_suffix_mask[b] = 0ull;
     g_spec_lm_ctx.draft_tok[b] = 0u;
     g_spec_lm_ctx.draft_logit[b] = 0.0f;
     g_spec_lm_ctx.draft_valid[b] = 0;
@@ -3135,6 +3216,41 @@ static void model_forward_batch_multi_req_spec_impl(
     g_spec_lm_ctx.best_val[b] = -1e30f;
     g_spec_lm_ctx.found[b] = 0;
     g_spec_lm_ctx.has_nan[b] = 0;
+  }
+  if ((plan->reserved & AIAH_MULTIREQ_SPEC_FLAG_B3_PRUNE) != 0u &&
+      !(g_embeddings.type == GGML_TYPE_Q8_0 &&
+        (g_embeddings.width > QUANT_Q8_0_T_MAX_WIDTH ||
+         (g_embeddings.width & 63u) != 0u))) {
+    int any_spec = 0;
+    for (uint32_t r = 0u; r < plan->n_reqs; r++) {
+      uint32_t off = plan->token_offsets[r];
+      uint32_t cnt = plan->token_counts[r];
+      if (cnt <= 1u)
+        continue;
+      uint32_t reason_limit = cnt;
+      if (ac_cfg && ac_cfg->end_think_tok != 0u &&
+          ac_cfg->reasoning_rem[r] != AIAH_MULTIREQ_REASONING_INACTIVE &&
+          ac_cfg->reasoning_rem[r] < reason_limit) {
+        reason_limit = ac_cfg->reasoning_rem[r];
+      }
+      for (uint32_t j = 0u; j + 1u < cnt; j++) {
+        uint32_t b = off + j;
+        if (j >= reason_limit) {
+          g_spec_lm_ctx.prune_suffix_mask[b] = 0ull;
+          continue;
+        }
+        g_spec_lm_ctx.draft_tok[b] = plan->tokens[off + j + 1u];
+        g_spec_lm_ctx.draft_valid[b] = 0;
+        g_spec_lm_ctx.prune_suffix_mask[b] =
+            (((1ull << (cnt - 1u - j)) - 1ull) << (off + j + 1u));
+        any_spec = 1;
+      }
+    }
+    if (any_spec) {
+      g_spec_lm_ctx.multireq_prune_mode = 1;
+      g_spec_lm_ctx.prune_start = 0u;
+      g_spec_lm_ctx.prune_end = total;
+    }
   }
   model_argmax_valid = 0;
   mv_argmax_lock = 0u;

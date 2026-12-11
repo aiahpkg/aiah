@@ -70,7 +70,8 @@ enum {
   MTP_DYN_CAP = 1024,
   MTP_DYN_TOTAL_MAX = MTP_SPECIAL_COUNT + MTP_DYN_CAP,      // 1033
   MTP_DYN_SLOTS = 1040,
-  MTP_EMBD_ROW_BYTES = (MTP_HIDDEN / 256) * 210,            // 2100 B
+  MTP_EMBD_ROW_BYTES = (MTP_HIDDEN / 256) * 210,            // 2100 B (Q6_K max)
+  MTP_SL_Q4K_ROW_BYTES = (MTP_HIDDEN / 256) * 144,          // 1440 B (Q4_K, -31.4%)
   MTP_BITMAP_BYTES = (MTP_VOCAB + 7) / 8,                   // 31040 B
   MTP_SPEC_MAX_K = 15,
   MTP_RAM_CACHE_SLOTS = QWEN_RAM_CACHE_SLOTS,               // 8
@@ -115,6 +116,8 @@ static const uint32_t mtp_special_tokens[MTP_SPECIAL_COUNT] = {
 static int mtp_enabled;
 static const uint8_t *mtp_weights_base;
 static const uint8_t *mtp_qwen_emb_base;
+static uint32_t mtp_embd_type;
+static size_t mtp_embd_row_bytes;
 
 // Indexed MTP tensors (offsets relative to mtp_weights_base).
 static Tensor mtp_pre_fc_norm_emb;
@@ -139,10 +142,10 @@ static uint16_t *mtp_target_h_f16; // [active_context][2560] FP16
 static uint16_t *mtp_kv_k;         // [4][active_context][256] FP16
 static uint16_t *mtp_kv_v;         // [4][active_context][256] FP16
 static float *mtp_attn_scores;     // [16][active_context] F32
-static uint8_t *mtp_dyn_rows;      // [1040][2100 B] Q6_K (copied from 4B embd)
+static uint8_t *mtp_dyn_rows;      // [1040][1440 B] Q4_K (in 2100 B/slot reservation)
 static uint32_t *mtp_dyn_ids;      // [1040]
 static uint8_t *mtp_dyn_bitmap;    // [31040 B]
-static uint8_t *mtp_packed_sl_rows; // [15344][2100 B] Q6_K packed shortlist
+static uint8_t *mtp_packed_sl_rows; // [15344][1440 B] Q4_K packed shortlist (21.07 MiB)
 static uint32_t mtp_packed_sl_ids[MTP_PACKED_SL_MAX];
 static uint8_t mtp_packed_sl_bitmap[MTP_BITMAP_BYTES];
 static unsigned mtp_packed_sl_count;
@@ -278,10 +281,20 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
   mtp_packed_sl_count = 0u;
   mtp_weights_base = (const uint8_t *)0;
   mtp_qwen_emb_base = (const uint8_t *)0;
+  mtp_embd_type = GGML_TYPE_Q6_K;
+  mtp_embd_row_bytes = MTP_EMBD_ROW_BYTES;
   if (!base || bytes < sizeof(AiahMtpHeader) || bytes > 0x40000000ull)
     return 0;
-  if (qwen_embeddings.type != GGML_TYPE_Q6_K ||
-      qwen_embeddings.width != MTP_HIDDEN || qwen_embeddings.rows != MTP_VOCAB)
+  int valid_emb_type = (qwen_embeddings.type == GGML_TYPE_Q6_K
+#if AIAH_ENABLE_Q5_K
+                        || qwen_embeddings.type == GGML_TYPE_Q5_K
+#endif
+#if AIAH_ENABLE_Q4_K
+                        || qwen_embeddings.type == GGML_TYPE_Q4_K
+#endif
+  );
+  if (!valid_emb_type || qwen_embeddings.width != MTP_HIDDEN ||
+      qwen_embeddings.rows != MTP_VOCAB)
     return 0;
 
   AiahMtpHeader hdr;
@@ -341,8 +354,149 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
 
   mtp_weights_base = base;
   mtp_qwen_emb_base = weights_base + qwen_embeddings.offset;
+  mtp_embd_type = qwen_embeddings.type;
+  mtp_embd_row_bytes = tensor_row_bytes(qwen_embeddings.width, mtp_embd_type);
   mtp_enabled = 1;
   return 1;
+}
+
+static inline void mtp_dequant_emb_row(uint32_t tok, float *out) {
+  const uint8_t *src = mtp_qwen_emb_base + (size_t)tok * mtp_embd_row_bytes;
+#if AIAH_ENABLE_Q6_K
+  if (mtp_embd_type == GGML_TYPE_Q6_K) {
+    dequant_row_q6_k(src, out, MTP_HIDDEN);
+    return;
+  }
+#endif
+#if AIAH_ENABLE_Q5_K
+  if (mtp_embd_type == GGML_TYPE_Q5_K) {
+    dequant_row_q5_k(src, out, MTP_HIDDEN);
+    return;
+  }
+#endif
+#if AIAH_ENABLE_Q4_K
+  if (mtp_embd_type == GGML_TYPE_Q4_K) {
+    dequant_row_q4_k(src, out, MTP_HIDDEN);
+    return;
+  }
+#endif
+  fail();
+}
+
+// Asymmetric per-32-weight GGML Q4_K quantizer (256-weight super-blocks,
+// 144 B/block). Used at boot to re-quantize the 15,344-row MTP draft shortlist
+// from Q6_K (2,100 B/row, 30.73 MiB) to Q4_K (1,440 B/row, 21.07 MiB, -31.4%)
+// with zero target parity impact and zero changes to mtp.bin / model.pin.
+static void mtp_quantize_row_q4_k(const float *x, uint8_t *dst,
+                                  unsigned width) {
+  unsigned nb = width / 256u;
+  for (unsigned bi = 0u; bi < nb; bi++) {
+    const float *xb = x + (size_t)bi * 256u;
+    float sub_scale[8];
+    float sub_min[8];
+    float max_sc = 0.0f;
+    float max_min = 0.0f;
+    for (unsigned j = 0u; j < 8u; j++) {
+      const float *s = xb + (size_t)j * 32u;
+      float mn = 0.0f;
+      float mx = 0.0f;
+      for (unsigned l = 0u; l < 32u; l++) {
+        float v = s[l];
+        if (!(v == v))
+          v = 0.0f;
+        if (v < mn)
+          mn = v;
+        if (v > mx)
+          mx = v;
+      }
+      float sm = -mn;
+      float sc = (mx - mn) * (1.0f / 15.0f);
+      sub_min[j] = sm;
+      sub_scale[j] = sc;
+      if (sc > max_sc)
+        max_sc = sc;
+      if (sm > max_min)
+        max_min = sm;
+    }
+    uint16_t d_bits = float_half(max_sc * (1.0f / 63.0f));
+    uint16_t dm_bits = float_half(max_min * (1.0f / 63.0f));
+    float d_eff = half_value[d_bits];
+    float dm_eff = half_value[dm_bits];
+    float inv_d = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+    float inv_dm = (dm_eff > 0.0f) ? (1.0f / dm_eff) : 0.0f;
+    uint8_t sc[8];
+    uint8_t m[8];
+    for (unsigned j = 0u; j < 8u; j++) {
+      float fsc = sub_scale[j] * inv_d;
+      int qsc = !(fsc > 0.0f) ? 0 : (fsc >= 63.0f ? 63 : (int)(fsc + 0.5f));
+      float fm = sub_min[j] * inv_dm;
+      int qm = !(fm > 0.0f) ? 0 : (fm >= 63.0f ? 63 : (int)(fm + 0.5f));
+      sc[j] = (uint8_t)qsc;
+      m[j] = (uint8_t)qm;
+    }
+    uint8_t *blk = dst + (size_t)bi * 144u;
+    __builtin_memcpy(blk + 0, &d_bits, sizeof(d_bits));
+    __builtin_memcpy(blk + 2, &dm_bits, sizeof(dm_bits));
+    uint8_t *scales = blk + 4;
+    for (unsigned j = 0u; j < 4u; j++) {
+      scales[j] = (uint8_t)((sc[j] & 63u) | ((sc[j + 4u] >> 4) << 6));
+      scales[j + 4u] = (uint8_t)((m[j] & 63u) | ((m[j + 4u] >> 4) << 6));
+      scales[j + 8u] =
+          (uint8_t)((sc[j + 4u] & 0x0fu) | ((m[j + 4u] & 0x0fu) << 4));
+    }
+    uint8_t *qs = blk + 16;
+    for (unsigned g = 0u; g < 4u; g++) {
+      const float *s0 = xb + (size_t)(g * 2u + 0u) * 32u;
+      const float *s1 = xb + (size_t)(g * 2u + 1u) * 32u;
+      float d0 = d_eff * (float)sc[g * 2u + 0u];
+      float m0 = dm_eff * (float)m[g * 2u + 0u];
+      float id0 = (d0 > 0.0f) ? (1.0f / d0) : 0.0f;
+      float d1 = d_eff * (float)sc[g * 2u + 1u];
+      float m1 = dm_eff * (float)m[g * 2u + 1u];
+      float id1 = (d1 > 0.0f) ? (1.0f / d1) : 0.0f;
+      for (unsigned l = 0u; l < 32u; l++) {
+        float v0 = s0[l];
+        if (!(v0 == v0))
+          v0 = 0.0f;
+        int q0 = 0;
+        if (id0 > 0.0f) {
+          float s = (v0 + m0) * id0;
+          if (!(s > 0.0f))
+            q0 = 0;
+          else if (s >= 15.0f)
+            q0 = 15;
+          else
+            q0 = (int)(s + 0.5f);
+        }
+        float v1 = s1[l];
+        if (!(v1 == v1))
+          v1 = 0.0f;
+        int q1 = 0;
+        if (id1 > 0.0f) {
+          float s = (v1 + m1) * id1;
+          if (!(s > 0.0f))
+            q1 = 0;
+          else if (s >= 15.0f)
+            q1 = 15;
+          else
+            q1 = (int)(s + 0.5f);
+        }
+        qs[l] = (uint8_t)((unsigned)q0 | ((unsigned)q1 << 4));
+      }
+      qs += 32;
+    }
+  }
+}
+
+static inline void mtp_pack_emb_row_to_q4_k(uint32_t tok, uint8_t *dst) {
+  if (mtp_embd_type == GGML_TYPE_Q4_K) {
+    copy_bytes_single(dst, mtp_qwen_emb_base + (size_t)tok * MTP_SL_Q4K_ROW_BYTES,
+                      MTP_SL_Q4K_ROW_BYTES);
+    return;
+  }
+  float tmp[MTP_HIDDEN] __attribute__((aligned(64)));
+  mtp_dequant_emb_row(tok, tmp);
+  mtp_quantize_row_q4_k(tmp, dst, MTP_HIDDEN);
 }
 
 // ---------------------------------------------------------------------------
@@ -389,10 +543,8 @@ static inline void mtp_dyn_add_token(uint32_t tok) {
       mtp_dyn_bitmap[old_tok >> 3] &= (uint8_t)~(1u << (old_tok & 7u));
   }
   mtp_dyn_bitmap[byte_i] |= bit;
-  const uint8_t *src =
-      mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
-  uint8_t *dst = mtp_dyn_rows + (size_t)slot * MTP_EMBD_ROW_BYTES;
-  copy_bytes_single(dst, src, MTP_EMBD_ROW_BYTES);
+  uint8_t *dst = mtp_dyn_rows + (size_t)slot * MTP_SL_Q4K_ROW_BYTES;
+  mtp_pack_emb_row_to_q4_k(tok, dst);
   mtp_dyn_ids[slot] = tok;
 }
 
@@ -406,13 +558,10 @@ static void mtp_pack_shortlist_worker(unsigned tid) {
   unsigned end = start + per;
   if (end > n)
     end = n;
-  const uint8_t *src_base = mtp_qwen_emb_base;
   uint8_t *dst_base = mtp_packed_sl_rows;
   for (unsigned i = start; i < end; i++) {
     uint32_t tok = mtp_packed_sl_ids[i];
-    copy_bytes_single(dst_base + (size_t)i * MTP_EMBD_ROW_BYTES,
-                      src_base + (size_t)tok * MTP_EMBD_ROW_BYTES,
-                      MTP_EMBD_ROW_BYTES);
+    mtp_pack_emb_row_to_q4_k(tok, dst_base + (size_t)i * MTP_SL_Q4K_ROW_BYTES);
   }
 }
 
@@ -448,9 +597,8 @@ static void mtp_load_shortlist(const uint32_t *ids, unsigned count) {
     uint32_t tok = mtp_special_tokens[i];
     if (mtp_packed_sl_bitmap[tok >> 3] & (uint8_t)(1u << (tok & 7u)))
       continue;
-    const uint8_t *src = mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
-    copy_bytes_single(mtp_dyn_rows + (size_t)sp_n * MTP_EMBD_ROW_BYTES, src,
-                      MTP_EMBD_ROW_BYTES);
+    mtp_pack_emb_row_to_q4_k(tok,
+                             mtp_dyn_rows + (size_t)sp_n * MTP_SL_Q4K_ROW_BYTES);
     mtp_dyn_ids[sp_n] = tok;
     sp_n++;
   }
@@ -521,10 +669,11 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
     mtp_ram_cache_ready = 0;
   }
 
-  // Optional packed ASCII/English shortlist rows (15,344 * 2,100 B = 30.73 MiB),
+  // Optional packed ASCII/English shortlist rows re-quantized to Q4_K in RAM
+  // (15,344 * 1,440 B = 21.07 MiB vs 30.73 MiB Q6_K, -31.4% DRAM traffic),
   // placed strictly AFTER all persistent/RAM-slot buffers so zero mtpCacheLayout
   // offsets change.
-  size_t packed_sl_bytes = (size_t)MTP_PACKED_SL_MAX * MTP_EMBD_ROW_BYTES;
+  size_t packed_sl_bytes = (size_t)MTP_PACKED_SL_MAX * MTP_SL_Q4K_ROW_BYTES;
   if (ptr + packed_sl_bytes <= end_limit) {
     mtp_packed_sl_rows = (uint8_t *)ptr;
     ptr = mtp_align64(ptr + packed_sl_bytes);
@@ -568,12 +717,12 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
     mtp_mr_ready = 0;
   }
 
-  // Pre-pack the 9 fixed special token rows from 4B's embeddings into slots 0..8.
+  // Pre-pack the 9 fixed special token rows from 4B's embeddings as Q4_K into
+  // slots 0..8.
   for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
     uint32_t tok = mtp_special_tokens[i];
-    const uint8_t *src = mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
-    copy_bytes_single(mtp_dyn_rows + (size_t)i * MTP_EMBD_ROW_BYTES, src,
-                      MTP_EMBD_ROW_BYTES);
+    mtp_pack_emb_row_to_q4_k(tok,
+                             mtp_dyn_rows + (size_t)i * MTP_SL_Q4K_ROW_BYTES);
     mtp_dyn_ids[i] = tok;
   }
   mtp_dyn_reset();
@@ -698,26 +847,93 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   unsigned packed_n = mtp_packed_sl_count;
   const uint8_t *base = packed_n ? mtp_packed_sl_rows : mtp_qwen_emb_base;
   unsigned p1_rows = packed_n ? packed_n : MTP_SHORTLIST_BASE;
-  const size_t row_bytes = MTP_EMBD_ROW_BYTES;
+  uint32_t p1_type = packed_n ? GGML_TYPE_Q4_K : mtp_embd_type;
+  size_t p1_row_bytes =
+      packed_n ? (size_t)MTP_SL_Q4K_ROW_BYTES : mtp_embd_row_bytes;
   unsigned local_top_id[4] = {0u, 0u, 0u, 0u};
   float local_top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
   unsigned local_top_n = 0u;
 
-  // Pass 1: packed ASCII/English shortlist (up to 15,344 rows) or fallback
-  // contiguous base shortlist 0..15,343 directly in-place on 4B embeddings.
+  // Pass 1: packed Q4_K ASCII/English shortlist (up to 15,344 rows, 21.07 MiB,
+  // -31.4% DRAM vs Q6_K) or fallback contiguous base shortlist 0..15,343
+  // directly in-place on 4B embeddings.
   int did_static = 0;
   unsigned start, end;
   while (smp_next_range(tid, p1_rows, 16u, 256u, &did_static, &start, &end)) {
+#if AIAH_ENABLE_Q4_K
+    if (p1_type == GGML_TYPE_Q4_K) {
+      unsigned r = start;
+      for (; r + 3u < end; r += 4u) {
+        float b4[4];
+        const uint8_t *p0 = base + (size_t)r * p1_row_bytes;
+        dot_q4_k_4rows(p0, p0 + p1_row_bytes, p0 + p1_row_bytes * 2u,
+                       p0 + p1_row_bytes * 3u, MTP_HIDDEN, &b4[0], &b4[1],
+                       &b4[2], &b4[3]);
+        if (__builtin_expect(local_top_n == 4u, 1)) {
+          float cut = local_top_val[3];
+          unsigned any = (unsigned)(b4[0] >= cut) | (unsigned)(b4[1] >= cut) |
+                         (unsigned)(b4[2] >= cut) | (unsigned)(b4[3] >= cut);
+          if (__builtin_expect(!any, 1))
+            continue;
+        }
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = b4[k];
+          if (v != v)
+            continue;
+          quant_top4_insert(local_top_id, local_top_val, &local_top_n, r + k, v);
+        }
+      }
+      for (; r < end; r++) {
+        float v = dot_q4_k(base + (size_t)r * p1_row_bytes, MTP_HIDDEN);
+        if (v != v)
+          continue;
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
+      }
+      continue;
+    }
+#endif
+#if AIAH_ENABLE_Q5_K
+    if (p1_type == GGML_TYPE_Q5_K) {
+      unsigned r = start;
+      for (; r + 3u < end; r += 4u) {
+        float b4[4];
+        const uint8_t *p0 = base + (size_t)r * p1_row_bytes;
+        dot_q5_k_4rows(p0, p0 + p1_row_bytes, p0 + p1_row_bytes * 2u,
+                       p0 + p1_row_bytes * 3u, MTP_HIDDEN, &b4[0], &b4[1],
+                       &b4[2], &b4[3]);
+        if (__builtin_expect(local_top_n == 4u, 1)) {
+          float cut = local_top_val[3];
+          unsigned any = (unsigned)(b4[0] >= cut) | (unsigned)(b4[1] >= cut) |
+                         (unsigned)(b4[2] >= cut) | (unsigned)(b4[3] >= cut);
+          if (__builtin_expect(!any, 1))
+            continue;
+        }
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = b4[k];
+          if (v != v)
+            continue;
+          quant_top4_insert(local_top_id, local_top_val, &local_top_n, r + k, v);
+        }
+      }
+      for (; r < end; r++) {
+        float v = dot_q5_k(base + (size_t)r * p1_row_bytes, MTP_HIDDEN);
+        if (v != v)
+          continue;
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
+      }
+      continue;
+    }
+#endif
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
     if (use_avx512_vnni) {
       matvec_q6k_16rows_track_top4_avx512(
-          base, row_bytes, MTP_HIDDEN, start, end, 0, local_top_id,
+          base, p1_row_bytes, MTP_HIDDEN, start, end, 0, local_top_id,
           local_top_val, &local_top_n);
       continue;
     }
     if (use_avx2 && use_fma && use_f16c) {
-      matvec_q6k_8rows_track_top4_avx2(base, row_bytes, MTP_HIDDEN, start, end,
-                                       0, local_top_id, local_top_val,
+      matvec_q6k_8rows_track_top4_avx2(base, p1_row_bytes, MTP_HIDDEN, start,
+                                       end, 0, local_top_id, local_top_val,
                                        &local_top_n);
       continue;
     }
@@ -725,12 +941,12 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
     unsigned r = start;
     for (; r + 3u < end; r += 4u) {
       float b4[4];
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      const uint8_t *p0 = base + (size_t)r * p1_row_bytes;
       const uint8_t *np0 =
-          (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q6_k_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                        p0 + row_bytes * 3u, MTP_HIDDEN, np0, row_bytes, &b4[0],
-                        &b4[1], &b4[2], &b4[3]);
+          (r + 7u < end) ? (p0 + p1_row_bytes * 4u) : (const uint8_t *)0;
+      dot_q6_k_4rows_pf(p0, p0 + p1_row_bytes, p0 + p1_row_bytes * 2u,
+                        p0 + p1_row_bytes * 3u, MTP_HIDDEN, np0, p1_row_bytes,
+                        &b4[0], &b4[1], &b4[2], &b4[3]);
       for (unsigned k = 0u; k < 4u; k++) {
         float v = b4[k];
         unsigned id = r + k;
@@ -740,7 +956,7 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       }
     }
     for (; r < end; r++) {
-      float v = dot_q6_k(base + (size_t)r * row_bytes, MTP_HIDDEN);
+      float v = dot_q6_k(base + (size_t)r * p1_row_bytes, MTP_HIDDEN);
       if (v != v)
         continue;
       quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
@@ -755,7 +971,8 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       local_top_id[k] = mtp_packed_sl_ids[local_top_id[k]];
   }
 
-  // Pass 2: 9 special + up to 1,024 dynamic prompt/output/hint tokens.
+  // Pass 2: 9 special + up to 1,024 dynamic prompt/output/hint tokens (Q4_K).
+  const size_t dyn_row_bytes = MTP_SL_Q4K_ROW_BYTES;
   unsigned dyn_n = mtp_dyn_count;
   unsigned per = (dyn_n + nw - 1u) / nw;
   unsigned ds = tid * per;
@@ -763,46 +980,17 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
   if (de > dyn_n)
     de = dyn_n;
   unsigned r = ds;
-#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
-  if (use_avx512_vnni) {
-    for (; r + 3u < de; r += 4u) {
-      float b4[4];
-      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
-      const uint8_t *np0 =
-          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q6_k_4rows_avx512_vnni(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                                 p0 + row_bytes * 3u, MTP_HIDDEN, np0,
-                                 row_bytes, &b4[0], &b4[1], &b4[2], &b4[3]);
-      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
-                        local_top_val, &local_top_n);
-    }
-  } else if (use_avx2 && use_fma && use_f16c) {
-    for (; r + 3u < de; r += 4u) {
-      float b4[4];
-      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
-      const uint8_t *np0 =
-          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q6_k_4rows_avx2(p0, row_bytes, MTP_HIDDEN, np0, row_bytes, b4);
-      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
-                        local_top_val, &local_top_n);
-    }
-  } else
-#endif
-  {
-    for (; r + 3u < de; r += 4u) {
-      float b4[4];
-      const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
-      const uint8_t *np0 =
-          (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q6_k_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                        p0 + row_bytes * 3u, MTP_HIDDEN, np0, row_bytes, &b4[0],
-                        &b4[1], &b4[2], &b4[3]);
-      mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
-                        local_top_val, &local_top_n);
-    }
+  for (; r + 3u < de; r += 4u) {
+    float b4[4];
+    const uint8_t *p0 = mtp_dyn_rows + (size_t)r * dyn_row_bytes;
+    dot_q4_k_4rows(p0, p0 + dyn_row_bytes, p0 + dyn_row_bytes * 2u,
+                   p0 + dyn_row_bytes * 3u, MTP_HIDDEN, &b4[0], &b4[1], &b4[2],
+                   &b4[3]);
+    mtp_pass2_filter4(b4, &mtp_dyn_ids[r], ignore_eos, local_top_id,
+                      local_top_val, &local_top_n);
   }
   for (; r < de; r++) {
-    float v = dot_q6_k(mtp_dyn_rows + (size_t)r * row_bytes, MTP_HIDDEN);
+    float v = dot_q4_k(mtp_dyn_rows + (size_t)r * dyn_row_bytes, MTP_HIDDEN);
     if (__builtin_expect(local_top_n == 4u, 1)) {
       if (__builtin_expect(!(v >= local_top_val[3]), 1))
         continue;
@@ -1057,8 +1245,7 @@ static inline void mtp_setup_mv_multi_1tok(int need_layer) {
 
 static inline void mtp_prep_emb_half(unsigned token, float *tmp) {
   // First half of fc input [0..2559]: rms_norm(emb(token), pre_fc_norm_emb)
-  dequant_row_q6_k(mtp_qwen_emb_base + (size_t)token * MTP_EMBD_ROW_BYTES, tmp,
-                   MTP_HIDDEN);
+  mtp_dequant_emb_row(token, tmp);
   rms_norm(tmp, tmp, tensor_f32(mtp_pre_fc_norm_emb), MTP_HIDDEN, QWEN_RMS_EPS);
   for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
     prepare_q8_k_block(tmp + bi * 256u, &act_q8_k[bi]);
@@ -1260,8 +1447,7 @@ static void mtp_kv_fill_batch_body(unsigned tid, unsigned nw, unsigned *sense,
     unsigned tok_b =
         (with_last && b + 1u == batch_n) ? last_tok : hist[pos_b + 1u];
 
-    dequant_row_q6_k(mtp_qwen_emb_base + (size_t)tok_b * MTP_EMBD_ROW_BYTES,
-                     tmp, MTP_HIDDEN);
+    mtp_dequant_emb_row(tok_b, tmp);
     rms_norm(tmp, tmp, emb_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
     for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
       prepare_q8_k_batch_block(tmp + bi * 256u, bi, b);
@@ -2049,9 +2235,7 @@ static void mtp_mr_kv_fill_body(unsigned tid, unsigned nw, unsigned *sense,
 
   for (unsigned b = tid; b < batch_n; b += nw) {
     const MtpMrKvFillItem *it = &mtp_mr_kv_items[b];
-    dequant_row_q6_k(
-        mtp_qwen_emb_base + (size_t)it->next_tok * MTP_EMBD_ROW_BYTES, tmp,
-        MTP_HIDDEN);
+    mtp_dequant_emb_row(it->next_tok, tmp);
     rms_norm(tmp, tmp, emb_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
     for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
       prepare_q8_k_batch_block(tmp + bi * 256u, bi, b);
@@ -2148,7 +2332,9 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
   unsigned packed_n = mtp_packed_sl_count;
   const uint8_t *base = packed_n ? mtp_packed_sl_rows : mtp_qwen_emb_base;
   unsigned p1_rows = packed_n ? packed_n : MTP_SHORTLIST_BASE;
-  const size_t row_bytes = MTP_EMBD_ROW_BYTES;
+  uint32_t p1_type = packed_n ? GGML_TYPE_Q4_K : mtp_embd_type;
+  size_t p1_row_bytes =
+      packed_n ? (size_t)MTP_SL_Q4K_ROW_BYTES : mtp_embd_row_bytes;
 
   unsigned local_best_id[AIAH_MAX_CONCURRENT_REQS];
   float local_best_val[AIAH_MAX_CONCURRENT_REQS];
@@ -2164,37 +2350,53 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
   float out4[AIAH_MAX_CONCURRENT_REQS][4] __attribute__((aligned(16)));
   float out1[AIAH_MAX_CONCURRENT_REQS] __attribute__((aligned(16)));
 
-  // Pass 1: packed ASCII/English shortlist or contiguous 0..15343 base rows.
+  // Pass 1: packed Q4_K ASCII/English shortlist (21.07 MiB, -31.4% DRAM) or
+  // fallback contiguous 0..15343 base rows.
   int did_static = 0;
   unsigned start, end;
   while (smp_next_range(tid, p1_rows, 4u, 256u, &did_static, &start, &end)) {
     unsigned r = start;
     for (; r + 3u < end; r += 4u) {
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      const uint8_t *p0 = base + (size_t)r * p1_row_bytes;
       const uint8_t *np0 =
-          (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
-      if (use_avx512_vnni) {
-        if (quant_batch_u8_act) {
-          dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
-              p0, row_bytes, MTP_HIDDEN, batch_n, np0, row_bytes, &out4[0][0],
-              4u);
-        } else {
-          dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, MTP_HIDDEN, batch_n,
-                                             np0, row_bytes, out4);
-        }
-      } else if (use_avx2 && use_fma && use_f16c) {
-        dot_q6_k_4rows_spec_strided_avx2(p0, row_bytes, MTP_HIDDEN, batch_n,
-                                         np0, row_bytes, &out4[0][0], 4u);
+          (r + 7u < end) ? (p0 + p1_row_bytes * 4u) : (const uint8_t *)0;
+#if AIAH_ENABLE_Q4_K
+      if (p1_type == GGML_TYPE_Q4_K) {
+        dot_q4_k_4rows_batch(p0, p1_row_bytes, MTP_HIDDEN, batch_n, np0,
+                             p1_row_bytes, &out4[0][0], 4u);
+      } else
+#endif
+#if AIAH_ENABLE_Q5_K
+      if (p1_type == GGML_TYPE_Q5_K) {
+        dot_q5_k_4rows_batch(p0, p1_row_bytes, MTP_HIDDEN, batch_n, np0,
+                             p1_row_bytes, &out4[0][0], 4u);
       } else
 #endif
       {
-        (void)np0;
-        for (unsigned k = 0u; k < 4u; k++) {
-          dot_q6_k_batch_scalar(p0 + (size_t)k * row_bytes, MTP_HIDDEN, batch_n,
-                                out1);
-          for (unsigned b = 0u; b < batch_n; b++)
-            out4[b][k] = out1[b];
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
+        if (use_avx512_vnni) {
+          if (quant_batch_u8_act) {
+            dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
+                p0, p1_row_bytes, MTP_HIDDEN, batch_n, np0, p1_row_bytes,
+                &out4[0][0], 4u);
+          } else {
+            dot_q6_k_4rows_spec_i8_avx512_vnni(p0, p1_row_bytes, MTP_HIDDEN,
+                                               batch_n, np0, p1_row_bytes, out4);
+          }
+        } else if (use_avx2 && use_fma && use_f16c) {
+          dot_q6_k_4rows_spec_strided_avx2(p0, p1_row_bytes, MTP_HIDDEN,
+                                           batch_n, np0, p1_row_bytes,
+                                           &out4[0][0], 4u);
+        } else
+#endif
+        {
+          (void)np0;
+          for (unsigned k = 0u; k < 4u; k++) {
+            dot_q6_k_batch_scalar(p0 + (size_t)k * p1_row_bytes, MTP_HIDDEN,
+                                  batch_n, out1);
+            for (unsigned b = 0u; b < batch_n; b++)
+              out4[b][k] = out1[b];
+          }
         }
       }
       for (unsigned b = 0u; b < batch_n; b++) {
@@ -2211,8 +2413,18 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
       }
     }
     for (; r < end; r++) {
-      dot_q6_k_batch_row(base + (size_t)r * row_bytes, MTP_HIDDEN, batch_n,
-                         out1);
+      const uint8_t *pr = base + (size_t)r * p1_row_bytes;
+#if AIAH_ENABLE_Q4_K
+      if (p1_type == GGML_TYPE_Q4_K)
+        dot_q4_k_batch_row(pr, MTP_HIDDEN, batch_n, out1);
+      else
+#endif
+#if AIAH_ENABLE_Q5_K
+      if (p1_type == GGML_TYPE_Q5_K)
+        dot_q5_k_batch_row(pr, MTP_HIDDEN, batch_n, out1);
+      else
+#endif
+        dot_q6_k_batch_row(pr, MTP_HIDDEN, batch_n, out1);
       unsigned id = packed_n ? mtp_packed_sl_ids[r] : r;
       if (ignore_eos && model_end_of_generation(id))
         continue;
@@ -2226,7 +2438,8 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
     }
   }
 
-  // Pass 2: 9 special + up to 1,024 dynamic prompt/output tokens.
+  // Pass 2: 9 special + up to 1,024 dynamic prompt/output tokens (Q4_K).
+  const size_t dyn_row_bytes = MTP_SL_Q4K_ROW_BYTES;
   unsigned dyn_n = mtp_dyn_count;
   unsigned per = (dyn_n + nw - 1u) / nw;
   unsigned ds = tid * per;
@@ -2235,33 +2448,11 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
     de = dyn_n;
   unsigned r = ds;
   for (; r + 3u < de; r += 4u) {
-    const uint8_t *p0 = mtp_dyn_rows + (size_t)r * row_bytes;
+    const uint8_t *p0 = mtp_dyn_rows + (size_t)r * dyn_row_bytes;
     const uint8_t *np0 =
-        (r + 7u < de) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
-    if (use_avx512_vnni) {
-      if (quant_batch_u8_act) {
-        dot_q6_k_4rows_spec_u8_strided_avx512_vnni(
-            p0, row_bytes, MTP_HIDDEN, batch_n, np0, row_bytes, &out4[0][0],
-            4u);
-      } else {
-        dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, MTP_HIDDEN, batch_n,
-                                           np0, row_bytes, out4);
-      }
-    } else if (use_avx2 && use_fma && use_f16c) {
-      dot_q6_k_4rows_spec_strided_avx2(p0, row_bytes, MTP_HIDDEN, batch_n, np0,
-                                       row_bytes, &out4[0][0], 4u);
-    } else
-#endif
-    {
-      (void)np0;
-      for (unsigned k = 0u; k < 4u; k++) {
-        dot_q6_k_batch_scalar(p0 + (size_t)k * row_bytes, MTP_HIDDEN, batch_n,
-                              out1);
-        for (unsigned b = 0u; b < batch_n; b++)
-          out4[b][k] = out1[b];
-      }
-    }
+        (r + 7u < de) ? (p0 + dyn_row_bytes * 4u) : (const uint8_t *)0;
+    dot_q4_k_4rows_batch(p0, dyn_row_bytes, MTP_HIDDEN, batch_n, np0,
+                         dyn_row_bytes, &out4[0][0], 4u);
     for (unsigned b = 0u; b < batch_n; b++) {
       for (unsigned k = 0u; k < 4u; k++) {
         float v = out4[b][k];
@@ -2276,7 +2467,7 @@ mtp_lm_head_shortlist_batch_worker(unsigned tid, unsigned batch_n) {
     }
   }
   for (; r < de; r++) {
-    dot_q6_k_batch_row(mtp_dyn_rows + (size_t)r * row_bytes, MTP_HIDDEN,
+    dot_q4_k_batch_row(mtp_dyn_rows + (size_t)r * dyn_row_bytes, MTP_HIDDEN,
                        batch_n, out1);
     unsigned id = mtp_dyn_ids[r];
     if (ignore_eos && model_end_of_generation(id))
@@ -2548,8 +2739,7 @@ static void mtp_mr_step_batch_body(unsigned tid, unsigned nw, unsigned *sense,
     unsigned r = mtp_mr_step_ctx.req_idx[b];
     unsigned s = mtp_mr_step_ctx.slot_idx[b];
 
-    dequant_row_q6_k(mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES, tmp,
-                     MTP_HIDDEN);
+    mtp_dequant_emb_row(tok, tmp);
     rms_norm(tmp, tmp, emb_norm_w, MTP_HIDDEN, QWEN_RMS_EPS);
     for (unsigned bi = 0u; bi < MTP_HIDDEN / 256u; bi++)
       prepare_q8_k_batch_block(tmp + bi * 256u, bi, b);
@@ -2926,17 +3116,10 @@ static unsigned mtp_draft_batch_multireq(
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  int all_q6k = (mtp_fc.type == GGML_TYPE_Q6_K &&
-                 mtp_q_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_k_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_v_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_o_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_gate_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_up_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_down_proj.type == GGML_TYPE_Q6_K);
-  quant_batch_u8_act =
-      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) && all_q6k) ? 1
-                                                                          : 0;
+  // Keep signed i8 + bsums Q8_K batch activations whenever MTP shortlist rows
+  // (mtp_packed_sl_rows / mtp_dyn_rows) use Q4_K so dot_q4_k_4rows_batch reads
+  // valid signed qs + bsums.
+  quant_batch_u8_act = 0;
   mtp_lm_ignore_eos = ignore_eos;
 
   mtp_mr_epoch_ctx.n_reqs = n_reqs;

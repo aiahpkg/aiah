@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { SpawnOptions } from 'node:child_process'
+import { createConnection } from 'node:net'
+import type { Socket } from 'node:net'
 import type { Readable, Writable } from 'node:stream'
 
 import { AdapterError, AsyncLock } from './state.mts'
@@ -512,6 +514,7 @@ export type TokenizerFn = (
 
 export interface TokenizerClient {
   readonly modelInfo?: TokenizerModelInfo | null
+  readonly samplerIpcSock?: string | null
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>>
   applyTemplate?(
     payload: Record<string, unknown>,
@@ -519,6 +522,11 @@ export interface TokenizerClient {
   sampleFast(): Promise<number>
   sampleSpecFast(): Promise<number[]>
   close(): Promise<void> | void
+}
+
+export interface TokenizerSocketConnectOptions {
+  maxResponseBytes?: number
+  connectTimeoutMs?: number
 }
 
 export interface TokenizerChildProcess {
@@ -944,5 +952,316 @@ export class TokenizerProcess implements TokenizerClient {
     } catch {
       // Ignore pipe cleanup errors.
     }
+  }
+}
+
+const DEFAULT_SOCKET_CONNECT_TIMEOUT_MS = 2000
+
+function connectUnixSocket(
+  sockPath: string,
+  timeoutMs: number,
+): Promise<Socket> {
+  return new Promise<Socket>((resolve, reject) => {
+    const socket = createConnection({ path: sockPath })
+    let settled = false
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      socket.off('connect', onConnect)
+      socket.off('error', onError)
+    }
+    const onConnect = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      resolve(socket)
+    }
+    const onError = (error: Error): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      try {
+        socket.destroy()
+      } catch {}
+      reject(error)
+    }
+    const timer = setTimeout(() => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      try {
+        socket.destroy()
+      } catch {}
+      reject(new Error(`Timed out connecting to tokenizer socket: ${sockPath}`))
+    }, timeoutMs)
+    socket.once('connect', onConnect)
+    socket.once('error', onError)
+  })
+}
+
+export class TokenizerSocketClient implements TokenizerClient {
+  private readonly _socket: Socket
+  private readonly _reader: LineReader
+  private readonly _lock: AsyncLock
+  private readonly _maxResponseBytes: number
+  private _closed = false
+  private _disconnected = false
+  private _closePromise: Promise<void> | null = null
+  private _modelInfo: TokenizerModelInfo | null = null
+  private _samplerIpcSock: string | null = null
+
+  private constructor(socket: Socket, maxResponseBytes: number) {
+    this._socket = socket
+    this._reader = new LineReader(socket)
+    this._lock = new AsyncLock()
+    this._maxResponseBytes = maxResponseBytes
+
+    socket.on('error', () => {
+      this._disconnected = true
+    })
+    socket.on('close', () => {
+      this._disconnected = true
+    })
+  }
+
+  get modelInfo(): TokenizerModelInfo | null {
+    return this._modelInfo
+  }
+
+  get samplerIpcSock(): string | null {
+    return this._samplerIpcSock
+  }
+
+  static async connect(
+    sockPath: string,
+    options?: TokenizerSocketConnectOptions,
+  ): Promise<TokenizerSocketClient> {
+    const maxResponseBytes = options?.maxResponseBytes ?? MAX_RESPONSE_BYTES
+    const connectTimeoutMs =
+      options?.connectTimeoutMs ?? DEFAULT_SOCKET_CONNECT_TIMEOUT_MS
+    const socket = await connectUnixSocket(sockPath, connectTimeoutMs)
+    const instance = new TokenizerSocketClient(socket, maxResponseBytes)
+    let readyTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const ready = await new Promise<Record<string, unknown>>(
+        (resolve, reject) => {
+          readyTimer = setTimeout(() => {
+            socket.destroy()
+            reject(
+              new Error(
+                `Timed out waiting for tokenizer sidecar ready handshake (${String(connectTimeoutMs)} ms)`,
+              ),
+            )
+          }, connectTimeoutMs)
+          readyTimer.unref?.()
+          instance.request({ op: 'ready' }).then(resolve, reject)
+        },
+      )
+      if (ready['ready'] !== true) {
+        throw new Error('tokenizer sidecar did not report ready')
+      }
+      instance._modelInfo = parseTokenizerModelInfo(ready)
+      const rawIpc = ready['sampler_ipc_sock']
+      instance._samplerIpcSock =
+        typeof rawIpc === 'string' && rawIpc.trim().length > 0
+          ? rawIpc.trim()
+          : null
+      return instance
+    } catch (error: unknown) {
+      await instance.close()
+      throw new Error('Could not attach to tokenizer sidecar socket', {
+        cause: error,
+      })
+    } finally {
+      if (readyTimer !== undefined) {
+        clearTimeout(readyTimer)
+      }
+    }
+  }
+
+  async queryModelInfo(): Promise<TokenizerModelInfo | null> {
+    const response = await this.request({ op: 'model-info' })
+    const parsed = parseTokenizerModelInfo(response)
+    if (parsed !== null) {
+      this._modelInfo = parsed
+    }
+    return parsed
+  }
+
+  request(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    return this._withLock(async () => {
+      let wireLine: string
+      try {
+        const serialized = JSON.stringify(payload)
+        if (serialized === undefined) {
+          throw new Error('unserializable request payload')
+        }
+        wireLine = `${serialized}\n`
+      } catch {
+        throw new AdapterError(
+          'Tokenizer process returned an invalid response',
+          502,
+          'tokenizer_error',
+        )
+      }
+      const line = await this._sendAndReadLine(wireLine)
+      return this._parseJsonResponse(line)
+    })
+  }
+
+  applyTemplate(
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({ op: 'apply-template', ...payload })
+  }
+
+  sampleFast(): Promise<number> {
+    return this._withLock(async () => {
+      const line = await this._sendAndReadLine('S\n')
+      try {
+        return parseDecimalInteger(line.trim())
+      } catch {
+        throw new AdapterError(
+          'Tokenizer process returned an invalid response',
+          502,
+          'tokenizer_error',
+        )
+      }
+    })
+  }
+
+  sampleSpecFast(): Promise<number[]> {
+    return this._withLock(async () => {
+      const line = await this._sendAndReadLine('P\n')
+      const trimmed = line.trim()
+      if (trimmed.length === 0) {
+        return []
+      }
+      try {
+        const parts = trimmed.split(',')
+        const tokens: number[] = []
+        for (const part of parts) {
+          tokens.push(parseDecimalInteger(part))
+        }
+        return tokens
+      } catch {
+        throw new AdapterError(
+          'Tokenizer process returned an invalid response',
+          502,
+          'tokenizer_error',
+        )
+      }
+    })
+  }
+
+  close(): Promise<void> {
+    if (this._closePromise !== null) {
+      return this._closePromise
+    }
+    this._closed = true
+    this._closePromise = new Promise<void>(resolve => {
+      this._reader.close()
+      if (this._socket.destroyed) {
+        resolve()
+        return
+      }
+      let settled = false
+      const finish = (): void => {
+        if (settled) {
+          return
+        }
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }
+      const timer = setTimeout(() => {
+        try {
+          this._socket.destroy()
+        } catch {}
+        finish()
+      }, 250)
+      this._socket.once('close', finish)
+      try {
+        this._socket.end()
+        this._socket.destroy()
+      } catch {
+        finish()
+      }
+    })
+    return this._closePromise
+  }
+
+  private async _withLock<T>(fn: () => Promise<T>): Promise<T> {
+    await this._lock.acquire()
+    try {
+      return await fn()
+    } finally {
+      this._lock.release()
+    }
+  }
+
+  private _isUnavailable(): boolean {
+    return this._closed || this._disconnected || this._socket.destroyed
+  }
+
+  private async _sendAndReadLine(wireLine: string): Promise<string> {
+    if (this._isUnavailable()) {
+      throw new AdapterError('Tokenizer process exited', 502, 'tokenizer_error')
+    }
+    try {
+      await writeToStdin(this._socket, wireLine)
+      const line = await this._reader.readLine(this._maxResponseBytes)
+      if (line === null) {
+        throw new Error('missing response')
+      }
+      return line
+    } catch (error: unknown) {
+      if (error instanceof AdapterError) {
+        throw error
+      }
+      if (this._isUnavailable()) {
+        throw new AdapterError(
+          'Tokenizer process exited',
+          502,
+          'tokenizer_error',
+        )
+      }
+      throw new AdapterError(
+        'Tokenizer process returned an invalid response',
+        502,
+        'tokenizer_error',
+      )
+    }
+  }
+
+  private _parseJsonResponse(line: string): Record<string, unknown> {
+    let value: unknown
+    try {
+      value = JSON.parse(line)
+    } catch {
+      throw new AdapterError(
+        'Tokenizer process returned an invalid response',
+        502,
+        'tokenizer_error',
+      )
+    }
+    if (
+      !isRecord(value) ||
+      Object.hasOwn(value, 'error') ||
+      value['ok'] === false ||
+      (typeof value['status'] === 'string' && value['status'] !== 'ok')
+    ) {
+      throw new AdapterError(
+        'Tokenizer process returned an invalid response',
+        502,
+        'tokenizer_error',
+      )
+    }
+    return value
   }
 }

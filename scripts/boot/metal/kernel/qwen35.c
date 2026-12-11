@@ -285,6 +285,11 @@ static inline int qwen_is_q6k_type(uint32_t type) {
   return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4;
 }
 
+static inline int qwen_is_q8k_act_type(uint32_t type) {
+  return type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q6_K_TILE4 ||
+         type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_K;
+}
+
 static inline int model_end_of_generation(unsigned id) {
   return aiah_is_eos_id(id);
 }
@@ -449,10 +454,44 @@ AIAH_API void model_fault_weights(void) {
 
 AIAH_API void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
                                unsigned ctx) {
+  int all_k_q6k = (qwen_embeddings.type == GGML_TYPE_Q6_K);
+  for (unsigned il = 0u; il < QWEN_LAYERS && all_k_q6k; il++) {
+    const QwenLayer *l = &qwen_layers[il];
+    if (l->ffn_gate.type == GGML_TYPE_Q4_K ||
+        l->ffn_gate.type == GGML_TYPE_Q5_K ||
+        l->ffn_up.type == GGML_TYPE_Q4_K ||
+        l->ffn_up.type == GGML_TYPE_Q5_K ||
+        l->ffn_down.type == GGML_TYPE_Q4_K ||
+        l->ffn_down.type == GGML_TYPE_Q5_K) {
+      all_k_q6k = 0;
+    } else if (qwen_is_full_layer(il)) {
+      if (l->attn_q.type == GGML_TYPE_Q4_K ||
+          l->attn_q.type == GGML_TYPE_Q5_K ||
+          l->attn_k.type == GGML_TYPE_Q4_K ||
+          l->attn_k.type == GGML_TYPE_Q5_K ||
+          l->attn_v.type == GGML_TYPE_Q4_K ||
+          l->attn_v.type == GGML_TYPE_Q5_K ||
+          l->attn_output.type == GGML_TYPE_Q4_K ||
+          l->attn_output.type == GGML_TYPE_Q5_K) {
+        all_k_q6k = 0;
+      }
+    } else {
+      if (l->attn_qkv.type == GGML_TYPE_Q4_K ||
+          l->attn_qkv.type == GGML_TYPE_Q5_K ||
+          l->attn_gate.type == GGML_TYPE_Q4_K ||
+          l->attn_gate.type == GGML_TYPE_Q5_K ||
+          l->ssm_beta.type == GGML_TYPE_Q4_K ||
+          l->ssm_beta.type == GGML_TYPE_Q5_K ||
+          l->ssm_alpha.type == GGML_TYPE_Q4_K ||
+          l->ssm_alpha.type == GGML_TYPE_Q5_K ||
+          l->ssm_out.type == GGML_TYPE_Q4_K ||
+          l->ssm_out.type == GGML_TYPE_Q5_K) {
+        all_k_q6k = 0;
+      }
+    }
+  }
   quant_batch_u8_act =
-      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) &&
-       qwen_embeddings.type == GGML_TYPE_Q6_K &&
-       qwen_is_q6k_type(qwen_layers[0].ffn_gate.type))
+      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) && all_k_q6k)
           ? 1
           : 0;
   dn_restore_state_src = (const float *)0;
@@ -4250,6 +4289,12 @@ static inline void dequant_qwen_embedding(unsigned token, float *out) {
     dequant_row_q6_k(row, out, QWEN_HIDDEN);
     return;
   }
+#if AIAH_ENABLE_Q5_K
+  if (qwen_embeddings.type == GGML_TYPE_Q5_K) {
+    dequant_row_q5_k(row, out, QWEN_HIDDEN);
+    return;
+  }
+#endif
 #if AIAH_ENABLE_Q4_K
   if (qwen_embeddings.type == GGML_TYPE_Q4_K) {
     dequant_row_q4_k(row, out, QWEN_HIDDEN);
@@ -4870,8 +4915,7 @@ static void model_forward_1tok_worker(unsigned tid) {
         fa_cur_batch_n = 1u;
         fa_cur_qn = tensor_f32(l->attn_q_norm);
         fa_cur_kn = tensor_f32(l->attn_k_norm);
-        fa_cur_prep_q8k = (qwen_is_q6k_type(l->attn_output.type) ||
-                           l->attn_output.type == GGML_TYPE_Q4_K);
+        fa_cur_prep_q8k = qwen_is_q8k_act_type(l->attn_output.type);
         fa_cur_layer = l;
         fa_cur_fuse_qkv = 0;
       }
@@ -4894,8 +4938,7 @@ static void model_forward_1tok_worker(unsigned tid) {
     } else {
       full_attn_heads_worker(tid);
       smp_barrier_reset(&sense);
-      if (!qwen_is_q6k_type(l->attn_output.type) &&
-          l->attn_output.type != GGML_TYPE_Q4_K) {
+      if (!qwen_is_q8k_act_type(l->attn_output.type)) {
         if (tid == 0u)
           prepare_input_for_type(l->attn_output.type, attended_buf,
                                  l->attn_output.width);
@@ -4914,8 +4957,7 @@ static void model_forward_1tok_worker(unsigned tid) {
     }
     smp_barrier_reset(&sense);
 
-    int prep_ffn = (qwen_is_q6k_type(l->ffn_down.type) ||
-                    l->ffn_down.type == GGML_TYPE_Q4_K) &&
+    int prep_ffn = qwen_is_q8k_act_type(l->ffn_down.type) &&
                    ((l->ffn_gate.rows & 255u) == 0u);
     matvec_swiglu_worker_direct(tid, l->ffn_gate, l->ffn_up, ffn_gate_buf,
                                 prep_ffn);
@@ -6192,8 +6234,7 @@ static void model_forward_batch_worker(unsigned tid) {
         fa_cur_batch_n = batch_n;
         fa_cur_qn = tensor_f32(l->attn_q_norm);
         fa_cur_kn = tensor_f32(l->attn_k_norm);
-        fa_cur_prep_q8k = (qwen_is_q6k_type(l->attn_output.type) ||
-                           l->attn_output.type == GGML_TYPE_Q4_K);
+        fa_cur_prep_q8k = qwen_is_q8k_act_type(l->attn_output.type);
       }
     }
     smp_barrier_reset(&sense);
@@ -6241,8 +6282,7 @@ static void model_forward_batch_worker(unsigned tid) {
     }
     smp_barrier_reset(&sense);
 
-    int prep_ffn = (qwen_is_q6k_type(l->ffn_down.type) ||
-                    l->ffn_down.type == GGML_TYPE_Q4_K) &&
+    int prep_ffn = qwen_is_q8k_act_type(l->ffn_down.type) &&
                    ((l->ffn_gate.rows & 255u) == 0u);
     matvec_batch_swiglu_worker_direct(tid, l->ffn_gate, l->ffn_up,
                                       &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
@@ -7593,8 +7633,7 @@ static void model_forward_multi_req_worker(unsigned tid) {
                                  n);
       lin_idx++;
     } else {
-      int prep_q8k = (qwen_is_q6k_type(l->attn_output.type) ||
-                      l->attn_output.type == GGML_TYPE_Q4_K);
+      int prep_q8k = qwen_is_q8k_act_type(l->attn_output.type);
       full_attn_multi_req_worker(tid, l, full_idx, plan, prep_q8k);
       if (prep_q8k) {
         smp_barrier_reset_swap_q8k_batch(&sense);
@@ -7620,8 +7659,7 @@ static void model_forward_multi_req_worker(unsigned tid) {
     }
     smp_barrier_reset(&sense);
 
-    int prep_ffn = (qwen_is_q6k_type(l->ffn_down.type) ||
-                    l->ffn_down.type == GGML_TYPE_Q4_K) &&
+    int prep_ffn = qwen_is_q8k_act_type(l->ffn_down.type) &&
                    ((l->ffn_gate.rows & 255u) == 0u);
     matvec_batch_swiglu_worker_direct(tid, l->ffn_gate, l->ffn_up,
                                       &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
@@ -8450,8 +8488,7 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
                                  total);
       lin_idx++;
     } else {
-      int prep_q8k = (qwen_is_q6k_type(l->attn_output.type) ||
-                      l->attn_output.type == GGML_TYPE_Q4_K);
+      int prep_q8k = qwen_is_q8k_act_type(l->attn_output.type);
       full_attn_multi_req_spec_worker(tid, l, full_idx, plan, prep_q8k);
       if (prep_q8k) {
         smp_barrier_reset_swap_q8k_batch(&sense);
@@ -8477,8 +8514,7 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
     }
     smp_barrier_reset(&sense);
 
-    int prep_ffn = (qwen_is_q6k_type(l->ffn_down.type) ||
-                    l->ffn_down.type == GGML_TYPE_Q4_K) &&
+    int prep_ffn = qwen_is_q8k_act_type(l->ffn_down.type) &&
                    ((l->ffn_gate.rows & 255u) == 0u);
     matvec_batch_swiglu_worker_direct(tid, l->ffn_gate, l->ffn_up,
                                       &qwen_scratch_a.ffn_gate[0][0], QWEN_FFN,
