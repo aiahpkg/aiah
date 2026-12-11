@@ -67,14 +67,12 @@ export function resolveRepackStorageArgs(
   const externalLlamaUrl =
     options.llamaServer !== undefined &&
     /^https?:\/\//.test(options.llamaServer)
-  const autoDevShm =
-    !externalLlamaUrl &&
-    options.modelPath.startsWith('/dev/shm/') &&
-    env['AIAH_METAL_REPACK_IN_PLACE'] !== '0'
+  // Keep --repack-in-place strictly opt-in (explicit flag or
+  // AIAH_METAL_REPACK_IN_PLACE=1): auto-enabling on /dev/shm left sparse MoE
+  // weights on 4 KiB tmpfs EPT pages instead of 2 MiB anonymous THPs.
   const repackInPlace =
     !externalLlamaUrl &&
-    (options.repackInPlace ??
-      (env['AIAH_METAL_REPACK_IN_PLACE'] === '1' || autoDevShm))
+    (options.repackInPlace ?? env['AIAH_METAL_REPACK_IN_PLACE'] === '1')
   return {
     args: repackInPlace ? ['--repack-in-place'] : [],
     repackInPlace,

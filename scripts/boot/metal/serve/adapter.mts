@@ -4686,6 +4686,28 @@ export class MetalAdapter {
     return sockPath
   }
 
+  private async _tryAttachTokenizerSidecar(): Promise<boolean> {
+    if (this._tokenizerSockPath === null) {
+      return false
+    }
+    try {
+      const client = await TokenizerSocketClient.connect(
+        this._tokenizerSockPath,
+      )
+      this._tokenizer = client
+      this._samplerIpcSockPath =
+        this._env['AIAH_METAL_DIRECT_SAMPLER_IPC'] === '0'
+          ? null
+          : client.samplerIpcSock
+      this._ownsSamplerIpcSock = false
+      this._applyTokenizerModelInfo()
+      return true
+    } catch {
+      // Sidecar socket unavailable or stale: fall back cleanly to spawning.
+      return false
+    }
+  }
+
   private async _initTokenizer(): Promise<void> {
     if (this._tokenizer !== null) {
       this._applyTokenizerModelInfo()
@@ -4704,19 +4726,8 @@ export class MetalAdapter {
       this._applyTokenizerModelInfo()
       return
     }
-    if (this._tokenizerSockPath !== null) {
-      try {
-        const client = await TokenizerSocketClient.connect(
-          this._tokenizerSockPath,
-        )
-        this._tokenizer = client
-        this._samplerIpcSockPath = client.samplerIpcSock
-        this._ownsSamplerIpcSock = false
-        this._applyTokenizerModelInfo()
-        return
-      } catch {
-        // Sidecar socket unavailable or stale: fall back cleanly to spawning.
-      }
+    if (await this._tryAttachTokenizerSidecar()) {
+      return
     }
     if (this._tokenizerBin === null || this.modelPath === null) {
       throw new Error('tokenizerBin and model are required to start tokenizer')
@@ -5188,19 +5199,28 @@ export class MetalAdapter {
   ): Promise<void> {
     const hasSnapshotCow = this._kvmFeatureArgs.includes('--snapshot-cow')
     // When booting from a CoW snapshot with stage file already present, launch
-    // aiah-kvm --snapshot-cow in parallel with aiah-metal-tokenizer init.
+    // aiah-kvm --snapshot-cow in parallel with aiah-metal-tokenizer init when
+    // spawning a fresh tokenizer. When attaching to a persistent --tokenizer-sock
+    // sidecar, attach first (~1 ms) so aiah-kvm receives the sidecar's real
+    // sampler_ipc_sock instead of an unlistened reserved path.
     if (hasSnapshotCow && startWarmDuringInit && existsSync(stageFilePath)) {
-      let resolveTokenizerInit!: () => void
-      const tokenizerInitDone = new Promise<void>(resolveDone => {
-        resolveTokenizerInit = resolveDone
-      })
-      this._tokenizerInitPromise = tokenizerInitDone
       this._refreshModelMetadata(modelPath)
       this.draftModelPath = MetalAdapter.resolveDraftModelPath(
         this.guestDir,
         this._explicitDraftModel,
         this._env,
       )
+      if (this._tokenizerSockPath !== null) {
+        await this._initTokenizer()
+        this._loadPersistentCacheOnInit()
+        this.startWarmGuestBackground()
+        return
+      }
+      let resolveTokenizerInit!: () => void
+      const tokenizerInitDone = new Promise<void>(resolveDone => {
+        resolveTokenizerInit = resolveDone
+      })
+      this._tokenizerInitPromise = tokenizerInitDone
       this._reserveSamplerIpcSockPath()
       this.startWarmGuestBackground()
       try {
@@ -5241,6 +5261,20 @@ export class MetalAdapter {
       !hasSnapshotCow &&
       this.prefixCache.prefixCacheDir !== null &&
       this._prefixReadyFilePath === null
+    if (this._tokenizerSockPath !== null) {
+      // Attach to the already-warm tokenizer sidecar (~1 ms) before spawning
+      // aiah-kvm so the warm guest gets the sidecar's real sampler_ipc_sock
+      // (avoiding a 500 ms connect_sampler_ipc timeout on every persistent go).
+      await this._initTokenizer()
+      if (!deferWarmForCache && startWarmDuringInit) {
+        this.startWarmGuestBackground()
+      }
+      this._loadPersistentCacheOnInit()
+      if (deferWarmForCache && startWarmDuringInit) {
+        this.startWarmGuestBackground()
+      }
+      return
+    }
     let resolveTokenizerInit!: () => void
     const tokenizerInitDone = new Promise<void>(resolveDone => {
       resolveTokenizerInit = resolveDone

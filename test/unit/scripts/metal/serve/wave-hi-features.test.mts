@@ -1,6 +1,9 @@
+import type { ChildProcess, SpawnOptions } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   rmSync,
   writeFileSync,
@@ -9,12 +12,15 @@ import { createServer } from 'node:net'
 import type { Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PassThrough, Writable } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   openModelForKvm,
   resolveRepackStorageArgs,
 } from '../../../../../scripts/boot/metal/check/multireq-verify.mts'
+import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
+import type { SpawnLike } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import { TokenizerSocketClient } from '../../../../../scripts/boot/metal/serve/tokenizer.mts'
 
 const tempDirs: string[] = []
@@ -155,6 +161,149 @@ describe('Wave I #5: TokenizerSocketClient persistent Unix sidecar', () => {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
+
+  it('passes sidecar sampler_ipc_sock to aiah-kvm on CoW boot and never unlinks it on close', async () => {
+    const dir = makeTempDir('aiah-cow-sidecar-')
+    const controlSockPath = join(dir, 'control.sock')
+    const samplerSockPath = join(dir, 'sidecar-sampler.sock')
+    const guestDir = join(dir, 'guest')
+    const modelPath = join(dir, 'model.gguf')
+    const snapPath = join(dir, 'warm-v2.snap')
+    const kvmBin = join(dir, 'aiah-kvm')
+    const devKvm = join(dir, 'dev-kvm')
+    const tokBin = join(dir, 'aiah-metal-tokenizer')
+    writeFileSync(samplerSockPath, '')
+    writeFileSync(modelPath, Buffer.alloc(4096, 0x11))
+    writeFileSync(snapPath, Buffer.alloc(64, 0x22))
+    writeFileSync(kvmBin, '#!/bin/sh\n')
+    chmodSync(kvmBin, 0o755)
+    writeFileSync(tokBin, '#!/bin/sh\n')
+    chmodSync(tokBin, 0o755)
+    writeFileSync(devKvm, '')
+    const elfPath = join(guestDir, 'aiah-metal.elf')
+    mkdirSync(guestDir, { recursive: true })
+    writeFileSync(elfPath, Buffer.alloc(64, 0x33))
+
+    const openSockets = new Set<Socket>()
+    const server = createServer(socket => {
+      openSockets.add(socket)
+      socket.once('close', () => openSockets.delete(socket))
+      let buf = ''
+      socket.setEncoding('utf8')
+      socket.on('data', chunk => {
+        buf += chunk
+        for (;;) {
+          const nl = buf.indexOf('\n')
+          if (nl === -1) {
+            break
+          }
+          const line = buf.slice(0, nl)
+          buf = buf.slice(nl + 1)
+          const req = JSON.parse(line) as { op?: string }
+          if (req.op === 'ready') {
+            socket.write(
+              `${JSON.stringify({
+                ready: true,
+                vocab_size: 248_320,
+                eos_id: 248_044,
+                eog_ids: [248_044],
+                sampler_ipc_sock: samplerSockPath,
+              })}\n`,
+            )
+          } else {
+            socket.write(`${JSON.stringify({ ok: true })}\n`)
+          }
+        }
+      })
+    })
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(controlSockPath, () => resolve())
+    })
+
+    const spawnedCalls: Array<{
+      readonly cmd: string
+      readonly args: readonly string[]
+    }> = []
+    let resolveKvmSpawned!: () => void
+    const kvmSpawned = new Promise<void>(resolve => {
+      resolveKvmSpawned = resolve
+    })
+    const fakeSpawn: SpawnLike = (
+      cmd: string,
+      args?: readonly string[],
+      _options?: SpawnOptions,
+    ): ChildProcess => {
+      const argList = args ? [...args] : []
+      spawnedCalls.push({ cmd, args: argList })
+      const proc = new EventEmitter() as ChildProcess & {
+        stdin: Writable
+        stdout: PassThrough
+        exitCode: number | null
+        signalCode: NodeJS.Signals | null
+        killed: boolean
+        pid: number | undefined
+      }
+      proc.stdin = new Writable({
+        write(_chunk, _enc, cb) {
+          cb()
+        },
+      })
+      proc.stdout = new PassThrough()
+      proc.exitCode = null
+      proc.signalCode = null
+      proc.killed = false
+      proc.pid = undefined
+      proc.kill = (signal?: NodeJS.Signals | number): boolean => {
+        proc.killed = true
+        proc.signalCode = typeof signal === 'string' ? signal : 'SIGTERM'
+        proc.stdout.end()
+        proc.emit('exit', null, proc.signalCode)
+        proc.emit('close', null, proc.signalCode)
+        return true
+      }
+      if (cmd === kvmBin) {
+        proc.stdout.write('Aiah Metal Guest ready (isa=avx2-f16c)\nready\n')
+        resolveKvmSpawned()
+      }
+      return proc
+    }
+
+    try {
+      const adapter = await MetalAdapter.create({
+        guestDir,
+        model: modelPath,
+        tokenizerBin: tokBin,
+        tokenizerSock: controlSockPath,
+        kvmBin,
+        devKvmPath: devKvm,
+        snapshotCowPath: snapPath,
+        startWarmGuest: true,
+        deferWarmGuest: false,
+        spawnImpl: fakeSpawn,
+        env: {},
+      })
+      try {
+        await kvmSpawned
+        const kvmCall = spawnedCalls.find(c => c.cmd === kvmBin)
+        expect(kvmCall).toBeDefined()
+        const sockIdx = kvmCall!.args.indexOf('--sampler-ipc-sock')
+        expect(sockIdx).toBeGreaterThanOrEqual(0)
+        expect(kvmCall!.args[sockIdx + 1]).toBe(samplerSockPath)
+        expect(spawnedCalls.some(c => c.cmd === tokBin)).toBe(false)
+      } finally {
+        await adapter.close()
+      }
+      // Sidecar owns samplerSockPath; adapter.close() must not unlink it.
+      expect(existsSync(samplerSockPath)).toBe(true)
+    } finally {
+      for (const s of openSockets) {
+        s.destroy()
+      }
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
 })
 
 describe('Wave H #3: resolveRepackStorageArgs & openModelForKvm', () => {
@@ -193,22 +342,39 @@ describe('Wave H #3: resolveRepackStorageArgs & openModelForKvm', () => {
     expect(res.args).toEqual(['--repack-in-place'])
   })
 
-  it('auto-enables --repack-in-place for disposable /dev/shm models unless disabled', () => {
-    const enabled = resolveRepackStorageArgs({
+  it('keeps --repack-in-place strictly opt-in for /dev/shm models to preserve 2 MiB anon_thp', () => {
+    const defaultOff = resolveRepackStorageArgs({
       modelPath: '/dev/shm/gemma4.gguf',
       env: {},
       llamaServer: '/usr/local/bin/llama-server',
     })
-    expect(enabled.repackInPlace).toBe(true)
-    expect(enabled.args).toEqual(['--repack-in-place'])
+    expect(defaultOff.repackInPlace).toBe(false)
+    expect(defaultOff.args).toEqual([])
 
-    const disabled = resolveRepackStorageArgs({
+    const envOptIn = resolveRepackStorageArgs({
+      modelPath: '/dev/shm/gemma4.gguf',
+      env: { AIAH_METAL_REPACK_IN_PLACE: '1' },
+      llamaServer: '/usr/local/bin/llama-server',
+    })
+    expect(envOptIn.repackInPlace).toBe(true)
+    expect(envOptIn.args).toEqual(['--repack-in-place'])
+
+    const flagOptOut = resolveRepackStorageArgs({
+      modelPath: '/dev/shm/gemma4.gguf',
+      env: { AIAH_METAL_REPACK_IN_PLACE: '1' },
+      repackInPlace: false,
+      llamaServer: '/usr/local/bin/llama-server',
+    })
+    expect(flagOptOut.repackInPlace).toBe(false)
+    expect(flagOptOut.args).toEqual([])
+
+    const envDisabled = resolveRepackStorageArgs({
       modelPath: '/dev/shm/gemma4.gguf',
       env: { AIAH_METAL_REPACK_IN_PLACE: '0' },
       llamaServer: '/usr/local/bin/llama-server',
     })
-    expect(disabled.repackInPlace).toBe(false)
-    expect(disabled.args).toEqual([])
+    expect(envDisabled.repackInPlace).toBe(false)
+    expect(envDisabled.args).toEqual([])
   })
 
   it('opens writable models r+ and automatically falls back to r on read-only models', async () => {

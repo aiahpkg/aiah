@@ -1347,7 +1347,6 @@ jobs:
             --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
-            --repack-in-place \
             --prompt "The capital of France is" \
             --count 32
       - name: Release the job's weight mount
@@ -1590,7 +1589,6 @@ jobs:
             --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
             --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
             --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
-            --repack-in-place \
             --prompt "The capital of France is" \
             --ignore-eos \
             --count 32

@@ -3143,6 +3143,10 @@ static int persistent_wait_for_go(const VcpuCtx *ctx) {
               (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
                                    SAMPLER_DIRECT_IPC_OFF),
               1u, __ATOMIC_RELEASE);
+        } else if (g_sampler_ipc_fd < 0) {
+          // Already waited 500 ms and logged fallback to stdio sampler IPC;
+          // avoid repeating the 500 ms connect timeout on every subsequent go.
+          g_sampler_ipc_sock = NULL;
         }
       }
       reset_sampler_stats(monotonic_ns());
