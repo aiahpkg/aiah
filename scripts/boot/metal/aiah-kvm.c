@@ -1239,6 +1239,7 @@ static void *repack_tile4_worker(void *arg) {
   RepackWorkerArg *warg = (RepackWorkerArg *)arg;
   RepackWorkCtx *ctx = warg->ctx;
   uint8_t *tile_scratch = warg->tile_scratch;
+  int did_nt_q4_0 = 0;
 
   for (;;) {
     if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
@@ -1254,11 +1255,12 @@ static void *repack_tile4_worker(void *arg) {
                item->len);
       }
     } else if (item->kind == REPACK_WORK_Q4_0_4X8) {
+      did_nt_q4_0 = 1;
       for (unsigned s = item->slice_start; s < item->slice_end; s++) {
         size_t slice_off = item->offset + (size_t)s * item->slice_bytes;
-        if (q4_0_repack_matrix_to_4x8(ctx->src_base + slice_off, item->rows,
-                                      item->width,
-                                      ctx->dst_base + slice_off) != 0) {
+        if (q4_0_repack_matrix_to_4x8_nofence(ctx->src_base + slice_off,
+                                              item->rows, item->width,
+                                              ctx->dst_base + slice_off) != 0) {
           atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
           break;
         }
@@ -1290,6 +1292,9 @@ static void *repack_tile4_worker(void *arg) {
     }
   }
 
+  if (did_nt_q4_0) {
+    q4_0_repack_fence();
+  }
   return NULL;
 }
 
@@ -1803,7 +1808,7 @@ static int repack_gguf_weights_parallel(int model_fd, void **model_ptr_inout,
     if (!is_q6k && !is_q4_0) {
       continue;
     }
-    if (gguf_name_eq(name, name_len, "token_embd.weight") ||
+    if ((is_q6k && gguf_name_eq(name, name_len, "token_embd.weight")) ||
         gguf_name_eq(name, name_len, "per_layer_token_embd.weight") ||
         (is_q6k && gguf_name_eq(name, name_len, "output.weight"))) {
       continue;

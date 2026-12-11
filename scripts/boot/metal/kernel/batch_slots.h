@@ -17,10 +17,23 @@
 #define AIAH_MULTIREQ_PERSISTENT_SENTINEL 0x4d525131u // "MRQ1"
 #define AIAH_MULTIREQ_SHM_VERSION 1u
 
+// Maximum tokens carried by OP_PREFILL_SHARED (first 32 in pkt->tokens[],
+// remaining up to 64 in SAMPLER_MULTIREQ_PREFILL_EXT at +352 B inside the
+// 32 KiB SAMPLER_MULTIREQ window, keeping MultiReqShmPacket exact 344 B).
+#define AIAH_MULTIREQ_MAX_PREFILL_SHARED 96u
+#define AIAH_MULTIREQ_PREFILL_EXT_OFFSET 352u
+#define AIAH_MULTIREQ_PREFILL_EXT_MAX 64u
+// Flag bit in pkt->token_counts[r] for OP_DRAFT_AND_RUN_LOCKSTEP requesting
+// guest-side batched MTP drafting (low 16 bits = max_draft_cap in 0..7).
+#define AIAH_MULTIREQ_DRAFT_FLAG_MTP 0x00010000u
+
 #ifdef SAMPLER_SYNC_BASE
 #define SAMPLER_MULTIREQ_BASE (SAMPLER_SYNC_BASE + AIAH_MULTIREQ_SHM_OFFSET)
 #define SAMPLER_MULTIREQ                                                       \
   ((volatile MultiReqShmPacket *)(uintptr_t)SAMPLER_MULTIREQ_BASE)
+#define SAMPLER_MULTIREQ_PREFILL_EXT                                           \
+  ((volatile uint32_t *)(uintptr_t)(SAMPLER_MULTIREQ_BASE +                  \
+                                      AIAH_MULTIREQ_PREFILL_EXT_OFFSET))
 #endif
 
 // Multi-request shared-memory operations.
@@ -32,6 +45,8 @@ enum {
   AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5u,
   AIAH_MULTIREQ_OP_PREFILL_SHARED = 6u,
   AIAH_MULTIREQ_OP_DRAFT_MTP_BATCH = 7u,
+  AIAH_MULTIREQ_OP_RESTORE_SHARED_SLOT0 = 8u,
+  AIAH_MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP = 9u,
 };
 
 // Multi-request shared-memory status values.

@@ -18,14 +18,20 @@ import {
   buildKvmFeatureArgs,
   decodeMultiReqPacket,
   encodeMultiReqPacket,
+  encodeMultiReqPrefillExt,
+  MULTIREQ_DRAFT_FLAG_MTP,
+  MULTIREQ_MAX_PREFILL_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
   MULTIREQ_OP_DRAFT_MTP_BATCH,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
+  MULTIREQ_OP_RESTORE_SHARED_SLOT0,
   MULTIREQ_OP_RUN_LOCKSTEP,
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_PREFILL_EXT_OFFSET,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_ERROR,
   MULTIREQ_STATUS_PENDING,
@@ -1782,5 +1788,753 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     const mtpCalls = calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH)
     expect(mtpCalls.length).toBeGreaterThanOrEqual(1)
     await adapter.close()
+  })
+
+  it('round-trips 96-token OP_PREFILL_SHARED ext buffer and chunks uncached shared prefixes by 96 while reusing persisted Slot 0 via OP_RESTORE_SHARED_SLOT0', async () => {
+    expect(MULTIREQ_MAX_PREFILL_TOKENS).toBe(96)
+    expect(MULTIREQ_PREFILL_EXT_OFFSET).toBe(352)
+    expect(MULTIREQ_OP_RESTORE_SHARED_SLOT0).toBe(8)
+    expect(MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP).toBe(9)
+    expect(MULTIREQ_DRAFT_FLAG_MTP).toBe(0x00_01_00_00)
+
+    const tokens96 = Array.from({ length: 96 }, (_, i) => 500 + i)
+    const encoded96 = encodeMultiReqPacket({
+      op: MULTIREQ_OP_PREFILL_SHARED,
+      nReqs: 1,
+      sharedPrefixLen: 0,
+      totalTokens: 96,
+      slotIds: [0],
+      basePositions: [0],
+      tokenCounts: [96],
+      tokens: tokens96,
+    })
+    expect(encoded96.byteLength).toBe(SAMPLER_MULTIREQ_PACKET_BYTES)
+    const ext96 = encodeMultiReqPrefillExt(tokens96)
+    expect(ext96.byteLength).toBe(64 * 4)
+
+    const shm = new Uint8Array(
+      SAMPLER_MULTIREQ_OFFSET + MULTIREQ_PREFILL_EXT_OFFSET + 64 * 4,
+    )
+    writeMultiReqPacketToShm(shm, 0, {
+      op: MULTIREQ_OP_PREFILL_SHARED,
+      nReqs: 1,
+      sharedPrefixLen: 0,
+      totalTokens: 96,
+      slotIds: [0],
+      basePositions: [0],
+      tokenCounts: [96],
+      tokens: tokens96,
+    })
+    const readBack = readMultiReqPacketFromShm(shm, 0)
+    expect(readBack.op).toBe(MULTIREQ_OP_PREFILL_SHARED)
+    expect(readBack.totalTokens).toBe(96)
+    expect(readBack.tokens).toEqual(tokens96)
+    expect(() =>
+      encodeMultiReqPacket({
+        op: MULTIREQ_OP_PREFILL_SHARED,
+        nReqs: 1,
+        slotIds: [0],
+        tokens: Array.from({ length: 97 }, (_, i) => i),
+      }),
+    ).toThrow(RangeError)
+
+    // 1. Uncached 160-token shared prefix chunks into [96, 64] (2 waves, not 5).
+    const shared160 = Array.from({ length: 160 }, (_, i) => 200 + i)
+    const calls: MultiReqWaveInput[] = []
+    let restoreSlot0Status = MULTIREQ_STATUS_DONE
+
+    class Slot0AndChunk96Adapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      seedSlot0Cache(tokens: readonly number[]): void {
+        this.prefixCache.prefixCacheEnabled = true
+        this.prefixCache.prefixModelIdentity = ['mock-model', 0, 1024]
+        this.prefixCache.machine.cache = {
+          context: this.context,
+          model: ['mock-model', 0, 1024],
+          abi: this.profile.prefixCacheAbi,
+          checkpoint: tokens.length,
+          tokens: [...tokens],
+        }
+        ;(
+          this.prefixCache as unknown as {
+            currentModelIdentityMatches: () => boolean
+          }
+        ).currentModelIdentityMatches = () => true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        if (packet.op === MULTIREQ_OP_RESTORE_SHARED_SLOT0) {
+          return {
+            magic: MULTIREQ_PERSISTENT_SENTINEL,
+            version: 1,
+            op: packet.op,
+            status: restoreSlot0Status,
+            nReqs,
+            sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+            totalTokens: 0,
+            nanMask: 0,
+            slotIds: [...packet.slotIds],
+            basePositions: [],
+            tokenCounts: [],
+            tokens: [],
+            argmaxOut: [],
+            waveCycles: 100,
+          }
+        }
+        const tokens = packet.tokens ?? []
+        const argmaxOut =
+          packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+            ? tokens.map(tok => tok + 1)
+            : []
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens: packet.totalTokens ?? tokens.length,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...tokens],
+          argmaxOut,
+          waveCycles: 2000,
+        }
+      }
+    }
+
+    const promptMap: Record<string, number[]> = {
+      U1: [...shared160, 901, 902],
+      U2: [...shared160, 951, 952],
+    }
+    const adapter = registerAdapter(
+      new Slot0AndChunk96Adapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = msgs[0]?.content ?? 'U1'
+            return { prompt: key, tokens: [...(promptMap[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            if (toks[0] === 2002) {
+              return {
+                content: '{"severity":"high","file":"src/auth.ts"}',
+              }
+            }
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    const [u1, u2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U1' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U2' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(u1.text).toBe('903,904')
+    expect(u2.text).toBe('953,954')
+    const uncachedPrefills = calls.filter(
+      c => c.op === MULTIREQ_OP_PREFILL_SHARED,
+    )
+    expect(uncachedPrefills.map(c => c.totalTokens)).toEqual([96, 64])
+    expect(uncachedPrefills.map(c => c.basePositions?.[0])).toEqual([0, 96])
+
+    // 2. Seed persisted Slot 0 at exact 160 tokens -> OP_RESTORE_SHARED_SLOT0 runs & 0 OP_PREFILL_SHARED!
+    calls.length = 0
+    adapter.seedSlot0Cache(shared160)
+    const [s1, s2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U1' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U2' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(s1.text).toBe('903,904')
+    expect(s2.text).toBe('953,954')
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_RESTORE_SHARED_SLOT0),
+    ).toHaveLength(1)
+    expect(calls.filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)).toHaveLength(
+      0,
+    )
+
+    // 3. Seed persisted Slot 0 at 128 tokens -> restores 128 + delta-prefills ONLY 32 tokens from base=128!
+    calls.length = 0
+    adapter.seedSlot0Cache(shared160.slice(0, 128))
+    await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U1' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U2' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_RESTORE_SHARED_SLOT0),
+    ).toHaveLength(1)
+    const deltaPrefills = calls.filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)
+    expect(deltaPrefills).toHaveLength(1)
+    expect(deltaPrefills[0]).toMatchObject({
+      totalTokens: 32,
+      basePositions: [128],
+    })
+
+    // 4. Fallback when OP_RESTORE_SHARED_SLOT0 returns STATUS_ERROR -> prefills full 160 in [96, 64]!
+    calls.length = 0
+    restoreSlot0Status = MULTIREQ_STATUS_ERROR
+    adapter.seedSlot0Cache(shared160)
+    await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U1' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U2' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_RESTORE_SHARED_SLOT0),
+    ).toHaveLength(1)
+    expect(
+      calls
+        .filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)
+        .map(c => c.totalTokens),
+    ).toEqual([96, 64])
+  })
+
+  it('executes fused OP_DRAFT_AND_RUN_LOCKSTEP with adaptive k=7 and per-slot diff_trie Priority 1.5 ahead of MTP while preserving 4/4 proofs', async () => {
+    const sharedPrefix = Array.from({ length: 16 }, (_, i) => 100 + i)
+    const schemaFormat = {
+      type: 'json_schema' as const,
+      json_schema: {
+        name: 'finding',
+        strict: true,
+        schema: {
+          type: 'object',
+          required: ['severity', 'file'],
+          properties: {
+            severity: { type: 'string', enum: ['high', 'low'] },
+            file: { type: 'string' },
+          },
+        },
+      },
+    }
+
+    // Slot 1 & 2 get JSON schema + diff prompt with exact 2-token key (2001, 2002) -> [2003, 2004, 2005]
+    // in their per-slot diff_trie; Slot 3 & 4 get novel prompts needing fused MTP k=7!
+    const diffPrompt =
+      'diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1,2 +1,2 @@\n+const token = verifyToken()\n'
+    const calls: MultiReqWaveInput[] = []
+    let failFusedOnce = false
+
+    const simulateFusedDraftRun = (
+      packet: MultiReqWaveInput,
+      nReqs: number,
+    ): MultiReqWaveOutput => {
+      const inCounts = packet.tokenCounts ?? []
+      const inTokens = packet.tokens ?? []
+      const outCounts: number[] = []
+      const outTokens: number[] = []
+      let inOff = 0
+      for (let r = 0; r < nReqs; r++) {
+        const raw = inCounts[r] ?? 1
+        if ((raw & MULTIREQ_DRAFT_FLAG_MTP) !== 0) {
+          const cap = raw & 0xff_ff
+          const root = inTokens[inOff++]!
+          const dk = Math.min(cap, 7)
+          outCounts.push(1 + dk)
+          outTokens.push(root)
+          for (let d = 1; d <= dk; d++) {
+            outTokens.push(root + d)
+          }
+        } else {
+          outCounts.push(raw)
+          for (let j = 0; j < raw; j++) {
+            outTokens.push(inTokens[inOff++]!)
+          }
+        }
+      }
+      const argmaxOut = outTokens.map(tok => (tok === 2009 ? 248_044 : tok + 1))
+      return {
+        magic: MULTIREQ_PERSISTENT_SENTINEL,
+        version: 1,
+        op: packet.op,
+        status: MULTIREQ_STATUS_DONE,
+        nReqs,
+        sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+        totalTokens: outTokens.length,
+        nanMask: 0,
+        slotIds: [...packet.slotIds],
+        basePositions: [...(packet.basePositions ?? [])],
+        tokenCounts: outCounts,
+        tokens: outTokens,
+        argmaxOut,
+        waveCycles: 6000,
+      }
+    }
+
+    class FusedAndTrieBatchAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      protected override canUseWarmMultiReqMtp(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+          if (failFusedOnce) {
+            failFusedOnce = false
+            return {
+              magic: MULTIREQ_PERSISTENT_SENTINEL,
+              version: 1,
+              op: packet.op,
+              status: MULTIREQ_STATUS_ERROR,
+              nReqs,
+              sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+              totalTokens: 0,
+              nanMask: 0,
+              slotIds: [...packet.slotIds],
+              basePositions: [],
+              tokenCounts: [],
+              tokens: [],
+              argmaxOut: [],
+              waveCycles: 0,
+            }
+          }
+          return simulateFusedDraftRun(packet, nReqs)
+        }
+        const tokens = packet.tokens ?? []
+        const argmaxOut =
+          packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+            ? tokens.map(tok => tok + 1)
+            : []
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens: packet.totalTokens ?? tokens.length,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...tokens],
+          argmaxOut,
+          waveCycles: 4000,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new FusedAndTrieBatchAdapter({
+        guestDir: 'unused',
+        elfSha256: SAMPLE_ELF_SHA,
+        modelSha256: SAMPLE_MODEL_SHA,
+        mtpSha256: SAMPLE_MTP_SHA,
+        env: {
+          AIAH_METAL_BATCH_CONCURRENCY: '4',
+          AIAH_METAL_FUSED_MULTIREQ_DRAFT: '1',
+        },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{
+              readonly role?: string
+              readonly content: string
+            }>
+            const content =
+              msgs.find(m => m.role === 'user')?.content ??
+              msgs[0]?.content ??
+              ''
+            if (content.startsWith('diff --git')) {
+              return { prompt: content, tokens: [...sharedPrefix, 2000, 2001] }
+            }
+            const tag = content === 'NOVEL_A' ? 3000 : 4000
+            return { prompt: content, tokens: [...sharedPrefix, tag, tag + 1] }
+          }
+          if (op === 'tokenize') {
+            const text = String(payload['content'] ?? '')
+            // Map schema/diff fragments so diff_trie contains (2001, 2002) -> [2003, 2004, 2005, 2006]
+            if (text.includes('severity') || text.includes('src/auth.ts')) {
+              return { tokens: [2001, 2002, 2003, 2004, 2005, 2006] }
+            }
+            return { tokens: [5001, 5002, 5003] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            if (toks[0] === 2002) {
+              return {
+                content: '{"severity":"high","file":"src/auth.ts"}',
+              }
+            }
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    const [d1, d2, n1, n2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: diffPrompt }],
+        response_format: schemaFormat,
+        max_tokens: 9,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: diffPrompt }],
+        response_format: schemaFormat,
+        max_tokens: 9,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'NOVEL_A' }],
+        max_tokens: 9,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'NOVEL_B' }],
+        max_tokens: 9,
+      }),
+    ])
+
+    // Exact 0-ULP 9-token outputs across all 4 slots!
+    expect(d1.text).toBe('{"severity":"high","file":"src/auth.ts"}')
+    expect(d2.text).toBe('{"severity":"high","file":"src/auth.ts"}')
+    expect(n1.text).toBe('3002,3003,3004,3005,3006,3007,3008,3009,3010')
+    expect(n2.text).toBe('4002,4003,4004,4005,4006,4007,4008,4009,4010')
+
+    // Zero separate OP_DRAFT_MTP_BATCH round-trips: fused OP_DRAFT_AND_RUN_LOCKSTEP handled decode!
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH),
+    ).toHaveLength(0)
+    const fusedCalls = calls.filter(
+      c => c.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
+    )
+    expect(fusedCalls.length).toBeGreaterThanOrEqual(1)
+    // Wave 1 mixed: Slots 1 & 2 hit per-slot diff_trie (raw cnt=5, NO MTP flag!),
+    // while Slots 3 & 4 requested adaptive k=7 MTP (MULTIREQ_DRAFT_FLAG_MTP | 7)!
+    expect(fusedCalls[0]!.tokenCounts).toEqual([
+      5,
+      5,
+      MULTIREQ_DRAFT_FLAG_MTP | 7,
+      MULTIREQ_DRAFT_FLAG_MTP | 7,
+    ])
+    expect(adapter.getBatchDiffTrieStats().hits).toBeGreaterThanOrEqual(2)
+    expect(adapter.getBatchDiffTrieStats().drafted).toBeGreaterThanOrEqual(8)
+
+    // All 4 concurrent receipts verify deterministically!
+    for (const [res, prompt, expectedToks] of [
+      [
+        d1,
+        diffPrompt,
+        [2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 248_044],
+      ],
+      [
+        d2,
+        diffPrompt,
+        [2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 248_044],
+      ],
+      [n1, 'NOVEL_A', [3002, 3003, 3004, 3005, 3006, 3007, 3008, 3009, 3010]],
+      [n2, 'NOVEL_B', [4002, 4003, 4004, 4005, 4006, 4007, 4008, 4009, 4010]],
+    ] as const) {
+      expect(res.proof).toBeDefined()
+      expect(
+        verifyInferenceReceipt(res.proof!, {
+          elfSha256: SAMPLE_ELF_SHA,
+          modelSha256: SAMPLE_MODEL_SHA,
+          mtpSha256: SAMPLE_MTP_SHA,
+          isa: res.proof!.isa,
+          prompt,
+          output: res.text,
+          outputTokens: expectedToks,
+          zeroUlp: true,
+        }),
+      ).toBe(true)
+    }
+
+    // Also verify graceful fallback to 2-step OP_DRAFT_MTP_BATCH when fused op returns STATUS_ERROR!
+    calls.length = 0
+    failFusedOnce = true
+    const [fb1, fb2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'NOVEL_A' }],
+        max_tokens: 3,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'NOVEL_B' }],
+        max_tokens: 3,
+      }),
+    ])
+    expect(fb1.text).toBe('3002,3003,3004')
+    expect(fb2.text).toBe('4002,4003,4004')
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP),
+    ).toHaveLength(1)
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH).length,
+    ).toBeGreaterThanOrEqual(1)
+  })
+
+  it('throws guest_error when fused OP_DRAFT_AND_RUN_LOCKSTEP returns STATUS_DONE with non-zero nanMask (no silent retry)', async () => {
+    const calls: MultiReqWaveInput[] = []
+    const sharedPrefix = Array.from({ length: 16 }, (_v, idx) => 200 + idx)
+    const promptByKey: Record<string, number[]> = {
+      N1: [...sharedPrefix, 501, 502],
+      N2: [...sharedPrefix, 601, 602],
+    }
+
+    class NanFusedMultiReqAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      protected override canUseWarmMultiReqMtp(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        const tokens = [...(packet.tokens ?? [])]
+        const base = {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokens,
+          waveCycles: 2500,
+        }
+        if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+          return {
+            ...base,
+            totalTokens: tokens.length,
+            nanMask: 1,
+            tokenCounts: Array.from({ length: nReqs }, () => 1),
+            argmaxOut: Array.from({ length: nReqs }, () => 0),
+          }
+        }
+        return {
+          ...base,
+          totalTokens: packet.totalTokens ?? tokens.length,
+          nanMask: 0,
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          argmaxOut:
+            packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+              ? tokens.map(tok => tok + 1)
+              : [],
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new NanFusedMultiReqAdapter({
+        guestDir: 'unused',
+        env: {
+          AIAH_METAL_BATCH_CONCURRENCY: '4',
+          AIAH_METAL_FUSED_MULTIREQ_DRAFT: '1',
+        },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'N1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    const results = await Promise.allSettled([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'N1' }],
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'N2' }],
+        max_tokens: 4,
+      }),
+    ])
+    expect(results.every(r => r.status === 'rejected')).toBe(true)
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP),
+    ).toHaveLength(1)
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_DRAFT_MTP_BATCH),
+    ).toHaveLength(0)
+  })
+
+  it('skips OP_RESTORE_SHARED_SLOT0 for non-16-aligned cached checkpoints and hydrates pending deferredMtpBin', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-slot0-align-'))
+    cleanupDirs.push(dir)
+    const modelPath = join(dir, 'model.gguf')
+    writeFileSync(modelPath, Buffer.alloc(4096, 3))
+
+    const calls: MultiReqWaveInput[] = []
+    const unalignedSlot0 = Array.from({ length: 20 }, (_v, idx) => 300 + idx)
+    const promptByKey: Record<string, number[]> = {
+      U1: [...unalignedSlot0, 901, 902],
+      U2: [...unalignedSlot0, 951, 952],
+    }
+    let hydratedMtp = false
+
+    class UnalignedSlot0Adapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        calls.push(packet)
+        const nReqs = packet.nReqs ?? packet.slotIds.length
+        return {
+          magic: MULTIREQ_PERSISTENT_SENTINEL,
+          version: 1,
+          op: packet.op,
+          status: MULTIREQ_STATUS_DONE,
+          nReqs,
+          sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+          totalTokens: packet.totalTokens ?? packet.tokens?.length ?? 0,
+          nanMask: 0,
+          slotIds: [...packet.slotIds],
+          basePositions: [...(packet.basePositions ?? [])],
+          tokenCounts: [...(packet.tokenCounts ?? [])],
+          tokens: [...(packet.tokens ?? [])],
+          argmaxOut:
+            packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+              ? (packet.tokens ?? []).map(tok => tok + 1)
+              : [],
+          waveCycles: 1000,
+        }
+      }
+    }
+
+    const adapter = registerAdapter(
+      new UnalignedSlot0Adapter({
+        guestDir: dir,
+        modelPath,
+        context: 1024,
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '4' },
+        batchCoalesceWindowMs: 5,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const messages = payload['messages'] as Array<{
+              readonly content: string
+            }>
+            const key = messages[0]?.content ?? 'U1'
+            return { prompt: key, tokens: [...(promptByKey[key] ?? [])] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return { ready: true }
+        },
+      }),
+    )
+
+    adapter.prefixCache.prefixCacheEnabled = true
+    adapter.prefixCache.prefixModelIdentity = ['mock-model', 0, 1024]
+    adapter.prefixCache.machine.cache = {
+      model: ['mock-model', 0, 1024],
+      context: 1024,
+      abi: adapter.profile.prefixCacheAbi,
+      checkpoint: 20,
+      tokens: unalignedSlot0,
+    }
+    ;(
+      adapter.prefixCache as unknown as {
+        currentModelIdentityMatches: () => boolean
+      }
+    ).currentModelIdentityMatches = () => true
+    adapter.prefixCache.deferredPrefixBin = null
+    adapter.prefixCache.deferredMtpBin = {
+      binPath: join(dir, 'mtp.bin'),
+      checkpoint: 20,
+    }
+    ;(
+      adapter as unknown as {
+        _ensureWarmGuest: () => Promise<void>
+      }
+    )._ensureWarmGuest = async () => {}
+    adapter.prefixCache.hydrateWarmGuest = async () => {
+      hydratedMtp = true
+      adapter.prefixCache.deferredMtpBin = null
+    }
+
+    const [u1, u2] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U1' }],
+        max_tokens: 2,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'U2' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(u1.text).toBe('903,904')
+    expect(u2.text).toBe('953,954')
+    expect(hydratedMtp).toBe(true)
+    expect(
+      calls.filter(c => c.op === MULTIREQ_OP_RESTORE_SHARED_SLOT0),
+    ).toHaveLength(0)
+    expect(calls.filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)).toHaveLength(
+      1,
+    )
   })
 })

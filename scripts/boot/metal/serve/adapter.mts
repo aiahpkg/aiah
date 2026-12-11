@@ -28,13 +28,20 @@ import { fileURLToPath } from 'node:url'
 import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
+  encodeMultiReqPrefillExt,
+  MULTIREQ_DRAFT_FLAG_MTP,
+  MULTIREQ_MAX_PREFILL_TOKENS,
+  MULTIREQ_MAX_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
   MULTIREQ_OP_DRAFT_MTP_BATCH,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
+  MULTIREQ_OP_RESTORE_SHARED_SLOT0,
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_PREFILL_EXT_OFFSET,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
   SAMPLER_MULTIREQ_OFFSET,
@@ -87,6 +94,7 @@ import type { ModelFamilyProfile } from './constants.mts'
 import {
   DIFF_TRIE_MAX_BYTES,
   extractDiffTrieCandidates,
+  lookupDiffTrie,
   packDiffTrieBuffer,
 } from './diff-trie.mts'
 import {
@@ -270,6 +278,7 @@ export interface BatchCompletionRequest {
   readonly promptOpensThink: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
+  readonly diffTrie?: Uint8Array | null | undefined
 }
 
 export interface MetalAdapterOptions {
@@ -1319,7 +1328,7 @@ function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
 const MULTIREQ_MAX_SPEC_TOTAL = 32
 const MULTIREQ_MAX_SPEC_PER_REQ = 8
 const MULTIREQ_SHARED_PREFIX_MIN_LEN = 16
-const MULTIREQ_SPEC_MAX_DRAFT = 4
+const MULTIREQ_SPEC_MAX_DRAFT = 7
 const MULTIREQ_HISTORY_MAX_LEN = 2048
 
 interface BatchMultiReqSlotState {
@@ -1334,6 +1343,7 @@ interface BatchMultiReqSlotState {
   readonly reasoningBudget: number
   reasoningTokens: number
   readonly endThinkToken: number
+  readonly diffTrie: Uint8Array | null
 }
 
 function tokenSlicesEqual(a: readonly number[], b: readonly number[]): boolean {
@@ -2313,6 +2323,9 @@ export class MetalAdapter {
   private _diffTrieWritten = false
   private readonly _diffTrieCache = new Map<string, Uint8Array>()
   private _warmMtpReady = false
+  private _warmFusedMultiReqFailed = false
+  private _batchDiffTrieHits = 0
+  private _batchDiffTrieDrafted = 0
 
   static resolveDraftModelPath(
     guestDir: string,
@@ -2489,7 +2502,7 @@ export class MetalAdapter {
     })
   }
 
-  async prepareDiffTrieForPrompt(
+  async buildDiffTrieForPrompt(
     promptText: string,
     responseFormat?: ResponseFormat | null,
   ): Promise<Uint8Array | null> {
@@ -2501,7 +2514,6 @@ export class MetalAdapter {
       this._isDiffTrieDisabled() ||
       (!looksLikeCodeOrDiff(promptText) && !hasJsonSchema)
     ) {
-      this._clearPendingDiffTrie()
       return null
     }
     const candidates = extractDiffTrieCandidates(
@@ -2510,7 +2522,6 @@ export class MetalAdapter {
       responseFormat,
     )
     if (candidates.length === 0) {
-      this._clearPendingDiffTrie()
       return null
     }
     const cacheKey = createHash('sha256')
@@ -2520,10 +2531,21 @@ export class MetalAdapter {
     if (packed === null) {
       packed = await this._buildDiffTrieForCandidates(candidates)
       if (packed === null) {
-        this._clearPendingDiffTrie()
         return null
       }
       this._storeDiffTrieCache(cacheKey, packed)
+    }
+    return packed
+  }
+
+  async prepareDiffTrieForPrompt(
+    promptText: string,
+    responseFormat?: ResponseFormat | null,
+  ): Promise<Uint8Array | null> {
+    const packed = await this.buildDiffTrieForPrompt(promptText, responseFormat)
+    if (packed === null) {
+      this._clearPendingDiffTrie()
+      return null
     }
     this._pendingDiffTrie = packed
     this._writeDiffTrieToWarmShm(packed)
@@ -3155,6 +3177,20 @@ export class MetalAdapter {
         ...packet,
         status: packet.status ?? MULTIREQ_STATUS_PENDING,
       })
+      if (
+        packet.op === MULTIREQ_OP_PREFILL_SHARED &&
+        packet.tokens !== undefined &&
+        packet.tokens.length > MULTIREQ_MAX_TOKENS
+      ) {
+        const prefillExt = encodeMultiReqPrefillExt(packet.tokens)
+        pwriteAllSync(
+          samplerFd,
+          prefillExt,
+          SAMPLER_SYNC_BYTES +
+            SAMPLER_MULTIREQ_OFFSET +
+            MULTIREQ_PREFILL_EXT_OFFSET,
+        )
+      }
       pwriteAllSync(
         samplerFd,
         encoded,
@@ -3260,13 +3296,20 @@ export class MetalAdapter {
 
   private async _prefillSharedPrefixSlot0(
     prefixTokens: readonly number[],
+    startOffset = 0,
   ): Promise<void> {
+    if (startOffset === 0) {
+      this.prefixCache.machine.invalidate()
+    }
     for (
-      let offset = 0;
+      let offset = startOffset;
       offset < prefixTokens.length;
-      offset += MULTIREQ_MAX_SPEC_TOTAL
+      offset += MULTIREQ_MAX_PREFILL_TOKENS
     ) {
-      const chunk = prefixTokens.slice(offset, offset + MULTIREQ_MAX_SPEC_TOTAL)
+      const chunk = prefixTokens.slice(
+        offset,
+        offset + MULTIREQ_MAX_PREFILL_TOKENS,
+      )
       await this._runMultiReqChecked(
         {
           op: MULTIREQ_OP_PREFILL_SHARED,
@@ -3283,18 +3326,57 @@ export class MetalAdapter {
     }
   }
 
+  private _getReusableSlot0PrefixTokens(): readonly number[] | null {
+    const cache = this.prefixCache.machine.cache
+    if (
+      cache === null ||
+      !this.prefixCache.prefixCacheEnabled ||
+      !this.prefixCache.currentModelIdentityMatches()
+    ) {
+      return null
+    }
+    if (
+      cache.context !== this.context ||
+      cache.abi !== this._profile.prefixCacheAbi ||
+      !Number.isInteger(cache.checkpoint) ||
+      cache.checkpoint < MULTIREQ_SHARED_PREFIX_MIN_LEN ||
+      cache.checkpoint % 16 !== 0 ||
+      cache.checkpoint >= this.context ||
+      cache.tokens.length !== cache.checkpoint
+    ) {
+      return null
+    }
+    return cache.tokens
+  }
+
+  private async _ensureSlot0HydratedForBatch(): Promise<void> {
+    await this._awaitBackgroundHydration()
+    if (
+      this.prefixCache.deferredPrefixBin !== null ||
+      this.prefixCache.deferredMtpBin !== null
+    ) {
+      await this._ensureWarmGuest()
+      await this.prefixCache.hydrateWarmGuest()
+    }
+  }
+
   private _planNewBatchSlotPrefixes(
     newHandles: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
     hasExistingSlots: boolean,
   ): {
     readonly sharedPrefix: readonly number[]
     readonly perHandlePrefixLen: number[]
+    readonly slot0RestoreLen: number
   } {
     const prompts = newHandles.map(h => this._effectivePromptTokens(h))
     if (hasExistingSlots) {
       const loaded = this._batchSharedPrefixTokens
       if (loaded.length < MULTIREQ_SHARED_PREFIX_MIN_LEN) {
-        return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
+        return {
+          sharedPrefix: [],
+          perHandlePrefixLen: prompts.map(() => 0),
+          slot0RestoreLen: 0,
+        }
       }
       const perHandlePrefixLen = prompts.map(prompt =>
         prompt.length > loaded.length &&
@@ -3302,26 +3384,115 @@ export class MetalAdapter {
           ? loaded.length
           : 0,
       )
-      return { sharedPrefix: loaded, perHandlePrefixLen }
+      return { sharedPrefix: loaded, perHandlePrefixLen, slot0RestoreLen: 0 }
     }
-    if (prompts.length < 2) {
-      return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
-    }
+
     const first = prompts[0]!
-    let shared = first.length
-    let minLen = first.length
-    for (let i = 1; i < prompts.length; i++) {
-      const cur = prompts[i]!
-      shared = Math.min(shared, tokenLcp(first, cur))
-      minLen = Math.min(minLen, cur.length)
+    let commonCandidate = 0
+    if (prompts.length >= 2) {
+      let shared = first.length
+      let minLen = first.length
+      for (let i = 1; i < prompts.length; i++) {
+        const cur = prompts[i]!
+        shared = Math.min(shared, tokenLcp(first, cur))
+        minLen = Math.min(minLen, cur.length)
+      }
+      commonCandidate = Math.min(shared, minLen - 1)
     }
-    const candidate = Math.min(shared, minLen - 1)
-    if (candidate < MULTIREQ_SHARED_PREFIX_MIN_LEN) {
-      return { sharedPrefix: [], perHandlePrefixLen: prompts.map(() => 0) }
+
+    const slot0 = this._getReusableSlot0PrefixTokens()
+    if (slot0 !== null) {
+      const slot0Matches = prompts.map(
+        prompt =>
+          prompt.length > slot0.length &&
+          tokenLcp(prompt, slot0) >= slot0.length,
+      )
+      const allMatchSlot0 = slot0Matches.every(Boolean)
+      if (allMatchSlot0 && commonCandidate > slot0.length) {
+        return {
+          sharedPrefix: first.slice(0, commonCandidate),
+          perHandlePrefixLen: prompts.map(() => commonCandidate),
+          slot0RestoreLen: slot0.length,
+        }
+      }
+      if (slot0Matches.some(Boolean)) {
+        return {
+          sharedPrefix: slot0,
+          perHandlePrefixLen: slot0Matches.map(m => (m ? slot0.length : 0)),
+          slot0RestoreLen: slot0.length,
+        }
+      }
+    }
+
+    if (commonCandidate < MULTIREQ_SHARED_PREFIX_MIN_LEN) {
+      return {
+        sharedPrefix: [],
+        perHandlePrefixLen: prompts.map(() => 0),
+        slot0RestoreLen: 0,
+      }
     }
     return {
-      sharedPrefix: first.slice(0, candidate),
-      perHandlePrefixLen: prompts.map(() => candidate),
+      sharedPrefix: first.slice(0, commonCandidate),
+      perHandlePrefixLen: prompts.map(() => commonCandidate),
+      slot0RestoreLen: 0,
+    }
+  }
+
+  private async _hydrateBatchSharedPrefix(
+    sharedPrefix: readonly number[],
+    slot0RestoreLen: number,
+  ): Promise<void> {
+    if (slot0RestoreLen > 0) {
+      const restored = await this.runWarmMultiReqWave({
+        op: MULTIREQ_OP_RESTORE_SHARED_SLOT0,
+        nReqs: 1,
+        sharedPrefixLen: slot0RestoreLen,
+        totalTokens: 0,
+        slotIds: [0],
+      })
+      if (restored.status === MULTIREQ_STATUS_DONE && restored.nanMask === 0) {
+        if (sharedPrefix.length > slot0RestoreLen) {
+          await this._prefillSharedPrefixSlot0(sharedPrefix, slot0RestoreLen)
+        }
+        this._batchSharedPrefixTokens = sharedPrefix
+        return
+      }
+    }
+    await this._prefillSharedPrefixSlot0(sharedPrefix, 0)
+    this._batchSharedPrefixTokens = sharedPrefix
+  }
+
+  private _buildInitialBatchSlotState(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+    prompt: readonly number[],
+    prefixLen: number,
+  ): BatchMultiReqSlotState {
+    const history: number[] = []
+    if (prefixLen > 0) {
+      appendBoundedHistory(history, prompt.slice(0, prefixLen))
+    }
+    const endThinkToken =
+      handle.request.promptOpensThink && this._endThinkTokenId !== null
+        ? this._endThinkTokenId
+        : 0
+    const reasoningBudget = handle.request.promptOpensThink
+      ? handle.request.count < 320
+        ? Math.min(256, Math.max(0, handle.request.count - 64))
+        : 256
+      : 0
+    return {
+      slotId: handle.slotId,
+      pos: prefixLen,
+      sharedPrefixLen: prefixLen,
+      promptConsumed: prefixLen,
+      lastToken: this._endoftextTokenId,
+      history,
+      initialized: false,
+      inThinking: endThinkToken > 0,
+      reasoningBudget,
+      reasoningTokens: 0,
+      endThinkToken,
+      diffTrie: handle.request.diffTrie ?? null,
     }
   }
 
@@ -3335,16 +3506,16 @@ export class MetalAdapter {
       readonly prompt: readonly number[]
     }>
   > {
-    const { sharedPrefix, perHandlePrefixLen } = this._planNewBatchSlotPrefixes(
-      newHandles,
-      hasExistingSlots,
-    )
+    if (!hasExistingSlots && this.prefixCache.prefixCacheEnabled) {
+      await this._ensureSlot0HydratedForBatch()
+    }
+    const { sharedPrefix, perHandlePrefixLen, slot0RestoreLen } =
+      this._planNewBatchSlotPrefixes(newHandles, hasExistingSlots)
     if (
       sharedPrefix.length > 0 &&
       !tokenSlicesEqual(sharedPrefix, this._batchSharedPrefixTokens)
     ) {
-      await this._prefillSharedPrefixSlot0(sharedPrefix)
-      this._batchSharedPrefixTokens = sharedPrefix
+      await this._hydrateBatchSharedPrefix(sharedPrefix, slot0RestoreLen)
     }
 
     const snapshotSlotIds: number[] = []
@@ -3390,33 +3561,11 @@ export class MetalAdapter {
     for (let i = 0; i < newHandles.length; i++) {
       const handle = newHandles[i]!
       const prompt = this._effectivePromptTokens(handle)
-      const prefixLen = perHandlePrefixLen[i]!
-      const history: number[] = []
-      if (prefixLen > 0) {
-        appendBoundedHistory(history, prompt.slice(0, prefixLen))
-      }
-      const endThinkToken =
-        handle.request.promptOpensThink && this._endThinkTokenId !== null
-          ? this._endThinkTokenId
-          : 0
-      const reasoningBudget = handle.request.promptOpensThink
-        ? handle.request.count < 320
-          ? Math.min(256, Math.max(0, handle.request.count - 64))
-          : 256
-        : 0
-      const state: BatchMultiReqSlotState = {
-        slotId: handle.slotId,
-        pos: prefixLen,
-        sharedPrefixLen: prefixLen,
-        promptConsumed: prefixLen,
-        lastToken: this._endoftextTokenId,
-        history,
-        initialized: false,
-        inThinking: endThinkToken > 0,
-        reasoningBudget,
-        reasoningTokens: 0,
-        endThinkToken,
-      }
+      const state = this._buildInitialBatchSlotState(
+        handle,
+        prompt,
+        perHandlePrefixLen[i]!,
+      )
       this._batchMultiReqSlots.set(handle.requestId, state)
       admitted.push({ handle, state, prompt })
     }
@@ -3602,6 +3751,34 @@ export class MetalAdapter {
     return this._warmMtpReady
   }
 
+  protected canUseFusedMultiReqDraftRun(): boolean {
+    if (this._warmFusedMultiReqFailed) {
+      return false
+    }
+    const raw = (
+      this._env['AIAH_METAL_FUSED_MULTIREQ_DRAFT'] ?? ''
+    ).toLowerCase()
+    if (raw === '0' || raw === 'false') {
+      return false
+    }
+    if (raw === '1' || raw === 'true') {
+      return true
+    }
+    return (
+      this.runWarmMultiReqWave === MetalAdapter.prototype.runWarmMultiReqWave
+    )
+  }
+
+  getBatchDiffTrieStats(): {
+    readonly hits: number
+    readonly drafted: number
+  } {
+    return {
+      hits: this._batchDiffTrieHits,
+      drafted: this._batchDiffTrieDrafted,
+    }
+  }
+
   private async _draftMultiReqMtpBatch(
     sharedPrefixLen: number,
     groupItems: ReadonlyArray<{
@@ -3687,16 +3864,40 @@ export class MetalAdapter {
     )
   }
 
-  private async _planBatchMultiReqDrafts(
-    sharedPrefixLen: number,
+  private _lookupSlotDiffTrieDrafts(
+    state: BatchMultiReqSlotState,
+    maxDraft: number,
+  ): number[] {
+    if (state.diffTrie === null || maxDraft <= 0 || state.history.length < 2) {
+      return []
+    }
+    const prev2 = state.history[state.history.length - 2]!
+    const prev1 = state.history[state.history.length - 1]!
+    const raw = lookupDiffTrie(state.diffTrie, prev2, prev1, maxDraft)
+    if (raw.length === 0) {
+      return []
+    }
+    const out: number[] = []
+    for (let i = 0; i < raw.length; i++) {
+      const tok = raw[i]!
+      if (tok >= this._vocabSize) {
+        break
+      }
+      out.push(tok)
+    }
+    return out
+  }
+
+  private _collectBatchHostDrafts(
     groupItems: ReadonlyArray<{
       readonly handle: BatchSlotHandle<BatchCompletionRequest>
       readonly state: BatchMultiReqSlotState
     }>,
-  ): Promise<{
+  ): {
     readonly maxDraftCaps: number[]
     readonly candidateDrafts: number[][]
-  }> {
+    readonly mtpNeedIndices: number[]
+  } {
     const maxDraftCaps: number[] = []
     const candidateDrafts: number[][] = []
     const mtpNeedIndices: number[] = []
@@ -3710,29 +3911,108 @@ export class MetalAdapter {
         groupItems.length - i - 1,
         remainingBudgetTotal,
       )
-      const ngramDrafts = buildMultiReqNgramDrafts(state.history, maxDraft)
+      // Priority 1: per-slot n-gram from slot's own prompt+output history.
+      let bestDrafts = buildMultiReqNgramDrafts(state.history, maxDraft)
+      // Priority 1.5: per-slot schema & PR-diff symbol trie ahead of MTP.
+      if (bestDrafts.length < 2 && maxDraft >= 1) {
+        const trieDrafts = this._lookupSlotDiffTrieDrafts(state, maxDraft)
+        if (trieDrafts.length > bestDrafts.length) {
+          bestDrafts = trieDrafts
+          this._batchDiffTrieHits += 1
+          this._batchDiffTrieDrafted += trieDrafts.length
+        }
+      }
       maxDraftCaps.push(maxDraft)
-      candidateDrafts.push(ngramDrafts)
-      if (ngramDrafts.length < 2 && maxDraft >= 1 && state.pos >= 1) {
+      candidateDrafts.push(bestDrafts)
+      if (
+        bestDrafts.length < 2 &&
+        bestDrafts.length < maxDraft &&
+        maxDraft >= 1 &&
+        state.pos >= 1
+      ) {
         mtpNeedIndices.push(i)
       }
       remainingBudgetTotal -= 1 + maxDraft
     }
 
-    if (mtpNeedIndices.length > 0 && this.canUseWarmMultiReqMtp()) {
-      const mtpDrafts = await this._draftMultiReqMtpBatch(
-        sharedPrefixLen,
-        groupItems,
-        mtpNeedIndices,
-        maxDraftCaps,
-      )
-      for (const [idx, drafts] of mtpDrafts.entries()) {
-        if (drafts.length > candidateDrafts[idx]!.length) {
-          candidateDrafts[idx] = drafts
+    return { maxDraftCaps, candidateDrafts, mtpNeedIndices }
+  }
+
+  private async _tryRunFusedMultiReqDraftWave(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+    maxDraftCaps: readonly number[],
+    candidateDrafts: ReadonlyArray<readonly number[]>,
+    mtpNeedSet: ReadonlySet<number>,
+  ): Promise<{
+    readonly slotIds: number[]
+    readonly tokenCounts: number[]
+    readonly plannedDrafts: number[][]
+    readonly waveOut: MultiReqWaveOutput
+  } | null> {
+    const slotIds: number[] = []
+    const basePositions: number[] = []
+    const reqTokenCounts: number[] = []
+    const packedTokens: number[] = []
+
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      slotIds.push(handle.slotId)
+      basePositions.push(state.pos)
+      if (mtpNeedSet.has(i)) {
+        reqTokenCounts.push(MULTIREQ_DRAFT_FLAG_MTP | maxDraftCaps[i]!)
+        packedTokens.push(state.lastToken)
+      } else {
+        const drafts = candidateDrafts[i]!.slice(0, maxDraftCaps[i]!)
+        reqTokenCounts.push(1 + drafts.length)
+        packedTokens.push(state.lastToken)
+        for (const draftTok of drafts) {
+          packedTokens.push(draftTok)
         }
       }
     }
-    return { maxDraftCaps, candidateDrafts }
+
+    const waveOut = await this.runWarmMultiReqWave({
+      op: MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
+      nReqs: groupItems.length,
+      sharedPrefixLen,
+      totalTokens: packedTokens.length,
+      slotIds,
+      basePositions,
+      tokenCounts: reqTokenCounts,
+      tokens: packedTokens,
+    })
+    if (waveOut.status !== MULTIREQ_STATUS_DONE) {
+      this._warmFusedMultiReqFailed = true
+      return null
+    }
+    if (waveOut.nanMask !== 0) {
+      throw new AdapterError(
+        `Warm guest OP_DRAFT_AND_RUN_LOCKSTEP failed (status=${String(waveOut.status)}, nanMask=${String(waveOut.nanMask)})`,
+        502,
+        'guest_error',
+      )
+    }
+    const tokenCounts: number[] = []
+    const plannedDrafts: number[][] = []
+    let tokOff = 0
+    for (let i = 0; i < groupItems.length; i++) {
+      const cnt = waveOut.tokenCounts[i] ?? 1
+      tokenCounts.push(cnt)
+      plannedDrafts.push(waveOut.tokens.slice(tokOff + 1, tokOff + cnt))
+      tokOff += cnt
+    }
+    if (waveOut.argmaxOut.length < tokOff) {
+      throw new AdapterError(
+        `Warm guest fused speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${tokOff}`,
+        502,
+        'guest_error',
+      )
+    }
+    return { slotIds, tokenCounts, plannedDrafts, waveOut }
   }
 
   private async _decodeBatchMultiReqGroup(
@@ -3743,59 +4023,97 @@ export class MetalAdapter {
     }>,
     resultsByRequestId: Map<string, BatchStepResult<number>>,
   ): Promise<void> {
-    const { maxDraftCaps, candidateDrafts } =
-      await this._planBatchMultiReqDrafts(sharedPrefixLen, groupItems)
+    const { maxDraftCaps, candidateDrafts, mtpNeedIndices } =
+      this._collectBatchHostDrafts(groupItems)
 
-    const slotIds: number[] = []
-    const basePositions: number[] = []
-    const tokenCounts: number[] = []
-    const packedTokens: number[] = []
-    const plannedDrafts: number[][] = []
-    let remainingTotal = MULTIREQ_MAX_SPEC_TOTAL
+    let slotIds: number[] = []
+    let tokenCounts: number[] = []
+    let plannedDrafts: number[][] = []
+    let waveOut: MultiReqWaveOutput | null = null
 
-    for (let i = 0; i < groupItems.length; i++) {
-      const { handle, state } = groupItems[i]!
-      const slotsAfter = groupItems.length - i - 1
-      const maxAllowed = Math.max(
-        0,
-        Math.min(
-          maxDraftCaps[i]!,
-          remainingTotal - 1 - slotsAfter,
-          MULTIREQ_MAX_SPEC_PER_REQ - 1,
-        ),
+    if (
+      mtpNeedIndices.length > 0 &&
+      this.canUseWarmMultiReqMtp() &&
+      this.canUseFusedMultiReqDraftRun()
+    ) {
+      const fused = await this._tryRunFusedMultiReqDraftWave(
+        sharedPrefixLen,
+        groupItems,
+        maxDraftCaps,
+        candidateDrafts,
+        new Set(mtpNeedIndices),
       )
-      const drafts = candidateDrafts[i]!.slice(0, maxAllowed)
-      const cnt = 1 + drafts.length
-      slotIds.push(handle.slotId)
-      basePositions.push(state.pos)
-      tokenCounts.push(cnt)
-      packedTokens.push(state.lastToken)
-      for (const draftTok of drafts) {
-        packedTokens.push(draftTok)
+      if (fused !== null) {
+        slotIds = fused.slotIds
+        tokenCounts = fused.tokenCounts
+        plannedDrafts = fused.plannedDrafts
+        waveOut = fused.waveOut
       }
-      plannedDrafts.push(drafts)
-      remainingTotal -= cnt
     }
 
-    const waveOut = await this._runMultiReqChecked(
-      {
-        op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
-        nReqs: groupItems.length,
-        sharedPrefixLen,
-        totalTokens: packedTokens.length,
-        slotIds,
-        basePositions,
-        tokenCounts,
-        tokens: packedTokens,
-      },
-      'OP_RUN_LOCKSTEP_SPEC',
-    )
-    if (waveOut.argmaxOut.length < packedTokens.length) {
-      throw new AdapterError(
-        `Warm guest speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
-        502,
-        'guest_error',
+    if (waveOut === null) {
+      if (mtpNeedIndices.length > 0 && this.canUseWarmMultiReqMtp()) {
+        const mtpDrafts = await this._draftMultiReqMtpBatch(
+          sharedPrefixLen,
+          groupItems,
+          mtpNeedIndices,
+          maxDraftCaps,
+        )
+        for (const [idx, drafts] of mtpDrafts.entries()) {
+          if (drafts.length > candidateDrafts[idx]!.length) {
+            candidateDrafts[idx] = drafts
+          }
+        }
+      }
+
+      const basePositions: number[] = []
+      const packedTokens: number[] = []
+      let remainingTotal = MULTIREQ_MAX_SPEC_TOTAL
+
+      for (let i = 0; i < groupItems.length; i++) {
+        const { handle, state } = groupItems[i]!
+        const slotsAfter = groupItems.length - i - 1
+        const maxAllowed = Math.max(
+          0,
+          Math.min(
+            maxDraftCaps[i]!,
+            remainingTotal - 1 - slotsAfter,
+            MULTIREQ_MAX_SPEC_PER_REQ - 1,
+          ),
+        )
+        const drafts = candidateDrafts[i]!.slice(0, maxAllowed)
+        const cnt = 1 + drafts.length
+        slotIds.push(handle.slotId)
+        basePositions.push(state.pos)
+        tokenCounts.push(cnt)
+        packedTokens.push(state.lastToken)
+        for (const draftTok of drafts) {
+          packedTokens.push(draftTok)
+        }
+        plannedDrafts.push(drafts)
+        remainingTotal -= cnt
+      }
+
+      waveOut = await this._runMultiReqChecked(
+        {
+          op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+          nReqs: groupItems.length,
+          sharedPrefixLen,
+          totalTokens: packedTokens.length,
+          slotIds,
+          basePositions,
+          tokenCounts,
+          tokens: packedTokens,
+        },
+        'OP_RUN_LOCKSTEP_SPEC',
       )
+      if (waveOut.argmaxOut.length < packedTokens.length) {
+        throw new AdapterError(
+          `Warm guest speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
+          502,
+          'guest_error',
+        )
+      }
     }
 
     const acceptCounts: number[] = []
@@ -3951,6 +4269,7 @@ export class MetalAdapter {
     readonly tokens: number[]
     readonly promptText: string
     readonly promptOpensThink: boolean
+    readonly diffTrie: Uint8Array | null
   }> {
     const tokAcquired = await this.transactionLock.acquire(this.lockTimeoutMs)
     if (!tokAcquired) {
@@ -3969,10 +4288,15 @@ export class MetalAdapter {
         this._lastPromptText.length > 0
           ? this._lastPromptText
           : stableStringify(validated.messages)
+      const diffTrie = await this.buildDiffTrieForPrompt(
+        promptText,
+        validated.responseFormat,
+      )
       return {
         tokens,
         promptText,
         promptOpensThink: this.lastPromptOpensThink,
+        diffTrie,
       }
     } finally {
       this.transactionLock.release()
@@ -3990,7 +4314,7 @@ export class MetalAdapter {
     if (callbacks?.signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
     }
-    const { tokens, promptText, promptOpensThink } =
+    const { tokens, promptText, promptOpensThink, diffTrie } =
       await this._tokenizePromptSerialized(validated)
     if (callbacks?.signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
@@ -4031,6 +4355,7 @@ export class MetalAdapter {
       promptOpensThink,
       reuseCheckpoint: 0,
       saveCheckpoint: 0,
+      diffTrie,
     }
     const runResult = await scheduler.submit(batchReq, {
       startPos: tokens.length,
@@ -4791,6 +5116,7 @@ export class MetalAdapter {
     this._warmVcpus = null
     this._warmIsa = null
     this._warmMtpReady = false
+    this._warmFusedMultiReqFailed = false
     this._pendingHintTokens = []
     this._pendingHintKey = null
     this._pendingClearHints = false

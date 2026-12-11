@@ -1240,20 +1240,8 @@ static inline void gemma_matvec_rows_1tok_dst(Tensor t, unsigned r_start,
     for (; r < r_end; r++, o++)
       dst[o] = dot_q4_0(base + (size_t)r * row_bytes, t.width);
   } else if (t.type == GGML_TYPE_Q8_0) {
-    for (; r + 3u < r_end; r += 4u, o += 4u) {
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
-      const uint8_t *np0 =
-          (r + 7u < r_end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q8_0_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                        p0 + row_bytes * 3u, t.width, np0, row_bytes, &dst[o],
-                        &dst[o + 1u], &dst[o + 2u], &dst[o + 3u]);
-    }
-    for (; r + 1u < r_end; r += 2u, o += 2u) {
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
-      dot_q8_0_2rows(p0, p0 + row_bytes, t.width, &dst[o], &dst[o + 1u]);
-    }
-    if (r < r_end)
-      dst[o] = dot_q8_0(base + (size_t)r * row_bytes, t.width);
+    matvec_q8_0_range_packed_dst(base, row_bytes, r_start, r_end, t.width,
+                                 act_q8_0, act_q8_0_scale, act_q8_0_xsum, dst);
   } else if (t.type == GGML_TYPE_BF16) {
     for (; r + 3u < r_end; r += 4u, o += 4u) {
       const uint8_t *p0 = base + (size_t)r * row_bytes;
@@ -1383,17 +1371,17 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
     } else {
       unsigned r = start;
       if (t.type == GGML_TYPE_Q8_0) {
-        for (; r + 3u < end; r += 4u) {
-          float b4[4];
-          const uint8_t *p0 = base + (size_t)r * row_bytes;
-          const uint8_t *np0 =
-              (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-          dot_q8_0_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                            p0 + row_bytes * 3u, t.width, np0, row_bytes,
-                            &b4[0], &b4[1], &b4[2], &b4[3]);
-          for (unsigned k = 0u; k < 4u; k++) {
-            float v = b4[k];
-            unsigned id = r + k;
+        for (unsigned s = r; s < end; s += 64u) {
+          unsigned e = s + 64u;
+          if (e > end)
+            e = end;
+          float lbuf[64] __attribute__((aligned(64)));
+          matvec_q8_0_range_packed_dst(base, row_bytes, s, e, t.width, act_q8_0,
+                                       act_q8_0_scale, act_q8_0_xsum, lbuf);
+          unsigned cnt = e - s;
+          for (unsigned k = 0u; k < cnt; k++) {
+            float v = lbuf[k];
+            unsigned id = s + k;
             if (v != v) {
               local_nan = 1;
               continue;
@@ -1406,21 +1394,6 @@ static void gemma_lm_head_1tok_direct(unsigned tid, float *logits_out) {
               local_best_id = id;
               local_found = 1;
             }
-          }
-        }
-        for (; r < end; r++) {
-          float v = dot_q8_0(base + (size_t)r * row_bytes, t.width);
-          if (v != v) {
-            local_nan = 1;
-            continue;
-          }
-          if (ignore_eos && aiah_is_eos_id(r))
-            continue;
-          if (!local_found || v > local_best_val ||
-              (v == local_best_val && r < local_best_id)) {
-            local_best_val = v;
-            local_best_id = r;
-            local_found = 1;
           }
         }
       } else if (t.type == GGML_TYPE_Q4_0_4X8) {
@@ -1870,7 +1843,7 @@ static void gemma_ffn_geglu_batch_direct(unsigned tid, Tensor tg, Tensor tu,
   }
 }
 
-static void gemma_lm_head_batch_spec_worker(unsigned tid);
+static void gemma_lm_head_batch_spec_worker(unsigned tid, unsigned *sense);
 
 typedef struct {
   const unsigned *tokens;
@@ -2289,19 +2262,33 @@ static void gemma_forward_batch_worker(unsigned tid) {
       gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, on);
       gemma_prepare_batch_slot(g_embeddings.type, g_normed_batch[b], b,
                                g_embeddings.width);
+      if (b == 0u && g_embeddings.type == GGML_TYPE_Q8_0 &&
+          g_embeddings.width <= QUANT_Q8_0_T_MAX_WIDTH &&
+          (g_embeddings.width & 63u) == 0u) {
+        prepare_q8_0_into(g_normed_batch[0], act_q8_0_batch[0],
+                          act_q8_0_scale_batch[0], act_q8_0_xsum_batch[0],
+                          g_embeddings.width);
+      }
     }
     smp_barrier_reset(&sense);
-    gemma_lm_head_batch_spec_worker(tid);
+    gemma_lm_head_batch_spec_worker(tid, &sense);
   }
 }
 
 // ---------------------------------------------------------------------------
-// Single-dispatch 4-vCPU batched speculative LM head
+// Single-dispatch 4-vCPU batched speculative LM head with B3 exact early-
+// mismatch suffix pruning (0-ULP bit-exact parity)
 // ---------------------------------------------------------------------------
 typedef struct {
   unsigned batch_n;
   int ignore_eos;
   float *slot0_logits;
+  unsigned prune_start;
+  unsigned prune_end;
+  unsigned active_limit __attribute__((aligned(64)));
+  unsigned draft_tok[AIAH_PREFILL_BATCH];
+  float draft_logit[AIAH_PREFILL_BATCH];
+  int draft_valid[AIAH_PREFILL_BATCH];
   unsigned best_id[AIAH_PREFILL_BATCH];
   float best_val[AIAH_PREFILL_BATCH];
   int found[AIAH_PREFILL_BATCH];
@@ -2309,160 +2296,178 @@ typedef struct {
 } GemmaSpecLmCtx;
 
 static GemmaSpecLmCtx g_spec_lm_ctx;
+static unsigned g_spec_prune_cap = 0xffffffffu;
 
-static void gemma_lm_head_batch_spec_worker(unsigned tid) {
-  Tensor t = g_embeddings;
-  unsigned n_vocab = t.rows;
-  unsigned batch_n = g_spec_lm_ctx.batch_n;
-  int ignore_eos = g_spec_lm_ctx.ignore_eos;
-  float *slot0 = g_spec_lm_ctx.slot0_logits;
-#ifndef AIAH_HOST_TEST
+static inline __attribute__((unused)) void
+gemma_spec_set_prune_cap(unsigned max_prune_end) {
+  g_spec_prune_cap = max_prune_end;
+}
+
+static inline void gemma_lm_shrink_active_limit(unsigned new_lim) {
+  unsigned cur = __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+  while (new_lim < cur) {
+    if (__atomic_compare_exchange_n(&g_spec_lm_ctx.active_limit, &cur, new_lim,
+                                    1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+      return;
+    }
+  }
+}
+
+static inline unsigned gemma_lm_check_prune(unsigned cur_n,
+                                            const unsigned *local_id,
+                                            const float *local_val,
+                                            const int *local_found) {
+  unsigned p_start = g_spec_lm_ctx.prune_start;
+  unsigned p_end = g_spec_lm_ctx.prune_end;
+  if (cur_n <= 1u || p_start >= p_end)
+    return cur_n;
+  if (p_end > cur_n - 1u)
+    p_end = cur_n - 1u;
+  for (unsigned b = p_start; b < p_end; b++) {
+    if (!g_spec_lm_ctx.draft_valid[b] || !local_found[b])
+      continue;
+    unsigned dtok = g_spec_lm_ctx.draft_tok[b];
+    if (local_id[b] == dtok)
+      continue;
+    float dval = g_spec_lm_ctx.draft_logit[b];
+    if (local_val[b] > dval || (local_val[b] == dval && local_id[b] < dtok)) {
+      unsigned new_lim = b + 1u;
+      gemma_lm_shrink_active_limit(new_lim);
+      return new_lim;
+    }
+  }
+  return cur_n;
+}
+
+static float gemma_spec_eval_draft_row(Tensor t, unsigned row, unsigned b) {
   size_t row_bytes = tensor_row_bytes(t.width, t.type);
   const uint8_t *base = weights_base + t.offset;
-#endif
-
-  unsigned local_id[AIAH_PREFILL_BATCH];
-  float local_val[AIAH_PREFILL_BATCH];
-  int local_found[AIAH_PREFILL_BATCH];
-  int local_nan[AIAH_PREFILL_BATCH];
-  for (unsigned b = 0u; b < batch_n; b++) {
-    local_id[b] = 0u;
-    local_val[b] = -1e30f;
-    local_found[b] = 0;
-    local_nan[b] = 0;
+  if (t.type == GGML_TYPE_Q8_0) {
+    const uint8_t *p = base + (size_t)row * row_bytes;
+    if (t.width <= QUANT_Q8_0_T_MAX_WIDTH && (t.width & 63u) == 0u)
+      return dot_q8_0_t_slot(p, b, t.width);
+    return dot_q8_0_at(p, t.width, b);
   }
+  if (t.type == GGML_TYPE_Q4_0_4X8) {
+    size_t tile_bytes = row_bytes * 4u;
+    const Q4_0_4x8Blk *blks =
+        (const Q4_0_4x8Blk *)(base + (size_t)(row >> 2) * tile_bytes);
+    float v4[4];
+    dot_q4_0_4x8_4rows_at(blks, act_q8_0_batch[b], act_q8_0_4x8_batch[b],
+                          act_q8_0_scale_batch[b], act_q8_0_xsum_batch[b],
+                          t.width, &v4[0], &v4[1], &v4[2], &v4[3]);
+    return v4[row & 3u];
+  }
+  if (t.type == GGML_TYPE_Q4_0) {
+    return dot_q4_0_at(base + (size_t)row * row_bytes, act_q8_0_batch[b],
+                       act_q8_0_scale_batch[b], act_q8_0_xsum_batch[b],
+                       t.width);
+  }
+  float tmp_vals[AIAH_PREFILL_BATCH];
+  matvec_batch_range_direct(t, row, row + 1u, tmp_vals, row, 1u, b + 1u);
+  return tmp_vals[b];
+}
 
+static inline void gemma_lm_spec_scan_range(
+    Tensor t, const uint8_t *base, size_t row_bytes, unsigned start,
+    unsigned end, int ignore_eos, float *slot0, unsigned *cur_n_io,
+    unsigned *local_id, float *local_val, int *local_found, int *local_nan) {
   float t4[AIAH_PREFILL_BATCH][4] __attribute__((aligned(16)));
-  int did_static = 0;
-  unsigned start, end;
-  while (smp_next_range(tid, n_vocab, 4u, 512u, &did_static, &start, &end)) {
-    unsigned r = start;
+  float lbuf[64] __attribute__((aligned(64)));
+  unsigned cur_n = *cur_n_io;
+  unsigned r = start;
 #ifndef AIAH_HOST_TEST
-    if (t.type == GGML_TYPE_Q8_0 && batch_n <= 16u &&
-        (t.width & 63u) == 0u && t.width <= QUANT_Q8_0_T_MAX_WIDTH &&
-        (use_avx512_vnni || (use_avx2 && use_fma && use_f16c))) {
-      for (; r + 3u < end; r += 4u) {
-        const uint8_t *p0 = base + (size_t)r * row_bytes;
-        const uint8_t *np0 =
-            (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-        if (use_avx512_vnni) {
-          dot_q8_0_4rows_spec_strided_avx512_vnni(
-              p0, row_bytes, t.width, batch_n, np0, row_bytes, &t4[0][0], 4u);
-        } else {
-          dot_q8_0_4rows_spec_strided_avx2(p0, row_bytes, t.width, batch_n, np0,
-                                           row_bytes, &t4[0][0], 4u);
-        }
-        if (slot0 != (float *)0) {
-          slot0[r + 0u] = t4[0][0];
-          slot0[r + 1u] = t4[0][1];
-          slot0[r + 2u] = t4[0][2];
-          slot0[r + 3u] = t4[0][3];
-        }
-        for (unsigned b = 0u; b < batch_n; b++) {
-          for (unsigned k = 0u; k < 4u; k++) {
-            float v = t4[b][k];
-            unsigned id = r + k;
-            if (v != v) {
-              local_nan[b] = 1;
-              continue;
-            }
-            if (ignore_eos && aiah_is_eos_id(id))
-              continue;
-            if (!local_found[b] || v > local_val[b] ||
-                (v == local_val[b] && id < local_id[b])) {
-              local_val[b] = v;
-              local_id[b] = id;
-              local_found[b] = 1;
-            }
-          }
-        }
+  if (cur_n == 1u && t.type == GGML_TYPE_Q8_0) {
+    for (unsigned s = r; s < end; s += 64u) {
+      unsigned e = s + 64u;
+      if (e > end)
+        e = end;
+      matvec_q8_0_range_packed_dst(base, row_bytes, s, e, t.width,
+                                   act_q8_0_batch[0], act_q8_0_scale_batch[0],
+                                   act_q8_0_xsum_batch[0], lbuf);
+      unsigned cnt = e - s;
+      if (slot0 != (float *)0) {
+        for (unsigned k = 0u; k < cnt; k++)
+          slot0[s + k] = lbuf[k];
       }
-    } else if (t.type == GGML_TYPE_Q4_0_4X8) {
-      size_t tile_bytes = row_bytes * 4u;
-      for (; r + 3u < end; r += 4u) {
-        const Q4_0_4x8Blk *blks =
-            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-        dot_q4_0_4x8_4rows_batch(blks, t.width, batch_n, &t4[0][0], 4u);
-        if (slot0 != (float *)0) {
-          slot0[r + 0u] = t4[0][0];
-          slot0[r + 1u] = t4[0][1];
-          slot0[r + 2u] = t4[0][2];
-          slot0[r + 3u] = t4[0][3];
+      for (unsigned k = 0u; k < cnt; k++) {
+        float v = lbuf[k];
+        unsigned id = s + k;
+        if (v != v) {
+          local_nan[0] = 1;
+          continue;
         }
-        for (unsigned b = 0u; b < batch_n; b++) {
-          for (unsigned k = 0u; k < 4u; k++) {
-            float v = t4[b][k];
-            unsigned id = r + k;
-            if (v != v) {
-              local_nan[b] = 1;
-              continue;
-            }
-            if (ignore_eos && aiah_is_eos_id(id))
-              continue;
-            if (!local_found[b] || v > local_val[b] ||
-                (v == local_val[b] && id < local_id[b])) {
-              local_val[b] = v;
-              local_id[b] = id;
-              local_found[b] = 1;
-            }
-          }
-        }
-      }
-    } else if (t.type == GGML_TYPE_Q4_0 &&
-               (use_avx512_vnni || (use_avx2 && use_f16c))) {
-      for (; r + 3u < end; r += 4u) {
-        const uint8_t *p0 = base + (size_t)r * row_bytes;
-        if (use_avx512_vnni) {
-          dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, t.width, batch_n,
-                                           &t4[0][0], 4u);
-        } else if (batch_n >= 5u && batch_n <= 8u) {
-          dot_q4_0_2rows_batch_avx2(p0, row_bytes, t.width, batch_n, &t4[0][0],
-                                    4u);
-          dot_q4_0_2rows_batch_avx2(p0 + row_bytes * 2u, row_bytes, t.width,
-                                    batch_n, &t4[0][2], 4u);
-        } else {
-          dot_q4_0_4rows_batch_avx2(p0, row_bytes, t.width, batch_n, &t4[0][0],
-                                    4u);
-        }
-        if (slot0 != (float *)0) {
-          slot0[r + 0u] = t4[0][0];
-          slot0[r + 1u] = t4[0][1];
-          slot0[r + 2u] = t4[0][2];
-          slot0[r + 3u] = t4[0][3];
-        }
-        for (unsigned b = 0u; b < batch_n; b++) {
-          for (unsigned k = 0u; k < 4u; k++) {
-            float v = t4[b][k];
-            unsigned id = r + k;
-            if (v != v) {
-              local_nan[b] = 1;
-              continue;
-            }
-            if (ignore_eos && aiah_is_eos_id(id))
-              continue;
-            if (!local_found[b] || v > local_val[b] ||
-                (v == local_val[b] && id < local_id[b])) {
-              local_val[b] = v;
-              local_id[b] = id;
-              local_found[b] = 1;
-            }
-          }
+        if (ignore_eos && aiah_is_eos_id(id))
+          continue;
+        if (!local_found[0] || v > local_val[0] ||
+            (v == local_val[0] && id < local_id[0])) {
+          local_val[0] = v;
+          local_id[0] = id;
+          local_found[0] = 1;
         }
       }
     }
-#endif
-    for (; r < end; r += 4u) {
-      unsigned r_end = r + 4u;
-      if (r_end > end)
-        r_end = end;
-      unsigned cnt = r_end - r;
-      matvec_batch_range_direct(t, r, r_end, &t4[0][0], r, 4u, batch_n);
+    if (slot0 != (float *)0)
+      gemma_apply_softcap_vec(slot0 + start, end - start);
+    return;
+  }
+  if (cur_n == 1u && t.type == GGML_TYPE_Q4_0_4X8) {
+    for (unsigned s = r; s < end; s += 64u) {
+      unsigned e = s + 64u;
+      if (e > end)
+        e = end;
+      matvec_q4_0_4x8_range_packed_dst(
+          base, row_bytes, s, e, t.width, act_q8_0_batch[0],
+          act_q8_0_4x8_batch[0], act_q8_0_scale_batch[0],
+          act_q8_0_xsum_batch[0], lbuf);
+      unsigned cnt = e - s;
       if (slot0 != (float *)0) {
         for (unsigned k = 0u; k < cnt; k++)
-          slot0[r + k] = t4[0][k];
+          slot0[s + k] = lbuf[k];
       }
-      for (unsigned b = 0u; b < batch_n; b++) {
-        for (unsigned k = 0u; k < cnt; k++) {
+      for (unsigned k = 0u; k < cnt; k++) {
+        float v = lbuf[k];
+        unsigned id = s + k;
+        if (v != v) {
+          local_nan[0] = 1;
+          continue;
+        }
+        if (ignore_eos && aiah_is_eos_id(id))
+          continue;
+        if (!local_found[0] || v > local_val[0] ||
+            (v == local_val[0] && id < local_id[0])) {
+          local_val[0] = v;
+          local_id[0] = id;
+          local_found[0] = 1;
+        }
+      }
+    }
+    if (slot0 != (float *)0)
+      gemma_apply_softcap_vec(slot0 + start, end - start);
+    return;
+  }
+  if (t.type == GGML_TYPE_Q8_0 && cur_n <= 16u && (t.width & 63u) == 0u &&
+      t.width <= QUANT_Q8_0_T_MAX_WIDTH &&
+      (use_avx512_vnni || (use_avx2 && use_fma && use_f16c))) {
+    for (; r + 3u < end; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      const uint8_t *np0 =
+          (r + 7u < end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
+      if (use_avx512_vnni) {
+        dot_q8_0_4rows_spec_strided_avx512_vnni(
+            p0, row_bytes, t.width, cur_n, np0, row_bytes, &t4[0][0], 4u);
+      } else {
+        dot_q8_0_4rows_spec_strided_avx2(p0, row_bytes, t.width, cur_n, np0,
+                                         row_bytes, &t4[0][0], 4u);
+      }
+      if (slot0 != (float *)0) {
+        slot0[r + 0u] = t4[0][0];
+        slot0[r + 1u] = t4[0][1];
+        slot0[r + 2u] = t4[0][2];
+        slot0[r + 3u] = t4[0][3];
+      }
+      for (unsigned b = 0u; b < cur_n; b++) {
+        for (unsigned k = 0u; k < 4u; k++) {
           float v = t4[b][k];
           unsigned id = r + k;
           if (v != v) {
@@ -2480,8 +2485,208 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid) {
         }
       }
     }
-    if (slot0 != (float *)0)
-      gemma_apply_softcap_vec(slot0 + start, end - start);
+  } else if (t.type == GGML_TYPE_Q4_0_4X8) {
+    size_t tile_bytes = row_bytes * 4u;
+    for (; r + 3u < end; r += 4u) {
+      const Q4_0_4x8Blk *blks =
+          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+      dot_q4_0_4x8_4rows_batch(blks, t.width, cur_n, &t4[0][0], 4u);
+      if (slot0 != (float *)0) {
+        slot0[r + 0u] = t4[0][0];
+        slot0[r + 1u] = t4[0][1];
+        slot0[r + 2u] = t4[0][2];
+        slot0[r + 3u] = t4[0][3];
+      }
+      for (unsigned b = 0u; b < cur_n; b++) {
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = t4[b][k];
+          unsigned id = r + k;
+          if (v != v) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(id))
+            continue;
+          if (!local_found[b] || v > local_val[b] ||
+              (v == local_val[b] && id < local_id[b])) {
+            local_val[b] = v;
+            local_id[b] = id;
+            local_found[b] = 1;
+          }
+        }
+      }
+    }
+  } else if (t.type == GGML_TYPE_Q4_0 &&
+             (use_avx512_vnni || (use_avx2 && use_f16c))) {
+    for (; r + 3u < end; r += 4u) {
+      const uint8_t *p0 = base + (size_t)r * row_bytes;
+      if (use_avx512_vnni) {
+        dot_q4_0_4rows_batch_avx512_vnni(p0, row_bytes, t.width, cur_n,
+                                         &t4[0][0], 4u);
+      } else if (cur_n >= 5u && cur_n <= 8u) {
+        dot_q4_0_2rows_batch_avx2(p0, row_bytes, t.width, cur_n, &t4[0][0], 4u);
+        dot_q4_0_2rows_batch_avx2(p0 + row_bytes * 2u, row_bytes, t.width,
+                                  cur_n, &t4[0][2], 4u);
+      } else {
+        dot_q4_0_4rows_batch_avx2(p0, row_bytes, t.width, cur_n, &t4[0][0], 4u);
+      }
+      if (slot0 != (float *)0) {
+        slot0[r + 0u] = t4[0][0];
+        slot0[r + 1u] = t4[0][1];
+        slot0[r + 2u] = t4[0][2];
+        slot0[r + 3u] = t4[0][3];
+      }
+      for (unsigned b = 0u; b < cur_n; b++) {
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = t4[b][k];
+          unsigned id = r + k;
+          if (v != v) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(id))
+            continue;
+          if (!local_found[b] || v > local_val[b] ||
+              (v == local_val[b] && id < local_id[b])) {
+            local_val[b] = v;
+            local_id[b] = id;
+            local_found[b] = 1;
+          }
+        }
+      }
+    }
+  }
+#else
+  (void)base;
+  (void)row_bytes;
+  (void)lbuf;
+#endif
+  for (; r < end; r += 4u) {
+    unsigned r_end = r + 4u;
+    if (r_end > end)
+      r_end = end;
+    unsigned cnt = r_end - r;
+    matvec_batch_range_direct(t, r, r_end, &t4[0][0], r, 4u, cur_n);
+    if (slot0 != (float *)0) {
+      for (unsigned k = 0u; k < cnt; k++)
+        slot0[r + k] = t4[0][k];
+    }
+    for (unsigned b = 0u; b < cur_n; b++) {
+      for (unsigned k = 0u; k < cnt; k++) {
+        float v = t4[b][k];
+        unsigned id = r + k;
+        if (v != v) {
+          local_nan[b] = 1;
+          continue;
+        }
+        if (ignore_eos && aiah_is_eos_id(id))
+          continue;
+        if (!local_found[b] || v > local_val[b] ||
+            (v == local_val[b] && id < local_id[b])) {
+          local_val[b] = v;
+          local_id[b] = id;
+          local_found[b] = 1;
+        }
+      }
+    }
+  }
+  if (slot0 != (float *)0)
+    gemma_apply_softcap_vec(slot0 + start, end - start);
+  if (cur_n > 1u) {
+    unsigned pruned =
+        gemma_lm_check_prune(cur_n, local_id, local_val, local_found);
+    unsigned shared_lim =
+        __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+    *cur_n_io = pruned < shared_lim ? pruned : shared_lim;
+  }
+}
+
+static void gemma_lm_head_batch_spec_worker(unsigned tid, unsigned *sense) {
+  Tensor t = g_embeddings;
+  unsigned n_vocab = t.rows;
+  unsigned batch_n = g_spec_lm_ctx.batch_n;
+  int ignore_eos = g_spec_lm_ctx.ignore_eos;
+  float *slot0 = g_spec_lm_ctx.slot0_logits;
+  unsigned nw = ap_workers + 1u;
+  size_t row_bytes = tensor_row_bytes(t.width, t.type);
+  const uint8_t *base = weights_base + t.offset;
+
+  // Stage 0 (B3 Draft-First Pre-Pass): evaluate the exact 1-row draft logit
+  // for each prunable slot in parallel (~0.002 ms total) before scanning the
+  // 262,144-row vocabulary so rejected suffix slots prune within <1% of vocab.
+  unsigned p_start = g_spec_lm_ctx.prune_start;
+  unsigned p_end = g_spec_lm_ctx.prune_end;
+  if (p_start < p_end) {
+    for (unsigned b = p_start + tid; b < p_end; b += nw) {
+      unsigned dtok = g_batch_ctx.tokens[b + 1u];
+      if (dtok < n_vocab && !(ignore_eos && aiah_is_eos_id(dtok))) {
+        float dv = gemma_spec_eval_draft_row(t, dtok, b);
+        if (dv == dv) {
+          g_spec_lm_ctx.draft_tok[b] = dtok;
+          g_spec_lm_ctx.draft_logit[b] = dv;
+          g_spec_lm_ctx.draft_valid[b] = 1;
+        }
+      }
+    }
+    smp_barrier_reset(sense);
+  }
+
+  unsigned local_id[AIAH_PREFILL_BATCH];
+  float local_val[AIAH_PREFILL_BATCH];
+  int local_found[AIAH_PREFILL_BATCH];
+  int local_nan[AIAH_PREFILL_BATCH];
+  for (unsigned b = 0u; b < batch_n; b++) {
+    local_id[b] = 0u;
+    local_val[b] = -1e30f;
+    local_found[b] = 0;
+    local_nan[b] = 0;
+  }
+
+  unsigned cur_n = batch_n;
+  int two_phase = (n_vocab > 16384u && p_start < p_end);
+  unsigned p2_off = two_phase ? 16384u : 0u;
+  unsigned p2_rows = n_vocab - p2_off;
+
+  // Phase 1: static 4-way stripe over the high-frequency [0..16384) prefix in
+  // 128-row sub-tiles so rejected drafts shrink active_limit immediately.
+  if (two_phase) {
+    unsigned p1_per = (16384u / nw) & ~15u;
+    unsigned p1_s = tid * p1_per;
+    unsigned p1_e = (tid + 1u == nw) ? 16384u : (p1_s + p1_per);
+    for (unsigned s = p1_s; s < p1_e; s += 128u) {
+      unsigned e = s + 128u;
+      if (e > p1_e)
+        e = p1_e;
+      unsigned shared_lim =
+          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+      if (shared_lim < cur_n)
+        cur_n = shared_lim;
+      gemma_lm_spec_scan_range(t, base, row_bytes, s, e, ignore_eos, slot0,
+                               &cur_n, local_id, local_val, local_found,
+                               local_nan);
+    }
+  }
+
+  // Phase 2: dynamic work-stealing over remaining rows [p2_off..n_vocab).
+  int did_static = 0;
+  unsigned start, end;
+  unsigned p2_chunk = two_phase ? 256u : 512u;
+  while (smp_next_range(tid, p2_rows, 4u, p2_chunk, &did_static, &start, &end)) {
+    unsigned rs = p2_off + start;
+    unsigned re = p2_off + end;
+    unsigned step = (p_start < p_end && cur_n > 1u) ? 128u : (re - rs);
+    for (unsigned s = rs; s < re; s += step) {
+      unsigned e = s + step;
+      if (e > re)
+        e = re;
+      unsigned shared_lim =
+          __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+      if (shared_lim < cur_n)
+        cur_n = shared_lim;
+      gemma_lm_spec_scan_range(t, base, row_bytes, s, e, ignore_eos, slot0,
+                               &cur_n, local_id, local_val, local_found,
+                               local_nan);
+    }
   }
 
   while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
@@ -2489,7 +2694,11 @@ static void gemma_lm_head_batch_spec_worker(unsigned tid) {
     __asm__ volatile("pause");
 #endif
   }
-  for (unsigned b = 0u; b < batch_n; b++) {
+  unsigned merge_n =
+      __atomic_load_n(&g_spec_lm_ctx.active_limit, __ATOMIC_RELAXED);
+  if (merge_n > cur_n)
+    merge_n = cur_n;
+  for (unsigned b = 0u; b < merge_n; b++) {
     if (local_nan[b])
       g_spec_lm_ctx.has_nan[b] = 1;
     if (local_found[b] &&
@@ -2565,7 +2774,23 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   g_spec_lm_ctx.batch_n = batch_n;
   g_spec_lm_ctx.ignore_eos = ignore_eos;
   g_spec_lm_ctx.slot0_logits = slot0_logits;
+  unsigned p_start = (slot0_logits == (float *)0) ? 0u : 1u;
+  unsigned p_end = (batch_n > 1u) ? (batch_n - 1u) : 0u;
+  if (g_embeddings.type == GGML_TYPE_Q8_0 &&
+      (g_embeddings.width > QUANT_Q8_0_T_MAX_WIDTH ||
+       (g_embeddings.width & 63u) != 0u)) {
+    p_end = 0u;
+  }
+  if (g_spec_prune_cap < p_end)
+    p_end = g_spec_prune_cap;
+  g_spec_prune_cap = 0xffffffffu;
+  g_spec_lm_ctx.prune_start = p_start;
+  g_spec_lm_ctx.prune_end = p_end;
+  g_spec_lm_ctx.active_limit = batch_n;
   for (unsigned b = 0u; b < batch_n; b++) {
+    g_spec_lm_ctx.draft_tok[b] = 0u;
+    g_spec_lm_ctx.draft_logit[b] = 0.0f;
+    g_spec_lm_ctx.draft_valid[b] = 0;
     g_spec_lm_ctx.best_id[b] = 0u;
     g_spec_lm_ctx.best_val[b] = -1e30f;
     g_spec_lm_ctx.found[b] = 0;

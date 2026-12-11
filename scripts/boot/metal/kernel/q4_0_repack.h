@@ -116,10 +116,69 @@ q4_0_repack_load_d4_avx2(const uint8_t *s0, const uint8_t *s1,
   return _mm_cvtsi64_si128((long long)packed);
 }
 
-// Vectorized 4-block (288 B = 9 x 32 B) AVX2 repacker with non-temporal
-// streaming stores (_mm256_stream_si256) on 32 B aligned stripes + sfence.
-// Assembles all 9 YMM vectors directly in registers (0 STLF stalls, 0 cache
-// write-allocate DRAM traffic on streaming stripes).
+// Assembles 4 consecutive Q4_0_4x8 blocks (288 B = 9 x 32 B) from 4 raw Q4_0
+// rows directly into 9 YMM vectors in registers (0 STLF stalls).
+#define Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2(s0_, s1_, s2_, s3_, y0_, y1_, y2_,    \
+                                        y3_, y4_, y5_, y6_, y7_, y8_)          \
+  do {                                                                         \
+    __m128i vd0_ = q4_0_repack_load_d4_avx2((s0_), (s1_), (s2_), (s3_));       \
+    __m128i q0_ = _mm_loadu_si128((const __m128i *)((s0_) + 2u));              \
+    __m128i q1_ = _mm_loadu_si128((const __m128i *)((s1_) + 2u));              \
+    __m128i q2_ = _mm_loadu_si128((const __m128i *)((s2_) + 2u));              \
+    __m128i q3_ = _mm_loadu_si128((const __m128i *)((s3_) + 2u));              \
+    __m128i a0_01_ = _mm_unpacklo_epi64(q0_, q1_);                             \
+    __m128i a0_23_ = _mm_unpacklo_epi64(q2_, q3_);                             \
+    __m128i b0_01_ = _mm_unpackhi_epi64(q0_, q1_);                             \
+    __m128i b0_23_ = _mm_unpackhi_epi64(q2_, q3_);                             \
+    (y0_) = q4_0_repack_pair128_avx2(_mm_unpacklo_epi64(vd0_, a0_01_),         \
+                                     _mm_alignr_epi8(a0_23_, a0_01_, 8));      \
+    (y1_) = q4_0_repack_pair128_avx2(_mm_alignr_epi8(b0_01_, a0_23_, 8),       \
+                                     _mm_alignr_epi8(b0_23_, b0_01_, 8));      \
+    __m128i vd1_ = q4_0_repack_load_d4_avx2((s0_) + 18u, (s1_) + 18u,          \
+                                            (s2_) + 18u, (s3_) + 18u);         \
+    q0_ = _mm_loadu_si128((const __m128i *)((s0_) + 20u));                     \
+    q1_ = _mm_loadu_si128((const __m128i *)((s1_) + 20u));                     \
+    q2_ = _mm_loadu_si128((const __m128i *)((s2_) + 20u));                     \
+    q3_ = _mm_loadu_si128((const __m128i *)((s3_) + 20u));                     \
+    __m128i a1_01_ = _mm_unpacklo_epi64(q0_, q1_);                             \
+    __m128i a1_23_ = _mm_unpacklo_epi64(q2_, q3_);                             \
+    __m128i b1_01_ = _mm_unpackhi_epi64(q0_, q1_);                             \
+    __m128i b1_23_ = _mm_unpackhi_epi64(q2_, q3_);                             \
+    (y2_) = q4_0_repack_pair128_avx2(_mm_alignr_epi8(vd1_, b0_23_, 8),         \
+                                     a1_01_);                                  \
+    (y3_) = q4_0_repack_pair128_avx2(a1_23_, b1_01_);                          \
+    __m128i vd2_ = q4_0_repack_load_d4_avx2((s0_) + 36u, (s1_) + 36u,          \
+                                            (s2_) + 36u, (s3_) + 36u);         \
+    q0_ = _mm_loadu_si128((const __m128i *)((s0_) + 38u));                     \
+    q1_ = _mm_loadu_si128((const __m128i *)((s1_) + 38u));                     \
+    q2_ = _mm_loadu_si128((const __m128i *)((s2_) + 38u));                     \
+    q3_ = _mm_loadu_si128((const __m128i *)((s3_) + 38u));                     \
+    __m128i a2_01_ = _mm_unpacklo_epi64(q0_, q1_);                             \
+    __m128i a2_23_ = _mm_unpacklo_epi64(q2_, q3_);                             \
+    __m128i b2_01_ = _mm_unpackhi_epi64(q0_, q1_);                             \
+    __m128i b2_23_ = _mm_unpackhi_epi64(q2_, q3_);                             \
+    (y4_) = q4_0_repack_pair128_avx2(b1_23_, _mm_unpacklo_epi64(vd2_, a2_01_));\
+    (y5_) = q4_0_repack_pair128_avx2(_mm_alignr_epi8(a2_23_, a2_01_, 8),       \
+                                     _mm_alignr_epi8(b2_01_, a2_23_, 8));      \
+    __m128i vd3_ = q4_0_repack_load_d4_avx2((s0_) + 54u, (s1_) + 54u,          \
+                                            (s2_) + 54u, (s3_) + 54u);         \
+    q0_ = _mm_loadu_si128((const __m128i *)((s0_) + 56u));                     \
+    q1_ = _mm_loadu_si128((const __m128i *)((s1_) + 56u));                     \
+    q2_ = _mm_loadu_si128((const __m128i *)((s2_) + 56u));                     \
+    q3_ = _mm_loadu_si128((const __m128i *)((s3_) + 56u));                     \
+    __m128i a3_01_ = _mm_unpacklo_epi64(q0_, q1_);                             \
+    __m128i a3_23_ = _mm_unpacklo_epi64(q2_, q3_);                             \
+    __m128i b3_01_ = _mm_unpackhi_epi64(q0_, q1_);                             \
+    __m128i b3_23_ = _mm_unpackhi_epi64(q2_, q3_);                             \
+    (y6_) = q4_0_repack_pair128_avx2(_mm_alignr_epi8(b2_23_, b2_01_, 8),       \
+                                     _mm_alignr_epi8(vd3_, b2_23_, 8));        \
+    (y7_) = q4_0_repack_pair128_avx2(a3_01_, a3_23_);                          \
+    (y8_) = q4_0_repack_pair128_avx2(b3_01_, b3_23_);                          \
+  } while (0)
+
+// Vectorized 4-block (288 B = 9 x 32 B) temporal AVX2 repacker using regular
+// _mm256_storeu_si256 (0 sfence, 0 partial-line WC flushes; optimal for
+// in-place L1-hot repacks and small tiles).
 static __attribute__((noinline, target("avx2"))) void
 q4_0_repack_4rows_to_4x8_avx2(const uint8_t *__restrict__ src_base,
                               size_t row_bytes, unsigned width,
@@ -132,25 +191,6 @@ q4_0_repack_4rows_to_4x8_avx2(const uint8_t *__restrict__ src_base,
   uint8_t *__restrict__ dst = dst_4x8;
   unsigned bi = 0u;
 
-  // Since 72 == 8 (mod 32), any 8-byte aligned dst reaches 32-byte alignment
-  // within at most 3 scalar head blocks, enabling non-temporal 32 B stores.
-  if (((uintptr_t)dst & 7u) == 0u) {
-    unsigned head = 0u;
-    while (bi + head < nb && (((uintptr_t)(dst + (size_t)head * 72u)) & 31u) != 0u) {
-      head++;
-    }
-    if (head > 0u) {
-      q4_0_repack_4rows_blocks_scalar(s0, s1, s2, s3, head, dst);
-      s0 += (size_t)head * 18u;
-      s1 += (size_t)head * 18u;
-      s2 += (size_t)head * 18u;
-      s3 += (size_t)head * 18u;
-      dst += (size_t)head * 72u;
-      bi += head;
-    }
-  }
-
-  int stream_aligned = (((uintptr_t)dst & 31u) == 0u);
   for (; bi + 4u <= nb; bi += 4u) {
     if (bi + 12u < nb) {
       __builtin_prefetch(s0 + 216u, 0, 0);
@@ -158,88 +198,18 @@ q4_0_repack_4rows_to_4x8_avx2(const uint8_t *__restrict__ src_base,
       __builtin_prefetch(s2 + 216u, 0, 0);
       __builtin_prefetch(s3 + 216u, 0, 0);
     }
-
-    // Block 0 (bytes 0..71) -> Y0 (0..31), Y1 (32..63), carry b0_23[8..15]
-    __m128i vd0 = q4_0_repack_load_d4_avx2(s0, s1, s2, s3);
-    __m128i q0 = _mm_loadu_si128((const __m128i *)(s0 + 2u));
-    __m128i q1 = _mm_loadu_si128((const __m128i *)(s1 + 2u));
-    __m128i q2 = _mm_loadu_si128((const __m128i *)(s2 + 2u));
-    __m128i q3 = _mm_loadu_si128((const __m128i *)(s3 + 2u));
-    __m128i a0_01 = _mm_unpacklo_epi64(q0, q1);
-    __m128i a0_23 = _mm_unpacklo_epi64(q2, q3);
-    __m128i b0_01 = _mm_unpackhi_epi64(q0, q1);
-    __m128i b0_23 = _mm_unpackhi_epi64(q2, q3);
-    __m256i y0 = q4_0_repack_pair128_avx2(_mm_unpacklo_epi64(vd0, a0_01),
-                                          _mm_alignr_epi8(a0_23, a0_01, 8));
-    __m256i y1 = q4_0_repack_pair128_avx2(_mm_alignr_epi8(b0_01, a0_23, 8),
-                                          _mm_alignr_epi8(b0_23, b0_01, 8));
-
-    // Block 1 (bytes 72..143) -> Y2 (64..95), Y3 (96..127), carry b1_23
-    __m128i vd1 = q4_0_repack_load_d4_avx2(s0 + 18u, s1 + 18u, s2 + 18u,
-                                           s3 + 18u);
-    q0 = _mm_loadu_si128((const __m128i *)(s0 + 20u));
-    q1 = _mm_loadu_si128((const __m128i *)(s1 + 20u));
-    q2 = _mm_loadu_si128((const __m128i *)(s2 + 20u));
-    q3 = _mm_loadu_si128((const __m128i *)(s3 + 20u));
-    __m128i a1_01 = _mm_unpacklo_epi64(q0, q1);
-    __m128i a1_23 = _mm_unpacklo_epi64(q2, q3);
-    __m128i b1_01 = _mm_unpackhi_epi64(q0, q1);
-    __m128i b1_23 = _mm_unpackhi_epi64(q2, q3);
-    __m256i y2 = q4_0_repack_pair128_avx2(_mm_alignr_epi8(vd1, b0_23, 8), a1_01);
-    __m256i y3 = q4_0_repack_pair128_avx2(a1_23, b1_01);
-
-    // Block 2 (bytes 144..215) -> Y4 (128..159), Y5 (160..191), carry b2_01[8..15]+b2_23
-    __m128i vd2 = q4_0_repack_load_d4_avx2(s0 + 36u, s1 + 36u, s2 + 36u,
-                                           s3 + 36u);
-    q0 = _mm_loadu_si128((const __m128i *)(s0 + 38u));
-    q1 = _mm_loadu_si128((const __m128i *)(s1 + 38u));
-    q2 = _mm_loadu_si128((const __m128i *)(s2 + 38u));
-    q3 = _mm_loadu_si128((const __m128i *)(s3 + 38u));
-    __m128i a2_01 = _mm_unpacklo_epi64(q0, q1);
-    __m128i a2_23 = _mm_unpacklo_epi64(q2, q3);
-    __m128i b2_01 = _mm_unpackhi_epi64(q0, q1);
-    __m128i b2_23 = _mm_unpackhi_epi64(q2, q3);
-    __m256i y4 = q4_0_repack_pair128_avx2(b1_23, _mm_unpacklo_epi64(vd2, a2_01));
-    __m256i y5 = q4_0_repack_pair128_avx2(_mm_alignr_epi8(a2_23, a2_01, 8),
-                                          _mm_alignr_epi8(b2_01, a2_23, 8));
-
-    // Block 3 (bytes 216..287) -> Y6 (192..223), Y7 (224..255), Y8 (256..287)
-    __m128i vd3 = q4_0_repack_load_d4_avx2(s0 + 54u, s1 + 54u, s2 + 54u,
-                                           s3 + 54u);
-    q0 = _mm_loadu_si128((const __m128i *)(s0 + 56u));
-    q1 = _mm_loadu_si128((const __m128i *)(s1 + 56u));
-    q2 = _mm_loadu_si128((const __m128i *)(s2 + 56u));
-    q3 = _mm_loadu_si128((const __m128i *)(s3 + 56u));
-    __m128i a3_01 = _mm_unpacklo_epi64(q0, q1);
-    __m128i a3_23 = _mm_unpacklo_epi64(q2, q3);
-    __m128i b3_01 = _mm_unpackhi_epi64(q0, q1);
-    __m128i b3_23 = _mm_unpackhi_epi64(q2, q3);
-    __m256i y6 = q4_0_repack_pair128_avx2(_mm_alignr_epi8(b2_23, b2_01, 8),
-                                          _mm_alignr_epi8(vd3, b2_23, 8));
-    __m256i y7 = q4_0_repack_pair128_avx2(a3_01, a3_23);
-    __m256i y8 = q4_0_repack_pair128_avx2(b3_01, b3_23);
-
-    if (stream_aligned) {
-      _mm256_stream_si256((__m256i *)(void *)(dst + 0u), y0);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 32u), y1);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 64u), y2);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 96u), y3);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 128u), y4);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 160u), y5);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 192u), y6);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 224u), y7);
-      _mm256_stream_si256((__m256i *)(void *)(dst + 256u), y8);
-    } else {
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 0u), y0);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 32u), y1);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 64u), y2);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 96u), y3);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 128u), y4);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 160u), y5);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 192u), y6);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 224u), y7);
-      _mm256_storeu_si256((__m256i *)(void *)(dst + 256u), y8);
-    }
+    __m256i y0, y1, y2, y3, y4, y5, y6, y7, y8;
+    Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2(s0, s1, s2, s3, y0, y1, y2, y3, y4, y5, y6,
+                                    y7, y8);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 0u), y0);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 32u), y1);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 64u), y2);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 96u), y3);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 128u), y4);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 160u), y5);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 192u), y6);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 224u), y7);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 256u), y8);
     s0 += 72u;
     s1 += 72u;
     s2 += 72u;
@@ -250,15 +220,124 @@ q4_0_repack_4rows_to_4x8_avx2(const uint8_t *__restrict__ src_base,
   if (bi < nb) {
     q4_0_repack_4rows_blocks_scalar(s0, s1, s2, s3, nb - bi, dst);
   }
-  if (stream_aligned) {
-    _mm_sfence();
+}
+
+// Vectorized 8-block (576 B = 9 x 64 B exact full cache lines) non-temporal
+// AVX2 repacker for cold out-of-place buffers. Never emits partial-cache-line
+// WC flushes and never issues per-tile _mm_sfence(); caller issues ONE
+// q4_0_repack_fence() per worker thread after completing all tiles.
+static __attribute__((noinline, target("avx2"))) void
+q4_0_repack_4rows_to_4x8_nt_avx2(const uint8_t *__restrict__ src_base,
+                                 size_t row_bytes, unsigned width,
+                                 uint8_t *__restrict__ dst_4x8) {
+  unsigned nb = width / 32u;
+  const uint8_t *__restrict__ s0 = src_base;
+  const uint8_t *__restrict__ s1 = s0 + row_bytes;
+  const uint8_t *__restrict__ s2 = s1 + row_bytes;
+  const uint8_t *__restrict__ s3 = s2 + row_bytes;
+  uint8_t *__restrict__ dst = dst_4x8;
+  unsigned bi = 0u;
+
+  // Since 72 == 8 (mod 64), any 8-byte aligned dst reaches exact 64-byte
+  // cache-line alignment in at most 7 scalar head blocks. Only emit NT stores
+  // when at least one full 576 B (9 x 64 B) stripe fits, guaranteeing zero
+  // shared cache lines between temporal head/tail stores and NT stripes.
+  int can_stream = 0;
+  if (((uintptr_t)dst & 7u) == 0u) {
+    unsigned rem64 = (unsigned)((uintptr_t)dst & 63u);
+    unsigned head = rem64 ? ((64u - rem64) >> 3) : 0u;
+    if (head + 8u <= nb) {
+      if (head > 0u) {
+        q4_0_repack_4rows_blocks_scalar(s0, s1, s2, s3, head, dst);
+        s0 += (size_t)head * 18u;
+        s1 += (size_t)head * 18u;
+        s2 += (size_t)head * 18u;
+        s3 += (size_t)head * 18u;
+        dst += (size_t)head * 72u;
+        bi += head;
+      }
+      can_stream = 1;
+    }
+  }
+
+  if (can_stream) {
+    for (; bi + 8u <= nb; bi += 8u) {
+      if (bi + 16u < nb) {
+        __builtin_prefetch(s0 + 288u, 0, 0);
+        __builtin_prefetch(s1 + 288u, 0, 0);
+        __builtin_prefetch(s2 + 288u, 0, 0);
+        __builtin_prefetch(s3 + 288u, 0, 0);
+      }
+      __m256i y0, y1, y2, y3, y4, y5, y6, y7, y8;
+      Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2(s0, s1, s2, s3, y0, y1, y2, y3, y4, y5,
+                                      y6, y7, y8);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 0u), y0);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 32u), y1);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 64u), y2);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 96u), y3);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 128u), y4);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 160u), y5);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 192u), y6);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 224u), y7);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 256u), y8);
+      Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2(s0 + 72u, s1 + 72u, s2 + 72u, s3 + 72u,
+                                      y0, y1, y2, y3, y4, y5, y6, y7, y8);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 288u), y0);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 320u), y1);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 352u), y2);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 384u), y3);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 416u), y4);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 448u), y5);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 480u), y6);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 512u), y7);
+      _mm256_stream_si256((__m256i *)(void *)(dst + 544u), y8);
+      s0 += 144u;
+      s1 += 144u;
+      s2 += 144u;
+      s3 += 144u;
+      dst += 576u;
+    }
+  }
+
+  for (; bi + 4u <= nb; bi += 4u) {
+    __m256i y0, y1, y2, y3, y4, y5, y6, y7, y8;
+    Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2(s0, s1, s2, s3, y0, y1, y2, y3, y4, y5, y6,
+                                    y7, y8);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 0u), y0);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 32u), y1);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 64u), y2);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 96u), y3);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 128u), y4);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 160u), y5);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 192u), y6);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 224u), y7);
+    _mm256_storeu_si256((__m256i *)(void *)(dst + 256u), y8);
+    s0 += 72u;
+    s1 += 72u;
+    s2 += 72u;
+    s3 += 72u;
+    dst += 288u;
+  }
+
+  if (bi < nb) {
+    q4_0_repack_4rows_blocks_scalar(s0, s1, s2, s3, nb - bi, dst);
   }
 }
+#undef Q4_0_REPACK_ASSEMBLE_4BLKS_AVX2
 #endif
 
+// Issue a single store fence after one or more nofence NT matrix repacks.
+static inline void q4_0_repack_fence(void) {
+#if AIAH_Q4_0_REPACK_HAVE_X86_AVX2
+  if (q4_0_repack_has_avx2()) {
+    _mm_sfence();
+  }
+#endif
+}
+
 // Repack 4 consecutive raw Q4_0 rows (src_base + rr * row_bytes, rr = 0..3)
-// into nb = width / 32 contiguous Q4_0_4x8Blk blocks at dst_4x8.
-// dst_4x8 must not overlap src_base.
+// into nb = width / 32 contiguous Q4_0_4x8Blk blocks at dst_4x8 using temporal
+// AVX2 stores (0 sfence, cache-friendly for in-place and small tiles).
 static inline void q4_0_repack_4rows_to_4x8(const uint8_t *__restrict__ src_base,
                                             size_t row_bytes, unsigned width,
                                             uint8_t *__restrict__ dst_4x8) {
@@ -274,6 +353,21 @@ static inline void q4_0_repack_4rows_to_4x8(const uint8_t *__restrict__ src_base
   const uint8_t *__restrict__ s2 = s1 + row_bytes;
   const uint8_t *__restrict__ s3 = s2 + row_bytes;
   q4_0_repack_4rows_blocks_scalar(s0, s1, s2, s3, nb, dst_4x8);
+}
+
+// Out-of-place 4-row repacker using 64 B-aligned 576 B NT stripes without
+// per-tile sfence; caller must invoke q4_0_repack_fence() before reading dst.
+static inline void
+q4_0_repack_4rows_to_4x8_nt_nofence(const uint8_t *__restrict__ src_base,
+                                    size_t row_bytes, unsigned width,
+                                    uint8_t *__restrict__ dst_4x8) {
+#if AIAH_Q4_0_REPACK_HAVE_X86_AVX2
+  if (width >= 256u && q4_0_repack_has_avx2()) {
+    q4_0_repack_4rows_to_4x8_nt_avx2(src_base, row_bytes, width, dst_4x8);
+    return;
+  }
+#endif
+  q4_0_repack_4rows_to_4x8(src_base, row_bytes, width, dst_4x8);
 }
 
 // Inverse of q4_0_repack_4rows_to_4x8: unpack nb contiguous Q4_0_4x8Blk
@@ -297,18 +391,33 @@ static inline void q4_0_unpack_4x8_to_4rows(const uint8_t *src_4x8,
 }
 
 // Repack an entire Q4_0 matrix (rows % 4 == 0, width % 32 == 0) into
-// Q4_0_4X8 with identical byte length (0% DRAM overhead).
-static inline int q4_0_repack_matrix_to_4x8(const uint8_t *src, unsigned rows,
-                                            unsigned width, uint8_t *dst) {
+// Q4_0_4X8 without issuing a fence (caller invokes q4_0_repack_fence() once
+// per worker thread).
+static inline int q4_0_repack_matrix_to_4x8_nofence(const uint8_t *src,
+                                                    unsigned rows,
+                                                    unsigned width,
+                                                    uint8_t *dst) {
   if ((rows & 3u) != 0u || (width & 31u) != 0u)
     return -1;
   size_t row_bytes = ((size_t)width / 32u) * 18u;
   size_t tile_bytes = row_bytes * 4u;
   for (unsigned r = 0u; r < rows; r += 4u) {
-    q4_0_repack_4rows_to_4x8(src + (size_t)r * row_bytes, row_bytes, width,
-                             dst + (size_t)(r / 4u) * tile_bytes);
+    q4_0_repack_4rows_to_4x8_nt_nofence(src + (size_t)r * row_bytes, row_bytes,
+                                        width,
+                                        dst + (size_t)(r / 4u) * tile_bytes);
   }
   return 0;
+}
+
+// Repack an entire Q4_0 matrix (rows % 4 == 0, width % 32 == 0) into
+// Q4_0_4X8 with identical byte length (0% DRAM overhead).
+static inline int q4_0_repack_matrix_to_4x8(const uint8_t *src, unsigned rows,
+                                            unsigned width, uint8_t *dst) {
+  int rc = q4_0_repack_matrix_to_4x8_nofence(src, rows, width, dst);
+  if (rc == 0) {
+    q4_0_repack_fence();
+  }
+  return rc;
 }
 
 // Repack an entire Q4_0 matrix in-place (0 extra RAM beyond a 4-row L1d-hot

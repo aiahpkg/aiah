@@ -2146,6 +2146,9 @@ export const MULTIREQ_PERSISTENT_SENTINEL = 0x4d_52_51_31
 export const MULTIREQ_PACKET_VERSION = 1
 export const MULTIREQ_MAX_REQS = 4
 export const MULTIREQ_MAX_TOKENS = 32
+export const MULTIREQ_MAX_PREFILL_TOKENS = 96
+export const MULTIREQ_PREFILL_EXT_OFFSET = 352
+export const MULTIREQ_DRAFT_FLAG_MTP = 0x00_01_00_00
 export const MULTIREQ_OP_RESET_SLOT = 1
 export const MULTIREQ_OP_RUN_LOCKSTEP = 2
 export const MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3
@@ -2153,6 +2156,8 @@ export const MULTIREQ_OP_COMMIT_SPEC = 4
 export const MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5
 export const MULTIREQ_OP_PREFILL_SHARED = 6
 export const MULTIREQ_OP_DRAFT_MTP_BATCH = 7
+export const MULTIREQ_OP_RESTORE_SHARED_SLOT0 = 8
+export const MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP = 9
 export const MULTIREQ_STATUS_IDLE = 0
 export const MULTIREQ_STATUS_PENDING = 1
 export const MULTIREQ_STATUS_DONE = 2
@@ -2257,9 +2262,35 @@ function toWaveCyclesBigInt(value: bigint | number | undefined): bigint {
   return BigInt(Math.trunc(value))
 }
 
-export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
-  const nReqs = packet.nReqs ?? packet.slotIds.length
-  const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+export function encodeMultiReqPrefillExt(
+  tokens: readonly number[] | undefined,
+): Uint8Array {
+  if (tokens === undefined || tokens.length <= MULTIREQ_MAX_TOKENS) {
+    return new Uint8Array(0)
+  }
+  if (tokens.length > MULTIREQ_MAX_PREFILL_TOKENS) {
+    throw new RangeError(
+      `prefill tokens length (${String(tokens.length)}) exceeds max ${String(MULTIREQ_MAX_PREFILL_TOKENS)}`,
+    )
+  }
+  const extraCount = tokens.length - MULTIREQ_MAX_TOKENS
+  const buf = new Uint8Array(extraCount * 4)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  for (let i = 0; i < extraCount; i++) {
+    view.setUint32(i * 4, tokens[MULTIREQ_MAX_TOKENS + i]! >>> 0, true)
+  }
+  return buf
+}
+
+function validateMultiReqPacketBounds(
+  packet: MultiReqWaveInput,
+  nReqs: number,
+  totalTokens: number,
+): void {
+  const maxTokensAllowed =
+    packet.op === MULTIREQ_OP_PREFILL_SHARED
+      ? MULTIREQ_MAX_PREFILL_TOKENS
+      : MULTIREQ_MAX_TOKENS
   if (!Number.isInteger(nReqs) || nReqs < 1 || nReqs > MULTIREQ_MAX_REQS) {
     throw new RangeError(
       `nReqs must be an integer in 1..${String(MULTIREQ_MAX_REQS)}, got ${String(nReqs)}`,
@@ -2268,12 +2299,23 @@ export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
   if (
     !Number.isInteger(totalTokens) ||
     totalTokens < 0 ||
-    totalTokens > MULTIREQ_MAX_TOKENS
+    totalTokens > maxTokensAllowed
   ) {
     throw new RangeError(
-      `totalTokens must be an integer in 0..${String(MULTIREQ_MAX_TOKENS)}, got ${String(totalTokens)}`,
+      `totalTokens must be an integer in 0..${String(maxTokensAllowed)}, got ${String(totalTokens)}`,
     )
   }
+  if (packet.tokens !== undefined && packet.tokens.length > maxTokensAllowed) {
+    throw new RangeError(
+      `tokens length (${String(packet.tokens.length)}) exceeds max ${String(maxTokensAllowed)}`,
+    )
+  }
+}
+
+export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
+  const nReqs = packet.nReqs ?? packet.slotIds.length
+  const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+  validateMultiReqPacketBounds(packet, nReqs, totalTokens)
   const buf = new Uint8Array(SAMPLER_MULTIREQ_PACKET_BYTES)
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
   view.setUint32(MULTIREQ_OFF_MAGIC, MULTIREQ_PERSISTENT_SENTINEL >>> 0, true)
@@ -2313,10 +2355,14 @@ export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
     MULTIREQ_MAX_REQS,
     'tokenCounts',
   )
+  const inlineTokens =
+    packet.tokens !== undefined && packet.tokens.length > MULTIREQ_MAX_TOKENS
+      ? packet.tokens.slice(0, MULTIREQ_MAX_TOKENS)
+      : packet.tokens
   writeU32Slice(
     view,
     MULTIREQ_OFF_TOKENS,
-    packet.tokens,
+    inlineTokens,
     MULTIREQ_MAX_TOKENS,
     'tokens',
   )
@@ -2390,7 +2436,22 @@ export function writeMultiReqPacketToShm(
       `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
     )
   }
-  shmView.set(encodeMultiReqPacket(packet), base)
+  const encoded = encodeMultiReqPacket(packet)
+  if (
+    packet.op === MULTIREQ_OP_PREFILL_SHARED &&
+    packet.tokens !== undefined &&
+    packet.tokens.length > MULTIREQ_MAX_TOKENS
+  ) {
+    const ext = encodeMultiReqPrefillExt(packet.tokens)
+    const extEnd = base + MULTIREQ_PREFILL_EXT_OFFSET + ext.byteLength
+    if (extEnd > shmView.byteLength) {
+      throw new RangeError(
+        `SHM view (${String(shmView.byteLength)} B) too small for multi-req prefill ext at offset ${String(base + MULTIREQ_PREFILL_EXT_OFFSET)}`,
+      )
+    }
+    shmView.set(ext, base + MULTIREQ_PREFILL_EXT_OFFSET)
+  }
+  shmView.set(encoded, base)
 }
 
 export function readMultiReqPacketFromShm(
@@ -2408,9 +2469,31 @@ export function readMultiReqPacketFromShm(
       `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
     )
   }
-  return decodeMultiReqPacket(
+  const decoded = decodeMultiReqPacket(
     shmView.subarray(base, base + SAMPLER_MULTIREQ_PACKET_BYTES),
   )
+  if (
+    decoded.op === MULTIREQ_OP_PREFILL_SHARED &&
+    decoded.totalTokens > MULTIREQ_MAX_TOKENS
+  ) {
+    const extraCount =
+      Math.min(decoded.totalTokens, MULTIREQ_MAX_PREFILL_TOKENS) -
+      MULTIREQ_MAX_TOKENS
+    const extBase = base + MULTIREQ_PREFILL_EXT_OFFSET
+    const extBytes = extraCount * 4
+    if (extBase + extBytes <= shmView.byteLength) {
+      const extView = new DataView(
+        shmView.buffer,
+        shmView.byteOffset + extBase,
+        extBytes,
+      )
+      return {
+        ...decoded,
+        tokens: [...decoded.tokens, ...readU32Slice(extView, 0, extraCount)],
+      }
+    }
+  }
+  return decoded
 }
 
 interface GuestRunEnv {

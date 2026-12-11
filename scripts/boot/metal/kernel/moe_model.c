@@ -1650,20 +1650,8 @@ static inline void moe_matvec_rows_1tok_dst(Tensor t, unsigned r_start,
     return;
   }
   if (t.type == GGML_TYPE_Q8_0) {
-    for (; r + 3u < r_end; r += 4u, o += 4u) {
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
-      const uint8_t *np0 =
-          (r + 7u < r_end) ? (p0 + row_bytes * 4u) : (const uint8_t *)0;
-      dot_q8_0_4rows_pf(p0, p0 + row_bytes, p0 + row_bytes * 2u,
-                        p0 + row_bytes * 3u, t.width, np0, row_bytes, &dst[o],
-                        &dst[o + 1u], &dst[o + 2u], &dst[o + 3u]);
-    }
-    for (; r + 1u < r_end; r += 2u, o += 2u) {
-      const uint8_t *p0 = base + (size_t)r * row_bytes;
-      dot_q8_0_2rows(p0, p0 + row_bytes, t.width, &dst[o], &dst[o + 1u]);
-    }
-    if (r < r_end)
-      dst[o] = dot_q8_0(base + (size_t)r * row_bytes, t.width);
+    matvec_q8_0_range_packed_dst(base, row_bytes, r_start, r_end, t.width,
+                                 act_q8_0, act_q8_0_scale, act_q8_0_xsum, dst);
     return;
   }
 #if AIAH_ENABLE_Q6_K

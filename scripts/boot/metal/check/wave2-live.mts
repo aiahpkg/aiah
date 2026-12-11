@@ -21,6 +21,8 @@ import { parseArgs } from 'node:util'
 import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
+  encodeMultiReqPrefillExt,
+  MULTIREQ_MAX_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
@@ -28,6 +30,7 @@ import {
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_PREFILL_EXT_OFFSET,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
   SAMPLER_MULTIREQ_OFFSET,
@@ -77,10 +80,9 @@ const DIVERGENT_PROMPTS: ReadonlyArray<readonly number[]> = [
 // "<|im_start|>user\nWhat is 22 + 2?\nWhat is 35 + 5?\nWhat is 7 + 1 + "
 // followed by "{2|5|8|9}?<|im_end|>\n<|im_start|>assistant\n<think>".
 const RADIX_SHARED_PREFIX: readonly number[] = [
-  248_045, 846, 198,
-  3710, 369, 220, 17, 17, 478, 220, 17, 30, 198,
-  3710, 369, 220, 18, 20, 478, 220, 20, 30, 198,
-  3710, 369, 220, 22, 478, 220, 16, 478, 220,
+  248_045, 846, 198, 3710, 369, 220, 17, 17, 478, 220, 17, 30, 198, 3710, 369,
+  220, 18, 20, 478, 220, 20, 30, 198, 3710, 369, 220, 22, 478, 220, 16, 478,
+  220,
 ]
 
 const RADIX_SUFFIXES: ReadonlyArray<readonly number[]> = [
@@ -501,6 +503,18 @@ async function startWarmVm(opts: StartWarmVmOptions): Promise<WarmVmHandle> {
           ...input,
           status: MULTIREQ_STATUS_PENDING,
         })
+        if (
+          input.op === MULTIREQ_OP_PREFILL_SHARED &&
+          input.tokens !== undefined &&
+          input.tokens.length > MULTIREQ_MAX_TOKENS
+        ) {
+          const prefillExt = encodeMultiReqPrefillExt(input.tokens)
+          await writeExact(
+            samplerFile,
+            prefillExt,
+            MULTIREQ_PACKET_OFFSET + MULTIREQ_PREFILL_EXT_OFFSET,
+          )
+        }
         await writeExact(samplerFile, encoded, MULTIREQ_PACKET_OFFSET)
         reqBuf.fill(0)
         reqBuf.writeUInt32LE(MULTIREQ_PERSISTENT_SENTINEL >>> 0, 0)
@@ -810,11 +824,7 @@ function buildRadixDecodeWaveBatch(
     if (remaining >= 2) {
       const wantAccept = (r + decodeWaves) % 2 === 0
       const expectedNext = serialTokens[r]![have]!
-      const draftTok = wantAccept
-        ? expectedNext
-        : expectedNext === 17
-          ? 18
-          : 17
+      const draftTok = wantAccept ? expectedNext : expectedNext === 17 ? 18 : 17
       tokenCounts.push(2)
       packedTokens.push(rootTok, draftTok)
       plannedDrafts.push(draftTok)
@@ -1089,8 +1099,7 @@ async function verifyFourWayRadixSpec(
       )
     }
 
-    const speedup =
-      radixSpecTotalMs > 0 ? serialTotalMs / radixSpecTotalMs : 0
+    const speedup = radixSpecTotalMs > 0 ? serialTotalMs / radixSpecTotalMs : 0
 
     return {
       sharedPrefixLen,
