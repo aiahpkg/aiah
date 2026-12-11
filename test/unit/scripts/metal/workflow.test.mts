@@ -69,6 +69,8 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('AIAH_METAL_PREFIX_SLOTS_READY_FILE=')
     expect(script).toContain('prefix-cache-slots.json')
     expect(script).toContain('AIAH_METAL_TOK_READY_FILE="$tok_ready_file"')
+    expect(script).toContain('dist/metal-serve.mjs')
+    expect(script).toContain('--vocab-cache')
     expect(script).toContain('scripts/boot/metal/serve/model-profile.mts')
     expect(script).toContain('mem_avail_kb * 1024 >= model_size + 3221225472')
     // Every sudo runuser invocation in prepare.sh must forward AIAH_METAL_MODEL_FAMILY.
@@ -177,6 +179,15 @@ describe('metal review runtime wiring', () => {
       'fuzz-kvm-elf',
     )
     expect(gemmaBoot.slice(compareIdx, verifyIdx)).toContain('fuzz-kvm-elf')
+    // Item #6: optional AMX-INT8 workflow dispatch target + opt-in quant_profile choice.
+    expect(gemmaBoot).toContain(
+      'options: [metal, review, publish-metal, moe, gemma4, amx]',
+    )
+    expect(gemmaBoot).toContain('options: [q6_k, q5_k_m, q4_k_m]')
+    expect(gemmaBoot).toContain('amx-check:')
+    expect(gemmaBoot).toContain("grep -q 'tdpbusd'")
+    expect(gemmaBoot).toContain("grep -q 'tileloadd'")
+    expect(gemmaBoot).toContain('--repack-tile4')
   })
 
   it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {

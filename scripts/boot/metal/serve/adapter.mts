@@ -26,11 +26,16 @@ import type { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import {
+  decodeMultiReqAutoCommitExt,
   decodeMultiReqPacket,
+  encodeMultiReqAutoCommitExt,
   encodeMultiReqPacket,
   encodeMultiReqPrefillExt,
+  MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+  MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
   MULTIREQ_DRAFT_FLAG_MTP,
   MULTIREQ_MAX_PREFILL_TOKENS,
+  MULTIREQ_MAX_STOP_TOKENS,
   MULTIREQ_MAX_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
   MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
@@ -42,12 +47,17 @@ import {
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
   MULTIREQ_PREFILL_EXT_OFFSET,
+  MULTIREQ_REASONING_INACTIVE,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
   SAMPLER_MULTIREQ_OFFSET,
   SAMPLER_MULTIREQ_PACKET_BYTES,
 } from '../guest.mts'
-import type { MultiReqWaveInput, MultiReqWaveOutput } from '../guest.mts'
+import type {
+  MultiReqAutoCommitConfig,
+  MultiReqWaveInput,
+  MultiReqWaveOutput,
+} from '../guest.mts'
 import {
   ContinuousBatchScheduler,
   DEFAULT_COALESCE_WINDOW_MS,
@@ -66,6 +76,7 @@ import type {
   ContinuousBatchTelemetry,
 } from './batch-scheduler.mts'
 import {
+  applyQwen35QuantProfile,
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
   DEFAULT_CONTEXT,
@@ -183,11 +194,12 @@ const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
   'guest sampler returned forbidden end token',
 ])
 
-const DEFAULT_GUEST_LAUNCHER = resolve(
-  dirname(fileURLToPath(import.meta.url)),
-  '..',
-  'guest.mts',
+const ADAPTER_SELF_DIR = dirname(fileURLToPath(import.meta.url))
+const DEFAULT_GUEST_LAUNCHER = existsSync(
+  resolve(ADAPTER_SELF_DIR, '..', 'guest.mts'),
 )
+  ? resolve(ADAPTER_SELF_DIR, '..', 'guest.mts')
+  : resolve(ADAPTER_SELF_DIR, '..', 'scripts', 'boot', 'metal', 'guest.mts')
 
 export type OnTextCallback = (delta: string) => void
 
@@ -286,9 +298,11 @@ export interface MetalAdapterOptions {
   model?: string | null | undefined
   draftModel?: string | null | undefined
   tokenizerBin?: string | null | undefined
+  vocabCachePath?: string | null | undefined
   context?: number | undefined
   modelFamily?: string | null | undefined
   modelProfile?: ModelFamilyProfile | undefined
+  quantProfile?: string | null | undefined
   waitForStageFile?: string | null | undefined
   prefixReadyFile?: string | null | undefined
   prefixSlotsReadyFile?: string | null | undefined
@@ -906,6 +920,35 @@ function looksLikeCodeOrDiff(text: string): boolean {
       text,
     )
   )
+}
+
+function resolveVocabCachePath(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw = options.vocabCachePath ?? env['AIAH_METAL_VOCAB_CACHE'] ?? null
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+}
+
+function resolveInitialProfile(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly hasExplicitProfile: boolean
+  readonly profile: ModelFamilyProfile
+} {
+  const explicitFamily = options.modelFamily ?? env['AIAH_METAL_MODEL_FAMILY']
+  const hasExplicitProfile =
+    options.modelProfile !== undefined ||
+    (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
+  const explicitQuant = options.quantProfile ?? env['AIAH_METAL_QUANT_PROFILE']
+  const profile =
+    options.modelProfile ??
+    applyQwen35QuantProfile(
+      resolveModelFamilyProfile(explicitFamily),
+      explicitQuant,
+    )
+  return { hasExplicitProfile, profile }
 }
 
 function resolveExplicitProofDigests(
@@ -2226,6 +2269,7 @@ export class MetalAdapter {
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
+  private readonly _vocabCachePath: string | null
   private readonly _waitForStageFilePath: string | null
   private readonly _prefixReadyFilePath: string | null
   private readonly _prefixSlotsReadyFilePath: string | null
@@ -2372,6 +2416,7 @@ export class MetalAdapter {
       this._env,
     )
     this._tokenizerBin = options.tokenizerBin ?? null
+    this._vocabCachePath = resolveVocabCachePath(options, this._env)
     this._tokenizer = options.tokenizer ?? null
     this._tokenizerFactory = options.tokenizerFactory
     this._waitForStageFilePath = options.waitForStageFile ?? null
@@ -2399,13 +2444,9 @@ export class MetalAdapter {
     this._explicitElfSha256 = digests.elfSha256
     this._explicitModelSha256 = digests.modelSha256
     this._explicitMtpSha256 = digests.mtpSha256
-    const explicitFamily =
-      options.modelFamily ?? this._env['AIAH_METAL_MODEL_FAMILY']
-    this._hasExplicitProfile =
-      options.modelProfile !== undefined ||
-      (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
-    this._profile =
-      options.modelProfile ?? resolveModelFamilyProfile(explicitFamily)
+    const initialProfile = resolveInitialProfile(options, this._env)
+    this._hasExplicitProfile = initialProfile.hasExplicitProfile
+    this._profile = initialProfile.profile
     this._kvmFeatureOptions = {
       snapshotCowPath: options.snapshotCowPath,
       snapshotSavePath: options.snapshotSavePath,
@@ -3191,6 +3232,21 @@ export class MetalAdapter {
             MULTIREQ_PREFILL_EXT_OFFSET,
         )
       }
+      if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+        const acOffset =
+          SAMPLER_SYNC_BYTES +
+          SAMPLER_MULTIREQ_OFFSET +
+          MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+        if (packet.autoCommit !== undefined) {
+          pwriteAllSync(
+            samplerFd,
+            encodeMultiReqAutoCommitExt(packet.autoCommit),
+            acOffset,
+          )
+        } else {
+          pwriteAllSync(samplerFd, Buffer.alloc(4), acOffset)
+        }
+      }
       pwriteAllSync(
         samplerFd,
         encoded,
@@ -3206,7 +3262,28 @@ export class MetalAdapter {
         SAMPLER_MULTIREQ_PACKET_BYTES,
         SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
       )
-      return decodeMultiReqPacket(raw)
+      const decoded = decodeMultiReqPacket(raw)
+      if (
+        packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP &&
+        packet.autoCommit !== undefined
+      ) {
+        const acRaw = preadExactSync(
+          samplerFd,
+          MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+          SAMPLER_SYNC_BYTES +
+            SAMPLER_MULTIREQ_OFFSET +
+            MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
+        )
+        const acOut = decodeMultiReqAutoCommitExt(acRaw, decoded.nReqs)
+        if (acOut.autoCommitted) {
+          return {
+            ...decoded,
+            autoCommitted: true,
+            autoAcceptCounts: acOut.acceptCountsOut,
+          }
+        }
+      }
+      return decoded
     } finally {
       this.lock.release()
     }
@@ -3938,6 +4015,44 @@ export class MetalAdapter {
     return { maxDraftCaps, candidateDrafts, mtpNeedIndices }
   }
 
+  private _buildMultiReqAutoCommitConfig(
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+  ): MultiReqAutoCommitConfig | undefined {
+    const stopTokens = [...this._stopTokenIds]
+    if (stopTokens.length > MULTIREQ_MAX_STOP_TOKENS) {
+      return undefined
+    }
+    let endThinkTok = 0
+    const reasoningRem: number[] = []
+    const remainingBudget: number[] = []
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      if (state.inThinking && state.endThinkToken > 0) {
+        if (endThinkTok !== 0 && endThinkTok !== state.endThinkToken) {
+          return undefined
+        }
+        endThinkTok = state.endThinkToken
+        reasoningRem.push(
+          Math.max(0, state.reasoningBudget - state.reasoningTokens),
+        )
+      } else {
+        reasoningRem.push(MULTIREQ_REASONING_INACTIVE)
+      }
+      remainingBudget.push(
+        Math.max(1, handle.request.count - handle.tokensGenerated),
+      )
+    }
+    return {
+      endThinkTok,
+      stopTokens,
+      reasoningRem,
+      remainingBudget,
+    }
+  }
+
   private async _tryRunFusedMultiReqDraftWave(
     sharedPrefixLen: number,
     groupItems: ReadonlyArray<{
@@ -3975,6 +4090,7 @@ export class MetalAdapter {
       }
     }
 
+    const autoCommit = this._buildMultiReqAutoCommitConfig(groupItems)
     const waveOut = await this.runWarmMultiReqWave({
       op: MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
       nReqs: groupItems.length,
@@ -3984,6 +4100,7 @@ export class MetalAdapter {
       basePositions,
       tokenCounts: reqTokenCounts,
       tokens: packedTokens,
+      ...(autoCommit !== undefined ? { autoCommit } : {}),
     })
     if (waveOut.status !== MULTIREQ_STATUS_DONE) {
       this._warmFusedMultiReqFailed = true
@@ -4015,6 +4132,122 @@ export class MetalAdapter {
     return { slotIds, tokenCounts, plannedDrafts, waveOut }
   }
 
+  private async _runBatchSpecWaveFallback(
+    sharedPrefixLen: number,
+    groupItems: ReadonlyArray<{
+      readonly handle: BatchSlotHandle<BatchCompletionRequest>
+      readonly state: BatchMultiReqSlotState
+    }>,
+    maxDraftCaps: readonly number[],
+    candidateDrafts: number[][],
+    mtpNeedIndices: readonly number[],
+  ): Promise<{
+    readonly slotIds: number[]
+    readonly tokenCounts: number[]
+    readonly plannedDrafts: number[][]
+    readonly waveOut: MultiReqWaveOutput
+  }> {
+    if (mtpNeedIndices.length > 0 && this.canUseWarmMultiReqMtp()) {
+      const mtpDrafts = await this._draftMultiReqMtpBatch(
+        sharedPrefixLen,
+        groupItems,
+        mtpNeedIndices,
+        maxDraftCaps,
+      )
+      for (const [idx, drafts] of mtpDrafts.entries()) {
+        if (drafts.length > candidateDrafts[idx]!.length) {
+          candidateDrafts[idx] = drafts
+        }
+      }
+    }
+
+    const slotIds: number[] = []
+    const basePositions: number[] = []
+    const tokenCounts: number[] = []
+    const packedTokens: number[] = []
+    const plannedDrafts: number[][] = []
+    let remainingTotal = MULTIREQ_MAX_SPEC_TOTAL
+
+    for (let i = 0; i < groupItems.length; i++) {
+      const { handle, state } = groupItems[i]!
+      const slotsAfter = groupItems.length - i - 1
+      const maxAllowed = Math.max(
+        0,
+        Math.min(
+          maxDraftCaps[i]!,
+          remainingTotal - 1 - slotsAfter,
+          MULTIREQ_MAX_SPEC_PER_REQ - 1,
+        ),
+      )
+      const drafts = candidateDrafts[i]!.slice(0, maxAllowed)
+      const cnt = 1 + drafts.length
+      slotIds.push(handle.slotId)
+      basePositions.push(state.pos)
+      tokenCounts.push(cnt)
+      packedTokens.push(state.lastToken)
+      for (const draftTok of drafts) {
+        packedTokens.push(draftTok)
+      }
+      plannedDrafts.push(drafts)
+      remainingTotal -= cnt
+    }
+
+    const waveOut = await this._runMultiReqChecked(
+      {
+        op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+        nReqs: groupItems.length,
+        sharedPrefixLen,
+        totalTokens: packedTokens.length,
+        slotIds,
+        basePositions,
+        tokenCounts,
+        tokens: packedTokens,
+      },
+      'OP_RUN_LOCKSTEP_SPEC',
+    )
+    if (waveOut.argmaxOut.length < packedTokens.length) {
+      throw new AdapterError(
+        `Warm guest speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
+        502,
+        'guest_error',
+      )
+    }
+    return { slotIds, tokenCounts, plannedDrafts, waveOut }
+  }
+
+  private async _commitBatchMultiReqWave(
+    waveOut: MultiReqWaveOutput,
+    sharedPrefixLen: number,
+    slotIds: readonly number[],
+    acceptCounts: readonly number[],
+  ): Promise<void> {
+    if (waveOut.autoCommitted === true) {
+      const guestCounts = waveOut.autoAcceptCounts ?? []
+      if (
+        guestCounts.length !== acceptCounts.length ||
+        acceptCounts.some((cnt, idx) => guestCounts[idx] !== cnt)
+      ) {
+        throw new AdapterError(
+          `Warm guest OP_DRAFT_AND_RUN_LOCKSTEP auto-commit mismatch (guest=[${guestCounts.join(',')}], host=[${acceptCounts.join(',')}])`,
+          502,
+          'guest_error',
+        )
+      }
+      return
+    }
+    await this._runMultiReqChecked(
+      {
+        op: MULTIREQ_OP_COMMIT_SPEC,
+        nReqs: slotIds.length,
+        sharedPrefixLen,
+        totalTokens: 0,
+        slotIds,
+        tokenCounts: acceptCounts,
+      },
+      'OP_COMMIT_SPEC',
+    )
+  }
+
   private async _decodeBatchMultiReqGroup(
     sharedPrefixLen: number,
     groupItems: ReadonlyArray<{
@@ -4026,95 +4259,35 @@ export class MetalAdapter {
     const { maxDraftCaps, candidateDrafts, mtpNeedIndices } =
       this._collectBatchHostDrafts(groupItems)
 
-    let slotIds: number[] = []
-    let tokenCounts: number[] = []
-    let plannedDrafts: number[][] = []
-    let waveOut: MultiReqWaveOutput | null = null
-
-    if (
-      mtpNeedIndices.length > 0 &&
-      this.canUseWarmMultiReqMtp() &&
+    const fusedEnv = (
+      this._env['AIAH_METAL_FUSED_MULTIREQ_DRAFT'] ?? ''
+    ).toLowerCase()
+    const canUseFused =
+      (this.canUseWarmMultiReqMtp() ||
+        this._profile.id !== 'qwen35' ||
+        fusedEnv === '1' ||
+        fusedEnv === 'true') &&
       this.canUseFusedMultiReqDraftRun()
-    ) {
-      const fused = await this._tryRunFusedMultiReqDraftWave(
+    const fused = canUseFused
+      ? await this._tryRunFusedMultiReqDraftWave(
+          sharedPrefixLen,
+          groupItems,
+          maxDraftCaps,
+          candidateDrafts,
+          this.canUseWarmMultiReqMtp()
+            ? new Set(mtpNeedIndices)
+            : new Set<number>(),
+        )
+      : null
+    const { slotIds, tokenCounts, plannedDrafts, waveOut } =
+      fused ??
+      (await this._runBatchSpecWaveFallback(
         sharedPrefixLen,
         groupItems,
         maxDraftCaps,
         candidateDrafts,
-        new Set(mtpNeedIndices),
-      )
-      if (fused !== null) {
-        slotIds = fused.slotIds
-        tokenCounts = fused.tokenCounts
-        plannedDrafts = fused.plannedDrafts
-        waveOut = fused.waveOut
-      }
-    }
-
-    if (waveOut === null) {
-      if (mtpNeedIndices.length > 0 && this.canUseWarmMultiReqMtp()) {
-        const mtpDrafts = await this._draftMultiReqMtpBatch(
-          sharedPrefixLen,
-          groupItems,
-          mtpNeedIndices,
-          maxDraftCaps,
-        )
-        for (const [idx, drafts] of mtpDrafts.entries()) {
-          if (drafts.length > candidateDrafts[idx]!.length) {
-            candidateDrafts[idx] = drafts
-          }
-        }
-      }
-
-      const basePositions: number[] = []
-      const packedTokens: number[] = []
-      let remainingTotal = MULTIREQ_MAX_SPEC_TOTAL
-
-      for (let i = 0; i < groupItems.length; i++) {
-        const { handle, state } = groupItems[i]!
-        const slotsAfter = groupItems.length - i - 1
-        const maxAllowed = Math.max(
-          0,
-          Math.min(
-            maxDraftCaps[i]!,
-            remainingTotal - 1 - slotsAfter,
-            MULTIREQ_MAX_SPEC_PER_REQ - 1,
-          ),
-        )
-        const drafts = candidateDrafts[i]!.slice(0, maxAllowed)
-        const cnt = 1 + drafts.length
-        slotIds.push(handle.slotId)
-        basePositions.push(state.pos)
-        tokenCounts.push(cnt)
-        packedTokens.push(state.lastToken)
-        for (const draftTok of drafts) {
-          packedTokens.push(draftTok)
-        }
-        plannedDrafts.push(drafts)
-        remainingTotal -= cnt
-      }
-
-      waveOut = await this._runMultiReqChecked(
-        {
-          op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
-          nReqs: groupItems.length,
-          sharedPrefixLen,
-          totalTokens: packedTokens.length,
-          slotIds,
-          basePositions,
-          tokenCounts,
-          tokens: packedTokens,
-        },
-        'OP_RUN_LOCKSTEP_SPEC',
-      )
-      if (waveOut.argmaxOut.length < packedTokens.length) {
-        throw new AdapterError(
-          `Warm guest speculative decode returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
-          502,
-          'guest_error',
-        )
-      }
-    }
+        mtpNeedIndices,
+      ))
 
     const acceptCounts: number[] = []
     const verified: Array<{
@@ -4138,16 +4311,11 @@ export class MetalAdapter {
       tokOff += cnt
     }
 
-    await this._runMultiReqChecked(
-      {
-        op: MULTIREQ_OP_COMMIT_SPEC,
-        nReqs: groupItems.length,
-        sharedPrefixLen,
-        totalTokens: 0,
-        slotIds,
-        tokenCounts: acceptCounts,
-      },
-      'OP_COMMIT_SPEC',
+    await this._commitBatchMultiReqWave(
+      waveOut,
+      sharedPrefixLen,
+      slotIds,
+      acceptCounts,
     )
 
     for (let i = 0; i < groupItems.length; i++) {
@@ -4515,7 +4683,25 @@ export class MetalAdapter {
       return
     }
     const sockPath = this._reserveSamplerIpcSockPath()
+    const vocabCachePath = this._vocabCachePath
     if (sockPath !== null) {
+      if (vocabCachePath !== null) {
+        try {
+          this._tokenizer = await TokenizerProcess.spawn(
+            this._tokenizerBin,
+            this.modelPath,
+            {
+              spawnImpl: this._spawnImpl,
+              samplerIpcSock: sockPath,
+              vocabCachePath,
+            },
+          )
+          this._applyTokenizerModelInfo()
+          return
+        } catch {
+          safeUnlinkSync(sockPath)
+        }
+      }
       try {
         this._tokenizer = await TokenizerProcess.spawn(
           this._tokenizerBin,
@@ -4527,6 +4713,19 @@ export class MetalAdapter {
       } catch {
         safeUnlinkSync(sockPath)
         this._samplerIpcSockPath = null
+      }
+    }
+    if (vocabCachePath !== null) {
+      try {
+        this._tokenizer = await TokenizerProcess.spawn(
+          this._tokenizerBin,
+          this.modelPath,
+          { spawnImpl: this._spawnImpl, vocabCachePath },
+        )
+        this._applyTokenizerModelInfo()
+        return
+      } catch {
+        // Legacy tokenizer binary without --vocab-cache support: fall back cleanly.
       }
     }
     this._tokenizer = await TokenizerProcess.spawn(

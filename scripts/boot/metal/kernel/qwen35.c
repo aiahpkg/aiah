@@ -6760,6 +6760,8 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   mv_lm_slot0_logits = skip0 ? (float *)0 : slot0_logits;
   mv_lm_slot0_has_i8 = 0;
   mv_lm_active_limit = lm_n;
+  mv_lm_multireq_prune_mode = 0;
+  mv_lm_slot_prune = 0ull;
   mv_lm_forced_skip_mask = skip0 ? (orig_forced_mask >> 1) : orig_forced_mask;
   if (mv_lm_subset_count > 0u || unforced_mask == 1ull) {
     mv_lm_prune_start = 0u;
@@ -6893,6 +6895,10 @@ static uint32_t mrs_local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
 static uint32_t mrs_local_nan[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
 static MultiReqSpecPlan mrs_last_plan;
 static const uint32_t *mrs_commit_counts;
+static const MultiReqAutoCommitExt *mrs_auto_commit_cfg;
+static uint32_t mrs_auto_accept_counts[AIAH_MAX_CONCURRENT_REQS];
+static int mrs_auto_did_commit;
+static void deltanet_multireq_spec_commit_worker(unsigned tid);
 
 AIAH_API void model_multireq_reset_slot(unsigned slot_id) {
   if (!qwen_ram_cache_ready || slot_id == 0u ||
@@ -7438,10 +7444,10 @@ full_attn_multi_req_worker(unsigned tid, const QwenLayer *l, unsigned full_idx,
   const size_t head_ram_elems =
       (size_t)QWEN_RAM_CACHE_MAX_TOKENS * QWEN_HEAD_DIM;
 #ifdef AIAH_HOST_TEST
-  float *sc0 = attn_scores_scratch + (size_t)0u * qwen_active_context;
-  float *sc1 = attn_scores_scratch + (size_t)1u * qwen_active_context;
-  float *sc2 = attn_scores_scratch + (size_t)2u * qwen_active_context;
-  float *sc3 = attn_scores_scratch + (size_t)3u * qwen_active_context;
+  float *sc0 = attn_scores_scratch + (size_t)(tid * 4u + 0u) * qwen_active_context;
+  float *sc1 = attn_scores_scratch + (size_t)(tid * 4u + 1u) * qwen_active_context;
+  float *sc2 = attn_scores_scratch + (size_t)(tid * 4u + 2u) * qwen_active_context;
+  float *sc3 = attn_scores_scratch + (size_t)(tid * 4u + 3u) * qwen_active_context;
 #else
   float *sc0 = fa4_scores[tid][0][0];
   float *sc1 = fa4_scores[tid][0][1];
@@ -7710,6 +7716,8 @@ static void model_forward_multi_req_worker(unsigned tid) {
       mv_lm_slot0_logits = (float *)0;
       mv_lm_slot0_has_i8 = 0;
       mv_lm_active_limit = n;
+      mv_lm_multireq_prune_mode = 0;
+      mv_lm_slot_prune = 0ull;
       mv_lm_prune_start = 0u;
       mv_lm_prune_end = 0u;
       mv_lm_forced_skip_mask = 0ull;
@@ -8285,10 +8293,10 @@ full_attn_multi_req_spec_worker(unsigned tid, const QwenLayer *l,
   const size_t head_ram_elems =
       (size_t)QWEN_RAM_CACHE_MAX_TOKENS * QWEN_HEAD_DIM;
 #ifdef AIAH_HOST_TEST
-  float *sc0 = attn_scores_scratch + (size_t)0u * qwen_active_context;
-  float *sc1 = attn_scores_scratch + (size_t)1u * qwen_active_context;
-  float *sc2 = attn_scores_scratch + (size_t)2u * qwen_active_context;
-  float *sc3 = attn_scores_scratch + (size_t)3u * qwen_active_context;
+  float *sc0 = attn_scores_scratch + (size_t)(tid * 4u + 0u) * qwen_active_context;
+  float *sc1 = attn_scores_scratch + (size_t)(tid * 4u + 1u) * qwen_active_context;
+  float *sc2 = attn_scores_scratch + (size_t)(tid * 4u + 2u) * qwen_active_context;
+  float *sc3 = attn_scores_scratch + (size_t)(tid * 4u + 3u) * qwen_active_context;
 #else
   float *sc0 = fa4_scores[tid][0][0];
   float *sc1 = fa4_scores[tid][0][1];
@@ -8566,6 +8574,8 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
       mv_lm_slot0_logits = (float *)0;
       mv_lm_slot0_has_i8 = 0;
       mv_lm_active_limit = total;
+      mv_lm_multireq_prune_mode = 0;
+      mv_lm_slot_prune = 0ull;
       mv_lm_prune_start = 0u;
       mv_lm_prune_end = 0u;
       mv_lm_forced_skip_mask = 0ull;
@@ -8578,29 +8588,91 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
         mv_lm_second_val[b] = -1e30f;
         mv_lm_found[b] = 0;
         mv_lm_nan[b] = 0;
+        mv_lm_draft_tok[b] = 0u;
+        mv_lm_draft_valid[b] = 0;
+        mv_lm_prune_suffix_mask[b] = 0ull;
+      }
+      if ((plan->reserved & AIAH_MULTIREQ_SPEC_FLAG_B3_PRUNE) != 0u) {
+        int any_spec = 0;
+        const MultiReqAutoCommitExt *ac = mrs_auto_commit_cfg;
+        for (unsigned r = 0u; r < plan->n_reqs; r++) {
+          unsigned off = plan->token_offsets[r];
+          unsigned cnt = plan->token_counts[r];
+          if (cnt <= 1u)
+            continue;
+          unsigned reason_limit = cnt;
+          if (ac && ac->end_think_tok != 0u &&
+              ac->reasoning_rem[r] != AIAH_MULTIREQ_REASONING_INACTIVE &&
+              ac->reasoning_rem[r] < reason_limit) {
+            reason_limit = ac->reasoning_rem[r];
+          }
+          for (unsigned j = 0u; j + 1u < cnt; j++) {
+            unsigned b = off + j;
+            if (j >= reason_limit) {
+              mv_lm_prune_suffix_mask[b] = 0ull;
+              continue;
+            }
+            mv_lm_draft_tok[b] = plan->tokens[off + j + 1u];
+            mv_lm_draft_valid[b] = 0;
+            mv_lm_prune_suffix_mask[b] =
+                (((1ull << (cnt - 1u - j)) - 1ull) << (off + j + 1u));
+            any_spec = 1;
+          }
+        }
+        if (any_spec) {
+          mv_lm_clear_runner_ups(total);
+          mv_lm_multireq_prune_mode = 1;
+          mv_lm_prune_start = 0u;
+          mv_lm_prune_end = total;
+        }
       }
     }
     smp_barrier_reset(&sense);
+    if (mv_lm_prune_start < mv_lm_prune_end) {
+      matvec_batch_lm_head_prep_draft(tid);
+      smp_barrier_reset(&sense);
+    }
     matvec_batch_lm_head_worker(tid);
     smp_barrier_reset(&sense);
     if (tid == 0u) {
       uint32_t mask = 0u;
       for (unsigned b = 0u; b < total; b++) {
+        uint32_t bid = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
+        mrs_local_argmax[b] = bid;
         if (argmax_out)
-          argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
+          argmax_out[b] = bid;
         if (mv_lm_nan[b])
           mask |= (1u << b);
       }
       if (nan_mask)
         *nan_mask = mask;
+      mv_lm_multireq_prune_mode = 0;
+      mv_lm_slot_prune = 0ull;
+      mv_lm_prune_start = 0u;
+      mv_lm_prune_end = 0u;
+      mrs_auto_did_commit = 0;
+      if (mrs_auto_commit_cfg != (const MultiReqAutoCommitExt *)0 &&
+          mask == 0u) {
+        batch_slots_compute_accept_counts(plan, mrs_local_argmax,
+                                          mrs_auto_commit_cfg,
+                                          mrs_auto_accept_counts);
+        mrs_commit_counts = mrs_auto_accept_counts;
+        mrs_auto_did_commit = 1;
+      }
+    }
+    if (mrs_auto_commit_cfg != (const MultiReqAutoCommitExt *)0) {
+      smp_barrier_reset(&sense);
+      if (mrs_auto_did_commit) {
+        deltanet_multireq_spec_commit_worker(tid);
+      }
     }
   }
 }
 
-AIAH_API void model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
-                                                 float *logits_out,
-                                                 uint32_t *argmax_out,
-                                                 uint32_t *nan_mask) {
+static void model_forward_batch_multi_req_spec_impl(
+    const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
+    uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
+    uint32_t *accept_counts_out, int *did_commit_out) {
   if (!plan || !qwen_ram_cache_ready || plan->n_reqs == 0u ||
       plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
       plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
@@ -8644,9 +8716,36 @@ AIAH_API void model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
   mrs_cur_logits_out = logits_out;
   mrs_cur_argmax_out = argmax_out;
   mrs_cur_nan_mask = nan_mask;
+  mrs_auto_commit_cfg = (logits_out == (float *)0) ? ac_cfg : (const MultiReqAutoCommitExt *)0;
+  mrs_auto_did_commit = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_multi_req_spec_worker);
+  if (did_commit_out)
+    *did_commit_out = mrs_auto_did_commit;
+  if (accept_counts_out && mrs_auto_did_commit) {
+    for (uint32_t r = 0u; r < plan->n_reqs; r++)
+      accept_counts_out[r] = mrs_auto_accept_counts[r];
+  }
+  mrs_auto_commit_cfg = (const MultiReqAutoCommitExt *)0;
+}
+
+AIAH_API void model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
+                                                 float *logits_out,
+                                                 uint32_t *argmax_out,
+                                                 uint32_t *nan_mask) {
+  model_forward_batch_multi_req_spec_impl(
+      plan, logits_out, argmax_out, nan_mask,
+      (const MultiReqAutoCommitExt *)0, (uint32_t *)0, (int *)0);
+}
+
+AIAH_API void model_forward_batch_multi_req_spec_autocommit(
+    const MultiReqSpecPlan *plan, uint32_t *argmax_out, uint32_t *nan_mask,
+    const MultiReqAutoCommitExt *ac_cfg, uint32_t *accept_counts_out,
+    int *did_commit_out) {
+  model_forward_batch_multi_req_spec_impl(plan, (float *)0, argmax_out,
+                                          nan_mask, ac_cfg, accept_counts_out,
+                                          did_commit_out);
 }
 
 static void deltanet_multireq_spec_commit_worker(unsigned tid) {
@@ -8867,6 +8966,10 @@ extern void model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
                                                float *logits_out,
                                                uint32_t *argmax_out,
                                                uint32_t *nan_mask);
+extern void model_forward_batch_multi_req_spec_autocommit(
+    const MultiReqSpecPlan *plan, uint32_t *argmax_out, uint32_t *nan_mask,
+    const MultiReqAutoCommitExt *ac_cfg, uint32_t *accept_counts_out,
+    int *did_commit_out);
 extern void model_multireq_spec_commit(const uint32_t *accept_counts);
 #endif
 

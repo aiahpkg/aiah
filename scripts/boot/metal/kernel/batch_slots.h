@@ -27,13 +27,27 @@
 // guest-side batched MTP drafting (low 16 bits = max_draft_cap in 0..7).
 #define AIAH_MULTIREQ_DRAFT_FLAG_MTP 0x00010000u
 
+// Auto-commit extension placed at +640 B inside the 32 KiB SAMPLER_MULTIREQ
+// window (strictly after MultiReqShmPacket [0..343] and PREFILL_EXT [352..607]).
+#define AIAH_MULTIREQ_AUTOCOMMIT_EXT_OFFSET 640u
+#define AIAH_MULTIREQ_AUTOCOMMIT_MAGIC 0x41434d31u      // "ACM1"
+#define AIAH_MULTIREQ_AUTOCOMMIT_DONE_MAGIC 0x41434431u // "ACD1"
+#define AIAH_MULTIREQ_REASONING_INACTIVE 0xffffffffu
+#define AIAH_MULTIREQ_MAX_STOP_TOKENS 8u
+
+// Bit flags in MultiReqSpecPlan.reserved.
+#define AIAH_MULTIREQ_SPEC_FLAG_B3_PRUNE (1u << 0)
+
 #ifdef SAMPLER_SYNC_BASE
 #define SAMPLER_MULTIREQ_BASE (SAMPLER_SYNC_BASE + AIAH_MULTIREQ_SHM_OFFSET)
 #define SAMPLER_MULTIREQ                                                       \
   ((volatile MultiReqShmPacket *)(uintptr_t)SAMPLER_MULTIREQ_BASE)
 #define SAMPLER_MULTIREQ_PREFILL_EXT                                           \
-  ((volatile uint32_t *)(uintptr_t)(SAMPLER_MULTIREQ_BASE +                  \
-                                      AIAH_MULTIREQ_PREFILL_EXT_OFFSET))
+  ((volatile uint32_t *)(uintptr_t)(SAMPLER_MULTIREQ_BASE +                    \
+                                    AIAH_MULTIREQ_PREFILL_EXT_OFFSET))
+#define SAMPLER_MULTIREQ_AUTOCOMMIT_EXT                                        \
+  ((volatile MultiReqAutoCommitExt *)(uintptr_t)(                              \
+      SAMPLER_MULTIREQ_BASE + AIAH_MULTIREQ_AUTOCOMMIT_EXT_OFFSET))
 #endif
 
 // Multi-request shared-memory operations.
@@ -242,6 +256,42 @@ _Static_assert(offsetof(MultiReqShmPacket, wave_cycles) == 336u,
 _Static_assert(sizeof(MultiReqShmPacket) == 344u,
                "MultiReqShmPacket must be 344 bytes");
 
+// Optional auto-commit extension at SAMPLER_MULTIREQ_BASE + 640 (96 bytes).
+// When magic == AIAH_MULTIREQ_AUTOCOMMIT_MAGIC ("ACM1") on entry to
+// OP_DRAFT_AND_RUN_LOCKSTEP, the guest computes accept_counts[0..n_reqs-1]
+// right after the LM head, runs speculative commit in the same SMP epoch,
+// commits MTP KV, writes accept_counts_out[], and sets magic to
+// AIAH_MULTIREQ_AUTOCOMMIT_DONE_MAGIC ("ACD1").
+typedef struct {
+  uint32_t magic;                                       // 0: "ACM1" -> "ACD1"
+  uint32_t flags;                                       // 4: reserved (0)
+  uint32_t end_think_tok;                               // 8: 0 = disabled
+  uint32_t n_stop_tokens;                               // 12: 0..8
+  uint32_t reasoning_rem[AIAH_MAX_CONCURRENT_REQS];     // 16: 0xffffffff = off
+  uint32_t remaining_budget[AIAH_MAX_CONCURRENT_REQS];  // 32: 0 = unlimited
+  uint32_t stop_tokens[AIAH_MULTIREQ_MAX_STOP_TOKENS];  // 48: stop token IDs
+  uint32_t accept_counts_out[AIAH_MAX_CONCURRENT_REQS]; // 80: committed counts
+} MultiReqAutoCommitExt;
+
+_Static_assert(offsetof(MultiReqAutoCommitExt, magic) == 0u,
+               "MultiReqAutoCommitExt.magic offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, flags) == 4u,
+               "MultiReqAutoCommitExt.flags offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, end_think_tok) == 8u,
+               "MultiReqAutoCommitExt.end_think_tok offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, n_stop_tokens) == 12u,
+               "MultiReqAutoCommitExt.n_stop_tokens offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, reasoning_rem) == 16u,
+               "MultiReqAutoCommitExt.reasoning_rem offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, remaining_budget) == 32u,
+               "MultiReqAutoCommitExt.remaining_budget offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, stop_tokens) == 48u,
+               "MultiReqAutoCommitExt.stop_tokens offset");
+_Static_assert(offsetof(MultiReqAutoCommitExt, accept_counts_out) == 80u,
+               "MultiReqAutoCommitExt.accept_counts_out offset");
+_Static_assert(sizeof(MultiReqAutoCommitExt) == 96u,
+               "MultiReqAutoCommitExt must be 96 bytes");
+
 static inline void batch_slots_init(MultiReqTable *tbl) {
   if (!tbl)
     return;
@@ -432,6 +482,56 @@ static inline uint32_t batch_slots_build_spec_plan(
   plan->shared_prefix_len = shared_prefix_len;
   plan->total_tokens = total;
   return total;
+}
+
+// Computes exact per-request accepted token counts (1..cnt) matching
+// MetalAdapter._verifySpecSlotOutput + _applyBatchReasoningBudget bit-for-bit.
+static inline void batch_slots_compute_accept_counts(
+    const MultiReqSpecPlan *plan, const uint32_t *argmax_out,
+    const MultiReqAutoCommitExt *cfg, uint32_t *accept_counts_out) {
+  if (!plan || !argmax_out || !cfg || !accept_counts_out)
+    return;
+  uint32_t n_stops = cfg->n_stop_tokens;
+  if (n_stops > AIAH_MULTIREQ_MAX_STOP_TOKENS)
+    n_stops = AIAH_MULTIREQ_MAX_STOP_TOKENS;
+  uint32_t end_think = cfg->end_think_tok;
+  for (uint32_t r = 0u; r < plan->n_reqs && r < AIAH_MAX_CONCURRENT_REQS; r++) {
+    uint32_t off = plan->token_offsets[r];
+    uint32_t cnt = plan->token_counts[r];
+    uint32_t rem_budget = cfg->remaining_budget[r];
+    uint32_t rem_reason = cfg->reasoning_rem[r];
+    uint32_t acc = 0u;
+    for (uint32_t k = 0u; k < cnt; k++) {
+      uint32_t raw = argmax_out[off + k];
+      uint32_t pred = raw;
+      if (end_think != 0u && rem_reason != AIAH_MULTIREQ_REASONING_INACTIVE) {
+        if (rem_reason == 0u) {
+          pred = end_think;
+          rem_reason = AIAH_MULTIREQ_REASONING_INACTIVE;
+        } else if (raw == end_think) {
+          rem_reason = AIAH_MULTIREQ_REASONING_INACTIVE;
+        } else {
+          rem_reason -= 1u;
+        }
+      }
+      acc += 1u;
+      int is_stop = 0;
+      for (uint32_t si = 0u; si < n_stops; si++) {
+        if (pred == cfg->stop_tokens[si]) {
+          is_stop = 1;
+          break;
+        }
+      }
+      if (is_stop)
+        break;
+      if (rem_budget != 0u && acc >= rem_budget)
+        break;
+      if (k + 1u < cnt && pred == plan->tokens[off + 1u + k])
+        continue;
+      break;
+    }
+    accept_counts_out[r] = acc;
+  }
 }
 
 #endif

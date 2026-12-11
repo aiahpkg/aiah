@@ -20,10 +20,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as serveEntry from '../../../../../scripts/boot/metal/serve.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import {
+  applyQwen35QuantProfile,
   CACHE_ALIAS_BYTES,
   computeRamResidentMoeBudget,
   CONTEXT,
   DEFAULT_MODEL_FAMILY_PROFILE,
+  DEFAULT_QWEN35_QUANT_ID,
   DRAFT_CACHE_BASE_BYTES,
   DRAFT_MODEL_BASE_BYTES,
   GEMMA4_PROFILE,
@@ -41,10 +43,13 @@ import {
   profileRamSlotStorageOffset,
   profileTotalCacheBytes,
   QWEN35_PROFILE,
+  QWEN35_QUANT_PROFILES,
   qwenRamSlotStorageOffset,
   qwenTotalCacheBytes,
   resolveModelFamilyProfile,
+  resolveQwen35QuantProfile,
   tryResolveModelFamilyProfile,
+  tryResolveQwen35QuantProfile,
   VOCAB,
 } from '../../../../../scripts/boot/metal/serve/constants.mts'
 import type {
@@ -897,5 +902,97 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     expect(tight.fitsModelWindow).toBe(true)
     expect(tight.fitsRunnerRam).toBe(false)
     expect(tight.fits).toBe(false)
+  })
+
+  it('supports opt-in Q5_K_M and Q4_K_M Qwen3.5 quant profiles without altering pinned Q6_K defaults', () => {
+    expect(DEFAULT_QWEN35_QUANT_ID).toBe('q6_k')
+    expect(Object.isFrozen(QWEN35_QUANT_PROFILES)).toBe(true)
+    expect(resolveQwen35QuantProfile()).toBe(QWEN35_QUANT_PROFILES.q6_k)
+    expect(resolveQwen35QuantProfile('Q6-K')).toBe(QWEN35_QUANT_PROFILES.q6_k)
+    expect(resolveQwen35QuantProfile('Q5_K_M')).toBe(
+      QWEN35_QUANT_PROFILES.q5_k_m,
+    )
+    expect(resolveQwen35QuantProfile('q4-k-m')).toBe(
+      QWEN35_QUANT_PROFILES.q4_k_m,
+    )
+    expect(tryResolveQwen35QuantProfile('q3_k_m')).toBeNull()
+    expect(() => resolveQwen35QuantProfile('q3_k_m')).toThrow(
+      /Unsupported Qwen3\.5 quant profile/,
+    )
+
+    // Production Q6_K returns the exact QWEN35_PROFILE reference unchanged.
+    expect(applyQwen35QuantProfile(QWEN35_PROFILE, 'q6_k')).toBe(QWEN35_PROFILE)
+    expect(applyQwen35QuantProfile(QWEN35_PROFILE, undefined)).toBe(
+      QWEN35_PROFILE,
+    )
+
+    // Opt-in Q5_K_M and Q4_K_M get isolated prefixCacheAbi and null pinnedModelDigest.
+    const q5 = applyQwen35QuantProfile(QWEN35_PROFILE, 'q5_k_m')
+    expect(q5.id).toBe('qwen35')
+    expect(q5.displayName).toBe('Qwen3.5-4B (Q5_K_M)')
+    expect(q5.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
+    expect(q5.pinnedModelDigest).toBeNull()
+    expect(q5.cache).toBe(QWEN35_PROFILE.cache)
+    expect(q5.mtp).toBe(QWEN35_PROFILE.mtp)
+
+    const q4 = applyQwen35QuantProfile(QWEN35_PROFILE, 'q4_k_m')
+    expect(q4.displayName).toBe('Qwen3.5-4B (Q4_K_M)')
+    expect(q4.prefixCacheAbi).toBe('qwen35-4b-q4_k_m-prefix-v5')
+    expect(q4.pinnedModelDigest).toBeNull()
+
+    // Non-Qwen families ignore Qwen3.5 quant overrides cleanly.
+    expect(applyQwen35QuantProfile(GEMMA4_PROFILE, 'q4_k_m')).toBe(
+      GEMMA4_PROFILE,
+    )
+    expect(applyQwen35QuantProfile(MOE_PROFILE, 'q5_k_m')).toBe(MOE_PROFILE)
+
+    // MetalAdapter honors opt-in AIAH_METAL_QUANT_PROFILE.
+    const adapterQ5 = new MetalAdapter({
+      guestDir: 'unused',
+      env: { AIAH_METAL_QUANT_PROFILE: 'q5_k_m' },
+    })
+    cleanupAdapters.push(adapterQ5)
+    expect(adapterQ5.profile.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
+    expect(adapterQ5.profile.pinnedModelDigest).toBeNull()
+  })
+
+  it('forwards --vocab-cache to TokenizerProcess and falls back cleanly for legacy tokenizer binaries', async () => {
+    const seenArgs: Array<readonly string[]> = []
+    let attempt = 0
+    const tok = await TokenizerProcess.spawn('/bin/tok', '/model.gguf', {
+      vocabCachePath: '/tmp/aiah-vocab.cache',
+      spawnImpl: (_cmd, args) => {
+        seenArgs.push([...args])
+        attempt += 1
+        if (attempt === 1) {
+          // Simulate an older tokenizer binary that rejects --vocab-cache and exits immediately.
+          const legacyFail = new FakeTokenizerChild(() => {})
+          queueMicrotask(() => {
+            legacyFail.exitCode = 2
+            legacyFail.stdout.end()
+            legacyFail.emit('exit', 2, null)
+          })
+          return legacyFail
+        }
+        return new FakeTokenizerChild((line, child) => {
+          const req = JSON.parse(line) as Record<string, unknown>
+          if (req['op'] === 'ready') {
+            child.pushStdout('{"ready":true}\n')
+          }
+        })
+      },
+    })
+    try {
+      expect(seenArgs).toHaveLength(2)
+      expect(seenArgs[0]).toEqual([
+        '--model',
+        '/model.gguf',
+        '--vocab-cache',
+        '/tmp/aiah-vocab.cache',
+      ])
+      expect(seenArgs[1]).toEqual(['--model', '/model.gguf'])
+    } finally {
+      await tok.close()
+    }
   })
 })

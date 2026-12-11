@@ -16,9 +16,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   buildKvmFeatureArgs,
+  decodeMultiReqAutoCommitExt,
   decodeMultiReqPacket,
+  encodeMultiReqAutoCommitExt,
   encodeMultiReqPacket,
   encodeMultiReqPrefillExt,
+  MULTIREQ_AUTOCOMMIT_DONE_MAGIC,
+  MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+  MULTIREQ_AUTOCOMMIT_MAGIC,
   MULTIREQ_DRAFT_FLAG_MTP,
   MULTIREQ_MAX_PREFILL_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
@@ -32,6 +37,7 @@ import {
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
   MULTIREQ_PREFILL_EXT_OFFSET,
+  MULTIREQ_REASONING_INACTIVE,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_ERROR,
   MULTIREQ_STATUS_PENDING,
@@ -2536,5 +2542,144 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     expect(calls.filter(c => c.op === MULTIREQ_OP_PREFILL_SHARED)).toHaveLength(
       1,
     )
+  })
+
+  it('encodes/decodes MultiReqAutoCommitExt (96 B) and skips OP_COMMIT_SPEC when fused wave returns autoCommitted=true (including Gemma 4 & MoE)', async () => {
+    // 1. Wire-format round-trip for MultiReqAutoCommitExt (ACM1 -> ACD1).
+    const encodedRaw = encodeMultiReqAutoCommitExt({
+      endThinkTok: 248_069,
+      reasoningRem: [12, MULTIREQ_REASONING_INACTIVE, 0, 5],
+      remainingBudget: [32, 0, 8, 16],
+      stopTokens: [1, 50, 106, 248_044],
+    })
+    const encoded = Buffer.from(
+      encodedRaw.buffer,
+      encodedRaw.byteOffset,
+      encodedRaw.byteLength,
+    )
+    expect(encoded.byteLength).toBe(MULTIREQ_AUTOCOMMIT_EXT_BYTES)
+    expect(encoded.readUInt32LE(0)).toBe(MULTIREQ_AUTOCOMMIT_MAGIC)
+    expect(encoded.readUInt32LE(8)).toBe(248_069)
+    expect(encoded.readUInt32LE(12)).toBe(4)
+    expect(encoded.readUInt32LE(16)).toBe(12)
+    expect(encoded.readUInt32LE(20)).toBe(MULTIREQ_REASONING_INACTIVE)
+    expect(encoded.readUInt32LE(32)).toBe(32)
+    expect(encoded.readUInt32LE(48)).toBe(1)
+    expect(encoded.readUInt32LE(60)).toBe(248_044)
+    // Simulate guest auto-commit writeback: magic = ACD1 + accept_counts_out = [4, 2, 1, 3].
+    encoded.writeUInt32LE(MULTIREQ_AUTOCOMMIT_DONE_MAGIC, 0)
+    encoded.writeUInt32LE(4, 80)
+    encoded.writeUInt32LE(2, 84)
+    encoded.writeUInt32LE(1, 88)
+    encoded.writeUInt32LE(3, 92)
+    const decoded = decodeMultiReqAutoCommitExt(encoded, 4)
+    expect(decoded.autoCommitted).toBe(true)
+    expect(decoded.acceptCountsOut).toEqual([4, 2, 1, 3])
+
+    // 2. All families (qwen35 without MTP, gemma4, moe) use fused
+    //    OP_DRAFT_AND_RUN_LOCKSTEP with autoCommit and skip OP_COMMIT_SPEC when
+    //    autoCommitted=true (1 IPC round-trip per decode wave).
+    for (const family of ['qwen35', 'gemma4', 'moe'] as const) {
+      const seenOps: number[] = []
+      const seenFlags: number[] = []
+      const seenAutoCommit: boolean[] = []
+
+      class MockFamilyAutoCommitAdapter extends MetalAdapter {
+        override canUseWarmGuest(): boolean {
+          return true
+        }
+
+        override async runWarmMultiReqWave(
+          packet: MultiReqWaveInput,
+        ): Promise<MultiReqWaveOutput> {
+          seenOps.push(packet.op)
+          seenFlags.push(packet.draftFlags ?? 0)
+          seenAutoCommit.push(packet.autoCommit !== undefined)
+          const nReqs = packet.nReqs ?? packet.slotIds.length
+          const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+          const argmaxOut = (packet.tokens ?? []).map(t => t + 1)
+          const isFused =
+            packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP &&
+            packet.autoCommit !== undefined
+          return {
+            magic: MULTIREQ_PERSISTENT_SENTINEL,
+            version: 1,
+            op: packet.op,
+            status: MULTIREQ_STATUS_DONE,
+            nReqs,
+            sharedPrefixLen: packet.sharedPrefixLen ?? 0,
+            totalTokens,
+            nanMask: 0,
+            slotIds: [...packet.slotIds],
+            basePositions: [...(packet.basePositions ?? [])],
+            tokenCounts: [...(packet.tokenCounts ?? [])],
+            tokens: [...(packet.tokens ?? [])],
+            argmaxOut,
+            waveCycles: 4200,
+            autoCommitted: isFused,
+            autoAcceptCounts: isFused ? (packet.tokenCounts ?? [1, 1]) : [],
+          }
+        }
+      }
+
+      const adapter = registerAdapter(
+        new MockFamilyAutoCommitAdapter({
+          guestDir: 'unused',
+          modelFamily: family,
+          env: {
+            AIAH_METAL_BATCH_CONCURRENCY: '4',
+            AIAH_METAL_FUSED_MULTIREQ_DRAFT: '1',
+          },
+          batchCoalesceWindowMs: 5,
+          stdoutWrite: () => {},
+          stderrWrite: () => {},
+          tokenizer: (op, payload) => {
+            if (op === 'apply-template') {
+              const messages = payload['messages'] as Array<{
+                readonly content: string
+              }>
+              const key = messages[0]?.content ?? 'A'
+              return {
+                prompt: key,
+                tokens: key === 'A' ? [10, 20, 30, 100] : [10, 20, 30, 200],
+              }
+            }
+            if (op === 'detokenize') {
+              const toks = payload['tokens'] as readonly number[]
+              return { content: toks.join(',') }
+            }
+            return { ready: true }
+          },
+        }),
+      )
+
+      const [a, b] = await Promise.all([
+        adapter.completion({
+          messages: [{ role: 'user', content: 'A' }],
+          max_tokens: 3,
+        }),
+        adapter.completion({
+          messages: [{ role: 'user', content: 'B' }],
+          max_tokens: 3,
+        }),
+      ])
+      expect(a.text).toBe('101,102,103')
+      expect(b.text).toBe('201,202,203')
+      // Decode waves used OP_DRAFT_AND_RUN_LOCKSTEP with autoCommit and WITHOUT MTP flag.
+      const fusedIndices = seenOps
+        .map((op, idx) =>
+          op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP ? idx : -1,
+        )
+        .filter(idx => idx >= 0)
+      expect(fusedIndices.length).toBeGreaterThanOrEqual(2)
+      for (const idx of fusedIndices) {
+        expect(seenAutoCommit[idx]).toBe(true)
+        expect((seenFlags[idx]! & MULTIREQ_DRAFT_FLAG_MTP) === 0).toBe(true)
+      }
+      // Only the initial suffix-prefill wave issued OP_COMMIT_SPEC; zero after fused waves!
+      expect(seenOps.filter(op => op === MULTIREQ_OP_COMMIT_SPEC)).toHaveLength(
+        1,
+      )
+    }
   })
 })

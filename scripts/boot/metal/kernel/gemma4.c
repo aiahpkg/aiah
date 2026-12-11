@@ -2,6 +2,7 @@
 #define AIAH_METAL_KERNEL_GEMMA4_C
 
 #include "quant.h"
+#include "batch_slots.h"
 
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
 
@@ -102,6 +103,20 @@ static uint8_t *g_local_ckpt_ptr;
 static float *g_scores;
 static unsigned g_scores_slots;
 static unsigned g_active_context;
+
+// 4-way continuous batching private RAM slots (1..AIAH_MAX_CONCURRENT_REQS):
+// global KV shares Slot 0 [0..shared_prefix_len-1] zero-copy; local SWA ring
+// buffers (12 MiB per slot) are snapshotted from Slot 0 via OP_SNAPSHOT_DN_SLOT.
+#define GEMMA_RAM_CACHE_MAX_TOKENS 1024u
+static float *g_slot_local_keys[AIAH_MAX_CONCURRENT_REQS];
+static float *g_slot_local_values[AIAH_MAX_CONCURRENT_REQS];
+static uint16_t *g_slot_global_keys[AIAH_MAX_CONCURRENT_REQS]
+                                   [GEMMA_GLOBAL_LAYERS];
+static uint16_t *g_slot_global_values[AIAH_MAX_CONCURRENT_REQS]
+                                     [GEMMA_GLOBAL_LAYERS];
+static unsigned g_slot_max_tokens;
+static int g_ram_cache_ready;
+static MultiReqSpecPlan g_mrs_last_plan;
 
 #define GEMMA_LOCAL_CACHE_BYTES                                                \
   ((size_t)GEMMA_LOCAL_LAYERS * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL * sizeof(float))
@@ -949,6 +964,52 @@ static void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
   g_local_values = (float *)ptr;
   ptr += GEMMA_LOCAL_CACHE_BYTES;
   g_scores = (float *)ptr;
+  ptr += (size_t)g_scores_slots * score_per;
+
+  // Carve up to AIAH_MAX_CONCURRENT_REQS private RAM slots (each 12 MiB local
+  // SWA ring + global suffix KV) from remaining CACHE_STORAGE_BASE capacity.
+  g_ram_cache_ready = 0;
+  g_slot_max_tokens = 0u;
+  g_mrs_last_plan.n_reqs = 0u;
+  for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+    g_slot_local_keys[s] = (float *)0;
+    g_slot_local_values[s] = (float *)0;
+    for (unsigned gi = 0u; gi < GEMMA_GLOBAL_LAYERS; gi++) {
+      g_slot_global_keys[s][gi] = (uint16_t *)0;
+      g_slot_global_values[s][gi] = (uint16_t *)0;
+    }
+  }
+  size_t used = (size_t)(ptr - storage_base);
+  size_t rem = (used < storage_capacity) ? (storage_capacity - used) : 0u;
+  size_t local_all =
+      (size_t)AIAH_MAX_CONCURRENT_REQS * GEMMA_LOCAL_CACHE_BYTES * 2u;
+  size_t global_per_tok_all = (size_t)AIAH_MAX_CONCURRENT_REQS * 2u *
+                              GEMMA_GLOBAL_LAYERS * GEMMA_MAX_HEAD *
+                              sizeof(uint16_t);
+  if (rem >= local_all + global_per_tok_all) {
+    size_t fit_toks = (rem - local_all) / global_per_tok_all;
+    unsigned max_tok =
+        ctx < GEMMA_RAM_CACHE_MAX_TOKENS ? ctx : GEMMA_RAM_CACHE_MAX_TOKENS;
+    if (fit_toks < max_tok)
+      max_tok = (unsigned)fit_toks;
+    if (max_tok > 0u) {
+      size_t g_kv_per = (size_t)max_tok * GEMMA_MAX_HEAD * sizeof(uint16_t);
+      for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+        g_slot_local_keys[s] = (float *)ptr;
+        ptr += GEMMA_LOCAL_CACHE_BYTES;
+        g_slot_local_values[s] = (float *)ptr;
+        ptr += GEMMA_LOCAL_CACHE_BYTES;
+        for (unsigned gi = 0u; gi < GEMMA_GLOBAL_LAYERS; gi++) {
+          g_slot_global_keys[s][gi] = (uint16_t *)ptr;
+          ptr += g_kv_per;
+          g_slot_global_values[s][gi] = (uint16_t *)ptr;
+          ptr += g_kv_per;
+        }
+      }
+      g_slot_max_tokens = max_tok;
+      g_ram_cache_ready = 1;
+    }
+  }
 }
 
 static void model_checkpoint(int restore) {
@@ -1024,14 +1085,15 @@ static inline float *gemma_local_v(unsigned source, unsigned pos) {
              GEMMA_LOCAL;
 }
 
-// 0-ULP shared single-head attention used by both 1-token decode and 4-vCPU
-// batched prefill / speculative verification. When batch_n > 1 wraps a local
-// sliding-window ring buffer, overwritten pre-batch slots are transparently
-// served from g_spec_local_{k,v}_save[li][t + GEMMA_LOCAL_WINDOW - pos0].
-static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
-                                    const float *qn, unsigned source, int full,
-                                    unsigned n, unsigned pos, unsigned pos0,
-                                    unsigned batch_n) {
+// 0-ULP shared single-head attention used by 1-token decode, 4-vCPU batched
+// prefill/speculative verification, and 4-way continuous batching (slot_idx >= 0
+// with zero-copy Shared-Prefix Radix global KV and private local SWA ring).
+static void gemma_attn_head_compute_ex(float *qh, float *oh, float *scores,
+                                       const float *qn, unsigned source,
+                                       int full, unsigned n, unsigned pos,
+                                       unsigned pos0, unsigned batch_n,
+                                       int slot_idx, unsigned shared_p,
+                                       unsigned save_off) {
   gemma_rms(qh, qh, n, qn);
   gemma_rope(qh, n, pos, full);
   unsigned start =
@@ -1046,20 +1108,28 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
   float max_s = -1e30f;
 
   if (is_global) {
-    const uint16_t *k_base = g_global_keys[gi];
+    const uint16_t *k_shared = g_global_keys[gi];
+    const uint16_t *k_priv =
+        (slot_idx >= 0) ? g_slot_global_keys[slot_idx][gi] : k_shared;
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       for (unsigned t = start; t <= pos; t++) {
-        float dot =
-            gemma_dot_f16_avx512(qh, k_base + (size_t)t * GEMMA_MAX_HEAD, n);
+        const uint16_t *kt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (k_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (k_shared + (size_t)t * GEMMA_MAX_HEAD);
+        float dot = gemma_dot_f16_avx512(qh, kt, n);
         scores[t] = dot;
         if (dot > max_s)
           max_s = dot;
       }
     } else if (use_avx2 && use_fma && use_f16c) {
       for (unsigned t = start; t <= pos; t++) {
-        float dot =
-            gemma_dot_f16_avx2(qh, k_base + (size_t)t * GEMMA_MAX_HEAD, n);
+        const uint16_t *kt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (k_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (k_shared + (size_t)t * GEMMA_MAX_HEAD);
+        float dot = gemma_dot_f16_avx2(qh, kt, n);
         scores[t] = dot;
         if (dot > max_s)
           max_s = dot;
@@ -1068,7 +1138,10 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
 #endif
     {
       for (unsigned t = start; t <= pos; t++) {
-        const uint16_t *kt = k_base + (size_t)t * GEMMA_MAX_HEAD;
+        const uint16_t *kt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (k_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (k_shared + (size_t)t * GEMMA_MAX_HEAD);
         float dot = 0.0f;
         for (unsigned d = 0u; d < n; d++)
           dot += qh[d] * half_value[kt[d]];
@@ -1078,13 +1151,17 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
       }
     }
   } else {
+    const float *lk_base =
+        (slot_idx >= 0) ? g_slot_local_keys[slot_idx] : g_local_keys;
+    const float *lk_layer =
+        lk_base + (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       for (unsigned t = start; t <= pos; t++) {
         const float *kt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_k(source, t);
+                ? g_spec_local_k_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lk_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         float dot = gemma_dot_f32_avx512(qh, kt, n);
         scores[t] = dot;
         if (dot > max_s)
@@ -1094,8 +1171,8 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
       for (unsigned t = start; t <= pos; t++) {
         const float *kt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_k(source, t);
+                ? g_spec_local_k_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lk_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         float dot = gemma_dot_f32_avx2(qh, kt, n);
         scores[t] = dot;
         if (dot > max_s)
@@ -1107,8 +1184,8 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
       for (unsigned t = start; t <= pos; t++) {
         const float *kt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_k_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_k(source, t);
+                ? g_spec_local_k_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lk_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         float dot = 0.0f;
         for (unsigned d = 0u; d < n; d++)
           dot += qh[d] * kt[d];
@@ -1138,44 +1215,59 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
   memset(oh, 0, (size_t)n * sizeof(float));
   float inv = 1.0f / sum_exp;
   if (is_global) {
-    const uint16_t *v_base = g_global_values[gi];
+    const uint16_t *v_shared = g_global_values[gi];
+    const uint16_t *v_priv =
+        (slot_idx >= 0) ? g_slot_global_values[slot_idx][gi] : v_shared;
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       for (unsigned t = start; t <= pos; t++) {
-        gemma_axpy_f16_avx512(oh, v_base + (size_t)t * GEMMA_MAX_HEAD,
-                              scores[t] * inv, n);
+        const uint16_t *vt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (v_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (v_shared + (size_t)t * GEMMA_MAX_HEAD);
+        gemma_axpy_f16_avx512(oh, vt, scores[t] * inv, n);
       }
     } else if (use_avx2 && use_fma && use_f16c) {
       for (unsigned t = start; t <= pos; t++) {
-        gemma_axpy_f16_avx2(oh, v_base + (size_t)t * GEMMA_MAX_HEAD,
-                            scores[t] * inv, n);
+        const uint16_t *vt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (v_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (v_shared + (size_t)t * GEMMA_MAX_HEAD);
+        gemma_axpy_f16_avx2(oh, vt, scores[t] * inv, n);
       }
     } else
 #endif
     {
       for (unsigned t = start; t <= pos; t++) {
         float w = scores[t] * inv;
-        const uint16_t *vt = v_base + (size_t)t * GEMMA_MAX_HEAD;
+        const uint16_t *vt =
+            (slot_idx >= 0 && t >= shared_p)
+                ? (v_priv + (size_t)(t - shared_p) * GEMMA_MAX_HEAD)
+                : (v_shared + (size_t)t * GEMMA_MAX_HEAD);
         for (unsigned d = 0u; d < n; d++)
           oh[d] += w * half_value[vt[d]];
       }
     }
   } else {
+    const float *lv_base =
+        (slot_idx >= 0) ? g_slot_local_values[slot_idx] : g_local_values;
+    const float *lv_layer =
+        lv_base + (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni) {
       for (unsigned t = start; t <= pos; t++) {
         const float *vt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_v(source, t);
+                ? g_spec_local_v_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lv_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         gemma_axpy_f32_avx512(oh, vt, scores[t] * inv, n);
       }
     } else if (use_avx2 && use_fma) {
       for (unsigned t = start; t <= pos; t++) {
         const float *vt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_v(source, t);
+                ? g_spec_local_v_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lv_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         gemma_axpy_f32_avx2(oh, vt, scores[t] * inv, n);
       }
     } else
@@ -1185,13 +1277,21 @@ static void gemma_attn_head_compute(float *qh, float *oh, float *scores,
         float w = scores[t] * inv;
         const float *vt =
             (batch_n > 1u && t < pos0 && t + GEMMA_LOCAL_WINDOW < batch_end)
-                ? g_spec_local_v_save[li][t + GEMMA_LOCAL_WINDOW - pos0]
-                : gemma_local_v(source, t);
+                ? g_spec_local_v_save[li][save_off + (t + GEMMA_LOCAL_WINDOW - pos0)]
+                : (lv_layer + (size_t)(t % GEMMA_LOCAL_WINDOW) * GEMMA_LOCAL);
         for (unsigned d = 0u; d < n; d++)
           oh[d] += w * vt[d];
       }
     }
   }
+}
+
+static inline void gemma_attn_head_compute(float *qh, float *oh, float *scores,
+                                           const float *qn, unsigned source,
+                                           int full, unsigned n, unsigned pos,
+                                           unsigned pos0, unsigned batch_n) {
+  gemma_attn_head_compute_ex(qh, oh, scores, qn, source, full, n, pos, pos0,
+                             batch_n, -1, 0u, 0u);
 }
 
 // ---------------------------------------------------------------------------
@@ -1850,6 +1950,7 @@ typedef struct {
   unsigned batch_n;
   unsigned pos0;
   int mode;
+  const MultiReqSpecPlan *multireq_plan;
 } GemmaBatchCtx;
 
 static GemmaBatchCtx g_batch_ctx;
@@ -1860,9 +1961,11 @@ static GemmaBatchCtx g_batch_ctx;
 //              last token `batch_n - 1` completes post-KV layer 14 + 15..34 +
 //              1-token LM head).
 //   mode == 2: all `batch_n` tokens through all 35 layers + batched spec LM
-//              head.
+//              head (supports both 1-slot spec and 4-way SAMPLER_MULTIREQ).
 static void gemma_forward_batch_worker(unsigned tid) {
   unsigned sense = 0u;
+  const MultiReqSpecPlan *mr_plan = g_batch_ctx.multireq_plan;
+  unsigned mr_shared_p = mr_plan ? mr_plan->shared_prefix_len : 0u;
   const unsigned *tokens = g_batch_ctx.tokens;
   unsigned batch_n = g_batch_ctx.batch_n;
   unsigned pos0 = g_batch_ctx.pos0;
@@ -1882,7 +1985,7 @@ static void gemma_forward_batch_worker(unsigned tid) {
     g_rope_cache_valid = 0;
     g_spec_pos0 = pos0;
     g_spec_n = batch_n;
-    g_spec_valid = 1;
+    g_spec_valid = (mr_plan == (const MultiReqSpecPlan *)0) ? 1 : 0;
     gemma_set_bf16_batch_ptr(&proj, 1u, g_x_batch[0], GEMMA_HIDDEN);
   }
   for (;;) {
@@ -2037,13 +2140,37 @@ static void gemma_forward_batch_worker(unsigned tid) {
         unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
         if (b >= kv_n)
           break;
-        unsigned pos = pos0 + b;
+        unsigned pos = mr_plan ? mr_plan->positions[b] : (pos0 + b);
         if (!l->attn_v.width)
           memcpy(g_v_batch[b], g_k_batch[b], (size_t)n * sizeof(float));
         gemma_rms(g_v_batch[b], g_v_batch[b], n, 0);
         gemma_rms(g_k_batch[b], g_k_batch[b], n, kn);
         gemma_rope(g_k_batch[b], n, pos, full);
-        if (is_global) {
+        if (mr_plan) {
+          unsigned r_tok = mr_plan->req_of_tok[b];
+          unsigned sidx = mr_plan->slot_ids[r_tok] - 1u;
+          if (is_global) {
+            unsigned rel_pos = pos - mr_shared_p;
+            uint16_t *kd =
+                g_slot_global_keys[sidx][gi] + (size_t)rel_pos * GEMMA_MAX_HEAD;
+            uint16_t *vd = g_slot_global_values[sidx][gi] +
+                           (size_t)rel_pos * GEMMA_MAX_HEAD;
+            gemma_store_f16_vec(kd, g_k_batch[b], n);
+            gemma_store_f16_vec(vd, g_v_batch[b], n);
+          } else {
+            size_t loff =
+                ((size_t)li * GEMMA_LOCAL_WINDOW + (pos % GEMMA_LOCAL_WINDOW)) *
+                GEMMA_LOCAL;
+            float *kd = g_slot_local_keys[sidx] + loff;
+            float *vd = g_slot_local_values[sidx] + loff;
+            memcpy(g_spec_local_k_save[li][b], kd,
+                   (size_t)GEMMA_LOCAL * sizeof(float));
+            memcpy(g_spec_local_v_save[li][b], vd,
+                   (size_t)GEMMA_LOCAL * sizeof(float));
+            gemma_round_f16_to_f32_vec(kd, g_k_batch[b], n);
+            gemma_round_f16_to_f32_vec(vd, g_v_batch[b], n);
+          }
+        } else if (is_global) {
           uint16_t *kd = g_global_keys[gi] + (size_t)pos * GEMMA_MAX_HEAD;
           uint16_t *vd = g_global_values[gi] + (size_t)pos * GEMMA_MAX_HEAD;
           gemma_store_f16_vec(kd, g_k_batch[b], n);
@@ -2083,17 +2210,37 @@ static void gemma_forward_batch_worker(unsigned tid) {
         unsigned bi = task / GEMMA_HEADS;
         unsigned h = task % GEMMA_HEADS;
         unsigned b = b_off + bi;
-        gemma_attn_head_compute(g_q_batch[b] + h * n,
-                                g_attended_batch[b] + h * n, scores, qn, source,
-                                full, n, pos0 + b, pos0, batch_n);
+        if (mr_plan) {
+          unsigned r_tok = mr_plan->req_of_tok[b];
+          int sidx = (int)(mr_plan->slot_ids[r_tok] - 1u);
+          gemma_attn_head_compute_ex(
+              g_q_batch[b] + h * n, g_attended_batch[b] + h * n, scores, qn,
+              source, full, n, mr_plan->positions[b],
+              mr_plan->base_positions[r_tok], mr_plan->token_counts[r_tok],
+              sidx, mr_shared_p, mr_plan->token_offsets[r_tok]);
+        } else {
+          gemma_attn_head_compute(g_q_batch[b] + h * n,
+                                  g_attended_batch[b] + h * n, scores, qn,
+                                  source, full, n, pos0 + b, pos0, batch_n);
+        }
       }
     } else if (tid == 0u) {
       for (unsigned bi = 0u; bi < active_n; bi++) {
         unsigned b = b_off + bi;
         for (unsigned h = 0u; h < GEMMA_HEADS; h++) {
-          gemma_attn_head_compute(g_q_batch[b] + h * n,
-                                  g_attended_batch[b] + h * n, g_scores, qn,
-                                  source, full, n, pos0 + b, pos0, batch_n);
+          if (mr_plan) {
+            unsigned r_tok = mr_plan->req_of_tok[b];
+            int sidx = (int)(mr_plan->slot_ids[r_tok] - 1u);
+            gemma_attn_head_compute_ex(
+                g_q_batch[b] + h * n, g_attended_batch[b] + h * n, g_scores, qn,
+                source, full, n, mr_plan->positions[b],
+                mr_plan->base_positions[r_tok], mr_plan->token_counts[r_tok],
+                sidx, mr_shared_p, mr_plan->token_offsets[r_tok]);
+          } else {
+            gemma_attn_head_compute(g_q_batch[b] + h * n,
+                                    g_attended_batch[b] + h * n, g_scores, qn,
+                                    source, full, n, pos0 + b, pos0, batch_n);
+          }
         }
       }
     }
@@ -2739,6 +2886,7 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned n,
   g_batch_ctx.batch_n = n;
   g_batch_ctx.pos0 = pos0;
   g_batch_ctx.mode = compute_last_logits ? 1 : 0;
+  g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -2771,6 +2919,7 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   g_batch_ctx.batch_n = batch_n;
   g_batch_ctx.pos0 = start_pos;
   g_batch_ctx.mode = 2;
+  g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   g_spec_lm_ctx.batch_n = batch_n;
   g_spec_lm_ctx.ignore_eos = ignore_eos;
   g_spec_lm_ctx.slot0_logits = slot0_logits;
@@ -2848,6 +2997,217 @@ model_spec_rollback(unsigned pos, unsigned k, unsigned batch_n) {
     memset(g_global_values[gi] + (size_t)wipe_from * GEMMA_MAX_HEAD, 0,
            global_bytes);
   }
+}
+
+static __attribute__((unused)) unsigned model_multireq_max_slot_tokens(void) {
+  return g_ram_cache_ready ? g_slot_max_tokens : 0u;
+}
+
+static __attribute__((unused)) void
+model_multireq_reset_slot(unsigned slot_id) {
+  if (!g_ram_cache_ready || slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  unsigned s = slot_id - 1u;
+  memset(g_slot_local_keys[s], 0, GEMMA_LOCAL_CACHE_BYTES);
+  memset(g_slot_local_values[s], 0, GEMMA_LOCAL_CACHE_BYTES);
+  size_t g_kv_per = (size_t)g_slot_max_tokens * GEMMA_MAX_HEAD * sizeof(uint16_t);
+  for (unsigned gi = 0u; gi < GEMMA_GLOBAL_LAYERS; gi++) {
+    memset(g_slot_global_keys[s][gi], 0, g_kv_per);
+    memset(g_slot_global_values[s][gi], 0, g_kv_per);
+  }
+}
+
+static __attribute__((unused)) void
+model_multireq_snapshot_dn_slot(unsigned slot_id) {
+  if (!g_ram_cache_ready || slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  unsigned s = slot_id - 1u;
+  // Snapshot Slot 0's 12 MiB local SWA ring buffer into private slot `s`;
+  // global KV [0..shared_prefix_len-1] is shared zero-copy from Slot 0.
+  copy_checkpoint_bytes(g_slot_local_keys[s], g_local_keys,
+                        GEMMA_LOCAL_CACHE_BYTES);
+  copy_checkpoint_bytes(g_slot_local_values[s], g_local_values,
+                        GEMMA_LOCAL_CACHE_BYTES);
+}
+
+static __attribute__((unused)) void
+model_multireq_spec_commit(const uint32_t *accept_counts) {
+  if (!accept_counts || !g_ram_cache_ready || g_mrs_last_plan.n_reqs == 0u)
+    fail();
+  unsigned sp = g_mrs_last_plan.shared_prefix_len;
+  for (uint32_t r = 0u; r < g_mrs_last_plan.n_reqs; r++) {
+    uint32_t cnt = g_mrs_last_plan.token_counts[r];
+    uint32_t acc = accept_counts[r];
+    if (acc > cnt)
+      fail();
+    if (acc == cnt)
+      continue;
+    unsigned s = g_mrs_last_plan.slot_ids[r] - 1u;
+    unsigned base_pos = g_mrs_last_plan.base_positions[r];
+    unsigned off = g_mrs_last_plan.token_offsets[r];
+    for (unsigned li = 0u; li < GEMMA_LOCAL_LAYERS; li++) {
+      float *k_layer =
+          g_slot_local_keys[s] + (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
+      float *v_layer = g_slot_local_values[s] +
+                       (size_t)li * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL;
+      for (uint32_t k = acc; k < cnt; k++) {
+        unsigned ring_slot = (base_pos + k) % GEMMA_LOCAL_WINDOW;
+        memcpy(k_layer + (size_t)ring_slot * GEMMA_LOCAL,
+               g_spec_local_k_save[li][off + k],
+               (size_t)GEMMA_LOCAL * sizeof(float));
+        memcpy(v_layer + (size_t)ring_slot * GEMMA_LOCAL,
+               g_spec_local_v_save[li][off + k],
+               (size_t)GEMMA_LOCAL * sizeof(float));
+      }
+    }
+    unsigned wipe_rel = (base_pos - sp) + acc;
+    unsigned wipe_n = cnt - acc;
+    size_t global_bytes = (size_t)wipe_n * GEMMA_MAX_HEAD * sizeof(uint16_t);
+    for (unsigned gi = 0u; gi < GEMMA_GLOBAL_LAYERS; gi++) {
+      memset(g_slot_global_keys[s][gi] + (size_t)wipe_rel * GEMMA_MAX_HEAD, 0,
+             global_bytes);
+      memset(g_slot_global_values[s][gi] + (size_t)wipe_rel * GEMMA_MAX_HEAD, 0,
+             global_bytes);
+    }
+  }
+}
+
+static void model_forward_batch_multi_req_spec_impl(
+    const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
+    uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
+    uint32_t *accept_counts_out, int *did_commit_out) {
+  if (!plan || !g_ram_cache_ready || plan->n_reqs == 0u ||
+      plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
+      plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+      plan->total_tokens > AIAH_PREFILL_BATCH || logits_out != (float *)0) {
+    fail();
+  }
+  uint32_t shared_p = plan->shared_prefix_len;
+  uint32_t seen_slots = 0u;
+  for (uint32_t r = 0u; r < plan->n_reqs; r++) {
+    uint32_t slot_id = plan->slot_ids[r];
+    uint32_t base_pos = plan->base_positions[r];
+    uint32_t cnt = plan->token_counts[r];
+    uint32_t off = plan->token_offsets[r];
+    if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
+        cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
+        off + cnt > plan->total_tokens || base_pos < shared_p) {
+      fail();
+    }
+    uint32_t slot_bit = 1u << (slot_id - 1u);
+    if ((seen_slots & slot_bit) != 0u)
+      fail();
+    seen_slots |= slot_bit;
+    uint32_t last_pos = base_pos + cnt - 1u;
+    if ((last_pos - shared_p) >= g_slot_max_tokens ||
+        last_pos >= g_active_context) {
+      fail();
+    }
+  }
+
+  unsigned total = plan->total_tokens;
+  g_mrs_last_plan = *plan;
+  for (uint32_t r = 0u; r < plan->n_reqs; r++) {
+    uint32_t off = plan->token_offsets[r];
+    uint32_t cnt = plan->token_counts[r];
+    uint32_t base_pos = plan->base_positions[r];
+    for (uint32_t j = 0u; j < cnt; j++) {
+      g_mrs_last_plan.positions[off + j] = base_pos + j;
+      g_mrs_last_plan.req_of_tok[off + j] = r;
+    }
+  }
+  g_batch_ctx.tokens = g_mrs_last_plan.tokens;
+  g_batch_ctx.batch_n = total;
+  g_batch_ctx.pos0 = 0u;
+  g_batch_ctx.mode = 2;
+  g_batch_ctx.multireq_plan = &g_mrs_last_plan;
+  g_spec_lm_ctx.batch_n = total;
+  g_spec_lm_ctx.ignore_eos = model_argmax_ignore_eos;
+  g_spec_lm_ctx.slot0_logits = (float *)0;
+  g_spec_lm_ctx.prune_start = 0u;
+  g_spec_lm_ctx.prune_end = 0u;
+  g_spec_lm_ctx.active_limit = total;
+  for (unsigned b = 0u; b < total; b++) {
+    g_spec_lm_ctx.draft_tok[b] = 0u;
+    g_spec_lm_ctx.draft_logit[b] = 0.0f;
+    g_spec_lm_ctx.draft_valid[b] = 0;
+    g_spec_lm_ctx.best_id[b] = 0u;
+    g_spec_lm_ctx.best_val[b] = -1e30f;
+    g_spec_lm_ctx.found[b] = 0;
+    g_spec_lm_ctx.has_nan[b] = 0;
+  }
+  model_argmax_valid = 0;
+  mv_argmax_lock = 0u;
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(gemma_forward_batch_worker);
+  g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+
+  uint32_t mask = 0u;
+  uint32_t local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+  for (unsigned b = 0u; b < total; b++) {
+    uint32_t bid = g_spec_lm_ctx.found[b] ? g_spec_lm_ctx.best_id[b] : 0u;
+    local_argmax[b] = bid;
+    if (argmax_out)
+      argmax_out[b] = bid;
+    if (g_spec_lm_ctx.has_nan[b])
+      mask |= (1u << b);
+  }
+  if (nan_mask)
+    *nan_mask = mask;
+
+  int did_commit = 0;
+  if (ac_cfg != (const MultiReqAutoCommitExt *)0 && mask == 0u) {
+    uint32_t acc[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    batch_slots_compute_accept_counts(plan, local_argmax, ac_cfg, acc);
+    model_multireq_spec_commit(acc);
+    did_commit = 1;
+    if (accept_counts_out) {
+      for (uint32_t r = 0u; r < plan->n_reqs; r++)
+        accept_counts_out[r] = acc[r];
+    }
+  }
+  if (did_commit_out)
+    *did_commit_out = did_commit;
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
+                                   float *logits_out, uint32_t *argmax_out,
+                                   uint32_t *nan_mask) {
+  model_forward_batch_multi_req_spec_impl(
+      plan, logits_out, argmax_out, nan_mask,
+      (const MultiReqAutoCommitExt *)0, (uint32_t *)0, (int *)0);
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req_spec_autocommit(
+    const MultiReqSpecPlan *plan, uint32_t *argmax_out, uint32_t *nan_mask,
+    const MultiReqAutoCommitExt *ac_cfg, uint32_t *accept_counts_out,
+    int *did_commit_out) {
+  model_forward_batch_multi_req_spec_impl(plan, (float *)0, argmax_out,
+                                          nan_mask, ac_cfg, accept_counts_out,
+                                          did_commit_out);
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req(const MultiReqBatchPlan *plan, float *logits_out,
+                              uint32_t *argmax_out, uint32_t *nan_mask) {
+  if (!plan || plan->n_active == 0u || plan->n_active > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  uint32_t counts[AIAH_MAX_CONCURRENT_REQS];
+  const uint32_t *ptrs[AIAH_MAX_CONCURRENT_REQS];
+  for (uint32_t r = 0u; r < plan->n_active; r++) {
+    counts[r] = 1u;
+    ptrs[r] = &plan->tokens[r];
+  }
+  MultiReqSpecPlan splan;
+  uint32_t built = batch_slots_build_spec_plan(
+      plan->n_active, plan->shared_prefix_len, plan->slot_ids, plan->positions,
+      ptrs, counts, &splan);
+  if (built != plan->n_active)
+    fail();
+  model_forward_batch_multi_req_spec(&splan, logits_out, argmax_out, nan_mask);
 }
 
 #endif // AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4

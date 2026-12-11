@@ -3,14 +3,23 @@ on:
   workflow_dispatch:
     inputs:
       sweep:
-        description: Run the pinned guest, check review clients, publish a verified rebuild, verify MoE, or verify Gemma 4
+        description: Run the pinned guest, check review clients, publish a verified rebuild, verify MoE, verify Gemma 4, or verify Intel AMX-INT8
         type: choice
         default: metal
-        options: [metal, review, publish-metal, moe, gemma4]
+        options: [metal, review, publish-metal, moe, gemma4, amx]
       repack_tile4:
         description: Enable in-flight Q6K_TILE4 GGUF repacking (AIAH_METAL_REPACK_TILE4=1)
         type: boolean
         default: false
+      quant_profile:
+        description: Optional Qwen3.5-4B target quant profile for opt-in A/B runs (production default stays pinned q6_k)
+        type: choice
+        default: q6_k
+        options: [q6_k, q5_k_m, q4_k_m]
+      amx_runner:
+        description: Runner label for Intel AMX-INT8 verification (e.g. self-hosted c7i/r7i Sapphire/Emerald Rapids runner)
+        type: string
+        default: ubuntu-24.04
 
 permissions:
   contents: read
@@ -86,6 +95,7 @@ jobs:
         env:
           AIAH_RESTORE_RUNTIME_DEPS: 'true'
           AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+          AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
         with:
           runtime: metal
           serve: 'true'
@@ -1534,6 +1544,87 @@ jobs:
             --prompt "The capital of France is" \
             --ignore-eos \
             --count 32
+      - name: Release the job's weight mount
+        if: always() && env.WEIGHTS_DIR != ''
+        run: |
+          if mountpoint -q "$WEIGHTS_DIR"; then sudo umount -l "$WEIGHTS_DIR" || true; fi
+          rm -rf -- "$WEIGHTS_DIR"
+
+  amx-check:
+    if: inputs.sweep == 'amx'
+    runs-on: ${{ inputs.amx_runner || 'ubuntu-24.04' }}
+    timeout-minutes: 30
+    env:
+      AIAH_METAL_MODEL_FAMILY: qwen35
+      AIAH_METAL_REPACK_TILE4: '1'
+      AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Check Intel AMX-INT8 silicon & allocate weight directory
+        run: |
+          flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
+          has_amx_tile=false
+          has_amx_int8=false
+          if [[ " $flags " == *" amx_tile "* ]]; then has_amx_tile=true; fi
+          if [[ " $flags " == *" amx_int8 "* ]]; then has_amx_int8=true; fi
+          echo "amx_tile=$has_amx_tile amx_int8=$has_amx_int8 runner=${{ inputs.amx_runner || 'ubuntu-24.04' }} quant=${AIAH_METAL_QUANT_PROFILE}"
+          echo "HAS_AMX_SILICON=$([[ $has_amx_tile == true && $has_amx_int8 == true ]] && echo true || echo false)" >> "$GITHUB_ENV"
+          echo "WEIGHTS_DIR=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)" >> "$GITHUB_ENV"
+      - name: Build AMX-INT8 bare-metal ELF, audit tile4 disassembly, and compile aiah-kvm
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          AMX_ELF_DIR="$RUNNER_TEMP/amx-elf"
+          mkdir -p "$AMX_ELF_DIR"
+          echo "AMX_ELF_DIR=$AMX_ELF_DIR" >> "$GITHUB_ENV"
+          echo "AMX_GUEST=$WEIGHTS_DIR/amx-guest" >> "$GITHUB_ENV"
+          echo "AIAH_METAL_KVM_BIN=$RUNNER_TEMP/aiah-kvm" >> "$GITHUB_ENV"
+          bash scripts/boot/metal/setup-kvm.sh --compile-only "$RUNNER_TEMP/aiah-kvm"
+          AIAH_METAL_MODEL_FAMILY=qwen35 node -e 'import("./scripts/boot/metal/build/release.mts").then(m => m.buildGuest(process.argv[1], "qwen35"))' "$AMX_ELF_DIR"
+          llvm-objdump --triple=x86_64-none-elf -d "$AMX_ELF_DIR/aiah64.elf" > "$RUNNER_TEMP/amx-disasm.txt"
+          grep -q 'tdpbusd' "$RUNNER_TEMP/amx-disasm.txt"
+          grep -q 'tileloadd' "$RUNNER_TEMP/amx-disasm.txt"
+          echo "Verified AMX-INT8 instructions (tdpbusd, tileloadd) in aiah64.elf"
+      - name: Run live Intel AMX-INT8 KVM verification (--repack-tile4)
+        run: |
+          if [[ "${HAS_AMX_SILICON:-false}" != true ]]; then
+            echo "::error::Runner lacks Intel AMX-INT8 CPUID flags (amx_tile, amx_int8). Dispatch with amx_runner pointing to a Sapphire/Emerald Rapids (c7i/r7i) KVM runner."
+            exit 1
+          fi
+          if [[ ! -e /dev/kvm ]]; then
+            echo "::error::/dev/kvm is required for live AMX-INT8 bare-metal verification."
+            exit 1
+          fi
+          bash scripts/boot/metal/setup-kvm.sh --udev-only
+          if [[ "$AIAH_METAL_QUANT_PROFILE" == "q6_k" ]]; then
+            node scripts/boot/metal/guest.mts fetch "$AMX_GUEST"
+            cp -f "$AMX_ELF_DIR/aiah64.elf" "$AMX_ELF_DIR/aiah-metal.elf" "$AMX_GUEST/"
+          else
+            echo "::notice::Opt-in A/B quant profile '$AIAH_METAL_QUANT_PROFILE' requested; production Q6_K pin files remain untouched."
+            AIAH_AMX_MODEL_PATH="${AIAH_AMX_MODEL_PATH:-}"
+            if [[ -z "$AIAH_AMX_MODEL_PATH" ]]; then
+              echo "::error::Provide AIAH_AMX_MODEL_PATH pointing to a local ${AIAH_METAL_QUANT_PROFILE} GGUF for opt-in A/B staging."
+              exit 1
+            fi
+            mkdir -p "$AMX_GUEST"
+            cp -f "$AMX_ELF_DIR/aiah64.elf" "$AMX_ELF_DIR/aiah-metal.elf" "$AMX_GUEST/"
+            node -e '
+              (async () => {
+                const { stageFamilyGuest } = await import("./scripts/boot/metal/stage.mts");
+                await stageFamilyGuest(process.env.AMX_GUEST, process.env.AIAH_AMX_MODEL_PATH, "qwen35", undefined, {
+                  quantProfile: process.env.AIAH_METAL_QUANT_PROFILE,
+                });
+              })().catch(err => { console.error(err); process.exit(1); });
+            '
+          fi
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4=1 AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-q6_k}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+            scripts/boot/metal/guest.mts run "$AMX_GUEST" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/amx-metal.log"
+          if [[ "$AIAH_METAL_QUANT_PROFILE" == "q6_k" ]]; then
+            diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/amx-metal.log")
+          fi
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''
         run: |

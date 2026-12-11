@@ -2,6 +2,7 @@
 #define AIAH_METAL_KERNEL_MOE_MODEL_C
 
 #include "quant.h"
+#include "batch_slots.h"
 #include "moe.h"
 
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
@@ -175,6 +176,15 @@ static uint16_t *moe_kv_k[MOE_MAX_LAYERS];
 static uint16_t *moe_kv_v[MOE_MAX_LAYERS];
 static float *moe_scores;
 static unsigned moe_active_context;
+
+// 4-way continuous batching private RAM slots (1..AIAH_MAX_CONCURRENT_REQS)
+// sharing Slot 0's prefix KV [0 .. shared_prefix_len - 1] with zero copy.
+#define MOE_RAM_CACHE_MAX_TOKENS 1024u
+static uint16_t *moe_slot_kv_k[AIAH_MAX_CONCURRENT_REQS][MOE_MAX_LAYERS];
+static uint16_t *moe_slot_kv_v[AIAH_MAX_CONCURRENT_REQS][MOE_MAX_LAYERS];
+static unsigned moe_slot_max_tokens;
+static int moe_ram_cache_ready;
+static MultiReqSpecPlan moe_mrs_last_plan;
 
 // Zero-weight Top-2 Self-Speculative Decoding shortlist state (~21 KiB .bss).
 // Scores contiguous ASCII/common base rows [0 .. MOE_DRAFT_SHORTLIST_BASE - 1]
@@ -988,6 +998,43 @@ static void model_init_cache(uintptr_t storage_base, size_t storage_capacity,
     ptr += kv_per;
   }
   moe_scores = (float *)ptr;
+  ptr += scores_bytes;
+
+  // Carve up to AIAH_MAX_CONCURRENT_REQS private suffix KV slots from the
+  // remaining CACHE_STORAGE_BASE budget for 4-way Shared-Prefix Radix KV.
+  moe_ram_cache_ready = 0;
+  moe_slot_max_tokens = 0u;
+  moe_mrs_last_plan.n_reqs = 0u;
+  for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+    for (unsigned il = 0u; il < moe_n_layers; il++) {
+      moe_slot_kv_k[s][il] = (uint16_t *)0;
+      moe_slot_kv_v[s][il] = (uint16_t *)0;
+    }
+  }
+  size_t used = (size_t)(ptr - storage_base);
+  size_t rem = (used < storage_capacity) ? (storage_capacity - used) : 0u;
+  size_t bytes_per_tok_all_slots = (size_t)AIAH_MAX_CONCURRENT_REQS * 2u *
+                                   moe_n_layers * moe_kv_dim * sizeof(uint16_t);
+  if (bytes_per_tok_all_slots > 0u && rem >= bytes_per_tok_all_slots) {
+    size_t fit_toks = rem / bytes_per_tok_all_slots;
+    unsigned max_tok =
+        ctx < MOE_RAM_CACHE_MAX_TOKENS ? ctx : MOE_RAM_CACHE_MAX_TOKENS;
+    if (fit_toks < max_tok)
+      max_tok = (unsigned)fit_toks;
+    if (max_tok > 0u) {
+      size_t slot_kv_per = (size_t)max_tok * moe_kv_dim * sizeof(uint16_t);
+      for (unsigned s = 0u; s < AIAH_MAX_CONCURRENT_REQS; s++) {
+        for (unsigned il = 0u; il < moe_n_layers; il++) {
+          moe_slot_kv_k[s][il] = (uint16_t *)ptr;
+          ptr += slot_kv_per;
+          moe_slot_kv_v[s][il] = (uint16_t *)ptr;
+          ptr += slot_kv_per;
+        }
+      }
+      moe_slot_max_tokens = max_tok;
+      moe_ram_cache_ready = 1;
+    }
+  }
 }
 
 static void model_checkpoint(int restore) {
@@ -1467,7 +1514,345 @@ moe_attn_head_compute_avx2(const float *__restrict__ qh,
     }
   }
 }
+__attribute__((noinline, target("avx512f,avx512vl,fma,f16c"))) static void
+moe_attn_head_compute_split_avx512(const float *__restrict__ qh,
+                                   const uint16_t *__restrict__ k_shared,
+                                   const uint16_t *__restrict__ v_shared,
+                                   const uint16_t *__restrict__ k_priv,
+                                   const uint16_t *__restrict__ v_priv,
+                                   unsigned shared_len, unsigned pos,
+                                   unsigned head_dim, float scale,
+                                   float *__restrict__ scores,
+                                   float *__restrict__ oh) {
+  unsigned len = pos + 1u;
+  unsigned sp = shared_len < len ? shared_len : len;
+  float max_s = -1e30f;
+  for (unsigned t = 0u; t < len; t++) {
+    const uint16_t *kt = (t < sp)
+                             ? (k_shared + (size_t)t * head_dim)
+                             : (k_priv + (size_t)(t - sp) * head_dim);
+    if (t + 2u < len) {
+      unsigned tn = t + 2u;
+      const uint16_t *kn = (tn < sp)
+                               ? (k_shared + (size_t)tn * head_dim)
+                               : (k_priv + (size_t)(tn - sp) * head_dim);
+      __builtin_prefetch(kn, 0, 1);
+    }
+    __m512 a0 = _mm512_setzero_ps();
+    __m512 a1 = _mm512_setzero_ps();
+    unsigned d = 0u;
+    for (; d + 32u <= head_dim; d += 32u) {
+      __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d)));
+      __m512 k1 =
+          _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d + 16u)));
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d), k0, a0);
+      a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d + 16u), k1, a1);
+    }
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m512 k0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(kt + d)));
+      a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qh + d), k0, a0);
+    }
+    float dot = hsum16_ps(_mm512_add_ps(a0, a1));
+    for (; d < head_dim; d++)
+      dot += qh[d] * half_value[kt[d]];
+    dot *= scale;
+    scores[t] = dot;
+    if (dot > max_s)
+      max_s = dot;
+  }
+
+  __m512 vmax = _mm512_set1_ps(max_s);
+  __m512 vsum = _mm512_setzero_ps();
+  unsigned t = 0u;
+  for (; t + 16u <= len; t += 16u) {
+    __m512 w = exp_avx512(_mm512_sub_ps(_mm512_loadu_ps(scores + t), vmax));
+    _mm512_storeu_ps(scores + t, w);
+    vsum = _mm512_add_ps(vsum, w);
+  }
+  float sum_exp = hsum16_ps(vsum);
+  for (; t < len; t++) {
+    float e = exponential(scores[t] - max_s);
+    scores[t] = e;
+    sum_exp += e;
+  }
+
+  float inv = 1.0f / sum_exp;
+  unsigned blk = 0u;
+  for (; blk + 128u <= head_dim; blk += 128u) {
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps();
+    __m512 o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim + blk)
+                               : (v_priv + (size_t)(ti - sp) * head_dim + blk);
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 0u))),
+          o0);
+      o1 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 16u))),
+          o1);
+      o2 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 32u))),
+          o2);
+      o3 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 48u))),
+          o3);
+      o4 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 64u))),
+          o4);
+      o5 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 80u))),
+          o5);
+      o6 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 96u))),
+          o6);
+      o7 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 112u))),
+          o7);
+    }
+    _mm512_storeu_ps(oh + blk + 0u, o0);
+    _mm512_storeu_ps(oh + blk + 16u, o1);
+    _mm512_storeu_ps(oh + blk + 32u, o2);
+    _mm512_storeu_ps(oh + blk + 48u, o3);
+    _mm512_storeu_ps(oh + blk + 64u, o4);
+    _mm512_storeu_ps(oh + blk + 80u, o5);
+    _mm512_storeu_ps(oh + blk + 96u, o6);
+    _mm512_storeu_ps(oh + blk + 112u, o7);
+  }
+  for (; blk + 64u <= head_dim; blk += 64u) {
+    __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+    __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim + blk)
+                               : (v_priv + (size_t)(ti - sp) * head_dim + blk);
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 0u))),
+          o0);
+      o1 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 16u))),
+          o1);
+      o2 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 32u))),
+          o2);
+      o3 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(vt + 48u))),
+          o3);
+    }
+    _mm512_storeu_ps(oh + blk + 0u, o0);
+    _mm512_storeu_ps(oh + blk + 16u, o1);
+    _mm512_storeu_ps(oh + blk + 32u, o2);
+    _mm512_storeu_ps(oh + blk + 48u, o3);
+  }
+  for (; blk + 16u <= head_dim; blk += 16u) {
+    __m512 o0 = _mm512_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim + blk)
+                               : (v_priv + (size_t)(ti - sp) * head_dim + blk);
+      __m512 vw = _mm512_set1_ps(scores[ti] * inv);
+      o0 = _mm512_fmadd_ps(
+          vw, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)vt)), o0);
+    }
+    _mm512_storeu_ps(oh + blk, o0);
+  }
+  if (blk < head_dim) {
+    for (unsigned d = blk; d < head_dim; d++)
+      oh[d] = 0.0f;
+    for (unsigned ti = 0u; ti < len; ti++) {
+      float w = scores[ti] * inv;
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim)
+                               : (v_priv + (size_t)(ti - sp) * head_dim);
+      for (unsigned d = blk; d < head_dim; d++)
+        oh[d] += w * half_value[vt[d]];
+    }
+  }
+}
+
+__attribute__((noinline, target("avx2,fma,f16c"))) static void
+moe_attn_head_compute_split_avx2(const float *__restrict__ qh,
+                                 const uint16_t *__restrict__ k_shared,
+                                 const uint16_t *__restrict__ v_shared,
+                                 const uint16_t *__restrict__ k_priv,
+                                 const uint16_t *__restrict__ v_priv,
+                                 unsigned shared_len, unsigned pos,
+                                 unsigned head_dim, float scale,
+                                 float *__restrict__ scores,
+                                 float *__restrict__ oh) {
+  unsigned len = pos + 1u;
+  unsigned sp = shared_len < len ? shared_len : len;
+  float max_s = -1e30f;
+  for (unsigned t = 0u; t < len; t++) {
+    const uint16_t *kt = (t < sp)
+                             ? (k_shared + (size_t)t * head_dim)
+                             : (k_priv + (size_t)(t - sp) * head_dim);
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    unsigned d = 0u;
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
+      __m256 k1 =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k1, a1);
+    }
+    for (; d + 8u <= head_dim; d += 8u) {
+      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
+      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+    }
+    float dot = hsum8_ps_core(_mm256_add_ps(a0, a1));
+    for (; d < head_dim; d++)
+      dot += qh[d] * half_value[kt[d]];
+    dot *= scale;
+    scores[t] = dot;
+    if (dot > max_s)
+      max_s = dot;
+  }
+
+  float sum_exp = moe_exp_sub_sum_avx2(scores, len, max_s);
+
+  float inv = 1.0f / sum_exp;
+  unsigned blk = 0u;
+  for (; blk + 64u <= head_dim; blk += 64u) {
+    __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
+    __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
+    __m256 o4 = _mm256_setzero_ps(), o5 = _mm256_setzero_ps();
+    __m256 o6 = _mm256_setzero_ps(), o7 = _mm256_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim + blk)
+                               : (v_priv + (size_t)(ti - sp) * head_dim + blk);
+      __m256 vw = _mm256_set1_ps(scores[ti] * inv);
+      o0 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 0u))),
+          o0);
+      o1 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 8u))),
+          o1);
+      o2 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 16u))),
+          o2);
+      o3 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 24u))),
+          o3);
+      o4 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 32u))),
+          o4);
+      o5 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 40u))),
+          o5);
+      o6 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 48u))),
+          o6);
+      o7 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vt + 56u))),
+          o7);
+    }
+    _mm256_storeu_ps(oh + blk + 0u, o0);
+    _mm256_storeu_ps(oh + blk + 8u, o1);
+    _mm256_storeu_ps(oh + blk + 16u, o2);
+    _mm256_storeu_ps(oh + blk + 24u, o3);
+    _mm256_storeu_ps(oh + blk + 32u, o4);
+    _mm256_storeu_ps(oh + blk + 40u, o5);
+    _mm256_storeu_ps(oh + blk + 48u, o6);
+    _mm256_storeu_ps(oh + blk + 56u, o7);
+  }
+  for (; blk + 8u <= head_dim; blk += 8u) {
+    __m256 o0 = _mm256_setzero_ps();
+    for (unsigned ti = 0u; ti < len; ti++) {
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim + blk)
+                               : (v_priv + (size_t)(ti - sp) * head_dim + blk);
+      __m256 vw = _mm256_set1_ps(scores[ti] * inv);
+      o0 = _mm256_fmadd_ps(
+          vw, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)vt)), o0);
+    }
+    _mm256_storeu_ps(oh + blk, o0);
+  }
+  if (blk < head_dim) {
+    for (unsigned d = blk; d < head_dim; d++)
+      oh[d] = 0.0f;
+    for (unsigned ti = 0u; ti < len; ti++) {
+      float w = scores[ti] * inv;
+      const uint16_t *vt = (ti < sp)
+                               ? (v_shared + (size_t)ti * head_dim)
+                               : (v_priv + (size_t)(ti - sp) * head_dim);
+      for (unsigned d = blk; d < head_dim; d++)
+        oh[d] += w * half_value[vt[d]];
+    }
+  }
+}
 #endif
+
+static void moe_attn_head_compute(const float *qh, const uint16_t *k_head_base,
+                                  const uint16_t *v_head_base, unsigned pos,
+                                  unsigned head_dim, float scale, float *scores,
+                                  float *oh);
+
+static void moe_attn_head_compute_split(const float *qh,
+                                        const uint16_t *k_shared,
+                                        const uint16_t *v_shared,
+                                        const uint16_t *k_priv,
+                                        const uint16_t *v_priv,
+                                        unsigned shared_len, unsigned pos,
+                                        unsigned head_dim, float scale,
+                                        float *scores, float *oh) {
+  if (shared_len == 0u) {
+    moe_attn_head_compute(qh, k_priv, v_priv, pos, head_dim, scale, scores, oh);
+    return;
+  }
+#ifndef AIAH_HOST_TEST
+  if (use_avx512_vnni && head_dim >= 16u) {
+    moe_attn_head_compute_split_avx512(qh, k_shared, v_shared, k_priv, v_priv,
+                                       shared_len, pos, head_dim, scale, scores,
+                                       oh);
+    return;
+  }
+  if (use_avx2 && use_fma && use_f16c && head_dim >= 8u) {
+    moe_attn_head_compute_split_avx2(qh, k_shared, v_shared, k_priv, v_priv,
+                                     shared_len, pos, head_dim, scale, scores,
+                                     oh);
+    return;
+  }
+#endif
+  unsigned len = pos + 1u;
+  unsigned sp = shared_len < len ? shared_len : len;
+  float max_s = -1e30f;
+  for (unsigned t = 0u; t < len; t++) {
+    const uint16_t *kt = (t < sp)
+                             ? (k_shared + (size_t)t * head_dim)
+                             : (k_priv + (size_t)(t - sp) * head_dim);
+    float dot = 0.0f;
+    for (unsigned d = 0u; d < head_dim; d++)
+      dot += qh[d] * half_value[kt[d]];
+    dot *= scale;
+    scores[t] = dot;
+    if (dot > max_s)
+      max_s = dot;
+  }
+  float sum_exp = 0.0f;
+  for (unsigned t = 0u; t < len; t++) {
+    float e = exponential(scores[t] - max_s);
+    scores[t] = e;
+    sum_exp += e;
+  }
+  for (unsigned d = 0u; d < head_dim; d++)
+    oh[d] = 0.0f;
+  float inv = 1.0f / sum_exp;
+  for (unsigned t = 0u; t < len; t++) {
+    float w = scores[t] * inv;
+    const uint16_t *vt = (t < sp)
+                             ? (v_shared + (size_t)t * head_dim)
+                             : (v_priv + (size_t)(t - sp) * head_dim);
+    for (unsigned d = 0u; d < head_dim; d++)
+      oh[d] += w * half_value[vt[d]];
+  }
+}
 
 static void moe_attn_head_compute(const float *qh, const uint16_t *k_head_base,
                                   const uint16_t *v_head_base, unsigned pos,
@@ -2532,6 +2917,7 @@ typedef struct {
   int mode; // 0 = layers only, 1 = 1-tok LM, 2 = spec LM, 3 = top-2 draft LM
   unsigned draft_top_k;
   int draft_ignore_eos;
+  const MultiReqSpecPlan *multireq_plan;
 } MoeBatchCtx;
 
 static MoeBatchCtx moe_batch_ctx;
@@ -2540,9 +2926,13 @@ static float moe_sh_gates[MOE_MAX_BATCH_MODEL];
 
 static void moe_forward_batch_worker(unsigned tid) {
   unsigned sense = 0u;
+  const MultiReqSpecPlan *mr_plan = moe_batch_ctx.multireq_plan;
   const unsigned *tokens = moe_batch_ctx.tokens;
   unsigned batch_n = moe_batch_ctx.batch_n;
   unsigned start_pos = moe_batch_ctx.start_pos;
+  unsigned mr_shared_p = mr_plan ? mr_plan->shared_prefix_len : 0u;
+  size_t slot_kv_head_stride =
+      mr_plan ? ((size_t)moe_slot_max_tokens * moe_head_dim) : 0u;
   int mode = moe_batch_ctx.mode;
   unsigned hidden = moe_hidden;
   unsigned head_dim = moe_head_dim;
@@ -2575,7 +2965,7 @@ static void moe_forward_batch_worker(unsigned tid) {
     if (tokens[b] >= moe_n_vocab)
       fail();
     moe_dequant_row(moe_embeddings, tokens[b], moe_x[b]);
-    unsigned pos = start_pos + b;
+    unsigned pos = mr_plan ? mr_plan->positions[b] : (start_pos + b);
     for (unsigned d = 0u; d < half; d++) {
       sincos_f((double)pos * (double)moe_rope_inv_freq[d], &moe_rope_sin[b][d],
                &moe_rope_cos[b][d]);
@@ -2619,7 +3009,7 @@ static void moe_forward_batch_worker(unsigned tid) {
         l->attn_q_norm.width ? tensor_f32(l->attn_q_norm) : (const float *)0;
     const float *kn =
         l->attn_k_norm.width ? tensor_f32(l->attn_k_norm) : (const float *)0;
-    if (batch_n == 1u && ap_workers >= 1u) {
+    if (!mr_plan && batch_n == 1u && ap_workers >= 1u) {
       // Split Q-path (tid == 0) and KV-path (tid == 1) concurrently for 1-tok.
       if (tid == 0u) {
         float *q_tok = moe_scratch.attn.q[0];
@@ -2678,7 +3068,7 @@ static void moe_forward_batch_worker(unsigned tid) {
         unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
         if (b >= batch_n)
           break;
-        unsigned pos = start_pos + b;
+        unsigned pos = mr_plan ? mr_plan->positions[b] : (start_pos + b);
         float *q_tok = moe_scratch.attn.q[b];
         float *k_tok = moe_scratch.attn.k[b];
         float *v_tok = moe_scratch.attn.v[b];
@@ -2715,16 +3105,35 @@ static void moe_forward_batch_worker(unsigned tid) {
         const float *sin_t = moe_rope_sin[b];
         for (unsigned h = 0u; h < n_heads; h++)
           moe_apply_rope_vec(q_tok + (size_t)h * head_dim, cos_t, sin_t);
-        for (unsigned kvh = 0u; kvh < n_kv; kvh++) {
-          float *kh = k_tok + (size_t)kvh * head_dim;
-          const float *vh = v_tok + (size_t)kvh * head_dim;
-          moe_apply_rope_vec(kh, cos_t, sin_t);
-          uint16_t *kd = moe_kv_k[il] + (size_t)kvh * kv_head_stride +
-                         (size_t)pos * head_dim;
-          uint16_t *vd = moe_kv_v[il] + (size_t)kvh * kv_head_stride +
-                         (size_t)pos * head_dim;
-          moe_f32_to_f16(kd, kh, head_dim);
-          moe_f32_to_f16(vd, vh, head_dim);
+        if (mr_plan) {
+          unsigned r_tok = mr_plan->req_of_tok[b];
+          unsigned sidx = mr_plan->slot_ids[r_tok] - 1u;
+          unsigned rel_pos = pos - mr_shared_p;
+          for (unsigned kvh = 0u; kvh < n_kv; kvh++) {
+            float *kh = k_tok + (size_t)kvh * head_dim;
+            const float *vh = v_tok + (size_t)kvh * head_dim;
+            moe_apply_rope_vec(kh, cos_t, sin_t);
+            uint16_t *kd = moe_slot_kv_k[sidx][il] +
+                           (size_t)kvh * slot_kv_head_stride +
+                           (size_t)rel_pos * head_dim;
+            uint16_t *vd = moe_slot_kv_v[sidx][il] +
+                           (size_t)kvh * slot_kv_head_stride +
+                           (size_t)rel_pos * head_dim;
+            moe_f32_to_f16(kd, kh, head_dim);
+            moe_f32_to_f16(vd, vh, head_dim);
+          }
+        } else {
+          for (unsigned kvh = 0u; kvh < n_kv; kvh++) {
+            float *kh = k_tok + (size_t)kvh * head_dim;
+            const float *vh = v_tok + (size_t)kvh * head_dim;
+            moe_apply_rope_vec(kh, cos_t, sin_t);
+            uint16_t *kd = moe_kv_k[il] + (size_t)kvh * kv_head_stride +
+                           (size_t)pos * head_dim;
+            uint16_t *vd = moe_kv_v[il] + (size_t)kvh * kv_head_stride +
+                           (size_t)pos * head_dim;
+            moe_f32_to_f16(kd, kh, head_dim);
+            moe_f32_to_f16(vd, vh, head_dim);
+          }
         }
       }
     }
@@ -2744,8 +3153,20 @@ static void moe_forward_batch_worker(unsigned tid) {
         float *oh = moe_scratch.attn.attended[b] + (size_t)h * head_dim;
         const uint16_t *kb_p = moe_kv_k[il] + (size_t)kvh * kv_head_stride;
         const uint16_t *vb_p = moe_kv_v[il] + (size_t)kvh * kv_head_stride;
-        moe_attn_head_compute(qh, kb_p, vb_p, start_pos + b, head_dim,
-                              attn_scale, scores, oh);
+        if (mr_plan) {
+          unsigned r_tok = mr_plan->req_of_tok[b];
+          unsigned sidx = mr_plan->slot_ids[r_tok] - 1u;
+          const uint16_t *k_priv =
+              moe_slot_kv_k[sidx][il] + (size_t)kvh * slot_kv_head_stride;
+          const uint16_t *v_priv =
+              moe_slot_kv_v[sidx][il] + (size_t)kvh * slot_kv_head_stride;
+          moe_attn_head_compute_split(qh, kb_p, vb_p, k_priv, v_priv,
+                                      mr_shared_p, mr_plan->positions[b],
+                                      head_dim, attn_scale, scores, oh);
+        } else {
+          moe_attn_head_compute(qh, kb_p, vb_p, start_pos + b, head_dim,
+                                attn_scale, scores, oh);
+        }
       }
     }
     smp_barrier_reset(&sense);
@@ -3178,6 +3599,7 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
   moe_batch_ctx.mode = compute_logits ? 1 : 0;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
+  moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -3196,6 +3618,7 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned batch_n,
   moe_batch_ctx.mode = compute_last_logits ? 1 : 0;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
+  moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -3228,6 +3651,7 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   moe_batch_ctx.mode = 2;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
+  moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   moe_spec_lm_t = lm;
   moe_spec_lm_batch_n = batch_n;
   moe_spec_lm_slot0 = slot0_logits;
@@ -3252,6 +3676,196 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   }
   if (slot0_best_val_out)
     *slot0_best_val_out = moe_spec_found[0] ? moe_spec_best_v[0] : 0.0f;
+}
+
+static __attribute__((unused)) unsigned model_multireq_max_slot_tokens(void) {
+  return moe_ram_cache_ready ? moe_slot_max_tokens : 0u;
+}
+
+static __attribute__((unused)) void
+model_multireq_reset_slot(unsigned slot_id) {
+  if (!moe_ram_cache_ready || slot_id == 0u ||
+      slot_id > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  unsigned s = slot_id - 1u;
+  size_t slot_kv_per = (size_t)moe_slot_max_tokens * moe_kv_dim * sizeof(uint16_t);
+  for (unsigned il = 0u; il < moe_n_layers; il++) {
+    memset(moe_slot_kv_k[s][il], 0, slot_kv_per);
+    memset(moe_slot_kv_v[s][il], 0, slot_kv_per);
+  }
+}
+
+static __attribute__((unused)) void
+model_multireq_snapshot_dn_slot(unsigned slot_id) {
+  if (!moe_ram_cache_ready || slot_id == 0u ||
+      slot_id > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  // Pure full-attention MoE shares Slot 0's prefix KV [0 .. shared_prefix_len - 1]
+  // zero-copy without recurrent state snapshots.
+}
+
+static __attribute__((unused)) void
+model_multireq_spec_commit(const uint32_t *accept_counts) {
+  if (!accept_counts || !moe_ram_cache_ready || moe_mrs_last_plan.n_reqs == 0u)
+    fail();
+  size_t slot_head_stride = (size_t)moe_slot_max_tokens * moe_head_dim;
+  unsigned sp = moe_mrs_last_plan.shared_prefix_len;
+  for (uint32_t r = 0u; r < moe_mrs_last_plan.n_reqs; r++) {
+    uint32_t cnt = moe_mrs_last_plan.token_counts[r];
+    uint32_t acc = accept_counts[r];
+    if (acc > cnt)
+      fail();
+    if (acc == cnt)
+      continue;
+    unsigned s = moe_mrs_last_plan.slot_ids[r] - 1u;
+    unsigned wipe_rel = (moe_mrs_last_plan.base_positions[r] - sp) + acc;
+    unsigned wipe_n = cnt - acc;
+    size_t row_bytes = (size_t)wipe_n * moe_head_dim * sizeof(uint16_t);
+    for (unsigned il = 0u; il < moe_n_layers; il++) {
+      for (unsigned kvh = 0u; kvh < moe_n_kv_heads; kvh++) {
+        size_t off =
+            (size_t)kvh * slot_head_stride + (size_t)wipe_rel * moe_head_dim;
+        memset(moe_slot_kv_k[s][il] + off, 0, row_bytes);
+        memset(moe_slot_kv_v[s][il] + off, 0, row_bytes);
+      }
+    }
+  }
+}
+
+static void model_forward_batch_multi_req_spec_impl(
+    const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
+    uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
+    uint32_t *accept_counts_out, int *did_commit_out) {
+  if (!plan || !moe_ram_cache_ready || plan->n_reqs == 0u ||
+      plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
+      plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+      plan->total_tokens > MOE_MAX_BATCH_MODEL || logits_out != (float *)0) {
+    fail();
+  }
+  uint32_t shared_p = plan->shared_prefix_len;
+  uint32_t seen_slots = 0u;
+  for (uint32_t r = 0u; r < plan->n_reqs; r++) {
+    uint32_t slot_id = plan->slot_ids[r];
+    uint32_t base_pos = plan->base_positions[r];
+    uint32_t cnt = plan->token_counts[r];
+    uint32_t off = plan->token_offsets[r];
+    if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
+        cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
+        off + cnt > plan->total_tokens || base_pos < shared_p) {
+      fail();
+    }
+    uint32_t slot_bit = 1u << (slot_id - 1u);
+    if ((seen_slots & slot_bit) != 0u)
+      fail();
+    seen_slots |= slot_bit;
+    uint32_t last_pos = base_pos + cnt - 1u;
+    if ((last_pos - shared_p) >= moe_slot_max_tokens ||
+        last_pos >= moe_active_context) {
+      fail();
+    }
+  }
+
+  unsigned total = plan->total_tokens;
+  Tensor lm = moe_lm_head_tensor();
+  moe_mrs_last_plan = *plan;
+  for (uint32_t r = 0u; r < plan->n_reqs; r++) {
+    uint32_t off = plan->token_offsets[r];
+    uint32_t cnt = plan->token_counts[r];
+    uint32_t base_pos = plan->base_positions[r];
+    for (uint32_t j = 0u; j < cnt; j++) {
+      moe_mrs_last_plan.positions[off + j] = base_pos + j;
+      moe_mrs_last_plan.req_of_tok[off + j] = r;
+    }
+  }
+  moe_batch_ctx.tokens = moe_mrs_last_plan.tokens;
+  moe_batch_ctx.batch_n = total;
+  moe_batch_ctx.start_pos = 0u;
+  moe_batch_ctx.mode = 2;
+  moe_batch_ctx.draft_top_k = 0u;
+  moe_batch_ctx.draft_ignore_eos = 0;
+  moe_batch_ctx.multireq_plan = &moe_mrs_last_plan;
+  moe_spec_lm_t = lm;
+  moe_spec_lm_batch_n = total;
+  moe_spec_lm_slot0 = (float *)0;
+  moe_spec_lm_ignore_eos = model_argmax_ignore_eos;
+  for (unsigned b = 0u; b < total; b++) {
+    moe_spec_best_id[b] = 0u;
+    moe_spec_best_v[b] = -1e30f;
+    moe_spec_found[b] = 0;
+    moe_spec_has_nan[b] = 0;
+  }
+  model_argmax_valid = 0;
+  mv_argmax_lock = 0u;
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(moe_forward_batch_worker);
+  moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+
+  uint32_t mask = 0u;
+  uint32_t local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+  for (unsigned b = 0u; b < total; b++) {
+    uint32_t bid = moe_spec_found[b] ? moe_spec_best_id[b] : 0u;
+    local_argmax[b] = bid;
+    if (argmax_out)
+      argmax_out[b] = bid;
+    if (moe_spec_has_nan[b])
+      mask |= (1u << b);
+  }
+  if (nan_mask)
+    *nan_mask = mask;
+
+  int did_commit = 0;
+  if (ac_cfg != (const MultiReqAutoCommitExt *)0 && mask == 0u) {
+    uint32_t acc[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    batch_slots_compute_accept_counts(plan, local_argmax, ac_cfg, acc);
+    model_multireq_spec_commit(acc);
+    did_commit = 1;
+    if (accept_counts_out) {
+      for (uint32_t r = 0u; r < plan->n_reqs; r++)
+        accept_counts_out[r] = acc[r];
+    }
+  }
+  if (did_commit_out)
+    *did_commit_out = did_commit;
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req_spec(const MultiReqSpecPlan *plan,
+                                   float *logits_out, uint32_t *argmax_out,
+                                   uint32_t *nan_mask) {
+  model_forward_batch_multi_req_spec_impl(
+      plan, logits_out, argmax_out, nan_mask,
+      (const MultiReqAutoCommitExt *)0, (uint32_t *)0, (int *)0);
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req_spec_autocommit(
+    const MultiReqSpecPlan *plan, uint32_t *argmax_out, uint32_t *nan_mask,
+    const MultiReqAutoCommitExt *ac_cfg, uint32_t *accept_counts_out,
+    int *did_commit_out) {
+  model_forward_batch_multi_req_spec_impl(plan, (float *)0, argmax_out,
+                                          nan_mask, ac_cfg, accept_counts_out,
+                                          did_commit_out);
+}
+
+static __attribute__((unused)) void
+model_forward_batch_multi_req(const MultiReqBatchPlan *plan, float *logits_out,
+                              uint32_t *argmax_out, uint32_t *nan_mask) {
+  if (!plan || plan->n_active == 0u || plan->n_active > AIAH_MAX_CONCURRENT_REQS)
+    fail();
+  uint32_t counts[AIAH_MAX_CONCURRENT_REQS];
+  const uint32_t *ptrs[AIAH_MAX_CONCURRENT_REQS];
+  for (uint32_t r = 0u; r < plan->n_active; r++) {
+    counts[r] = 1u;
+    ptrs[r] = &plan->tokens[r];
+  }
+  MultiReqSpecPlan splan;
+  uint32_t built = batch_slots_build_spec_plan(
+      plan->n_active, plan->shared_prefix_len, plan->slot_ids, plan->positions,
+      ptrs, counts, &splan);
+  if (built != plan->n_active)
+    fail();
+  model_forward_batch_multi_req_spec(&splan, logits_out, argmax_out, nan_mask);
 }
 
 // Zero-weight Top-2 Self-Speculative Drafting for Top-8 (top_k >= 4) Sparse MoE:
@@ -3283,6 +3897,7 @@ moe_self_spec_draft(unsigned cur_token, unsigned start_pos, unsigned k_want,
     moe_batch_ctx.mode = 3;
     moe_batch_ctx.draft_top_k = MOE_DRAFT_TOP_K;
     moe_batch_ctx.draft_ignore_eos = ignore_eos;
+    moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
     model_argmax_valid = 0;
     ap_bar_count = 0u;
     ap_bar_sense = 0u;

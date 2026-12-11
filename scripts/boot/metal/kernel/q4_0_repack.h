@@ -223,10 +223,8 @@ q4_0_repack_4rows_to_4x8_avx2(const uint8_t *__restrict__ src_base,
 }
 
 // Vectorized 8-block (576 B = 9 x 64 B exact full cache lines) non-temporal
-// AVX2 repacker for cold out-of-place buffers. Never emits partial-cache-line
-// WC flushes and never issues per-tile _mm_sfence(); caller issues ONE
-// q4_0_repack_fence() per worker thread after completing all tiles.
-static __attribute__((noinline, target("avx2"))) void
+// AVX2 repacker for optional opt-in cold out-of-place buffers.
+static __attribute__((noinline, unused, target("avx2"))) void
 q4_0_repack_4rows_to_4x8_nt_avx2(const uint8_t *__restrict__ src_base,
                                  size_t row_bytes, unsigned width,
                                  uint8_t *__restrict__ dst_4x8) {
@@ -391,8 +389,9 @@ static inline void q4_0_unpack_4x8_to_4rows(const uint8_t *src_4x8,
 }
 
 // Repack an entire Q4_0 matrix (rows % 4 == 0, width % 32 == 0) into
-// Q4_0_4X8 without issuing a fence (caller invokes q4_0_repack_fence() once
-// per worker thread).
+// Q4_0_4X8. Defaults to regular temporal AVX2 `_mm256_storeu_si256` stores to
+// avoid L3 cache eviction and WC-buffer stalls on newly zero-faulted anonymous
+// pages (define AIAH_Q4_0_REPACK_USE_NT=1 to opt into non-temporal stores).
 static inline int q4_0_repack_matrix_to_4x8_nofence(const uint8_t *src,
                                                     unsigned rows,
                                                     unsigned width,
@@ -402,9 +401,14 @@ static inline int q4_0_repack_matrix_to_4x8_nofence(const uint8_t *src,
   size_t row_bytes = ((size_t)width / 32u) * 18u;
   size_t tile_bytes = row_bytes * 4u;
   for (unsigned r = 0u; r < rows; r += 4u) {
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
     q4_0_repack_4rows_to_4x8_nt_nofence(src + (size_t)r * row_bytes, row_bytes,
                                         width,
                                         dst + (size_t)(r / 4u) * tile_bytes);
+#else
+    q4_0_repack_4rows_to_4x8(src + (size_t)r * row_bytes, row_bytes, width,
+                             dst + (size_t)(r / 4u) * tile_bytes);
+#endif
   }
   return 0;
 }
@@ -414,9 +418,11 @@ static inline int q4_0_repack_matrix_to_4x8_nofence(const uint8_t *src,
 static inline int q4_0_repack_matrix_to_4x8(const uint8_t *src, unsigned rows,
                                             unsigned width, uint8_t *dst) {
   int rc = q4_0_repack_matrix_to_4x8_nofence(src, rows, width, dst);
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
   if (rc == 0) {
     q4_0_repack_fence();
   }
+#endif
   return rc;
 }
 

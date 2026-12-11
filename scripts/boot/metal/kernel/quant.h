@@ -14325,6 +14325,12 @@ typedef struct {
 } MvLmActiveLimitLine;
 _Static_assert(sizeof(MvLmActiveLimitLine) == 64u,
                "MvLmActiveLimitLine must be 64 bytes");
+typedef struct {
+  uint64_t val;
+  uint8_t pad[56];
+} MvLmSlotPruneLine;
+_Static_assert(sizeof(MvLmSlotPruneLine) == 64u,
+               "MvLmSlotPruneLine must be 64 bytes");
 #if AIAH_DEF_MAIN
 AIAH_API unsigned mv_lm_batch_n;
 AIAH_API int mv_lm_ignore_eos;
@@ -14345,6 +14351,16 @@ AIAH_API MvLmActiveLimitLine mv_lm_active_limit_line
     __asm__("mv_lm_active_limit")
 #endif
     __attribute__((aligned(64)));
+// Per-slot B3 suffix pruning bitmask for SAMPLER_MULTIREQ (own 64-byte line):
+// once slot r's token off+j is beaten by a row scoring above draft[r][j],
+// mv_lm_prune_suffix_mask[off+j] (bits off+j+1..off+cnt-1) is OR'd in.
+AIAH_API MvLmSlotPruneLine mv_lm_slot_prune_line
+#ifndef AIAH_HOST_TEST
+    __asm__("mv_lm_slot_prune")
+#endif
+    __attribute__((aligned(64)));
+AIAH_API int mv_lm_multireq_prune_mode = 0;
+AIAH_API uint64_t mv_lm_prune_suffix_mask[QUANT_SPEC_MAX_BATCH];
 AIAH_API unsigned mv_lm_prune_start;
 AIAH_API unsigned mv_lm_prune_end;
 AIAH_API unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
@@ -14374,6 +14390,13 @@ extern MvLmActiveLimitLine mv_lm_active_limit_line
     __asm__("mv_lm_active_limit")
 #endif
     ;
+extern MvLmSlotPruneLine mv_lm_slot_prune_line
+#ifndef AIAH_HOST_TEST
+    __asm__("mv_lm_slot_prune")
+#endif
+    ;
+extern int mv_lm_multireq_prune_mode;
+extern uint64_t mv_lm_prune_suffix_mask[QUANT_SPEC_MAX_BATCH];
 extern unsigned mv_lm_prune_start;
 extern unsigned mv_lm_prune_end;
 extern unsigned mv_lm_draft_tok[QUANT_SPEC_MAX_BATCH];
@@ -14388,6 +14411,7 @@ extern const uint32_t *mv_lm_subset_ids;
 extern unsigned mv_lm_subset_count;
 #endif
 #define mv_lm_active_limit (mv_lm_active_limit_line.val)
+#define mv_lm_slot_prune (mv_lm_slot_prune_line.val)
 
 static inline void mv_lm_clear_runner_ups(unsigned n) {
   if (n > QUANT_SPEC_MAX_BATCH)
@@ -14403,6 +14427,12 @@ static inline void lm_shrink_active_limit(unsigned new_lim) {
                                     __ATOMIC_RELAXED, __ATOMIC_RELAXED))
       break;
   }
+}
+
+static inline uint64_t lm_cur_skip_mask(uint64_t forced_skip) {
+  if (__builtin_expect(mv_lm_multireq_prune_mode == 0, 1))
+    return forced_skip;
+  return forced_skip | __atomic_load_n(&mv_lm_slot_prune, __ATOMIC_RELAXED);
 }
 
 static inline unsigned lm_effective_cur_n(unsigned cur_n,
@@ -14424,6 +14454,30 @@ static inline unsigned lm_check_prune(unsigned cur_n, uint64_t forced_skip,
   unsigned p_end = mv_lm_prune_end;
   if (cur_n <= 1u || p_start >= p_end)
     return cur_n;
+  if (__builtin_expect(mv_lm_multireq_prune_mode != 0, 0)) {
+    uint64_t slot_prune = __atomic_load_n(&mv_lm_slot_prune, __ATOMIC_RELAXED);
+    uint64_t eff_skip = forced_skip | slot_prune;
+    unsigned lim = (p_end < cur_n) ? p_end : cur_n;
+    for (unsigned b = p_start; b < lim; b++) {
+      uint64_t smask = mv_lm_prune_suffix_mask[b];
+      if (!smask || ((eff_skip >> b) & 1ull) ||
+          ((slot_prune & smask) == smask) || !mv_lm_draft_valid[b] ||
+          !local_found[b])
+        continue;
+      unsigned dtok = mv_lm_draft_tok[b];
+      if (local_id[b] == dtok)
+        continue;
+      float dval = mv_lm_draft_logit[b];
+      if (local_val[b] > dval ||
+          (local_val[b] == dval && local_id[b] < dtok)) {
+        slot_prune =
+            __atomic_fetch_or(&mv_lm_slot_prune, smask, __ATOMIC_RELAXED) |
+            smask;
+        eff_skip = forced_skip | slot_prune;
+      }
+    }
+    return lm_effective_cur_n(cur_n, eff_skip);
+  }
   if (p_end > cur_n - 1u)
     p_end = cur_n - 1u;
   for (unsigned b = p_start; b < p_end; b++) {
@@ -15904,15 +15958,16 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
     local_nan[b] = 0;
   }
 
-#define LM_UPDATE_ROW_AVX512(row_idx, vals, n_active)                          \
+#define LM_UPDATE_ROW_AVX512(row_idx, vals, n_active, skip_mask)               \
   do {                                                                         \
     unsigned rid_ = (row_idx);                                                 \
     if (slot0)                                                                 \
       slot0[rid_] = (vals)[0];                                                 \
     int skip_ = ignore_eos && aiah_is_eos_id(rid_);                            \
     unsigned lim_ = (n_active);                                                \
+    uint64_t sm_ = (skip_mask);                                                \
     for (unsigned b_ = 0u; b_ < lim_; b_++) {                                  \
-      if ((forced_skip >> b_) & 1ull)                                          \
+      if ((sm_ >> b_) & 1ull)                                                  \
         continue;                                                              \
       float v_ = (vals)[b_];                                                   \
       if (v_ != v_) {                                                          \
@@ -15944,14 +15999,14 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
           vals0[0] = dot_q6_k_avx512_vnni_bx(pr, act_q8_k, t.width);
         else
           dot_q6_k_batch_avx512_vnni(pr, t.width, eff_n, vals0);
-        LM_UPDATE_ROW_AVX512(rid, vals0, eff_n);
+        LM_UPDATE_ROW_AVX512(rid, vals0, eff_n, forced_skip);
         continue;
       }
 #endif
 #if AIAH_ENABLE_Q4_K
       if (t.type == GGML_TYPE_Q4_K) {
         dot_q4_k_batch_row(pr, t.width, eff_n, vals0);
-        LM_UPDATE_ROW_AVX512(rid, vals0, eff_n);
+        LM_UPDATE_ROW_AVX512(rid, vals0, eff_n, forced_skip);
         continue;
       }
 #endif
@@ -15986,8 +16041,9 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
         start += p2_off;
         end += p2_off;
       }
+      uint64_t skip0 = lm_cur_skip_mask(forced_skip);
       unsigned cur0 = lm_effective_cur_n(
-          __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED), forced_skip);
+          __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED), skip0);
       if (cur0 == 0u)
         break;
       unsigned r = start;
@@ -16015,7 +16071,8 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
           for (; r + 15u < end; r += 16u) {
             unsigned raw_n =
                 __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-            unsigned cur_n = lm_effective_cur_n(raw_n, forced_skip);
+            uint64_t skip_now = lm_cur_skip_mask(forced_skip);
+            unsigned cur_n = lm_effective_cur_n(raw_n, skip_now);
             if (cur_n == 0u) {
               r = end;
               break;
@@ -16073,7 +16130,7 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
                 __builtin_memcpy(&t_buf[b][12], out4[b], 16u);
             }
             lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
-                                    forced_skip, local_id, local_val,
+                                    skip_now, local_id, local_val,
                                     local_second_val, local_found, local_nan);
             if (cur_n > 1u)
               (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
@@ -16088,7 +16145,8 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
           for (; r + 15u < end; r += 16u) {
             unsigned raw_n =
                 __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-            unsigned cur_n = lm_effective_cur_n(raw_n, forced_skip);
+            uint64_t skip_now = lm_cur_skip_mask(forced_skip);
+            unsigned cur_n = lm_effective_cur_n(raw_n, skip_now);
             if (cur_n == 0u) {
               r = end;
               break;
@@ -16128,7 +16186,7 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
                   p12, row_bytes, t.width, cur_n, p16, row_bytes, &t_buf[0][12],
                   16u);
               lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
-                                      forced_skip, local_id, local_val,
+                                      skip_now, local_id, local_val,
                                       local_second_val, local_found, local_nan);
             } else if (cur_n <= 16u) {
               dot_q6_k_4rows_spec_i8_avx512_vnni(p0, row_bytes, t.width, cur_n,
@@ -16148,13 +16206,13 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
               for (unsigned b = 0u; b < cur_n; b++)
                 __builtin_memcpy(&t_buf[b][12], out4[b], 16u);
               lm_update_tbuf16_avx512(r, t_buf, cur_n, ignore_eos, slot0,
-                                      forced_skip, local_id, local_val,
+                                      skip_now, local_id, local_val,
                                       local_second_val, local_found, local_nan);
             } else {
               dot_q6_k_tile_batch_avx512_vnni(p0, row_bytes, 16u, t.width,
                                               cur_n, lm_tile);
               lm_update_tile16_avx512(r, lm_tile, cur_n, ignore_eos, slot0,
-                                      forced_skip, local_id, local_val,
+                                      skip_now, local_id, local_val,
                                       local_second_val, local_found, local_nan);
             }
             if (cur_n > 1u)
@@ -16165,9 +16223,10 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
             _mm_sfence();
         }
         for (; r + 1u < end; r += 2u) {
+          uint64_t skip_now = lm_cur_skip_mask(forced_skip);
           unsigned cur_n = lm_effective_cur_n(
               __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED),
-              forced_skip);
+              skip_now);
           if (cur_n == 0u) {
             r = end;
             break;
@@ -16175,20 +16234,21 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
           const uint8_t *p0 = base + (size_t)r * row_bytes;
           dot_q6_k_2rows_batch_avx512_vnni(p0, p0 + row_bytes, t.width, cur_n,
                                            vals0, vals1);
-          LM_UPDATE_ROW_AVX512(r, vals0, cur_n);
-          LM_UPDATE_ROW_AVX512(r + 1u, vals1, cur_n);
+          LM_UPDATE_ROW_AVX512(r, vals0, cur_n, skip_now);
+          LM_UPDATE_ROW_AVX512(r + 1u, vals1, cur_n, skip_now);
           if (cur_n > 1u)
             (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                  local_found);
         }
         if (r < end) {
+          uint64_t skip_now = lm_cur_skip_mask(forced_skip);
           unsigned cur_n = lm_effective_cur_n(
               __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED),
-              forced_skip);
+              skip_now);
           if (cur_n > 0u) {
             dot_q6_k_batch_avx512_vnni(base + (size_t)r * row_bytes, t.width,
                                        cur_n, vals0);
-            LM_UPDATE_ROW_AVX512(r, vals0, cur_n);
+            LM_UPDATE_ROW_AVX512(r, vals0, cur_n, skip_now);
             if (cur_n > 1u)
               (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                    local_found);
@@ -16202,7 +16262,7 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
         for (; r < end; r++) {
           dot_q4_k_batch_row(base + (size_t)r * row_bytes, t.width, batch_n,
                              vals0);
-          LM_UPDATE_ROW_AVX512(r, vals0, batch_n);
+          LM_UPDATE_ROW_AVX512(r, vals0, batch_n, forced_skip);
         }
         continue;
       }
@@ -16213,26 +16273,29 @@ matvec_batch_lm_head_worker_avx512(unsigned tid) {
 #undef LM_UPDATE_ROW_AVX512
 
 merge_results_avx512:
-  while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
-    __asm__ volatile("pause");
-  }
-  for (unsigned b = 0u; b < batch_n; b++) {
-    if ((forced_skip >> b) & 1ull)
-      continue;
-    if (local_nan[b])
-      mv_lm_nan[b] = 1;
-    if (local_found[b] >= 1) {
-      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
-                     &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
-                     local_val[b]);
+  {
+    uint64_t final_skip = lm_cur_skip_mask(forced_skip);
+    while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
+      __asm__ volatile("pause");
     }
-    if (local_found[b] >= 2) {
-      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
-                     &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
-                     local_second_val[b]);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if ((final_skip >> b) & 1ull)
+        continue;
+      if (local_nan[b])
+        mv_lm_nan[b] = 1;
+      if (local_found[b] >= 1) {
+        lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                       &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
+                       local_val[b]);
+      }
+      if (local_found[b] >= 2) {
+        lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                       &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
+                       local_second_val[b]);
+      }
     }
+    __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
   }
-  __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
   if (slot0)
     _mm_sfence();
 }
@@ -17537,15 +17600,16 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
     local_nan[b] = 0;
   }
 
-#define LM_UPDATE_ROW_AVX2(row_idx, vals, n_active)                            \
+#define LM_UPDATE_ROW_AVX2(row_idx, vals, n_active, skip_mask)                 \
   do {                                                                         \
     unsigned rid_ = (row_idx);                                                 \
     if (slot0)                                                                 \
       slot0[rid_] = (vals)[0];                                                 \
     int skip_ = ignore_eos && aiah_is_eos_id(rid_);                            \
     unsigned lim_ = (n_active);                                                \
+    uint64_t sm_ = (skip_mask);                                                \
     for (unsigned b_ = 0u; b_ < lim_; b_++) {                                  \
-      if ((forced_skip >> b_) & 1ull)                                          \
+      if ((sm_ >> b_) & 1ull)                                                  \
         continue;                                                              \
       float v_ = (vals)[b_];                                                   \
       if (v_ != v_) {                                                          \
@@ -17587,14 +17651,14 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
           else
             dot_q6_k_batch_scalar(pr, t.width, eff_n, vals0);
         }
-        LM_UPDATE_ROW_AVX2(rid, vals0, eff_n);
+        LM_UPDATE_ROW_AVX2(rid, vals0, eff_n, forced_skip);
         continue;
       }
 #endif
 #if AIAH_ENABLE_Q4_K
       if (t.type == GGML_TYPE_Q4_K) {
         dot_q4_k_batch_row(pr, t.width, eff_n, vals0);
-        LM_UPDATE_ROW_AVX2(rid, vals0, eff_n);
+        LM_UPDATE_ROW_AVX2(rid, vals0, eff_n, forced_skip);
         continue;
       }
 #endif
@@ -17629,8 +17693,9 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
         start += p2_off;
         end += p2_off;
       }
+      uint64_t skip0 = lm_cur_skip_mask(forced_skip);
       unsigned cur0 = lm_effective_cur_n(
-          __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED), forced_skip);
+          __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED), skip0);
       if (cur0 == 0u)
         break;
       unsigned r = start;
@@ -17659,7 +17724,8 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
             for (; r + 7u < end; r += 8u) {
               unsigned raw_n =
                   __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-              unsigned cur_n = lm_effective_cur_n(raw_n, forced_skip);
+              uint64_t skip_now = lm_cur_skip_mask(forced_skip);
+              unsigned cur_n = lm_effective_cur_n(raw_n, skip_now);
               if (cur_n == 0u) {
                 r = end;
                 break;
@@ -17688,7 +17754,7 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
               dot_q6_k_4rows_spec_strided_avx2(p4, row_bytes, t.width, cur_n,
                                                p8, row_bytes, &t_buf[0][4], 8u);
               lm_update_tbuf8_avx2(r, t_buf, cur_n, ignore_eos, slot0,
-                                   forced_skip, local_id, local_val,
+                                   skip_now, local_id, local_val,
                                    local_second_val, local_found, local_nan);
               if (cur_n > 1u)
                 (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
@@ -17702,7 +17768,8 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
             for (; r + 7u < end; r += 8u) {
               unsigned raw_n =
                   __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED);
-              unsigned cur_n = lm_effective_cur_n(raw_n, forced_skip);
+              uint64_t skip_now = lm_cur_skip_mask(forced_skip);
+              unsigned cur_n = lm_effective_cur_n(raw_n, skip_now);
               if (cur_n == 0u) {
                 r = end;
                 break;
@@ -17735,14 +17802,14 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
                                                  p8, row_bytes, &t_buf[0][4],
                                                  8u);
                 lm_update_tbuf8_avx2(r, t_buf, cur_n, ignore_eos, slot0,
-                                     forced_skip, local_id, local_val,
+                                     skip_now, local_id, local_val,
                                      local_second_val, local_found, local_nan);
               } else {
                 dot_q6_k_tile_batch_avx2(base + (size_t)r * row_bytes,
                                          row_bytes, 8u, t.width, cur_n,
                                          lm_tile);
                 lm_update_tile8_avx2(r, lm_tile, cur_n, ignore_eos, slot0,
-                                     forced_skip, local_id, local_val,
+                                     skip_now, local_id, local_val,
                                      local_second_val, local_found, local_nan);
               }
               if (cur_n > 1u)
@@ -17755,9 +17822,10 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
         }
 #endif
         for (; r + 1u < end; r += 2u) {
+          uint64_t skip_now = lm_cur_skip_mask(forced_skip);
           unsigned cur_n = lm_effective_cur_n(
               __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED),
-              forced_skip);
+              skip_now);
           if (cur_n == 0u) {
             r = end;
             break;
@@ -17773,16 +17841,17 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
             dot_q6_k_batch_scalar(p0, t.width, cur_n, vals0);
             dot_q6_k_batch_scalar(p0 + row_bytes, t.width, cur_n, vals1);
           }
-          LM_UPDATE_ROW_AVX2(r, vals0, cur_n);
-          LM_UPDATE_ROW_AVX2(r + 1u, vals1, cur_n);
+          LM_UPDATE_ROW_AVX2(r, vals0, cur_n, skip_now);
+          LM_UPDATE_ROW_AVX2(r + 1u, vals1, cur_n, skip_now);
           if (cur_n > 1u)
             (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                  local_found);
         }
         if (r < end) {
+          uint64_t skip_now = lm_cur_skip_mask(forced_skip);
           unsigned cur_n = lm_effective_cur_n(
               __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED),
-              forced_skip);
+              skip_now);
           if (cur_n > 0u) {
             const uint8_t *pr = base + (size_t)r * row_bytes;
 #ifndef AIAH_HOST_TEST
@@ -17791,7 +17860,7 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
             else
 #endif
               dot_q6_k_batch_scalar(pr, t.width, cur_n, vals0);
-            LM_UPDATE_ROW_AVX2(r, vals0, cur_n);
+            LM_UPDATE_ROW_AVX2(r, vals0, cur_n, skip_now);
             if (cur_n > 1u)
               (void)lm_check_prune(cur_n, forced_skip, local_id, local_val,
                                    local_found);
@@ -17805,7 +17874,7 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
         for (; r < end; r++) {
           dot_q4_k_batch_row(base + (size_t)r * row_bytes, t.width, batch_n,
                              vals0);
-          LM_UPDATE_ROW_AVX2(r, vals0, batch_n);
+          LM_UPDATE_ROW_AVX2(r, vals0, batch_n, forced_skip);
         }
         continue;
       }
@@ -17816,28 +17885,31 @@ matvec_batch_lm_head_worker_avx2(unsigned tid) {
 #undef LM_UPDATE_ROW_AVX2
 
 merge_results_avx2:
-  while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
+  {
+    uint64_t final_skip = lm_cur_skip_mask(forced_skip);
+    while (__atomic_exchange_n(&mv_argmax_lock, 1u, __ATOMIC_ACQUIRE)) {
 #ifndef AIAH_HOST_TEST
-    __asm__ volatile("pause");
+      __asm__ volatile("pause");
 #endif
-  }
-  for (unsigned b = 0u; b < batch_n; b++) {
-    if ((forced_skip >> b) & 1ull)
-      continue;
-    if (local_nan[b])
-      mv_lm_nan[b] = 1;
-    if (local_found[b] >= 1) {
-      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
-                     &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
-                     local_val[b]);
     }
-    if (local_found[b] >= 2) {
-      lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
-                     &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
-                     local_second_val[b]);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if ((final_skip >> b) & 1ull)
+        continue;
+      if (local_nan[b])
+        mv_lm_nan[b] = 1;
+      if (local_found[b] >= 1) {
+        lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                       &mv_lm_second_val[b], &mv_lm_found[b], local_id[b],
+                       local_val[b]);
+      }
+      if (local_found[b] >= 2) {
+        lm_top2_update(&mv_lm_best_id[b], &mv_lm_best_val[b],
+                       &mv_lm_second_val[b], &mv_lm_found[b], 0xffffffffu,
+                       local_second_val[b]);
+      }
     }
+    __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
   }
-  __atomic_store_n(&mv_argmax_lock, 0u, __ATOMIC_RELEASE);
 }
 #else
 extern void matvec_batch_range_direct_avx2(Tensor t, unsigned r_start,
@@ -17997,10 +18069,20 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
   (void)base;
 #endif
 
+  int mr_mode = mv_lm_multireq_prune_mode;
   for (unsigned b = p_start + tid; b < p_end; b += nw) {
-    if (b + 1u >= __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
+    if (!mr_mode &&
+        b + 1u >= __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
       break;
-    if ((forced_skip >> b) & 1ull) {
+    uint64_t smask = mr_mode ? mv_lm_prune_suffix_mask[b] : 0ull;
+    if (mr_mode) {
+      uint64_t sp = __atomic_load_n(&mv_lm_slot_prune, __ATOMIC_RELAXED);
+      if (!smask || (((forced_skip | sp) >> b) & 1ull) ||
+          ((sp & smask) == smask)) {
+        mv_lm_draft_valid[b] = 0;
+        continue;
+      }
+    } else if ((forced_skip >> b) & 1ull) {
       mv_lm_draft_valid[b] = 0;
       continue;
     }
@@ -18034,17 +18116,28 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
           float pv =
               dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
           if (pv == pv && (pv > v || (pv == v && rid < dtok))) {
-            lm_shrink_active_limit(b + 1u);
+            if (mr_mode)
+              (void)__atomic_fetch_or(&mv_lm_slot_prune, smask,
+                                      __ATOMIC_RELAXED);
+            else
+              lm_shrink_active_limit(b + 1u);
             pruned = 1;
             break;
           }
         }
         if (!pruned) {
           for (unsigned pi = 0u; pi < n_probe; pi++) {
-            if ((pi & 7u) == 0u &&
-                b + 1u >=
-                    __atomic_load_n(&mv_lm_active_limit, __ATOMIC_RELAXED))
-              break;
+            if ((pi & 7u) == 0u) {
+              if (mr_mode) {
+                uint64_t sp =
+                    __atomic_load_n(&mv_lm_slot_prune, __ATOMIC_RELAXED);
+                if (((sp >> b) & 1ull) || ((sp & smask) == smask))
+                  break;
+              } else if (b + 1u >= __atomic_load_n(&mv_lm_active_limit,
+                                                   __ATOMIC_RELAXED)) {
+                break;
+              }
+            }
             unsigned rid = probe_ids[pi];
             if (rid >= t.rows || rid == dtok ||
                 (ignore_eos && aiah_is_eos_id(rid)))
@@ -18052,7 +18145,11 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
             float pv =
                 dot_q6_k_batch_slot(base + (size_t)rid * row_bytes, t.width, b);
             if (pv == pv && (pv > v || (pv == v && rid < dtok))) {
-              lm_shrink_active_limit(b + 1u);
+              if (mr_mode)
+                (void)__atomic_fetch_or(&mv_lm_slot_prune, smask,
+                                        __ATOMIC_RELAXED);
+              else
+                lm_shrink_active_limit(b + 1u);
               break;
             }
           }
@@ -18182,6 +18279,8 @@ matvec_batch_lm_head_prepared(Tensor t, unsigned batch_n, unsigned *argmax_out,
   mv_lm_slot0_logits = slot0_logits;
   mv_lm_slot0_has_i8 = 0;
   mv_lm_active_limit = batch_n;
+  mv_lm_multireq_prune_mode = 0;
+  mv_lm_slot_prune = 0ull;
   mv_lm_prune_start = 0u;
   mv_lm_prune_end = 0u;
   mv_argmax_lock = 0u;

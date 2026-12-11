@@ -555,15 +555,20 @@ export interface TokenizerSpawnOptions {
   closeTimeoutMs?: number
   stdioStderr?: 'inherit' | 'ignore' | 'pipe'
   samplerIpcSock?: string | null | undefined
+  vocabCachePath?: string | null | undefined
 }
 
 function buildTokenizerArgs(
   model: string,
   samplerIpcSock: string | null | undefined,
+  vocabCachePath: string | null | undefined,
 ): string[] {
   const args: string[] = ['--model', model]
   if (typeof samplerIpcSock === 'string' && samplerIpcSock.length > 0) {
     args.push('--sampler-ipc-sock', samplerIpcSock)
+  }
+  if (typeof vocabCachePath === 'string' && vocabCachePath.length > 0) {
+    args.push('--vocab-cache', vocabCachePath)
   }
   return args
 }
@@ -583,7 +588,11 @@ function spawnChildProcess(
   const maxResponseBytes = options?.maxResponseBytes ?? MAX_RESPONSE_BYTES
   const closeTimeoutMs = options?.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
   const stderrMode = options?.stdioStderr ?? 'inherit'
-  const args = buildTokenizerArgs(model, options?.samplerIpcSock)
+  const args = buildTokenizerArgs(
+    model,
+    options?.samplerIpcSock,
+    options?.vocabCachePath,
+  )
 
   let child: TokenizerChildProcess
   try {
@@ -679,6 +688,15 @@ export class TokenizerProcess implements TokenizerClient {
       return instance
     } catch (error: unknown) {
       await instance.close()
+      if (
+        typeof options?.vocabCachePath === 'string' &&
+        options.vocabCachePath.length > 0
+      ) {
+        return TokenizerProcess.spawn(executable, model, {
+          ...options,
+          vocabCachePath: null,
+        })
+      }
       throw new Error('Could not start the pinned model tokenizer', {
         cause: error,
       })

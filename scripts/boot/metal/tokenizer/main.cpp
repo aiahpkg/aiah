@@ -3748,26 +3748,381 @@ struct SamplerIpcServer {
   }
 };
 
+struct VocabCacheFingerprint {
+  uint64_t file_size = 0;
+  int64_t mtime_sec = 0;
+  uint64_t head_fnv1a = 0;
+  uint32_t n_vocab = 0;
+  bool valid = false;
+};
+
+constexpr char kVocabCacheMagic[8] = {'A', 'T', 'V', 'C', '0', '0', '0', '1'};
+constexpr uint32_t kVocabCacheVersion = 1u;
+
+uint64_t fnv1a_64_update(uint64_t h, const uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(data[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+VocabCacheFingerprint compute_model_vocab_fingerprint(
+    const std::string &model_path, const llama_vocab *vocab) {
+  VocabCacheFingerprint fp;
+  struct stat st{};
+  if (::stat(model_path.c_str(), &st) != 0 || st.st_size < 0) {
+    return fp;
+  }
+  const int fd = ::open(model_path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return fp;
+  }
+  uint8_t buf[65536];
+  size_t total_read = 0;
+  uint64_t h = 14695981039346656037ull;
+  while (total_read < sizeof(buf)) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - total_read);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      return fp;
+    }
+    if (n == 0) {
+      break;
+    }
+    h = fnv1a_64_update(h, buf, static_cast<size_t>(n));
+    total_read += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  fp.file_size = static_cast<uint64_t>(st.st_size);
+  fp.mtime_sec = static_cast<int64_t>(st.st_mtime);
+  fp.head_fnv1a = h;
+  const int32_t nv = llama_vocab_n_tokens(vocab);
+  fp.n_vocab = nv > 0 ? static_cast<uint32_t>(nv) : 0u;
+  fp.valid = fp.n_vocab > 0u;
+  return fp;
+}
+
+void vocab_cache_append_bytes(std::vector<uint8_t> &out, const void *src,
+                              size_t len) {
+  if (len == 0u) {
+    return;
+  }
+  const auto *p = static_cast<const uint8_t *>(src);
+  out.insert(out.end(), p, p + len);
+}
+
+template <typename T>
+void vocab_cache_append_pod(std::vector<uint8_t> &out, const T &val) {
+  vocab_cache_append_bytes(out, &val, sizeof(T));
+}
+
+template <typename T>
+void vocab_cache_append_vec(std::vector<uint8_t> &out,
+                            const std::vector<T> &vec) {
+  const uint32_t cnt = static_cast<uint32_t>(vec.size());
+  vocab_cache_append_pod(out, cnt);
+  if (cnt > 0u) {
+    vocab_cache_append_bytes(out, vec.data(),
+                             static_cast<size_t>(cnt) * sizeof(T));
+  }
+}
+
+struct VocabCacheReader {
+  const uint8_t *data = nullptr;
+  size_t size = 0;
+  size_t pos = 0;
+
+  bool read_bytes(void *dst, size_t len) {
+    if (len > size - pos) {
+      return false;
+    }
+    if (len > 0u) {
+      std::memcpy(dst, data + pos, len);
+      pos += len;
+    }
+    return true;
+  }
+
+  template <typename T> bool read_pod(T &val) {
+    return read_bytes(&val, sizeof(T));
+  }
+
+  template <typename T> bool read_vec(std::vector<T> &vec, size_t max_elems) {
+    uint32_t cnt = 0;
+    if (!read_pod(cnt) || cnt > max_elems) {
+      return false;
+    }
+    const size_t bytes = static_cast<size_t>(cnt) * sizeof(T);
+    if (bytes > size - pos) {
+      return false;
+    }
+    vec.resize(cnt);
+    if (bytes > 0u) {
+      std::memcpy(vec.data(), data + pos, bytes);
+      pos += bytes;
+    }
+    return true;
+  }
+};
+
+struct VocabCacheHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t n_vocab;
+  uint64_t file_size;
+  int64_t mtime_sec;
+  uint64_t head_fnv1a;
+  uint64_t payload_fnv1a;
+};
+
+static_assert(sizeof(VocabCacheHeader) == 48u,
+              "VocabCacheHeader must be 48 bytes");
+
+bool load_vocab_cache(const std::string &cache_path,
+                      const VocabCacheFingerprint &fp,
+                      common_json &model_info_out,
+                      std::vector<uint32_t> &shortlist_out,
+                      SafeThinkBitmap &think_out,
+                      VocabGrammarIndex &grammar_out) {
+  if (!fp.valid || cache_path.empty()) {
+    return false;
+  }
+  const int fd = ::open(cache_path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 ||
+      st.st_size < static_cast<off_t>(sizeof(VocabCacheHeader)) ||
+      st.st_size > 64 * 1024 * 1024) {
+    ::close(fd);
+    return false;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+  size_t off = 0;
+  while (off < buf.size()) {
+    const ssize_t n = ::read(fd, buf.data() + off, buf.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      ::close(fd);
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  ::close(fd);
+
+  VocabCacheHeader hdr{};
+  std::memcpy(&hdr, buf.data(), sizeof(hdr));
+  if (std::memcmp(hdr.magic, kVocabCacheMagic, sizeof(kVocabCacheMagic)) != 0 ||
+      hdr.version != kVocabCacheVersion || hdr.n_vocab != fp.n_vocab ||
+      hdr.file_size != fp.file_size || hdr.mtime_sec != fp.mtime_sec ||
+      hdr.head_fnv1a != fp.head_fnv1a) {
+    return false;
+  }
+  const uint8_t *payload = buf.data() + sizeof(hdr);
+  const size_t payload_len = buf.size() - sizeof(hdr);
+  const uint64_t actual_hash =
+      fnv1a_64_update(14695981039346656037ull, payload, payload_len);
+  if (actual_hash != hdr.payload_fnv1a) {
+    return false;
+  }
+
+  VocabCacheReader r{payload, payload_len, 0u};
+  uint32_t info_len = 0;
+  if (!r.read_pod(info_len) || info_len == 0u ||
+      info_len > 4u * 1024u * 1024u) {
+    return false;
+  }
+  std::string info_str(info_len, '\0');
+  if (!r.read_bytes(info_str.data(), info_len)) {
+    return false;
+  }
+  common_json parsed_info;
+  try {
+    parsed_info = common_json::parse(info_str);
+  } catch (...) {
+    return false;
+  }
+
+  std::vector<uint32_t> parsed_shortlist;
+  if (!r.read_vec(parsed_shortlist, kMaxShortlistIds)) {
+    return false;
+  }
+
+  SafeThinkBitmap parsed_think;
+  int32_t probe_letter = LLAMA_TOKEN_NULL;
+  int32_t probe_space = LLAMA_TOKEN_NULL;
+  if (!r.read_pod(probe_letter) || !r.read_pod(probe_space) ||
+      !r.read_vec(parsed_think.bits, kThinkBitmapBytes)) {
+    return false;
+  }
+  parsed_think.probe_letter = static_cast<llama_token>(probe_letter);
+  parsed_think.probe_space = static_cast<llama_token>(probe_space);
+
+  VocabGrammarIndex parsed_grammar;
+  uint8_t valid_u8 = 0;
+  uint8_t non_ascii_u8 = 0;
+  if (!r.read_pod(valid_u8) || !r.read_pod(non_ascii_u8) ||
+      !r.read_bytes(parsed_grammar.ascii_probe,
+                    sizeof(parsed_grammar.ascii_probe)) ||
+      !r.read_pod(parsed_grammar.non_ascii_probe_a) ||
+      !r.read_pod(parsed_grammar.non_ascii_probe_b)) {
+    return false;
+  }
+  parsed_grammar.valid = (valid_u8 != 0u);
+  parsed_grammar.has_any_non_ascii_token = (non_ascii_u8 != 0u);
+  const size_t max_tok = static_cast<size_t>(fp.n_vocab);
+  if (!r.read_vec(parsed_grammar.eog_tokens, max_tok) ||
+      !r.read_vec(parsed_grammar.always_test_tokens, max_tok)) {
+    return false;
+  }
+  for (int c = 0; c < 128; ++c) {
+    auto &g = parsed_grammar.ascii_groups[c];
+    if (!r.read_vec(g.all, max_tok) || !r.read_vec(g.len1, max_tok) ||
+        !r.read_vec(g.cp1_non_ascii, max_tok) ||
+        !r.read_vec(g.cp1_always, max_tok) ||
+        !r.read_vec(g.cp1_ascii_ids, max_tok) ||
+        !r.read_bytes(g.cp1_offsets, sizeof(g.cp1_offsets))) {
+      return false;
+    }
+    if (g.cp1_offsets[0] != 0u ||
+        g.cp1_offsets[128] != static_cast<uint32_t>(g.cp1_ascii_ids.size())) {
+      return false;
+    }
+    for (int k = 0; k < 128; ++k) {
+      if (g.cp1_offsets[k] > g.cp1_offsets[k + 1]) {
+        return false;
+      }
+    }
+  }
+  if (r.pos != r.size) {
+    return false;
+  }
+
+  model_info_out = std::move(parsed_info);
+  shortlist_out = std::move(parsed_shortlist);
+  think_out = std::move(parsed_think);
+  grammar_out = std::move(parsed_grammar);
+  return true;
+}
+
+void save_vocab_cache_atomic(const std::string &cache_path,
+                             const VocabCacheFingerprint &fp,
+                             const common_json &model_info,
+                             const std::vector<uint32_t> &shortlist,
+                             const SafeThinkBitmap &think,
+                             const VocabGrammarIndex &grammar) {
+  if (!fp.valid || cache_path.empty()) {
+    return;
+  }
+  std::vector<uint8_t> payload;
+  payload.reserve(4u * 1024u * 1024u);
+  const std::string info_str = model_info.dump();
+  const uint32_t info_len = static_cast<uint32_t>(info_str.size());
+  vocab_cache_append_pod(payload, info_len);
+  vocab_cache_append_bytes(payload, info_str.data(), info_str.size());
+  vocab_cache_append_vec(payload, shortlist);
+  const int32_t probe_letter = static_cast<int32_t>(think.probe_letter);
+  const int32_t probe_space = static_cast<int32_t>(think.probe_space);
+  vocab_cache_append_pod(payload, probe_letter);
+  vocab_cache_append_pod(payload, probe_space);
+  vocab_cache_append_vec(payload, think.bits);
+  const uint8_t valid_u8 = grammar.valid ? 1u : 0u;
+  const uint8_t non_ascii_u8 = grammar.has_any_non_ascii_token ? 1u : 0u;
+  vocab_cache_append_pod(payload, valid_u8);
+  vocab_cache_append_pod(payload, non_ascii_u8);
+  vocab_cache_append_bytes(payload, grammar.ascii_probe,
+                           sizeof(grammar.ascii_probe));
+  vocab_cache_append_pod(payload, grammar.non_ascii_probe_a);
+  vocab_cache_append_pod(payload, grammar.non_ascii_probe_b);
+  vocab_cache_append_vec(payload, grammar.eog_tokens);
+  vocab_cache_append_vec(payload, grammar.always_test_tokens);
+  for (int c = 0; c < 128; ++c) {
+    const auto &g = grammar.ascii_groups[c];
+    vocab_cache_append_vec(payload, g.all);
+    vocab_cache_append_vec(payload, g.len1);
+    vocab_cache_append_vec(payload, g.cp1_non_ascii);
+    vocab_cache_append_vec(payload, g.cp1_always);
+    vocab_cache_append_vec(payload, g.cp1_ascii_ids);
+    vocab_cache_append_bytes(payload, g.cp1_offsets, sizeof(g.cp1_offsets));
+  }
+
+  VocabCacheHeader hdr{};
+  std::memcpy(hdr.magic, kVocabCacheMagic, sizeof(kVocabCacheMagic));
+  hdr.version = kVocabCacheVersion;
+  hdr.n_vocab = fp.n_vocab;
+  hdr.file_size = fp.file_size;
+  hdr.mtime_sec = fp.mtime_sec;
+  hdr.head_fnv1a = fp.head_fnv1a;
+  hdr.payload_fnv1a =
+      fnv1a_64_update(14695981039346656037ull, payload.data(), payload.size());
+
+  const std::string tmp_path = cache_path + "." +
+                               std::to_string(static_cast<long>(::getpid())) +
+                               ".tmp";
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    return;
+  }
+  auto write_exact = [&](const uint8_t *p, size_t len) -> bool {
+    size_t written = 0;
+    while (written < len) {
+      const ssize_t n = ::write(fd, p + written, len - written);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (n == 0) {
+        return false;
+      }
+      written += static_cast<size_t>(n);
+    }
+    return true;
+  };
+  const bool ok =
+      write_exact(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) &&
+      write_exact(payload.data(), payload.size());
+  ::close(fd);
+  if (!ok || ::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
+    ::unlink(tmp_path.c_str());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   std::string model_path;
   std::string sampler_ipc_sock;
+  std::string vocab_cache_path;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--model" && i + 1 < argc) {
       model_path = argv[++i];
     } else if (arg == "--sampler-ipc-sock" && i + 1 < argc) {
       sampler_ipc_sock = argv[++i];
+    } else if (arg == "--vocab-cache" && i + 1 < argc) {
+      vocab_cache_path = argv[++i];
     } else {
       std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
-                   "[--sampler-ipc-sock PATH]\n";
+                   "[--sampler-ipc-sock PATH] [--vocab-cache PATH]\n";
       return 2;
     }
   }
   if (model_path.empty()) {
     std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
-                 "[--sampler-ipc-sock PATH]\n";
+                 "[--sampler-ipc-sock PATH] [--vocab-cache PATH]\n";
     return 2;
   }
 
@@ -3801,10 +4156,25 @@ int main(int argc, char **argv) {
   SafeThinkBitmap safe_think_bitmap;
   VocabGrammarIndex vocab_grammar_index;
   try {
-    model_info = build_model_info(model, vocab);
-    ascii_shortlist_ids = build_ascii_shortlist(vocab);
-    safe_think_bitmap = build_safe_think_bitmap(vocab);
-    vocab_grammar_index = build_vocab_grammar_index(vocab);
+    bool cache_hit = false;
+    VocabCacheFingerprint cache_fp;
+    if (!vocab_cache_path.empty()) {
+      cache_fp = compute_model_vocab_fingerprint(model_path, vocab);
+      cache_hit = load_vocab_cache(vocab_cache_path, cache_fp, model_info,
+                                   ascii_shortlist_ids, safe_think_bitmap,
+                                   vocab_grammar_index);
+    }
+    if (!cache_hit) {
+      model_info = build_model_info(model, vocab);
+      ascii_shortlist_ids = build_ascii_shortlist(vocab);
+      safe_think_bitmap = build_safe_think_bitmap(vocab);
+      vocab_grammar_index = build_vocab_grammar_index(vocab);
+      if (!vocab_cache_path.empty() && cache_fp.valid) {
+        save_vocab_cache_atomic(vocab_cache_path, cache_fp, model_info,
+                                ascii_shortlist_ids, safe_think_bitmap,
+                                vocab_grammar_index);
+      }
+    }
   } catch (const std::exception &error) {
     std::cerr << "failed to inspect GGUF metadata: " << error.what() << '\n';
     templates.reset();

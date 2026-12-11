@@ -136,12 +136,29 @@ const benchConfig: RolldownOptions = {
   platform: 'browser',
 }
 
+const metalServeConfig: RolldownOptions = {
+  external: ['@sinclair/typebox'],
+  experimental: createExperimental('metal-serve'),
+  input: path.join(rootPath, 'scripts', 'boot', 'metal', 'serve.mts'),
+  output: {
+    codeSplitting: false,
+    dir: distPath,
+    entryFileNames: 'metal-serve.mjs',
+    format: 'esm',
+    minify: false,
+    sourcemap: false,
+  },
+  platform: 'node',
+  treeshake: true,
+}
+
 const configs: readonly RolldownOptions[] = [
   coreConfig,
   browserConfig,
   nodeConfig,
   rootCliConfig,
   benchConfig,
+  metalServeConfig,
 ]
 
 export default configs

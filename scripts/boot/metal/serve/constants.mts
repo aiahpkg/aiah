@@ -13,16 +13,21 @@ import { isIPv4, isIPv6 } from 'node:net'
 import { tmpdir } from 'node:os'
 
 import {
+  applyQwen35QuantProfile,
   computeRamResidentMoeBudget,
   DEFAULT_MODEL_FAMILY_PROFILE,
+  DEFAULT_QWEN35_QUANT_ID,
   GEMMA4_PROFILE,
   MODEL_FAMILY_PROFILES,
   MOE_PROFILE,
   profileRamSlotStorageOffset,
   profileTotalCacheBytes,
   QWEN35_PROFILE,
+  QWEN35_QUANT_PROFILES,
   resolveModelFamilyProfile,
+  resolveQwen35QuantProfile,
   tryResolveModelFamilyProfile,
+  tryResolveQwen35QuantProfile,
 } from './model-profile.mts'
 import type {
   CacheLayoutProfile,
@@ -31,21 +36,28 @@ import type {
   MoeProfileConfig,
   MoeRouterGating,
   MtpProfileConfig,
+  Qwen35QuantId,
+  Qwen35QuantProfile,
   RamResidentMoeBudget,
   RamResidentMoeBudgetOptions,
 } from './model-profile.mts'
 
 export {
+  applyQwen35QuantProfile,
   computeRamResidentMoeBudget,
   DEFAULT_MODEL_FAMILY_PROFILE,
+  DEFAULT_QWEN35_QUANT_ID,
   GEMMA4_PROFILE,
   MODEL_FAMILY_PROFILES,
   MOE_PROFILE,
   profileRamSlotStorageOffset,
   profileTotalCacheBytes,
   QWEN35_PROFILE,
+  QWEN35_QUANT_PROFILES,
   resolveModelFamilyProfile,
+  resolveQwen35QuantProfile,
   tryResolveModelFamilyProfile,
+  tryResolveQwen35QuantProfile,
 }
 export type {
   CacheLayoutProfile,
@@ -54,6 +66,8 @@ export type {
   MoeProfileConfig,
   MoeRouterGating,
   MtpProfileConfig,
+  Qwen35QuantId,
+  Qwen35QuantProfile,
   RamResidentMoeBudget,
   RamResidentMoeBudgetOptions,
 }

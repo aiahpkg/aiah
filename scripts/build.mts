@@ -39,6 +39,7 @@ async function copyDeclarations(
     recursive: true,
     filter: source =>
       !source.endsWith('.js') &&
+      !source.endsWith('.mjs') &&
       source !== chunkDir &&
       source !== rootIndexDecl &&
       source !== rootEntryDecl,
@@ -95,6 +96,7 @@ async function main(): Promise<void> {
   await Promise.all([
     chmod(path.join(distPath, 'cli.js'), 0o755),
     chmod(path.join(nodeDistPath, 'cli.js'), 0o755),
+    chmod(path.join(distPath, 'metal-serve.mjs'), 0o755),
   ])
 }
 

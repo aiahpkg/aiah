@@ -1239,7 +1239,9 @@ static void *repack_tile4_worker(void *arg) {
   RepackWorkerArg *warg = (RepackWorkerArg *)arg;
   RepackWorkCtx *ctx = warg->ctx;
   uint8_t *tile_scratch = warg->tile_scratch;
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
   int did_nt_q4_0 = 0;
+#endif
 
   for (;;) {
     if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
@@ -1255,7 +1257,9 @@ static void *repack_tile4_worker(void *arg) {
                item->len);
       }
     } else if (item->kind == REPACK_WORK_Q4_0_4X8) {
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
       did_nt_q4_0 = 1;
+#endif
       for (unsigned s = item->slice_start; s < item->slice_end; s++) {
         size_t slice_off = item->offset + (size_t)s * item->slice_bytes;
         if (q4_0_repack_matrix_to_4x8_nofence(ctx->src_base + slice_off,
@@ -1292,9 +1296,11 @@ static void *repack_tile4_worker(void *arg) {
     }
   }
 
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
   if (did_nt_q4_0) {
     q4_0_repack_fence();
   }
+#endif
   return NULL;
 }
 
@@ -1658,6 +1664,90 @@ static int repack_gguf_in_place_shared(int model_fd, size_t mapped_bytes,
   if (close_rw_fd)
     close(rw_fd);
   return ok ? 0 : -1;
+}
+
+typedef struct {
+  uint8_t *base;
+  const RepackDirtyInterval *intervals;
+  size_t num_intervals;
+  size_t total_chunks;
+  _Atomic size_t next_chunk;
+} MadvCollapseCtx;
+
+static void *madv_collapse_worker_fn(void *arg) {
+  MadvCollapseCtx *ctx = (MadvCollapseCtx *)arg;
+  const size_t chunk_bytes = (size_t)REPACK_HUGE_PAGE_BYTES * 8u; // 16 MiB
+  for (;;) {
+    size_t ci =
+        atomic_fetch_add_explicit(&ctx->next_chunk, 1u, memory_order_relaxed);
+    if (ci >= ctx->total_chunks)
+      break;
+    size_t acc = 0u;
+    for (size_t k = 0u; k < ctx->num_intervals; k++) {
+      size_t iv_start = ctx->intervals[k].start;
+      size_t iv_len = ctx->intervals[k].end - iv_start;
+      size_t huge_len = iv_len & ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
+      size_t iv_chunks = (huge_len + chunk_bytes - 1u) / chunk_bytes;
+      if (ci < acc + iv_chunks) {
+        size_t local = ci - acc;
+        size_t off = local * chunk_bytes;
+        size_t len = huge_len - off;
+        if (len > chunk_bytes)
+          len = chunk_bytes;
+        if (len > 0u)
+          (void)madvise(ctx->base + iv_start + off, len, MADV_COLLAPSE);
+        break;
+      }
+      acc += iv_chunks;
+    }
+  }
+  return NULL;
+}
+
+static void run_madv_collapse_workers(uint8_t *base,
+                                      const RepackDirtyInterval *intervals,
+                                      size_t num_intervals, int n_threads) {
+  const size_t chunk_bytes = (size_t)REPACK_HUGE_PAGE_BYTES * 8u;
+  size_t total_chunks = 0u;
+  for (size_t k = 0u; k < num_intervals; k++) {
+    size_t huge_len = (intervals[k].end - intervals[k].start) &
+                      ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
+    total_chunks += (huge_len + chunk_bytes - 1u) / chunk_bytes;
+  }
+  if (total_chunks == 0u)
+    return;
+  int threads = n_threads;
+  if (threads < 1)
+    threads = 1;
+  if (threads > REPACK_TILE4_MAX_THREADS)
+    threads = REPACK_TILE4_MAX_THREADS;
+  if ((size_t)threads > total_chunks)
+    threads = (int)total_chunks;
+
+  MadvCollapseCtx ctx = {
+      .base = base,
+      .intervals = intervals,
+      .num_intervals = num_intervals,
+      .total_chunks = total_chunks,
+      .next_chunk = 0u,
+  };
+  if (threads == 1) {
+    (void)madv_collapse_worker_fn(&ctx);
+    return;
+  }
+  pthread_t tids[REPACK_TILE4_MAX_THREADS];
+  int spawned = 0;
+  for (int i = 1; i < threads; i++) {
+    if (pthread_create(&tids[i], NULL, madv_collapse_worker_fn, &ctx) == 0) {
+      spawned++;
+    } else {
+      break;
+    }
+  }
+  (void)madv_collapse_worker_fn(&ctx);
+  for (int i = 1; i <= spawned; i++) {
+    (void)pthread_join(tids[i], NULL);
+  }
 }
 
 // Single-pass 2 MiB THP-preserving parallel GGUF v3 repacker:
@@ -2074,6 +2164,11 @@ static int repack_gguf_weights_parallel(int model_fd, void **model_ptr_inout,
 #endif
 
   int mapped_ok = 1;
+#ifdef MADV_HUGEPAGE
+  int all_thp_advised = 1;
+#else
+  int all_thp_advised = 0;
+#endif
   for (size_t k = 0; k < num_intervals; k++) {
     size_t iv_start = intervals[k].start;
     size_t iv_len = intervals[k].end - iv_start;
@@ -2084,7 +2179,9 @@ static int repack_gguf_weights_parallel(int model_fd, void **model_ptr_inout,
       break;
     }
 #ifdef MADV_HUGEPAGE
-    (void)madvise(r, iv_len, MADV_HUGEPAGE);
+    if (madvise(r, iv_len, MADV_HUGEPAGE) != 0) {
+      all_thp_advised = 0;
+    }
 #endif
   }
   if (!mapped_ok) {
@@ -2123,16 +2220,21 @@ static int repack_gguf_weights_parallel(int model_fd, void **model_ptr_inout,
     memcpy(base + tasks[i].type_offset, &new_type, sizeof(new_type));
   }
 
-  // Synchronously collapse any 2 MiB PMDs that fell back to 4 KiB under
-  // transient fragmentation (no-op on already-THP PMDs on Linux 6.1+), then
-  // lock all repacked intervals read-only before KVM registration.
+  // Skip redundant synchronous single-threaded MADV_COLLAPSE when
+  // MADV_HUGEPAGE already succeeded on every anonymous 2 MiB-aligned interval
+  // (Linux faults 2 MiB THPs directly in parallel across the repack workers).
+  // If MADV_HUGEPAGE failed or AIAH_KVM_FORCE_MADV_COLLAPSE=1 is set, run
+  // MADV_COLLAPSE in parallel across the repack worker threads.
+  const char *force_collapse_env = getenv("AIAH_KVM_FORCE_MADV_COLLAPSE");
+  int want_collapse =
+      !all_thp_advised ||
+      (force_collapse_env != NULL && strcmp(force_collapse_env, "1") == 0);
+  if (want_collapse) {
+    run_madv_collapse_workers(base, intervals, num_intervals, n_threads);
+  }
   for (size_t k = 0; k < num_intervals; k++) {
     size_t iv_start = intervals[k].start;
     size_t iv_len = intervals[k].end - iv_start;
-    size_t huge_len = iv_len & ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
-    if (huge_len > 0u) {
-      (void)madvise(base + iv_start, huge_len, MADV_COLLAPSE);
-    }
     if (mprotect(base + iv_start, iv_len, PROT_READ) < 0) {
       (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED,
                  model_fd, 0);

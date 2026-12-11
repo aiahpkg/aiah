@@ -4,6 +4,7 @@ import {
   accessSync,
   closeSync,
   constants,
+  existsSync,
   lstatSync,
   openSync,
   writeSync,
@@ -51,7 +52,11 @@ import {
 } from './stage.mts'
 import type { PhaseCyclesSummary } from './serve/roofline-report.mts'
 const execute = promisify(execFile)
-const source = fileURLToPath(new URL('.', import.meta.url))
+const SELF_FILE = fileURLToPath(import.meta.url)
+const SELF_DIR = dirname(SELF_FILE)
+const source = existsSync(join(SELF_DIR, 'guest.pin'))
+  ? SELF_DIR
+  : resolve(SELF_DIR, '..', 'scripts', 'boot', 'metal')
 export class PinIntegrityError extends Error {}
 
 function sha256Hex(data: Buffer): string {
@@ -2149,6 +2154,12 @@ export const MULTIREQ_MAX_TOKENS = 32
 export const MULTIREQ_MAX_PREFILL_TOKENS = 96
 export const MULTIREQ_PREFILL_EXT_OFFSET = 352
 export const MULTIREQ_DRAFT_FLAG_MTP = 0x00_01_00_00
+export const MULTIREQ_AUTOCOMMIT_EXT_OFFSET = 640
+export const MULTIREQ_AUTOCOMMIT_EXT_BYTES = 96
+export const MULTIREQ_AUTOCOMMIT_MAGIC = 0x41_43_4d_31
+export const MULTIREQ_AUTOCOMMIT_DONE_MAGIC = 0x41_43_44_31
+export const MULTIREQ_REASONING_INACTIVE = 0xff_ff_ff_ff
+export const MULTIREQ_MAX_STOP_TOKENS = 8
 export const MULTIREQ_OP_RESET_SLOT = 1
 export const MULTIREQ_OP_RUN_LOCKSTEP = 2
 export const MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3
@@ -2178,6 +2189,13 @@ const MULTIREQ_OFF_TOKENS = 80
 const MULTIREQ_OFF_ARGMAX_OUT = 208
 const MULTIREQ_OFF_WAVE_CYCLES = 336
 
+export interface MultiReqAutoCommitConfig {
+  readonly endThinkTok: number
+  readonly stopTokens: readonly number[]
+  readonly reasoningRem: readonly number[]
+  readonly remainingBudget: readonly number[]
+}
+
 export interface MultiReqWaveInput {
   readonly op: number
   readonly status?: number | undefined
@@ -2191,6 +2209,7 @@ export interface MultiReqWaveInput {
   readonly tokens?: readonly number[] | undefined
   readonly argmaxOut?: readonly number[] | undefined
   readonly waveCycles?: bigint | number | undefined
+  readonly autoCommit?: MultiReqAutoCommitConfig | undefined
 }
 
 export interface MultiReqWaveOutput {
@@ -2208,6 +2227,8 @@ export interface MultiReqWaveOutput {
   readonly tokens: readonly number[]
   readonly argmaxOut: readonly number[]
   readonly waveCycles: number
+  readonly autoCommitted?: boolean | undefined
+  readonly autoAcceptCounts?: readonly number[] | undefined
 }
 
 function writeU32Slice(
@@ -2420,6 +2441,64 @@ export function decodeMultiReqPacket(buf: Uint8Array): MultiReqWaveOutput {
   }
 }
 
+export function encodeMultiReqAutoCommitExt(
+  cfg: MultiReqAutoCommitConfig,
+): Uint8Array {
+  if (cfg.stopTokens.length > MULTIREQ_MAX_STOP_TOKENS) {
+    throw new RangeError(
+      `autoCommit.stopTokens length (${String(cfg.stopTokens.length)}) exceeds max ${String(MULTIREQ_MAX_STOP_TOKENS)}`,
+    )
+  }
+  const buf = new Uint8Array(MULTIREQ_AUTOCOMMIT_EXT_BYTES)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  view.setUint32(0, MULTIREQ_AUTOCOMMIT_MAGIC >>> 0, true)
+  view.setUint32(4, 0, true)
+  view.setUint32(8, cfg.endThinkTok >>> 0, true)
+  view.setUint32(12, cfg.stopTokens.length >>> 0, true)
+  for (let i = 0; i < MULTIREQ_MAX_REQS; i++) {
+    const rr = cfg.reasoningRem[i]
+    view.setUint32(
+      16 + i * 4,
+      (rr === undefined ? MULTIREQ_REASONING_INACTIVE : rr) >>> 0,
+      true,
+    )
+    const rb = cfg.remainingBudget[i]
+    view.setUint32(32 + i * 4, (rb === undefined ? 0 : rb) >>> 0, true)
+  }
+  for (let i = 0; i < cfg.stopTokens.length; i++) {
+    view.setUint32(48 + i * 4, cfg.stopTokens[i]! >>> 0, true)
+  }
+  return buf
+}
+
+export function decodeMultiReqAutoCommitExt(
+  buf: Uint8Array,
+  reqCount: number,
+): {
+  readonly magic: number
+  readonly autoCommitted: boolean
+  readonly acceptCountsOut: readonly number[]
+} {
+  if (buf.byteLength < MULTIREQ_AUTOCOMMIT_EXT_BYTES) {
+    throw new RangeError(
+      `MultiReq autoCommit buffer (${String(buf.byteLength)} B) smaller than ${String(MULTIREQ_AUTOCOMMIT_EXT_BYTES)} B`,
+    )
+  }
+  const view = new DataView(
+    buf.buffer,
+    buf.byteOffset,
+    MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+  )
+  const magic = view.getUint32(0, true)
+  const autoCommitted = magic === MULTIREQ_AUTOCOMMIT_DONE_MAGIC
+  const count = Math.min(Math.max(0, reqCount), MULTIREQ_MAX_REQS)
+  return {
+    magic,
+    autoCommitted,
+    acceptCountsOut: autoCommitted ? readU32Slice(view, 80, count) : [],
+  }
+}
+
 export function writeMultiReqPacketToShm(
   shmView: Uint8Array,
   syncOffset: number,
@@ -2450,6 +2529,23 @@ export function writeMultiReqPacketToShm(
       )
     }
     shmView.set(ext, base + MULTIREQ_PREFILL_EXT_OFFSET)
+  }
+  if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+    const acBase = base + MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+    if (packet.autoCommit !== undefined) {
+      const acBuf = encodeMultiReqAutoCommitExt(packet.autoCommit)
+      if (acBase + acBuf.byteLength > shmView.byteLength) {
+        throw new RangeError(
+          `SHM view (${String(shmView.byteLength)} B) too small for multi-req autoCommit ext at offset ${String(acBase)}`,
+        )
+      }
+      shmView.set(acBuf, acBase)
+    } else if (acBase + 4 <= shmView.byteLength) {
+      shmView[acBase] = 0
+      shmView[acBase + 1] = 0
+      shmView[acBase + 2] = 0
+      shmView[acBase + 3] = 0
+    }
   }
   shmView.set(encoded, base)
 }
@@ -2490,6 +2586,22 @@ export function readMultiReqPacketFromShm(
       return {
         ...decoded,
         tokens: [...decoded.tokens, ...readU32Slice(extView, 0, extraCount)],
+      }
+    }
+  }
+  if (decoded.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+    const acBase = base + MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+    if (acBase + MULTIREQ_AUTOCOMMIT_EXT_BYTES <= shmView.byteLength) {
+      const ext = decodeMultiReqAutoCommitExt(
+        shmView.subarray(acBase, acBase + MULTIREQ_AUTOCOMMIT_EXT_BYTES),
+        decoded.nReqs,
+      )
+      if (ext.autoCommitted) {
+        return {
+          ...decoded,
+          autoCommitted: true,
+          autoAcceptCounts: ext.acceptCountsOut,
+        }
       }
     }
   }
@@ -2969,7 +3081,8 @@ async function main(): Promise<void> {
 
 if (
   process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  basename(SELF_FILE) === 'guest.mts' &&
+  resolve(process.argv[1]) === SELF_FILE
 ) {
   await main()
 }
