@@ -1,0 +1,1471 @@
+import {
+  closeSync,
+  existsSync,
+  ftruncateSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  CACHE_ALIAS_BYTES,
+  cacheCapacity,
+  checkpointMarkerOffset,
+  CONTEXT,
+  DEFAULT_CONTEXT,
+  formatDraftSlicesCmd,
+  LOCAL_CHECKPOINT_BYTES,
+  MTP_DRAFT_CACHE_BYTES,
+  MTP_PERSIST_MAGIC,
+  MTP_PERSIST_VERSION,
+  MTP_RAM_CACHE_SLOTS,
+  mtpCacheLayout,
+  mtpRamSlotSlices,
+  mtpSlot0Slices,
+  PAGE_BYTES,
+  PERSISTENT_RAM_SLOT_LIMIT,
+  PREFIX_CACHE_ABI,
+  preadExactSync,
+  pwriteAllSync,
+  QWEN_RAM_SLOT_BYTES,
+  QWEN_RAM_SLOT_KV_BYTES,
+  qwenRamSlotStorageOffset,
+  qwenTotalCacheBytes,
+  validateMtpBinFile,
+} from '../../../../../scripts/boot/metal/serve/constants.mts'
+import {
+  computePrefixCacheEnabled,
+  formatSyncFileInCmd,
+  formatSyncInBatchCmd,
+  formatSyncOutBatchCmd,
+  getModelIdentity,
+  PrefixCacheManager,
+} from '../../../../../scripts/boot/metal/serve/prefix-cache.mts'
+import type {
+  ByteRange,
+  PersistentPrefixMeta,
+  PersistentRamSlotsMeta,
+  PrefixCacheManagerOptions,
+  WarmGuestSyncBridge,
+} from '../../../../../scripts/boot/metal/serve/prefix-cache.mts'
+import { PrefixCacheState } from '../../../../../scripts/boot/metal/serve/state.mts'
+
+function makeRange(length: number, start = 0): number[] {
+  return Array.from({ length }, (_, index) => start + index)
+}
+
+function sumRanges(ranges: ReadonlyArray<readonly [number, number]>): number {
+  let total = 0
+  for (const [, length] of ranges) {
+    total += length
+  }
+  return total
+}
+
+function repeatPattern(chunk: Buffer, totalBytes: number): Buffer {
+  const out = Buffer.allocUnsafe(totalBytes)
+  for (let offset = 0; offset < totalBytes; offset += chunk.byteLength) {
+    chunk.copy(out, offset, 0, Math.min(chunk.byteLength, totalBytes - offset))
+  }
+  return out
+}
+
+function readMarkerU32(fd: number, offset: number): number {
+  const buf = Buffer.allocUnsafe(4)
+  const read = readSync(fd, buf, 0, 4, offset)
+  expect(read).toBe(4)
+  return buf.readUInt32LE(0)
+}
+
+interface ManagerFixture {
+  readonly manager: PrefixCacheManager
+  readonly highRamFd: number
+  readonly highRamPath: string
+  readonly modelPath: string
+  readonly modelSize: number
+  readonly closeFd: () => void
+}
+
+interface RecordedWarmBridge extends WarmGuestSyncBridge {
+  readonly syncOutBatchCalls: Array<readonly ByteRange[]>
+  readonly syncInBatchCalls: Array<readonly ByteRange[]>
+  readonly syncFileInCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+    checkpoint: number | undefined
+  }>
+  readonly syncDraftOutCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+  }>
+  readonly syncDraftInCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+  }>
+}
+
+function createWarmBridge(
+  options: {
+    writeMtpOut?: (filePath: string, slices: readonly ByteRange[]) => void
+  } = {},
+): RecordedWarmBridge {
+  const syncOutBatchCalls: Array<readonly ByteRange[]> = []
+  const syncInBatchCalls: Array<readonly ByteRange[]> = []
+  const syncFileInCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+    checkpoint: number | undefined
+  }> = []
+  const syncDraftOutCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+  }> = []
+  const syncDraftInCalls: Array<{
+    filePath: string
+    slices: readonly ByteRange[]
+  }> = []
+
+  return {
+    syncOutBatchCalls,
+    syncInBatchCalls,
+    syncFileInCalls,
+    syncDraftOutCalls,
+    syncDraftInCalls,
+    isWarmAlive: () => true,
+    syncOutBatch(slices) {
+      syncOutBatchCalls.push(slices)
+      return true
+    },
+    syncInBatch(slices) {
+      syncInBatchCalls.push(slices)
+      return true
+    },
+    syncFileIn(filePath, slices, checkpoint) {
+      syncFileInCalls.push({ filePath, slices, checkpoint })
+      return true
+    },
+    syncDraftOutSlices(filePath, slices) {
+      syncDraftOutCalls.push({ filePath, slices })
+      options.writeMtpOut?.(filePath, slices)
+      return true
+    },
+    syncDraftInSlices(filePath, slices) {
+      syncDraftInCalls.push({ filePath, slices })
+      return true
+    },
+  }
+}
+
+async function commitPlanned(manager: PrefixCacheManager): Promise<void> {
+  manager.machine.markStarted()
+  manager.machine.markSaved()
+  await manager.commitPrefixCache()
+}
+
+describe('Metal serve PrefixCacheManager and layout math', () => {
+  const tempDirs: string[] = []
+  const openFds = new Set<number>()
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const fd of openFds) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+    openFds.clear()
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true })
+    }
+  })
+
+  function makeTempDir(prefix: string): string {
+    const dir = mkdtempSync(join(tmpdir(), prefix))
+    tempDirs.push(dir)
+    return dir
+  }
+
+  function makeModelFile(dir: string, sizeBytes?: number): string {
+    const modelPath = join(dir, 'model.gguf')
+    if (sizeBytes === undefined) {
+      writeFileSync(modelPath, 'fake-gguf-model')
+    } else {
+      const fd = openSync(modelPath, 'w+')
+      try {
+        ftruncateSync(fd, sizeBytes)
+      } finally {
+        closeSync(fd)
+      }
+    }
+    return modelPath
+  }
+
+  function makeManagerFixture(
+    overrides: Partial<PrefixCacheManagerOptions> & {
+      workDir?: string
+      modelPath?: string
+      highRamSize?: number
+      loadPersistent?: boolean
+    } = {},
+  ): ManagerFixture {
+    const workDir = overrides.workDir ?? makeTempDir('aiah-prefix-work-')
+    const modelPath = overrides.modelPath ?? makeModelFile(workDir)
+    const modelSize = statSync(modelPath).size
+    const highRamBytes = overrides.highRamSize ?? CACHE_ALIAS_BYTES
+    const highRamPath = join(
+      workDir,
+      `high-ram-${Math.random().toString(16).slice(2)}.bin`,
+    )
+    const highRamFd = openSync(highRamPath, 'w+')
+    openFds.add(highRamFd)
+    ftruncateSync(highRamFd, highRamBytes)
+
+    const context = overrides.context ?? DEFAULT_CONTEXT
+    const options: PrefixCacheManagerOptions = {
+      context,
+      modelPath,
+      prefixCacheDir: overrides.prefixCacheDir ?? null,
+      highRamFd,
+      highRamPath,
+      highRamBytes,
+      checkpointMarkerOffset:
+        overrides.checkpointMarkerOffset ?? checkpointMarkerOffset(modelSize),
+      prefixModelIdentity:
+        overrides.prefixModelIdentity ?? getModelIdentity(modelPath),
+      prefixCacheEnabled:
+        overrides.prefixCacheEnabled ??
+        computePrefixCacheEnabled(context, modelSize),
+      asyncPersist: overrides.asyncPersist ?? false,
+      ...(overrides.canUseWarmGuest
+        ? { canUseWarmGuest: overrides.canUseWarmGuest }
+        : {}),
+      ...(overrides.isMtpActive ? { isMtpActive: overrides.isMtpActive } : {}),
+      ...(overrides.warmBridge !== undefined
+        ? { warmBridge: overrides.warmBridge }
+        : {}),
+    }
+    const manager = new PrefixCacheManager(options)
+    if (overrides.loadPersistent) {
+      manager.loadPersistentPrefixCache()
+    }
+    const closeFd = (): void => {
+      if (openFds.has(highRamFd)) {
+        openFds.delete(highRamFd)
+        closeSync(highRamFd)
+      }
+    }
+    return {
+      manager,
+      highRamFd,
+      highRamPath,
+      modelPath,
+      modelSize,
+      closeFd,
+    }
+  }
+
+  it('fits max-context checkpoints in guest high RAM alias and falls back when disabled', () => {
+    const modelBytes = 3_525_956_768
+    const required = CONTEXT * 1024 * 2 * 8 * 2 + LOCAL_CHECKPOINT_BYTES * 2
+    const markerOffset = checkpointMarkerOffset(modelBytes)
+
+    expect(cacheCapacity(modelBytes)).toBe(CACHE_ALIAS_BYTES - PAGE_BYTES)
+    expect(cacheCapacity(modelBytes)).toBeGreaterThan(0)
+    expect(required).toBeLessThanOrEqual(cacheCapacity(modelBytes))
+    expect(markerOffset).toBeLessThan(CACHE_ALIAS_BYTES)
+    expect(computePrefixCacheEnabled(CONTEXT, modelBytes)).toBe(true)
+
+    const manager = new PrefixCacheManager({
+      context: DEFAULT_CONTEXT,
+      highRamPath: '/private/job-high-ram',
+      prefixCacheEnabled: false,
+    })
+    manager.cache = {
+      checkpoint: 128,
+      tokens: makeRange(128),
+      context: DEFAULT_CONTEXT,
+      model: 'm',
+      abi: PREFIX_CACHE_ABI,
+    }
+    const plan = manager.plan(makeRange(256))
+    expect(plan.reuseCheckpoint).toBe(0)
+    expect(plan.saveCheckpoint).toBe(0)
+    expect(manager.cache).toBeNull()
+  })
+
+  it('reuses only matching tokens, invalidates mismatches, and clears on failure', async () => {
+    const fixture = makeManagerFixture({ context: 1024 })
+    const { manager } = fixture
+
+    // Cold run: 256 tokens -> save 240.
+    const coldTokens = makeRange(256)
+    const coldPlan = manager.plan(coldTokens)
+    expect(coldPlan.reuseCheckpoint).toBe(0)
+    expect(coldPlan.saveCheckpoint).toBe(240)
+    await commitPlanned(manager)
+    expect(manager.cache?.tokens).toEqual(makeRange(240))
+
+    // Continued prompt shares 240 tokens -> reuse 240, save 368 (144 suffix tokens).
+    const continuedTokens = [...makeRange(240), ...makeRange(144, 1000)]
+    const continuedPlan = manager.plan(continuedTokens)
+    expect(continuedPlan.reuseCheckpoint).toBe(240)
+    expect(continuedPlan.saveCheckpoint).toBe(368)
+    expect(continuedTokens.length - continuedPlan.reuseCheckpoint).toBe(144)
+    await commitPlanned(manager)
+
+    // Diverged token at index 17 invalidates reuse -> reuse 0, save 368.
+    const divergedTokens = [...continuedTokens]
+    divergedTokens[17] = 9999
+    const divergedPlan = manager.plan(divergedTokens)
+    expect(divergedPlan.reuseCheckpoint).toBe(0)
+    expect(divergedPlan.saveCheckpoint).toBe(368)
+    await commitPlanned(manager)
+
+    // Simulated guest failure invalidates cache cleanly.
+    manager.plan(divergedTokens)
+    manager.invalidate()
+    expect(manager.cache).toBeNull()
+    expect(manager.machine.state).toBe(PrefixCacheState.EMPTY)
+  })
+
+  it('reuses cancelled prefill only when shared marker matches acknowledged snapshot', async () => {
+    const fixture = makeManagerFixture({
+      context: DEFAULT_CONTEXT,
+      checkpointMarkerOffset: 16,
+      highRamSize: 4096,
+    })
+    const { manager, highRamFd } = fixture
+    const tokens = makeRange(3201)
+
+    for (const marker of [0, 2048, 1024]) {
+      const markerBuf = Buffer.allocUnsafe(4)
+      markerBuf.writeUInt32LE(marker, 0)
+      pwriteAllSync(highRamFd, markerBuf, 16)
+
+      const plan = manager.plan(tokens)
+      expect(plan.reuseCheckpoint).toBe(0)
+      expect(plan.saveCheckpoint).toBe(3200)
+
+      const confirmed = manager.confirmCancelledPrefix(
+        1024,
+        plan.saveCheckpoint,
+      )
+      if (confirmed) {
+        await manager.commitPrefixCache()
+      } else {
+        manager.invalidate()
+      }
+
+      if (marker === 1024) {
+        expect(confirmed).toBe(true)
+        expect(manager.cache?.tokens).toEqual(tokens.slice(0, 1024))
+        expect(manager.plan(tokens).reuseCheckpoint).toBe(1024)
+        manager.invalidate()
+        manager.cache = {
+          abi: PREFIX_CACHE_ABI,
+          context: DEFAULT_CONTEXT,
+          model: manager.prefixModelIdentity,
+          checkpoint: 1024,
+          tokens: tokens.slice(0, 1024),
+        }
+        expect(manager.plan([99, ...tokens.slice(1)]).reuseCheckpoint).toBe(0)
+        manager.invalidate()
+      } else {
+        expect(confirmed).toBe(false)
+        expect(manager.cache).toBeNull()
+      }
+    }
+  })
+
+  it('round-trips persistent prefix cache save and byte-exact reload', async () => {
+    const checkpoint = 288
+    const tokens = makeRange(300)
+    const context = DEFAULT_CONTEXT
+    const arrayStride = context * 256 * 2
+    const globalCacheBytes = arrayStride * 4 * 8 * 2
+    const sliceBytes = checkpoint * 256 * 2
+    const globalPatterns = Array.from({ length: 64 }, (_, idx) =>
+      Buffer.alloc(sliceBytes, 0x10 + idx),
+    )
+    const localPattern = repeatPattern(
+      Buffer.from('LOCAL-KV-FRAME--'),
+      LOCAL_CHECKPOINT_BYTES,
+    )
+
+    const workDir = makeTempDir('aiah-prefix-rt-work-')
+    const cacheDir = makeTempDir('aiah-prefix-rt-cache-')
+    const modelPath = makeModelFile(workDir)
+
+    const fixture1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context,
+      prefixCacheDir: cacheDir,
+    })
+    expect(fixture1.manager.machine.state).toBe(PrefixCacheState.EMPTY)
+    const storageBase1 = fixture1.manager.checkpointMarkerOffset! + PAGE_BYTES
+    for (let idx = 0; idx < globalPatterns.length; idx++) {
+      pwriteAllSync(
+        fixture1.highRamFd,
+        globalPatterns[idx]!,
+        storageBase1 + idx * arrayStride,
+      )
+      // Sentinel past 0..checkpoint-1 must not be included in prefix-cache.bin.
+      pwriteAllSync(
+        fixture1.highRamFd,
+        Buffer.alloc(64, 0xff),
+        storageBase1 + idx * arrayStride + sliceBytes,
+      )
+    }
+    pwriteAllSync(
+      fixture1.highRamFd,
+      localPattern,
+      storageBase1 + globalCacheBytes,
+    )
+
+    const plan1 = fixture1.manager.plan(tokens)
+    expect(plan1.reuseCheckpoint).toBe(0)
+    expect(plan1.saveCheckpoint).toBe(checkpoint)
+    await commitPlanned(fixture1.manager)
+    await fixture1.manager.close()
+    fixture1.closeFd()
+
+    const metaPath = join(cacheDir, 'prefix-cache.json')
+    const binPath = join(cacheDir, 'prefix-cache.bin')
+    expect(existsSync(metaPath)).toBe(true)
+    expect(existsSync(binPath)).toBe(true)
+
+    const meta = JSON.parse(
+      readFileSync(metaPath, 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(meta).toEqual({
+      abi: PREFIX_CACHE_ABI,
+      context,
+      model_size: fixture1.modelSize,
+      checkpoint,
+      tokens: tokens.slice(0, checkpoint),
+      last_tokens: tokens,
+    })
+    expect(statSync(binPath).size).toBe(
+      64 * sliceBytes + LOCAL_CHECKPOINT_BYTES,
+    )
+
+    const fixture2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context,
+      prefixCacheDir: cacheDir,
+      loadPersistent: true,
+    })
+    expect(fixture2.manager.machine.state).toBe(PrefixCacheState.READY)
+    expect(fixture2.manager.cache?.checkpoint).toBe(checkpoint)
+    expect(fixture2.manager.cache?.tokens).toEqual(tokens.slice(0, checkpoint))
+    expect(
+      readMarkerU32(
+        fixture2.highRamFd,
+        fixture2.manager.checkpointMarkerOffset!,
+      ),
+    ).toBe(checkpoint)
+
+    const storageBase2 = fixture2.manager.checkpointMarkerOffset! + PAGE_BYTES
+    for (let idx = 0; idx < globalPatterns.length; idx++) {
+      const actualGlobal = preadExactSync(
+        fixture2.highRamFd,
+        sliceBytes,
+        storageBase2 + idx * arrayStride,
+      )
+      expect(actualGlobal.equals(globalPatterns[idx]!)).toBe(true)
+    }
+    const actualLocal = preadExactSync(
+      fixture2.highRamFd,
+      LOCAL_CHECKPOINT_BYTES,
+      storageBase2 + globalCacheBytes,
+    )
+    expect(actualLocal.equals(localPattern)).toBe(true)
+
+    const reusedPlan = fixture2.manager.plan([
+      ...tokens.slice(0, checkpoint),
+      9001,
+      9002,
+    ])
+    expect(reusedPlan.reuseCheckpoint).toBe(checkpoint)
+    expect(reusedPlan.saveCheckpoint).toBe(checkpoint)
+
+    fixture2.manager.invalidate()
+    fixture2.manager.machine.setCache({
+      abi: PREFIX_CACHE_ABI,
+      context,
+      model: fixture2.manager.prefixModelIdentity,
+      checkpoint,
+      tokens: tokens.slice(0, checkpoint),
+    })
+    const divergedPlan = fixture2.manager.plan([
+      9999,
+      ...tokens.slice(1, checkpoint + 5),
+    ])
+    expect(divergedPlan.reuseCheckpoint).toBe(0)
+    expect(divergedPlan.saveCheckpoint).toBe(checkpoint)
+    await fixture2.manager.close()
+    fixture2.closeFd()
+  })
+
+  it('rejects all 12 corrupt, mismatched, or invalid persistent cache scenarios', async () => {
+    const checkpoint = 144
+    const tokens = makeRange(160)
+    const context = DEFAULT_CONTEXT
+    const sliceBytes = checkpoint * 1024 * 2
+
+    const workDir = makeTempDir('aiah-prefix-invalid-work-')
+    const baseDir = makeTempDir('aiah-prefix-invalid-cases-')
+    const modelPath = makeModelFile(workDir)
+    const validDir = join(baseDir, 'valid')
+    mkdirSync(validDir)
+
+    const seed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context,
+      prefixCacheDir: validDir,
+    })
+    seed.manager.plan(tokens)
+    await commitPlanned(seed.manager)
+    await seed.manager.close()
+    seed.closeFd()
+
+    const validMeta = JSON.parse(
+      readFileSync(join(validDir, 'prefix-cache.json'), 'utf8'),
+    ) as Record<string, unknown>
+    const validBin = readFileSync(join(validDir, 'prefix-cache.bin'))
+    expect(validBin.byteLength).toBe(16 * sliceBytes + LOCAL_CHECKPOINT_BYTES)
+
+    const scenarios: Array<
+      readonly [string, string | Record<string, unknown>, Buffer | null]
+    > = [
+      ['wrong-abi', { ...validMeta, abi: 'wrong-abi' }, validBin],
+      ['wrong-context', { ...validMeta, context: context + 1024 }, validBin],
+      ['bool-context', { ...validMeta, context: true }, validBin],
+      [
+        'wrong-model-size',
+        { ...validMeta, model_size: seed.modelSize + 1 },
+        validBin,
+      ],
+      [
+        'zero-checkpoint',
+        { ...validMeta, checkpoint: 0, tokens: [] },
+        validBin,
+      ],
+      [
+        'unaligned-checkpoint',
+        { ...validMeta, checkpoint: 100, tokens: tokens.slice(0, 100) },
+        validBin,
+      ],
+      [
+        'token-len-mismatch',
+        { ...validMeta, tokens: tokens.slice(0, 64) },
+        validBin,
+      ],
+      [
+        'bool-token',
+        { ...validMeta, tokens: [true, ...tokens.slice(1, checkpoint)] },
+        validBin,
+      ],
+      ['truncated-bin', validMeta, validBin.subarray(0, validBin.length - 1)],
+      ['oversized-bin', validMeta, Buffer.concat([validBin, Buffer.from([0])])],
+      ['missing-bin', validMeta, null],
+      ['corrupt-json', '{not-valid-json', validBin],
+    ]
+
+    for (const [name, metaValue, binValue] of scenarios) {
+      const caseDir = join(baseDir, name)
+      mkdirSync(caseDir)
+      writeFileSync(
+        join(caseDir, 'prefix-cache.json'),
+        typeof metaValue === 'string' ? metaValue : JSON.stringify(metaValue),
+        'utf8',
+      )
+      if (binValue !== null) {
+        writeFileSync(join(caseDir, 'prefix-cache.bin'), binValue)
+      }
+
+      const loaded = makeManagerFixture({
+        workDir,
+        modelPath,
+        context,
+        prefixCacheDir: caseDir,
+        loadPersistent: true,
+      })
+      expect(loaded.manager.machine.state, name).toBe(PrefixCacheState.EMPTY)
+      expect(loaded.manager.cache, name).toBeNull()
+      expect(
+        readMarkerU32(loaded.highRamFd, loaded.manager.checkpointMarkerOffset!),
+        name,
+      ).toBe(0)
+      await loaded.manager.close()
+      loaded.closeFd()
+    }
+  })
+
+  it('guards against out-of-bounds high RAM spans and cleans up temp files on rename error', async () => {
+    const workDir = makeTempDir('aiah-prefix-bounds-work-')
+    const cacheDir = makeTempDir('aiah-prefix-bounds-cache-')
+    const modelPath = makeModelFile(workDir)
+    const fixture = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+    })
+
+    // Shrink highRamBytes below cache span -> save skips without writing or throwing.
+    const originalHighRamBytes = fixture.manager.highRamBytes
+    fixture.manager.highRamBytes =
+      fixture.manager.checkpointMarkerOffset! + PAGE_BYTES + 1024
+    fixture.manager.plan(makeRange(160))
+    await commitPlanned(fixture.manager)
+    expect(existsSync(join(cacheDir, 'prefix-cache.json'))).toBe(false)
+    expect(existsSync(join(cacheDir, 'prefix-cache.bin'))).toBe(false)
+
+    // Restore highRamBytes, invalidate the in-memory cache so the next commit persists,
+    // and force renameSync failure (EISDIR on non-empty dir at dest).
+    fixture.manager.highRamBytes = originalHighRamBytes
+    fixture.manager.invalidate()
+    const blockerDir = join(cacheDir, 'prefix-cache.bin')
+    mkdirSync(blockerDir)
+    writeFileSync(join(blockerDir, 'keep'), 'x')
+    const stderrSpy = vi
+      .spyOn(process.stderr, 'write')
+      .mockImplementation(() => true)
+
+    fixture.manager.plan(makeRange(160))
+    await commitPlanned(fixture.manager)
+
+    expect(stderrSpy).toHaveBeenCalledWith(
+      expect.stringContaining('metal-prefix-cache-save-failed'),
+    )
+    expect(existsSync(join(cacheDir, 'prefix-cache.json'))).toBe(false)
+    // No orphaned temp files (.prefix-cache.*) left behind after rename failure.
+    const leftovers = readdirSync(cacheDir).filter(name =>
+      name.startsWith('.prefix-cache.'),
+    )
+    expect(leftovers).toEqual([])
+    await fixture.manager.close()
+    fixture.closeFd()
+  })
+
+  it('saves static checkpoint on cold miss and preserves disk cache on hit', async () => {
+    const staticCheckpoint = 256
+    const run1Tokens = makeRange(500)
+    const run2Tokens = [
+      ...makeRange(staticCheckpoint),
+      ...makeRange(490 - staticCheckpoint, 7000),
+    ]
+    const workDir = makeTempDir('aiah-prefix-static-work-')
+    const cacheDir = makeTempDir('aiah-prefix-static-cache-')
+    const modelPath = makeModelFile(workDir)
+    const metaPath = join(cacheDir, 'prefix-cache.json')
+    const binPath = join(cacheDir, 'prefix-cache.bin')
+
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+    })
+    const p1 = f1.manager.plan(run1Tokens, staticCheckpoint)
+    expect(p1.reuseCheckpoint).toBe(0)
+    expect(p1.saveCheckpoint).toBe(staticCheckpoint)
+    expect(f1.manager.lastPrefixMismatchAt).toBeNull()
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    const savedMeta = JSON.parse(
+      readFileSync(metaPath, 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(savedMeta.checkpoint).toBe(staticCheckpoint)
+    expect(savedMeta.tokens).toEqual(run1Tokens.slice(0, staticCheckpoint))
+    const binMtimeBefore = statSync(binPath, { bigint: true }).mtimeNs
+
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      loadPersistent: true,
+    })
+    const p2 = f2.manager.plan(run2Tokens, staticCheckpoint)
+    expect(p2.reuseCheckpoint).toBe(staticCheckpoint)
+    expect(p2.saveCheckpoint).toBe(480)
+    expect(f2.manager.lastPrefixMismatchAt).toBeNull()
+    const saveDiskSpy = vi.spyOn(f2.manager, 'savePersistentPrefixCache')
+    await commitPlanned(f2.manager)
+    expect(saveDiskSpy).not.toHaveBeenCalled()
+    expect(f2.manager.cache?.checkpoint).toBe(480)
+    expect(f2.manager.cache?.tokens).toEqual(run2Tokens.slice(0, 480))
+
+    // Disk cache must still hold the 256-token reusable static prefix.
+    const diskMetaAfter = JSON.parse(
+      readFileSync(metaPath, 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(diskMetaAfter.checkpoint).toBe(staticCheckpoint)
+    expect(diskMetaAfter.tokens).toEqual(run1Tokens.slice(0, staticCheckpoint))
+    expect(statSync(binPath, { bigint: true }).mtimeNs).toBe(binMtimeBefore)
+    await f2.manager.close()
+    f2.closeFd()
+  })
+
+  it('tracks exact prefix_mismatch_at index on misses and clears it on hits', async () => {
+    const workDir = makeTempDir('aiah-prefix-mismatch-work-')
+    const cacheDir = makeTempDir('aiah-prefix-mismatch-cache-')
+    const modelPath = makeModelFile(workDir)
+
+    const seed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+    })
+    seed.manager.plan(makeRange(300))
+    await commitPlanned(seed.manager)
+    await seed.manager.close()
+    seed.closeFd()
+
+    const fixture = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      loadPersistent: true,
+    })
+
+    // Cached checkpoint is 288 tokens [0..287]; diverge at index 173 -> save 160 (10 * 16).
+    const diverged = [...makeRange(173), 8888, ...makeRange(226, 174)]
+    const divergedPlan = fixture.manager.plan(diverged, 128)
+    expect(divergedPlan.reuseCheckpoint).toBe(0)
+    expect(divergedPlan.saveCheckpoint).toBe(160)
+    expect(fixture.manager.lastPrefixMismatchAt).toBe(173)
+
+    // Shorter matching prompt misses due to len(tokens) <= checkpoint -> mismatchAt === len(tokens).
+    fixture.manager.machine.setCache({
+      abi: PREFIX_CACHE_ABI,
+      context: DEFAULT_CONTEXT,
+      model: fixture.manager.prefixModelIdentity,
+      checkpoint: 256,
+      tokens: makeRange(256),
+    })
+    fixture.manager.plan(makeRange(200))
+    expect(fixture.manager.lastPrefixMismatchAt).toBe(200)
+
+    // Matching prefix clears lastPrefixMismatchAt to null.
+    fixture.manager.machine.setCache({
+      abi: PREFIX_CACHE_ABI,
+      context: DEFAULT_CONTEXT,
+      model: fixture.manager.prefixModelIdentity,
+      checkpoint: 256,
+      tokens: makeRange(256),
+    })
+    const hitPlan = fixture.manager.plan(makeRange(300))
+    expect(hitPlan.reuseCheckpoint).toBe(256)
+    expect(fixture.manager.lastPrefixMismatchAt).toBeNull()
+
+    await fixture.manager.close()
+    fixture.closeFd()
+  })
+
+  it('promotes persistent checkpoint across runs via adaptive empirical LCP (Run 1 -> Run 2 -> Run 3)', async () => {
+    const staticCheckpoint = 128
+    const sharedPrefix = makeRange(520)
+    const run1Tokens = [...sharedPrefix, ...makeRange(80, 1000)] // 600
+    const run2Tokens = [...sharedPrefix, ...makeRange(75, 2000)] // 595 (LCP=520 -> 512)
+    const run3Tokens = [...sharedPrefix, ...makeRange(70, 3000)] // 590 (LCP=520 -> 512)
+
+    const workDir = makeTempDir('aiah-prefix-lcp-work-')
+    const cacheDir = makeTempDir('aiah-prefix-lcp-cache-')
+    const modelPath = makeModelFile(workDir)
+    const metaPath = join(cacheDir, 'prefix-cache.json')
+    const binPath = join(cacheDir, 'prefix-cache.bin')
+
+    // Run 1 (cold): saves staticCheckpoint=128 + full last_tokens (600) to disk.
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+    })
+    const p1 = f1.manager.plan(run1Tokens, staticCheckpoint)
+    expect(p1.reuseCheckpoint).toBe(0)
+    expect(p1.saveCheckpoint).toBe(128)
+    await commitPlanned(f1.manager)
+
+    // Turn 2 in Run 1 must NOT promote Run 1's own session suffix to disk.
+    const turn2Run1 = [...run1Tokens, ...makeRange(200, 5000)]
+    const p1t2 = f1.manager.plan(turn2Run1, staticCheckpoint)
+    expect(p1t2.reuseCheckpoint).toBe(128)
+    expect(p1t2.saveCheckpoint).toBe(784)
+    const saveSpyR1T2 = vi.spyOn(f1.manager, 'savePersistentPrefixCache')
+    await commitPlanned(f1.manager)
+    expect(saveSpyR1T2).not.toHaveBeenCalled()
+    await f1.manager.close()
+    f1.closeFd()
+
+    const meta1 = JSON.parse(
+      readFileSync(metaPath, 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(meta1.checkpoint).toBe(128)
+    expect(meta1.tokens).toEqual(run1Tokens.slice(0, 128))
+    expect(meta1.last_tokens).toEqual(run1Tokens)
+
+    // Run 2 (fresh): hits 128, discovers empirical LCP=520 -> empCp=512, promotes disk.
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      loadPersistent: true,
+    })
+    expect(f2.manager.persistentCheckpoint).toBe(128)
+    expect(f2.manager.persistentLastTokens).toEqual(run1Tokens)
+    const p2 = f2.manager.plan(run2Tokens, staticCheckpoint)
+    expect(p2.reuseCheckpoint).toBe(128)
+    expect(p2.saveCheckpoint).toBe(512)
+    await commitPlanned(f2.manager)
+
+    // Turn 2+ in Run 2 must NOT overwrite disk cache with multi-turn suffixes.
+    const turn2Run2 = [...run2Tokens, ...makeRange(200, 6000)]
+    const p2t2 = f2.manager.plan(turn2Run2, staticCheckpoint)
+    expect(p2t2.reuseCheckpoint).toBe(512)
+    expect(p2t2.saveCheckpoint).toBe(784)
+    const saveSpyR2T2 = vi.spyOn(f2.manager, 'savePersistentPrefixCache')
+    await commitPlanned(f2.manager)
+    expect(saveSpyR2T2).not.toHaveBeenCalled()
+    await f2.manager.close()
+    f2.closeFd()
+
+    const meta2 = JSON.parse(
+      readFileSync(metaPath, 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(meta2.checkpoint).toBe(512)
+    expect(meta2.tokens).toEqual(run2Tokens.slice(0, 512))
+    expect(meta2.last_tokens).toEqual(run2Tokens)
+    const binMtimeAfterRun2 = statSync(binPath, { bigint: true }).mtimeNs
+
+    // Run 3 (fresh): hits reuse === 512 and does NOT overwrite disk cache.
+    const f3 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      loadPersistent: true,
+    })
+    expect(f3.manager.persistentCheckpoint).toBe(512)
+    expect(f3.manager.persistentLastTokens).toEqual(run2Tokens)
+    const p3 = f3.manager.plan(run3Tokens, staticCheckpoint)
+    expect(p3.reuseCheckpoint).toBe(512)
+    expect(p3.saveCheckpoint).toBe(576)
+    const saveSpyR3 = vi.spyOn(f3.manager, 'savePersistentPrefixCache')
+    await commitPlanned(f3.manager)
+    expect(saveSpyR3).not.toHaveBeenCalled()
+    expect(statSync(binPath, { bigint: true }).mtimeNs).toBe(binMtimeAfterRun2)
+    expect(
+      (JSON.parse(readFileSync(metaPath, 'utf8')) as PersistentPrefixMeta)
+        .checkpoint,
+    ).toBe(512)
+    await f3.manager.close()
+    f3.closeFd()
+  })
+
+  it('tracks multi-slot RAM LRU hits and eviction across 9 alternating templates', async () => {
+    const fixture = makeManagerFixture({
+      context: DEFAULT_CONTEXT,
+      canUseWarmGuest: () => true,
+    })
+    const { manager } = fixture
+
+    const templates = Array.from({ length: 9 }, (_, idx) =>
+      makeRange(300, (idx + 1) * 1000),
+    )
+
+    // Fill RAM slots 1..8 with 8 distinct templates.
+    for (let idx = 0; idx < 8; idx++) {
+      const plan = manager.plan(templates[idx]!)
+      expect(plan.reuseCheckpoint).toBe(0)
+      expect(plan.saveCheckpoint).toBe(288)
+      expect(plan.reuseSlot).toBe(0)
+      expect(plan.saveRamSlot).toBe(idx + 1)
+      await commitPlanned(manager)
+    }
+
+    // Touch template 0 again -> Slot 0 holds template 7, RAM slot 1 hits template 0 at 288.
+    const hit0 = manager.plan([...templates[0]!.slice(0, 288), 999, 998])
+    expect(hit0.reuseCheckpoint).toBe(288)
+    expect(hit0.saveCheckpoint).toBe(288)
+    expect(hit0.reuseSlot).toBe(1)
+    expect(hit0.saveRamSlot).toBe(0)
+    expect(hit0.skipSlot0Save).toBe(true)
+    expect(
+      manager.shouldSkipSlot0Save(
+        true,
+        hit0.reuseCheckpoint,
+        hit0.saveCheckpoint,
+        hit0.reuseSlot,
+        hit0.saveRamSlot,
+        hit0.saveRamSlot2,
+      ),
+    ).toBe(true)
+    await commitPlanned(manager)
+    // Slot 0 preserved template 7 because skipSlot0Save was true.
+    expect(manager.cache?.tokens).toEqual(templates[7]!.slice(0, 288))
+
+    // Template 8 evicts LRU RAM slot 2 (slot 1 was touched more recently).
+    const plan8 = manager.plan(templates[8]!)
+    expect(plan8.reuseCheckpoint).toBe(0)
+    expect(plan8.saveCheckpoint).toBe(288)
+    expect(plan8.reuseSlot).toBe(0)
+    expect(plan8.saveRamSlot).toBe(2)
+    await commitPlanned(manager)
+
+    // Template 0 (slot 1) and Template 7 (slot 8) still hit.
+    const hit0Again = manager.plan([...templates[0]!.slice(0, 288), 777])
+    expect(hit0Again.reuseCheckpoint).toBe(288)
+    expect(hit0Again.reuseSlot).toBe(1)
+    await commitPlanned(manager)
+
+    const hit7Again = manager.plan([...templates[7]!.slice(0, 288), 776])
+    expect(hit7Again.reuseCheckpoint).toBe(288)
+    expect(hit7Again.reuseSlot).toBe(8)
+    await manager.close()
+    fixture.closeFd()
+  })
+
+  it('dual-saves both full and static prefixes into warm RAM slots', async () => {
+    const fixture = makeManagerFixture({
+      context: DEFAULT_CONTEXT,
+      canUseWarmGuest: () => true,
+    })
+    const { manager } = fixture
+
+    const staticPrefix = makeRange(192, 100)
+    const req1 = [...staticPrefix, ...makeRange(160, 5000)]
+    const req2SameStatic = [...staticPrefix, ...makeRange(120, 9000)]
+    const req3SameFull = [...req1.slice(0, 336), 7777, 7778]
+
+    // Cold request saves BOTH full (336 -> slot 1) AND static (192 -> slot 2).
+    const p1 = manager.plan(req1, 192)
+    expect(p1.reuseCheckpoint).toBe(0)
+    expect(p1.saveCheckpoint).toBe(336)
+    expect(p1.saveRamSlot).toBe(1)
+    expect(p1.saveCheckpoint2).toBe(192)
+    expect(p1.saveRamSlot2).toBe(2)
+    expect(p1.staticRamSlot).toBe(2)
+    await commitPlanned(manager)
+
+    // New request sharing only static prefix hits warm RAM slot 2 at 192.
+    const p2 = manager.plan(req2SameStatic, 192)
+    expect(p2.reuseCheckpoint).toBe(192)
+    expect(p2.saveCheckpoint).toBe(304)
+    expect(p2.reuseSlot).toBe(2)
+    expect(p2.saveCheckpoint2).toBe(0)
+    await commitPlanned(manager)
+
+    // Follow-up on req1 still hits full 336 checkpoint in RAM slot 1.
+    const p3 = manager.plan(req3SameFull, 192)
+    expect(p3.reuseCheckpoint).toBe(336)
+    expect(p3.saveCheckpoint).toBe(336)
+    expect(p3.reuseSlot).toBe(1)
+    await manager.close()
+    fixture.closeFd()
+  })
+
+  it('matches qwen35.c RAM slot offsets and persists, reloads, hydrates, and evicts multi-slot caches', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const expectedKv = 8 * 2 * ctx * 1024 * 2
+    const expectedDn = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
+    const expectedAttnScores = 16 * ctx * 4
+    const expectedSpecQkv = 24 * 12 * 8192 * 4
+    const expectedTotal =
+      expectedKv + expectedDn * 3 + expectedAttnScores + expectedSpecQkv * 2
+
+    expect(LOCAL_CHECKPOINT_BYTES).toBe(expectedDn)
+    expect(QWEN_RAM_SLOT_KV_BYTES).toBe(8 * 2 * 1024 * 1024 * 2)
+    expect(QWEN_RAM_SLOT_BYTES).toBe(33_554_432 + expectedDn)
+    expect(qwenTotalCacheBytes(ctx)).toBe(expectedTotal)
+    expect(qwenRamSlotStorageOffset(ctx, 1)).toBe(expectedTotal)
+    expect(qwenRamSlotStorageOffset(ctx, 2)).toBe(
+      expectedTotal + QWEN_RAM_SLOT_BYTES,
+    )
+    expect(qwenRamSlotStorageOffset(ctx, 8)).toBe(
+      expectedTotal + 7 * QWEN_RAM_SLOT_BYTES,
+    )
+    expect(qwenRamSlotStorageOffset(ctx, 0)).toBeNull()
+    expect(qwenRamSlotStorageOffset(ctx, 9)).toBeNull()
+    expect(qwenRamSlotStorageOffset(CONTEXT, 8)).not.toBeNull()
+
+    const workDir = makeTempDir('aiah-multislot-work-')
+    const cacheDir = makeTempDir('aiah-multislot-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const staticA = makeRange(128, 100)
+    const reqA = [...staticA, ...makeRange(160, 2000)] // 288 -> full=272, static=128
+    const staticB = makeRange(192, 3000)
+    const reqB = [...staticB, ...makeRange(32, 4000)] // 224 -> full=208, static=192
+    const staticC = makeRange(144, 5000)
+    const reqC = [...staticC, ...makeRange(80, 6000)] // 224 -> full=208, static=144
+
+    const slot4KvPattern = Buffer.alloc(192 * 256 * 2, 0xb4)
+    const slot4DnPattern = repeatPattern(
+      Buffer.from('SLOT4-DN-STATE!!'),
+      LOCAL_CHECKPOINT_BYTES,
+    )
+
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+    })
+    const storageBase = f1.manager.checkpointMarkerOffset! + PAGE_BYTES
+    const slot4Base = storageBase + qwenRamSlotStorageOffset(ctx, 4)!
+    for (let idx = 0; idx < 64; idx++) {
+      pwriteAllSync(
+        f1.highRamFd,
+        slot4KvPattern,
+        slot4Base + idx * (1024 * 256 * 2),
+      )
+    }
+    pwriteAllSync(
+      f1.highRamFd,
+      slot4DnPattern,
+      slot4Base + QWEN_RAM_SLOT_KV_BYTES,
+    )
+
+    // Call 1 persists Slot 0 (272) and skips persisting static RAM slot 2 (prefix of Slot 0).
+    const pA = f1.manager.plan(reqA, 128)
+    expect(pA.reuseCheckpoint).toBe(0)
+    expect(pA.saveCheckpoint).toBe(272)
+    expect(pA.saveRamSlot).toBe(1)
+    expect(pA.saveRamSlot2).toBe(2)
+    expect(pA.staticRamSlot).toBe(2)
+    await commitPlanned(f1.manager)
+    expect(existsSync(join(cacheDir, 'prefix-slot-2.bin'))).toBe(false)
+
+    // Call 2 persists distinct static RAM slot 4 (192).
+    const pB = f1.manager.plan(reqB, 192)
+    expect(pB.reuseCheckpoint).toBe(0)
+    expect(pB.saveCheckpoint).toBe(208)
+    expect(pB.saveRamSlot).toBe(3)
+    expect(pB.saveRamSlot2).toBe(4)
+    expect(pB.staticRamSlot).toBe(4)
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    const slotsJson = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(slotsJson.abi).toBe(PREFIX_CACHE_ABI)
+    expect(slotsJson.slots.map(s => s.slot)).toEqual([4])
+    expect(existsSync(join(cacheDir, 'prefix-slot-2.bin'))).toBe(false)
+    expect(existsSync(join(cacheDir, 'prefix-slot-4.bin'))).toBe(true)
+
+    // Cold non-warm reload reads exact bytes into highRamFd.
+    const cold = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => false,
+      loadPersistent: true,
+    })
+    const coldSlot4Base =
+      cold.manager.checkpointMarkerOffset! +
+      PAGE_BYTES +
+      qwenRamSlotStorageOffset(ctx, 4)!
+    expect(
+      preadExactSync(cold.highRamFd, 192 * 256 * 2, coldSlot4Base).equals(
+        slot4KvPattern,
+      ),
+    ).toBe(true)
+    expect(
+      preadExactSync(
+        cold.highRamFd,
+        LOCAL_CHECKPOINT_BYTES,
+        coldSlot4Base + QWEN_RAM_SLOT_KV_BYTES,
+      ).equals(slot4DnPattern),
+    ).toBe(true)
+    await cold.manager.close()
+    cold.closeFd()
+
+    // Fresh warm manager hydrates Slot 0 + RAM slot 4 via syncFileIn, hits slot 4, then evicts slot 4.
+    const bridge = createWarmBridge()
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: bridge,
+      loadPersistent: true,
+    })
+    expect(f2.manager.deferredRamSlotBins.map(item => item.slotId)).toEqual([4])
+
+    await f2.manager.hydrateWarmGuest(bridge)
+    expect(bridge.syncFileInCalls).toHaveLength(2)
+    expect(bridge.syncFileInCalls[0]?.checkpoint).toBe(272)
+    expect(bridge.syncFileInCalls[0]?.filePath).toBe(
+      join(cacheDir, 'prefix-cache.bin'),
+    )
+    expect(bridge.syncFileInCalls[1]?.checkpoint).toBe(0)
+    expect(bridge.syncFileInCalls[1]?.filePath).toBe(
+      join(cacheDir, 'prefix-slot-4.bin'),
+    )
+    expect(f2.manager.deferredRamSlotBins).toEqual([])
+
+    const hitB = f2.manager.plan([...staticB, 8881, 8882])
+    expect(hitB.reuseCheckpoint).toBe(192)
+    expect(hitB.saveCheckpoint).toBe(192)
+    expect(hitB.reuseSlot).toBe(4)
+    await commitPlanned(f2.manager)
+
+    // Persisting a 2nd distinct static slot evicts slot 4 (PERSISTENT_RAM_SLOT_LIMIT === 1).
+    const pC = f2.manager.plan(reqC, 144)
+    expect(pC.reuseCheckpoint).toBe(0)
+    expect(pC.saveCheckpoint).toBe(208)
+    const evictSlot = pC.staticRamSlot
+    expect(evictSlot).toBeGreaterThan(0)
+    await commitPlanned(f2.manager)
+
+    expect(existsSync(join(cacheDir, 'prefix-slot-4.bin'))).toBe(false)
+    const slotsAfter = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(PERSISTENT_RAM_SLOT_LIMIT).toBe(1)
+    expect(slotsAfter.slots).toHaveLength(PERSISTENT_RAM_SLOT_LIMIT)
+    expect(slotsAfter.slots.map(s => s.slot)).toEqual([evictSlot])
+    await f2.manager.close()
+    f2.closeFd()
+  })
+
+  it('deduplicates persistent RAM slots against Slot 0 prefix and prunes stale slot files on load', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-dedup-work-')
+    const cacheDir = makeTempDir('aiah-dedup-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const reviewStatic = makeRange(496, 100)
+    const reviewReq = [...reviewStatic, ...makeRange(64, 9000)] // 560 -> full=544
+    const toolsStatic = makeRange(240, 5000)
+    const toolsReq = [...toolsStatic, ...makeRange(16, 7000)] // 256 -> full=240
+
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+    })
+
+    const pReview = f1.manager.plan(reviewReq, 496)
+    expect(pReview.reuseCheckpoint).toBe(0)
+    expect(pReview.saveCheckpoint).toBe(544)
+    await commitPlanned(f1.manager)
+
+    expect(f1.manager.persistentCheckpoint).toBe(544)
+    expect(existsSync(join(cacheDir, 'prefix-cache.bin'))).toBe(true)
+    expect(existsSync(join(cacheDir, 'prefix-cache-slots.json'))).toBe(false)
+    expect(
+      readdirSync(cacheDir).filter(name => name.startsWith('prefix-slot-')),
+    ).toEqual([])
+
+    const pTools = f1.manager.plan(toolsReq, 240)
+    expect(pTools.reuseCheckpoint).toBe(0)
+    expect(pTools.saveCheckpoint).toBe(240)
+    const toolsSlot = pTools.staticRamSlot
+    expect(toolsSlot).toBeGreaterThan(0)
+    await commitPlanned(f1.manager)
+
+    expect(
+      readdirSync(cacheDir).filter(name => name.startsWith('prefix-slot-')),
+    ).toEqual([`prefix-slot-${toolsSlot}.bin`])
+    await f1.manager.close()
+    f1.closeFd()
+
+    // Inject redundant Slot-0-prefix entry + bin into prefix-cache-slots.json.
+    const slotsJsonPath = join(cacheDir, 'prefix-cache-slots.json')
+    const existing = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    const redundantSlotId = existing.slots[0]?.slot !== 2 ? 2 : 3
+    const redundantBin = join(cacheDir, `prefix-slot-${redundantSlotId}.bin`)
+    const redundantSize = 64 * (496 * 256 * 2) + LOCAL_CHECKPOINT_BYTES
+    const rFd = openSync(redundantBin, 'w+')
+    try {
+      ftruncateSync(rFd, redundantSize)
+    } finally {
+      closeSync(rFd)
+    }
+    existing.slots.unshift({
+      slot: redundantSlotId,
+      checkpoint: 496,
+      tokens: reviewStatic,
+    })
+    writeFileSync(slotsJsonPath, JSON.stringify(existing), 'utf8')
+
+    // Loading must skip redundant slot, keep toolsSlot, and prune redundant bin + metadata.
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    expect(f2.manager.deferredRamSlotBins.map(item => item.slotId)).toEqual([
+      toolsSlot,
+    ])
+    expect(existsSync(redundantBin)).toBe(false)
+    const pruned = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(pruned.slots.map(s => s.slot)).toEqual([toolsSlot])
+    await f2.manager.close()
+    f2.closeFd()
+  })
+
+  it('verifies PREFIX_CACHE_ABI v4, MTP layout alignment, slices, command formatters, and MTP persist/hydrate/graceful skip', async () => {
+    expect(PREFIX_CACHE_ABI).toBe('qwen35-4b-q6_k-prefix-v4')
+
+    for (const ctx of [4096, 32_768]) {
+      const layout = mtpCacheLayout(ctx)
+      expect(layout).not.toBeNull()
+      expect(layout!.meta).toBe(0)
+      expect(layout!.target_h).toBe(128)
+      for (const offset of [
+        layout!.meta,
+        layout!.target_h,
+        layout!.kv_k,
+        layout!.kv_v,
+        layout!.attn_scores,
+        layout!.dyn_rows,
+        layout!.dyn_ids,
+        layout!.dyn_bitmap,
+      ]) {
+        expect(offset % 64).toBe(0)
+      }
+      expect(layout!.ram_slots).toHaveLength(MTP_RAM_CACHE_SLOTS)
+      for (const [kvOff, lhOff] of layout!.ram_slots) {
+        expect(kvOff % 64).toBe(0)
+        expect(lhOff % 64).toBe(0)
+      }
+      expect(layout!.end).toBeLessThanOrEqual(MTP_DRAFT_CACHE_BYTES)
+    }
+
+    const slot0544 = mtpSlot0Slices(32_768, 544)
+    expect(slot0544).not.toBeNull()
+    expect(slot0544!).toHaveLength(10)
+    expect(slot0544![0]).toEqual([0, 16])
+    expect(sumRanges(slot0544!)).toBe(16 + 8 * 543 * 512 + 5120)
+
+    const ram5240 = mtpRamSlotSlices(32_768, 5, 240)
+    expect(ram5240).not.toBeNull()
+    expect(ram5240!).toHaveLength(11)
+    expect(ram5240![0]).toEqual([0, 8])
+    expect(ram5240![1]).toEqual([16 + 4 * 8, 8])
+    expect(sumRanges(ram5240!)).toBe(16 + 8 * 239 * 512 + 5120)
+
+    // Verify wire command formatting helpers.
+    expect(formatSyncFileInCmd(144, '/tmp/a.bin', [[4096, 128]])).toBe(
+      'sync-file-in 144 /tmp/a.bin\n4096 128\nend\n',
+    )
+    expect(formatSyncInBatchCmd([[0, 4]])).toBe('sync-in-batch\n0 4\nend\n')
+    expect(formatSyncOutBatchCmd([[0, 4]])).toBe('sync-out-batch\n0 4\nend\n')
+    expect(
+      formatDraftSlicesCmd('sync-draft-in-slices', '/tmp/m.bin', [
+        [0, 16],
+        [128, 5120],
+      ]),
+    ).toBe('sync-draft-in-slices /tmp/m.bin 2 0 16 128 5120\n')
+
+    // MTP persist + hydrate + corrupt/missing graceful skip.
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-mtp-v4-work-')
+    const cacheDir = makeTempDir('aiah-mtp-v4-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const writeFakeMtpFile = (
+      outPath: string,
+      slices: readonly ByteRange[],
+    ): void => {
+      const totalLen = sumRanges(slices)
+      const toks = outPath.includes('mtp-cache.bin') ? 544 : 240
+      const hdr = Buffer.allocUnsafe(16)
+      hdr.writeUInt32LE(MTP_PERSIST_MAGIC, 0)
+      hdr.writeUInt32LE(MTP_PERSIST_VERSION, 4)
+      hdr.writeUInt32LE(toks, 8)
+      hdr.writeUInt32LE(0, 12)
+      const body = Buffer.alloc(totalLen - 16, 0xab)
+      writeFileSync(outPath, Buffer.concat([hdr, body]))
+    }
+
+    const bridge1 = createWarmBridge({ writeMtpOut: writeFakeMtpFile })
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: bridge1,
+    })
+
+    const reviewStatic = makeRange(496, 100)
+    const reviewReq = [...reviewStatic, ...makeRange(64, 9000)] // 560 -> Slot 0 saves 544
+    const toolsStatic = makeRange(240, 5000)
+    const toolsReq = [...toolsStatic, ...makeRange(16, 7000)] // 256 -> RAM slot saves 240
+
+    const pReview = f1.manager.plan(reviewReq, 496)
+    expect(pReview.reuseCheckpoint).toBe(0)
+    expect(pReview.saveCheckpoint).toBe(544)
+    await commitPlanned(f1.manager)
+
+    const pTools = f1.manager.plan(toolsReq, 240)
+    expect(pTools.reuseCheckpoint).toBe(0)
+    expect(pTools.saveCheckpoint).toBe(240)
+    const toolsSlot = pTools.staticRamSlot
+    expect(toolsSlot).toBeGreaterThan(0)
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    const slot0Meta = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache.json'), 'utf8'),
+    ) as PersistentPrefixMeta
+    expect(slot0Meta.abi).toBe(PREFIX_CACHE_ABI)
+    expect(slot0Meta.mtp_file).toBe('mtp-cache.bin')
+    expect(slot0Meta.mtp_tokens).toBe(544)
+    expect(existsSync(join(cacheDir, 'mtp-cache.bin'))).toBe(true)
+    expect(
+      validateMtpBinFile(
+        join(cacheDir, 'mtp-cache.bin'),
+        slot0Meta.mtp_bytes!,
+        544,
+      ),
+    ).toBe(true)
+
+    const slotsMeta = JSON.parse(
+      readFileSync(join(cacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(slotsMeta.slots[0]?.mtp_file).toBe(`mtp-slot-${toolsSlot}.bin`)
+    expect(slotsMeta.slots[0]?.mtp_tokens).toBe(240)
+    expect(existsSync(join(cacheDir, `mtp-slot-${toolsSlot}.bin`))).toBe(true)
+
+    // Fresh warm manager loads both prefix bins and MTP bins and hydrates via syncDraftInSlices.
+    const bridge2 = createWarmBridge()
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      warmBridge: bridge2,
+      loadPersistent: true,
+    })
+    expect(f2.manager.deferredMtpBin?.checkpoint).toBe(544)
+    expect(f2.manager.deferredMtpSlotBins).toHaveLength(1)
+    expect(f2.manager.deferredMtpSlotBins[0]?.slotId).toBe(toolsSlot)
+
+    await f2.manager.hydrateWarmGuest(bridge2)
+    expect(bridge2.syncFileInCalls).toHaveLength(2)
+    expect(bridge2.syncFileInCalls[0]?.checkpoint).toBe(544)
+    expect(bridge2.syncFileInCalls[1]?.checkpoint).toBe(0)
+    expect(bridge2.syncDraftInCalls).toHaveLength(2)
+    expect(bridge2.syncDraftInCalls[0]?.filePath).toBe(
+      join(cacheDir, 'mtp-cache.bin'),
+    )
+    expect(bridge2.syncDraftInCalls[0]?.slices).toHaveLength(10)
+    expect(bridge2.syncDraftInCalls[1]?.filePath).toBe(
+      join(cacheDir, `mtp-slot-${toolsSlot}.bin`),
+    )
+    expect(bridge2.syncDraftInCalls[1]?.slices).toHaveLength(11)
+    expect(f2.manager.deferredMtpBin).toBeNull()
+    expect(f2.manager.deferredMtpSlotBins).toEqual([])
+    await f2.manager.close()
+    f2.closeFd()
+
+    // Missing/corrupt MTP companion files gracefully skip MTP while keeping Slot 0 intact.
+    unlinkSync(join(cacheDir, 'mtp-cache.bin'))
+    writeFileSync(join(cacheDir, `mtp-slot-${toolsSlot}.bin`), 'corrupt')
+
+    const f3 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      isMtpActive: () => true,
+      loadPersistent: true,
+    })
+    expect(f3.manager.persistentCheckpoint).toBe(544)
+    expect(f3.manager.deferredPrefixBin).not.toBeNull()
+    expect(f3.manager.deferredMtpBin).toBeNull()
+    expect(f3.manager.deferredMtpSlotBins).toEqual([])
+    await f3.manager.close()
+    f3.closeFd()
+  })
+
+  it('runs non-blocking async persist and flushes pending writes in joinPersist() and close()', async () => {
+    const workDir = makeTempDir('aiah-async-persist-work-')
+    const cacheDir = makeTempDir('aiah-async-persist-cache-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+    const bridge = createWarmBridge()
+
+    const fixture = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: DEFAULT_CONTEXT,
+      prefixCacheDir: cacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: bridge,
+      asyncPersist: true,
+    })
+
+    // Slot 0 async persist.
+    const tokens = makeRange(160, 100)
+    fixture.manager.plan(tokens)
+    await commitPlanned(fixture.manager)
+
+    // Single batched sync-out-batch call (not 66 round trips).
+    expect(bridge.syncOutBatchCalls).toHaveLength(1)
+    expect(fixture.manager.activePersistJobs.length).toBeGreaterThanOrEqual(0)
+
+    await fixture.manager.joinPersist()
+    expect(fixture.manager.activePersistJobs).toHaveLength(0)
+    expect(existsSync(join(cacheDir, 'prefix-cache.json'))).toBe(true)
+    expect(existsSync(join(cacheDir, 'prefix-cache.bin'))).toBe(true)
+
+    // Distinct RAM slot async persist flushed by close().
+    const otherTokens = makeRange(144, 5000)
+    const otherPlan = fixture.manager.plan(otherTokens, 128)
+    const slotId = otherPlan.staticRamSlot
+    expect(slotId).toBeGreaterThan(0)
+    await commitPlanned(fixture.manager)
+
+    await fixture.manager.close()
+    expect(fixture.manager.activePersistJobs).toHaveLength(0)
+    expect(fixture.manager.cache).toBeNull()
+    expect(existsSync(join(cacheDir, 'prefix-cache-slots.json'))).toBe(true)
+    expect(existsSync(join(cacheDir, `prefix-slot-${slotId}.bin`))).toBe(true)
+    fixture.closeFd()
+  })
+})

@@ -1,5 +1,7 @@
 # Aiah Bare-Metal Kernel Foundation
 
+> See the end-to-end 162-step SOP, 0-ULP laws, triage runbooks, and dead-ends graveyard in [`docs/metal-kernel-playbook.md`](../../../../docs/metal-kernel-playbook.md).
+
 This directory implements Aiah's modular 64-bit x86-64 KVM unikernel (`aiah-metal.elf`).
 It separates **shared kernel fundamentals** from **model-family execution graphs** so new
 architectures (Qwen, Gemma, or future families) can be added quickly while keeping every
@@ -100,7 +102,7 @@ Follow these steps to add a new architecture (for example, `gemma5` or `qwen4`):
      `llama-server` 1-for-1 across both direct and thinking prompts.
    - Inspect `llvm-nm` on the resulting `aiah-metal.elf` to verify zero dead symbols from
      other families.
-   - Run `python3 test/scripts/test_metal_guest.py -v` and `python3 test/scripts/test_metal_serve.py -v`.
+   - Run `pnpm exec vitest run test/unit/scripts/metal`.
 6. **Mirror in Browser WebGPU (`src/browser/`):**
    Add any new WGSL shader builder to [`src/browser/webgpu/shaders.mts`](../../../../src/browser/webgpu/shaders.mts),
    defaults to [`src/browser/gguf.mts`](../../../../src/browser/gguf.mts), and architecture dispatch

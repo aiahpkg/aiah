@@ -35,7 +35,16 @@ import {
 } from '../stream.mts'
 import { destroySession } from '../model/index.mts'
 import { replyToMessage, toBackendMessages } from './anthropic.mts'
-import type { AnthropicMessageResult } from './anthropic.mts'
+import type {
+  AnthropicMessageResult,
+  AnthropicToolUseBlock,
+} from './anthropic.mts'
+import {
+  anthropicToNativeOpenAiRequest,
+  hasAnthropicToolHistory,
+  nativeCompletionToAnthropicMessage,
+  nativeStreamCallsToAnthropicMessage,
+} from './anthropic-native.mts'
 import {
   buildChatCompletionChunks,
   chatChunkEnvelope,
@@ -448,6 +457,18 @@ export function usesNativeChatTools(
   )
 }
 
+export function usesNativeAnthropicTools(
+  state: ShimState,
+  request: AnthropicMessagesRequest,
+): boolean {
+  return (
+    state.nativeToolsEnabled === true &&
+    state.nativeChatCompletion !== undefined &&
+    ((request.tools?.length ?? 0) > 0 ||
+      hasAnthropicToolHistory(request.messages))
+  )
+}
+
 export interface NativeCompletionMetadata {
   finishReason: 'length' | 'stop' | 'tool_calls'
   outputTokens: number
@@ -467,6 +488,7 @@ export interface NativeStreamState {
   semanticPending?: boolean | undefined
   finishReason?: NativeCompletionMetadata['finishReason'] | undefined
   rawOutput: string
+  rawText?: string | undefined
   toolCalls: Map<number, NativeToolCallDeltaState>
 }
 
@@ -1016,6 +1038,9 @@ export function appendNativeContent(
     return false
   }
   state.rawOutput += content
+  if (state.rawText !== undefined) {
+    state.rawText += content
+  }
   return content.length > 0
 }
 
@@ -1485,13 +1510,25 @@ export async function handleMessages(
   response: ServerResponse,
 ): Promise<void> {
   const parsed = parseMessagesRequest(body)
+  const useNativeTools = usesNativeAnthropicTools(state, parsed)
   const messages = toBackendMessages(parsed)
   const inputTokens = estimateTokens(joinContent(messages))
-  state.log(
+  const requestState = useNativeTools ? withChatRequestLog(state) : state
+  requestState.log(
     `POST /v1/messages model=${parsed.model} turns=${parsed.messages.length} ` +
       `tools=${parsed.tools?.length ?? 0} stream=${parsed.stream === true} ` +
-      `input~${inputTokens}tok`,
+      `input~${inputTokens}tok` +
+      (useNativeTools ? ' transport=native' : ''),
   )
+  if (useNativeTools) {
+    await handleNativeAnthropicMessage(
+      requestState,
+      parsed,
+      inputTokens,
+      response,
+    )
+    return
+  }
   if (parsed.stream === true) {
     await streamAnthropicResponse(
       state,
@@ -1520,10 +1557,253 @@ export async function handleMessages(
   writeJson(response, 200, message)
 }
 
+export async function handleNativeAnthropicMessage(
+  state: ShimState,
+  request: AnthropicMessagesRequest,
+  fallbackInputTokens: number,
+  response: ServerResponse,
+): Promise<void> {
+  const controller = new AbortController()
+  const { signal } = controller
+  const disconnect = (): void => {
+    if (!response.writableEnded) {
+      controller.abort(new DOMException('Client disconnected', 'AbortError'))
+    }
+  }
+  response.once('close', disconnect)
+  try {
+    const nativeRequest = state.nativeChatCompletion
+    if (nativeRequest === undefined) {
+      throw new Error('Native OpenAI tool forwarding is unavailable.')
+    }
+    const openAiRequest = anthropicToNativeOpenAiRequest(request)
+    if (state.toolTraceEnabled) {
+      logToolResults(state, openAiRequest.messages, state.log)
+    }
+    const policy = openAiToolPolicy(openAiRequest)
+    const started = performance.now()
+    const upstream = await awaitCancellable(
+      nativeRequest(JSON.stringify(openAiRequest), { abortSignal: signal }),
+      signal,
+      late => void late.body?.cancel().catch(() => undefined),
+    )
+    if (request.stream === true) {
+      await streamNativeAnthropicCompletion(
+        state,
+        request,
+        upstream,
+        response,
+        signal,
+        started,
+        policy,
+        fallbackInputTokens,
+      )
+      return
+    }
+    const completion = (await readJsonResponse(upstream, signal, {
+      bytes: DEFAULT_MAX_BODY_BYTES,
+      source: 'llama-server native completion',
+    })) as Record<string, unknown>
+    signal.throwIfAborted()
+    const metadata = validateNativeCompletion(completion, policy)
+    const message = nativeCompletionToAnthropicMessage(
+      completion,
+      request,
+      metadata,
+      fallbackInputTokens,
+    )
+    writeJson(response, 200, message)
+    logAnthropicCompletion(state, message, 'native')
+  } finally {
+    response.off('close', disconnect)
+  }
+}
+
+export async function consumeNativeAnthropicSse(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal,
+  streamState: NativeStreamState,
+  stops: string[],
+  writeFrame: (frame: SseFrame, semantic?: boolean) => Promise<void>,
+): Promise<{ bodyEnded: boolean; doneSeen: boolean; emittedText: number }> {
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let bodyEnded = false
+  let doneSeen = false
+  let emittedText = 0
+  let bytes = 0
+  while (!doneSeen) {
+    const result = await awaitCancellable(reader.read(), signal)
+    if (result.done) {
+      bodyEnded = true
+      break
+    }
+    bytes += result.value.byteLength
+    if (bytes > DEFAULT_MAX_BODY_BYTES) {
+      throw new Error(
+        'llama-server native stream exceeded the response size limit.',
+      )
+    }
+    buffer += decoder.decode(result.value, { stream: true })
+    let separator = buffer.search(/\r?\n\r?\n/)
+    while (separator !== -1) {
+      const match = buffer.slice(separator).match(/^\r?\n\r?\n/)
+      if (match === null) {
+        break
+      }
+      const event = buffer.slice(0, separator)
+      buffer = buffer.slice(separator + match[0].length)
+      const kind = inspectNativeSseEvent(event, streamState)
+      if (kind === 'done') {
+        doneSeen = true
+        break
+      }
+      if (
+        kind === 'delta' &&
+        streamState.toolCalls.size === 0 &&
+        streamState.finishReason === undefined
+      ) {
+        const text = streamState.rawText ?? ''
+        const end = safeTextEnd(text, emittedText, stops)
+        if (end > emittedText) {
+          if (emittedText === 0) {
+            await writeFrame(anthropicTextStartFrame(0))
+          }
+          await writeFrame(
+            anthropicTextDeltaFrame(0, text.slice(emittedText, end)),
+            true,
+          )
+          emittedText = end
+        }
+      }
+      separator = buffer.search(/\r?\n\r?\n/)
+    }
+  }
+  buffer += decoder.decode()
+  return { bodyEnded, doneSeen, emittedText }
+}
+
+export async function streamNativeAnthropicCompletion(
+  state: ShimState,
+  request: AnthropicMessagesRequest,
+  upstream: Response,
+  response: ServerResponse,
+  signal: AbortSignal,
+  started: number,
+  toolPolicy: OpenAiToolPolicy,
+  fallbackInputTokens: number,
+): Promise<void> {
+  const elapsed = (): number => Math.round(performance.now() - started)
+  const body = upstream.body
+  if (body === null) {
+    throw new Error('llama-server native streaming response had no body.')
+  }
+  const reader = body.getReader()
+  const streamState: NativeStreamState = {
+    firstOutput: false,
+    rawOutput: '',
+    rawText: '',
+    toolCalls: new Map(),
+    toolPolicy,
+  }
+  const id = newId('msg')
+  const writeFrame = async (
+    { data, event }: SseFrame,
+    semantic = false,
+  ): Promise<void> => {
+    signal.throwIfAborted()
+    const ready = response.write(`event: ${event}\ndata: ${data}\n\n`)
+    if (semantic && !streamState.firstOutput) {
+      streamState.firstOutput = true
+      state.log(`  -> first_output_ms=${elapsed()}`)
+    }
+    if (!ready) {
+      await once(response, 'drain', { signal })
+    }
+  }
+  response.writeHead(200, {
+    'cache-control': 'no-cache',
+    'content-type': 'text/event-stream',
+  })
+  let bodyEnded = false
+  try {
+    await writeFrame(
+      anthropicMessageStartFrame(id, request.model, {
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_tokens: fallbackInputTokens,
+      }),
+    )
+    const streamResult = await consumeNativeAnthropicSse(
+      reader,
+      signal,
+      streamState,
+      request.stop_sequences ?? [],
+      writeFrame,
+    )
+    bodyEnded = streamResult.bodyEnded
+    if (streamState.finishReason === undefined || !streamResult.doneSeen) {
+      throw new Error(
+        `llama-server native stream ended before finish_reason and [DONE] (finish_reason=${streamState.finishReason ?? 'missing'}).`,
+      )
+    }
+    const toolNames = validateStreamToolCalls(streamState)
+    assertToolCallsForFinishReason(streamState.finishReason, toolNames)
+    assertNativeToolSelection(streamState.finishReason, toolNames, toolPolicy)
+    const message = nativeStreamCallsToAnthropicMessage({
+      completionTokens: streamState.completionTokens,
+      fallbackInputTokens,
+      finishReason: streamState.finishReason,
+      id,
+      rawOutput: streamState.rawOutput,
+      rawText: streamState.rawText ?? '',
+      request,
+      toolCalls: streamState.toolCalls,
+    })
+    for (const frame of buildSseFrames(message, {
+      emittedText: streamResult.emittedText,
+    })) {
+      await writeFrame(frame, frame.event === 'content_block_delta')
+    }
+    response.end()
+    state.log(`  -> stream_duration_ms=${elapsed()}`)
+    logAnthropicCompletion(state, message, 'native')
+  } catch (error) {
+    if (!signal.aborted && !response.destroyed) {
+      finishFailedShimStream(
+        state,
+        response,
+        error,
+        'anthropic',
+        'shim native stream failed',
+      )
+    }
+  } finally {
+    if (!bodyEnded) {
+      void reader.cancel().catch(() => undefined)
+    }
+    reader.releaseLock()
+  }
+}
+
 export function logAnthropicCompletion(
   state: ShimState,
   message: AnthropicMessageResult,
+  transport?: 'native' | undefined,
 ): void {
+  if (transport === 'native') {
+    const toolNames = message.content
+      .filter(
+        (block): block is AnthropicToolUseBlock => block.type === 'tool_use',
+      )
+      .map(block => block.name)
+    state.log(
+      `  -> stop_reason=${message.stop_reason} output~` +
+        `${message.usage.output_tokens}tok transport=native` +
+        (toolNames.length === 0 ? '' : ` tools=${JSON.stringify(toolNames)}`),
+    )
+    return
+  }
   const block = message.content[0]
   state.log(
     `  -> stop_reason=${message.stop_reason} output~` +
@@ -2090,8 +2370,41 @@ export function validateAnthropicRequestShape(
       }
     }
   }
+  if (record['tool_choice'] !== undefined && record['tool_choice'] !== null) {
+    validateAnthropicToolChoice(record['tool_choice'])
+  }
   if (record['stream'] !== undefined && typeof record['stream'] !== 'boolean') {
     invalid('stream')
+  }
+}
+
+export function validateAnthropicToolChoice(choice: unknown): void {
+  const invalid = (): never => {
+    throw new ShimRequestError(
+      400,
+      'invalid_request_error',
+      'tool_choice is malformed.',
+    )
+  }
+  if (!choice || typeof choice !== 'object' || Array.isArray(choice)) {
+    invalid()
+  }
+  const item = choice as Record<string, unknown>
+  const type = item['type']
+  if (type !== 'auto' && type !== 'any' && type !== 'none' && type !== 'tool') {
+    invalid()
+  }
+  if (
+    item['disable_parallel_tool_use'] !== undefined &&
+    typeof item['disable_parallel_tool_use'] !== 'boolean'
+  ) {
+    invalid()
+  }
+  if (
+    type === 'tool' &&
+    (typeof item['name'] !== 'string' || item['name'] === '')
+  ) {
+    invalid()
   }
 }
 

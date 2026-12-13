@@ -28,6 +28,10 @@
 #define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
 #define DEFAULT_MODEL_BASE HIGH_MEM_BASE
+#define DEFAULT_DRAFT_BASE 0x200000000ULL
+#define DEFAULT_DRAFT_CACHE_BASE 0x240000000ULL
+#define DEFAULT_DRAFT_CACHE_BYTES 0x40000000ULL
+#define MAX_DRAFT_MODEL_BYTES 0x40000000ULL
 #define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
 #define DEFAULT_RAM_SIZE (5416ULL * 1024ULL * 1024ULL)
 #define MULTIBOOT_INFO_ADDR 0x9000ULL
@@ -106,6 +110,8 @@ static int g_persistent = 0;
 static int g_high_ram_fd = -1;
 static uint8_t *g_cache_ptr = NULL;
 static uint64_t g_cache_ram_bytes = 0;
+static uint8_t *g_draft_cache_ptr = NULL;
+static uint64_t g_draft_cache_bytes = 0;
 
 static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
   if (g_high_ram_fd < 0 || g_cache_ptr == NULL ||
@@ -126,6 +132,214 @@ static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
     done += (uint64_t)n;
   }
   return done == len ? 0 : -1;
+}
+
+static int sync_buf_stream_range(int fd, int is_out, uint8_t *base,
+                                 uint64_t cap, uint64_t offset, uint64_t len) {
+  if (fd < 0 || base == NULL || offset > cap || len > cap - offset) {
+    return -1;
+  }
+  uint8_t *buf = base + offset;
+  uint64_t done = 0;
+  while (done < len) {
+    ssize_t n = is_out
+        ? write(fd, buf + done, (size_t)(len - done))
+        : read(fd, buf + done, (size_t)(len - done));
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN) continue;
+      return -1;
+    }
+    if (n == 0) break;
+    done += (uint64_t)n;
+  }
+  return done == len ? 0 : -1;
+}
+
+static int sync_stream_range(int fd, int is_out, uint64_t offset, uint64_t len) {
+  return sync_buf_stream_range(fd, is_out, g_cache_ptr, g_cache_ram_bytes,
+                               offset, len);
+}
+
+static int is_batch_end(const char *s) {
+  return strcmp(s, "end\n") == 0 || strcmp(s, "end\r\n") == 0 || strcmp(s, "end") == 0;
+}
+
+static int handle_sync_batch(int is_out) {
+  char item[128];
+  while (fgets(item, sizeof(item), stdin) != NULL) {
+    if (is_batch_end(item)) {
+      return 0;
+    }
+    uint64_t off = 0, len = 0;
+    if (sscanf(item, "%" SCNu64 " %" SCNu64, &off, &len) != 2) {
+      return -1;
+    }
+    if (sync_high_ram_range(is_out, off, len) < 0) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+static int handle_sync_file(int is_out, char *args) {
+  if (args == NULL) return -1;
+  size_t alen = strlen(args);
+  while (alen > 0 && (args[alen - 1] == '\n' || args[alen - 1] == '\r')) {
+    args[--alen] = '\0';
+  }
+  uint64_t checkpoint = 0;
+  const char *path = args;
+  if (!is_out) {
+    errno = 0;
+    char *end = NULL;
+    unsigned long long cp = strtoull(args, &end, 10);
+    if (errno != 0 || end == args || *end != ' ') {
+      return -1;
+    }
+    checkpoint = (uint64_t)cp;
+    path = end + 1;
+  }
+  if (*path == '\0') return -1;
+  int fd = is_out
+      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+      : open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int ok = 0;
+  char item[128];
+  while (fgets(item, sizeof(item), stdin) != NULL) {
+    if (is_batch_end(item)) {
+      ok = 1;
+      break;
+    }
+    uint64_t off = 0, len = 0;
+    if (sscanf(item, "%" SCNu64 " %" SCNu64, &off, &len) != 2) {
+      break;
+    }
+    if (sync_stream_range(fd, is_out, off, len) < 0) {
+      break;
+    }
+  }
+  if (close(fd) != 0) {
+    ok = 0;
+  }
+  if (!ok) return -1;
+  if (!is_out && checkpoint > 0) {
+    if (checkpoint > UINT32_MAX || g_cache_ptr == NULL || g_cache_ram_bytes < sizeof(uint32_t)) {
+      return -1;
+    }
+    uint32_t marker = (uint32_t)checkpoint;
+    memcpy(g_cache_ptr, &marker, sizeof(marker));
+  }
+  return 0;
+}
+
+enum { MAX_DRAFT_SYNC_SLICES = 64 };
+
+static int parse_u64_token(const char *start, const char *end, uint64_t *out) {
+  if (start >= end) return -1;
+  uint64_t val = 0;
+  for (const char *p = start; p < end; p++) {
+    if (*p < '0' || *p > '9') return -1;
+    uint64_t d = (uint64_t)(*p - '0');
+    if (val > (UINT64_MAX - d) / 10ULL) return -1;
+    val = val * 10ULL + d;
+  }
+  *out = val;
+  return 0;
+}
+
+// Handles: sync-draft-{in,out}-slices <path> <count> <off0> <len0> ...
+// Scans trailing unsigned integers from the right so paths containing spaces
+// still parse unambiguously, validates all slices against g_draft_cache_bytes
+// before touching the filesystem, and streams all slices in one round-trip.
+static int handle_sync_draft_slices(int is_out, char *args) {
+  if (args == NULL || g_draft_cache_ptr == NULL || g_draft_cache_bytes == 0) {
+    return -1;
+  }
+  while (*args == ' ' || *args == '\t') {
+    args++;
+  }
+  size_t alen = strlen(args);
+  while (alen > 0 && (args[alen - 1] == '\n' || args[alen - 1] == '\r' ||
+                      args[alen - 1] == ' ' || args[alen - 1] == '\t')) {
+    args[--alen] = '\0';
+  }
+  if (alen == 0) return -1;
+
+  uint64_t rvals[1 + 2 * MAX_DRAFT_SYNC_SLICES];
+  const char *rtok_start[1 + 2 * MAX_DRAFT_SYNC_SLICES];
+  int n_rvals = 0;
+  const char *cur = args + alen;
+  while (cur > args && n_rvals < (int)(1 + 2 * MAX_DRAFT_SYNC_SLICES)) {
+    const char *tok_end = cur;
+    while (tok_end > args && (tok_end[-1] == ' ' || tok_end[-1] == '\t')) {
+      tok_end--;
+    }
+    const char *tok_start = tok_end;
+    while (tok_start > args && tok_start[-1] != ' ' && tok_start[-1] != '\t') {
+      tok_start--;
+    }
+    uint64_t val = 0;
+    if (parse_u64_token(tok_start, tok_end, &val) < 0) {
+      break;
+    }
+    rvals[n_rvals] = val;
+    rtok_start[n_rvals] = tok_start;
+    n_rvals++;
+    cur = tok_start;
+  }
+
+  // rvals[0] is the last token (len_{count-1}); rvals[2*count] is count.
+  int matched_count = 0;
+  int max_c = (n_rvals - 1) / 2;
+  if (max_c > MAX_DRAFT_SYNC_SLICES) max_c = MAX_DRAFT_SYNC_SLICES;
+  for (int c = max_c; c >= 1; c--) {
+    if (rvals[2 * c] == (uint64_t)c) {
+      matched_count = c;
+      break;
+    }
+  }
+  if (matched_count < 1) return -1;
+
+  const char *count_pos = rtok_start[2 * matched_count];
+  if (count_pos <= args) return -1;
+  size_t path_len = (size_t)(count_pos - args);
+  while (path_len > 0 && (args[path_len - 1] == ' ' || args[path_len - 1] == '\t')) {
+    path_len--;
+  }
+  if (path_len == 0) return -1;
+  args[path_len] = '\0';
+  const char *path = args;
+
+  uint64_t offs[MAX_DRAFT_SYNC_SLICES];
+  uint64_t lens[MAX_DRAFT_SYNC_SLICES];
+  for (int i = 0; i < matched_count; i++) {
+    int base_idx = 2 * (matched_count - 1 - i);
+    offs[i] = rvals[base_idx + 1];
+    lens[i] = rvals[base_idx];
+    if (offs[i] > g_draft_cache_bytes ||
+        lens[i] > g_draft_cache_bytes - offs[i]) {
+      return -1;
+    }
+  }
+
+  int fd = is_out
+      ? open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
+      : open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+
+  int ok = 1;
+  for (int i = 0; i < matched_count; i++) {
+    if (sync_buf_stream_range(fd, is_out, g_draft_cache_ptr,
+                              g_draft_cache_bytes, offs[i], lens[i]) < 0) {
+      ok = 0;
+      break;
+    }
+  }
+  if (close(fd) != 0) {
+    ok = 0;
+  }
+  return ok ? 0 : -1;
 }
 
 static void request_stop(const VcpuCtx *self, int code) {
@@ -395,12 +609,54 @@ static void *vcpu_loop(void *arg) {
           sched_yield();
         } else {
           flush_stdout();
-          char line[128];
+          char line[4096];
           int cont = 0;
           while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
             if (strncmp(line, "go", 2) == 0) {
               cont = 1;
               break;
+            }
+            if (strncmp(line, "sync-in-batch", 13) == 0) {
+              if (handle_sync_batch(0) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-out-batch", 14) == 0) {
+              if (handle_sync_batch(1) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-file-in ", 13) == 0) {
+              if (handle_sync_file(0, line + 13) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-file-out ", 14) == 0) {
+              if (handle_sync_file(1, line + 14) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-draft-in-slices ", 21) == 0) {
+              if (handle_sync_draft_slices(0, line + 21) < 0) {
+                printf("sync-error\n");
+              } else {
+                printf("synced\n");
+              }
+              fflush(stdout);
+              continue;
+            }
+            if (strncmp(line, "sync-draft-out-slices ", 22) == 0) {
+              if (handle_sync_draft_slices(1, line + 22) < 0) {
+                printf("sync-error\n");
+              } else {
+                printf("synced\n");
+              }
+              fflush(stdout);
+              continue;
             }
             uint64_t off = 0, len = 0;
             if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {
@@ -464,7 +720,12 @@ int main(int argc, char **argv) {
   uint64_t model_base = DEFAULT_MODEL_BASE;
   uint64_t mapped_bytes = 0;
   uint64_t ram_size = DEFAULT_RAM_SIZE;
+  uint64_t draft_base = DEFAULT_DRAFT_BASE;
+  uint64_t draft_bytes = 0;
+  uint64_t draft_cache_base = DEFAULT_DRAFT_CACHE_BASE;
+  uint64_t draft_cache_bytes = DEFAULT_DRAFT_CACHE_BYTES;
   int model_fd = -1;
+  int draft_fd = -1;
   int vcpus = 1;
 
   for (int i = 1; i < argc; i++) {
@@ -500,6 +761,31 @@ int main(int argc, char **argv) {
     } else if (strcmp(arg, "--mapped-bytes") == 0) {
       if (parse_u64(val, &mapped_bytes) < 0) {
         fprintf(stderr, "aiah-kvm: invalid --mapped-bytes: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-fd") == 0) {
+      if (parse_int(val, &draft_fd) < 0 || draft_fd < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-fd: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-bytes") == 0) {
+      if (parse_u64(val, &draft_bytes) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-bytes: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-base") == 0) {
+      if (parse_u64(val, &draft_base) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-base: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-cache-base") == 0) {
+      if (parse_u64(val, &draft_cache_base) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-cache-base: %s\n", val);
+        return 1;
+      }
+    } else if (strcmp(arg, "--draft-cache-bytes") == 0) {
+      if (parse_u64(val, &draft_cache_bytes) < 0) {
+        fprintf(stderr, "aiah-kvm: invalid --draft-cache-bytes: %s\n", val);
         return 1;
       }
     } else if (strcmp(arg, "--tail") == 0) {
@@ -543,6 +829,28 @@ int main(int argc, char **argv) {
   if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
     fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
     return 1;
+  }
+
+  uint64_t draft_map_bytes = 0;
+  int use_draft = (draft_fd >= 0 && draft_bytes > 0);
+  if (use_draft) {
+    if (draft_bytes > MAX_DRAFT_MODEL_BYTES) {
+      fprintf(stderr, "aiah-kvm: --draft-bytes exceeds 1 GiB limit\n");
+      return 1;
+    }
+    draft_map_bytes = (draft_bytes + 4095ULL) & ~4095ULL;
+    uint64_t high_end = model_base + mapped_bytes + tail_ram_bytes;
+    if (draft_map_bytes == 0 || draft_map_bytes > MAX_DRAFT_MODEL_BYTES ||
+        (draft_base & 0xfffULL) != 0 || (draft_cache_base & 0xfffULL) != 0 ||
+        draft_cache_bytes == 0 || (draft_cache_bytes & 0xfffULL) != 0 ||
+        draft_base < high_end || draft_cache_base < high_end ||
+        draft_base > UINT64_MAX - draft_map_bytes ||
+        draft_cache_base > UINT64_MAX - draft_cache_bytes ||
+        !(draft_base + draft_map_bytes <= draft_cache_base ||
+          draft_cache_base + draft_cache_bytes <= draft_base)) {
+      fprintf(stderr, "aiah-kvm: invalid draft memory layout parameters\n");
+      return 1;
+    }
   }
 
   size_t cmdline_len = strlen(cmdline) + 1;
@@ -727,6 +1035,41 @@ int main(int argc, char **argv) {
     }
     if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
       return 1;
+  }
+
+  void *draft_ptr = NULL;
+  void *draft_cache_ptr = NULL;
+  if (use_draft) {
+    struct stat draft_st;
+    if (fstat(draft_fd, &draft_st) < 0 || draft_st.st_size < 0 ||
+        (uint64_t)draft_st.st_size < draft_bytes) {
+      fprintf(stderr, "aiah-kvm: draft fd smaller than --draft-bytes\n");
+      return 1;
+    }
+    draft_ptr = mmap_aligned_2m((size_t)draft_map_bytes, PROT_READ, MAP_SHARED, draft_fd, 0);
+    if (draft_ptr == MAP_FAILED) {
+      perror("mmap draft model");
+      return 1;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(draft_ptr, (size_t)draft_map_bytes, MADV_HUGEPAGE);
+#endif
+    if (set_memory_region(vm_fd, 4, draft_base, draft_map_bytes, draft_ptr, KVM_MEM_READONLY) < 0)
+      return 1;
+
+    draft_cache_ptr = mmap_aligned_2m((size_t)draft_cache_bytes, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (draft_cache_ptr == MAP_FAILED) {
+      perror("mmap draft cache RAM");
+      return 1;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(draft_cache_ptr, (size_t)draft_cache_bytes, MADV_HUGEPAGE);
+#endif
+    if (set_memory_region(vm_fd, 5, draft_cache_base, draft_cache_bytes, draft_cache_ptr, 0) < 0)
+      return 1;
+    g_draft_cache_ptr = (uint8_t *)draft_cache_ptr;
+    g_draft_cache_bytes = draft_cache_bytes;
   }
 
   uint64_t entry = 0;
@@ -946,5 +1289,16 @@ int main(int argc, char **argv) {
     pthread_join(g_vcpus[i].thread, NULL);
   }
   flush_stdout();
+  if (draft_cache_ptr != NULL) {
+    g_draft_cache_ptr = NULL;
+    g_draft_cache_bytes = 0;
+    (void)munmap(draft_cache_ptr, (size_t)draft_cache_bytes);
+  }
+  if (draft_ptr != NULL) {
+    (void)munmap(draft_ptr, (size_t)draft_map_bytes);
+  }
+  if (draft_fd >= 0) {
+    (void)close(draft_fd);
+  }
   return atomic_load_explicit(&g_exit_code, memory_order_acquire);
 }

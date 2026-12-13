@@ -69,6 +69,15 @@ and llama-server's multi-model `/models` family.
   detected call comes back as a `tool_use` block or a `tool_calls` entry with
   `finish_reason: "tool_calls"`. Tool results round-trip back as tagged text
   from either an Anthropic `tool_result` block or an OpenAI `tool` turn.
+- Native tool forwarding when `AIAH_LLAMA_NATIVE_TOOLS=true` against a backend
+  that exposes `nativeChatCompletion` (`llama-server`): both
+  `POST /v1/chat/completions` and `POST /v1/messages` (streaming and
+  non-streaming) forward tool schemas, `tool_choice` (`auto`, `any`, `none`,
+  `tool`, and `disable_parallel_tool_use`), and tool history (`tool_use` /
+  `tool_result` blocks) through the backend's native tool-calling path instead
+  of the text-only `# Tool protocol`, translating Anthropic requests and SSE
+  events to and from the native OpenAI wire format so equivalent OpenAI and
+  Anthropic tool requests share the same prompt prefix.
 - `stop_sequences` and `stop` with truncation, and each format's own error
   envelope: `{"type": "error", ...}` for Anthropic, `{"error": {"code", ...}}`
   for OpenAI.

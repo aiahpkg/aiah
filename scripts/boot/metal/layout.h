@@ -12,6 +12,14 @@
 #define MODEL_BASE HIGH_MODEL_BASE
 #endif
 
+// Companion small draft model (Qwen3.5-0.8B) weights and runtime cache live in
+// identity-mapped high memory above the 4..8 GiB primary model window:
+//   8..9 GiB  (0x200000000): read-only draft model weights (up to 1 GiB)
+//   9..10 GiB (0x240000000): writable draft KV cache, DeltaNet state & slots
+#define DRAFT_MODEL_BASE 0x200000000ULL
+#define DRAFT_CACHE_BASE 0x240000000ULL
+#define DRAFT_CACHE_BYTES 0x40000000ULL
+
 // Writable cache/state RAM sits directly after the 64 MiB kernel/sampler region
 // in identity-mapped low RAM (64 MiB .. 2 GiB = 1984 MiB), avoiding the 3..4 GiB
 // PCI/xAPIC hole completely while read-only model weights live above 4 GiB.
@@ -24,6 +32,10 @@ _Static_assert(CACHE_BASE + CACHE_MAP_BYTES <= LOW_RAM_BELOW_4G,
                "Cache region must stay within identity-mapped low RAM");
 _Static_assert(MODEL_BASE >= HIGH_MODEL_BASE,
                "Model weights must map above the 4 GiB PCI hole");
+_Static_assert(DRAFT_MODEL_BASE >= HIGH_MODEL_BASE + 0x100000000ULL,
+               "Draft model must map above the 4..8 GiB primary model window");
+_Static_assert(DRAFT_CACHE_BASE == DRAFT_MODEL_BASE + 0x40000000ULL,
+               "Draft cache must immediately follow the 1 GiB draft model window");
 
 #define CACHE_MARKER ((volatile uint32_t *)(uintptr_t)CACHE_BASE)
 #define CACHE_STORAGE_BASE (CACHE_BASE + CACHE_PAGE_BYTES)

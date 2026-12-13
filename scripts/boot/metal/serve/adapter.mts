@@ -1,0 +1,3505 @@
+import { spawn } from 'node:child_process'
+import type {
+  ChildProcess,
+  SpawnOptions,
+  StdioOptions,
+} from 'node:child_process'
+import { randomBytes, randomUUID } from 'node:crypto'
+import {
+  accessSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fchmodSync,
+  fstatSync,
+  ftruncateSync,
+  openSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs'
+import { availableParallelism } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { performance } from 'node:perf_hooks'
+import type { Writable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+
+import {
+  CACHE_ALIAS_BYTES,
+  checkpointMarkerOffset,
+  DEFAULT_CONTEXT,
+  ENDOFTEXT_TOKEN_ID,
+  formatDraftSlicesCmd,
+  LOW_RAM_BELOW_4G,
+  MODEL_BASE_BYTES,
+  MODEL_MAPPING_ALIGNMENT,
+  PERSISTENT_REQ_BYTES,
+  PREFIX_CHECKPOINT_TOKENS,
+  pwriteAllSync,
+  SAMPLER_BYTES,
+  SAMPLER_HINT_COUNT_BYTES,
+  SAMPLER_HINT_MAX_TOKENS,
+  SAMPLER_HINT_TOKENS_BYTES,
+  SAMPLER_SYNC_BYTES,
+  samplerTempDir,
+  stableStringify,
+  STOP_TOKEN_IDS,
+  TOKEN_BASE_BYTES,
+  tokenLcp,
+  VOCAB,
+} from './constants.mts'
+import {
+  computePrefixCacheEnabled,
+  formatSyncFileInCmd,
+  formatSyncInBatchCmd,
+  formatSyncOutBatchCmd,
+  getModelIdentity,
+  PrefixCacheManager,
+} from './prefix-cache.mts'
+import type { WarmGuestSyncBridge } from './prefix-cache.mts'
+import {
+  buildDraftHintFragments,
+  buildTemplatePayload,
+  isRecord,
+  normalizeToolChoice,
+  normalizeTools,
+  parseAndValidateJsonOutput,
+  parseToolCallOutput,
+  resolveCompletionBudget,
+  stripThinking,
+  validateCompletionBody,
+} from './schema.mts'
+import type {
+  NormalizedTool,
+  ResponseFormat,
+  ValidatedCompletionBody,
+} from './schema.mts'
+import {
+  AdapterError,
+  AsyncLock,
+  GuestRunMachine,
+  GuestRunState,
+  PrefixCacheState,
+  StateTransitionError,
+} from './state.mts'
+import { LineReader, TokenizerProcess } from './tokenizer.mts'
+import type { TokenizerClient, TokenizerFn } from './tokenizer.mts'
+
+const DEFAULT_LOCK_TIMEOUT_MS = 2000
+const DEFAULT_STAGE_WAIT_TIMEOUT_MS = 120_000
+const DEFAULT_DEADLINE_MS = 300_000
+const STAGE_POLL_INTERVAL_MS = 10
+const WARM_CLOSE_GRACE_MS = 1500
+const WARM_BOOT_CLOSE_WAIT_MS = 2000
+const COLD_CLOSE_GRACE_MS = 1000
+const END_THINK_TOKEN_ID = 248_069
+const DECIMAL_RE = /^\d+$/
+
+const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
+  'Invalid model or boot input',
+  'guest invalid sampler token id',
+  'guest sampler returned forbidden end token',
+])
+
+const DEFAULT_GUEST_LAUNCHER = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '..',
+  'guest.mts',
+)
+
+export type OnTextCallback = (delta: string) => void
+
+export type OnToolCallback = (
+  index: number,
+  callId: string,
+  nameDelta: string,
+  argumentsDelta: string,
+  initial: boolean,
+) => void
+
+export interface CompletionCallbacks {
+  onText?: OnTextCallback | undefined
+  onTool?: OnToolCallback | undefined
+  signal?: AbortSignal | undefined
+}
+
+export interface ToolCallResult {
+  readonly id: string
+  readonly name: string
+  readonly arguments: Record<string, unknown>
+}
+
+export type FinishReason = 'stop' | 'length' | 'tool_calls'
+
+export type CompletionParsed =
+  | Record<string, unknown>
+  | { readonly __tool_calls: ToolCallResult[] }
+  | null
+
+export interface CompletionResult {
+  readonly text: string
+  readonly promptTokens: number
+  readonly completionTokens: number
+  readonly parsed: CompletionParsed
+  readonly finishReason: FinishReason
+  readonly toolCalls: ToolCallResult[]
+  readonly cachedTokens: number
+}
+
+export interface GenerateOptions {
+  onToken?:
+    | ((tokens: readonly number[]) => Promise<boolean> | boolean)
+    | undefined
+  sampler?: Record<string, unknown> | null | undefined
+  signal?: AbortSignal | undefined
+  reuseCheckpoint?: number | undefined
+  saveCheckpoint?: number | undefined
+  reuseSlot?: number | undefined
+  saveRamSlot?: number | undefined
+  saveCheckpoint2?: number | undefined
+  saveRamSlot2?: number | undefined
+}
+
+export type SpawnLike = (
+  command: string,
+  args: readonly string[],
+  options: SpawnOptions,
+) => ChildProcess
+
+export interface MetalAdapterOptions {
+  guestDir: string
+  model?: string | null | undefined
+  draftModel?: string | null | undefined
+  tokenizerBin?: string | null | undefined
+  context?: number | undefined
+  waitForStageFile?: string | null | undefined
+  stageWaitTimeoutMs?: number | undefined
+  prefixCacheDir?: string | null | undefined
+  lockTimeoutMs?: number | undefined
+  asyncPersist?: boolean | undefined
+  startWarmGuest?: boolean | undefined
+  guestLauncherPath?: string | undefined
+  devKvmPath?: string | null | undefined
+  deadlineMs?: number | undefined
+  tokenizer?: TokenizerClient | TokenizerFn | null | undefined
+  tokenizerFactory?:
+    | ((executable: string, model: string) => Promise<TokenizerClient>)
+    | undefined
+  spawnImpl?: SpawnLike | undefined
+  env?: NodeJS.ProcessEnv | undefined
+  stdoutWrite?: ((s: string) => void) | undefined
+  stderrWrite?: ((s: string) => void) | undefined
+  nodeBin?: string | undefined
+  kvmBin?: string | null | undefined
+}
+
+interface PersistentRequestFields {
+  readonly count: number
+  readonly samplerEnabled: boolean
+  readonly reuseCheckpoint: number
+  readonly guestSaveCheckpoint: number
+  readonly reuseSlot: number
+  readonly saveRamSlot: number
+  readonly saveCheckpoint2: number
+  readonly saveRamSlot2: number
+  readonly reasoningBudget: number
+  readonly endThinkToken: number
+  readonly writeLogits: number
+}
+
+interface GenerateRunContext {
+  readonly tokens: readonly number[]
+  readonly count: number
+  readonly sampler: Record<string, unknown> | null
+  readonly onToken:
+    | ((tokens: readonly number[]) => Promise<boolean> | boolean)
+    | undefined
+  readonly reuseCheckpoint: number
+  readonly saveCheckpoint: number
+  readonly guestSaveCheckpoint: number
+  readonly reuseSlot: number
+  readonly saveRamSlot: number
+  readonly saveCheckpoint2: number
+  readonly saveRamSlot2: number
+  readonly skipSlot0Save: boolean
+  readonly useWarm: boolean
+  readonly startedAt: number
+  readonly run: GuestRunMachine
+  readonly runAbort: AbortController
+  proc: ChildProcess | null
+  reader: LineReader | null
+  samplerPath: string | null
+  generated: number[]
+  firstTokenMs: number | null
+  firstSampleMs: number | null
+  sampleTotalMs: number
+  sampleEvents: number
+  specEvents: number
+  specAcceptedDrafts: number
+  draftEvents: number
+  draftAccepted: number
+  draftDrafted: number
+  vcpus: number | null
+  isa: string | null
+  profile: Record<string, number> | null
+  cacheRestored: boolean
+  lastSaved: number
+  warmCompleted: boolean
+  errorCode: string
+}
+
+interface StreamedToolState {
+  readonly id: string
+  name: string
+  arguments: string
+  emittedName: string
+  emittedArguments: string
+}
+
+interface CompletionRequestContext {
+  readonly validated: ValidatedCompletionBody
+  readonly tokens: number[]
+  readonly count: number
+  readonly promptOpensThink: boolean
+  readonly reuseCheckpoint: number
+  readonly saveCheckpoint: number
+  readonly onText: OnTextCallback | undefined
+  readonly onTool: OnToolCallback | undefined
+  readonly signal: AbortSignal | undefined
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isChildExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null
+}
+
+function exitStatusCode(child: ChildProcess): number {
+  if (child.exitCode !== null) {
+    return child.exitCode
+  }
+  return child.signalCode !== null ? 1 : 0
+}
+
+function killChildGroup(
+  child: ChildProcess | null,
+  signal: NodeJS.Signals,
+): void {
+  if (child === null || isChildExited(child)) {
+    return
+  }
+  const pid = child.pid
+  if (typeof pid === 'number' && pid > 0) {
+    try {
+      process.kill(-pid, signal)
+      return
+    } catch (error: unknown) {
+      const code = (error as NodeJS.ErrnoException | null)?.code
+      if (code === 'ESRCH') {
+        return
+      }
+    }
+  }
+  try {
+    child.kill(signal)
+  } catch {}
+}
+
+function waitForChildExit(
+  child: ChildProcess,
+  timeoutMs?: number,
+): Promise<{ readonly exited: boolean; readonly status: number }> {
+  if (isChildExited(child)) {
+    return Promise.resolve({ exited: true, status: exitStatusCode(child) })
+  }
+  return new Promise(resolveExit => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const cleanup = (): void => {
+      child.off('exit', onExit)
+      child.off('error', onError)
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    }
+    const onExit = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+    ): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      resolveExit({ exited: true, status: code ?? (signal !== null ? 1 : 0) })
+    }
+    const onError = (): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      resolveExit({ exited: true, status: 1 })
+    }
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        if (settled) {
+          return
+        }
+        settled = true
+        cleanup()
+        resolveExit({ exited: false, status: 1 })
+      }, timeoutMs)
+    }
+    child.once('exit', onExit)
+    child.once('error', onError)
+  })
+}
+
+function writeStdinAsync(stdin: Writable, data: string): Promise<void> {
+  return new Promise<void>((resolveWrite, rejectWrite) => {
+    if (stdin.destroyed || stdin.writableEnded) {
+      rejectWrite(new Error('Child stdin is closed'))
+      return
+    }
+    let settled = false
+    const cleanup = (): void => {
+      stdin.off('error', onError)
+      stdin.off('close', onClose)
+    }
+    const fail = (error: Error): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      cleanup()
+      rejectWrite(error)
+    }
+    const onError = (error: Error): void => {
+      fail(error)
+    }
+    const onClose = (): void => {
+      fail(new Error('Child stdin closed during write'))
+    }
+    stdin.once('error', onError)
+    stdin.once('close', onClose)
+    try {
+      stdin.write(data, 'utf8', error => {
+        if (settled) {
+          return
+        }
+        if (error !== null && error !== undefined) {
+          fail(error)
+          return
+        }
+        settled = true
+        cleanup()
+        resolveWrite()
+      })
+    } catch (error: unknown) {
+      fail(error instanceof Error ? error : new Error(String(error)))
+    }
+  })
+}
+
+function createTempFileSync(
+  dir: string,
+  prefix: string,
+  size: number,
+): { readonly fd: number; readonly path: string } {
+  const filePath = join(dir, `${prefix}${randomBytes(6).toString('hex')}`)
+  const fd = openSync(filePath, 'wx+', 0o600)
+  try {
+    fchmodSync(fd, 0o600)
+    if (size > 0) {
+      ftruncateSync(fd, size)
+    }
+    return { fd, path: filePath }
+  } catch (error: unknown) {
+    safeCloseFd(fd)
+    safeUnlinkSync(filePath)
+    throw error
+  }
+}
+
+function safeCloseFd(fd: number | null): void {
+  if (fd === null) {
+    return
+  }
+  try {
+    closeSync(fd)
+  } catch {}
+}
+
+function safeUnlinkSync(filePath: string | null): void {
+  if (filePath === null) {
+    return
+  }
+  try {
+    unlinkSync(filePath)
+  } catch {}
+}
+
+function destroyPipes(child: ChildProcess): void {
+  try {
+    if (child.stdin !== null && !child.stdin.destroyed) {
+      child.stdin.destroy()
+    }
+  } catch {}
+  try {
+    if (child.stdout !== null && !child.stdout.destroyed) {
+      child.stdout.destroy()
+    }
+  } catch {}
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(resolveTimer => {
+    setTimeout(resolveTimer, ms)
+  })
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isTokenizerClient(
+  value: TokenizerClient | TokenizerFn | null,
+): value is TokenizerClient {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof value.request === 'function'
+  )
+}
+
+function isValidTokenId(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value < VOCAB
+  )
+}
+
+function packUint32Array(values: readonly number[]): Buffer {
+  const buf = Buffer.allocUnsafe(values.length * 4)
+  for (let i = 0; i < values.length; i++) {
+    buf.writeUInt32LE(values[i]! >>> 0, i * 4)
+  }
+  return buf
+}
+
+function packUint32(value: number): Buffer {
+  const buf = Buffer.allocUnsafe(4)
+  buf.writeUInt32LE(value >>> 0, 0)
+  return buf
+}
+
+function packPersistentRequest(req: PersistentRequestFields): Buffer {
+  const buf = Buffer.allocUnsafe(52)
+  buf.writeUInt32LE(req.count >>> 0, 0)
+  buf.writeUInt32LE(0, 4)
+  buf.writeUInt32LE(req.samplerEnabled ? 1 : 0, 8)
+  buf.writeUInt32LE(req.reuseCheckpoint >>> 0, 12)
+  buf.writeUInt32LE(req.guestSaveCheckpoint >>> 0, 16)
+  buf.writeUInt32LE(0, 20)
+  buf.writeUInt32LE(req.reuseSlot >>> 0, 24)
+  buf.writeUInt32LE(req.saveRamSlot >>> 0, 28)
+  buf.writeUInt32LE(req.saveCheckpoint2 >>> 0, 32)
+  buf.writeUInt32LE(req.saveRamSlot2 >>> 0, 36)
+  buf.writeUInt32LE(req.reasoningBudget >>> 0, 40)
+  buf.writeUInt32LE(req.endThinkToken >>> 0, 44)
+  buf.writeUInt32LE(req.writeLogits >>> 0, 48)
+  return buf
+}
+
+function computeWriteLogits(sampler: Record<string, unknown> | null): number {
+  if (sampler === null) {
+    return 0
+  }
+  const temp = sampler['temperature'] ?? 0
+  const topK = sampler['top_k']
+  const presencePenalty = sampler['presence_penalty'] ?? 0
+  const frequencyPenalty = sampler['frequency_penalty'] ?? 0
+  const isPureGreedy =
+    (temp === 0 || topK === 1) &&
+    presencePenalty === 0 &&
+    frequencyPenalty === 0
+  return isPureGreedy ? 0 : 1
+}
+
+function parseProfileLine(line: string): Record<string, number> | null {
+  const parsed: Record<string, number> = {}
+  let count = 0
+  for (const item of line.slice('PROFILE: '.length).split(/\s+/)) {
+    const eqIdx = item.indexOf('=')
+    if (eqIdx < 0) {
+      continue
+    }
+    const key = item.slice(0, eqIdx)
+    const val = item.slice(eqIdx + 1)
+    if (key.length > 0 && DECIMAL_RE.test(val)) {
+      parsed[key] = round1(Number.parseInt(val, 10) / 10)
+      count += 1
+    }
+  }
+  return count > 0 ? parsed : null
+}
+
+function parseSpecStatsLine(line: string): readonly [number, number] | null {
+  const parts = line.trim().split(/\s+/)
+  if (
+    parts.length === 3 &&
+    DECIMAL_RE.test(parts[1]!) &&
+    DECIMAL_RE.test(parts[2]!)
+  ) {
+    return [Number.parseInt(parts[1]!, 10), Number.parseInt(parts[2]!, 10)]
+  }
+  return null
+}
+
+function parseDraftStatsLine(
+  line: string,
+): readonly [number, number, number] | null {
+  const parts = line.trim().split(/\s+/)
+  if (
+    parts.length === 4 &&
+    DECIMAL_RE.test(parts[1]!) &&
+    DECIMAL_RE.test(parts[2]!) &&
+    DECIMAL_RE.test(parts[3]!)
+  ) {
+    return [
+      Number.parseInt(parts[1]!, 10),
+      Number.parseInt(parts[2]!, 10),
+      Number.parseInt(parts[3]!, 10),
+    ]
+  }
+  return null
+}
+
+function resolveVcpus(env: NodeJS.ProcessEnv): number {
+  const raw = env['AIAH_METAL_VCPUS']
+  const parsed =
+    raw !== undefined && DECIMAL_RE.test(raw)
+      ? Number.parseInt(raw, 10)
+      : Math.min(4, Math.max(1, availableParallelism()))
+  return Math.max(1, Math.min(4, parsed))
+}
+
+function buildWarmGuestArgs(params: {
+  readonly guestDir: string
+  readonly context: number
+  readonly mappedBytes: number
+  readonly tailRamBytes: number
+  readonly ramSize: number
+  readonly draftBytes: number
+  readonly hasDraft: boolean
+  readonly samplerPath: string
+  readonly highRamPath: string | null
+  readonly persistEnabled: boolean
+  readonly vcpus: number
+}): string[] {
+  let cmdline =
+    `tokens= count=1 ignore_eos=0 context=${params.context} ` +
+    `sampler=0 vcpus=${params.vcpus} reuse=0 save=0 persistent=1`
+  if (params.hasDraft && params.draftBytes > 0) {
+    cmdline += ` draft_bytes=${params.draftBytes}`
+  }
+  const args: string[] = [
+    '--persistent',
+    '--kernel',
+    join(params.guestDir, 'aiah-metal.elf'),
+    '--token-base',
+    String(TOKEN_BASE_BYTES),
+    '--model-fd',
+    '3',
+    '--model-base',
+    String(MODEL_BASE_BYTES),
+    '--mapped-bytes',
+    String(params.mappedBytes),
+  ]
+  if (params.tailRamBytes > 0) {
+    args.push('--tail', join(params.guestDir, 'tail.bin'))
+  }
+  if (params.hasDraft && params.draftBytes > 0) {
+    args.push('--draft-fd', '4', '--draft-bytes', String(params.draftBytes))
+  }
+  args.push(
+    '--ram-size',
+    String(params.ramSize),
+    '--sampler-file',
+    params.samplerPath,
+  )
+  // Only file-back high RAM when disk prefix persistence is enabled;
+  // otherwise let aiah-kvm map 1.98 GiB anonymous 2 MiB THP (zero ext4
+  // writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
+  if (params.persistEnabled && params.highRamPath !== null) {
+    args.push('--high-ram-file', params.highRamPath)
+  }
+  args.push('--vcpus', String(params.vcpus), '--cmdline', cmdline)
+  return args
+}
+
+function findEarliestStopIndex(
+  text: string,
+  stopSequences: readonly string[],
+): number {
+  let earliest = -1
+  for (const seq of stopSequences) {
+    const idx = text.indexOf(seq)
+    if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+      earliest = idx
+    }
+  }
+  return earliest
+}
+
+function computeOpensThink(prompt: string): boolean {
+  const lastThink = prompt.lastIndexOf('<think>')
+  const lastEndThink = prompt.lastIndexOf('</think>')
+  return lastThink >= 0 && lastEndThink < lastThink
+}
+
+function stripTrailingStopToken(tokens: readonly number[]): readonly number[] {
+  if (tokens.length > 0 && STOP_TOKEN_IDS.has(tokens[tokens.length - 1]!)) {
+    return tokens.slice(0, -1)
+  }
+  return tokens
+}
+
+function alignStaticCheckpoint(
+  staticTokens: readonly number[],
+  fullTokens: readonly number[],
+): number {
+  if (fullTokens.length === 0) {
+    return 0
+  }
+  const lcp = tokenLcp(staticTokens, fullTokens)
+  const maxCp = Math.max(
+    0,
+    Math.floor((fullTokens.length - 1) / PREFIX_CHECKPOINT_TOKENS) *
+      PREFIX_CHECKPOINT_TOKENS,
+  )
+  const staticCp = Math.min(
+    Math.floor(lcp / PREFIX_CHECKPOINT_TOKENS) * PREFIX_CHECKPOINT_TOKENS,
+    maxCp,
+  )
+  return staticCp >= PREFIX_CHECKPOINT_TOKENS ? staticCp : 0
+}
+
+function requiresNativeSampler(validated: ValidatedCompletionBody): boolean {
+  const { params, responseFormat, tools, toolChoice } = validated
+  if (responseFormat !== null || (tools.length > 0 && toolChoice !== 'none')) {
+    return true
+  }
+  return (
+    params.temperature !== 0 ||
+    params.top_p !== 1 ||
+    params.top_k !== 1 ||
+    params.presence_penalty !== 0 ||
+    params.frequency_penalty !== 0 ||
+    params.seed !== null
+  )
+}
+
+function resolveDevKvmPath(options: MetalAdapterOptions): string | null {
+  if (options.devKvmPath !== undefined) {
+    return options.devKvmPath
+  }
+  if (
+    options.spawnImpl !== undefined &&
+    options.kvmBin !== undefined &&
+    options.kvmBin !== null
+  ) {
+    return null
+  }
+  return '/dev/kvm'
+}
+
+function resolvePrefixCacheDir(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw =
+    options.prefixCacheDir !== undefined
+      ? options.prefixCacheDir
+      : (env['AIAH_METAL_PREFIX_CACHE_DIR'] ?? null)
+  return raw !== null && raw.length > 0 ? raw : null
+}
+
+function resolveRuntimeIo(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): {
+  readonly spawnImpl: SpawnLike
+  readonly stdoutWrite: (s: string) => void
+  readonly stderrWrite: (s: string) => void
+  readonly nodeBin: string
+} {
+  return {
+    spawnImpl: options.spawnImpl ?? spawn,
+    stdoutWrite: options.stdoutWrite ?? (text => process.stdout.write(text)),
+    stderrWrite: options.stderrWrite ?? (text => process.stderr.write(text)),
+    nodeBin: options.nodeBin ?? env['AIAH_NODE'] ?? 'node',
+  }
+}
+
+function resolveTimingConfig(options: MetalAdapterOptions): {
+  readonly stageWaitTimeoutMs: number
+  readonly lockTimeoutMs: number
+  readonly deadlineMs: number
+  readonly guestLauncherPath: string
+} {
+  return {
+    stageWaitTimeoutMs:
+      options.stageWaitTimeoutMs ?? DEFAULT_STAGE_WAIT_TIMEOUT_MS,
+    lockTimeoutMs: options.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
+    deadlineMs: options.deadlineMs ?? DEFAULT_DEADLINE_MS,
+    guestLauncherPath: options.guestLauncherPath ?? DEFAULT_GUEST_LAUNCHER,
+  }
+}
+
+function hasStaticPromptHeader(
+  messages: unknown,
+  tools: readonly NormalizedTool[],
+  fmt: ResponseFormat | null,
+): boolean {
+  if (tools.length > 0 || fmt !== null) {
+    return true
+  }
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return false
+  }
+  const first = messages[0]
+  return (
+    isRecord(first) &&
+    (first['role'] === 'system' || first['role'] === 'developer')
+  )
+}
+
+function resolveAllowedToolNames(
+  tools: readonly NormalizedTool[],
+  choice: string,
+): string[] {
+  const names = tools.map(tool => tool.function.name)
+  if (choice !== 'auto' && choice !== 'required') {
+    return names.filter(name => name === choice)
+  }
+  return names
+}
+
+function generateToolCallId(): string {
+  return `call_${randomUUID().replaceAll('-', '').slice(0, 24)}`
+}
+
+function isPipeOrOsError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false
+  }
+  const code = (error as NodeJS.ErrnoException).code
+  return (
+    code === 'EPIPE' ||
+    code === 'ENOENT' ||
+    code === 'EACCES' ||
+    code === 'EIO' ||
+    code === 'ECONNRESET'
+  )
+}
+
+class CompletionStreamTracker {
+  readonly canStreamText: boolean
+  readonly canStreamParsedText: boolean
+  readonly streamedTools = new Map<number, StreamedToolState>()
+  lastText = ''
+  stoppedBySequence = false
+
+  private readonly _adapter: MetalAdapter
+  private readonly _tools: readonly NormalizedTool[]
+  private readonly _choice: string
+  private readonly _stopSequences: readonly string[]
+  private readonly _stopWindow: number
+  private readonly _promptOpensThink: boolean
+  private readonly _onText: OnTextCallback | undefined
+  private readonly _onTool: OnToolCallback | undefined
+  private _decodedRawCache = ''
+  private _decodedRawLen = 0
+
+  constructor(adapter: MetalAdapter, req: CompletionRequestContext) {
+    this._adapter = adapter
+    this._tools = req.validated.tools
+    this._choice = req.validated.toolChoice
+    this._stopSequences = req.validated.stopSequences
+    this._stopWindow = req.validated.stopSequences.reduce(
+      (maxLen, item) => Math.max(maxLen, item.length),
+      0,
+    )
+    this._promptOpensThink = req.promptOpensThink
+    this._onText = req.onText
+    this._onTool = req.onTool
+    const hasTools = this._tools.length > 0 && this._choice !== 'none'
+    this.canStreamText =
+      this._onText !== undefined &&
+      req.validated.responseFormat === null &&
+      !hasTools
+    this.canStreamParsedText =
+      this._onText !== undefined &&
+      req.validated.responseFormat === null &&
+      hasTools
+  }
+
+  async emitProgress(current: readonly number[]): Promise<boolean> {
+    const partialMessage = await this._emitPartialToolCalls(current)
+    if (this.canStreamParsedText) {
+      return this._emitParsedContent(partialMessage)
+    }
+    if (this._stopWindow === 0 && !this.canStreamText) {
+      return false
+    }
+    return this._emitRawTextProgress(current)
+  }
+
+  emitRemainingText(streamText: string): void {
+    if (
+      (this.canStreamText || this.canStreamParsedText) &&
+      streamText.startsWith(this.lastText)
+    ) {
+      const tail = streamText.slice(this.lastText.length)
+      if (tail.length > 0 && this._onText !== undefined) {
+        this._onText(tail)
+      }
+      return
+    }
+    if (this.canStreamParsedText && this.lastText.length > 0) {
+      throw new AdapterError(
+        'Final visible content changed after partial output',
+        502,
+        'invalid_model_output',
+      )
+    }
+  }
+
+  finalizeToolCalls(
+    nativeCalls: readonly unknown[],
+    stopped: boolean,
+    stderrWrite: (s: string) => void,
+  ): ToolCallResult[] {
+    if (nativeCalls.length === 0 || this._choice === 'none') {
+      if (this.streamedTools.size > 0) {
+        throw new AdapterError(
+          'A partial tool call was truncated before completion',
+          502,
+          'incomplete_completion',
+        )
+      }
+      return []
+    }
+    if (!stopped || this.stoppedBySequence) {
+      throw new AdapterError(
+        'Guest reached its output limit before the tool call ended',
+        502,
+        'incomplete_completion',
+      )
+    }
+    const toolCalls: ToolCallResult[] = []
+    for (const call of nativeCalls) {
+      toolCalls.push(
+        this._finalizeSingleToolCall(call, toolCalls.length, stderrWrite),
+      )
+    }
+    if (this.streamedTools.size > toolCalls.length) {
+      throw new AdapterError(
+        'A streamed tool call was missing from the final response',
+        502,
+        'invalid_model_output',
+      )
+    }
+    return toolCalls
+  }
+
+  private _finalizeSingleToolCall(
+    call: unknown,
+    index: number,
+    stderrWrite: (s: string) => void,
+  ): ToolCallResult {
+    const parsedCall = parseToolCallOutput(call, this._tools, this._choice)
+    if (!parsedCall.schemaValid) {
+      stderrWrite(`metal-tool-schema-mismatch name=${parsedCall.name}\n`)
+    }
+    const state = this.streamedTools.get(index)
+    let callId: string
+    let nameDelta: string
+    let argumentsDelta: string
+    if (state !== undefined) {
+      if (
+        !parsedCall.name.startsWith(state.name) ||
+        !parsedCall.argumentsText.startsWith(state.arguments)
+      ) {
+        throw new AdapterError(
+          'Final tool call changed after partial output',
+          502,
+          'invalid_model_output',
+        )
+      }
+      if (!parsedCall.argumentsText.startsWith(state.emittedArguments)) {
+        throw new AdapterError(
+          'Final tool arguments changed after partial output',
+          502,
+          'invalid_model_output',
+        )
+      }
+      callId = state.id
+      nameDelta = parsedCall.name.slice(state.emittedName.length)
+      argumentsDelta = parsedCall.argumentsText.slice(
+        state.emittedArguments.length,
+      )
+    } else {
+      callId = generateToolCallId()
+      nameDelta = parsedCall.name
+      argumentsDelta = parsedCall.argumentsText
+    }
+    if (
+      this._onTool !== undefined &&
+      (nameDelta.length > 0 || argumentsDelta.length > 0)
+    ) {
+      this._onTool(
+        index,
+        callId,
+        nameDelta,
+        argumentsDelta,
+        state === undefined || state.emittedName.length === 0,
+      )
+    }
+    return {
+      id: callId,
+      name: parsedCall.name,
+      arguments: parsedCall.arguments,
+    }
+  }
+
+  private async _emitPartialToolCalls(
+    currentTokens: readonly number[],
+  ): Promise<Record<string, unknown> | null> {
+    if (this._tools.length === 0 || this._choice === 'none') {
+      return null
+    }
+    const visible = stripTrailingStopToken(currentTokens)
+    if (
+      visible.length === 0 ||
+      (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID))
+    ) {
+      return null
+    }
+    const partial = await this._adapter.tokenizerRequest('parse-chat', {
+      tokens: visible,
+      partial: true,
+    })
+    return this._processPartialChatMessage(partial['message'])
+  }
+
+  private _processPartialChatMessage(
+    rawMessage: unknown,
+  ): Record<string, unknown> | null {
+    if (!isRecord(rawMessage)) {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial chat',
+        502,
+        'tokenizer_error',
+      )
+    }
+    const rawCalls = Object.hasOwn(rawMessage, 'tool_calls')
+      ? rawMessage['tool_calls']
+      : []
+    if (rawCalls === null || rawCalls === undefined) {
+      return null
+    }
+    if (!Array.isArray(rawCalls)) {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial tool calls',
+        502,
+        'tokenizer_error',
+      )
+    }
+    if (rawCalls.length > 128) {
+      throw new AdapterError(
+        'Guest emitted too many partial tool calls',
+        502,
+        'invalid_model_output',
+      )
+    }
+    const allowedNames = resolveAllowedToolNames(this._tools, this._choice)
+    for (let index = 0; index < rawCalls.length; index++) {
+      this._updatePartialToolCall(index, rawCalls[index], allowedNames)
+    }
+    return rawMessage
+  }
+
+  private _updatePartialToolCall(
+    index: number,
+    call: unknown,
+    allowedNames: readonly string[],
+  ): void {
+    const { name, argumentsText } = this._parsePartialToolFields(call)
+    let state = this.streamedTools.get(index)
+    if (state === undefined) {
+      state = {
+        id: generateToolCallId(),
+        name: '',
+        arguments: '',
+        emittedName: '',
+        emittedArguments: '',
+      }
+      this.streamedTools.set(index, state)
+    }
+    if (
+      name.length > 0 &&
+      !allowedNames.some(candidate => candidate.startsWith(name))
+    ) {
+      throw new AdapterError(
+        'Guest started an undeclared tool name',
+        502,
+        'invalid_model_output',
+      )
+    }
+    if (!name.startsWith(state.name)) {
+      throw new AdapterError(
+        'Guest tool name changed during streaming',
+        502,
+        'invalid_model_output',
+      )
+    }
+    if (!argumentsText.startsWith(state.arguments)) {
+      throw new AdapterError(
+        'Guest tool arguments changed during streaming',
+        502,
+        'invalid_model_output',
+      )
+    }
+    state.name = name
+    state.arguments = argumentsText
+    if (name.length === 0) {
+      return
+    }
+    this._emitPartialToolDelta(index, state, name, argumentsText)
+  }
+
+  private _parsePartialToolFields(call: unknown): {
+    readonly name: string
+    readonly argumentsText: string
+  } {
+    if (!isRecord(call)) {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial tool call',
+        502,
+        'tokenizer_error',
+      )
+    }
+    const fn = isRecord(call['function']) ? call['function'] : call
+    const name = Object.hasOwn(fn, 'name') ? fn['name'] : ''
+    let rawArgs = Object.hasOwn(fn, 'arguments') ? fn['arguments'] : ''
+    if (typeof name !== 'string') {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial tool name',
+        502,
+        'tokenizer_error',
+      )
+    }
+    if (isRecord(rawArgs)) {
+      rawArgs = JSON.stringify(rawArgs)
+    }
+    if (typeof rawArgs !== 'string') {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial tool arguments',
+        502,
+        'tokenizer_error',
+      )
+    }
+    return { name, argumentsText: rawArgs }
+  }
+
+  private _emitPartialToolDelta(
+    index: number,
+    state: StreamedToolState,
+    name: string,
+    argumentsText: string,
+  ): void {
+    if (!name.startsWith(state.emittedName)) {
+      throw new AdapterError(
+        'Guest tool name is not monotonic',
+        502,
+        'invalid_model_output',
+      )
+    }
+    if (!argumentsText.startsWith(state.emittedArguments)) {
+      throw new AdapterError(
+        'Guest tool arguments are not monotonic',
+        502,
+        'invalid_model_output',
+      )
+    }
+    const nameDelta = name.slice(state.emittedName.length)
+    const argumentsDelta = argumentsText.slice(state.emittedArguments.length)
+    if (
+      this._onTool !== undefined &&
+      (nameDelta.length > 0 || argumentsDelta.length > 0)
+    ) {
+      this._onTool(
+        index,
+        state.id,
+        nameDelta,
+        argumentsDelta,
+        state.emittedName.length === 0,
+      )
+      state.emittedName = name
+      state.emittedArguments = argumentsText
+    }
+  }
+
+  private _emitParsedContent(
+    partialMessage: Record<string, unknown> | null,
+  ): boolean {
+    const rawContent =
+      partialMessage !== null && Object.hasOwn(partialMessage, 'content')
+        ? partialMessage['content']
+        : ''
+    if (typeof rawContent !== 'string') {
+      throw new AdapterError(
+        'Tokenizer returned malformed partial content',
+        502,
+        'tokenizer_error',
+      )
+    }
+    if (!rawContent.startsWith(this.lastText)) {
+      throw new AdapterError(
+        'Guest visible content changed during streaming',
+        502,
+        'invalid_model_output',
+      )
+    }
+    const stopIdx = findEarliestStopIndex(rawContent, this._stopSequences)
+    if (stopIdx >= 0) {
+      this.stoppedBySequence = true
+      this._emitTextDelta(rawContent.slice(0, stopIdx), true)
+      return true
+    }
+    const safeLen =
+      this._stopWindow === 0
+        ? rawContent.length
+        : Math.max(0, rawContent.length - this._stopWindow + 1)
+    this._emitTextDelta(rawContent.slice(0, safeLen), true)
+    return false
+  }
+
+  private async _emitRawTextProgress(
+    current: readonly number[],
+  ): Promise<boolean> {
+    const visible =
+      current.length > 0 && STOP_TOKEN_IDS.has(current[current.length - 1]!)
+        ? current.slice(0, -1)
+        : current
+    if (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID)) {
+      return false
+    }
+    const rawDecoded = (await this._incrementalDecode(visible)).replace(
+      /\ufffd+$/u,
+      '',
+    )
+    const [decoded, thinkDone] = stripThinking(
+      rawDecoded,
+      this._promptOpensThink,
+    )
+    if (!thinkDone) {
+      return false
+    }
+    const stopIdx = findEarliestStopIndex(decoded, this._stopSequences)
+    if (stopIdx >= 0) {
+      this.stoppedBySequence = true
+      this._emitTextDelta(decoded.slice(0, stopIdx), this.canStreamText)
+      return true
+    }
+    const safeLen =
+      this._stopWindow === 0
+        ? decoded.length
+        : Math.max(0, decoded.length - this._stopWindow + 1)
+    this._emitTextDelta(decoded.slice(0, safeLen), this.canStreamText)
+    return false
+  }
+
+  private async _incrementalDecode(
+    visible: readonly number[],
+  ): Promise<string> {
+    if (visible.length === this._decodedRawLen) {
+      return this._decodedRawCache
+    }
+    if (
+      visible.length > this._decodedRawLen &&
+      this._decodedRawLen >= 8 &&
+      visible.length - this._decodedRawLen <= 16
+    ) {
+      const ctxStart = this._decodedRawLen - 4
+      const ctxBase = await this._adapter.decode(
+        visible.slice(ctxStart, this._decodedRawLen),
+      )
+      if (ctxBase.length > 0 && this._decodedRawCache.endsWith(ctxBase)) {
+        const ctxFull = await this._adapter.decode(visible.slice(ctxStart))
+        if (ctxFull.startsWith(ctxBase)) {
+          this._decodedRawCache += ctxFull.slice(ctxBase.length)
+          this._decodedRawLen = visible.length
+          return this._decodedRawCache
+        }
+      }
+    }
+    const decoded = await this._adapter.decode(visible)
+    this._decodedRawCache = decoded
+    this._decodedRawLen = visible.length
+    return decoded
+  }
+
+  private _emitTextDelta(safeText: string, shouldEmit: boolean): void {
+    if (!safeText.startsWith(this.lastText)) {
+      return
+    }
+    const delta = safeText.slice(this.lastText.length)
+    if (delta.length > 0 && shouldEmit && this._onText !== undefined) {
+      this._onText(delta)
+    }
+    this.lastText = safeText
+  }
+}
+
+export class MetalAdapter {
+  readonly guestDir: string
+  readonly context: number
+  readonly modelPath: string | null
+  readonly prefixCache: PrefixCacheManager
+  readonly lock = new AsyncLock()
+  readonly transactionLock = new AsyncLock()
+
+  lockTimeoutMs: number
+  draftModelPath: string | null
+  lastPromptOpensThink = false
+
+  private readonly _explicitDraftModel: string | null
+  private readonly _tokenizerBin: string | null
+  private readonly _waitForStageFilePath: string | null
+  private readonly _stageWaitTimeoutMs: number
+  private readonly _startWarmGuest: boolean
+  private readonly _guestLauncherPath: string
+  private readonly _devKvmPath: string | null
+  private readonly _deadlineMs: number
+  private readonly _tokenizerFactory:
+    | ((executable: string, model: string) => Promise<TokenizerClient>)
+    | undefined
+  private readonly _spawnImpl: SpawnLike
+  private readonly _env: NodeJS.ProcessEnv
+  private readonly _stdoutWrite: (s: string) => void
+  private readonly _stderrWrite: (s: string) => void
+  private readonly _nodeBin: string
+  private readonly _kvmBin: string | null | undefined
+
+  private _tokenizer: TokenizerClient | TokenizerFn | null
+  private _initialized = false
+  private _activeChild: ChildProcess | null = null
+  private _warmProc: ChildProcess | null = null
+  private _warmReader: LineReader | null = null
+  private _warmSamplerFd: number | null = null
+  private _warmSamplerPath: string | null = null
+  private _warmVcpus: number | null = null
+  private _warmIsa: string | null = null
+  private readonly _warmBootLock = new AsyncLock()
+  private _warmBootPromise: Promise<void> | null = null
+
+  private _pendingHintTokens: number[] = []
+  private _pendingHintKey: string | null = null
+  private readonly _seededHintKeys = new Set<string>()
+  private _activeDraftHints: number[][] = []
+  private readonly _hintSequencesCache = new Map<string, number[][]>()
+
+  private _lastTemplateKey: string | null = null
+  private _lastTemplateTokens: number[] | null = null
+  private _lastTemplateOpensThink = false
+  private readonly _staticProbeCache = new Map<string, number[]>()
+  private _lastStaticProbeUsedIpc = false
+
+  private _pendingReasoningBudget = 0
+  private _pendingEndThinkToken = 0
+
+  static resolveDraftModelPath(
+    guestDir: string,
+    draftModel: string | null | undefined = null,
+    env: NodeJS.ProcessEnv = process.env,
+  ): string | null {
+    if ((env['AIAH_METAL_DISABLE_DRAFT'] ?? '').toLowerCase() === 'true') {
+      return null
+    }
+    if (draftModel !== null && draftModel !== undefined) {
+      return isRegularFile(draftModel) ? draftModel : null
+    }
+    const mtpCandidate = join(guestDir, 'mtp.bin')
+    if (isRegularFile(mtpCandidate)) {
+      return mtpCandidate
+    }
+    const draftCandidate = join(guestDir, 'draft.gguf')
+    if (isRegularFile(draftCandidate)) {
+      return draftCandidate
+    }
+    return null
+  }
+
+  static async create(options: MetalAdapterOptions): Promise<MetalAdapter> {
+    const adapter = new MetalAdapter(options)
+    try {
+      await adapter.init()
+      return adapter
+    } catch (error: unknown) {
+      await adapter.close()
+      throw error
+    }
+  }
+
+  constructor(options: MetalAdapterOptions) {
+    this._env = options.env ?? process.env
+    this.guestDir = options.guestDir
+    this.context = options.context ?? DEFAULT_CONTEXT
+    this.modelPath = options.model ?? null
+    this._explicitDraftModel = options.draftModel ?? null
+    this.draftModelPath = MetalAdapter.resolveDraftModelPath(
+      this.guestDir,
+      this._explicitDraftModel,
+      this._env,
+    )
+    this._tokenizerBin = options.tokenizerBin ?? null
+    this._tokenizer = options.tokenizer ?? null
+    this._tokenizerFactory = options.tokenizerFactory
+    this._waitForStageFilePath = options.waitForStageFile ?? null
+    this._startWarmGuest = options.startWarmGuest ?? false
+    const timing = resolveTimingConfig(options)
+    this._stageWaitTimeoutMs = timing.stageWaitTimeoutMs
+    this.lockTimeoutMs = timing.lockTimeoutMs
+    this._guestLauncherPath = timing.guestLauncherPath
+    this._deadlineMs = timing.deadlineMs
+    const io = resolveRuntimeIo(options, this._env)
+    this._spawnImpl = io.spawnImpl
+    this._stdoutWrite = io.stdoutWrite
+    this._stderrWrite = io.stderrWrite
+    this._nodeBin = io.nodeBin
+    this._kvmBin = options.kvmBin
+    this._devKvmPath = resolveDevKvmPath(options)
+
+    this.prefixCache = new PrefixCacheManager({
+      context: this.context,
+      modelPath: this.modelPath,
+      prefixCacheDir: resolvePrefixCacheDir(options, this._env),
+      asyncPersist: options.asyncPersist ?? false,
+      canUseWarmGuest: () => this.canUseWarmGuest(),
+      isMtpActive: () => this.isMtpActive(),
+      warmBridge: this._createWarmBridge(),
+    })
+  }
+
+  get warmGuestAlive(): boolean {
+    return this._warmProc !== null && !isChildExited(this._warmProc)
+  }
+
+  get warmVcpus(): number | null {
+    return this._warmVcpus
+  }
+
+  get warmIsa(): string | null {
+    return this._warmIsa
+  }
+
+  get lastCachedTokens(): number {
+    return this.prefixCache.lastCachedTokens
+  }
+
+  set lastCachedTokens(value: number) {
+    this.prefixCache.lastCachedTokens = value
+  }
+
+  get highRamPath(): string | null {
+    return this.prefixCache.highRamPath
+  }
+
+  get highRamFd(): number | null {
+    return this.prefixCache.highRamFd
+  }
+
+  async init(): Promise<void> {
+    if (this._initialized) {
+      return
+    }
+    if (this.modelPath === null) {
+      this._initialized = true
+      return
+    }
+    this._refreshModelMetadata(this.modelPath)
+    this._allocateHighRam()
+    try {
+      if (
+        this._waitForStageFilePath !== null &&
+        this._waitForStageFilePath.length > 0
+      ) {
+        await this._initWithStageWait(
+          this.modelPath,
+          this._waitForStageFilePath,
+        )
+      } else {
+        await this._initWithoutStageWait()
+      }
+      this._initialized = true
+    } catch (error: unknown) {
+      await this._cleanupFailedInit()
+      throw error
+    }
+  }
+
+  isMtpActive(): boolean {
+    if (this.draftModelPath === null || this.draftModelPath.length === 0) {
+      return false
+    }
+    if (
+      (this._env['AIAH_METAL_DISABLE_DRAFT'] ?? '').toLowerCase() === 'true'
+    ) {
+      return false
+    }
+    return (
+      basename(this.draftModelPath).endsWith('mtp.bin') &&
+      isRegularFile(this.draftModelPath)
+    )
+  }
+
+  canUseWarmGuest(): boolean {
+    if ((this._env['AIAH_METAL_WARM_GUEST'] ?? '1') === '0') {
+      return false
+    }
+    if ((this._env['AIAH_METAL_VMM'] ?? '') === 'qemu') {
+      return false
+    }
+    if (this.modelPath === null || this.prefixCache.highRamPath === null) {
+      return false
+    }
+    const kvmBin = this._resolveKvmBin()
+    if (kvmBin === null || !isExecutableFile(kvmBin)) {
+      return false
+    }
+    if (this._devKvmPath !== null && !existsSync(this._devKvmPath)) {
+      return false
+    }
+    return isRegularFile(join(this.guestDir, 'aiah-metal.elf'))
+  }
+
+  startWarmGuestBackground(): Promise<void> | null {
+    if (!this.canUseWarmGuest()) {
+      return null
+    }
+    if (this._warmBootPromise !== null) {
+      return this._warmBootPromise
+    }
+    if (this.warmGuestAlive) {
+      return null
+    }
+    const promise = this._ensureWarmGuest()
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        this._stderrWrite(
+          `metal-warm-preboot-failed error=${formatErrorMessage(error)}\n`,
+        )
+      })
+      .finally(() => {
+        if (this._warmBootPromise === promise) {
+          this._warmBootPromise = null
+        }
+      })
+    this._warmBootPromise = promise
+    return promise
+  }
+
+  invalidatePrefixCache(): void {
+    this.prefixCache.invalidate()
+  }
+
+  async close(): Promise<void> {
+    await this.prefixCache.joinPersist()
+    await this._awaitWarmBootTimeout()
+    await this._closeWarmGuest()
+    if (this._activeChild !== null) {
+      killChildGroup(this._activeChild, 'SIGKILL')
+      this._activeChild = null
+    }
+    if (isTokenizerClient(this._tokenizer)) {
+      try {
+        await this._tokenizer.close()
+      } catch {}
+    }
+    this._tokenizer = null
+    this.prefixCache.invalidate()
+    this._releaseHighRam()
+  }
+
+  async tokenizerRequest(
+    op: string,
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (isTokenizerClient(this._tokenizer)) {
+      return this._tokenizer.request({ op, ...payload })
+    }
+    if (typeof this._tokenizer === 'function') {
+      return this._tokenizer(op, payload)
+    }
+    throw new AdapterError(
+      'Tokenizer is not initialized',
+      502,
+      'tokenizer_error',
+    )
+  }
+
+  async tokenizePrompt(
+    messages: unknown,
+    responseFormat: unknown = null,
+    tools: readonly NormalizedTool[] | null = null,
+    toolChoice: string | null = null,
+    parallelToolCalls = true,
+  ): Promise<number[]> {
+    const templatePayload = buildTemplatePayload(
+      messages,
+      responseFormat,
+      tools,
+      toolChoice,
+      parallelToolCalls,
+    )
+    let templateKey: string | null = null
+    if (isTokenizerClient(this._tokenizer)) {
+      templateKey = stableStringify(templatePayload)
+      if (
+        templateKey === this._lastTemplateKey &&
+        this._lastTemplateTokens !== null
+      ) {
+        this.lastPromptOpensThink = this._lastTemplateOpensThink
+        return [...this._lastTemplateTokens]
+      }
+    }
+    const opensThink = await this._applyPromptTemplate(
+      templatePayload as unknown as Record<string, unknown>,
+    )
+    const encoded = await this.tokenizerRequest('prompt-tokens', {})
+    const rawTokens = encoded['tokens']
+    if (
+      !Array.isArray(rawTokens) ||
+      rawTokens.length === 0 ||
+      rawTokens.some(
+        (t): boolean => typeof t !== 'number' || !Number.isInteger(t) || t < 0,
+      )
+    ) {
+      throw new AdapterError(
+        'Tokenizer helper returned invalid token IDs',
+        502,
+        'tokenizer_error',
+      )
+    }
+    const tokens = rawTokens as number[]
+    if (templateKey !== null) {
+      this._lastTemplateKey = templateKey
+      this._lastTemplateTokens = [...tokens]
+      this._lastTemplateOpensThink = opensThink
+    }
+    return tokens
+  }
+
+  async promptTokens(body: unknown): Promise<number> {
+    if (!isRecord(body)) {
+      throw new AdapterError('Request body must be a JSON object')
+    }
+    const messages = body['messages']
+    if (!Array.isArray(messages)) {
+      throw new AdapterError('messages must be a list')
+    }
+    const acquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!acquired) {
+      throw new AdapterError('The metal guest is busy', 503, 'server_busy')
+    }
+    try {
+      const tools = normalizeTools(body['tools'])
+      const rawChoice = Object.hasOwn(body, 'tool_choice')
+        ? body['tool_choice']
+        : 'auto'
+      const choice = normalizeToolChoice(tools, rawChoice)
+      const parallel = Object.hasOwn(body, 'parallel_tool_calls')
+        ? body['parallel_tool_calls']
+        : true
+      if (typeof parallel !== 'boolean') {
+        throw new AdapterError('parallel_tool_calls must be a boolean')
+      }
+      const tokens = await this.tokenizePrompt(
+        messages,
+        body['response_format'] ?? null,
+        tools,
+        choice,
+        parallel,
+      )
+      return tokens.length
+    } finally {
+      this.transactionLock.release()
+    }
+  }
+
+  async decode(tokens: readonly number[]): Promise<string> {
+    const result = await this.tokenizerRequest('detokenize', {
+      tokens: [...tokens],
+    })
+    const content = result['content']
+    if (typeof content !== 'string') {
+      throw new AdapterError(
+        'Tokenizer helper did not return decoded text',
+        502,
+        'tokenizer_error',
+      )
+    }
+    return content
+  }
+
+  async staticPrefixCheckpoint(
+    messages: unknown,
+    responseFormat: unknown = null,
+    tools: readonly NormalizedTool[] | null = null,
+    toolChoice: string | null = null,
+    parallelToolCalls = true,
+    fullTokens: readonly number[] | null = null,
+  ): Promise<number> {
+    this._lastStaticProbeUsedIpc = false
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return 0
+    }
+    const leadingMessages = this._extractLeadingSystemMessages(messages)
+    const hasTools = tools !== null && tools.length > 0
+    const hasFormat = responseFormat !== null && responseFormat !== undefined
+    if (leadingMessages.length === 0 && !hasTools && !hasFormat) {
+      return 0
+    }
+    const probeMessages = [...leadingMessages, { role: 'user', content: '' }]
+    const staticTokens = await this._resolveStaticProbeTokens(
+      probeMessages,
+      responseFormat,
+      tools,
+      toolChoice,
+      parallelToolCalls,
+    )
+    if (staticTokens === null) {
+      return 0
+    }
+    const resolvedFull =
+      fullTokens ??
+      (await this.tokenizePrompt(
+        messages,
+        responseFormat,
+        tools,
+        toolChoice,
+        parallelToolCalls,
+      ))
+    return alignStaticCheckpoint(staticTokens, resolvedFull)
+  }
+
+  async generate(
+    tokens: readonly number[],
+    count: number,
+    options: GenerateOptions = {},
+  ): Promise<number[]> {
+    if (tokens.length + count - 1 > this.context) {
+      throw new AdapterError(
+        `Request exceeds the ${this.context}-token guest context`,
+        400,
+        'context_length_exceeded',
+      )
+    }
+    if (!this.lock.tryAcquire()) {
+      throw new AdapterError('The metal guest is busy', 503, 'server_busy')
+    }
+    const ctx = this._createGenerateContext(tokens, count, options)
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null
+    let cleanupCancel: (() => void) | null = null
+    try {
+      const hints = this._consumePendingHints()
+      if (ctx.useWarm) {
+        await this._prepareWarmRun(
+          ctx,
+          hints.activeHints,
+          hints.hintTokens,
+          hints.hintKey,
+        )
+      } else {
+        await this._prepareColdRun(ctx, hints.activeHints)
+      }
+      this._activeChild = ctx.proc
+      cleanupCancel = this._attachCancelMonitor(ctx, options.signal)
+      deadlineTimer = this._startDeadlineTimer(ctx)
+      await this._sendRunTrigger(ctx)
+      await this._runGuestOutputLoop(ctx)
+      return await this._finalizeGenerateRun(ctx, deadlineTimer)
+    } catch (error: unknown) {
+      return await this._handleGenerateError(ctx, error)
+    } finally {
+      cleanupCancel?.()
+      if (deadlineTimer !== null) {
+        clearTimeout(deadlineTimer)
+      }
+      if (!ctx.useWarm) {
+        ctx.reader?.close()
+      }
+      this._activeChild = null
+      this._emitTelemetry(ctx)
+      safeUnlinkSync(ctx.samplerPath)
+      this.lock.release()
+    }
+  }
+
+  async completion(
+    body: unknown,
+    callbacks?: CompletionCallbacks,
+  ): Promise<CompletionResult> {
+    const acquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!acquired) {
+      throw new AdapterError('The metal guest is busy', 503, 'server_busy')
+    }
+    if (this.prefixCache.isMachineInFlight()) {
+      this.invalidatePrefixCache()
+    }
+    try {
+      const result = await this._completion(body, callbacks)
+      if (this.prefixCache.isMachineInFlight()) {
+        await this.prefixCache.commitPrefixCache()
+      }
+      return result
+    } catch (error: unknown) {
+      await this._handleCompletionError(error)
+      throw error
+    } finally {
+      this.transactionLock.release()
+    }
+  }
+
+  private _resolveKvmBin(): string | null {
+    if (this._kvmBin !== undefined) {
+      return this._kvmBin
+    }
+    const raw = this._env['AIAH_METAL_KVM_BIN']
+    return raw !== undefined && raw.length > 0 ? raw : null
+  }
+
+  private _refreshModelMetadata(modelPath: string): void {
+    const identity = getModelIdentity(modelPath)
+    const modelSize = Number(identity[2])
+    this.prefixCache.prefixModelIdentity = identity
+    this.prefixCache.highRamBytes = CACHE_ALIAS_BYTES
+    this.prefixCache.checkpointMarkerOffset = checkpointMarkerOffset(modelSize)
+    this.prefixCache.prefixCacheEnabled = computePrefixCacheEnabled(
+      this.context,
+      modelSize,
+    )
+  }
+
+  private _allocateHighRam(): void {
+    const { fd, path } = createTempFileSync(
+      samplerTempDir(),
+      'aiah-metal-high-',
+      CACHE_ALIAS_BYTES,
+    )
+    this.prefixCache.highRamFd = fd
+    this.prefixCache.highRamPath = path
+    this.prefixCache.highRamBytes = CACHE_ALIAS_BYTES
+  }
+
+  private _releaseHighRam(): void {
+    safeCloseFd(this.prefixCache.highRamFd)
+    this.prefixCache.highRamFd = null
+    safeUnlinkSync(this.prefixCache.highRamPath)
+    this.prefixCache.highRamPath = null
+  }
+
+  private async _initTokenizer(): Promise<void> {
+    if (this._tokenizer !== null) {
+      return
+    }
+    if (this._tokenizerBin === null || this.modelPath === null) {
+      throw new Error('tokenizerBin and model are required to start tokenizer')
+    }
+    if (this._tokenizerFactory !== undefined) {
+      this._tokenizer = await this._tokenizerFactory(
+        this._tokenizerBin,
+        this.modelPath,
+      )
+      return
+    }
+    this._tokenizer = await TokenizerProcess.spawn(
+      this._tokenizerBin,
+      this.modelPath,
+      { spawnImpl: this._spawnImpl },
+    )
+  }
+
+  private async _waitForStageFile(stageFilePath: string): Promise<void> {
+    const deadline = performance.now() + this._stageWaitTimeoutMs
+    while (!existsSync(stageFilePath)) {
+      if (performance.now() >= deadline) {
+        throw new Error(`Timed out waiting for stage file: ${stageFilePath}`)
+      }
+      await delay(STAGE_POLL_INTERVAL_MS)
+    }
+  }
+
+  private async _initWithStageWait(
+    modelPath: string,
+    stageFilePath: string,
+  ): Promise<void> {
+    // Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
+    // up in parallel while guest ELF / MTP staging finishes.
+    await this._initTokenizer()
+    await this._waitForStageFile(stageFilePath)
+    // Refresh model stat identity AFTER staging/download finishes, since
+    // download-model updates model.gguf mtime while writing ranges 1..N.
+    this._refreshModelMetadata(modelPath)
+    this.draftModelPath = MetalAdapter.resolveDraftModelPath(
+      this.guestDir,
+      this._explicitDraftModel,
+      this._env,
+    )
+    if (
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.prefixCacheDir !== null
+    ) {
+      this.prefixCache.loadPersistentPrefixCache()
+    }
+    if (this._startWarmGuest) {
+      this.startWarmGuestBackground()
+    }
+  }
+
+  private async _initWithoutStageWait(): Promise<void> {
+    if (
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.prefixCacheDir !== null
+    ) {
+      this.prefixCache.loadPersistentPrefixCache()
+    }
+    if (this._startWarmGuest) {
+      this.startWarmGuestBackground()
+    }
+    await this._initTokenizer()
+  }
+
+  private async _cleanupFailedInit(): Promise<void> {
+    await this._awaitWarmBootTimeout()
+    await this._closeWarmGuest()
+    if (isTokenizerClient(this._tokenizer)) {
+      try {
+        await this._tokenizer.close()
+      } catch {}
+    }
+    this._tokenizer = null
+    this._releaseHighRam()
+  }
+
+  private async _awaitWarmBootTimeout(): Promise<void> {
+    const pending = this._warmBootPromise
+    if (pending === null) {
+      return
+    }
+    await Promise.race([pending, delay(WARM_BOOT_CLOSE_WAIT_MS)])
+  }
+
+  private _createWarmBridge(): WarmGuestSyncBridge {
+    return {
+      isWarmAlive: () => this.warmGuestAlive,
+      syncFileIn: (filePath, slices, checkpoint = 0) =>
+        this._warmSyncCommand(
+          formatSyncFileInCmd(checkpoint, filePath, slices),
+        ),
+      syncInBatch: slices =>
+        this._warmSyncCommand(formatSyncInBatchCmd(slices)),
+      syncOutBatch: slices =>
+        this._warmSyncCommand(formatSyncOutBatchCmd(slices)),
+      syncDraftInSlices: (filePath, slices) =>
+        this._warmSyncCommand(
+          formatDraftSlicesCmd('sync-draft-in-slices', filePath, slices),
+        ),
+      syncDraftOutSlices: (filePath, slices) =>
+        this._warmSyncCommand(
+          formatDraftSlicesCmd('sync-draft-out-slices', filePath, slices),
+        ),
+    }
+  }
+
+  private async _warmSyncCommand(cmd: string): Promise<boolean> {
+    const proc = this._warmProc
+    const reader = this._warmReader
+    if (
+      proc === null ||
+      reader === null ||
+      isChildExited(proc) ||
+      proc.stdin === null
+    ) {
+      return false
+    }
+    try {
+      await writeStdinAsync(proc.stdin, cmd)
+      const reply = await reader.readLine()
+      return reply !== null && reply.trim() === 'synced'
+    } catch {
+      return false
+    }
+  }
+
+  private async _closeWarmGuest(): Promise<void> {
+    await this._warmBootLock.acquire()
+    try {
+      await this._closeWarmGuestLocked()
+    } finally {
+      this._warmBootLock.release()
+    }
+  }
+
+  private async _closeWarmGuestLocked(): Promise<void> {
+    const proc = this._warmProc
+    const reader = this._warmReader
+    this._warmProc = null
+    this._warmReader = null
+    this._warmVcpus = null
+    this._warmIsa = null
+    this._pendingHintTokens = []
+    this._pendingHintKey = null
+    this._seededHintKeys.clear()
+    this._activeDraftHints = []
+    this.prefixCache.onWarmGuestClosed(proc !== null)
+
+    reader?.close()
+    if (proc !== null) {
+      await this._terminateWarmProc(proc)
+    }
+    safeCloseFd(this._warmSamplerFd)
+    this._warmSamplerFd = null
+    safeUnlinkSync(this._warmSamplerPath)
+    this._warmSamplerPath = null
+  }
+
+  private async _terminateWarmProc(proc: ChildProcess): Promise<void> {
+    if (!isChildExited(proc)) {
+      if (proc.stdin !== null && !proc.stdin.destroyed) {
+        try {
+          await writeStdinAsync(proc.stdin, 'quit\n')
+        } catch {}
+        try {
+          proc.stdin.end()
+        } catch {}
+      }
+      const graceful = await waitForChildExit(proc, WARM_CLOSE_GRACE_MS)
+      if (!graceful.exited && !isChildExited(proc)) {
+        killChildGroup(proc, 'SIGKILL')
+        await waitForChildExit(proc, WARM_CLOSE_GRACE_MS)
+      }
+    }
+    destroyPipes(proc)
+  }
+
+  private async _ensureWarmGuest(): Promise<{
+    readonly proc: ChildProcess
+    readonly reader: LineReader
+  }> {
+    await this._warmBootLock.acquire()
+    try {
+      return await this._ensureWarmGuestLocked()
+    } finally {
+      this._warmBootLock.release()
+    }
+  }
+
+  private async _ensureWarmGuestLocked(): Promise<{
+    readonly proc: ChildProcess
+    readonly reader: LineReader
+  }> {
+    if (
+      this._warmProc !== null &&
+      this._warmReader !== null &&
+      !isChildExited(this._warmProc)
+    ) {
+      return { proc: this._warmProc, reader: this._warmReader }
+    }
+    if (
+      this._warmProc !== null ||
+      this._warmSamplerFd !== null ||
+      this._warmSamplerPath !== null
+    ) {
+      await this._closeWarmGuestLocked()
+    }
+    const { proc, reader } = this._spawnWarmGuest()
+    this._warmProc = proc
+    this._warmReader = reader
+    const ready = await this._readUntilGuestReady(reader)
+    if (!ready) {
+      await this._closeWarmGuestLocked()
+      throw new AdapterError(
+        'Persistent metal guest failed to boot',
+        502,
+        'guest_error',
+      )
+    }
+    try {
+      await this.prefixCache.hydrateWarmGuest()
+    } catch (error: unknown) {
+      await this._closeWarmGuestLocked()
+      throw error
+    }
+    return { proc, reader }
+  }
+
+  private _openDraftFd(): {
+    readonly draftFd: number | null
+    readonly draftBytes: number
+  } {
+    if (
+      this.draftModelPath === null ||
+      (this._env['AIAH_METAL_DISABLE_DRAFT'] ?? '').toLowerCase() === 'true' ||
+      !isRegularFile(this.draftModelPath)
+    ) {
+      return { draftFd: null, draftBytes: 0 }
+    }
+    const fd = openSync(this.draftModelPath, 'r')
+    const size = fstatSync(fd).size
+    if (size <= 0) {
+      safeCloseFd(fd)
+      return { draftFd: null, draftBytes: 0 }
+    }
+    return { draftFd: fd, draftBytes: size }
+  }
+
+  private _spawnWarmGuest(): {
+    readonly proc: ChildProcess
+    readonly reader: LineReader
+  } {
+    const kvmBin = this._resolveKvmBin()
+    if (kvmBin === null || this.modelPath === null) {
+      throw new AdapterError(
+        'Warm guest KVM binary is unavailable',
+        502,
+        'guest_error',
+      )
+    }
+    const modelFd = openSync(this.modelPath, 'r')
+    let draftFd: number | null = null
+    try {
+      const modelSize = fstatSync(modelFd).size
+      const mappedBytes =
+        Math.floor(modelSize / MODEL_MAPPING_ALIGNMENT) *
+        MODEL_MAPPING_ALIGNMENT
+      const tailRamBytes =
+        modelSize === mappedBytes ? 0 : MODEL_MAPPING_ALIGNMENT
+      const ramSize = LOW_RAM_BELOW_4G + mappedBytes + tailRamBytes
+      const draftInfo = this._openDraftFd()
+      draftFd = draftInfo.draftFd
+      const samplerFile = createTempFileSync(
+        samplerTempDir(),
+        'aiah-metal-warm-',
+        SAMPLER_BYTES,
+      )
+      this._warmSamplerFd = samplerFile.fd
+      this._warmSamplerPath = samplerFile.path
+      const args = buildWarmGuestArgs({
+        guestDir: this.guestDir,
+        context: this.context,
+        mappedBytes,
+        tailRamBytes,
+        ramSize,
+        draftBytes: draftInfo.draftBytes,
+        hasDraft: draftFd !== null,
+        samplerPath: samplerFile.path,
+        highRamPath: this.prefixCache.highRamPath,
+        persistEnabled: this.prefixCache.prefixCacheDir !== null,
+        vcpus: resolveVcpus(this._env),
+      })
+      const stdio: StdioOptions =
+        draftFd !== null
+          ? ['pipe', 'pipe', 'inherit', modelFd, draftFd]
+          : ['pipe', 'pipe', 'inherit', modelFd]
+      const proc = this._spawnImpl(kvmBin, args, {
+        stdio,
+        detached: true,
+        env: this._env,
+      })
+      if (proc.stdin === null || proc.stdout === null) {
+        killChildGroup(proc, 'SIGKILL')
+        throw new AdapterError(
+          'Persistent metal guest failed to boot',
+          502,
+          'guest_error',
+        )
+      }
+      proc.stdin.on('error', () => {})
+      proc.on('error', () => {})
+      return { proc, reader: new LineReader(proc.stdout) }
+    } finally {
+      safeCloseFd(modelFd)
+      safeCloseFd(draftFd)
+    }
+  }
+
+  private async _readUntilGuestReady(reader: LineReader): Promise<boolean> {
+    while (true) {
+      const line = await reader.readLine()
+      if (line === null) {
+        return false
+      }
+      if (line.startsWith('SMP workers ready: ')) {
+        const val = line.slice('SMP workers ready: '.length).trim()
+        if (DECIMAL_RE.test(val)) {
+          this._warmVcpus = Number.parseInt(val, 10)
+        }
+      } else if (line.startsWith('SMP unavailable')) {
+        this._warmVcpus = 1
+      } else if (line.startsWith('ISA: ')) {
+        this._warmIsa = line.slice('ISA: '.length).trim()
+      } else if (line.trim() === 'guest-ready') {
+        return true
+      }
+    }
+  }
+
+  private async _applyPromptTemplate(
+    templatePayload: Record<string, unknown>,
+  ): Promise<boolean> {
+    const template = await this.tokenizerRequest(
+      'apply-template',
+      templatePayload,
+    )
+    const prompt = template['prompt']
+    if (typeof prompt !== 'string') {
+      throw new AdapterError(
+        'Tokenizer helper did not return a rendered prompt',
+        502,
+        'tokenizer_error',
+      )
+    }
+    const opensThink = computeOpensThink(prompt)
+    this.lastPromptOpensThink = opensThink
+    return opensThink
+  }
+
+  private async _restoreTemplateState(
+    messages: unknown,
+    responseFormat: unknown,
+    tools: readonly NormalizedTool[] | null,
+    toolChoice: string | null,
+    parallelToolCalls: boolean,
+    tokens: readonly number[] | null,
+  ): Promise<void> {
+    const templatePayload = buildTemplatePayload(
+      messages,
+      responseFormat,
+      tools,
+      toolChoice,
+      parallelToolCalls,
+    )
+    const templateKey = stableStringify(templatePayload)
+    const opensThink = await this._applyPromptTemplate(
+      templatePayload as unknown as Record<string, unknown>,
+    )
+    this._lastTemplateKey = templateKey
+    this._lastTemplateOpensThink = opensThink
+    this._lastTemplateTokens = tokens !== null ? [...tokens] : null
+  }
+
+  private _extractLeadingSystemMessages(
+    messages: readonly unknown[],
+  ): Array<Record<string, unknown>> {
+    const leading: Array<Record<string, unknown>> = []
+    for (const msg of messages) {
+      if (
+        !isRecord(msg) ||
+        (msg['role'] !== 'system' && msg['role'] !== 'developer')
+      ) {
+        break
+      }
+      leading.push(msg)
+    }
+    return leading
+  }
+
+  private async _resolveStaticProbeTokens(
+    probeMessages: ReadonlyArray<Record<string, unknown>>,
+    responseFormat: unknown,
+    tools: readonly NormalizedTool[] | null,
+    toolChoice: string | null,
+    parallelToolCalls: boolean,
+  ): Promise<number[] | null> {
+    let probeKey: string | null = null
+    if (isTokenizerClient(this._tokenizer)) {
+      probeKey = stableStringify({
+        messages: probeMessages,
+        response_format: responseFormat ?? null,
+        tools: tools ?? null,
+        tool_choice: toolChoice ?? null,
+        parallel_tool_calls: parallelToolCalls,
+      })
+      const cached = this._staticProbeCache.get(probeKey)
+      if (cached !== undefined) {
+        return cached
+      }
+    }
+    this._lastStaticProbeUsedIpc = true
+    let staticTokens: number[]
+    try {
+      staticTokens = await this.tokenizePrompt(
+        probeMessages,
+        responseFormat,
+        tools,
+        toolChoice,
+        parallelToolCalls,
+      )
+    } catch (error: unknown) {
+      if (error instanceof AdapterError) {
+        return null
+      }
+      throw error
+    }
+    if (probeKey !== null) {
+      if (this._staticProbeCache.size >= 64) {
+        this._staticProbeCache.clear()
+      }
+      this._staticProbeCache.set(probeKey, [...staticTokens])
+    }
+    return staticTokens
+  }
+
+  private async _prepareDraftHints(
+    fmt: unknown,
+    tools: readonly NormalizedTool[] | null,
+    choice: string | null,
+    messages?: unknown,
+  ): Promise<void> {
+    this._pendingHintTokens = []
+    this._pendingHintKey = null
+    this._activeDraftHints = []
+    const fragments = buildDraftHintFragments(fmt, tools, choice, messages)
+    if (fragments.length === 0) {
+      return
+    }
+    const key = fragments.join('\0')
+    const cachedSeqs = await this._resolveHintSequences(key, fragments)
+    if (cachedSeqs === null || cachedSeqs.length === 0) {
+      return
+    }
+    this._activeDraftHints = cachedSeqs
+    if (!this.canUseWarmGuest() || this._seededHintKeys.has(key)) {
+      return
+    }
+    if (this._seededHintKeys.size >= 256) {
+      this._seededHintKeys.clear()
+    }
+    const hintTokens = this._packHintTokenBuffer(cachedSeqs)
+    if (hintTokens.length > 0) {
+      this._pendingHintTokens = hintTokens
+      this._pendingHintKey = key
+    }
+  }
+
+  private async _resolveHintSequences(
+    key: string,
+    fragments: readonly string[],
+  ): Promise<number[][] | null> {
+    const existing = this._hintSequencesCache.get(key)
+    if (existing !== undefined) {
+      return existing
+    }
+    let seqs = await this._tokenizeHintFragmentsBatched(fragments)
+    if (seqs === null) {
+      seqs = await this._tokenizeHintFragmentsIndividually(fragments)
+    }
+    if (seqs === null) {
+      return null
+    }
+    if (this._hintSequencesCache.size >= 64) {
+      this._hintSequencesCache.clear()
+    }
+    this._hintSequencesCache.set(key, seqs)
+    return seqs
+  }
+
+  private async _tokenizeHintFragmentsBatched(
+    fragments: readonly string[],
+  ): Promise<number[][] | null> {
+    if (
+      !isTokenizerClient(this._tokenizer) ||
+      fragments.length <= 1 ||
+      fragments.some(frag => frag.includes('<|endoftext|>'))
+    ) {
+      return null
+    }
+    try {
+      const encoded = await this.tokenizerRequest('tokenize', {
+        content: fragments.join('<|endoftext|>'),
+        add_special: false,
+        parse_special: true,
+      })
+      const rawToks = encoded['tokens']
+      if (!Array.isArray(rawToks)) {
+        return null
+      }
+      const groups: number[][] = []
+      let current: number[] = []
+      for (const t of rawToks) {
+        if (t === ENDOFTEXT_TOKEN_ID) {
+          groups.push(current)
+          current = []
+        } else if (isValidTokenId(t)) {
+          current.push(t)
+        }
+      }
+      groups.push(current)
+      if (groups.length === fragments.length) {
+        return groups.filter(group => group.length >= 3)
+      }
+      return null
+    } catch {
+      return null
+    }
+  }
+
+  private async _tokenizeHintFragmentsIndividually(
+    fragments: readonly string[],
+  ): Promise<number[][] | null> {
+    const seqs: number[][] = []
+    for (const frag of fragments) {
+      let encoded: Record<string, unknown>
+      try {
+        encoded = await this.tokenizerRequest('tokenize', {
+          content: frag,
+          add_special: false,
+          parse_special: true,
+        })
+      } catch {
+        return null
+      }
+      const rawToks = encoded['tokens']
+      if (!Array.isArray(rawToks)) {
+        continue
+      }
+      const valid = rawToks.filter(isValidTokenId)
+      if (valid.length >= 3) {
+        seqs.push(valid)
+      }
+    }
+    return seqs
+  }
+
+  private _packHintTokenBuffer(seqs: readonly number[][]): number[] {
+    const hintTokens: number[] = []
+    for (const valid of seqs) {
+      if (hintTokens.length > 0) {
+        hintTokens.push(0xff_ff_ff_ff)
+      }
+      hintTokens.push(...valid)
+      if (hintTokens.length >= SAMPLER_HINT_MAX_TOKENS) {
+        return hintTokens.slice(0, SAMPLER_HINT_MAX_TOKENS)
+      }
+    }
+    return hintTokens
+  }
+
+  private _consumePendingHints(): {
+    readonly activeHints: number[][]
+    readonly hintTokens: number[]
+    readonly hintKey: string | null
+  } {
+    const activeHints = this._activeDraftHints
+    this._activeDraftHints = []
+    const hintTokens = this._pendingHintTokens.slice(0, SAMPLER_HINT_MAX_TOKENS)
+    this._pendingHintTokens = []
+    const hintKey = this._pendingHintKey
+    this._pendingHintKey = null
+    return { activeHints, hintTokens, hintKey }
+  }
+
+  private _createGenerateContext(
+    tokens: readonly number[],
+    count: number,
+    options: GenerateOptions,
+  ): GenerateRunContext {
+    const reuseCheckpoint = options.reuseCheckpoint ?? 0
+    const saveCheckpoint = options.saveCheckpoint ?? 0
+    const reuseSlot = options.reuseSlot ?? this.prefixCache.pendingReuseSlot
+    const saveRamSlot =
+      options.saveRamSlot ?? this.prefixCache.pendingSaveRamSlot
+    const saveCheckpoint2 =
+      options.saveCheckpoint2 ?? this.prefixCache.pendingSaveCheckpoint2
+    const saveRamSlot2 =
+      options.saveRamSlot2 ?? this.prefixCache.pendingSaveRamSlot2
+    const useWarm = this.canUseWarmGuest()
+    const skipSlot0Save = this.prefixCache.shouldSkipSlot0Save(
+      useWarm,
+      reuseCheckpoint,
+      saveCheckpoint,
+      reuseSlot,
+      saveRamSlot,
+      saveRamSlot2,
+    )
+    const guestSaveCheckpoint = skipSlot0Save ? 0 : saveCheckpoint
+    return {
+      tokens,
+      count,
+      sampler: options.sampler ?? null,
+      onToken: options.onToken,
+      reuseCheckpoint,
+      saveCheckpoint,
+      guestSaveCheckpoint,
+      reuseSlot,
+      saveRamSlot,
+      saveCheckpoint2,
+      saveRamSlot2,
+      skipSlot0Save,
+      useWarm,
+      startedAt: performance.now(),
+      run: new GuestRunMachine(),
+      runAbort: new AbortController(),
+      proc: null,
+      reader: null,
+      samplerPath: null,
+      generated: [],
+      firstTokenMs: null,
+      firstSampleMs: null,
+      sampleTotalMs: 0,
+      sampleEvents: 0,
+      specEvents: 0,
+      specAcceptedDrafts: 0,
+      draftEvents: 0,
+      draftAccepted: 0,
+      draftDrafted: 0,
+      vcpus: null,
+      isa: null,
+      profile: null,
+      cacheRestored: false,
+      lastSaved: 0,
+      warmCompleted: false,
+      errorCode: 'none',
+    }
+  }
+
+  private async _prepareWarmRun(
+    ctx: GenerateRunContext,
+    activeHints: readonly number[][],
+    hintTokens: readonly number[],
+    hintKey: string | null,
+  ): Promise<void> {
+    const tokenCsv = Buffer.from(`${ctx.tokens.join(',')}\0`, 'ascii')
+    if (tokenCsv.byteLength > SAMPLER_BYTES - TOKEN_BASE_BYTES) {
+      throw new AdapterError(
+        'Prompt exceeds guest token buffer',
+        400,
+        'context_length_exceeded',
+      )
+    }
+    const { proc, reader } = await this._ensureWarmGuest()
+    ctx.proc = proc
+    ctx.reader = reader
+    ctx.vcpus = this._warmVcpus
+    ctx.isa = this._warmIsa
+    if (ctx.sampler !== null && this._warmSamplerPath !== null) {
+      const initPayload: Record<string, unknown> = {
+        logits_path: this._warmSamplerPath,
+        ...ctx.sampler,
+      }
+      if (activeHints.length > 0) {
+        initPayload['draft_hints'] = activeHints
+      }
+      await this.tokenizerRequest('init-sampler', initPayload)
+    }
+    this.prefixCache.evictRamSlotsForWrite(ctx.saveRamSlot, ctx.saveRamSlot2)
+    this._writeWarmSharedRequest(ctx, tokenCsv, hintTokens, hintKey)
+  }
+
+  private _writeWarmSharedRequest(
+    ctx: GenerateRunContext,
+    tokenCsv: Buffer,
+    hintTokens: readonly number[],
+    hintKey: string | null,
+  ): void {
+    const samplerFd = this._warmSamplerFd
+    if (samplerFd === null) {
+      throw new AdapterError(
+        'Warm guest sampler file is unavailable',
+        502,
+        'guest_error',
+      )
+    }
+    if (hintTokens.length > 0) {
+      pwriteAllSync(
+        samplerFd,
+        packUint32Array(hintTokens),
+        SAMPLER_HINT_TOKENS_BYTES,
+      )
+      if (hintKey !== null) {
+        this._seededHintKeys.add(hintKey)
+      }
+    }
+    pwriteAllSync(
+      samplerFd,
+      packUint32(hintTokens.length),
+      SAMPLER_HINT_COUNT_BYTES,
+    )
+    pwriteAllSync(samplerFd, tokenCsv, TOKEN_BASE_BYTES)
+    const reqBuf = packPersistentRequest({
+      count: ctx.count,
+      samplerEnabled: ctx.sampler !== null,
+      reuseCheckpoint: ctx.reuseCheckpoint,
+      guestSaveCheckpoint: ctx.guestSaveCheckpoint,
+      reuseSlot: ctx.reuseSlot,
+      saveRamSlot: ctx.saveRamSlot,
+      saveCheckpoint2: ctx.saveCheckpoint2,
+      saveRamSlot2: ctx.saveRamSlot2,
+      reasoningBudget: this._pendingReasoningBudget,
+      endThinkToken: this._pendingEndThinkToken,
+      writeLogits: computeWriteLogits(ctx.sampler),
+    })
+    pwriteAllSync(samplerFd, reqBuf, PERSISTENT_REQ_BYTES)
+  }
+
+  private async _prepareColdRun(
+    ctx: GenerateRunContext,
+    activeHints: readonly number[][],
+  ): Promise<void> {
+    if (this.prefixCache.deferredPrefixBin !== null) {
+      this.prefixCache.materializeDeferredPrefixBin()
+    }
+    const childEnv: NodeJS.ProcessEnv = {
+      ...this._env,
+      AIAH_CONTEXT: String(this.context),
+    }
+    if (this.prefixCache.highRamPath !== null) {
+      childEnv['AIAH_METAL_HIGH_RAM_FILE'] = this.prefixCache.highRamPath
+      childEnv['AIAH_METAL_REUSE_TOKENS'] = String(ctx.reuseCheckpoint)
+      childEnv['AIAH_METAL_SAVE_TOKENS'] = String(ctx.saveCheckpoint)
+    } else if (ctx.reuseCheckpoint > 0 || ctx.saveCheckpoint > 0) {
+      throw new AdapterError(
+        'Prefix cache backing is unavailable',
+        500,
+        'cache_error',
+      )
+    }
+    if (ctx.sampler !== null) {
+      const samplerFile = createTempFileSync(
+        samplerTempDir(),
+        'aiah-metal-sampler-',
+        SAMPLER_BYTES,
+      )
+      safeCloseFd(samplerFile.fd)
+      ctx.samplerPath = samplerFile.path
+      childEnv['AIAH_METAL_SAMPLER_FILE'] = samplerFile.path
+      const initPayload: Record<string, unknown> = {
+        logits_path: samplerFile.path,
+        ...ctx.sampler,
+      }
+      if (activeHints.length > 0) {
+        initPayload['draft_hints'] = activeHints
+      }
+      await this.tokenizerRequest('init-sampler', initPayload)
+    }
+    const proc = this._spawnImpl(
+      this._nodeBin,
+      [
+        this._guestLauncherPath,
+        'run',
+        this.guestDir,
+        '--tokens-stdin',
+        String(ctx.count),
+      ],
+      {
+        stdio: ['pipe', 'pipe', 'inherit'],
+        detached: true,
+        env: childEnv,
+      },
+    )
+    if (proc.stdin === null || proc.stdout === null) {
+      killChildGroup(proc, 'SIGKILL')
+      throw new AdapterError(
+        'Could not run the metal guest',
+        502,
+        'guest_error',
+      )
+    }
+    proc.stdin.on('error', () => {})
+    proc.on('error', () => {})
+    ctx.proc = proc
+    ctx.reader = new LineReader(proc.stdout)
+  }
+
+  private _attachCancelMonitor(
+    ctx: GenerateRunContext,
+    signal: AbortSignal | undefined,
+  ): () => void {
+    if (signal === undefined) {
+      return () => {}
+    }
+    const onAbort = (): void => {
+      if (ctx.run.transition(GuestRunState.CANCELLED)) {
+        killChildGroup(ctx.proc, 'SIGTERM')
+        ctx.runAbort.abort(new Error('cancelled'))
+      }
+    }
+    if (signal.aborted) {
+      onAbort()
+      return () => {}
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    return () => {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private _startDeadlineTimer(
+    ctx: GenerateRunContext,
+  ): ReturnType<typeof setTimeout> {
+    return setTimeout(() => {
+      if (ctx.run.transition(GuestRunState.TIMED_OUT)) {
+        killChildGroup(ctx.proc, 'SIGKILL')
+        ctx.runAbort.abort(new Error('deadline'))
+      }
+    }, this._deadlineMs)
+  }
+
+  private async _sendRunTrigger(ctx: GenerateRunContext): Promise<void> {
+    const stdin = ctx.proc?.stdin
+    if (stdin === null || stdin === undefined) {
+      throw new AdapterError(
+        'Could not run the metal guest',
+        502,
+        'guest_error',
+      )
+    }
+    if (ctx.useWarm) {
+      await writeStdinAsync(stdin, 'go\n')
+      return
+    }
+    await writeStdinAsync(stdin, `${ctx.tokens.join(',')}\n`)
+    stdin.end()
+  }
+
+  private async _runGuestOutputLoop(ctx: GenerateRunContext): Promise<void> {
+    if (!ctx.run.transition(GuestRunState.RUNNING) || ctx.reader === null) {
+      return
+    }
+    while (!ctx.run.isTerminal) {
+      let line: string | null
+      try {
+        line = await ctx.reader.readLine(undefined, ctx.runAbort.signal)
+      } catch (error: unknown) {
+        if (ctx.run.isTerminal) {
+          break
+        }
+        throw error
+      }
+      if (line === null || ctx.run.isTerminal) {
+        break
+      }
+      const shouldStop = await this._handleGuestLine(ctx, line)
+      if (shouldStop) {
+        break
+      }
+    }
+  }
+
+  private async _handleGuestLine(
+    ctx: GenerateRunContext,
+    line: string,
+  ): Promise<boolean> {
+    const trimmed = line.trim()
+    if (ctx.useWarm && trimmed === 'request-done') {
+      ctx.warmCompleted = true
+      return true
+    }
+    if (this._handleDiagnosticOrMetricLine(ctx, line, trimmed)) {
+      return false
+    }
+    if (trimmed === 'sample') {
+      return this._handleSampleEvent(ctx)
+    }
+    if (trimmed === 'sample-spec') {
+      return this._handleSampleSpecEvent(ctx)
+    }
+    if (line.startsWith('token ')) {
+      return this._handleTokenEvent(ctx, line)
+    }
+    return false
+  }
+
+  private _handleDiagnosticOrMetricLine(
+    ctx: GenerateRunContext,
+    line: string,
+    trimmed: string,
+  ): boolean {
+    if (DIAGNOSTIC_LINES.has(trimmed)) {
+      this._stderrWrite(`${trimmed}\n`)
+      return true
+    }
+    if (line.startsWith('SMP workers ready: ')) {
+      const val = line.slice('SMP workers ready: '.length).trim()
+      if (DECIMAL_RE.test(val)) {
+        ctx.vcpus = Number.parseInt(val, 10)
+      }
+      return true
+    }
+    if (line.startsWith('SMP unavailable')) {
+      ctx.vcpus = 1
+      return true
+    }
+    if (line.startsWith('ISA: ')) {
+      ctx.isa = line.slice('ISA: '.length).trim()
+      return true
+    }
+    if (line.startsWith('PROFILE: ')) {
+      const parsed = parseProfileLine(line)
+      if (parsed !== null) {
+        ctx.profile = parsed
+      }
+      return true
+    }
+    return this._handleStatsOrCacheLine(ctx, line, trimmed)
+  }
+
+  private _handleStatsOrCacheLine(
+    ctx: GenerateRunContext,
+    line: string,
+    trimmed: string,
+  ): boolean {
+    if (line.startsWith('spec-stats ')) {
+      const stats = parseSpecStatsLine(line)
+      if (stats !== null) {
+        ctx.specEvents += stats[0]
+        ctx.specAcceptedDrafts += stats[1]
+      }
+      return true
+    }
+    if (line.startsWith('draft-stats ')) {
+      const stats = parseDraftStatsLine(line)
+      if (stats !== null) {
+        ctx.draftEvents += stats[0]
+        ctx.draftAccepted += stats[1]
+        ctx.draftDrafted += stats[2]
+      }
+      return true
+    }
+    if (line.startsWith('cache restored: ')) {
+      ctx.cacheRestored = trimmed === `cache restored: ${ctx.reuseCheckpoint}`
+      return true
+    }
+    if (line.startsWith('cache saved: ')) {
+      const posStr = line.slice('cache saved: '.length).trim()
+      const pos = DECIMAL_RE.test(posStr) ? Number.parseInt(posStr, 10) : -1
+      if (pos <= ctx.lastSaved || pos > ctx.guestSaveCheckpoint) {
+        throw new AdapterError(
+          'Guest returned an invalid prefix checkpoint',
+          502,
+          'guest_error',
+        )
+      }
+      ctx.lastSaved = pos
+      return true
+    }
+    return false
+  }
+
+  private async _handleSampleEvent(ctx: GenerateRunContext): Promise<boolean> {
+    if (ctx.sampler === null) {
+      throw new AdapterError(
+        'Guest requested an unavailable sampler',
+        502,
+        'guest_error',
+      )
+    }
+    if (!ctx.run.transition(GuestRunState.SAMPLING)) {
+      return true
+    }
+    const sampleStarted = performance.now()
+    if (ctx.firstSampleMs === null) {
+      ctx.firstSampleMs = round1(sampleStarted - ctx.startedAt)
+    }
+    let token: unknown
+    if (isTokenizerClient(this._tokenizer)) {
+      token = await this._tokenizer.sampleFast()
+    } else {
+      const sampled = await this.tokenizerRequest('sample', {})
+      token = sampled['token']
+    }
+    ctx.sampleTotalMs += performance.now() - sampleStarted
+    if (!isValidTokenId(token)) {
+      throw new AdapterError(
+        'Native sampler returned an invalid token',
+        502,
+        'tokenizer_error',
+      )
+    }
+    ctx.sampleEvents += 1
+    return !ctx.run.transition(GuestRunState.RUNNING)
+  }
+
+  private async _handleSampleSpecEvent(
+    ctx: GenerateRunContext,
+  ): Promise<boolean> {
+    if (ctx.sampler === null) {
+      throw new AdapterError(
+        'Guest requested an unavailable sampler',
+        502,
+        'guest_error',
+      )
+    }
+    if (!ctx.run.transition(GuestRunState.SAMPLING)) {
+      return true
+    }
+    const sampleStarted = performance.now()
+    if (ctx.firstSampleMs === null) {
+      ctx.firstSampleMs = round1(sampleStarted - ctx.startedAt)
+    }
+    let specTokens: unknown
+    if (isTokenizerClient(this._tokenizer)) {
+      specTokens = await this._tokenizer.sampleSpecFast()
+    } else {
+      const sampled = await this.tokenizerRequest('sample-spec', {})
+      specTokens = sampled['tokens']
+    }
+    ctx.sampleTotalMs += performance.now() - sampleStarted
+    if (
+      !Array.isArray(specTokens) ||
+      specTokens.length === 0 ||
+      specTokens.some(token => !isValidTokenId(token))
+    ) {
+      throw new AdapterError(
+        'Native sampler returned invalid speculative tokens',
+        502,
+        'tokenizer_error',
+      )
+    }
+    ctx.sampleEvents += specTokens.length
+    ctx.specEvents += 1
+    ctx.specAcceptedDrafts += specTokens.length - 1
+    return !ctx.run.transition(GuestRunState.RUNNING)
+  }
+
+  private async _handleTokenEvent(
+    ctx: GenerateRunContext,
+    line: string,
+  ): Promise<boolean> {
+    const value = line.slice(6).trim()
+    if (!DECIMAL_RE.test(value)) {
+      throw new AdapterError(
+        'Guest returned an invalid token',
+        502,
+        'guest_error',
+      )
+    }
+    ctx.generated.push(Number.parseInt(value, 10))
+    if (ctx.firstTokenMs === null) {
+      ctx.firstTokenMs = round1(performance.now() - ctx.startedAt)
+    }
+    if (ctx.onToken === undefined) {
+      return false
+    }
+    const shouldStop = await ctx.onToken(ctx.generated)
+    if (!shouldStop) {
+      return false
+    }
+    if (ctx.run.transition(GuestRunState.STOPPED_BY_CALLBACK)) {
+      if (ctx.useWarm) {
+        await this._drainWarmEarlyStop(ctx)
+      } else {
+        killChildGroup(ctx.proc, 'SIGTERM')
+      }
+    }
+    return true
+  }
+
+  private async _drainWarmEarlyStop(ctx: GenerateRunContext): Promise<void> {
+    const samplerFd = this._warmSamplerFd
+    const reader = ctx.reader
+    if (samplerFd === null || reader === null) {
+      return
+    }
+    const zero4 = Buffer.alloc(4)
+    pwriteAllSync(samplerFd, packUint32(1), PERSISTENT_REQ_BYTES + 20)
+    while (true) {
+      let drainLine: string | null
+      try {
+        drainLine = await reader.readLine(undefined, ctx.runAbort.signal)
+      } catch {
+        break
+      }
+      if (drainLine === null) {
+        break
+      }
+      const ds = drainLine.trim()
+      if (ds === 'request-done') {
+        ctx.warmCompleted = true
+        break
+      }
+      if (ds === 'sample') {
+        pwriteAllSync(samplerFd, zero4, SAMPLER_SYNC_BYTES)
+      } else if (ds === 'sample-spec') {
+        pwriteAllSync(samplerFd, zero4, SAMPLER_SYNC_BYTES + 128)
+        pwriteAllSync(samplerFd, packUint32(1), SAMPLER_SYNC_BYTES)
+      } else if (ds.startsWith('draft-stats ')) {
+        const stats = parseDraftStatsLine(ds)
+        if (stats !== null) {
+          ctx.draftEvents += stats[0]
+          ctx.draftAccepted += stats[1]
+          ctx.draftDrafted += stats[2]
+        }
+      }
+    }
+  }
+
+  private async _finalizeGenerateRun(
+    ctx: GenerateRunContext,
+    deadlineTimer: ReturnType<typeof setTimeout>,
+  ): Promise<number[]> {
+    let status: number
+    if (ctx.useWarm) {
+      if (ctx.warmCompleted) {
+        status = 0
+      } else {
+        await this._closeWarmGuest()
+        status = 1
+      }
+    } else {
+      const waitRes =
+        ctx.proc !== null
+          ? await waitForChildExit(ctx.proc)
+          : { exited: true, status: 1 }
+      status = waitRes.status
+    }
+    clearTimeout(deadlineTimer)
+    ctx.run.transition(
+      status !== 0 ? GuestRunState.FAILED : GuestRunState.COMPLETED,
+    )
+    this._validateGenerateOutcome(ctx)
+    return ctx.generated
+  }
+
+  private _validateGenerateOutcome(ctx: GenerateRunContext): void {
+    const state = ctx.run.state
+    if (state === GuestRunState.TIMED_OUT) {
+      throw new AdapterError(
+        'Metal guest exceeded its 300 second deadline',
+        504,
+        'guest_timeout',
+      )
+    }
+    if (state === GuestRunState.CANCELLED) {
+      if (ctx.reuseCheckpoint === 0 || ctx.cacheRestored) {
+        this.prefixCache.confirmCancelledPrefix(
+          ctx.lastSaved,
+          ctx.saveCheckpoint,
+        )
+      }
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    if (state === GuestRunState.FAILED) {
+      throw new AdapterError('Metal guest failed', 502, 'guest_error')
+    }
+    if (
+      state !== GuestRunState.COMPLETED &&
+      state !== GuestRunState.STOPPED_BY_CALLBACK
+    ) {
+      throw new StateTransitionError(`Unexpected guest run state: ${state}`)
+    }
+    this._validateGenerateInvariants(ctx, state)
+  }
+
+  private _validateGenerateInvariants(
+    ctx: GenerateRunContext,
+    state:
+      | typeof GuestRunState.COMPLETED
+      | typeof GuestRunState.STOPPED_BY_CALLBACK,
+  ): void {
+    if (ctx.generated.length === 0) {
+      throw new AdapterError(
+        'Metal guest returned no tokens',
+        502,
+        'guest_error',
+      )
+    }
+    if (ctx.sampler !== null) {
+      const countMismatch =
+        (state === GuestRunState.COMPLETED &&
+          ctx.sampleEvents !== ctx.generated.length) ||
+        (state === GuestRunState.STOPPED_BY_CALLBACK &&
+          (ctx.sampleEvents < ctx.generated.length ||
+            ctx.sampleEvents > ctx.generated.length + 12))
+      if (countMismatch) {
+        throw new AdapterError(
+          'Guest and native sampler token counts differ',
+          502,
+          'tokenizer_error',
+        )
+      }
+    }
+    if (ctx.reuseCheckpoint > 0 && !ctx.cacheRestored) {
+      throw new AdapterError(
+        'Guest did not restore the requested prefix checkpoint',
+        502,
+        'guest_error',
+      )
+    }
+    if (ctx.guestSaveCheckpoint !== ctx.lastSaved) {
+      throw new AdapterError(
+        'Guest did not save the requested prefix checkpoint',
+        502,
+        'guest_error',
+      )
+    }
+  }
+
+  private async _cleanupRunChild(ctx: GenerateRunContext): Promise<void> {
+    if (ctx.useWarm) {
+      await this._closeWarmGuest()
+      return
+    }
+    killChildGroup(ctx.proc, 'SIGTERM')
+    if (ctx.proc !== null && !isChildExited(ctx.proc)) {
+      const graceful = await waitForChildExit(ctx.proc, COLD_CLOSE_GRACE_MS)
+      if (!graceful.exited && !isChildExited(ctx.proc)) {
+        killChildGroup(ctx.proc, 'SIGKILL')
+        await waitForChildExit(ctx.proc, COLD_CLOSE_GRACE_MS)
+      }
+    }
+  }
+
+  private async _handleGenerateError(
+    ctx: GenerateRunContext,
+    error: unknown,
+  ): Promise<never> {
+    if (error instanceof AdapterError) {
+      ctx.run.transition(GuestRunState.FAILED)
+      ctx.errorCode = error.code
+      await this._cleanupRunChild(ctx)
+      throw error
+    }
+    if (ctx.run.state === GuestRunState.TIMED_OUT) {
+      ctx.errorCode = 'guest_timeout'
+      await this._cleanupRunChild(ctx)
+      throw new AdapterError(
+        'Metal guest exceeded its 300 second deadline',
+        504,
+        'guest_timeout',
+      )
+    }
+    if (ctx.run.state === GuestRunState.CANCELLED) {
+      ctx.errorCode = 'client_cancelled'
+      await this._cleanupRunChild(ctx)
+      if (ctx.reuseCheckpoint === 0 || ctx.cacheRestored) {
+        this.prefixCache.confirmCancelledPrefix(
+          ctx.lastSaved,
+          ctx.saveCheckpoint,
+        )
+      }
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    ctx.run.transition(GuestRunState.FAILED)
+    ctx.errorCode = 'guest_error'
+    await this._cleanupRunChild(ctx)
+    if (isPipeOrOsError(error)) {
+      throw new AdapterError(
+        'Could not run the metal guest',
+        502,
+        'guest_error',
+      )
+    }
+    throw error
+  }
+
+  private _emitTelemetry(ctx: GenerateRunContext): void {
+    const telemetry: Record<string, unknown> = {
+      input_tokens: ctx.tokens.length,
+      first_token_ms: ctx.firstTokenMs,
+      first_sample_ms: ctx.firstSampleMs,
+      sample_ms: round1(ctx.sampleTotalMs),
+      output_tokens: ctx.generated.length,
+      sample_events: ctx.sampleEvents,
+      reused_prefix_tokens: ctx.reuseCheckpoint,
+      saved_prefix_tokens: ctx.skipSlot0Save
+        ? ctx.saveCheckpoint
+        : ctx.lastSaved,
+      prefill_suffix_tokens: ctx.tokens.length - ctx.reuseCheckpoint,
+      total_ms: round1(performance.now() - ctx.startedAt),
+      vcpus: ctx.vcpus,
+      isa: ctx.isa,
+      warm_guest: ctx.useWarm,
+      error: ctx.errorCode,
+    }
+    if (ctx.profile !== null) {
+      telemetry['profile'] = ctx.profile
+    }
+    if (ctx.specEvents > 0) {
+      telemetry['spec_events'] = ctx.specEvents
+      telemetry['spec_accepted_drafts'] = ctx.specAcceptedDrafts
+    }
+    if (ctx.draftEvents > 0) {
+      telemetry['draft_events'] = ctx.draftEvents
+      telemetry['draft_accepted'] = ctx.draftAccepted
+      telemetry['draft_drafted'] = ctx.draftDrafted
+    }
+    if (ctx.reuseSlot > 0) {
+      telemetry['reuse_slot'] = ctx.reuseSlot
+    }
+    if (this.prefixCache.lastPrefixMismatchAt !== null) {
+      telemetry['prefix_mismatch_at'] = this.prefixCache.lastPrefixMismatchAt
+    }
+    this._stdoutWrite(`metal-generation ${JSON.stringify(telemetry)}\n`)
+  }
+
+  private async _completion(
+    body: unknown,
+    callbacks?: CompletionCallbacks,
+  ): Promise<CompletionResult> {
+    const validated = validateCompletionBody(body)
+    const tokens = await this.tokenizePrompt(
+      validated.messages,
+      validated.responseFormat,
+      validated.tools,
+      validated.toolChoice,
+      validated.parallelToolCalls,
+    )
+    if (callbacks?.signal?.aborted) {
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    const count = resolveCompletionBudget(
+      validated,
+      tokens.length,
+      this.context,
+    )
+    const { reuseCheckpoint, saveCheckpoint } =
+      await this._planCompletionPrefix(validated, tokens)
+    this.prefixCache.lastCachedTokens = reuseCheckpoint
+
+    const req: CompletionRequestContext = {
+      validated,
+      tokens,
+      count,
+      promptOpensThink: this.lastPromptOpensThink,
+      reuseCheckpoint,
+      saveCheckpoint,
+      onText: callbacks?.onText,
+      onTool: callbacks?.onTool,
+      signal: callbacks?.signal,
+    }
+    const tracker = new CompletionStreamTracker(this, req)
+    const outputTokens = await this._runCompletionGeneration(req, tracker)
+    return this._assembleCompletionResult(req, tracker, outputTokens)
+  }
+
+  private async _planCompletionPrefix(
+    validated: ValidatedCompletionBody,
+    tokens: readonly number[],
+  ): Promise<{
+    readonly reuseCheckpoint: number
+    readonly saveCheckpoint: number
+  }> {
+    if (!validated.cachePrompt) {
+      this.invalidatePrefixCache()
+      return { reuseCheckpoint: 0, saveCheckpoint: 0 }
+    }
+    let staticCheckpoint = 0
+    if (
+      (this.prefixCache.prefixCacheDir !== null || this.canUseWarmGuest()) &&
+      this.prefixCache.prefixCacheEnabled &&
+      this.prefixCache.highRamPath !== null &&
+      hasStaticPromptHeader(
+        validated.messages,
+        validated.tools,
+        validated.responseFormat,
+      ) &&
+      !this.prefixCache.prefixCacheHits(tokens) &&
+      this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
+    ) {
+      staticCheckpoint = await this.staticPrefixCheckpoint(
+        validated.messages,
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.parallelToolCalls,
+        tokens,
+      )
+      if (isTokenizerClient(this._tokenizer) && this._lastStaticProbeUsedIpc) {
+        await this._restoreTemplateState(
+          validated.messages,
+          validated.responseFormat,
+          validated.tools,
+          validated.toolChoice,
+          validated.parallelToolCalls,
+          tokens,
+        )
+      }
+    }
+    const plan = this.prefixCache.plan(tokens, staticCheckpoint)
+    return {
+      reuseCheckpoint: plan.reuseCheckpoint,
+      saveCheckpoint: plan.saveCheckpoint,
+    }
+  }
+
+  private _buildSamplerSetup(req: CompletionRequestContext): {
+    readonly sampler: Record<string, unknown> | null
+    readonly reasoningBudget: number
+  } {
+    const { params } = req.validated
+    const useSampler = requiresNativeSampler(req.validated)
+    const samplerParams: Record<string, unknown> = {
+      temperature: params.temperature,
+      top_p: params.top_p,
+      top_k: params.top_k,
+      presence_penalty: params.presence_penalty,
+      frequency_penalty: params.frequency_penalty,
+    }
+    if (params.seed !== null) {
+      samplerParams['seed'] = params.seed
+    }
+    let reasoningBudget = 0
+    if (req.promptOpensThink) {
+      reasoningBudget =
+        req.count < 320 ? Math.min(256, Math.max(0, req.count - 64)) : 256
+      if (req.count < 320) {
+        samplerParams['reasoning_budget'] = reasoningBudget
+      }
+    }
+    if (params.presence_penalty !== 0 || params.frequency_penalty !== 0) {
+      samplerParams['prompt_tokens'] = req.tokens
+    }
+    return {
+      sampler: useSampler ? samplerParams : null,
+      reasoningBudget,
+    }
+  }
+
+  private async _runCompletionGeneration(
+    req: CompletionRequestContext,
+    tracker: CompletionStreamTracker,
+  ): Promise<number[]> {
+    const { validated } = req
+    const { sampler, reasoningBudget } = this._buildSamplerSetup(req)
+    const inspectEachToken =
+      validated.stopSequences.length > 0 ||
+      tracker.canStreamText ||
+      (validated.tools.length > 0 &&
+        validated.toolChoice !== 'none' &&
+        req.onTool !== undefined)
+    await this._prepareDraftHints(
+      validated.responseFormat,
+      validated.tools,
+      validated.toolChoice,
+      validated.messages,
+    )
+    this.prefixCache.machine.markStarted()
+    this._pendingReasoningBudget = reasoningBudget
+    this._pendingEndThinkToken = req.promptOpensThink ? END_THINK_TOKEN_ID : 0
+    const outputTokens = await this.generate(req.tokens, req.count, {
+      onToken: inspectEachToken
+        ? current => tracker.emitProgress(current)
+        : undefined,
+      sampler,
+      signal: req.signal,
+      reuseCheckpoint: req.reuseCheckpoint,
+      saveCheckpoint: req.saveCheckpoint,
+    })
+    this.prefixCache.machine.markSaved()
+    return outputTokens
+  }
+
+  private async _assembleCompletionResult(
+    req: CompletionRequestContext,
+    tracker: CompletionStreamTracker,
+    outputTokens: readonly number[],
+  ): Promise<CompletionResult> {
+    const { validated } = req
+    let stopped =
+      outputTokens.length > 0 &&
+      STOP_TOKEN_IDS.has(outputTokens[outputTokens.length - 1]!)
+    const visibleTokens = stopped ? outputTokens.slice(0, -1) : outputTokens
+    let text = await this.decode(visibleTokens)
+    if (validated.tools.length === 0) {
+      const [stripped] = stripThinking(text, req.promptOpensThink)
+      text = stripped
+    }
+    const stopIdx = findEarliestStopIndex(text, validated.stopSequences)
+    if (stopIdx >= 0) {
+      text = text.slice(0, stopIdx)
+      tracker.stoppedBySequence = true
+    }
+    if (text.includes('\ufffd')) {
+      throw new AdapterError(
+        'Guest output contains an incomplete UTF-8 sequence',
+        502,
+        'invalid_model_output',
+      )
+    }
+    let streamText = text
+    if (tracker.stoppedBySequence) {
+      stopped = true
+    }
+    let nativeCalls: unknown[] = []
+    if (validated.tools.length > 0) {
+      const parsedChat = await this._parseFinalChatResponse(
+        text,
+        visibleTokens,
+        tracker.stoppedBySequence,
+      )
+      text = parsedChat.text
+      nativeCalls = parsedChat.nativeCalls
+      if (tracker.canStreamParsedText) {
+        streamText = text
+      }
+    }
+    tracker.emitRemainingText(streamText)
+    return this._finalizeCompletionPayload(
+      req,
+      tracker,
+      text,
+      nativeCalls,
+      outputTokens.length,
+      stopped,
+    )
+  }
+
+  private async _parseFinalChatResponse(
+    text: string,
+    visibleTokens: readonly number[],
+    stoppedBySequence: boolean,
+  ): Promise<{ readonly text: string; readonly nativeCalls: unknown[] }> {
+    const parseReq: Record<string, unknown> = stoppedBySequence
+      ? { content: text }
+      : { tokens: [...visibleTokens] }
+    const parsedChat = await this.tokenizerRequest('parse-chat', parseReq)
+    const parsedMessage = isRecord(parsedChat['message'])
+      ? parsedChat['message']
+      : null
+    if (parsedMessage === null) {
+      throw new AdapterError(
+        'Tokenizer could not parse the guest chat response',
+        502,
+        'tokenizer_error',
+      )
+    }
+    const rawContent = parsedMessage['content']
+    const finalText = typeof rawContent === 'string' ? rawContent : ''
+    const rawCalls = parsedMessage['tool_calls']
+    if (
+      rawCalls !== undefined &&
+      rawCalls !== null &&
+      !Array.isArray(rawCalls)
+    ) {
+      throw new AdapterError(
+        'Tokenizer returned malformed tool calls',
+        502,
+        'tokenizer_error',
+      )
+    }
+    return {
+      text: finalText,
+      nativeCalls: Array.isArray(rawCalls) ? rawCalls : [],
+    }
+  }
+
+  private _finalizeCompletionPayload(
+    req: CompletionRequestContext,
+    tracker: CompletionStreamTracker,
+    rawText: string,
+    nativeCalls: readonly unknown[],
+    outputTokenCount: number,
+    stopped: boolean,
+  ): CompletionResult {
+    const { responseFormat, tools, toolChoice } = req.validated
+    let text = rawText
+    let finishReason: FinishReason = stopped ? 'stop' : 'length'
+    let parsed: CompletionParsed = null
+    if (responseFormat !== null) {
+      const validatedJson = parseAndValidateJsonOutput(text, responseFormat)
+      text = validatedJson.text
+      parsed = validatedJson.parsed
+    }
+    const toolCalls = tracker.finalizeToolCalls(
+      nativeCalls,
+      stopped,
+      this._stderrWrite,
+    )
+    if (toolCalls.length > 0) {
+      parsed = { __tool_calls: toolCalls }
+      finishReason = 'tool_calls'
+    } else if (
+      toolChoice === 'required' ||
+      (toolChoice !== 'auto' && toolChoice !== 'none' && tools.length > 0)
+    ) {
+      throw new AdapterError(
+        'Guest did not produce the required tool call',
+        502,
+        'invalid_model_output',
+      )
+    }
+    if (finishReason !== 'stop' && responseFormat !== null) {
+      throw new AdapterError(
+        'Guest reached its output limit before a stop token',
+        502,
+        'incomplete_completion',
+      )
+    }
+    return {
+      text,
+      promptTokens: req.tokens.length,
+      completionTokens: outputTokenCount,
+      parsed,
+      finishReason,
+      toolCalls,
+      cachedTokens: this.prefixCache.lastCachedTokens,
+    }
+  }
+
+  private async _handleCompletionError(error: unknown): Promise<void> {
+    if (!(error instanceof AdapterError)) {
+      this.invalidatePrefixCache()
+      return
+    }
+    const pending = this.prefixCache.pending
+    if (
+      error.code === 'client_cancelled' &&
+      this.prefixCache.machine.state === PrefixCacheState.CANCELLED_CONFIRMED
+    ) {
+      await this.prefixCache.commitPrefixCache()
+      return
+    }
+    if (
+      pending?.saved === true &&
+      (error.code === 'invalid_model_output' ||
+        error.code === 'incomplete_completion')
+    ) {
+      await this.prefixCache.commitPrefixCache()
+      return
+    }
+    if (error.status === 400 && pending?.started !== true) {
+      if (this.prefixCache.isMachineInFlight()) {
+        this.invalidatePrefixCache()
+      }
+      return
+    }
+    this.invalidatePrefixCache()
+  }
+}

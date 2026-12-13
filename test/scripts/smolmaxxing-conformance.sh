@@ -14,7 +14,7 @@ model=${2:-"$tmp/model.gguf"}
 root=$(cd "$(dirname "$0")/../.." && pwd)
 { read -r repo; read -r revision; read -r filename; read -r digest; } < "$root/scripts/smolmaxxing/model.pin"
 if [[ $# == 1 ]]; then
-  python3 "$root/scripts/smolmaxxing/download-model.py" "$model"
+  node "$root/scripts/smolmaxxing/download-model.mts" "$model"
 else
   echo "$digest  $model" | sha256sum --check --status || { echo "GGUF checksum mismatch for $filename" >&2; exit 1; }
 fi

@@ -1,13 +1,13 @@
 catalog:
   '@mdn/browser-compat-data': 8.1.5
-  '@modelcontextprotocol/client': 2.3.1
+  '@modelcontextprotocol/client': 2.4.0
   # run-local-ci (bin: local-ci, formerly published as @redwoodjs/agent-ci)
   # runs a repo's GitHub Actions workflows locally in Docker so a change can
   # be validated before it's pushed (see the `agent-ci` skill). dtu-github-
   # actions is its GitHub-Actions parser, pinned explicitly (not left
   # transitive) so its version is uniform across the workspace.
   '@ultrathink/acorn.rs.wasm': 0.2.0
-  'ata-validator': 1.53.0
+  'ata-validator': 1.66.0
   'brace-expansion': 5.0.12
   'dtu-github-actions': 0.18.1
   # shadscan — shadcn UI audit CLI for the design skills (missing UI
@@ -64,7 +64,7 @@ catalog:
   'micromark': 4.0.3
   'micromark-extension-gfm': 3.0.0
   'minimatch': 10.2.6
-  'neosanitize': 0.5.0
+  'neosanitize': 0.5.1
   # nock — HTTP mocking for tests (disableNetConnect() + stubs). Pinned back
   # from the @mswjs/interceptors rewrite: npm deprecates 15.0.0 ("released
   # accidentally"), so the catalog-drift automation skips it and this pin is
@@ -77,8 +77,8 @@ catalog:
   # simulating what a port actually cuts. Published
   # 2026-06-08, past the 7-day soak.
   'npm-high-impact': 1.13.0
-  'oxfmt': 0.73.0
-  'oxlint': 1.88.0
+  'oxfmt': 0.82.0
+  'oxlint': 1.97.0
   'oxlint-tsgolint': 7.0.2004
   # parse5 — the HTML parser half of the markdown story. mdast hands raw HTML
   # back as an opaque `html` node (README `<picture>`/`<img>` blocks), so
@@ -106,7 +106,7 @@ catalog:
   # high, GHSA-v6wh-96g9-6wx3 medium). Tracked here so the pnpm
   # override below pins every transitive `vite` (vitest, @vitest/*,
   # plugin authors) to it.
-  'typescript': 7.0.2
+  'typescript': 7.1.1-rc
   'vitest': 5.0.3
   '@vitest/coverage-v8': 5.0.3
   '@bcoe/v8-coverage': 1.0.2
@@ -306,6 +306,8 @@ minimumReleaseAge: 10080
 resolutionMode: 'highest'
 saveExact: true
 trustPolicy: no-downgrade
+trustPolicyExclude:
+  - 'oxlint-plugin-slimdeer@0.6.8'
 enableGlobalVirtualStore: true
 
 # Refuse transitive (sub-) deps declared via git/tarball/local-tarball
@@ -316,6 +318,69 @@ enableGlobalVirtualStore: true
 # default is `false`; declared explicitly so a future default flip
 # can't silently widen the trust boundary.
 minimumReleaseAgeExclude:
+  - '@oxfmt/binding-android-arm-eabi@0.82.0'
+  - '@oxfmt/binding-android-arm64@0.82.0'
+  - '@oxfmt/binding-darwin-arm64@0.82.0'
+  - '@oxfmt/binding-darwin-x64@0.82.0'
+  - '@oxfmt/binding-freebsd-x64@0.82.0'
+  - '@oxfmt/binding-linux-arm-gnueabihf@0.82.0'
+  - '@oxfmt/binding-linux-arm-musleabihf@0.82.0'
+  - '@oxfmt/binding-linux-arm64-gnu@0.82.0'
+  - '@oxfmt/binding-linux-arm64-musl@0.82.0'
+  - '@oxfmt/binding-linux-ppc64-gnu@0.82.0'
+  - '@oxfmt/binding-linux-riscv64-gnu@0.82.0'
+  - '@oxfmt/binding-linux-riscv64-musl@0.82.0'
+  - '@oxfmt/binding-linux-s390x-gnu@0.82.0'
+  - '@oxfmt/binding-linux-x64-gnu@0.82.0'
+  - '@oxfmt/binding-linux-x64-musl@0.82.0'
+  - '@oxfmt/binding-openharmony-arm64@0.82.0'
+  - '@oxfmt/binding-win32-arm64-msvc@0.82.0'
+  - '@oxfmt/binding-win32-ia32-msvc@0.82.0'
+  - '@oxfmt/binding-win32-x64-msvc@0.82.0'
+  - '@oxlint/binding-android-arm-eabi@1.97.0'
+  - '@oxlint/binding-android-arm64@1.97.0'
+  - '@oxlint/binding-darwin-arm64@1.97.0'
+  - '@oxlint/binding-darwin-x64@1.97.0'
+  - '@oxlint/binding-freebsd-x64@1.97.0'
+  - '@oxlint/binding-linux-arm-gnueabihf@1.97.0'
+  - '@oxlint/binding-linux-arm-musleabihf@1.97.0'
+  - '@oxlint/binding-linux-arm64-gnu@1.97.0'
+  - '@oxlint/binding-linux-arm64-musl@1.97.0'
+  - '@oxlint/binding-linux-ppc64-gnu@1.97.0'
+  - '@oxlint/binding-linux-riscv64-gnu@1.97.0'
+  - '@oxlint/binding-linux-riscv64-musl@1.97.0'
+  - '@oxlint/binding-linux-s390x-gnu@1.97.0'
+  - '@oxlint/binding-linux-x64-gnu@1.97.0'
+  - '@oxlint/binding-linux-x64-musl@1.97.0'
+  - '@oxlint/binding-openharmony-arm64@1.97.0'
+  - '@oxlint/binding-win32-arm64-msvc@1.97.0'
+  - '@oxlint/binding-win32-ia32-msvc@1.97.0'
+  - '@oxlint/binding-win32-x64-msvc@1.97.0'
+  - 'oxfmt@0.82.0'
+  - 'oxlint-plugin-slimdeer@0.6.8'
+  - 'oxlint@1.97.0'
+  - 'typescript@7.1.1-rc'
+  - '@typescript/typescript-aix-ppc64@7.1.1-rc'
+  - '@typescript/typescript-android-arm64@7.1.1-rc'
+  - '@typescript/typescript-darwin-arm64@7.1.1-rc'
+  - '@typescript/typescript-darwin-x64@7.1.1-rc'
+  - '@typescript/typescript-freebsd-arm64@7.1.1-rc'
+  - '@typescript/typescript-freebsd-x64@7.1.1-rc'
+  - '@typescript/typescript-linux-arm@7.1.1-rc'
+  - '@typescript/typescript-linux-arm64@7.1.1-rc'
+  - '@typescript/typescript-linux-loong64@7.1.1-rc'
+  - '@typescript/typescript-linux-mips64el@7.1.1-rc'
+  - '@typescript/typescript-linux-ppc64@7.1.1-rc'
+  - '@typescript/typescript-linux-riscv64@7.1.1-rc'
+  - '@typescript/typescript-linux-s390x@7.1.1-rc'
+  - '@typescript/typescript-linux-x64@7.1.1-rc'
+  - '@typescript/typescript-netbsd-arm64@7.1.1-rc'
+  - '@typescript/typescript-netbsd-x64@7.1.1-rc'
+  - '@typescript/typescript-openbsd-arm64@7.1.1-rc'
+  - '@typescript/typescript-openbsd-x64@7.1.1-rc'
+  - '@typescript/typescript-sunos-x64@7.1.1-rc'
+  - '@typescript/typescript-win32-arm64@7.1.1-rc'
+  - '@typescript/typescript-win32-x64@7.1.1-rc'
   - '@socketoverride/*'
   - '@socketregistry/*'
   - '@socketsecurity/*'
@@ -554,9 +619,9 @@ allowBuilds:
 includeWorkspaceRoot: true
 peerDependencyRules:
   allowedVersions:
-    '@socketsecurity/lib>typescript': 7.0.2
-    '@socketsecurity/registry>typescript': 7.0.2
-    mcp-tada>typescript: 7.0.2
+    '@socketsecurity/lib>typescript': 7.1.1-rc
+    '@socketsecurity/registry>typescript': 7.1.1-rc
+    mcp-tada>typescript: 7.1.1-rc
 
 patchedDependencies:
   # dedup compat shim: @polka/url@1 replaced the @polka/url@0.5 default-callable

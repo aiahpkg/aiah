@@ -1,0 +1,32 @@
+Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+
+Attribution Notice for Qwen3.5-4B MTP Weights
+
+The multi-token prediction (MTP) head weights packed into `mtp.bin` (GHCR OCI
+Layer 2) are derived from `Qwen/Qwen3.5-4B` (pinned commit recorded in
+`scripts/smolmaxxing/mtp.pin`), originally released by the Qwen Team / Alibaba
+Cloud under the Apache License, Version 2.0:
+
+  Source: https://huggingface.co/Qwen/Qwen3.5-4B
+  License: Apache-2.0
+
+Copyright (c) Alibaba Cloud / Qwen Team
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Modifications made by Aiah:
+- Extracted the Qwen3.5-4B MTP head tensors pinned in `scripts/smolmaxxing/mtp.pin`.
+- Folded +1.0 into GemmaRMSNorm weights (F32) and quantized the 8 BF16 projection
+  matrices to GGML Q6_K via `scripts/boot/metal/build/mtp-pack.c` into `mtp.bin`.

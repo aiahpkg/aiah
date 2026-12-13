@@ -179,7 +179,7 @@ parallel. The prepare action reports setup and server startup separately.
 `AIAH_RUNTIME_IMAGE` overrides the selected digest for the repository.
 
 To update the model, run
-`python3 scripts/smolmaxxing/update-model.py REPO COMMIT_SHA FILE.gguf`.
+`node scripts/smolmaxxing/update-model.mts REPO COMMIT_SHA FILE.gguf`.
 The script verifies the published SHA-256 and writes the per-range hashes.
 Pass `--source PATH` to use a GGUF you already have.
 

@@ -3,7 +3,8 @@
 // (AIAH_MODEL_FAMILY=qwen35 by default; gemma4 optional) with section GC so
 // unused model families and quantizations emit zero bytes into the ELF.
 import { execFile } from 'node:child_process'
-import { join, resolve } from 'node:path'
+import { accessSync, constants } from 'node:fs'
+import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../../../../src/is-main-module.mts'
@@ -21,6 +22,21 @@ import {
 } from '../stage.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('..', import.meta.url))
+
+function findTool(candidates: readonly string[]): string {
+  const pathDirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean)
+  for (const name of candidates) {
+    for (const dir of pathDirs) {
+      try {
+        accessSync(join(dir, name), constants.X_OK)
+        return name
+      } catch {
+        // continue searching PATH
+      }
+    }
+  }
+  return candidates[candidates.length - 1]!
+}
 
 export type MetalModelFamily = 'qwen35' | 'gemma4'
 
@@ -42,6 +58,7 @@ export async function buildGuest(
   const compile = [
     '--target=x86_64-none-elf',
     '-O3',
+    '-mtune=icelake-server',
     '-falign-loops=32',
     '-falign-functions=64',
     '-fno-math-errno',
@@ -65,25 +82,64 @@ export async function buildGuest(
     '-fno-pic',
     '-fno-stack-protector',
   ]
-  const objects = [
-    ['entry.S', 'entry.S.o'],
-    ['kernel/main.c', 'main.c.o'],
-  ] as const
-  for (const [srcFile, objFile] of objects) {
-    await execute(
-      'clang',
-      [...compile, '-c', join(source, srcFile), '-o', join(dir, objFile)],
-      {},
-    )
-  }
+  const objects: ReadonlyArray<readonly [string, string, readonly string[]]> =
+    family === 'qwen35'
+      ? [
+          ['entry.S', 'entry.S.o', []],
+          [
+            'kernel/quant_avx512.c',
+            'quant_avx512.c.o',
+            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX512=1'],
+          ],
+          [
+            'kernel/quant_avx2.c',
+            'quant_avx2.c.o',
+            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QUANT_AVX2=1'],
+          ],
+          [
+            'kernel/qwen35_tu.c',
+            'qwen35_tu.c.o',
+            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_QWEN35=1'],
+          ],
+          [
+            'kernel/main.c',
+            'main.c.o',
+            ['-DAIAH_MULTI_TU=1', '-DAIAH_TU_MAIN=1'],
+          ],
+        ]
+      : [
+          ['entry.S', 'entry.S.o', []],
+          ['kernel/main.c', 'main.c.o', []],
+        ]
+  await Promise.all(
+    objects.map(([srcFile, objFile, extraFlags]) =>
+      execute(
+        'clang',
+        [
+          ...compile,
+          ...extraFlags,
+          '-c',
+          join(source, srcFile),
+          '-o',
+          join(dir, objFile),
+        ],
+        {},
+      ),
+    ),
+  )
+  const linker = findTool(['ld.lld', 'ld'])
+  const objcopy = findTool(['llvm-objcopy', 'objcopy'])
   await execute(
-    'ld.lld',
+    linker,
     [
       '-m',
       'elf_x86_64',
       '-e',
       '_start',
       '--gc-sections',
+      ...(linker === 'ld'
+        ? ['-z', 'max-page-size=0x1000', '--build-id=none']
+        : []),
       '--defsym=model_base=' + modelBase,
       '--defsym=token_base=' + tokenBase,
       '--defsym=sampler_logits=' + samplerLogitsBase,
@@ -92,16 +148,13 @@ export async function buildGuest(
       join(source, 'guest.ld'),
       '-o',
       'aiah64.elf',
-      'entry.S.o',
-      'main.c.o',
+      ...objects.map(([, objFile]) => objFile),
     ],
     { cwd: dir },
   )
-  await execute(
-    'llvm-objcopy',
-    ['-O', 'elf32-i386', 'aiah64.elf', 'aiah-metal.elf'],
-    { cwd: dir },
-  )
+  await execute(objcopy, ['-O', 'elf32-i386', 'aiah64.elf', 'aiah-metal.elf'], {
+    cwd: dir,
+  })
 }
 if (isMainModule(import.meta.url)) {
   const [dir] = process.argv.slice(2)
