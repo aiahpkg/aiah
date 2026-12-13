@@ -1011,6 +1011,12 @@ static void dot_q6_k_batch_scalar(const uint8_t *p, unsigned width,
     for (unsigned b = 0; b < batch_n; b++) {
       BlockQ8K tmp;
       __builtin_memcpy(tmp.qs, qs_row[b], 256u);
+#ifdef AIAH_HOST_TEST
+      if (quant_batch_u8_act) {
+        for (unsigned k = 0u; k < 256u; k++)
+          tmp.qs[k] = (int8_t)((uint8_t)tmp.qs[k] ^ 0x80u);
+      }
+#endif
       __builtin_memcpy(tmp.bsums, bs_row[b], 32u);
       tmp.d = d_row[b];
       out_vals[b] += (dw * d_row[b]) * (float)q6k_scalar_block(p, &tmp);
@@ -9237,6 +9243,19 @@ static void prepare_q8_0_batch(const float *in_base, unsigned in_stride,
 #endif
 
 #if AIAH_ENABLE_Q8_0
+static __attribute__((unused)) void
+dequant_row_q8_0(const uint8_t *p, float *out, unsigned width) {
+  for (unsigned i = 0u; i < width; i += 32u) {
+    uint16_t d_bits;
+    __builtin_memcpy(&d_bits, p, sizeof(d_bits));
+    float d = half_value[d_bits];
+    const int8_t *qs = (const int8_t *)(p + 2);
+    for (unsigned j = 0u; j < 32u; j++)
+      out[i + j] = d * (float)qs[j];
+    p += 34;
+  }
+}
+
 static float dot_q8_0_scalar_at(const uint8_t *p, const int8_t *x_arr,
                                 const float *s_arr, unsigned width) {
   float total = 0.0f;
@@ -21328,6 +21347,12 @@ AIAH_API void matvec_batch_lm_head_prep_draft(unsigned tid) {
 #if AIAH_ENABLE_Q4_K
     if (t.type == GGML_TYPE_Q4_K) {
       v = dot_q4_k_batch_slot(base + (size_t)dtok * row_bytes, t.width, b);
+      ok = 1;
+    }
+#endif
+#if AIAH_ENABLE_Q8_0
+    if (t.type == GGML_TYPE_Q8_0) {
+      v = dot_q8_0_t_slot(base + (size_t)dtok * row_bytes, b, t.width);
       ok = 1;
     }
 #endif

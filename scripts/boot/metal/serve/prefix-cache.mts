@@ -127,6 +127,8 @@ export interface PersistedRamSlotRecord {
   mtpFile?: string
   mtpBytes?: number
   mtpTokens?: number
+  lastTokens?: number[] | null
+  allowPromotion?: boolean
 }
 
 export interface DeferredPrefixBin {
@@ -175,6 +177,7 @@ export interface PersistentRamSlotMetaEntry {
   mtp_file?: string
   mtp_bytes?: number
   mtp_tokens?: number
+  last_tokens?: number[]
 }
 
 export interface PersistentRamSlotsMeta {
@@ -225,6 +228,7 @@ interface ParsedRamSlotItem {
   readonly slotId: number
   readonly checkpoint: number
   readonly tokens: number[]
+  readonly lastTokens: number[] | null
   readonly encoding: PrefixCacheEncoding | undefined
   readonly mtpFile: unknown
   readonly mtpBytes: unknown
@@ -1239,10 +1243,18 @@ function parseRamSlotItem(
   }
   const encoding: PrefixCacheEncoding | undefined =
     item['encoding'] === 'shuffle-v1' ? 'shuffle-v1' : undefined
+  const rawLastTokens = item['last_tokens']
+  const lastTokens =
+    isValidTokenList(rawLastTokens, vocabSize) &&
+    rawLastTokens.length >= checkpoint &&
+    tokensEqualPrefix(rawLastTokens, tokens, checkpoint)
+      ? [...rawLastTokens]
+      : null
   return {
     slotId,
     checkpoint,
     tokens: [...tokens],
+    lastTokens,
     encoding,
     mtpFile: item['mtp_file'],
     mtpBytes: item['mtp_bytes'],
@@ -1271,6 +1283,13 @@ function buildSlotMetaEntries(
       entry.mtp_file = meta.mtpFile
       entry.mtp_bytes = meta.mtpBytes
       entry.mtp_tokens = meta.mtpTokens
+    }
+    if (
+      meta.lastTokens !== undefined &&
+      meta.lastTokens !== null &&
+      meta.lastTokens.length >= meta.checkpoint
+    ) {
+      entry.last_tokens = [...meta.lastTokens]
     }
     entries.push(entry)
   }
@@ -1362,6 +1381,11 @@ export class PrefixCacheManager {
   pendingStaticRamSlot = 0
   pendingSkipSlot0Save = false
   pendingSkipSlot0 = false
+  private _pendingRamSlotBackfill: {
+    readonly slotId: number
+    readonly tokens: number[]
+  } | null = null
+  private _pendingPromotedPersistedSlotId = 0
 
   private readonly _hasExplicitRamPrefixMaxTokens: boolean
   private readonly _canUseWarmGuest: () => boolean
@@ -2071,7 +2095,10 @@ export class PrefixCacheManager {
     )
   }
 
-  async savePersistentRamSlot(slotId: number): Promise<boolean> {
+  async savePersistentRamSlot(
+    slotId: number,
+    lastTokens: readonly number[] | null = this.pendingFullTokens,
+  ): Promise<boolean> {
     const validated = this.validateRamSlotForSave(slotId)
     if (validated === null) {
       return false
@@ -2095,6 +2122,7 @@ export class PrefixCacheManager {
       checkpoint,
       tokens,
       syncResult,
+      lastTokens,
     )
     if (this.asyncPersist) {
       this.enqueuePersist(
@@ -2158,6 +2186,12 @@ export class PrefixCacheManager {
     this.pendingSkipSlot0 = false
     const staticRamSlot = this.pendingStaticRamSlot
     this.pendingStaticRamSlot = 0
+    const ramSlotBackfill = this._pendingRamSlotBackfill
+    this._pendingRamSlotBackfill = null
+    const promotedPersistedSlotId = this._pendingPromotedPersistedSlotId
+    this._pendingPromotedPersistedSlotId = 0
+    const fullTokensForCommit =
+      this.pendingFullTokens !== null ? [...this.pendingFullTokens] : null
     const ramSaveEntry = this.commitSlot0Machine(skipSlot0Save, skipSlot0)
     const cache = this.machine.cache
     this.updateRamSlotsOnCommit(ramSaveEntry)
@@ -2177,15 +2211,53 @@ export class PrefixCacheManager {
     }
     const staticEntry =
       staticRamSlot > 0 ? this.ramPrefixSlots.get(staticRamSlot) : undefined
-    if (staticEntry !== undefined && this.slotsCacheDir !== null) {
-      staticEntry.static = true
-      if (deferWarmSync) {
-        this.scheduleDeferredRamSlotPersist(staticRamSlot)
-      } else {
-        await this.savePersistentRamSlot(staticRamSlot)
-      }
-    }
+    await this.persistStaticRamSlotOrBackfill(
+      staticRamSlot,
+      staticEntry,
+      promotedPersistedSlotId,
+      ramSlotBackfill,
+      fullTokensForCommit,
+      deferWarmSync,
+    )
     this.pendingFullTokens = null
+  }
+
+  private async persistStaticRamSlotOrBackfill(
+    staticRamSlot: number,
+    staticEntry: RamPrefixSlotEntry | undefined,
+    promotedPersistedSlotId: number,
+    ramSlotBackfill: {
+      readonly slotId: number
+      readonly tokens: number[]
+    } | null,
+    fullTokensForCommit: number[] | null,
+    deferWarmSync: boolean,
+  ): Promise<void> {
+    if (this.slotsCacheDir === null) {
+      return
+    }
+    if (staticEntry !== undefined) {
+      staticEntry.static = true
+      const promotedRecord =
+        promotedPersistedSlotId > 0
+          ? this.persistedRamSlots.get(promotedPersistedSlotId)
+          : undefined
+      if (promotedRecord !== undefined) {
+        promotedRecord.allowPromotion = false
+      }
+      if (deferWarmSync) {
+        this.scheduleDeferredRamSlotPersist(staticRamSlot, fullTokensForCommit)
+      } else {
+        await this.savePersistentRamSlot(staticRamSlot, fullTokensForCommit)
+      }
+      return
+    }
+    if (ramSlotBackfill !== null) {
+      this.backfillPersistedRamSlotLastTokens(
+        ramSlotBackfill.slotId,
+        ramSlotBackfill.tokens,
+      )
+    }
   }
 
   async close(): Promise<void> {
@@ -2199,6 +2271,8 @@ export class PrefixCacheManager {
     this.pendingSaveCheckpoint2 = 0
     this.pendingSaveRamSlot2 = 0
     this.pendingStaticRamSlot = 0
+    this._pendingRamSlotBackfill = null
+    this._pendingPromotedPersistedSlotId = 0
   }
 
   private resetSlot0PersistenceState(): void {
@@ -2339,6 +2413,90 @@ export class PrefixCacheManager {
     return { save: fullSave, persistNextCommit: false }
   }
 
+  private findPromotablePersistedRamSlot(
+    reuseSlot: number,
+    reuse: number,
+    tokens: readonly number[],
+  ): readonly [number, PersistedRamSlotRecord] | null {
+    if (this.slotsCacheDir === null || reuseSlot <= 0 || reuse <= 0) {
+      return null
+    }
+    const direct = this.persistedRamSlots.get(reuseSlot)
+    if (
+      direct !== undefined &&
+      direct.allowPromotion === true &&
+      direct.checkpoint === reuse &&
+      tokensEqualPrefix(tokens, direct.tokens, reuse)
+    ) {
+      return [reuseSlot, direct]
+    }
+    for (const [slotId, record] of this.persistedRamSlots) {
+      if (
+        record.allowPromotion === true &&
+        record.checkpoint === reuse &&
+        tokensEqualPrefix(tokens, record.tokens, reuse)
+      ) {
+        return [slotId, record]
+      }
+    }
+    return null
+  }
+
+  private planPersistedRamSlotPromotion(
+    tokens: readonly number[],
+    save: number,
+    reuse: number,
+    reuseSlot: number,
+  ): boolean {
+    const match = this.findPromotablePersistedRamSlot(reuseSlot, reuse, tokens)
+    if (match === null) {
+      return false
+    }
+    const [persistedSlotId, persistedRecord] = match
+    if (
+      persistedRecord.lastTokens === undefined ||
+      persistedRecord.lastTokens === null
+    ) {
+      if (save > reuse && save <= this.ramPrefixMaxTokens) {
+        this._pendingRamSlotBackfill = {
+          slotId: persistedSlotId,
+          tokens: [...tokens],
+        }
+      }
+      return false
+    }
+    const empLcp = tokenLcp(tokens, persistedRecord.lastTokens)
+    const empCp = Math.min(
+      alignCheckpointDown(empLcp, this.profile.prefixCheckpointTokens),
+      save,
+    )
+    if (empCp <= reuse || empCp > this.ramPrefixMaxTokens) {
+      return false
+    }
+    if (empCp === save && this.pendingSaveRamSlot > 0) {
+      this.pendingStaticRamSlot = this.pendingSaveRamSlot
+      this._pendingPromotedPersistedSlotId = persistedSlotId
+      return true
+    }
+    if (empCp < save) {
+      const slot2 = this.chooseRamSaveSlot(
+        tokens,
+        empCp,
+        reuseSlot,
+        this.pendingSaveRamSlot,
+      )
+      if (slot2 > 0) {
+        this.pendingSaveCheckpoint2 = empCp
+        this.pendingSaveRamSlot2 = slot2
+        this.pendingStaticRamSlot = slot2
+        this._pendingPromotedPersistedSlotId = persistedSlotId
+        return true
+      }
+      return false
+    }
+    return false
+  }
+
   private planDualRamSlots(
     tokens: readonly number[],
     save: number,
@@ -2354,7 +2512,12 @@ export class PrefixCacheManager {
     this.pendingSaveCheckpoint2 = 0
     this.pendingSaveRamSlot2 = 0
     this.pendingStaticRamSlot = 0
+    this._pendingRamSlotBackfill = null
+    this._pendingPromotedPersistedSlotId = 0
     if (!this._canUseWarmGuest()) {
+      return
+    }
+    if (this.planPersistedRamSlotPromotion(tokens, save, reuse, reuseSlot)) {
       return
     }
     if (
@@ -2654,6 +2817,8 @@ export class PrefixCacheManager {
       checkpoint: item.checkpoint,
       tokens: [...item.tokens],
       order: this.persistedRamSlotSeq,
+      lastTokens: item.lastTokens,
+      allowPromotion: true,
       ...(item.encoding !== undefined ? { encoding: item.encoding } : {}),
       ...mtpMeta,
     }
@@ -3124,12 +3289,22 @@ export class PrefixCacheManager {
     checkpoint: number,
     tokens: readonly number[],
     stagedMtp: StagedMtpResult,
+    lastTokens: readonly number[] | null = null,
   ): { slotsPayload: PersistentRamSlotsMeta; evictedSlots: number[] } {
     this.persistedRamSlotSeq += 1
+    const validLastTokens =
+      lastTokens !== null &&
+      lastTokens.length >= checkpoint &&
+      isValidTokenList(lastTokens, this.vocabSize) &&
+      tokensEqualPrefix(lastTokens, tokens, checkpoint)
+        ? [...lastTokens]
+        : null
     const slotRecord: PersistedRamSlotRecord = {
       checkpoint,
       tokens: [...tokens],
       order: this.persistedRamSlotSeq,
+      lastTokens: validLastTokens,
+      allowPromotion: false,
     }
     if (stagedMtp.binTmpPath !== null && stagedMtp.binTmpPath !== undefined) {
       slotRecord.encoding = 'shuffle-v1'
@@ -3338,13 +3513,73 @@ export class PrefixCacheManager {
     })
   }
 
-  private scheduleDeferredRamSlotPersist(slotId: number): void {
+  private backfillPersistedRamSlotLastTokens(
+    slotId: number,
+    fullTokens: readonly number[],
+  ): void {
+    const slotsDir = this.slotsCacheDir
+    const record = this.persistedRamSlots.get(slotId)
+    const modelSize = modelSizeFromIdentity(this.prefixModelIdentity)
+    if (
+      slotsDir === null ||
+      record === undefined ||
+      modelSize === null ||
+      !this.currentModelIdentityMatches() ||
+      fullTokens.length < record.checkpoint ||
+      !isValidTokenList(fullTokens, this.vocabSize) ||
+      !tokensEqualPrefix(fullTokens, record.tokens, record.checkpoint)
+    ) {
+      return
+    }
+    record.lastTokens = [...fullTokens]
+    record.allowPromotion = false
+    const writeBackfill = (): boolean => {
+      if (
+        this.slotsCacheDir !== slotsDir ||
+        !this.persistedRamSlots.has(slotId) ||
+        !this.currentModelIdentityMatches()
+      ) {
+        return false
+      }
+      const orderedSlots = [...this.persistedRamSlots.entries()].toSorted(
+        (a, b) => a[1].order - b[1].order,
+      )
+      const slotsPayload: PersistentRamSlotsMeta = {
+        abi: this.profile.prefixCacheAbi,
+        context: this.context,
+        model_size: modelSize,
+        slots: buildSlotMetaEntries(orderedSlots),
+      }
+      try {
+        writeJsonAtomicSync(
+          slotsDir,
+          '.prefix-cache-slots.json.',
+          join(slotsDir, 'prefix-cache-slots.json'),
+          slotsPayload,
+        )
+        return true
+      } catch {
+        return false
+      }
+    }
+    if (this.asyncPersist) {
+      this.enqueuePersist('ram_slot', async () => writeBackfill(), slotId)
+      return
+    }
+    writeBackfill()
+  }
+
+  private scheduleDeferredRamSlotPersist(
+    slotId: number,
+    lastTokens: readonly number[] | null = null,
+  ): void {
     const validated = this.validateRamSlotForSave(slotId)
     if (validated === null) {
       return
     }
     const { cacheDir, highRamFd, modelSize, checkpoint, slices } = validated
     const tokens = [...validated.tokens]
+    const capturedLastTokens = lastTokens !== null ? [...lastTokens] : null
     this.enqueuePersist(
       'ram_slot',
       async () => {
@@ -3370,6 +3605,7 @@ export class PrefixCacheManager {
           checkpoint,
           tokens,
           syncResult,
+          capturedLastTokens,
         )
         return writePersistentRamSlotFilesAsync(
           cacheDir,

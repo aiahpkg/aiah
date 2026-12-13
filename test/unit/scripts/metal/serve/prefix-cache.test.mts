@@ -2196,4 +2196,307 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     await fLegacy.manager.close()
     fLegacy.closeFd()
   })
+
+  it('promotes persisted RAM slots across runs via adaptive empirical LCP without clobbering Slot 0 or same-run suffixes', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-ram-lcp-work-')
+    const cacheDir = makeTempDir('aiah-ram-lcp-slot0-')
+    const slotsCacheDir = makeTempDir('aiah-ram-lcp-slots-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    // Review Call 1 owns Slot 0 (544); Tools Call 3 shares 275 tokens across runs (static=240, full=272).
+    const reviewReq = makeRange(560, 100)
+    const toolsStatic = makeRange(240, 5000)
+    const toolsCall3 = [...toolsStatic, ...makeRange(35, 7000)] // 275 -> full=272
+    const toolsCall4Run1 = [...toolsCall3, ...makeRange(44, 9000)] // 319 -> full=304 (same-run Turn 2)
+    const toolsCall4Run2 = [...toolsCall3, ...makeRange(44, 11_000)] // 319 -> full=304 (different UUID)
+
+    // Run 1 (cold): Call 1 persists Slot 0 (544); Call 3 persists static RAM slot (240) + last_tokens(275).
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+    })
+    f1.manager.plan(reviewReq, 496)
+    await commitPlanned(f1.manager)
+    const p1Call3 = f1.manager.plan(toolsCall3, 240)
+    expect(p1Call3.reuseCheckpoint).toBe(0)
+    expect(p1Call3.saveCheckpoint).toBe(272)
+    expect(p1Call3.saveCheckpoint2).toBe(240)
+    expect(p1Call3.staticRamSlot).toBeGreaterThan(0)
+    const initialSlot = p1Call3.staticRamSlot
+    await commitPlanned(f1.manager)
+
+    // Same-run Call 4 hits in-RAM 272 and must NOT promote Run 1's own suffix to disk.
+    const saveSlotSpyR1 = vi.spyOn(f1.manager, 'savePersistentRamSlot')
+    const p1Call4 = f1.manager.plan(toolsCall4Run1, 0)
+    expect(p1Call4.reuseCheckpoint).toBe(272)
+    expect(p1Call4.staticRamSlot).toBe(0)
+    await commitPlanned(f1.manager)
+    expect(saveSlotSpyR1).not.toHaveBeenCalled()
+    await f1.manager.close()
+    f1.closeFd()
+
+    const slotsJson1 = JSON.parse(
+      readFileSync(join(slotsCacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(slotsJson1.slots).toHaveLength(1)
+    expect(slotsJson1.slots[0]?.checkpoint).toBe(240)
+    expect(slotsJson1.slots[0]?.last_tokens).toEqual(toolsCall3)
+
+    // Run 2 (fresh): Call 3 hits 240, discovers empirical LCP=275 -> empCp=272, promotes persisted RAM slot to 272.
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    const saveSlot0SpyR2 = vi.spyOn(f2.manager, 'savePersistentPrefixCache')
+    const p2Call3 = f2.manager.plan(toolsCall3, 0)
+    expect(p2Call3.reuseCheckpoint).toBe(240)
+    expect(p2Call3.reuseSlot).toBe(initialSlot)
+    expect(p2Call3.saveCheckpoint).toBe(272)
+    expect(p2Call3.saveRamSlot).toBeGreaterThan(0)
+    expect(p2Call3.staticRamSlot).toBe(p2Call3.saveRamSlot)
+    expect(p2Call3.skipSlot0).toBe(true)
+    const promotedSlot = p2Call3.staticRamSlot
+    await commitPlanned(f2.manager)
+    expect(saveSlot0SpyR2).not.toHaveBeenCalled()
+
+    // Same-run Call 4 hits promoted 272 and must NOT re-promote to 304 on disk.
+    const saveSlotSpyR2 = vi.spyOn(f2.manager, 'savePersistentRamSlot')
+    const p2Call4 = f2.manager.plan(toolsCall4Run2, 0)
+    expect(p2Call4.reuseCheckpoint).toBe(272)
+    expect(p2Call4.reuseSlot).toBe(promotedSlot)
+    expect(p2Call4.staticRamSlot).toBe(0)
+    await commitPlanned(f2.manager)
+    expect(saveSlotSpyR2).not.toHaveBeenCalled()
+    await f2.manager.close()
+    f2.closeFd()
+
+    const slotsJson2 = JSON.parse(
+      readFileSync(join(slotsCacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(slotsJson2.slots).toHaveLength(1)
+    expect(slotsJson2.slots[0]?.slot).toBe(promotedSlot)
+    expect(slotsJson2.slots[0]?.checkpoint).toBe(272)
+    expect(slotsJson2.slots[0]?.tokens).toEqual(toolsCall3.slice(0, 272))
+    expect(slotsJson2.slots[0]?.last_tokens).toEqual(toolsCall3)
+    expect(
+      existsSync(join(slotsCacheDir, `prefix-slot-${initialSlot}.bin`)),
+    ).toBe(false)
+    expect(
+      existsSync(join(slotsCacheDir, `prefix-slot-${promotedSlot}.bin`)),
+    ).toBe(true)
+
+    // Run 3 (fresh): Call 3 hits promoted 272 directly (3 suffix tokens) with zero disk writes.
+    const f3 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    const saveSlotSpyR3 = vi.spyOn(f3.manager, 'savePersistentRamSlot')
+    const p3Call3 = f3.manager.plan(toolsCall3, 0)
+    expect(p3Call3.reuseCheckpoint).toBe(272)
+    expect(p3Call3.reuseSlot).toBe(promotedSlot)
+    expect(p3Call3.saveCheckpoint).toBe(272)
+    expect(p3Call3.staticRamSlot).toBe(0)
+    expect(p3Call3.skipSlot0Save).toBe(true)
+    await commitPlanned(f3.manager)
+    expect(saveSlotSpyR3).not.toHaveBeenCalled()
+    await f3.manager.close()
+    f3.closeFd()
+  })
+
+  it('backfills last_tokens on legacy persisted RAM slots and promotes partial empirical LCP via dual RAM slots', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-ram-legacy-work-')
+    const cacheDir = makeTempDir('aiah-ram-legacy-slot0-')
+    const slotsCacheDir = makeTempDir('aiah-ram-legacy-slots-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const toolsStatic = makeRange(240, 5000)
+    const run1Call = [
+      ...toolsStatic,
+      ...makeRange(20, 7000),
+      ...makeRange(15, 8000),
+    ] // 275 -> full=272
+    const run2Call = [
+      ...toolsStatic,
+      ...makeRange(20, 7000),
+      ...makeRange(15, 9000),
+    ] // 275 (LCP=260 -> empCp=256 < full=272)
+
+    // Seed a legacy prefix-cache-slots.json WITHOUT last_tokens.
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+    })
+    fSeed.manager.plan(makeRange(560, 100), 496)
+    await commitPlanned(fSeed.manager)
+    const pSeed = fSeed.manager.plan(run1Call, 240)
+    const seedSlot = pSeed.staticRamSlot
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    const slotsJsonPath = join(slotsCacheDir, 'prefix-cache-slots.json')
+    const legacyMeta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    delete legacyMeta.slots[0]?.last_tokens
+    writeFileSync(slotsJsonPath, JSON.stringify(legacyMeta), 'utf8')
+    const binPath = join(slotsCacheDir, `prefix-slot-${seedSlot}.bin`)
+    const binMtimeBefore = statSync(binPath, { bigint: true }).mtimeNs
+
+    // Run 1 against legacy cache: backfills last_tokens in JSON without rewriting .bin.
+    const fBackfill = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    const pBackfill = fBackfill.manager.plan(run1Call, 0)
+    expect(pBackfill.reuseCheckpoint).toBe(240)
+    expect(pBackfill.staticRamSlot).toBe(0)
+    await commitPlanned(fBackfill.manager)
+    await fBackfill.manager.close()
+    fBackfill.closeFd()
+
+    expect(statSync(binPath, { bigint: true }).mtimeNs).toBe(binMtimeBefore)
+    const backfilledMeta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(backfilledMeta.slots[0]?.last_tokens).toEqual(run1Call)
+
+    // Run 2 with partial LCP=260 -> empCp=256 (< full=272): promotes 256 via dual slot2 while saving full 272 in slot1.
+    const fPartial = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      loadPersistent: true,
+    })
+    const pPartial = fPartial.manager.plan(run2Call, 0)
+    expect(pPartial.reuseCheckpoint).toBe(240)
+    expect(pPartial.saveCheckpoint).toBe(272)
+    expect(pPartial.saveCheckpoint2).toBe(256)
+    expect(pPartial.saveRamSlot2).toBeGreaterThan(0)
+    expect(pPartial.staticRamSlot).toBe(pPartial.saveRamSlot2)
+    await commitPlanned(fPartial.manager)
+    await fPartial.manager.close()
+    fPartial.closeFd()
+
+    const promotedMeta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(promotedMeta.slots).toHaveLength(1)
+    expect(promotedMeta.slots[0]?.checkpoint).toBe(256)
+    expect(promotedMeta.slots[0]?.tokens).toEqual(run2Call.slice(0, 256))
+  })
+
+  it('prevents duplicate deferred warm promotions on back-to-back hits and serializes legacy last_tokens backfill via asyncPersist', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-ram-promo-race-work-')
+    const cacheDir = makeTempDir('aiah-ram-promo-race-cache-')
+    const slotsCacheDir = makeTempDir('aiah-ram-promo-race-slots-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const reviewReq = makeRange(544, 100)
+    const staticHeader = makeRange(240, 20_000)
+    const callA = [...staticHeader, ...makeRange(35, 30_000)] // 275 -> full=272
+    const callB = [...staticHeader, ...makeRange(35, 40_000)] // 275 -> shares 240, diverges at 240
+
+    // Run 1: seed Slot 0 with review prompt, then seed persisted RAM slot at 240 with last_tokens = callA.
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+    })
+    f1.manager.plan(reviewReq, 496)
+    await commitPlanned(f1.manager)
+    const pSeed = f1.manager.plan(callA, 240)
+    expect(pSeed.staticRamSlot).toBeGreaterThan(0)
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    // Run 2 with deferred warm sync + asyncPersist: gate syncFileOut so Call B plans
+    // BEFORE Call A's background persist callback completes.
+    let releaseSync!: () => void
+    const syncGate = new Promise<void>(resolve => {
+      releaseSync = resolve
+    })
+    let syncOutCalls = 0
+    const baseBridge = createWarmBridge()
+    const bridge: WarmGuestSyncBridge = {
+      ...baseBridge,
+      async syncFileOut(filePath, slices) {
+        syncOutCalls += 1
+        await syncGate
+        writeFileSync(filePath, Buffer.alloc(sumRanges(slices), 0x3c))
+        return true
+      },
+    }
+
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: bridge,
+      asyncPersist: true,
+      loadPersistent: true,
+    })
+
+    // Call A hits persisted 240 and schedules deferred promotion to 272.
+    const pA = f2.manager.plan(callA, 0)
+    expect(pA.reuseCheckpoint).toBe(240)
+    expect(pA.saveCheckpoint).toBe(272)
+    expect(pA.staticRamSlot).toBe(pA.saveRamSlot)
+    await commitPlanned(f2.manager)
+
+    // Call B hits 240 immediately while Call A's deferred persist is still blocked:
+    // allowPromotion must already be cleared synchronously, so Call B must NOT
+    // schedule a second promotion.
+    const pB = f2.manager.plan(callB, 0)
+    expect(pB.reuseCheckpoint).toBe(240)
+    expect(pB.staticRamSlot).toBe(0)
+    await commitPlanned(f2.manager)
+
+    releaseSync()
+    await f2.manager.close()
+    f2.closeFd()
+
+    expect(syncOutCalls).toBe(1)
+    const promotedMeta = JSON.parse(
+      readFileSync(join(slotsCacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(promotedMeta.slots).toHaveLength(1)
+    expect(promotedMeta.slots[0]?.checkpoint).toBe(272)
+  })
 })

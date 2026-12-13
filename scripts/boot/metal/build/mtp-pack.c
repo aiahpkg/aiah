@@ -1,12 +1,14 @@
 /*
  * aiah-mtp-pack: Fast 4-thread Qwen3.5-4B native MTP BF16 -> Q4_K/Q6_K packer.
  *
- * Usage: aiah-mtp-pack [--q6k] <shard1.bin> <shard2.bin> <out_mtp.bin>
+ * Usage: aiah-mtp-pack [--q6k|--q4k-ffn|--q4km|--q4k] <shard1.bin> <shard2.bin> <out_mtp.bin>
  *
  * Converts the 7 GemmaRMSNorm BF16 vectors to F32 with +1.0f folded and
- * quantizes the 8 BF16 projection matrices to GGML Q4_K (144 B per 256 elems,
- * default) or GGML Q6_K (210 B per 256 elems, with --q6k) in parallel across
- * 4 threads using direct mmap I/O.
+ * quantizes the 8 BF16 projection matrices to GGML Q6_K (210 B per 256 elems,
+ * default), Q4_K FFN + Q6_K attention/fc (--q4k-ffn, q6k_mask=0x1f, 80.73 MB),
+ * mixed Q4_K_M (--q4km, q6k_mask=0x8d, 78.70 MB), or uniform GGML Q4_K
+ * (--q4k, 144 B per 256 elems, 67.89 MB) in parallel across 4 threads using
+ * direct mmap I/O.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -53,10 +55,13 @@
 
 #define PACK_THREADS 4u
 #define ROW_CHUNK 64u
-/* Mixed Q4_K_M bitmask: bit i=1 -> matrix i uses Q6_K instead of Q4_K.
+/* Per-tensor Q6_K bitmasks: bit i=1 -> matrix i uses Q6_K instead of Q4_K.
  * Bits: 0=fc, 1=q_proj, 2=k_proj, 3=v_proj, 4=o_proj, 5=gate, 6=up, 7=down.
- * Q4_K_M keeps fc, k_proj, v_proj, and down_proj at Q6_K (0x8D) while keeping
- * q_proj, o_proj, gate_proj, and up_proj (65% of layer) at Q4_K -> 78.70 MB. */
+ * - Q4_K_FFN (0x1F): keeps fc + full attention (q/k/v/o) at Q6_K while
+ *   quantizing FFN (gate/up/down, 58.7% of elements) to Q4_K -> 80.73 MB.
+ * - Q4_K_M   (0x8D): keeps fc, k_proj, v_proj, and down_proj at Q6_K while
+ *   keeping q_proj, o_proj, gate_proj, and up_proj at Q4_K -> 78.70 MB. */
+#define AIAH_MTP_Q6K_MASK_Q4K_FFN 0x1fu
 #define AIAH_MTP_Q6K_MASK_Q4KM 0x8du
 
 typedef struct {
@@ -68,7 +73,7 @@ typedef struct {
   uint32_t kv_dim;       /* 1024 */
   uint32_t o_in;         /* 4096 */
   uint32_t head_dim;     /* 256 */
-  uint32_t weight_type;  /* 12 = GGML_TYPE_Q4_K (default), 14 = GGML_TYPE_Q6_K */
+  uint32_t weight_type;  /* 12 = GGML_TYPE_Q4_K, 14 = GGML_TYPE_Q6_K (default) */
   uint32_t q6k_mask;     /* bit i = 1 -> matrix i is Q6_K instead of weight_type */
   uint64_t total_bytes;
   /* 7 F32 norm offsets (ALREADY +1.0f folded from GemmaRMSNorm!), 64-byte aligned: */
@@ -1010,6 +1015,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(argv[i], "--q4k") == 0) {
       weight_type = AIAH_GGML_TYPE_Q4_K;
       q6k_mask = 0u;
+    } else if (strcmp(argv[i], "--q4k-ffn") == 0) {
+      weight_type = AIAH_GGML_TYPE_Q4_K;
+      q6k_mask = AIAH_MTP_Q6K_MASK_Q4K_FFN;
     } else if (strcmp(argv[i], "--q4km") == 0) {
       weight_type = AIAH_GGML_TYPE_Q4_K;
       q6k_mask = AIAH_MTP_Q6K_MASK_Q4KM;
@@ -1021,7 +1029,7 @@ int main(int argc, char **argv) {
     }
   }
   if (pos_count != 3) {
-    fprintf(stderr, "Usage: %s [--q6k|--q4km|--q4k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
+    fprintf(stderr, "Usage: %s [--q6k|--q4k-ffn|--q4km|--q4k] <shard1.bin> <shard2.bin> <out_mtp.bin>\n", argv[0]);
     return 2;
   }
 

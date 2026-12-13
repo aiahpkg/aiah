@@ -73,7 +73,8 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('--vocab-cache')
     expect(script).toContain('scripts/boot/metal/serve/model-profile.mts')
     expect(script).toContain('mem_avail_kb * 1024 >= model_size + 3221225472')
-    // Every sudo runuser invocation in prepare.sh must forward AIAH_METAL_MODEL_FAMILY.
+    // Every sudo runuser invocation in prepare.sh must forward AIAH_METAL_MODEL_FAMILY,
+    // AIAH_METAL_QUANT_PROFILE, and AIAH_METAL_MTP_QUANT.
     const prepareRunuserLines = script
       .split('\n')
       .filter(line => line.includes('sudo runuser'))
@@ -82,7 +83,23 @@ describe('metal review runtime wiring', () => {
       expect(line).toContain(
         'AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}"',
       )
+      expect(line).toContain(
+        'AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}"',
+      )
+      expect(line).toContain('AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}"')
     }
+    expect(script).toContain(
+      'fetch-quant "$metal_dir" --quant "$_quant_profile"',
+    )
+    expect(script).toContain(
+      'prefix_abi="qwen35-4b-${_quant_profile}-prefix-v5"',
+    )
+    expect(script).toContain(
+      'prefix_digest="${prefix_digest}-mtp-${_mtp_quant}"',
+    )
+    expect(script).toContain(
+      'snap_key="metal-snap-v2-${_target_family}-${_snap_isa}-v${_snap_vcpus}-${_snap_repack}-${elf_sha}-${prefix_digest}-${context}"',
+    )
     // RAM-slots prefix restore must launch AFTER fetch_pid completes (right before exit 0).
     const waitFetchIdx = script.indexOf('wait "$fetch_pid"')
     const slotsRestoreIdx = script.indexOf(
@@ -179,12 +196,35 @@ describe('metal review runtime wiring', () => {
       'fuzz-kvm-elf',
     )
     expect(gemmaBoot.slice(compareIdx, verifyIdx)).toContain('fuzz-kvm-elf')
-    // Item #6: optional AMX-INT8 workflow dispatch target + opt-in quant_profile choice.
+    // Item #6 + 3A/3B: optional AMX-INT8 target, opt-in quant_profile choice, and opt-in mtp_quant choice.
     expect(gemmaBoot).toContain(
       'options: [metal, review, publish-metal, moe, gemma4, amx]',
     )
     expect(gemmaBoot).toContain('options: [q6_k, q5_k_m, q4_k_m]')
+    expect(gemmaBoot).toContain('options: [q6k, q4k_ffn, q4km, q4k]')
+    expect(gemmaBoot).toContain('AIAH_METAL_MTP_QUANT:')
+    expect(gemmaBoot).toContain('$_publish_mtp_quant == q6k')
+    expect(gemmaBoot).toContain(
+      'prefix_digest="${digest}-mtp-${AIAH_METAL_MTP_QUANT}"',
+    )
+    expect(gemmaBoot).toContain('guest.mts fetch-quant')
     expect(gemmaBoot).toContain('amx-check:')
+    // Every Qwen3.5 sudo runuser invocation in gemma-boot.yml must forward AIAH_METAL_MTP_QUANT.
+    const gemmaBootLines = gemmaBoot.split('\n')
+    const qwenRunuserLines = gemmaBootLines.filter((line, idx) => {
+      if (!line.includes('sudo runuser')) {
+        return false
+      }
+      const nextLine = gemmaBootLines[idx + 1] ?? ''
+      return (
+        !nextLine.includes('check/moe.mts') &&
+        !nextLine.includes('check/gemma4.mts')
+      )
+    })
+    expect(qwenRunuserLines.length).toBeGreaterThanOrEqual(7)
+    for (const line of qwenRunuserLines) {
+      expect(line).toContain('AIAH_METAL_MTP_QUANT=')
+    }
     expect(gemmaBoot).toContain("grep -q 'tdpbusd'")
     expect(gemmaBoot).toContain("grep -q 'tileloadd'")
     expect(gemmaBoot).toContain('--repack-tile4')

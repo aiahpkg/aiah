@@ -16,6 +16,11 @@ on:
         type: choice
         default: q6_k
         options: [q6_k, q5_k_m, q4_k_m]
+      mtp_quant:
+        description: Optional Qwen3.5-4B Layer 2 mtp.bin quant format (q6k default; q4k_ffn keeps Q6_K attn/fc + Q6_K shortlist and quantizes FFN to Q4_K)
+        type: choice
+        default: q6k
+        options: [q6k, q4k_ffn, q4km, q4k]
       amx_runner:
         description: Runner label for Intel AMX-INT8 verification (e.g. self-hosted c7i/r7i Sapphire/Emerald Rapids runner)
         type: string
@@ -31,6 +36,8 @@ jobs:
     timeout-minutes: 15
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+      AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
       contents: read
       packages: read
@@ -96,6 +103,7 @@ jobs:
           AIAH_RESTORE_RUNTIME_DEPS: 'true'
           AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
           AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+          AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
         with:
           runtime: metal
           serve: 'true'
@@ -158,9 +166,13 @@ jobs:
                 } catch {}
               }
               if (calls.length > 0) {
-                const title = process.env.AIAH_METAL_REPACK_TILE4 === "1"
-                  ? "Aiah Metal Roofline X-Ray (Review, TILE4)"
-                  : "Aiah Metal Roofline X-Ray (Review)";
+                const tags = ["Review"];
+                const qp = (process.env.AIAH_METAL_QUANT_PROFILE || "q6_k").toLowerCase();
+                if (qp !== "q6_k") tags.push(qp.toUpperCase());
+                const mq = (process.env.AIAH_METAL_MTP_QUANT || "q6k").toLowerCase();
+                if (mq !== "q6k") tags.push(`MTP:${mq}`);
+                if (process.env.AIAH_METAL_REPACK_TILE4 === "1") tags.push("TILE4");
+                const title = `Aiah Metal Roofline X-Ray (${tags.join(", ")})`;
                 appendFileSync(summary, renderRooflineStepSummary(calls, { title, isa }) + "\n");
               }
             })().catch(() => {});
@@ -173,6 +185,8 @@ jobs:
     timeout-minutes: 10
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+      AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
       contents: read
       packages: read
@@ -276,12 +290,18 @@ jobs:
             nice -n 19 "$RUNNER_TEMP/fuzz-kvm-elf"
           ) &
           kvm_pid=$!
-          AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch "$guest"
+          if [[ "${AIAH_METAL_QUANT_PROFILE:-q6_k}" == "q6_k" ]]; then
+            AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch "$guest"
+          else
+            AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_CACHE_TOKENIZER_ONLY=true node scripts/boot/metal/guest.mts fetch-quant "$guest" --quant "${AIAH_METAL_QUANT_PROFILE}"
+          fi
           wait "$caches_restore_pid" || true
           wait "$kvm_pid"
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" \
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_KVM_BIN="$metal_kvm_dir/aiah-kvm" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-q6_k}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$guest" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/metal.log"
-          diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
+          if [[ "${AIAH_METAL_QUANT_PROFILE:-q6_k}" == "q6_k" ]]; then
+            diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/metal.log")
+          fi
           save_pids=()
           if [[ "$(cat "$bin_hit_file" 2>/dev/null || echo false)" != "true" ]]; then
             (node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true) &
@@ -307,6 +327,8 @@ jobs:
     timeout-minutes: 30
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+      AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
       contents: read
       packages: read
@@ -444,9 +466,13 @@ jobs:
             prefix_abi=$(sed -nE "s/^(export[[:space:]]+const[[:space:]]+)?PREFIX_CACHE_ABI[[:space:]]*=[[:space:]]*['\"]([^'\"]+)['\"].*/\2/p" scripts/boot/metal/serve/constants.mts | head -n 1)
           fi
           abi_sha=$(printf '%s' "${prefix_abi:-unknown}" | sha256sum | awk '{print $1}')
-          prefix_restore_key="metal-prefix-slot0-v6-${abi_sha}-${digest}-4096-"
+          prefix_digest="$digest"
+          if [[ "${AIAH_METAL_MTP_QUANT:-q6k}" != "q6k" ]]; then
+            prefix_digest="${digest}-mtp-${AIAH_METAL_MTP_QUANT}"
+          fi
+          prefix_restore_key="metal-prefix-slot0-v6-${abi_sha}-${prefix_digest}-4096-"
           prefix_key="${prefix_restore_key}${GITHUB_RUN_ID:-local}"
-          prefix_slots_restore_key="metal-prefix-slots-v6-${abi_sha}-${digest}-4096-"
+          prefix_slots_restore_key="metal-prefix-slots-v6-${abi_sha}-${prefix_digest}-4096-"
           prefix_slots_key="${prefix_slots_restore_key}${GITHUB_RUN_ID:-local}"
           {
             echo "WEIGHTS_DIR=$weights"
@@ -661,12 +687,13 @@ jobs:
           tok_pid=$!
 
           # 5. Reuse verified pre-packed mtp.bin from GHCR Layer 2 when model.pin,
-          #    mtp.pin, and mtp-pack.c (via kvm_hit) are all unchanged; otherwise repack.
+          #    mtp.pin, mtp_quant, and mtp-pack.c (via kvm_hit) are all unchanged; otherwise repack.
           prepacked_mtp_dir="$weights/prepacked-mtp"
           prepacked_mtp_ready="$RUNNER_TEMP/prepacked-mtp.ready"
           rm -f "$prepacked_mtp_ready" "$RUNNER_TEMP/mtp-layer2.json"
           can_reuse_mtp=false
-          if [[ -f scripts/smolmaxxing/mtp.pin && -f scripts/boot/metal/guest.pin && ${AIAH_METAL_FORCE_REPACK_MTP:-false} != true ]]; then
+          _publish_mtp_quant="${AIAH_METAL_MTP_QUANT:-q6k}"
+          if [[ -f scripts/smolmaxxing/mtp.pin && -f scripts/boot/metal/guest.pin && ${AIAH_METAL_FORCE_REPACK_MTP:-false} != true && $_publish_mtp_quant == q6k ]]; then
             read -ra guest_pin_cols < scripts/boot/metal/guest.pin || true
             mtp_pin_sha=$(sha256sum scripts/smolmaxxing/mtp.pin | awk '{print $1}')
             if (( ${#guest_pin_cols[@]} >= 6 )) && [[ "${guest_pin_cols[2]}" == "$digest" && "${guest_pin_cols[5]}" == "$mtp_pin_sha" ]]; then
@@ -741,6 +768,7 @@ jobs:
             "AIAH_METAL_PROVISION_READY_FILE=$toolchain_ready"
             "AIAH_METAL_MTP_PACK_BIN=$kvm_dir/aiah-mtp-pack"
             "AIAH_METAL_MTP_PACK_READY_FILE=$kvm_ready"
+            "AIAH_METAL_MTP_QUANT=${AIAH_METAL_MTP_QUANT:-q6k}"
           )
           if [[ "$can_reuse_mtp" == "true" ]]; then
             build_env+=(
@@ -843,7 +871,7 @@ jobs:
           fuzz_pid=$!
           check_rc=0
           if [[ "${ORACLE_HIT:-false}" == "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
-            sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
+            sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
           else
             ready=false
             for ((i=0; i<400; i++)); do
@@ -856,7 +884,7 @@ jobs:
             if [[ "$ready" != "true" ]]; then
               check_rc=1
             else
-              sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
+              sudo runuser -u "$USER" -g kvm -- env AIAH_CONTEXT=2048 AIAH_REQUIRE_KVM=true AIAH_REQUIRE_SMP=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" "$(command -v node)" scripts/boot/metal/check/index.mts "$GEMMA_GUEST" http://127.0.0.1:8402 --oracle-file "$ORACLE_DIR/oracle.json" || check_rc=$?
             fi
           fi
           stop_direct_oracle
@@ -895,7 +923,7 @@ jobs:
           if [[ -s dist/metal-serve.mjs ]]; then
             serve_entry='dist/metal-serve.mjs'
           fi
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$PREFIX_SLOTS_CACHE_DIR" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" \
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$PREFIX_SLOTS_CACHE_DIR" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" \
             node "$serve_entry" --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
             --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
           pid=$!
@@ -987,9 +1015,11 @@ jobs:
                 } catch {}
               }
               if (calls.length > 0) {
-                const title = process.env.AIAH_METAL_REPACK_TILE4 === "1"
-                  ? "Aiah Metal Roofline X-Ray (Publish, TILE4)"
-                  : "Aiah Metal Roofline X-Ray (Publish)";
+                const tags = ["Publish"];
+                const mq = (process.env.AIAH_METAL_MTP_QUANT || "q6k").toLowerCase();
+                if (mq !== "q6k") tags.push(`MTP:${mq}`);
+                if (process.env.AIAH_METAL_REPACK_TILE4 === "1") tags.push("TILE4");
+                const title = `Aiah Metal Roofline X-Ray (${tags.join(", ")})`;
                 appendFileSync(summary, renderRooflineStepSummary(calls, { title, isa }) + "\n");
               }
             })().catch(() => {});
@@ -1037,12 +1067,12 @@ jobs:
       - name: Run Wave 2 live KVM CoW snapshot & 4-way lockstep check
         if: inputs.sweep == 'publish-metal'
         run: |
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
             scripts/boot/metal/check/wave2-live.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf"
       - name: Run live 4-way HTTP batching, X-Aiah-Proof, /metrics/roofline, CoW restart & diff_trie check
         if: inputs.sweep == 'publish-metal'
         run: |
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
             scripts/boot/metal/check/http-batch-live.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer"
       - name: Stage the tested guest
         if: inputs.sweep == 'publish-metal'
@@ -1610,6 +1640,7 @@ jobs:
       AIAH_METAL_MODEL_FAMILY: qwen35
       AIAH_METAL_REPACK_TILE4: '1'
       AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
+      AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
       contents: read
       packages: read
@@ -1658,22 +1689,23 @@ jobs:
           else
             echo "::notice::Opt-in A/B quant profile '$AIAH_METAL_QUANT_PROFILE' requested; production Q6_K pin files remain untouched."
             AIAH_AMX_MODEL_PATH="${AIAH_AMX_MODEL_PATH:-}"
-            if [[ -z "$AIAH_AMX_MODEL_PATH" ]]; then
-              echo "::error::Provide AIAH_AMX_MODEL_PATH pointing to a local ${AIAH_METAL_QUANT_PROFILE} GGUF for opt-in A/B staging."
-              exit 1
-            fi
             mkdir -p "$AMX_GUEST"
-            cp -f "$AMX_ELF_DIR/aiah64.elf" "$AMX_ELF_DIR/aiah-metal.elf" "$AMX_GUEST/"
-            node -e '
-              (async () => {
-                const { stageFamilyGuest } = await import("./scripts/boot/metal/stage.mts");
-                await stageFamilyGuest(process.env.AMX_GUEST, process.env.AIAH_AMX_MODEL_PATH, "qwen35", undefined, {
-                  quantProfile: process.env.AIAH_METAL_QUANT_PROFILE,
-                });
-              })().catch(err => { console.error(err); process.exit(1); });
-            '
+            if [[ -n "$AIAH_AMX_MODEL_PATH" ]]; then
+              cp -f "$AMX_ELF_DIR/aiah64.elf" "$AMX_ELF_DIR/aiah-metal.elf" "$AMX_GUEST/"
+              node -e '
+                (async () => {
+                  const { stageFamilyGuest } = await import("./scripts/boot/metal/stage.mts");
+                  await stageFamilyGuest(process.env.AMX_GUEST, process.env.AIAH_AMX_MODEL_PATH, "qwen35", undefined, {
+                    quantProfile: process.env.AIAH_METAL_QUANT_PROFILE,
+                  });
+                })().catch(err => { console.error(err); process.exit(1); });
+              '
+            else
+              node scripts/boot/metal/guest.mts fetch-quant "$AMX_GUEST" --quant "$AIAH_METAL_QUANT_PROFILE"
+              cp -f "$AMX_ELF_DIR/aiah64.elf" "$AMX_ELF_DIR/aiah-metal.elf" "$AMX_GUEST/"
+            fi
           fi
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4=1 AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-q6_k}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
+          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_REPACK_TILE4=1 AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-q6_k}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
             scripts/boot/metal/guest.mts run "$AMX_GUEST" 248045,846,198,3710,369,220,17,478,220,17,30,248046,198,248045,74455,198,248068,271,248069,271 3 | tee "$RUNNER_TEMP/amx-metal.log"
           if [[ "$AIAH_METAL_QUANT_PROFILE" == "q6_k" ]]; then
             diff -u <(printf '%s\n' 'token 760' 'token 4087' 'token 369') <(grep '^token ' "$RUNNER_TEMP/amx-metal.log")

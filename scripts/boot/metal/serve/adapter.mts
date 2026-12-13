@@ -82,6 +82,7 @@ import type {
   ContinuousBatchTelemetry,
 } from './batch-scheduler.mts'
 import {
+  applyQwen35MtpQuantProfile,
   applyQwen35QuantProfile,
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
@@ -314,6 +315,7 @@ export interface MetalAdapterOptions {
   modelFamily?: string | null | undefined
   modelProfile?: ModelFamilyProfile | undefined
   quantProfile?: string | null | undefined
+  mtpQuant?: string | null | undefined
   waitForStageFile?: string | null | undefined
   prefixReadyFile?: string | null | undefined
   prefixSlotsReadyFile?: string | null | undefined
@@ -954,6 +956,8 @@ function resolveInitialProfile(
   env: NodeJS.ProcessEnv,
 ): {
   readonly hasExplicitProfile: boolean
+  readonly quantProfile: string | null | undefined
+  readonly mtpQuant: string | null | undefined
   readonly profile: ModelFamilyProfile
 } {
   const explicitFamily = options.modelFamily ?? env['AIAH_METAL_MODEL_FAMILY']
@@ -961,13 +965,22 @@ function resolveInitialProfile(
     options.modelProfile !== undefined ||
     (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
   const explicitQuant = options.quantProfile ?? env['AIAH_METAL_QUANT_PROFILE']
+  const explicitMtpQuant = options.mtpQuant ?? env['AIAH_METAL_MTP_QUANT']
   const profile =
     options.modelProfile ??
-    applyQwen35QuantProfile(
-      resolveModelFamilyProfile(explicitFamily),
-      explicitQuant,
+    applyQwen35MtpQuantProfile(
+      applyQwen35QuantProfile(
+        resolveModelFamilyProfile(explicitFamily),
+        explicitQuant,
+      ),
+      explicitMtpQuant,
     )
-  return { hasExplicitProfile, profile }
+  return {
+    hasExplicitProfile,
+    quantProfile: explicitQuant,
+    mtpQuant: explicitMtpQuant,
+    profile,
+  }
 }
 
 function resolveExplicitProofDigests(
@@ -2324,6 +2337,8 @@ export class MetalAdapter {
   >
   private _kvmFeatureArgs: readonly string[]
 
+  private readonly _explicitQuantProfile: string | null | undefined
+  private readonly _explicitMtpQuant: string | null | undefined
   private _profile: ModelFamilyProfile
   private _vocabSize: number
   private _stopTokenIds: ReadonlySet<number>
@@ -2470,6 +2485,8 @@ export class MetalAdapter {
     this._explicitMtpSha256 = digests.mtpSha256
     const initialProfile = resolveInitialProfile(options, this._env)
     this._hasExplicitProfile = initialProfile.hasExplicitProfile
+    this._explicitQuantProfile = initialProfile.quantProfile
+    this._explicitMtpQuant = initialProfile.mtpQuant
     this._profile = initialProfile.profile
     this._kvmFeatureOptions = {
       snapshotCowPath: options.snapshotCowPath,
@@ -4810,7 +4827,10 @@ export class MetalAdapter {
     if (!this._hasExplicitProfile && info.architecture !== null) {
       const detected = tryResolveModelFamilyProfile(info.architecture)
       if (detected !== null) {
-        this._profile = detected
+        this._profile = applyQwen35MtpQuantProfile(
+          applyQwen35QuantProfile(detected, this._explicitQuantProfile),
+          this._explicitMtpQuant,
+        )
         this._kvmFeatureArgs = resolveWarmKvmFeatureArgs(
           this._kvmFeatureOptions,
           this._env,
@@ -7154,13 +7174,17 @@ export class MetalAdapter {
     }
     if (
       !this._persistentRamSlotsLoaded &&
+      this._prefixSlotsReadyFilePath !== null
+    ) {
+      this._tryLoadPersistentRamSlotsNonBlocking()
+    }
+    if (
+      !this._persistentRamSlotsLoaded &&
       this._prefixSlotsReadyFilePath !== null &&
       !this.prefixCache.prefixCacheHits(tokens) &&
       this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
     ) {
-      if (tokens.length < MIN_PREFIX_SLOT_WAIT_TOKENS) {
-        this._tryLoadPersistentRamSlotsNonBlocking()
-      } else {
+      if (tokens.length >= MIN_PREFIX_SLOT_WAIT_TOKENS) {
         const slotsWaitStarted = performance.now()
         await this._ensurePersistentRamSlotsLoaded(tokens.length)
         prefixWaitMs += performance.now() - slotsWaitStarted
@@ -7187,7 +7211,7 @@ export class MetalAdapter {
         validated.responseFormat,
       ) &&
       !this.prefixCache.prefixCacheHits(tokens) &&
-      this.prefixCache.bestRamSlotHit(tokens).checkpoint === 0
+      this.prefixCache.bestRamSlotHit(tokens).checkpoint < 64
     )
   }
 

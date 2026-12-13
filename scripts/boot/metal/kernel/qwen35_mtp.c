@@ -3089,6 +3089,10 @@ mtp_full_attn_batch_multireq_worker(unsigned tid, unsigned batch_n) {
   }
 }
 
+static int mtp_mr_u8_attn;
+static int mtp_mr_u8_ffn;
+static int mtp_mr_u8_sl;
+
 static void mtp_mr_step_batch_body(unsigned tid, unsigned nw, unsigned *sense,
                                    unsigned batch_n, int use_f32_h,
                                    float *tmp) {
@@ -3163,6 +3167,15 @@ static void mtp_mr_step_batch_body(unsigned tid, unsigned nw, unsigned *sense,
                              batch_n);
   smp_barrier_reset(sense);
 
+  // Per-phase u8 activation toggle for mixed-quant MTP (e.g. --q4k-ffn):
+  // keeps quant_batch_u8_act=1 on Q6_K fc/attn AND Q6_K shortlist (Graveyard #185)
+  // while switching to signed i8 activations only across Q4_K FFN (zero barriers on uniform Q6_K).
+  if (mtp_mr_u8_ffn != mtp_mr_u8_attn) {
+    if (tid == 0u)
+      quant_batch_u8_act = mtp_mr_u8_ffn;
+    smp_barrier_reset(sense);
+  }
+
   // 5. post_attn_ln + SwiGLU gate/up (1 weight read).
   const float *pn = tensor_f32(mtp_post_attn_ln);
   for (unsigned b = tid; b < batch_n; b += nw) {
@@ -3181,6 +3194,12 @@ static void mtp_mr_step_batch_body(unsigned tid, unsigned nw, unsigned *sense,
   matvec_batch_worker_direct(tid, mtp_down_proj, &tmp_batch[0][0], MTP_HIDDEN,
                              batch_n);
   smp_barrier_reset(sense);
+
+  if (mtp_mr_u8_sl != mtp_mr_u8_ffn) {
+    if (tid == 0u)
+      quant_batch_u8_act = mtp_mr_u8_sl;
+    smp_barrier_reset(sense);
+  }
 
   // 7. final_norm + save per-slot autoregressive h_state + batched shortlist.
   const float *fn = tensor_f32(mtp_final_norm);
@@ -3383,6 +3402,8 @@ static void mtp_mr_draft_epoch_worker(unsigned tid) {
         }
         mtp_mr_step_ctx.batch_n = next_batch_n;
         mtp_mr_step_ctx.use_f32_h = 1;
+        if (mtp_mr_u8_sl != mtp_mr_u8_attn)
+          quant_batch_u8_act = mtp_mr_u8_attn;
       }
     }
     if (d + 1u < max_steps)
@@ -3478,19 +3499,25 @@ static unsigned mtp_draft_batch_multireq(
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  int all_q6k = (mtp_fc.type == GGML_TYPE_Q6_K &&
-                 mtp_q_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_k_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_v_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_o_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_gate_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_up_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_down_proj.type == GGML_TYPE_Q6_K &&
-                 mtp_sl_type() == GGML_TYPE_Q6_K &&
-                 mtp_embd_type == GGML_TYPE_Q6_K);
-  quant_batch_u8_act =
-      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) && all_q6k) ? 1
-                                                                          : 0;
+  int u8_hw = (use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) ? 1 : 0;
+  mtp_mr_u8_attn =
+      (u8_hw && mtp_fc.type == GGML_TYPE_Q6_K &&
+       mtp_q_proj.type == GGML_TYPE_Q6_K && mtp_k_proj.type == GGML_TYPE_Q6_K &&
+       mtp_v_proj.type == GGML_TYPE_Q6_K && mtp_o_proj.type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
+  mtp_mr_u8_ffn =
+      (u8_hw && mtp_gate_proj.type == GGML_TYPE_Q6_K &&
+       mtp_up_proj.type == GGML_TYPE_Q6_K &&
+       mtp_down_proj.type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
+  mtp_mr_u8_sl =
+      (u8_hw && mtp_sl_type() == GGML_TYPE_Q6_K &&
+       mtp_embd_type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
+  quant_batch_u8_act = mtp_mr_u8_attn;
   mtp_lm_ignore_eos = ignore_eos;
 
   mtp_mr_epoch_ctx.n_reqs = n_reqs;

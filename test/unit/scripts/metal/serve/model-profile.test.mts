@@ -17,8 +17,24 @@ import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import {
+  downloadQwen35QuantGguf,
+  resolveQwen35QuantGguf,
+} from '../../../../../scripts/boot/metal/guest.mts'
 import * as serveEntry from '../../../../../scripts/boot/metal/serve.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
+import {
+  applyQwen35MtpQuantProfile,
+  DEFAULT_QWEN35_MTP_QUANT_ID,
+  QWEN35_MTP_QUANT_PROFILES,
+  resolveQwen35MtpQuantProfile,
+  tryResolveQwen35MtpQuantProfile,
+} from '../../../../../scripts/boot/metal/serve/model-profile.mts'
+import {
+  hasValidMtpBin,
+  mtpMagic,
+  mtpVersion,
+} from '../../../../../scripts/boot/metal/stage.mts'
 import {
   applyQwen35QuantProfile,
   CACHE_ALIAS_BYTES,
@@ -993,6 +1009,197 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
       expect(seenArgs[1]).toEqual(['--model', '/model.gguf'])
     } finally {
       await tok.close()
+    }
+  })
+
+  it('supports opt-in Q4_K FFN MTP quant profile (q6k_mask=0x1f) while preserving Q6_K default and header validation', async () => {
+    expect(DEFAULT_QWEN35_MTP_QUANT_ID).toBe('q6k')
+    expect(Object.isFrozen(QWEN35_MTP_QUANT_PROFILES)).toBe(true)
+    expect(resolveQwen35MtpQuantProfile()).toBe(QWEN35_MTP_QUANT_PROFILES.q6k)
+    expect(resolveQwen35MtpQuantProfile('q6_k')).toBe(
+      QWEN35_MTP_QUANT_PROFILES.q6k,
+    )
+    expect(resolveQwen35MtpQuantProfile('q4k-ffn')).toBe(
+      QWEN35_MTP_QUANT_PROFILES.q4k_ffn,
+    )
+    expect(resolveQwen35MtpQuantProfile('Q4K_FFN')).toBe(
+      QWEN35_MTP_QUANT_PROFILES.q4k_ffn,
+    )
+    expect(resolveQwen35MtpQuantProfile('q4km')).toBe(
+      QWEN35_MTP_QUANT_PROFILES.q4km,
+    )
+    expect(resolveQwen35MtpQuantProfile('q4k')).toBe(
+      QWEN35_MTP_QUANT_PROFILES.q4k,
+    )
+    expect(tryResolveQwen35MtpQuantProfile('q3k')).toBeNull()
+    expect(() => resolveQwen35MtpQuantProfile('q3k')).toThrow(
+      /Unsupported Qwen3\.5 MTP quant profile/,
+    )
+
+    const q4kFfn = QWEN35_MTP_QUANT_PROFILES.q4k_ffn
+    expect(q4kFfn.packFlag).toBe('--q4k-ffn')
+    expect(q4kFfn.weightType).toBe(12)
+    expect(q4kFfn.q6kMask).toBe(0x1f)
+    expect(q4kFfn.expectedBinBytes).toBe(80_728_064)
+    expect(q4kFfn.isProductionDefault).toBe(false)
+
+    // Default q6k returns QWEN35_PROFILE unchanged; q4k_ffn updates MTP metadata only.
+    expect(applyQwen35MtpQuantProfile(QWEN35_PROFILE, 'q6k')).toBe(
+      QWEN35_PROFILE,
+    )
+    const applied = applyQwen35MtpQuantProfile(QWEN35_PROFILE, 'q4k_ffn')
+    expect(applied.mtp?.weightType).toBe(12)
+    expect(applied.mtp?.q6kMask).toBe(0x1f)
+    expect(applied.mtp?.expectedBinBytes).toBe(80_728_064)
+    expect(QWEN35_PROFILE.mtp?.expectedBinBytes).toBe(98_975_744)
+    expect(applyQwen35MtpQuantProfile(GEMMA4_PROFILE, 'q4k_ffn')).toBe(
+      GEMMA4_PROFILE,
+    )
+
+    // Verify hasValidMtpBin checks exact magic/version/weightType/q6kMask/totalBytes.
+    const dir = makeTempDir('aiah-mtp-hdr-')
+    const binPath = join(dir, 'mtp-q4k-ffn.bin')
+    const hdr = Buffer.alloc(48)
+    hdr.writeUInt32LE(mtpMagic, 0)
+    hdr.writeUInt32LE(mtpVersion, 4)
+    hdr.writeUInt32LE(q4kFfn.weightType, 32)
+    hdr.writeUInt32LE(q4kFfn.q6kMask, 36)
+    hdr.writeBigUInt64LE(BigInt(q4kFfn.expectedBinBytes), 40)
+    const fd = openSync(binPath, 'w+')
+    try {
+      ftruncateSync(fd, q4kFfn.expectedBinBytes)
+    } finally {
+      closeSync(fd)
+    }
+    writeFileSync(binPath, hdr, { flag: 'r+' })
+    expect(await hasValidMtpBin(binPath, q4kFfn)).toBe(true)
+    expect(await hasValidMtpBin(binPath, QWEN35_MTP_QUANT_PROFILES.q6k)).toBe(
+      false,
+    )
+    expect(await hasValidMtpBin(binPath, QWEN35_MTP_QUANT_PROFILES.q4km)).toBe(
+      false,
+    )
+  })
+
+  it('resolves and range-downloads opt-in Q5_K_M / Q4_K_M Qwen3.5 GGUFs with revision fallback', async () => {
+    const payload = Buffer.from('GGUF-Q5KM-TEST-PAYLOAD-0123456789ABCDEF')
+    const q5 = QWEN35_QUANT_PROFILES.q5_k_m
+    expect(q5.hfRepo).toBe('unsloth/Qwen3.5-4B-GGUF')
+    expect(q5.ggufFilename).toBe('Qwen3.5-4B-Q5_K_M.gguf')
+    expect(QWEN35_QUANT_PROFILES.q4_k_m.ggufFilename).toBe(
+      'Qwen3.5-4B-Q4_K_M.gguf',
+    )
+
+    const seenUrls: string[] = []
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      seenUrls.push(`${method} ${url}`)
+      if (url.includes(`/tree/${q5.hfRevision}`)) {
+        return new Response(null, { status: 404 })
+      }
+      if (url.includes('/tree/main')) {
+        return new Response(
+          JSON.stringify([
+            {
+              type: 'file',
+              path: 'Qwen3.5-4B-Q5_K_M.gguf',
+              size: payload.byteLength,
+            },
+          ]),
+          { status: 200 },
+        )
+      }
+      if (method === 'HEAD') {
+        return new Response(null, { status: 200 })
+      }
+      const range =
+        (init?.headers as Record<string, string> | undefined)?.['Range'] ?? ''
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range)
+      if (!m) {
+        return new Response(null, { status: 400 })
+      }
+      const start = Number(m[1])
+      const end = Number(m[2])
+      return new Response(payload.subarray(start, end + 1), {
+        status: 206,
+        headers: {
+          'Content-Range': `bytes ${start}-${end}/${payload.byteLength}`,
+        },
+      })
+    }
+
+    const resolved = await resolveQwen35QuantGguf(q5, fakeFetch)
+    expect(resolved.revision).toBe('main')
+    expect(resolved.path).toBe('Qwen3.5-4B-Q5_K_M.gguf')
+    expect(resolved.size).toBe(payload.byteLength)
+
+    const dir = makeTempDir('aiah-quant-dl-')
+    const outPath = join(dir, 'model.gguf')
+    const range0Ready = join(dir, 'range0.ready')
+    await downloadQwen35QuantGguf(q5, outPath, {
+      workers: 2,
+      range0ReadyFile: range0Ready,
+      fetchImpl: fakeFetch,
+    })
+    expect(readFileSync(outPath).equals(payload)).toBe(true)
+    expect(readFileSync(range0Ready).byteLength).toBe(0)
+    expect(seenUrls.some(u => u.includes('/tree/main'))).toBe(true)
+  })
+
+  it('preserves Qwen3.5 quantProfile and mtpQuant across tokenizer auto-detection when AIAH_METAL_MODEL_FAMILY is unset', async () => {
+    const dir = makeTempDir('aiah-adapter-quant-autodetect-')
+    const modelPath = join(dir, 'model.gguf')
+    writeFileSync(modelPath, Buffer.alloc(4096))
+    const fakeTokenizer = {
+      modelInfo: {
+        vocabSize: 248_320,
+        eogIds: new Set([248_044, 248_046]),
+        endoftextId: 248_044,
+        endoftextText: '<|endoftext|>',
+        endThinkId: 248_069,
+        architecture: 'qwen35',
+      },
+      init: async () => undefined,
+      tokenize: async () => [1, 2, 3],
+      detokenize: async () => 'ok',
+      applyChatTemplate: async () => ({
+        prompt: 'p',
+        opensThink: false,
+      }),
+      shortlist: async () => [],
+      close: async () => undefined,
+    }
+    const adapter = new MetalAdapter({
+      guestDir: dir,
+      model: modelPath,
+      env: {
+        AIAH_METAL_MODEL_FAMILY: '',
+        AIAH_METAL_QUANT_PROFILE: 'q5_k_m',
+        AIAH_METAL_MTP_QUANT: 'q4k_ffn',
+        AIAH_METAL_WARM_GUEST: '0',
+      },
+      tokenizer: fakeTokenizer as never,
+    })
+    try {
+      expect(adapter.profile.id).toBe('qwen35')
+      expect(adapter.profile.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
+      expect(adapter.profile.mtp?.weightType).toBe(12)
+      expect(adapter.profile.mtp?.q6kMask).toBe(0x1f)
+      expect(adapter.profile.mtp?.expectedBinBytes).toBe(80_728_064)
+
+      // Calling init() triggers _applyTokenizerModelInfo() with architecture='qwen35'.
+      // It must NOT clobber quantProfile or mtpQuant back to production q6_k/q6k defaults!
+      await adapter.init()
+      expect(adapter.profile.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
+      expect(adapter.profile.mtp?.weightType).toBe(12)
+      expect(adapter.profile.mtp?.q6kMask).toBe(0x1f)
+      expect(adapter.profile.mtp?.expectedBinBytes).toBe(80_728_064)
+      expect(adapter.prefixCache.profile.prefixCacheAbi).toBe(
+        'qwen35-4b-q5_k_m-prefix-v5',
+      )
+    } finally {
+      await adapter.close()
     }
   })
 })

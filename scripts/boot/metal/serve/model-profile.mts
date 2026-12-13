@@ -15,9 +15,24 @@ export interface Qwen35QuantProfile {
   readonly id: Qwen35QuantId
   readonly label: string
   readonly prefixCacheAbi: string
+  readonly hfRepo: string
+  readonly hfRevision: string
+  readonly ggufFilename: string
   readonly ggufFilenamePattern: RegExp
   readonly approxModelBytes: number
   readonly pinnedModelDigest: string | null
+  readonly isProductionDefault: boolean
+}
+
+export type Qwen35MtpQuantId = 'q6k' | 'q4k_ffn' | 'q4km' | 'q4k'
+
+export interface Qwen35MtpQuantProfile {
+  readonly id: Qwen35MtpQuantId
+  readonly label: string
+  readonly packFlag: '--q6k' | '--q4k-ffn' | '--q4km' | '--q4k'
+  readonly weightType: number
+  readonly q6kMask: number
+  readonly expectedBinBytes: number
   readonly isProductionDefault: boolean
 }
 
@@ -338,6 +353,9 @@ export const MODEL_FAMILY_PROFILES: Readonly<
 
 export const DEFAULT_MODEL_FAMILY_PROFILE: ModelFamilyProfile = QWEN35_PROFILE
 
+const QWEN35_HF_REPO = 'unsloth/Qwen3.5-4B-GGUF'
+const QWEN35_HF_REVISION = 'e87f176479d0855a907a41277aca2f8ee7a09523'
+
 export const DEFAULT_QWEN35_QUANT_ID: Qwen35QuantId = 'q6_k'
 
 export const QWEN35_QUANT_PROFILES: Readonly<
@@ -347,6 +365,9 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     id: 'q6_k',
     label: 'Q6_K',
     prefixCacheAbi: QWEN35_PROFILE.prefixCacheAbi,
+    hfRepo: QWEN35_HF_REPO,
+    hfRevision: QWEN35_HF_REVISION,
+    ggufFilename: 'Qwen3.5-4B-Q6_K.gguf',
     ggufFilenamePattern: /q6_k\.gguf$/i,
     approxModelBytes: 3_565_200_000,
     pinnedModelDigest: QWEN35_PROFILE.pinnedModelDigest,
@@ -356,6 +377,9 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     id: 'q5_k_m',
     label: 'Q5_K_M',
     prefixCacheAbi: 'qwen35-4b-q5_k_m-prefix-v5',
+    hfRepo: QWEN35_HF_REPO,
+    hfRevision: QWEN35_HF_REVISION,
+    ggufFilename: 'Qwen3.5-4B-Q5_K_M.gguf',
     ggufFilenamePattern: /q5_k_m\.gguf$/i,
     approxModelBytes: 3_080_000_000,
     pinnedModelDigest: null,
@@ -365,12 +389,125 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     id: 'q4_k_m',
     label: 'Q4_K_M',
     prefixCacheAbi: 'qwen35-4b-q4_k_m-prefix-v5',
+    hfRepo: QWEN35_HF_REPO,
+    hfRevision: QWEN35_HF_REVISION,
+    ggufFilename: 'Qwen3.5-4B-Q4_K_M.gguf',
     ggufFilenamePattern: /q4_k_m\.gguf$/i,
     approxModelBytes: 2_690_000_000,
     pinnedModelDigest: null,
     isProductionDefault: false,
   }),
 })
+
+export const DEFAULT_QWEN35_MTP_QUANT_ID: Qwen35MtpQuantId = 'q6k'
+
+export const QWEN35_MTP_QUANT_PROFILES: Readonly<
+  Record<Qwen35MtpQuantId, Qwen35MtpQuantProfile>
+> = Object.freeze({
+  q6k: Object.freeze({
+    id: 'q6k',
+    label: 'Q6_K',
+    packFlag: '--q6k',
+    weightType: 14, // GGML_TYPE_Q6_K
+    q6kMask: 0x00,
+    expectedBinBytes: 98_975_744,
+    isProductionDefault: true,
+  }),
+  q4k_ffn: Object.freeze({
+    id: 'q4k_ffn',
+    label: 'Q4_K FFN + Q6_K Attn/FC',
+    packFlag: '--q4k-ffn',
+    weightType: 12, // GGML_TYPE_Q4_K
+    q6kMask: 0x1f, // bits 0..4 (fc, q, k, v, o) = Q6_K; bits 5..7 (gate, up, down) = Q4_K
+    expectedBinBytes: 80_728_064,
+    isProductionDefault: false,
+  }),
+  q4km: Object.freeze({
+    id: 'q4km',
+    label: 'Q4_K_M',
+    packFlag: '--q4km',
+    weightType: 12, // GGML_TYPE_Q4_K
+    q6kMask: 0x8d,
+    expectedBinBytes: 78_700_544,
+    isProductionDefault: false,
+  }),
+  q4k: Object.freeze({
+    id: 'q4k',
+    label: 'Q4_K',
+    packFlag: '--q4k',
+    weightType: 12, // GGML_TYPE_Q4_K
+    q6kMask: 0x00,
+    expectedBinBytes: 67_887_104,
+    isProductionDefault: false,
+  }),
+})
+
+export function tryResolveQwen35MtpQuantProfile(
+  quant?: string | null,
+): Qwen35MtpQuantProfile | null {
+  if (quant === undefined || quant === null) {
+    return null
+  }
+  const normalized = quant.trim().toLowerCase().replaceAll('-', '_')
+  if (normalized.length === 0) {
+    return null
+  }
+  if (normalized === 'q6k' || normalized === 'q6_k') {
+    return QWEN35_MTP_QUANT_PROFILES.q6k
+  }
+  if (normalized === 'q4k_ffn' || normalized === 'q4_k_ffn') {
+    return QWEN35_MTP_QUANT_PROFILES.q4k_ffn
+  }
+  if (normalized === 'q4km' || normalized === 'q4_k_m') {
+    return QWEN35_MTP_QUANT_PROFILES.q4km
+  }
+  if (normalized === 'q4k' || normalized === 'q4_k') {
+    return QWEN35_MTP_QUANT_PROFILES.q4k
+  }
+  return null
+}
+
+export function resolveQwen35MtpQuantProfile(
+  quant?: string | null,
+): Qwen35MtpQuantProfile {
+  if (quant === undefined || quant === null || quant.trim().length === 0) {
+    return QWEN35_MTP_QUANT_PROFILES[DEFAULT_QWEN35_MTP_QUANT_ID]
+  }
+  const resolved = tryResolveQwen35MtpQuantProfile(quant)
+  if (resolved !== null) {
+    return resolved
+  }
+  const supported = Object.keys(QWEN35_MTP_QUANT_PROFILES).join(', ')
+  throw new Error(
+    `Unsupported Qwen3.5 MTP quant profile: "${quant}" (supported: ${supported})`,
+  )
+}
+
+export function applyQwen35MtpQuantProfile(
+  profile: ModelFamilyProfile,
+  mtpQuant?: string | null,
+): ModelFamilyProfile {
+  if (profile.id !== 'qwen35' || profile.mtp === null) {
+    return profile
+  }
+  const resolved = resolveQwen35MtpQuantProfile(mtpQuant)
+  if (
+    resolved.weightType === profile.mtp.weightType &&
+    resolved.q6kMask === profile.mtp.q6kMask &&
+    resolved.expectedBinBytes === profile.mtp.expectedBinBytes
+  ) {
+    return profile
+  }
+  return Object.freeze({
+    ...profile,
+    mtp: Object.freeze({
+      ...profile.mtp,
+      weightType: resolved.weightType,
+      q6kMask: resolved.q6kMask,
+      expectedBinBytes: resolved.expectedBinBytes,
+    }),
+  })
+}
 
 export function tryResolveQwen35QuantProfile(
   quant?: string | null,

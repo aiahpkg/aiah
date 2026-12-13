@@ -31,8 +31,10 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import {
+  activeMtpQuant,
   cacheMapBytes,
   context as defaultContext,
+  hasValidMtpBin,
   identity,
   lowRamBytes,
   lowRamLimit,
@@ -43,13 +45,19 @@ import {
   modelDigest,
   type ParsedGuestPin,
   ramSize,
+  stageFamilyGuest,
   stageGuest,
+  stageMtp,
   tailRamBytes,
   tokenBase,
   verifyWeightPinCoupling,
   vocab,
   waitForReadyFile,
 } from './stage.mts'
+import {
+  resolveQwen35QuantProfile,
+  type Qwen35QuantProfile,
+} from './serve/model-profile.mts'
 import type { PhaseCyclesSummary } from './serve/roofline-report.mts'
 const execute = promisify(execFile)
 const SELF_FILE = fileURLToPath(import.meta.url)
@@ -1796,10 +1804,16 @@ async function resolveCachedArtifacts(
   return { missingCacheable, cachedNames }
 }
 
-function buildGuestArtifacts(parsedPin: ParsedGuestPin): GuestArtifact[] {
-  const pullMtpFromOci =
+function shouldPullMtpFromOci(parsedPin: ParsedGuestPin): boolean {
+  return (
     Boolean(parsedPin.mtpSha256 && parsedPin.mtpPinSha256) &&
-    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true' &&
+    activeMtpQuant.isProductionDefault
+  )
+}
+
+function buildGuestArtifacts(parsedPin: ParsedGuestPin): GuestArtifact[] {
+  const pullMtpFromOci = shouldPullMtpFromOci(parsedPin)
   return [
     {
       imagePath: '/aiah-metal.elf',
@@ -2937,8 +2951,9 @@ function buildNativeKvmArgs(
   samplerPath: string | undefined,
   highRamPath: string | undefined,
   kvmFeatures?: KvmFeatureOptions,
+  actualModelBytes: number = modelBytes,
 ): string[] {
-  const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
+  const kvmMappedBytes = Math.ceil(actualModelBytes / 4096) * 4096
   const kvmRamSize = lowRamLimit + kvmMappedBytes
   return [
     '--kernel',
@@ -3057,6 +3072,273 @@ async function runGuestFetchMtp(dir: string): Promise<void> {
       verify: 'text',
     },
   ])
+  if (!(await hasValidMtpBin(join(dir, 'mtp.bin')))) {
+    throw new Error(
+      `Fetched GHCR Layer 2 mtp.bin does not match active MTP quant profile (${activeMtpQuant.id})`,
+    )
+  }
+}
+
+interface ResolvedHfGguf {
+  readonly repo: string
+  readonly revision: string
+  readonly path: string
+  readonly size: number
+  readonly url: string
+}
+
+export async function resolveQwen35QuantGguf(
+  quantProfile: Qwen35QuantProfile,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ResolvedHfGguf> {
+  const revisions = [quantProfile.hfRevision, 'main']
+  for (const revision of revisions) {
+    try {
+      const res = await fetchImpl(
+        `https://huggingface.co/api/models/${quantProfile.hfRepo}/tree/${revision}`,
+        { signal: AbortSignal.timeout(20_000) },
+      )
+      if (!res.ok) {
+        continue
+      }
+      const entries = (await res.json()) as Array<{
+        type?: string
+        path?: string
+        size?: number
+      }>
+      if (!Array.isArray(entries)) {
+        continue
+      }
+      const files = entries.filter(
+        e =>
+          e &&
+          e.type === 'file' &&
+          typeof e.path === 'string' &&
+          !e.path.includes('/') &&
+          typeof e.size === 'number' &&
+          e.size > 0,
+      )
+      const exact = files.find(
+        f => f.path!.toLowerCase() === quantProfile.ggufFilename.toLowerCase(),
+      )
+      const matched =
+        exact ?? files.find(f => quantProfile.ggufFilenamePattern.test(f.path!))
+      if (matched) {
+        return {
+          repo: quantProfile.hfRepo,
+          revision,
+          path: matched.path!,
+          size: matched.size!,
+          url: `https://huggingface.co/${quantProfile.hfRepo}/resolve/${revision}/${encodeURIComponent(matched.path!)}`,
+        }
+      }
+    } catch {
+      // Fall back to next revision candidate.
+    }
+  }
+  throw new Error(
+    `Could not resolve ${quantProfile.label} GGUF (${quantProfile.ggufFilename}) from ${quantProfile.hfRepo}`,
+  )
+}
+
+async function fetchQuantRangeChunk(
+  originUrl: string,
+  directUrl: string,
+  start: number,
+  end: number,
+  fetchImpl: typeof fetch,
+): Promise<Buffer> {
+  const expectedLen = end - start + 1
+  let activeUrl = directUrl
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const res = await fetchImpl(activeUrl, {
+        headers: { Range: `bytes=${start}-${end}`, Connection: 'keep-alive' },
+        signal: AbortSignal.timeout(60_000),
+      })
+      if (
+        (res.status === 400 || res.status === 403) &&
+        activeUrl !== originUrl
+      ) {
+        await res.body?.cancel()
+        activeUrl = originUrl
+        continue
+      }
+      if (res.status !== 206) {
+        await res.body?.cancel()
+        throw new Error(`Quant GGUF range fetch HTTP ${res.status}`)
+      }
+      const data = Buffer.from(await res.arrayBuffer())
+      if (data.length !== expectedLen) {
+        throw new Error(
+          `Short quant GGUF chunk ${data.length} != ${expectedLen}`,
+        )
+      }
+      return data
+    } catch (error) {
+      if (attempt === 3) {
+        throw error
+      }
+      await new Promise(resolveDelay =>
+        setTimeout(resolveDelay, 500 * 2 ** attempt),
+      )
+    }
+  }
+  throw new Error('Quant GGUF range fetch exhausted retries')
+}
+
+export async function downloadQwen35QuantGguf(
+  quantProfile: Qwen35QuantProfile,
+  outPath: string,
+  options: {
+    readonly workers?: number | undefined
+    readonly range0ReadyFile?: string | undefined
+    readonly beforeAllocate?: (() => Promise<void>) | undefined
+    readonly fetchImpl?: typeof fetch | undefined
+  } = {},
+): Promise<ResolvedHfGguf> {
+  const fetchImpl = options.fetchImpl ?? fetch
+  const resolved = await resolveQwen35QuantGguf(quantProfile, fetchImpl)
+  let directUrl = resolved.url
+  try {
+    const head = await fetchImpl(resolved.url, {
+      method: 'HEAD',
+      redirect: 'follow',
+      signal: AbortSignal.timeout(20_000),
+    })
+    if (head.ok && head.url && /^https?:\/\//.test(head.url)) {
+      directUrl = head.url
+    }
+  } catch {
+    // Fall back to origin URL on HEAD errors.
+  }
+  await options.beforeAllocate?.()
+  const chunkSize = 32 * 1024 * 1024
+  const jobs: Array<{ readonly start: number; readonly end: number }> = []
+  for (let off = 0; off < resolved.size; off += chunkSize) {
+    jobs.push({
+      start: off,
+      end: Math.min(resolved.size - 1, off + chunkSize - 1),
+    })
+  }
+  const tmpPath = `${outPath}.part`
+  const fh = await open(tmpPath, 'w+', 0o600)
+  try {
+    await fh.truncate(resolved.size)
+    let nextIdx = 0
+    const workerCount = Math.min(options.workers ?? 16, jobs.length)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          const idx = nextIdx++
+          if (idx >= jobs.length) {
+            return
+          }
+          const job = jobs[idx]!
+          const buf = await fetchQuantRangeChunk(
+            resolved.url,
+            directUrl,
+            job.start,
+            job.end,
+            fetchImpl,
+          )
+          let written = 0
+          while (written < buf.length) {
+            const { bytesWritten } = await fh.write(
+              buf,
+              written,
+              buf.length - written,
+              job.start + written,
+            )
+            if (bytesWritten <= 0) {
+              throw new Error('Short write staging quant GGUF')
+            }
+            written += bytesWritten
+          }
+        }
+      }),
+    )
+    await fh.close()
+    await rename(tmpPath, outPath)
+    if (options.range0ReadyFile) {
+      await touchFileAtomically(options.range0ReadyFile)
+    }
+    return resolved
+  } catch (error) {
+    await fh.close().catch(() => {})
+    await rm(tmpPath, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+async function runGuestFetchQuant(
+  dir: string,
+  quantId: string,
+  localModelPath?: string,
+): Promise<void> {
+  const quantProfile = resolveQwen35QuantProfile(quantId)
+  const verifiedPin = verifyWeightPinCoupling(
+    await readFile(join(source, 'guest.pin'), 'utf8'),
+  )
+  const weightsReadyFile = process.env['AIAH_METAL_WEIGHTS_READY_FILE']
+  const dirReady = (async () => {
+    if (weightsReadyFile) {
+      await waitForReadyFile(weightsReadyFile, 60_000, 5)
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+  })()
+  const waitForDir = () => dirReady
+  const modelOutPath = localModelPath
+    ? resolve(localModelPath)
+    : join(dir, 'model.gguf')
+  const tasks: Array<Promise<unknown>> = [
+    pullGuest(dir, verifiedPin, waitForDir),
+  ]
+  if (!localModelPath) {
+    const rawWorkers = Number(process.env['AIAH_DOWNLOAD_WORKERS'] ?? 16)
+    const workers =
+      Number.isInteger(rawWorkers) && rawWorkers > 0 ? rawWorkers : 16
+    tasks.push(
+      downloadQwen35QuantGguf(quantProfile, modelOutPath, {
+        workers,
+        range0ReadyFile: process.env['AIAH_METAL_RANGE0_READY_FILE'],
+        beforeAllocate: waitForDir,
+      }),
+    )
+  }
+  if (
+    process.env.AIAH_METAL_DISABLE_DRAFT !== 'true' &&
+    !shouldPullMtpFromOci(verifiedPin)
+  ) {
+    tasks.push(stageMtp(dir, undefined, waitForDir))
+  }
+  for (const result of await Promise.allSettled(tasks)) {
+    if (result.status === 'rejected') {
+      throw result.reason
+    }
+  }
+  await stageFamilyGuest(dir, modelOutPath, 'qwen35', undefined, {
+    quantProfile: quantProfile.id,
+  })
+}
+
+async function resolveSavedModelDescriptor(
+  dir: string,
+): Promise<{ readonly modelPath: string; readonly identity: string }> {
+  let activeDigest = modelDigest
+  try {
+    const sha = (await readFile(join(dir, 'model.sha256'), 'utf8')).trim()
+    if (/^[a-f0-9]{64}$/.test(sha)) {
+      activeDigest = sha
+    }
+  } catch {
+    // Fall back to pinned model.pin digest.
+  }
+  const descriptor = join(dir, `${activeDigest}.json`)
+  return JSON.parse(await readFile(descriptor, 'utf8')) as {
+    readonly modelPath: string
+    readonly identity: string
+  }
 }
 
 async function openModelFdForRun(
@@ -3093,8 +3375,7 @@ async function runGuestVm(
   const vcpus = kvm
     ? Math.min(env.requestedVcpus, availableParallelism(), 4)
     : 1
-  const descriptor = join(dir, modelDigest + '.json')
-  const saved = JSON.parse(await readFile(descriptor, 'utf8'))
+  const saved = await resolveSavedModelDescriptor(dir)
   const file = await openModelFdForRun(
     saved.modelPath,
     env.kvmFeatures.repackInPlace,
@@ -3102,9 +3383,11 @@ async function runGuestVm(
   )
   const tokenDir = await mkdtemp(join(tmpdir(), 'aiah-metal-'))
   try {
-    if (identity(await file.stat({ bigint: true })) !== saved.identity) {
+    const fileStat = await file.stat({ bigint: true })
+    if (identity(fileStat) !== saved.identity) {
       throw new Error('The prepared model changed. Prepare the guest again.')
     }
+    const actualModelBytes = Number(fileStat.size)
     const tokensFile = join(tokenDir, 'tokens.bin')
     await writeFile(tokensFile, Buffer.from(tokensText + '\0'), { mode: 0o600 })
     const cmdline =
@@ -3139,6 +3422,7 @@ async function runGuestVm(
           env.samplerPath,
           env.highRamPath,
           env.kvmFeatures,
+          actualModelBytes,
         )
       : buildQemuVmArgs(
           tokensFile,
@@ -3177,16 +3461,42 @@ async function runGuestVm(
   }
 }
 
+function parseFetchQuantArgs(args: readonly string[]): {
+  readonly quant: string
+  readonly modelPath?: string | undefined
+} {
+  let quant = process.env['AIAH_METAL_QUANT_PROFILE'] ?? ''
+  let modelPath: string | undefined
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    if (arg === '--quant') {
+      quant = args[++i] ?? ''
+    } else if (arg === '--model') {
+      modelPath = args[++i] ?? ''
+    } else {
+      throw new Error(`Unknown fetch-quant option: ${arg}`)
+    }
+  }
+  if (!quant) {
+    throw new Error('fetch-quant requires --quant q5_k_m|q4_k_m|q6_k')
+  }
+  return { quant, modelPath }
+}
+
 async function main(): Promise<void> {
   const [mode, directory, input, count = '1', option, ...extra] =
     process.argv.slice(2)
   if (
     !directory ||
-    !['fetch', 'fetch-mtp', 'prepare', 'run'].includes(mode ?? '') ||
-    (mode === 'fetch' || mode === 'fetch-mtp' ? input !== undefined : !input)
+    !['fetch', 'fetch-mtp', 'fetch-quant', 'prepare', 'run'].includes(
+      mode ?? '',
+    ) ||
+    (mode === 'fetch' || mode === 'fetch-mtp'
+      ? input !== undefined
+      : mode !== 'fetch-quant' && !input)
   ) {
     throw new Error(
-      'guest.mts fetch NEW_DIRECTORY | fetch-mtp OUTPUT_DIR | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
+      'guest.mts fetch NEW_DIRECTORY | fetch-mtp OUTPUT_DIR | fetch-quant NEW_DIRECTORY --quant q5_k_m|q4_k_m [--model LOCAL.gguf] | prepare NEW_DIRECTORY PINNED.gguf | run DIRECTORY TOKEN_IDS|--tokens-stdin [OUTPUT_COUNT [--ignore-eos]]',
     )
   }
   const dir = resolve(directory)
@@ -3194,13 +3504,16 @@ async function main(): Promise<void> {
     await runGuestFetchMtp(dir)
     return
   }
+  if (mode === 'fetch-quant') {
+    const parsed = parseFetchQuantArgs(process.argv.slice(4))
+    await runGuestFetchQuant(dir, parsed.quant, parsed.modelPath)
+    return
+  }
   if (mode === 'fetch' || mode === 'prepare') {
     const verifiedPin = verifyWeightPinCoupling(
       await readFile(join(source, 'guest.pin'), 'utf8'),
     )
-    const skipMtpDownload =
-      Boolean(verifiedPin.mtpSha256 && verifiedPin.mtpPinSha256) &&
-      process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+    const skipMtpDownload = shouldPullMtpFromOci(verifiedPin)
     await stageGuest(
       dir,
       input,

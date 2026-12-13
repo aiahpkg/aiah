@@ -21,10 +21,13 @@ import { fileURLToPath } from 'node:url'
 
 import { download } from '../../smolmaxxing/download-model.mts'
 import {
+  applyQwen35MtpQuantProfile,
   applyQwen35QuantProfile,
   resolveModelFamilyProfile,
+  resolveQwen35MtpQuantProfile,
   resolveQwen35QuantProfile,
   type ModelFamilyId,
+  type Qwen35MtpQuantProfile,
 } from './serve/model-profile.mts'
 
 export function guestPinFileForFamily(family: ModelFamilyId): string {
@@ -32,8 +35,11 @@ export function guestPinFileForFamily(family: ModelFamilyId): string {
 }
 
 const execute = promisify(execFile)
-export const activeProfile = resolveModelFamilyProfile(
-  process.env['AIAH_METAL_MODEL_FAMILY'],
+export const activeMtpQuant: Qwen35MtpQuantProfile =
+  resolveQwen35MtpQuantProfile(process.env['AIAH_METAL_MTP_QUANT'])
+export const activeProfile = applyQwen35MtpQuantProfile(
+  resolveModelFamilyProfile(process.env['AIAH_METAL_MODEL_FAMILY']),
+  process.env['AIAH_METAL_MTP_QUANT'],
 )
 export const context = activeProfile.context
 export const maxContext = activeProfile.context
@@ -51,8 +57,10 @@ export const draftCacheBase = activeProfile.draftCacheBase
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
+export const mtpQuantId = activeMtpQuant.id
+export const mtpPackFlag = activeMtpQuant.packFlag
 export const mtpWeightType = activeProfile.mtp?.weightType ?? 14 // GGML_TYPE_Q6_K
-export const mtpQ6kMask = activeProfile.mtp?.q6kMask ?? 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
+export const mtpQ6kMask = activeProfile.mtp?.q6kMask ?? 0 // uniform Q6_K default; 0x1f for --q4k-ffn
 export const mtpExpectedBytes = activeProfile.mtp?.expectedBinBytes ?? 0
 
 export interface MtpShardSpec {
@@ -237,15 +245,28 @@ export async function waitForReadyFile(
   }
 }
 
-export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
-  if (mtpExpectedBytes <= 0) {
+export interface ExpectedMtpHeader {
+  readonly weightType: number
+  readonly q6kMask: number
+  readonly expectedBinBytes: number
+}
+
+export async function hasValidMtpBin(
+  mtpPath: string,
+  expected: ExpectedMtpHeader = {
+    weightType: mtpWeightType,
+    q6kMask: mtpQ6kMask,
+    expectedBinBytes: mtpExpectedBytes,
+  },
+): Promise<boolean> {
+  if (expected.expectedBinBytes <= 0) {
     return false
   }
   try {
     const fh = await open(mtpPath, 'r')
     try {
       const st = await fh.stat({ bigint: true })
-      if (!st.isFile() || st.size !== BigInt(mtpExpectedBytes)) {
+      if (!st.isFile() || st.size !== BigInt(expected.expectedBinBytes)) {
         return false
       }
       const hdr = Buffer.allocUnsafe(48)
@@ -261,8 +282,8 @@ export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
       return (
         magic === mtpMagic &&
         version === mtpVersion &&
-        weightType === mtpWeightType &&
-        q6kMask === mtpQ6kMask &&
+        weightType === expected.weightType &&
+        q6kMask === expected.q6kMask &&
         totalBytes === st.size
       )
     } finally {
@@ -479,6 +500,7 @@ export async function stageMtp(
   dir: string,
   spec: MtpPinSpec = mtpPin!,
   beforeWrite?: () => Promise<void>,
+  mtpQuant: Qwen35MtpQuantProfile = activeMtpQuant,
 ): Promise<void> {
   const mtpPath = join(dir, 'mtp.bin')
   const startedMs = Date.now()
@@ -495,7 +517,7 @@ export async function stageMtp(
     Promise.all(originUrls.map(resolveShardUrl)),
     beforeWrite?.() ?? Promise.resolve(),
   ])
-  if (await hasValidMtpBin(mtpPath)) {
+  if (await hasValidMtpBin(mtpPath, mtpQuant)) {
     return
   }
 
@@ -581,14 +603,19 @@ export async function stageMtp(
     const packStartMs = Date.now()
     const resolved = await resolveMtpPackBin()
     cleanupDir = resolved.cleanupDir
-    await execute(resolved.bin, [shardPaths[0], shardPaths[1], mtpTmpPath])
+    await execute(resolved.bin, [
+      mtpQuant.packFlag,
+      shardPaths[0],
+      shardPaths[1],
+      mtpTmpPath,
+    ])
     await rename(mtpTmpPath, mtpPath)
-    if (!(await hasValidMtpBin(mtpPath))) {
+    if (!(await hasValidMtpBin(mtpPath, mtpQuant))) {
       throw new Error('Packed mtp.bin failed header/size verification')
     }
     const packMs = Date.now() - packStartMs
     console.log(
-      `MTP draft staged: bytes=${mtpExpectedBytes} chunks=${jobs.length} download_ms=${downloadMs} pack_ms=${packMs}`,
+      `MTP draft staged: quant=${mtpQuant.id} bytes=${mtpQuant.expectedBinBytes} chunks=${jobs.length} download_ms=${downloadMs} pack_ms=${packMs}`,
     )
   } finally {
     await Promise.all([

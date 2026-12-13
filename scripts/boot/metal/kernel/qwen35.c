@@ -4301,6 +4301,12 @@ static inline void dequant_qwen_embedding(unsigned token, float *out) {
     return;
   }
 #endif
+#if AIAH_ENABLE_Q8_0
+  if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
+    dequant_row_q8_0(row, out, QWEN_HIDDEN);
+    return;
+  }
+#endif
   fail();
 }
 
@@ -4782,6 +4788,84 @@ qwen_lm_head_argmax_margin_worker(unsigned tid, Tensor t, float *out) {
       }
       for (; r < end; r++) {
         float v = matvec_row_dot(t, r);
+        if (out)
+          out[r] = v;
+        if (v != v) {
+          local_nan = 1;
+          continue;
+        }
+        if (ignore_eos && aiah_is_eos_id(r))
+          continue;
+        qwen_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                         &local_count, r, v);
+      }
+      continue;
+    }
+#endif
+#if AIAH_ENABLE_Q4_K
+    if (t.type == GGML_TYPE_Q4_K) {
+      for (; r + 3u < end; r += 4u) {
+        float b4[4];
+        const uint8_t *p0 = base + (size_t)r * row_bytes;
+        dot_q4_k_4rows(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                       p0 + row_bytes * 3u, t.width, &b4[0], &b4[1], &b4[2],
+                       &b4[3]);
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = b4[k];
+          unsigned id = r + k;
+          if (out)
+            out[id] = v;
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(id))
+            continue;
+          qwen_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                           &local_count, id, v);
+        }
+      }
+      for (; r < end; r++) {
+        float v = dot_q4_k(base + (size_t)r * row_bytes, t.width);
+        if (out)
+          out[r] = v;
+        if (v != v) {
+          local_nan = 1;
+          continue;
+        }
+        if (ignore_eos && aiah_is_eos_id(r))
+          continue;
+        qwen_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                         &local_count, r, v);
+      }
+      continue;
+    }
+#endif
+#if AIAH_ENABLE_Q5_K
+    if (t.type == GGML_TYPE_Q5_K) {
+      for (; r + 3u < end; r += 4u) {
+        float b4[4];
+        const uint8_t *p0 = base + (size_t)r * row_bytes;
+        dot_q5_k_4rows(p0, p0 + row_bytes, p0 + row_bytes * 2u,
+                       p0 + row_bytes * 3u, t.width, &b4[0], &b4[1], &b4[2],
+                       &b4[3]);
+        for (unsigned k = 0u; k < 4u; k++) {
+          float v = b4[k];
+          unsigned id = r + k;
+          if (out)
+            out[id] = v;
+          if (v != v) {
+            local_nan = 1;
+            continue;
+          }
+          if (ignore_eos && aiah_is_eos_id(id))
+            continue;
+          qwen_top2_update(&local_best_id, &local_best_val, &local_second_val,
+                           &local_count, id, v);
+        }
+      }
+      for (; r < end; r++) {
+        float v = dot_q5_k(base + (size_t)r * row_bytes, t.width);
         if (out)
           out[r] = v;
         if (v != v) {
@@ -6197,12 +6281,15 @@ static void model_forward_batch_worker(unsigned tid) {
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
     int lin_qkv_q8_0 = !is_full && (l->attn_qkv.type == GGML_TYPE_Q8_0 ||
                                     l->attn_gate.type == GGML_TYPE_Q8_0);
+    int full_qkv_q8_0 = is_full && (l->attn_q.type == GGML_TYPE_Q8_0 ||
+                                    l->attn_k.type == GGML_TYPE_Q8_0 ||
+                                    l->attn_v.type == GGML_TYPE_Q8_0);
     int lin_ba_q8_0 = !is_full && (l->ssm_beta.type == GGML_TYPE_Q8_0 ||
                                    l->ssm_alpha.type == GGML_TYPE_Q8_0);
     for (unsigned b = tid; b < batch_n; b += nw) {
       rms_norm(norm_tmp, x_batch[b], an, QWEN_HIDDEN, QWEN_RMS_EPS);
       prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
-      if (lin_qkv_q8_0) {
+      if (lin_qkv_q8_0 || full_qkv_q8_0) {
         prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
       } else if (lin_ba_q8_0) {
         prepare_q8_0_into(norm_tmp, act_q8_0_batch[b], act_q8_0_scale_batch[b],
@@ -6355,16 +6442,32 @@ static void model_forward_batch_worker(unsigned tid) {
             norm_tmp, QWEN_HIDDEN);
       }
       if (!skip0) {
-        prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
-        if (b == 0u) {
-          prepare_q8_k(norm_tmp, QWEN_HIDDEN);
-          mv_lm_slot0_has_i8 = 1;
+        if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
+          prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+          if (b == 0u) {
+            prepare_q8_0(norm_tmp, QWEN_HIDDEN);
+            mv_lm_slot0_has_i8 = 0;
+          }
+        } else {
+          prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+          if (b == 0u) {
+            prepare_q8_k(norm_tmp, QWEN_HIDDEN);
+            mv_lm_slot0_has_i8 = 1;
+          }
         }
       } else if (b > 0u) {
-        prepare_q8_k_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
-        if (b == 1u) {
-          prepare_q8_k(norm_tmp, QWEN_HIDDEN);
-          mv_lm_slot0_has_i8 = 1;
+        if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
+          prepare_q8_0_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
+          if (b == 1u) {
+            prepare_q8_0(norm_tmp, QWEN_HIDDEN);
+            mv_lm_slot0_has_i8 = 0;
+          }
+        } else {
+          prepare_q8_k_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
+          if (b == 1u) {
+            prepare_q8_k(norm_tmp, QWEN_HIDDEN);
+            mv_lm_slot0_has_i8 = 1;
+          }
         }
       }
     }
