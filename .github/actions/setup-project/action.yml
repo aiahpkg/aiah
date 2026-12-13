@@ -28,6 +28,9 @@ runs:
     - id: caches
       shell: bash
       run: |
+        if [[ "${RUNNER_OS:-Linux}" == "Linux" && -f scripts/boot/tune-runner.sh ]]; then
+          bash scripts/boot/tune-runner.sh || true
+        fi
         node_ver=$(tr -d '[:space:]' < .node-version)
         node_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$node_ver"
         {

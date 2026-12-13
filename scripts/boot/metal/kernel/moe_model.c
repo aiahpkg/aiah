@@ -2314,15 +2314,28 @@ static void moe_experts_local_direct(unsigned tid, const MoeLayer *l,
 
       float g32[32] __attribute__((aligned(64)));
       float u32[32] __attribute__((aligned(64)));
+      int dual_q4x8 = (t_gate.type == GGML_TYPE_Q4_0_4X8 &&
+                       t_up.type == GGML_TYPE_Q4_0_4X8 &&
+                       t_gate.width == t_up.width);
+      const uint8_t *gate_base = weights_base + t_gate.offset;
+      const uint8_t *up_base = weights_base + t_up.offset;
+      size_t gu_row_bytes =
+          dual_q4x8 ? tensor_row_bytes(t_gate.width, t_gate.type) : 0u;
       for (unsigned s = 0u; s < ffn_dim; s += 32u) {
         unsigned er = s + 32u;
         if (er > ffn_dim)
           er = ffn_dim;
         unsigned cnt = er - s;
-        moe_matvec_local_q8_0_range_dst(t_gate, s, er, x_in, x4x8_in, s_in,
-                                        xs_in, g32);
-        moe_matvec_local_q8_0_range_dst(t_up, s, er, x_in, x4x8_in, s_in, xs_in,
-                                        u32);
+        if (dual_q4x8) {
+          matvec_q4_0_4x8_dual_range_packed_dst(
+              gate_base, up_base, gu_row_bytes, s, er, ffn_dim, t_gate.width,
+              x_in, x4x8_in, s_in, xs_in, g32, u32);
+        } else {
+          moe_matvec_local_q8_0_range_dst(t_gate, s, er, x_in, x4x8_in, s_in,
+                                          xs_in, g32);
+          moe_matvec_local_q8_0_range_dst(t_up, s, er, x_in, x4x8_in, s_in,
+                                          xs_in, u32);
+        }
         moe_silu_mul(g32, g32, u32, cnt);
         if (cnt == 32u) {
           prepare_q8_0_4x8_into(g32, q8_loc + s, q8_4x8_loc + (s >> 5),
@@ -2658,96 +2671,186 @@ static inline void moe_lm_spec_scan_range(
   if (cur_n == 0u)
     return;
   if (lm.type == GGML_TYPE_Q4_0_4X8) {
-#ifndef AIAH_HOST_TEST
-    if (cur_n == 1u) {
+    uint64_t eff_skip = slot0 ? (skip_now & ~1ull) : skip_now;
+    unsigned active_idx[MOE_MAX_BATCH_MODEL];
+    const int8_t *x_ptrs[MOE_MAX_BATCH_MODEL];
+    const Q8_0_4x8Blk *x4x8_ptrs[MOE_MAX_BATCH_MODEL];
+    const float *s_ptrs[MOE_MAX_BATCH_MODEL];
+    const int32_t *xs_ptrs[MOE_MAX_BATCH_MODEL];
+    unsigned active_n = 0u;
+    int compacted = 0;
+    if (eff_skip != 0ull) {
+      for (unsigned b = 0u; b < cur_n; b++) {
+        if ((eff_skip >> b) & 1ull)
+          continue;
+        active_idx[active_n] = b;
+        x_ptrs[active_n] = act_q8_0_batch[b];
+        x4x8_ptrs[active_n] = act_q8_0_4x8_batch[b];
+        s_ptrs[active_n] = act_q8_0_scale_batch[b];
+        xs_ptrs[active_n] = act_q8_0_xsum_batch[b];
+        active_n++;
+      }
+      if (active_n == 0u) {
+        *cur_n_io = 0u;
+        return;
+      }
+      compacted = (active_n < cur_n);
+    } else {
+      active_n = cur_n;
+    }
+    if (active_n == 1u) {
+      unsigned b0 = compacted ? active_idx[0] : 0u;
       float lbuf[64] __attribute__((aligned(64)));
       for (unsigned s = start; s < end; s += 64u) {
         unsigned e = s + 64u;
         if (e > end)
           e = end;
         matvec_q4_0_4x8_range_packed_dst(
-            base, row_bytes, s, e, width, act_q8_0_batch[0],
-            act_q8_0_4x8_batch[0], act_q8_0_scale_batch[0],
-            act_q8_0_xsum_batch[0], lbuf);
+            base, row_bytes, s, e, width, act_q8_0_batch[b0],
+            act_q8_0_4x8_batch[b0], act_q8_0_scale_batch[b0],
+            act_q8_0_xsum_batch[b0], lbuf);
         unsigned cnt = e - s;
-        if (slot0)
+        if (slot0 && b0 == 0u)
           memcpy(slot0 + s, lbuf, (size_t)cnt * sizeof(float));
+        if ((skip_now >> b0) & 1ull)
+          continue;
         for (unsigned k = 0u; k < cnt; k++) {
           unsigned v = s + k;
           float val = lbuf[k];
           if (val != val) {
-            local_nan[0] = 1;
+            local_nan[b0] = 1;
             continue;
           }
           if (ignore_eos && model_end_of_generation(v))
             continue;
-          if (!local_found[0] || val > local_best_v[0] ||
-              (val == local_best_v[0] && v < local_best_id[0])) {
-            local_best_v[0] = val;
-            local_best_id[0] = v;
-            local_found[0] = 1;
+          if (!local_found[b0] || val > local_best_v[b0] ||
+              (val == local_best_v[b0] && v < local_best_id[b0])) {
+            local_best_v[b0] = val;
+            local_best_id[b0] = v;
+            local_found[b0] = 1;
           }
         }
       }
-      return;
-    }
-#endif
-    float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
-    float tmp1[MOE_MAX_BATCH_MODEL] __attribute__((aligned(16)));
-    size_t tile_bytes = row_bytes * 4u;
-    unsigned r = start;
-    for (; r + 3u < end; r += 4u) {
-      const Q4_0_4x8Blk *blks =
-          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-      dot_q4_0_4x8_4rows_batch(blks, width, cur_n, &tmp4[0][0], 4u);
-      if (slot0) {
-        slot0[r + 0u] = tmp4[0][0];
-        slot0[r + 1u] = tmp4[0][1];
-        slot0[r + 2u] = tmp4[0][2];
-        slot0[r + 3u] = tmp4[0][3];
+    } else if (compacted) {
+      float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
+      size_t tile_bytes = row_bytes * 4u;
+      unsigned r = start;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch_ptrs(blks, width, active_n, x_ptrs, x4x8_ptrs,
+                                      s_ptrs, xs_ptrs, &tmp4[0][0], 4u);
+        if (slot0) {
+          slot0[r + 0u] = tmp4[0][0];
+          slot0[r + 1u] = tmp4[0][1];
+          slot0[r + 2u] = tmp4[0][2];
+          slot0[r + 3u] = tmp4[0][3];
+        }
+        for (unsigned ai = 0u; ai < active_n; ai++) {
+          unsigned b = active_idx[ai];
+          if ((skip_now >> b) & 1ull)
+            continue;
+          for (unsigned k = 0u; k < 4u; k++) {
+            unsigned v = r + k;
+            float val = tmp4[ai][k];
+            if (val != val) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && model_end_of_generation(v))
+              continue;
+            if (!local_found[b] || val > local_best_v[b] ||
+                (val == local_best_v[b] && v < local_best_id[b])) {
+              local_best_v[b] = val;
+              local_best_id[b] = v;
+              local_found[b] = 1;
+            }
+          }
+        }
       }
-      for (unsigned b = 0u; b < cur_n; b++) {
-        if ((skip_now >> b) & 1ull)
-          continue;
-        for (unsigned k = 0u; k < 4u; k++) {
-          unsigned v = r + k;
-          float val = tmp4[b][k];
+      for (; r < end; r++) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        for (unsigned ai = 0u; ai < active_n; ai++) {
+          unsigned b = active_idx[ai];
+          float val = dot_q4_0_4x8_1row_scalar_at(blks, r & 3u, x_ptrs[ai],
+                                                  s_ptrs[ai], width);
+          if (slot0 && b == 0u)
+            slot0[r] = val;
+          if ((skip_now >> b) & 1ull)
+            continue;
           if (val != val) {
             local_nan[b] = 1;
             continue;
           }
-          if (ignore_eos && model_end_of_generation(v))
+          if (ignore_eos && model_end_of_generation(r))
             continue;
           if (!local_found[b] || val > local_best_v[b] ||
-              (val == local_best_v[b] && v < local_best_id[b])) {
+              (val == local_best_v[b] && r < local_best_id[b])) {
             local_best_v[b] = val;
-            local_best_id[b] = v;
+            local_best_id[b] = r;
             local_found[b] = 1;
           }
         }
       }
-    }
-    for (; r < end; r++) {
-      const Q4_0_4x8Blk *blks =
-          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-      dot_q4_0_4x8_1row_batch_scalar(blks, r & 3u, width, cur_n, tmp1);
-      if (slot0)
-        slot0[r] = tmp1[0];
-      for (unsigned b = 0u; b < cur_n; b++) {
-        if ((skip_now >> b) & 1ull)
-          continue;
-        float val = tmp1[b];
-        if (val != val) {
-          local_nan[b] = 1;
-          continue;
+    } else {
+      float tmp4[MOE_MAX_BATCH_MODEL][4] __attribute__((aligned(16)));
+      float tmp1[MOE_MAX_BATCH_MODEL] __attribute__((aligned(16)));
+      size_t tile_bytes = row_bytes * 4u;
+      unsigned r = start;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch(blks, width, cur_n, &tmp4[0][0], 4u);
+        if (slot0) {
+          slot0[r + 0u] = tmp4[0][0];
+          slot0[r + 1u] = tmp4[0][1];
+          slot0[r + 2u] = tmp4[0][2];
+          slot0[r + 3u] = tmp4[0][3];
         }
-        if (ignore_eos && model_end_of_generation(r))
-          continue;
-        if (!local_found[b] || val > local_best_v[b] ||
-            (val == local_best_v[b] && r < local_best_id[b])) {
-          local_best_v[b] = val;
-          local_best_id[b] = r;
-          local_found[b] = 1;
+        for (unsigned b = 0u; b < cur_n; b++) {
+          if ((skip_now >> b) & 1ull)
+            continue;
+          for (unsigned k = 0u; k < 4u; k++) {
+            unsigned v = r + k;
+            float val = tmp4[b][k];
+            if (val != val) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && model_end_of_generation(v))
+              continue;
+            if (!local_found[b] || val > local_best_v[b] ||
+                (val == local_best_v[b] && v < local_best_id[b])) {
+              local_best_v[b] = val;
+              local_best_id[b] = v;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+      for (; r < end; r++) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_1row_batch_scalar(blks, r & 3u, width, cur_n, tmp1);
+        if (slot0)
+          slot0[r] = tmp1[0];
+        for (unsigned b = 0u; b < cur_n; b++) {
+          if ((skip_now >> b) & 1ull)
+            continue;
+          float val = tmp1[b];
+          if (val != val) {
+            local_nan[b] = 1;
+            continue;
+          }
+          if (ignore_eos && model_end_of_generation(r))
+            continue;
+          if (!local_found[b] || val > local_best_v[b] ||
+              (val == local_best_v[b] && r < local_best_id[b])) {
+            local_best_v[b] = val;
+            local_best_id[b] = r;
+            local_found[b] = 1;
+          }
         }
       }
     }
@@ -4013,9 +4116,15 @@ static void model_forward_batch_multi_req_spec_impl(
     const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
     uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
     uint32_t *accept_counts_out, int *did_commit_out) {
+  int direct_commit =
+      plan && (plan->reserved & AIAH_MULTIREQ_SPEC_FLAG_DIRECT_COMMIT) != 0u;
+  uint32_t max_total = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_TOTAL
+                                     : AIAH_MULTIREQ_MAX_SPEC_TOTAL;
+  uint32_t max_per_req = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_PER_REQ
+                                       : AIAH_MULTIREQ_MAX_SPEC_PER_REQ;
   if (!plan || !moe_ram_cache_ready || plan->n_reqs == 0u ||
       plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
-      plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+      plan->total_tokens > max_total ||
       plan->total_tokens > MOE_MAX_BATCH_MODEL || logits_out != (float *)0) {
     fail();
   }
@@ -4027,8 +4136,8 @@ static void model_forward_batch_multi_req_spec_impl(
     uint32_t cnt = plan->token_counts[r];
     uint32_t off = plan->token_offsets[r];
     if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
-        cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
-        off + cnt > plan->total_tokens || base_pos < shared_p) {
+        cnt > max_per_req || off + cnt > plan->total_tokens ||
+        base_pos < shared_p) {
       fail();
     }
     uint32_t slot_bit = 1u << (slot_id - 1u);
@@ -4126,14 +4235,14 @@ static void model_forward_batch_multi_req_spec_impl(
   moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
 
   uint32_t mask = 0u;
-  uint32_t local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+  uint32_t local_argmax[AIAH_MULTIREQ_MAX_DIRECT_TOTAL] = {0u};
   for (unsigned b = 0u; b < total; b++) {
     uint32_t bid = moe_spec_found[b] ? moe_spec_best_id[b] : 0u;
     local_argmax[b] = bid;
     if (argmax_out)
       argmax_out[b] = bid;
     if (moe_spec_has_nan[b])
-      mask |= (1u << b);
+      mask |= (1u << (b & 31u));
   }
   if (nan_mask)
     *nan_mask = mask;

@@ -317,4 +317,51 @@ describe('metal review runtime wiring', () => {
       }
     }
   })
+
+  it('wires inline sysctl, nodiscard, and apt runner tuning safely across CI', async () => {
+    const tunePath = fileURLToPath(
+      new URL('../../../../scripts/boot/tune-runner.sh', import.meta.url),
+    )
+    const [tuneScript, prepareScript, setupProject, gemmaBoot] =
+      await Promise.all([
+        readFile(tunePath, 'utf8'),
+        readFile(prepare, 'utf8'),
+        readFile(
+          new URL(
+            '../../../../.github/actions/setup-project/action.yml',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+        readFile(
+          new URL(
+            '../../../../.github/workflows/gemma-boot.yml',
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      ])
+
+    const syntax = spawnSync('bash', ['-n', tunePath], { encoding: 'utf8' })
+    expect(syntax.status).toBe(0)
+
+    expect(tuneScript).toContain('GITHUB_ACTIONS')
+    expect(tuneScript).toContain('remount,nodiscard /')
+    expect(tuneScript).toContain('vm.dirty_background_ratio=50')
+    expect(tuneScript).toContain('vm.dirty_ratio=80')
+    expect(tuneScript).toContain('vm.dirty_expire_centisecs=60000')
+    expect(tuneScript).toContain('vm.dirty_writeback_centisecs=60000')
+    expect(tuneScript).toContain('force-unsafe-io')
+    expect(tuneScript).toContain('Acquire::Languages "none"')
+
+    const noop = spawnSync('bash', [tunePath], {
+      encoding: 'utf8',
+      env: { ...process.env, GITHUB_ACTIONS: 'false' },
+    })
+    expect(noop.status).toBe(0)
+
+    expect(prepareScript).toContain('scripts/boot/tune-runner.sh')
+    expect(setupProject).toContain('scripts/boot/tune-runner.sh')
+    expect(gemmaBoot).toContain('scripts/boot/tune-runner.sh')
+  })
 })

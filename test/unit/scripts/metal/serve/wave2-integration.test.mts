@@ -18,13 +18,17 @@ import {
   buildKvmFeatureArgs,
   decodeMultiReqAutoCommitExt,
   decodeMultiReqPacket,
+  encodeMultiReqArgmaxExt,
   encodeMultiReqAutoCommitExt,
   encodeMultiReqPacket,
   encodeMultiReqPrefillExt,
   MULTIREQ_AUTOCOMMIT_DONE_MAGIC,
+  MULTIREQ_ARGMAX_EXT_OFFSET,
   MULTIREQ_AUTOCOMMIT_EXT_BYTES,
   MULTIREQ_AUTOCOMMIT_MAGIC,
   MULTIREQ_DRAFT_FLAG_MTP,
+  MULTIREQ_MAX_DIRECT_PER_REQ,
+  MULTIREQ_MAX_DIRECT_TOKENS,
   MULTIREQ_MAX_PREFILL_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
   MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP,
@@ -2696,17 +2700,86 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     }
   })
 
-  it('uses direct-commit OP_RUN_LOCKSTEP_SPEC with DIRECT_COMMIT+SKIP_LM/LM_LAST_ONLY for multi-req suffix prefill, falls back cleanly on old ELF STATUS_ERROR, and throws on nanMask', async () => {
+  it('uses 64-token (4x16) direct-commit OP_RUN_LOCKSTEP_SPEC with PREFILL_EXT/ARGMAX_EXT, falls back cleanly on 32-cap and legacy ELFs, and throws on nanMask', async () => {
     // ABI constants match scripts/boot/metal/kernel/batch_slots.h
     expect(MULTIREQ_TOK_COUNT_MASK).toBe(0x00_00_ff_ff)
     expect(MULTIREQ_TOK_FLAG_SKIP_LM).toBe(0x00_02_00_00)
     expect(MULTIREQ_TOK_FLAG_LM_LAST_ONLY).toBe(0x00_04_00_00)
     expect(MULTIREQ_TOK_FLAG_DIRECT_COMMIT).toBe(0x00_08_00_00)
+    expect(MULTIREQ_MAX_DIRECT_TOKENS).toBe(64)
+    expect(MULTIREQ_MAX_DIRECT_PER_REQ).toBe(16)
+    expect(MULTIREQ_ARGMAX_EXT_OFFSET).toBe(768)
+
+    // Verify 64-token DIRECT_COMMIT SHM round-trip keeps MultiReqShmPacket at
+    // exact 344 B while placing tokens 32..63 at +352 B and argmax 32..63 at +768 B.
+    const shm = new Uint8Array(
+      SAMPLER_MULTIREQ_OFFSET + MULTIREQ_ARGMAX_EXT_OFFSET + 32 * 4,
+    )
+    const tokens64 = Array.from({ length: 64 }, (_v, i) => 2000 + i)
+    const argmax64 = Array.from({ length: 64 }, (_v, i) => 9000 + i)
+    const directPkt64: MultiReqWaveInput = {
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      status: MULTIREQ_STATUS_DONE,
+      nReqs: 4,
+      sharedPrefixLen: 16,
+      totalTokens: 64,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [16, 16, 16, 16],
+      tokenCounts: [
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+      ],
+      tokens: tokens64,
+      argmaxOut: argmax64,
+    }
+    expect(encodeMultiReqPacket(directPkt64).byteLength).toBe(
+      SAMPLER_MULTIREQ_PACKET_BYTES,
+    )
+    expect(encodeMultiReqArgmaxExt(argmax64).byteLength).toBe(32 * 4)
+    writeMultiReqPacketToShm(shm, 0, directPkt64)
+    const decoded64 = readMultiReqPacketFromShm(shm, 0)
+    expect(decoded64.tokens).toEqual(tokens64)
+    expect(decoded64.argmaxOut).toEqual(argmax64)
 
     const calls: MultiReqWaveInput[] = []
     let emulateLegacyElf = false
+    let emulate32CapDirectElf = false
     let returnNanOnDirect = false
     const sharedPrefix = Array.from({ length: 16 }, (_v, idx) => 100 + idx)
+
+    const handleDirectSpecMock = (
+      base: Omit<
+        MultiReqWaveOutput,
+        'totalTokens' | 'nanMask' | 'tokenCounts' | 'argmaxOut'
+      >,
+      rawCounts: readonly number[],
+      maskedCounts: readonly number[],
+      tokens: readonly number[],
+    ): MultiReqWaveOutput => {
+      const legacyReject = emulateLegacyElf && rawCounts.some(c => c > 8)
+      const cap32Reject =
+        emulate32CapDirectElf &&
+        (tokens.length > 32 || maskedCounts.some(c => c > 8))
+      if (legacyReject || cap32Reject) {
+        return {
+          ...base,
+          status: MULTIREQ_STATUS_ERROR,
+          totalTokens: tokens.length,
+          nanMask: 0,
+          tokenCounts: [...rawCounts],
+          argmaxOut: [],
+        }
+      }
+      return {
+        ...base,
+        totalTokens: tokens.length,
+        nanMask: returnNanOnDirect ? 1 : 0,
+        tokenCounts: returnNanOnDirect ? [...rawCounts] : [...maskedCounts],
+        argmaxOut: tokens.map(t => t + 1),
+      }
+    }
 
     class DirectSuffixPrefillAdapter extends MetalAdapter {
       override canUseWarmGuest(): boolean {
@@ -2740,60 +2813,26 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
           packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC &&
           rawCounts.some(c => (c & MULTIREQ_TOK_FLAG_DIRECT_COMMIT) !== 0)
         if (isDirectSpec) {
-          // Authentic pre-flag ELF validation: raw token_counts[r] > 8 rejects
-          // with STATUS_ERROR before mutating any KV/DeltaNet state.
-          if (emulateLegacyElf && rawCounts.some(c => c > 8)) {
-            return {
-              ...base,
-              status: MULTIREQ_STATUS_ERROR,
-              totalTokens: tokens.length,
-              nanMask: 0,
-              tokenCounts: [...rawCounts],
-              argmaxOut: [],
-            }
-          }
-          if (returnNanOnDirect) {
-            return {
-              ...base,
-              totalTokens: tokens.length,
-              nanMask: 1,
-              tokenCounts: [...rawCounts],
-              argmaxOut: tokens.map(t => t + 1),
-            }
-          }
-          return {
-            ...base,
-            totalTokens: tokens.length,
-            nanMask: 0,
-            tokenCounts: [...maskedCounts],
-            argmaxOut: tokens.map(t => t + 1),
-          }
+          return handleDirectSpecMock(base, rawCounts, maskedCounts, tokens)
         }
         if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
           // Return exact 1-token lockstep auto-commit outputs during decode.
-          const argmaxOut = tokens.map(t => t + 1)
           return {
             ...base,
             totalTokens: tokens.length,
             nanMask: 0,
             tokenCounts: maskedCounts.map(() => 1),
-            argmaxOut,
+            argmaxOut: tokens.map(t => t + 1),
             autoCommitted: true,
             autoAcceptCounts: maskedCounts.map(() => 1),
           }
         }
-        if (packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC) {
-          return {
-            ...base,
-            totalTokens: tokens.length,
-            nanMask: 0,
-            tokenCounts: [...maskedCounts],
-            argmaxOut: tokens.map(t => t + 1),
-          }
-        }
         return {
           ...base,
-          totalTokens: packet.totalTokens ?? tokens.length,
+          totalTokens:
+            packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC
+              ? tokens.length
+              : (packet.totalTokens ?? tokens.length),
           nanMask: 0,
           tokenCounts: [...maskedCounts],
           argmaxOut: tokens.map(t => t + 1),
@@ -2801,10 +2840,11 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
       }
     }
 
-    const makeAdapter = () =>
+    const makeAdapter = (modelFamily?: string) =>
       registerAdapter(
         new DirectSuffixPrefillAdapter({
           guestDir: 'unused',
+          modelFamily,
           env: {
             AIAH_METAL_BATCH_CONCURRENCY: '4',
             AIAH_METAL_DIRECT_SUFFIX_PREFILL: '1',
@@ -2824,7 +2864,7 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
                   prompt: key,
                   tokens: [
                     ...sharedPrefix,
-                    ...Array.from({ length: 10 }, (_v, i) => 500 + i),
+                    ...Array.from({ length: 18 }, (_v, i) => 500 + i),
                   ],
                 }
               }
@@ -2864,8 +2904,8 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
         cnt => (cnt & MULTIREQ_TOK_FLAG_DIRECT_COMMIT) !== 0,
       )
 
-    // 1) 4-way 17-token private suffixes: 3 direct-commit OP_RUN_LOCKSTEP_SPEC
-    //    waves (8+8+1), 0 OP_COMMIT_SPEC, and recentWaves recorded on telemetry!
+    // 1) 4-way 17-token private suffixes: 2 direct-commit OP_RUN_LOCKSTEP_SPEC
+    //    waves (16+1 -> 64+4 tokens), 0 OP_COMMIT_SPEC, and recentWaves recorded!
     const adapter = makeAdapter()
     const [r0, r1, r2, r3] = await Promise.all([
       adapter.completion({
@@ -2891,20 +2931,15 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     expect(r3.text).toBe('4017,4018')
 
     const directWaves = calls.filter(isDirectCall)
-    expect(directWaves).toHaveLength(3)
+    expect(directWaves).toHaveLength(2)
+    expect(directWaves[0]!.totalTokens).toBe(64)
     expect(directWaves[0]!.tokenCounts).toEqual([
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
     ])
     expect(directWaves[1]!.tokenCounts).toEqual([
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
-    ])
-    expect(directWaves[2]!.tokenCounts).toEqual([
       1 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
       1 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
       1 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
@@ -2915,7 +2950,7 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     expect(batchTelemetry?.recentWaves?.length).toBeGreaterThanOrEqual(2)
     expect(batchTelemetry?.recentWaves?.[0]?.batchSize).toBe(4)
 
-    // 2) Mixed suffix lengths (10 vs 4): wave 1 mixes SKIP_LM and LM_LAST_ONLY, wave 2 runs 1 req.
+    // 2) Mixed suffix lengths (18 vs 4): wave 1 mixes SKIP_LM (16) and LM_LAST_ONLY (4), wave 2 runs 1 req (2).
     calls.length = 0
     const [ml, ms] = await Promise.all([
       adapter.completion({
@@ -2927,12 +2962,12 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
         max_tokens: 2,
       }),
     ])
-    expect(ml.text).toBe('510,511')
+    expect(ml.text).toBe('518,519')
     expect(ms.text).toBe('604,605')
     const mixedWaves = calls.filter(isDirectCall)
     expect(mixedWaves).toHaveLength(2)
     expect(mixedWaves[0]!.tokenCounts).toEqual([
-      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
       4 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
     ])
     expect(mixedWaves[1]!.tokenCounts).toEqual([
@@ -2940,7 +2975,55 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
     ])
     expect(calls.filter(c => c.op === MULTIREQ_OP_COMMIT_SPEC)).toHaveLength(0)
 
-    // 3) Graceful zero-corruption fallback on legacy pre-flag ELF (raw cnt > 8 -> STATUS_ERROR).
+    // 3) Graceful downgrade from 64-token (4x16) -> 32-token (4x8) DIRECT_COMMIT on older 32-cap ELF.
+    calls.length = 0
+    emulate32CapDirectElf = true
+    const adapter32 = makeAdapter()
+    const [capA, capB] = await Promise.all([
+      adapter32.completion({
+        messages: [{ role: 'user', content: 'MIX_LONG' }],
+        max_tokens: 2,
+      }),
+      adapter32.completion({
+        messages: [{ role: 'user', content: 'MIX_SHORT' }],
+        max_tokens: 2,
+      }),
+    ])
+    emulate32CapDirectElf = false
+    expect(capA.text).toBe('518,519')
+    expect(capB.text).toBe('604,605')
+    const capDirectWaves = calls.filter(isDirectCall)
+    // Wave 0 probes 16+4 (rejected), then waves 1..3 run 8+4, 8, 2 in DIRECT_COMMIT with 0 OP_COMMIT_SPEC!
+    expect(capDirectWaves).toHaveLength(4)
+    expect(capDirectWaves[1]!.tokenCounts).toEqual([
+      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      4 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+    ])
+    expect(calls.filter(c => c.op === MULTIREQ_OP_COMMIT_SPEC)).toHaveLength(0)
+
+    // 4) Gemma 4 caps direct-commit suffix prefill at 32 (4x8) without probing 64.
+    calls.length = 0
+    const adapterGemma = makeAdapter('gemma4')
+    const [gmA, gmB] = await Promise.all([
+      adapterGemma.completion({
+        messages: [{ role: 'user', content: 'MIX_LONG' }],
+        max_tokens: 2,
+      }),
+      adapterGemma.completion({
+        messages: [{ role: 'user', content: 'MIX_SHORT' }],
+        max_tokens: 2,
+      }),
+    ])
+    expect(gmA.text).toBe('518,519')
+    expect(gmB.text).toBe('604,605')
+    const gemmaDirectWaves = calls.filter(isDirectCall)
+    expect(gemmaDirectWaves).toHaveLength(3)
+    expect(gemmaDirectWaves[0]!.tokenCounts).toEqual([
+      8 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_SKIP_LM,
+      4 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+    ])
+
+    // 5) Graceful zero-corruption fallback on legacy pre-flag ELF (raw cnt > 8 -> STATUS_ERROR).
     calls.length = 0
     emulateLegacyElf = true
     const [fbA, fbB] = await Promise.all([
@@ -2954,19 +3037,20 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
       }),
     ])
     emulateLegacyElf = false
-    expect(fbA.text).toBe('510,511')
+    expect(fbA.text).toBe('518,519')
     expect(fbB.text).toBe('604,605')
-    expect(calls.filter(isDirectCall)).toHaveLength(1)
+    // Probes 16+4 (rejected -> ext disabled), probes 8+4 (rejected -> direct disabled), then legacy spec+commit.
+    expect(calls.filter(isDirectCall)).toHaveLength(2)
     expect(
       calls.filter(
         c => c.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC && !isDirectCall(c),
       ).length,
-    ).toBeGreaterThanOrEqual(2)
+    ).toBeGreaterThanOrEqual(3)
     expect(
       calls.filter(c => c.op === MULTIREQ_OP_COMMIT_SPEC).length,
-    ).toBeGreaterThanOrEqual(2)
+    ).toBeGreaterThanOrEqual(3)
 
-    // 4) Non-zero nanMask on direct-commit OP_RUN_LOCKSTEP_SPEC throws guest_error immediately.
+    // 6) Non-zero nanMask on direct-commit OP_RUN_LOCKSTEP_SPEC throws guest_error immediately.
     const adapterNan = makeAdapter()
     returnNanOnDirect = true
     await expect(
@@ -2986,5 +3070,121 @@ describe('Priority 1A + 2A SAMPLER_MULTIREQ codec, telemetry, and live host driv
         /OP_RUN_LOCKSTEP_SPEC direct suffix prefill failed.*nanMask=1/,
       ),
     })
+  })
+
+  it('streams 64-token DIRECT_COMMIT OP_RUN_LOCKSTEP_SPEC PREFILL_EXT and ARGMAX_EXT over a real samplerFd', async () => {
+    const fixture = createWarmGuestFixture()
+    let samplerPath = ''
+    let guestSawTokens: number[] = []
+    const tokens64 = Array.from({ length: 64 }, (_v, i) => 3000 + i)
+    const expectedArgmax64 = tokens64.map(t => t + 100)
+
+    const spawnImpl: SpawnLike = (_cmd, args) => {
+      const idx = args.indexOf('--sampler-file')
+      samplerPath = idx >= 0 ? (args[idx + 1] ?? '') : ''
+      const proc = new FakeWarmGuestProc(
+        'SMP workers ready: 4\nISA: avx2-f16c\nguest-ready\n',
+        (data, self) => {
+          if (data !== 'go\n') {
+            return
+          }
+          const fd = openSync(samplerPath, 'r+')
+          try {
+            const rawReq = preadExactSync(
+              fd,
+              SAMPLER_MULTIREQ_PACKET_BYTES,
+              SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+            )
+            const decoded = decodeMultiReqPacket(rawReq)
+            const extraCount = decoded.totalTokens - 32
+            const extRaw = preadExactSync(
+              fd,
+              extraCount * 4,
+              SAMPLER_SYNC_BYTES +
+                SAMPLER_MULTIREQ_OFFSET +
+                MULTIREQ_PREFILL_EXT_OFFSET,
+            )
+            const extView = new DataView(
+              extRaw.buffer,
+              extRaw.byteOffset,
+              extRaw.byteLength,
+            )
+            const extraToks: number[] = []
+            for (let i = 0; i < extraCount; i++) {
+              extraToks.push(extView.getUint32(i * 4, true))
+            }
+            guestSawTokens = [...decoded.tokens, ...extraToks]
+            const argmaxAll = guestSawTokens.map(t => t + 100)
+            const reply = encodeMultiReqPacket({
+              op: decoded.op,
+              status: MULTIREQ_STATUS_DONE,
+              nReqs: decoded.nReqs,
+              sharedPrefixLen: decoded.sharedPrefixLen,
+              totalTokens: decoded.totalTokens,
+              nanMask: 0,
+              slotIds: decoded.slotIds,
+              basePositions: decoded.basePositions,
+              tokenCounts: decoded.tokenCounts,
+              tokens: guestSawTokens,
+              argmaxOut: argmaxAll,
+              waveCycles: 99_000n,
+            })
+            pwriteAllSync(
+              fd,
+              encodeMultiReqArgmaxExt(argmaxAll),
+              SAMPLER_SYNC_BYTES +
+                SAMPLER_MULTIREQ_OFFSET +
+                MULTIREQ_ARGMAX_EXT_OFFSET,
+            )
+            pwriteAllSync(
+              fd,
+              reply,
+              SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
+            )
+          } finally {
+            closeSync(fd)
+          }
+          self.pushStdout('request-done\n')
+        },
+      )
+      return proc as unknown as ChildProcess
+    }
+
+    const adapter = registerAdapter(
+      new MetalAdapter({
+        guestDir: fixture.guestDir,
+        model: fixture.modelPath,
+        prefixCacheDir: fixture.cacheDir,
+        kvmBin: process.execPath,
+        devKvmPath: null,
+        startWarmGuest: true,
+        spawnImpl,
+        stdoutWrite: () => {},
+        stderrWrite: () => {},
+      }),
+    )
+
+    const out = await adapter.runWarmMultiReqWave({
+      op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+      nReqs: 4,
+      sharedPrefixLen: 16,
+      totalTokens: 64,
+      slotIds: [1, 2, 3, 4],
+      basePositions: [16, 16, 16, 16],
+      tokenCounts: [
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+        16 | MULTIREQ_TOK_FLAG_DIRECT_COMMIT | MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+      ],
+      tokens: tokens64,
+    })
+
+    expect(guestSawTokens).toEqual(tokens64)
+    expect(out.status).toBe(MULTIREQ_STATUS_DONE)
+    expect(out.totalTokens).toBe(64)
+    expect(out.tokens).toEqual(tokens64)
+    expect(out.argmaxOut).toEqual(expectedArgmax64)
+    expect(out.argmaxOut[63]).toBe(tokens64[63]! + 100)
   })
 })

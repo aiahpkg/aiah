@@ -291,6 +291,52 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
     expect(repackHeader).toContain('q4_0_repack_matrix_to_4x8_inplace')
   })
 
+  it('uses sparse V2 non-zero bitmaps, 2 MiB anon_thp CoW restore, deferred guest-ready on save, and idle-window EPT prefault in aiah-kvm.c', () => {
+    const kvmSource = readFileSync(
+      fileURLToPath(
+        new URL('../../../../scripts/boot/metal/aiah-kvm.c', import.meta.url),
+      ),
+      'utf8',
+    )
+    // Sparse V2 snapshot bitmap & swap-safe pagemap skipping keep warm-ready
+    // snapshot writes ~35 MiB instead of 3 GiB of zeros and let --snapshot-cow
+    // map low_ram, cache_ptr, and draft_cache_ptr onto 2 MiB anon_thp.
+    expect(kvmSource).toContain('SNAPSHOT_V2_FLAG_HAS_NONZERO_BITMAP')
+    expect(kvmSource).toContain('SNAPSHOT_V2_BITMAP_OFFSET')
+    expect(kvmSource).toContain('write_sparse_snapshot_region')
+    expect(kvmSource).toContain('map_cow_snapshot_region_v2')
+    expect(kvmSource).toContain('run_snapshot_read_workers')
+    expect(kvmSource).toContain('open_cow_snapshot_header_v2')
+
+    // Defer guest-ready until save_ram_snapshot_v2 finishes on outl(0, 0xf5) so
+    // serialReq0 never stalls on snapshot writeback and the file exists atomically.
+    // On abnormal stop, flush only partial diagnostic output (never a false guest-ready).
+    expect(kvmSource).toContain('g_defer_guest_ready')
+    expect(kvmSource).toContain('emit_deferred_guest_ready')
+    expect(kvmSource).toContain('flush_deferred_stdout_partial')
+    expect(kvmSource).toMatch(
+      /save_ram_snapshot_v2\([\s\S]*?g_snapshot_saved_at_ready = 1;[\s\S]*?emit_deferred_guest_ready\(\);/,
+    )
+
+    // Guard against stale non-zero bytes in non-anonymous buffers, dangling read tasks
+    // on partial allocation failure, cumulative preload budget overflow, and unbounded
+    // EAGAIN spinning in KVM_PRE_FAULT_MEMORY.
+    expect(kvmSource).toContain('zero_backed_limit')
+    expect(kvmSource).toContain('saved_num_tasks')
+    expect(kvmSource).toContain('eagain_no_progress')
+    expect(kvmSource).toContain('pthread_kill(g_cow_prefault.thread, SIGUSR1)')
+
+    // Idle-window background EPT prefaulting starts ONLY inside
+    // persistent_wait_for_go() (after guest-ready) and joins before returning to KVM_RUN.
+    expect(kvmSource).toContain('KVM_CAP_PRE_FAULT_MEMORY')
+    expect(kvmSource).toContain('KVM_PRE_FAULT_MEMORY')
+    expect(kvmSource).toContain('start_cow_prefault_if_needed')
+    expect(kvmSource).toContain('stop_cow_prefault')
+    expect(kvmSource).toMatch(
+      /persistent_wait_for_go[\s\S]*?start_cow_prefault_if_needed\(\);[\s\S]*?stop_cow_prefault\(\);/,
+    )
+  })
+
   it('parses and forwards --repack-in-place and --repack-cache CLI/env options', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aiah-repack-cli-'))
     tempDirs.push(dir)

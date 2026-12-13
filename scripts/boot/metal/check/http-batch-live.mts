@@ -490,6 +490,7 @@ async function appendSummary(
     readonly concurrentPerReqMs: readonly number[]
     readonly speedup: number
     readonly snapshotBytes: number
+    readonly snapshotDiskBytes?: number
     readonly cowReadyMs: number
     readonly batching: BatchTelemetryJson
     readonly diffTrieHits: number
@@ -503,6 +504,11 @@ async function appendSummary(
     return
   }
   const snapMiB = (report.snapshotBytes / (1024 * 1024)).toFixed(1)
+  const snapDiskLabel =
+    typeof report.snapshotDiskBytes === 'number' &&
+    report.snapshotDiskBytes < report.snapshotBytes
+      ? `, ${(report.snapshotDiskBytes / (1024 * 1024)).toFixed(1)} MiB sparse on disk`
+      : ''
   const serialPerReqLabel = report.serialPerReqMs
     .map(v => `${v.toFixed(1)}`)
     .join(' / ')
@@ -523,7 +529,7 @@ async function appendSummary(
     `| 4-Way Concurrent HTTP total wall | **${report.concurrentWallMs.toFixed(1)} ms** (**${report.speedup.toFixed(2)}×**; per-req: \`${concurrentPerReqLabel}\` ms) |`,
     `| Observed HTTP batch waves / max / avg | ${String(report.batching.totalWaves)} waves · max ${String(report.batching.maxBatchSizeObserved)} · avg ${report.batching.avgBatchSize.toFixed(2)}${waveDurationLabel ? ` (${waveDurationLabel})` : ''} |`,
     `| Est. weight-read bandwidth savings | **${report.batching.estimatedWeightReadSavingsPct.toFixed(1)}%** |`,
-    `| Production CoW snapshot HTTP restart | **${report.cowReadyMs.toFixed(1)} ms** ready (${snapMiB} MiB \`AIAH_SNAP_V2\`) |`,
+    `| Production CoW snapshot HTTP restart | **${report.cowReadyMs.toFixed(1)} ms** ready (${snapMiB} MiB \`AIAH_SNAP_V2\`${snapDiskLabel}) |`,
     `| Live PR-diff \`diff_trie\` hits / drafted | **${String(report.diffTrieHits)} hits / ${String(report.diffTrieDrafted)} drafted** |`,
     `| \`/metrics/roofline\` records & \`phase_cycles\` | ${String(report.rooflineCount)} records · \`phase_cycles=${String(report.phaseCyclesPresent)}\` |`,
     '',
@@ -891,6 +897,7 @@ async function main(): Promise<void> {
       concurrentRooflineTimings: timingTelemetry.concurrentRooflineTimings,
       speedup: Math.round(speedup * 100) / 100,
       snapshotBytes: snapStat.size,
+      snapshotDiskBytes: snapStat.blocks * 512,
       cowReadyMs: round1(batchServe.readyMs),
       batching,
       diffTrieHits,

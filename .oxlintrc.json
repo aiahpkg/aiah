@@ -1,18 +1,12 @@
 {
-  "plugins": [
-    "typescript",
-    "unicorn",
-    "import"
-  ],
+  "plugins": ["typescript", "unicorn", "import"],
+  "jsPlugins": ["oxlint-plugin-slimdeer"],
   "categories": {
     "correctness": "error",
     "suspicious": "error"
   },
   "rules": {
-    "eslint/complexity": [
-      "error",
-      15
-    ],
+    "eslint/complexity": ["error", 15],
     "eslint/curly": "error",
     "eslint/no-await-in-loop": "off",
     "eslint/no-console": "off",
@@ -56,6 +50,7 @@
     "import/no-named-as-default-member": "off",
     "import/no-self-import": "error",
     "import/no-unassigned-import": "off",
+    "slimdeer/compressible-image": "warn",
     "typescript/array-type": [
       "error",
       {

@@ -238,6 +238,7 @@ jobs:
           AIAH_METAL_DISABLE_DRAFT: 'true'
         shell: bash
         run: |
+          bash scripts/boot/tune-runner.sh || true
           metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
           metal_kvm_dir="$RUNNER_TEMP/metal-kvm"
           tok_sha=$(awk '{print $4}' scripts/boot/metal/guest.pin)
@@ -374,6 +375,7 @@ jobs:
           AIAH_DOWNLOAD_WORKERS: '16'
         run: |
           set -euo pipefail
+          bash scripts/boot/tune-runner.sh || true
           weights=$(AIAH_METAL_BUILD_RELEASE=true bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
           guest="$weights/metal"
           model="$guest/model.gguf"
@@ -1150,6 +1152,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/boot/tune-runner.sh || true
           weights=$(AIAH_METAL_DISABLE_DRAFT=true AIAH_WEIGHTS_MODEL_BYTES=6442450944 bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096 metal)
           moe_guest="$weights/moe"
           mkdir -p "$moe_guest"
@@ -1393,6 +1396,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          bash scripts/boot/tune-runner.sh || true
           weights=$(AIAH_METAL_DISABLE_DRAFT=true AIAH_WEIGHTS_MODEL_BYTES=4294967296 bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096 metal)
           gemma4_guest="$weights/gemma4"
           mkdir -p "$gemma4_guest"
@@ -1613,6 +1617,7 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Check Intel AMX-INT8 silicon & allocate weight directory
         run: |
+          bash scripts/boot/tune-runner.sh || true
           flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
           has_amx_tile=false
           has_amx_int8=false

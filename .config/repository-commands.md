@@ -11,6 +11,10 @@ Vowen setup includes this snippet for repositories with `package.json`. Existing
 | `test`                    | Run the existing test script, detected Vitest, or discovered Node tests.                                                                                            |
 | `fuzz`                    | Run existing `test:fuzz`, or tests under `test/fuzz/`.                                                                                                              |
 | `coverage`                | Collect `check`, integration and E2E scripts when present; merge and gate at the configured threshold. Existing `cover` is retained as the coverage implementation. |
+| `check:docs`              | Validate doc placement (no free-floating `.md`, no `.md` in `.vowen/`), relative links, 3rd–6th grade reading level (`<= 6.9`), and Google developer prose style.   |
+| `check:deopt` / `check:deopt:{js,rs,go,cpp}` | Run opt-in deoptimization and allocation checks configured in `.config/deopt.json` (pass `--strict` to enforce finding budgets). |
+| `check:lockstep`          | Validate `.vowen/lockstep.json` or `.vowen/lockstep/*.json` schema, cross-references, rejected anti-patterns (exit 2), and optional live source-symbol parity.      |
+| `report:lockstep`         | Generate an interactive HTML lockstep parity report (`reports/lockstep.html`, with optional report-local assets under `reports/assets/`) and OS-synced light/dark mode; pass `--serve` for `portless`. |
 | `update`                  | Gate all configured update categories, apply dependency/tool and Vowen updates, then verify each category.                                                          |
 
 Existing script names, dependency versions, and coverage settings are preserved. ESLint, Prettier and Vitest are reused when declared; otherwise defaults use pinned Oxlint, Oxfmt, c8 and Istanbul tooling. No runtime dependency is added. The Node fallback requires a modern Node runtime with native TypeScript support and `fs.globSync` (Vowen's Node 26 baseline).

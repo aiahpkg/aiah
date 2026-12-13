@@ -333,6 +333,9 @@ early_serve_flag=''
 fetch_done_file=''
 early_watch_pid=''
 if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
+  if [[ -f $AIAH_ROOT/scripts/boot/tune-runner.sh ]]; then
+    bash "$AIAH_ROOT/scripts/boot/tune-runner.sh" || true
+  fi
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   metal_kvm_dir="$RUNNER_TEMP/aiah-kvm-bin"
   metal_kvm="$metal_kvm_dir/aiah-kvm"

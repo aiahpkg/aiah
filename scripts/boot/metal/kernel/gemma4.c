@@ -1418,13 +1418,25 @@ static void gemma_ffn_geglu_1tok_direct(unsigned tid, Tensor tg, Tensor tu,
   unsigned range_start, range_end;
   while (
       smp_next_range(tid, rows, 64u, 64u, &did_static, &range_start, &range_end)) {
+    int dual_q4x8 = (tg.type == GGML_TYPE_Q4_0_4X8 &&
+                     tu.type == GGML_TYPE_Q4_0_4X8 && tg.width == tu.width);
+    const uint8_t *g_base = weights_base + tg.offset;
+    const uint8_t *u_base = weights_base + tu.offset;
+    size_t gu_row_bytes =
+        dual_q4x8 ? tensor_row_bytes(tg.width, tg.type) : 0u;
     for (unsigned s = range_start; s < range_end; s += 64u) {
       unsigned e = s + 64u;
       if (e > range_end)
         e = range_end;
       unsigned cnt = e - s;
-      gemma_matvec_rows_1tok_dst(tg, s, e, gbuf);
-      gemma_matvec_rows_1tok_dst(tu, s, e, ubuf);
+      if (dual_q4x8) {
+        matvec_q4_0_4x8_dual_range_packed_dst(
+            g_base, u_base, gu_row_bytes, s, e, range_end, tg.width, act_q8_0,
+            act_q8_0_4x8, act_q8_0_scale, act_q8_0_xsum, gbuf, ubuf);
+      } else {
+        gemma_matvec_rows_1tok_dst(tg, s, e, gbuf);
+        gemma_matvec_rows_1tok_dst(tu, s, e, ubuf);
+      }
       gemma_gelu_mul(out + s, gbuf, ubuf, cnt);
     }
   }
@@ -2683,34 +2695,134 @@ static inline void gemma_lm_spec_scan_range(
       }
     }
   } else if (t.type == GGML_TYPE_Q4_0_4X8) {
-    size_t tile_bytes = row_bytes * 4u;
-    for (; r + 3u < end; r += 4u) {
-      const Q4_0_4x8Blk *blks =
-          (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
-      dot_q4_0_4x8_4rows_batch(blks, t.width, cur_n, &t4[0][0], 4u);
-      if (slot0 != (float *)0) {
-        slot0[r + 0u] = t4[0][0];
-        slot0[r + 1u] = t4[0][1];
-        slot0[r + 2u] = t4[0][2];
-        slot0[r + 3u] = t4[0][3];
-      }
+    uint64_t eff_skip = (slot0 != (float *)0) ? (skip_now & ~1ull) : skip_now;
+    unsigned active_idx[AIAH_PREFILL_BATCH];
+    const int8_t *x_ptrs[AIAH_PREFILL_BATCH];
+    const Q8_0_4x8Blk *x4x8_ptrs[AIAH_PREFILL_BATCH];
+    const float *s_ptrs[AIAH_PREFILL_BATCH];
+    const int32_t *xs_ptrs[AIAH_PREFILL_BATCH];
+    unsigned active_n = 0u;
+    int compacted = 0;
+    if (eff_skip != 0ull) {
       for (unsigned b = 0u; b < cur_n; b++) {
-        if ((skip_now >> b) & 1ull)
+        if ((eff_skip >> b) & 1ull)
           continue;
-        for (unsigned k = 0u; k < 4u; k++) {
-          float v = t4[b][k];
-          unsigned id = r + k;
+        active_idx[active_n] = b;
+        x_ptrs[active_n] = act_q8_0_batch[b];
+        x4x8_ptrs[active_n] = act_q8_0_4x8_batch[b];
+        s_ptrs[active_n] = act_q8_0_scale_batch[b];
+        xs_ptrs[active_n] = act_q8_0_xsum_batch[b];
+        active_n++;
+      }
+      if (active_n == 0u) {
+        *cur_n_io = 0u;
+        return;
+      }
+      compacted = (active_n < cur_n);
+    } else {
+      active_n = cur_n;
+    }
+    if (active_n == 1u) {
+      unsigned b0 = compacted ? active_idx[0] : 0u;
+      for (unsigned s = r; s < end; s += 64u) {
+        unsigned e = s + 64u;
+        if (e > end)
+          e = end;
+        matvec_q4_0_4x8_range_packed_dst(
+            base, row_bytes, s, e, t.width, act_q8_0_batch[b0],
+            act_q8_0_4x8_batch[b0], act_q8_0_scale_batch[b0],
+            act_q8_0_xsum_batch[b0], lbuf);
+        unsigned cnt = e - s;
+        if (slot0 != (float *)0 && b0 == 0u) {
+          for (unsigned k = 0u; k < cnt; k++)
+            slot0[s + k] = lbuf[k];
+        }
+        if ((skip_now >> b0) & 1ull)
+          continue;
+        for (unsigned k = 0u; k < cnt; k++) {
+          float v = lbuf[k];
+          unsigned id = s + k;
           if (v != v) {
-            local_nan[b] = 1;
+            local_nan[b0] = 1;
             continue;
           }
           if (ignore_eos && aiah_is_eos_id(id))
             continue;
-          if (!local_found[b] || v > local_val[b] ||
-              (v == local_val[b] && id < local_id[b])) {
-            local_val[b] = v;
-            local_id[b] = id;
-            local_found[b] = 1;
+          if (!local_found[b0] || v > local_val[b0] ||
+              (v == local_val[b0] && id < local_id[b0])) {
+            local_val[b0] = v;
+            local_id[b0] = id;
+            local_found[b0] = 1;
+          }
+        }
+      }
+      r = end;
+    } else if (compacted) {
+      size_t tile_bytes = row_bytes * 4u;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch_ptrs(blks, t.width, active_n, x_ptrs,
+                                      x4x8_ptrs, s_ptrs, xs_ptrs, &t4[0][0],
+                                      4u);
+        if (slot0 != (float *)0) {
+          slot0[r + 0u] = t4[0][0];
+          slot0[r + 1u] = t4[0][1];
+          slot0[r + 2u] = t4[0][2];
+          slot0[r + 3u] = t4[0][3];
+        }
+        for (unsigned ai = 0u; ai < active_n; ai++) {
+          unsigned b = active_idx[ai];
+          if ((skip_now >> b) & 1ull)
+            continue;
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = t4[ai][k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found[b] || v > local_val[b] ||
+                (v == local_val[b] && id < local_id[b])) {
+              local_val[b] = v;
+              local_id[b] = id;
+              local_found[b] = 1;
+            }
+          }
+        }
+      }
+    } else {
+      size_t tile_bytes = row_bytes * 4u;
+      for (; r + 3u < end; r += 4u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_4rows_batch(blks, t.width, cur_n, &t4[0][0], 4u);
+        if (slot0 != (float *)0) {
+          slot0[r + 0u] = t4[0][0];
+          slot0[r + 1u] = t4[0][1];
+          slot0[r + 2u] = t4[0][2];
+          slot0[r + 3u] = t4[0][3];
+        }
+        for (unsigned b = 0u; b < cur_n; b++) {
+          if ((skip_now >> b) & 1ull)
+            continue;
+          for (unsigned k = 0u; k < 4u; k++) {
+            float v = t4[b][k];
+            unsigned id = r + k;
+            if (v != v) {
+              local_nan[b] = 1;
+              continue;
+            }
+            if (ignore_eos && aiah_is_eos_id(id))
+              continue;
+            if (!local_found[b] || v > local_val[b] ||
+                (v == local_val[b] && id < local_id[b])) {
+              local_val[b] = v;
+              local_id[b] = id;
+              local_found[b] = 1;
+            }
           }
         }
       }
@@ -3154,9 +3266,15 @@ static void model_forward_batch_multi_req_spec_impl(
     const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
     uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
     uint32_t *accept_counts_out, int *did_commit_out) {
+  int direct_commit =
+      plan && (plan->reserved & AIAH_MULTIREQ_SPEC_FLAG_DIRECT_COMMIT) != 0u;
+  uint32_t max_total = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_TOTAL
+                                     : AIAH_MULTIREQ_MAX_SPEC_TOTAL;
+  uint32_t max_per_req = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_PER_REQ
+                                       : AIAH_MULTIREQ_MAX_SPEC_PER_REQ;
   if (!plan || !g_ram_cache_ready || plan->n_reqs == 0u ||
       plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
-      plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+      plan->total_tokens > max_total ||
       plan->total_tokens > AIAH_PREFILL_BATCH || logits_out != (float *)0) {
     fail();
   }
@@ -3168,8 +3286,8 @@ static void model_forward_batch_multi_req_spec_impl(
     uint32_t cnt = plan->token_counts[r];
     uint32_t off = plan->token_offsets[r];
     if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
-        cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
-        off + cnt > plan->total_tokens || base_pos < shared_p) {
+        cnt > max_per_req || off + cnt > plan->total_tokens ||
+        base_pos < shared_p) {
       fail();
     }
     uint32_t slot_bit = 1u << (slot_id - 1u);
@@ -3266,14 +3384,14 @@ static void model_forward_batch_multi_req_spec_impl(
   g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
 
   uint32_t mask = 0u;
-  uint32_t local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+  uint32_t local_argmax[AIAH_MULTIREQ_MAX_DIRECT_TOTAL] = {0u};
   for (unsigned b = 0u; b < total; b++) {
     uint32_t bid = g_spec_lm_ctx.found[b] ? g_spec_lm_ctx.best_id[b] : 0u;
     local_argmax[b] = bid;
     if (argmax_out)
       argmax_out[b] = bid;
     if (g_spec_lm_ctx.has_nan[b])
-      mask |= (1u << b);
+      mask |= (1u << (b & 31u));
   }
   if (nan_mask)
     *nan_mask = mask;

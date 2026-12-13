@@ -1119,8 +1119,8 @@ static inline unsigned model_multireq_max_slot_tokens(void) {
 
 static void handle_multireq_wave_full(
     volatile MultiReqShmPacket *pkt, const volatile uint32_t *prefill_ext,
-    volatile MultiReqAutoCommitExt *ac_ext, unsigned n_vocab,
-    unsigned active_ctx, int *cache_clean_ptr) {
+    volatile MultiReqAutoCommitExt *ac_ext, volatile uint32_t *argmax_ext,
+    unsigned n_vocab, unsigned active_ctx, int *cache_clean_ptr) {
 #if !defined(AIAH_HOST_TEST) && AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
   enum { AIAH_MULTIREQ_FA4_MAX_LEN = 4096u };
 #endif
@@ -1406,9 +1406,16 @@ static void handle_multireq_wave_full(
     uint32_t n_reqs = pkt->n_reqs;
     uint32_t shared_prefix_len = pkt->shared_prefix_len;
     uint32_t pkt_total = pkt->total_tokens;
+    uint32_t max_direct_total = AIAH_MULTIREQ_MAX_DIRECT_TOTAL;
+    if (max_direct_total > (uint32_t)AIAH_PREFILL_BATCH)
+      max_direct_total = (uint32_t)AIAH_PREFILL_BATCH;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+    if (max_direct_total > (uint32_t)MOE_MAX_BATCH_MODEL)
+      max_direct_total = (uint32_t)MOE_MAX_BATCH_MODEL;
+#endif
     if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
         shared_prefix_len > active_ctx || pkt_total == 0u ||
-        pkt_total > AIAH_MULTIREQ_MAX_SPEC_TOTAL || max_slot_tok == 0u) {
+        pkt_total > max_direct_total || max_slot_tok == 0u) {
       pkt->nan_mask = 0u;
       pkt->wave_cycles = 0ull;
       __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
@@ -1418,13 +1425,39 @@ static void handle_multireq_wave_full(
     const uint32_t allowed_flags = AIAH_MULTIREQ_TOK_FLAG_SKIP_LM |
                                    AIAH_MULTIREQ_TOK_FLAG_LM_LAST_ONLY |
                                    AIAH_MULTIREQ_TOK_FLAG_DIRECT_COMMIT;
+    uint32_t direct_commit_reqs = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      if ((pkt->token_counts[r] & AIAH_MULTIREQ_TOK_FLAG_DIRECT_COMMIT) != 0u)
+        direct_commit_reqs++;
+    }
+    if (direct_commit_reqs != 0u && direct_commit_reqs != n_reqs) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    int all_direct_commit = (direct_commit_reqs == n_reqs);
+    uint32_t max_total =
+        all_direct_commit ? max_direct_total : AIAH_MULTIREQ_MAX_SPEC_TOTAL;
+    uint32_t max_per_req = all_direct_commit
+                               ? AIAH_MULTIREQ_MAX_DIRECT_PER_REQ
+                               : AIAH_MULTIREQ_MAX_SPEC_PER_REQ;
+    if (pkt_total > max_total ||
+        (pkt_total > AIAH_MULTIREQ_MAX_SPEC_TOTAL &&
+         (!prefill_ext || !argmax_ext))) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
     uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
     uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
     uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];
-    uint32_t tokens_buf[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+    uint32_t tokens_buf[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
     const uint32_t *req_ptrs[AIAH_MAX_CONCURRENT_REQS];
     uint32_t plan_flags = 0u;
-    uint32_t direct_commit_reqs = 0u;
     uint32_t total = 0u;
     uint32_t seen_slots = 0u;
     for (uint32_t r = 0u; r < n_reqs; r++) {
@@ -1435,8 +1468,7 @@ static void handle_multireq_wave_full(
       uint32_t cnt = raw_cnt & AIAH_MULTIREQ_TOK_COUNT_MASK;
       if ((r_flags & ~allowed_flags) != 0u || slot_id == 0u ||
           slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
-          cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
-          total + cnt > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+          cnt > max_per_req || total + cnt > max_total ||
           base_pos < shared_prefix_len) {
         pkt->nan_mask = 0u;
         pkt->wave_cycles = 0ull;
@@ -1472,8 +1504,6 @@ static void handle_multireq_wave_full(
         return;
       }
 #endif
-      if ((r_flags & AIAH_MULTIREQ_TOK_FLAG_DIRECT_COMMIT) != 0u)
-        direct_commit_reqs++;
       if ((r_flags & AIAH_MULTIREQ_TOK_FLAG_SKIP_LM) != 0u)
         plan_flags |= (1u << (AIAH_MULTIREQ_SPEC_SKIP_REQ_SHIFT + r));
       else if ((r_flags & AIAH_MULTIREQ_TOK_FLAG_LM_LAST_ONLY) != 0u)
@@ -1483,7 +1513,10 @@ static void handle_multireq_wave_full(
       token_counts[r] = cnt;
       req_ptrs[r] = &tokens_buf[total];
       for (uint32_t k = 0u; k < cnt; k++) {
-        uint32_t tok = pkt->tokens[total + k];
+        uint32_t idx = total + k;
+        uint32_t tok = (idx < AIAH_MULTIREQ_MAX_SPEC_TOTAL)
+                           ? pkt->tokens[idx]
+                           : prefill_ext[idx - AIAH_MULTIREQ_MAX_SPEC_TOTAL];
         if (tok >= n_vocab) {
           pkt->nan_mask = 0u;
           pkt->wave_cycles = 0ull;
@@ -1491,19 +1524,17 @@ static void handle_multireq_wave_full(
                            __ATOMIC_RELEASE);
           return;
         }
-        tokens_buf[total + k] = tok;
+        tokens_buf[idx] = tok;
       }
       total += cnt;
     }
-    if (total != pkt_total ||
-        (direct_commit_reqs != 0u && direct_commit_reqs != n_reqs)) {
+    if (total != pkt_total) {
       pkt->nan_mask = 0u;
       pkt->wave_cycles = 0ull;
       __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
                        __ATOMIC_RELEASE);
       return;
     }
-    int all_direct_commit = (direct_commit_reqs == n_reqs);
     if (all_direct_commit && total == n_reqs &&
         (plan_flags & AIAH_MULTIREQ_SPEC_SKIP_REQ_MASK) == 0u &&
         (n_reqs > 1u || shared_prefix_len > 0u)) {
@@ -1550,9 +1581,9 @@ static void handle_multireq_wave_full(
     if (all_direct_commit)
       plan_flags |= AIAH_MULTIREQ_SPEC_FLAG_DIRECT_COMMIT;
     MultiReqSpecPlan splan;
-    uint32_t built = batch_slots_build_spec_plan(
+    uint32_t built = batch_slots_build_spec_plan_ex(
         n_reqs, shared_prefix_len, slot_ids, base_positions, req_ptrs,
-        token_counts, &splan);
+        token_counts, max_per_req, max_total, &splan);
     if (built != total || built == 0u) {
       pkt->nan_mask = 0u;
       pkt->wave_cycles = 0ull;
@@ -1568,7 +1599,7 @@ static void handle_multireq_wave_full(
     mv_lm_subset_ids = (const uint32_t *)0;
     mv_lm_subset_count = 0u;
 #endif
-    uint32_t argmax_tmp[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+    uint32_t argmax_tmp[AIAH_MULTIREQ_MAX_DIRECT_TOTAL] = {0u};
     uint32_t nan_mask = 0u;
     if (cache_clean_ptr)
       *cache_clean_ptr = 0;
@@ -1596,8 +1627,12 @@ static void handle_multireq_wave_full(
       multireq_last_splan = splan;
       multireq_has_last_spec = 1;
     }
-    for (uint32_t t = 0u; t < total; t++)
-      pkt->argmax_out[t] = argmax_tmp[t];
+    for (uint32_t t = 0u; t < total; t++) {
+      if (t < AIAH_MULTIREQ_MAX_SPEC_TOTAL)
+        pkt->argmax_out[t] = argmax_tmp[t];
+      else
+        argmax_ext[t - AIAH_MULTIREQ_MAX_SPEC_TOTAL] = argmax_tmp[t];
+    }
     pkt->nan_mask = nan_mask;
     pkt->wave_cycles = elapsed;
     __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
@@ -2157,8 +2192,9 @@ handle_multireq_wave_ex(volatile MultiReqShmPacket *pkt,
                         const volatile uint32_t *prefill_ext, unsigned n_vocab,
                         unsigned active_ctx, int *cache_clean_ptr) {
   handle_multireq_wave_full(pkt, prefill_ext,
-                            (volatile MultiReqAutoCommitExt *)0, n_vocab,
-                            active_ctx, cache_clean_ptr);
+                            (volatile MultiReqAutoCommitExt *)0,
+                            (volatile uint32_t *)0, n_vocab, active_ctx,
+                            cache_clean_ptr);
 }
 
 static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
@@ -2167,12 +2203,14 @@ static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
 #ifndef AIAH_HOST_TEST
   const volatile uint32_t *prefill_ext = SAMPLER_MULTIREQ_PREFILL_EXT;
   volatile MultiReqAutoCommitExt *ac_ext = SAMPLER_MULTIREQ_AUTOCOMMIT_EXT;
+  volatile uint32_t *argmax_ext = SAMPLER_MULTIREQ_ARGMAX_EXT;
 #else
   const volatile uint32_t *prefill_ext = (const volatile uint32_t *)0;
   volatile MultiReqAutoCommitExt *ac_ext = (volatile MultiReqAutoCommitExt *)0;
+  volatile uint32_t *argmax_ext = (volatile uint32_t *)0;
 #endif
-  handle_multireq_wave_full(pkt, prefill_ext, ac_ext, n_vocab, active_ctx,
-                            cache_clean_ptr);
+  handle_multireq_wave_full(pkt, prefill_ext, ac_ext, argmax_ext, n_vocab,
+                            active_ctx, cache_clean_ptr);
 }
 #endif
 

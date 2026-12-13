@@ -31,9 +31,12 @@ import {
   encodeMultiReqAutoCommitExt,
   encodeMultiReqPacket,
   encodeMultiReqPrefillExt,
+  MULTIREQ_ARGMAX_EXT_OFFSET,
   MULTIREQ_AUTOCOMMIT_EXT_BYTES,
   MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
   MULTIREQ_DRAFT_FLAG_MTP,
+  MULTIREQ_MAX_DIRECT_PER_REQ,
+  MULTIREQ_MAX_DIRECT_TOKENS,
   MULTIREQ_MAX_PREFILL_TOKENS,
   MULTIREQ_MAX_STOP_TOKENS,
   MULTIREQ_MAX_TOKENS,
@@ -2387,6 +2390,7 @@ export class MetalAdapter {
   private _warmMtpReady = false
   private _warmFusedMultiReqFailed = false
   private _warmDirectPrefillFailed = false
+  private _warmDirectPrefillExtFailed = false
   private _batchDiffTrieHits = 0
   private _batchDiffTrieDrafted = 0
 
@@ -3218,6 +3222,119 @@ export class MetalAdapter {
     }
   }
 
+  private _writeWarmMultiReqExts(
+    samplerFd: number,
+    packet: MultiReqWaveInput,
+  ): void {
+    const isDirectSpecExt =
+      packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC &&
+      packet.tokenCounts !== undefined &&
+      packet.tokenCounts.length > 0 &&
+      packet.tokenCounts.every(
+        cnt => (cnt & MULTIREQ_TOK_FLAG_DIRECT_COMMIT) !== 0,
+      )
+    if (
+      (packet.op === MULTIREQ_OP_PREFILL_SHARED || isDirectSpecExt) &&
+      packet.tokens !== undefined &&
+      packet.tokens.length > MULTIREQ_MAX_TOKENS
+    ) {
+      const prefillExt = encodeMultiReqPrefillExt(packet.tokens)
+      pwriteAllSync(
+        samplerFd,
+        prefillExt,
+        SAMPLER_SYNC_BYTES +
+          SAMPLER_MULTIREQ_OFFSET +
+          MULTIREQ_PREFILL_EXT_OFFSET,
+      )
+    }
+    if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+      const acOffset =
+        SAMPLER_SYNC_BYTES +
+        SAMPLER_MULTIREQ_OFFSET +
+        MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+      pwriteAllSync(
+        samplerFd,
+        packet.autoCommit !== undefined
+          ? encodeMultiReqAutoCommitExt(packet.autoCommit)
+          : Buffer.alloc(4),
+        acOffset,
+      )
+    }
+  }
+
+  private _readWarmMultiReqExts(
+    samplerFd: number,
+    packet: MultiReqWaveInput,
+    decoded: MultiReqWaveOutput,
+  ): MultiReqWaveOutput {
+    if (
+      packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC &&
+      decoded.status === MULTIREQ_STATUS_DONE &&
+      decoded.totalTokens > MULTIREQ_MAX_TOKENS
+    ) {
+      const extraCount =
+        Math.min(decoded.totalTokens, MULTIREQ_MAX_DIRECT_TOKENS) -
+        MULTIREQ_MAX_TOKENS
+      const extBytes = extraCount * 4
+      const tokExtRaw = preadExactSync(
+        samplerFd,
+        extBytes,
+        SAMPLER_SYNC_BYTES +
+          SAMPLER_MULTIREQ_OFFSET +
+          MULTIREQ_PREFILL_EXT_OFFSET,
+      )
+      const argmaxExtRaw = preadExactSync(
+        samplerFd,
+        extBytes,
+        SAMPLER_SYNC_BYTES +
+          SAMPLER_MULTIREQ_OFFSET +
+          MULTIREQ_ARGMAX_EXT_OFFSET,
+      )
+      const tokView = new DataView(
+        tokExtRaw.buffer,
+        tokExtRaw.byteOffset,
+        tokExtRaw.byteLength,
+      )
+      const argmaxView = new DataView(
+        argmaxExtRaw.buffer,
+        argmaxExtRaw.byteOffset,
+        argmaxExtRaw.byteLength,
+      )
+      const extraTokens: number[] = []
+      const extraArgmax: number[] = []
+      for (let i = 0; i < extraCount; i++) {
+        extraTokens.push(tokView.getUint32(i * 4, true))
+        extraArgmax.push(argmaxView.getUint32(i * 4, true))
+      }
+      return {
+        ...decoded,
+        tokens: [...decoded.tokens, ...extraTokens],
+        argmaxOut: [...decoded.argmaxOut, ...extraArgmax],
+      }
+    }
+    if (
+      packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP &&
+      packet.autoCommit !== undefined
+    ) {
+      const acRaw = preadExactSync(
+        samplerFd,
+        MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+        SAMPLER_SYNC_BYTES +
+          SAMPLER_MULTIREQ_OFFSET +
+          MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
+      )
+      const acOut = decodeMultiReqAutoCommitExt(acRaw, decoded.nReqs)
+      if (acOut.autoCommitted) {
+        return {
+          ...decoded,
+          autoCommitted: true,
+          autoAcceptCounts: acOut.acceptCountsOut,
+        }
+      }
+    }
+    return decoded
+  }
+
   async runWarmMultiReqWave(
     packet: MultiReqWaveInput,
   ): Promise<MultiReqWaveOutput> {
@@ -3241,35 +3358,7 @@ export class MetalAdapter {
         ...packet,
         status: packet.status ?? MULTIREQ_STATUS_PENDING,
       })
-      if (
-        packet.op === MULTIREQ_OP_PREFILL_SHARED &&
-        packet.tokens !== undefined &&
-        packet.tokens.length > MULTIREQ_MAX_TOKENS
-      ) {
-        const prefillExt = encodeMultiReqPrefillExt(packet.tokens)
-        pwriteAllSync(
-          samplerFd,
-          prefillExt,
-          SAMPLER_SYNC_BYTES +
-            SAMPLER_MULTIREQ_OFFSET +
-            MULTIREQ_PREFILL_EXT_OFFSET,
-        )
-      }
-      if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
-        const acOffset =
-          SAMPLER_SYNC_BYTES +
-          SAMPLER_MULTIREQ_OFFSET +
-          MULTIREQ_AUTOCOMMIT_EXT_OFFSET
-        if (packet.autoCommit !== undefined) {
-          pwriteAllSync(
-            samplerFd,
-            encodeMultiReqAutoCommitExt(packet.autoCommit),
-            acOffset,
-          )
-        } else {
-          pwriteAllSync(samplerFd, Buffer.alloc(4), acOffset)
-        }
-      }
+      this._writeWarmMultiReqExts(samplerFd, packet)
       pwriteAllSync(
         samplerFd,
         encoded,
@@ -3285,28 +3374,11 @@ export class MetalAdapter {
         SAMPLER_MULTIREQ_PACKET_BYTES,
         SAMPLER_SYNC_BYTES + SAMPLER_MULTIREQ_OFFSET,
       )
-      const decoded = decodeMultiReqPacket(raw)
-      if (
-        packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP &&
-        packet.autoCommit !== undefined
-      ) {
-        const acRaw = preadExactSync(
-          samplerFd,
-          MULTIREQ_AUTOCOMMIT_EXT_BYTES,
-          SAMPLER_SYNC_BYTES +
-            SAMPLER_MULTIREQ_OFFSET +
-            MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
-        )
-        const acOut = decodeMultiReqAutoCommitExt(acRaw, decoded.nReqs)
-        if (acOut.autoCommitted) {
-          return {
-            ...decoded,
-            autoCommitted: true,
-            autoAcceptCounts: acOut.acceptCountsOut,
-          }
-        }
-      }
-      return decoded
+      return this._readWarmMultiReqExts(
+        samplerFd,
+        packet,
+        decodeMultiReqPacket(raw),
+      )
     } finally {
       this.lock.release()
     }
@@ -3690,6 +3762,14 @@ export class MetalAdapter {
     )
   }
 
+  protected canUseDirectSuffixPrefillExt(): boolean {
+    return (
+      this.canUseDirectSuffixPrefill() &&
+      !this._warmDirectPrefillExtFailed &&
+      this.modelFamily !== 'gemma4'
+    )
+  }
+
   private async _runBatchSuffixPrefillWave(
     sharedPrefixLen: number,
     nReqs: number,
@@ -3698,13 +3778,16 @@ export class MetalAdapter {
     tokenCounts: readonly number[],
     finishesMask: readonly boolean[],
     packedTokens: readonly number[],
-  ): Promise<MultiReqWaveOutput> {
+  ): Promise<MultiReqWaveOutput | null> {
+    const isExtendedWave =
+      packedTokens.length > MULTIREQ_MAX_SPEC_TOTAL ||
+      tokenCounts.some(cnt => cnt > MULTIREQ_MAX_SPEC_PER_REQ)
     if (this.canUseDirectSuffixPrefill()) {
       // Send flagged DIRECT_COMMIT over OP_RUN_LOCKSTEP_SPEC (not
-      // OP_RUN_LOCKSTEP): pre-flag guest ELFs validate raw token_counts[r] <= 8
-      // in OP_RUN_LOCKSTEP_SPEC and immediately reject >= 0x00080001 with
-      // STATUS_ERROR before mutating any KV/DeltaNet state, guaranteeing a
-      // zero-corruption fallback to legacy OP_RUN_LOCKSTEP_SPEC + OP_COMMIT_SPEC.
+      // OP_RUN_LOCKSTEP): older guest ELFs validate raw token_counts[r] <= 8
+      // and total_tokens <= 32 in OP_RUN_LOCKSTEP_SPEC and immediately reject
+      // with STATUS_ERROR before mutating any KV/DeltaNet state, guaranteeing
+      // a zero-corruption fallback (64 -> 32 DIRECT_COMMIT -> legacy spec+commit).
       const flaggedCounts = tokenCounts.map(
         (cnt, idx) =>
           cnt |
@@ -3732,6 +3815,10 @@ export class MetalAdapter {
           )
         }
         return directOut
+      }
+      if (isExtendedWave) {
+        this._warmDirectPrefillExtFailed = true
+        return null
       }
       this._warmDirectPrefillFailed = true
     }
@@ -3785,13 +3872,19 @@ export class MetalAdapter {
       const finishesMask: boolean[] = []
       const packedTokens: number[] = []
       const chunks: Array<readonly number[]> = []
-      let totalRemainingCap = MULTIREQ_MAX_SPEC_TOTAL
+      const useExt = this.canUseDirectSuffixPrefillExt()
+      const perReqCap = useExt
+        ? MULTIREQ_MAX_DIRECT_PER_REQ
+        : MULTIREQ_MAX_SPEC_PER_REQ
+      let totalRemainingCap = useExt
+        ? MULTIREQ_MAX_DIRECT_TOKENS
+        : MULTIREQ_MAX_SPEC_TOTAL
 
       for (let i = 0; i < pending.length; i++) {
         const item = pending[i]!
         const slotsLeft = pending.length - i - 1
         const maxForThisSlot = Math.min(
-          MULTIREQ_MAX_SPEC_PER_REQ,
+          perReqCap,
           totalRemainingCap - slotsLeft,
         )
         const remaining = item.prompt.length - item.state.promptConsumed
@@ -3820,6 +3913,9 @@ export class MetalAdapter {
         finishesMask,
         packedTokens,
       )
+      if (waveOut === null) {
+        continue
+      }
       if (waveOut.argmaxOut.length < packedTokens.length) {
         throw new AdapterError(
           `Warm guest suffix prefill returned ${waveOut.argmaxOut.length} argmax tokens, expected ${packedTokens.length}`,
@@ -5476,6 +5572,7 @@ export class MetalAdapter {
     this._warmMtpReady = false
     this._warmFusedMultiReqFailed = false
     this._warmDirectPrefillFailed = false
+    this._warmDirectPrefillExtFailed = false
     this._pendingHintTokens = []
     this._pendingHintKey = null
     this._pendingClearHints = false

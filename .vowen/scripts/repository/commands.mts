@@ -5,7 +5,11 @@ import {
   type FileTool,
 } from './scope.mts'
 import { releaseChecks } from './checks.mts'
+import { runDeoptCheck } from './deopt.mts'
 import { scriptAliasProblems } from './aliases.mts'
+import { runDocsCheck } from './docs.mts'
+import { runLockstepCheck } from './lockstep.mts'
+import { runLockstepReport } from './lockstep-report.mts'
 import { runUpdateStages, type UpdateStage } from './update.mts'
 import { spawnSync } from 'node:child_process'
 import { globSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -113,6 +117,50 @@ export function runCoverage(root: string, runCommand = execute): number {
   return collected || gated
 }
 
+function runBuiltinCheck(name: string, args: string[], root: string): number {
+  if (name === 'check:lockstep') {
+    if (args.some(arg => arg !== '--strict')) {
+      throw new Error(`${name} accepts only --strict`)
+    }
+    return runLockstepCheck(root, { strictBucketA: args.includes('--strict') })
+  }
+  if (name === 'check:docs') {
+    if (args.some(arg => arg !== '--all')) {
+      throw new Error(`${name} accepts only --all`)
+    }
+    return runDocsCheck(root, { includeArchives: args.includes('--all') })
+  }
+  if (name === 'report:lockstep') {
+    return runLockstepReport(root, args)
+  }
+  if (name === 'check:deopt') {
+    return runDeoptCheck(root, args)
+  }
+  if (name === 'check:deopt:js') {
+    return runDeoptCheck(root, args, { lang: 'js' })
+  }
+  if (name === 'check:deopt:rs') {
+    return runDeoptCheck(root, args, { lang: 'rs' })
+  }
+  if (name === 'check:deopt:go') {
+    return runDeoptCheck(root, args, { lang: 'go' })
+  }
+  if (name === 'check:deopt:cpp') {
+    return runDeoptCheck(root, args, { lang: 'cpp' })
+  }
+  if (args.length) {
+    throw new Error(`${name} does not accept mutation flags`)
+  }
+  const errors = releaseChecks(
+    root,
+    name === 'check:publish' ? 'publish' : 'release',
+  )
+  for (const error of errors) {
+    console.error(error)
+  }
+  return errors.length ? 1 : 0
+}
+
 export function runTask(
   name: string,
   args: string[],
@@ -130,20 +178,19 @@ export function runTask(
     return runUmbrella(name, args, root, config, runCommand)
   }
   if (
-    (name === 'check:publish' || name === 'check:release') &&
+    (name === 'check:publish' ||
+      name === 'check:release' ||
+      name === 'check:lockstep' ||
+      name === 'check:docs' ||
+      name === 'check:deopt' ||
+      name === 'check:deopt:js' ||
+      name === 'check:deopt:rs' ||
+      name === 'check:deopt:go' ||
+      name === 'check:deopt:cpp' ||
+      name === 'report:lockstep') &&
     !config.tasks[name]
   ) {
-    if (args.length) {
-      throw new Error(`${name} does not accept mutation flags`)
-    }
-    const errors = releaseChecks(
-      root,
-      name === 'check:publish' ? 'publish' : 'release',
-    )
-    for (const error of errors) {
-      console.error(error)
-    }
-    return errors.length ? 1 : 0
+    return runBuiltinCheck(name, args, root)
   }
   return runCoreTask(name, args, root, config, runCommand)
 }
@@ -328,7 +375,9 @@ export function runUmbrella(
   runCommand = execute,
 ): number {
   parseScope(args)
-  if (name === 'check') assertNoScriptAliases(root)
+  if (name === 'check') {
+    assertNoScriptAliases(root)
+  }
   const scope = args.length ? args : process.env.CI ? ['--all'] : []
   const recipe = config.tasks[name]
   if (!recipe?.length) {

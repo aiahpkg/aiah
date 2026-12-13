@@ -6931,8 +6931,8 @@ static const MultiReqSpecPlan *mrs_cur_plan;
 static float *mrs_cur_logits_out;
 static uint32_t *mrs_cur_argmax_out;
 static uint32_t *mrs_cur_nan_mask;
-static uint32_t mrs_local_argmax[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
-static uint32_t mrs_local_nan[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+static uint32_t mrs_local_argmax[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
+static uint32_t mrs_local_nan[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
 static MultiReqSpecPlan mrs_last_plan;
 static const uint32_t *mrs_commit_counts;
 static const MultiReqAutoCommitExt *mrs_auto_commit_cfg;
@@ -7779,7 +7779,7 @@ static void model_forward_multi_req_worker(unsigned tid) {
         if (argmax_out)
           argmax_out[b] = mv_lm_found[b] ? mv_lm_best_id[b] : 0u;
         if (mv_lm_nan[b])
-          mask |= (1u << b);
+          mask |= (1u << (b & 31u));
       }
       if (nan_mask)
         *nan_mask = mask;
@@ -8217,7 +8217,7 @@ deltanet_multi_req_spec_worker(unsigned tid, const QwenLayer *l,
   float (*k_pack)[QWEN_SSM_STATE] = dn_qkv_pack[tid][1];
   float (*v0_pack)[QWEN_SSM_STATE] = dn_qkv_pack[tid][2];
   float (*v1_pack)[QWEN_SSM_STATE] =
-      dn_qkv_pack[tid][2] + AIAH_MULTIREQ_MAX_SPEC_PER_REQ;
+      dn_qkv_pack[tid][2] + AIAH_MULTIREQ_MAX_DIRECT_PER_REQ;
   float (*out_pack)[QWEN_SSM_STATE] = dn_out_pack[tid];
 
   float lc0[QWEN_SSM_STATE] __attribute__((aligned(64)));
@@ -8672,7 +8672,7 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
         if (argmax_out)
           argmax_out[b] = mrs_local_argmax[b];
         if (mrs_local_nan[b])
-          mask |= (1u << b);
+          mask |= (1u << (b & 31u));
       }
       if (nan_mask)
         *nan_mask = mask;
@@ -8753,7 +8753,7 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
         if (argmax_out)
           argmax_out[b] = bid;
         if (mv_lm_nan[b])
-          mask |= (1u << b);
+          mask |= (1u << (b & 31u));
       }
       if (nan_mask)
         *nan_mask = mask;
@@ -8784,9 +8784,15 @@ static void model_forward_batch_multi_req_spec_impl(
     const MultiReqSpecPlan *plan, float *logits_out, uint32_t *argmax_out,
     uint32_t *nan_mask, const MultiReqAutoCommitExt *ac_cfg,
     uint32_t *accept_counts_out, int *did_commit_out) {
+  int direct_commit =
+      plan && (plan->reserved & AIAH_MULTIREQ_SPEC_FLAG_DIRECT_COMMIT) != 0u;
+  uint32_t max_total = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_TOTAL
+                                     : AIAH_MULTIREQ_MAX_SPEC_TOTAL;
+  uint32_t max_per_req = direct_commit ? AIAH_MULTIREQ_MAX_DIRECT_PER_REQ
+                                       : AIAH_MULTIREQ_MAX_SPEC_PER_REQ;
   if (!plan || !qwen_ram_cache_ready || plan->n_reqs == 0u ||
       plan->n_reqs > AIAH_MAX_CONCURRENT_REQS || plan->total_tokens == 0u ||
-      plan->total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
+      plan->total_tokens > max_total) {
     fail();
   }
   if (dn_pending_replay_steps)
@@ -8800,8 +8806,8 @@ static void model_forward_batch_multi_req_spec_impl(
     uint32_t cnt = plan->token_counts[r];
     uint32_t off = plan->token_offsets[r];
     if (slot_id == 0u || slot_id > QWEN_RAM_CACHE_SLOTS || cnt == 0u ||
-        cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
-        off + cnt > plan->total_tokens || base_pos < shared_p) {
+        cnt > max_per_req || off + cnt > plan->total_tokens ||
+        base_pos < shared_p) {
       fail();
     }
     uint32_t slot_bit = 1u << (slot_id - 1u);

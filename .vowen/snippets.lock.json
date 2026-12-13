@@ -5,28 +5,32 @@
       "config.schema.json": "7259f5fc9c64265e3e58aafc2bfdc16865be2d40e8470db65312b388fc2dc21c"
     },
     "coverage/accumulate": {
-      "coverage/accumulate.mts": "f3b8a92facbe06083a882d35864a822f01081efb8e52c3e7a0732215b719027b",
-      "coverage/collect.mts": "ae741a0dd7cc35095220f14e247e73009240aeecf26ec71b5b78e2c6d29dd27c",
-      "coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
-      "coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
+      "packages/check/coverage/accumulate.mts": "f3b8a92facbe06083a882d35864a822f01081efb8e52c3e7a0732215b719027b",
+      "packages/check/coverage/collect.mts": "ae741a0dd7cc35095220f14e247e73009240aeecf26ec71b5b78e2c6d29dd27c",
+      "packages/check/coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
+      "packages/check/coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
     },
     "coverage/badge": {
-      "coverage/badge.mts": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
+      "packages/check/coverage/badge.mts": "b98931b109857211a5ddc2b89c5418d21ef0a1930bc61f2afceb87b75f3a6677"
     },
     "repository/commands": {
-      "repository/commands.mts": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec",
-      "repository/README.md": "1c8196cf5d3df52ba0c8c8e2053e0645849f1f216c73f6f81f0b85ff7195aa63",
-      "repository/update.mts": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c",
-      "repository/scope.mts": "34dae1bd240f046dea3acc1b1aa9169131187dbadbd05d2432103b3608bbeeda",
-      "repository/checks.mts": "8bbe03c67a0284759a2619b23f8a0ae2e4d824e69de787836cebd4eb4219ed5c",
-      "repository/aliases.mts": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5"
+      "packages/check/repo/commands.mts": "30c28109653c132f76ae6396f99fc75dd14e459bc517cea52d9a578426f4d0ee",
+      "packages/check/repo/README.md": "54f434f0111b02fb436de48e609b0c6160c564da0f0d73eb6f4f4fc961302799",
+      "packages/check/repo/update.mts": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c",
+      "packages/check/repo/scope.mts": "34dae1bd240f046dea3acc1b1aa9169131187dbadbd05d2432103b3608bbeeda",
+      "packages/check/repo/checks.mts": "8bbe03c67a0284759a2619b23f8a0ae2e4d824e69de787836cebd4eb4219ed5c",
+      "packages/check/repo/deopt.mts": "e2f75d7a4c48de795ca825b40172f6f6592e3905f6f115e01673cb4c88bbbfb8",
+      "packages/check/repo/aliases.mts": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5",
+      "packages/check/repo/docs.mts": "b197d8566dfd8a4091e7402b8799f69518aab676b3fc699cfb507d3e772d07f3",
+      "packages/check/repo/lockstep.mts": "e15192a2f028a5872c706f53ebc8f9cf53899f4b5ddcdb99e654bda01a9400a5",
+      "packages/check/repo/lockstep-report.mts": "da63028ac541c13abcf39a2ebae7c8441b0c0c1500faa34c2b55b94c935f2691"
     },
     "settings/quality": {
-      "settings/oxlintrc.json": "222f9d85878b307688748b4fa9b0cfaa61646b4feb8c1e713df6196fc5dadfc1",
-      "settings/oxfmtrc.json": "db930572e8d55d01fafc67f0a011a5e8bd9d36a24b1215525504df9d122c5fab"
+      "packages/lint/settings/oxlintrc.json": "bdd2df05b15416452ef23128a3a07b75fc47b4b307d0fb81a855249aef713375",
+      "packages/fmt/settings/oxfmtrc.json": "db930572e8d55d01fafc67f0a011a5e8bd9d36a24b1215525504df9d122c5fab"
     },
     "repository-context": {
-      ".:settings/editorconfig": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
+      ".:packages/fmt/settings/editorconfig": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
     }
   },
   "files": {
@@ -46,10 +50,10 @@
       "sha256": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
     },
     ".vowen/scripts/repository/commands.mts": {
-      "sha256": "032ac5611583aaf215f44db53e4dcd138002f50c6cd7e3983a1115a902b411ec"
+      "sha256": "30c28109653c132f76ae6396f99fc75dd14e459bc517cea52d9a578426f4d0ee"
     },
     ".config/repository-commands.md": {
-      "sha256": "1c8196cf5d3df52ba0c8c8e2053e0645849f1f216c73f6f81f0b85ff7195aa63"
+      "sha256": "54f434f0111b02fb436de48e609b0c6160c564da0f0d73eb6f4f4fc961302799"
     },
     ".vowen/scripts/repository/update.mts": {
       "sha256": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c"
@@ -64,7 +68,7 @@
       "sha256": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5"
     },
     ".oxlintrc.json": {
-      "sha256": "222f9d85878b307688748b4fa9b0cfaa61646b4feb8c1e713df6196fc5dadfc1"
+      "sha256": "bdd2df05b15416452ef23128a3a07b75fc47b4b307d0fb81a855249aef713375"
     },
     ".oxfmtrc.json": {
       "sha256": "db930572e8d55d01fafc67f0a011a5e8bd9d36a24b1215525504df9d122c5fab"
@@ -76,7 +80,19 @@
       "sha256": "12bfbb98cac00955f4ffdfaf54826816b23d2870e6ea403c12c11f0cec592b4d"
     },
     ".vowen/scripts/coverage/badge.mts": {
-      "sha256": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
+      "sha256": "b98931b109857211a5ddc2b89c5418d21ef0a1930bc61f2afceb87b75f3a6677"
+    },
+    ".vowen/scripts/repository/deopt.mts": {
+      "sha256": "e2f75d7a4c48de795ca825b40172f6f6592e3905f6f115e01673cb4c88bbbfb8"
+    },
+    ".vowen/scripts/repository/docs.mts": {
+      "sha256": "b197d8566dfd8a4091e7402b8799f69518aab676b3fc699cfb507d3e772d07f3"
+    },
+    ".vowen/scripts/repository/lockstep.mts": {
+      "sha256": "e15192a2f028a5872c706f53ebc8f9cf53899f4b5ddcdb99e654bda01a9400a5"
+    },
+    ".vowen/scripts/repository/lockstep-report.mts": {
+      "sha256": "da63028ac541c13abcf39a2ebae7c8441b0c0c1500faa34c2b55b94c935f2691"
     }
   }
 }

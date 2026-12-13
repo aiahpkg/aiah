@@ -45,6 +45,12 @@
 #define AIAH_MULTIREQ_AUTOCOMMIT_DONE_MAGIC 0x41434431u // "ACD1"
 #define AIAH_MULTIREQ_REASONING_INACTIVE 0xffffffffu
 #define AIAH_MULTIREQ_MAX_STOP_TOKENS 8u
+// Extended argmax output area placed at +768 B inside the 32 KiB
+// SAMPLER_MULTIREQ window (strictly after AUTOCOMMIT_EXT [640..735]):
+// carries argmax_out[32..63] for DIRECT_COMMIT suffix prefill waves > 32
+// tokens while keeping MultiReqShmPacket exact 344 B.
+#define AIAH_MULTIREQ_ARGMAX_EXT_OFFSET 768u
+#define AIAH_MULTIREQ_ARGMAX_EXT_MAX 32u
 
 // Bit flags in MultiReqSpecPlan.reserved.
 #define AIAH_MULTIREQ_SPEC_FLAG_B3_PRUNE (1u << 0)
@@ -66,6 +72,9 @@
 #define SAMPLER_MULTIREQ_AUTOCOMMIT_EXT                                        \
   ((volatile MultiReqAutoCommitExt *)(uintptr_t)(                              \
       SAMPLER_MULTIREQ_BASE + AIAH_MULTIREQ_AUTOCOMMIT_EXT_OFFSET))
+#define SAMPLER_MULTIREQ_ARGMAX_EXT                                            \
+  ((volatile uint32_t *)(uintptr_t)(SAMPLER_MULTIREQ_BASE +                    \
+                                    AIAH_MULTIREQ_ARGMAX_EXT_OFFSET))
 #endif
 
 // Multi-request shared-memory operations.
@@ -166,13 +175,20 @@ _Static_assert(offsetof(MultiReqBatchPlan, positions) == 52u,
 _Static_assert(offsetof(MultiReqBatchPlan, shared_prefix_len) == 68u,
                "MultiReqBatchPlan.shared_prefix_len offset");
 
-// Maximum packed tokens across all concurrent requests in a speculative wave.
+// Maximum packed tokens across all concurrent requests in a speculative wave
+// (inline MultiReqShmPacket arrays stay fixed at 32 -> exact 344 B wire ABI).
 #define AIAH_MULTIREQ_MAX_SPEC_TOTAL 32u
 #define AIAH_MULTIREQ_MAX_SPEC_PER_REQ 8u
+// Maximum packed tokens in DIRECT_COMMIT suffix prefill waves via
+// OP_RUN_LOCKSTEP_SPEC (tokens 32..63 in PREFILL_EXT, argmax 32..63 in
+// ARGMAX_EXT).
+#define AIAH_MULTIREQ_MAX_DIRECT_TOTAL 64u
+#define AIAH_MULTIREQ_MAX_DIRECT_PER_REQ 16u
 
-// Flat lockstep speculative batching plan packing 1..4 concurrent requests
-// (each with 1..8 root+draft tokens, total <= 32) into a single shared weight
-// pass with optional Shared-Prefix Radix KV (shared_prefix_len > 0).
+// Flat lockstep speculative / direct-commit batching plan packing 1..4
+// concurrent requests (1..8 tokens/req total <= 32 for speculative verify;
+// 1..16 tokens/req total <= 64 for DIRECT_COMMIT suffix prefill) into a single
+// shared weight pass with optional Shared-Prefix Radix KV.
 typedef struct {
   uint32_t n_reqs;
   uint32_t shared_prefix_len;
@@ -182,14 +198,14 @@ typedef struct {
   uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
   uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];
   uint32_t token_offsets[AIAH_MAX_CONCURRENT_REQS];
-  uint32_t tokens[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
-  uint32_t positions[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
-  uint32_t req_of_tok[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+  uint32_t tokens[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
+  uint32_t positions[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
+  uint32_t req_of_tok[AIAH_MULTIREQ_MAX_DIRECT_TOTAL];
 } MultiReqSpecPlan;
 
 _Static_assert(sizeof(MultiReqSpecPlan) ==
                    16u + 16u * AIAH_MAX_CONCURRENT_REQS +
-                       12u * AIAH_MULTIREQ_MAX_SPEC_TOTAL,
+                       12u * AIAH_MULTIREQ_MAX_DIRECT_TOTAL,
                "MultiReqSpecPlan layout");
 _Static_assert(offsetof(MultiReqSpecPlan, slot_ids) == 16u,
                "MultiReqSpecPlan.slot_ids offset");
@@ -438,14 +454,15 @@ static inline void batch_slots_commit_step(MultiReqTable *tbl,
 }
 
 // Zero-allocation packer combining 1..AIAH_MAX_CONCURRENT_REQS concurrent
-// requests and their per-request root+draft speculative token sequences
-// (1..AIAH_MULTIREQ_MAX_SPEC_PER_REQ tokens per request, total <= 32) into a
-// flat MultiReqSpecPlan with optional Shared-Prefix Radix KV.
+// requests and their per-request token sequences into a flat MultiReqSpecPlan
+// with configurable per-request and total bounds (clamped to
+// AIAH_MULTIREQ_MAX_DIRECT_PER_REQ / AIAH_MULTIREQ_MAX_DIRECT_TOTAL).
 // Returns plan->total_tokens (0 if any argument or bound is invalid).
-static inline uint32_t batch_slots_build_spec_plan(
+static inline uint32_t batch_slots_build_spec_plan_ex(
     uint32_t n_reqs, uint32_t shared_prefix_len, const uint32_t *slot_ids,
     const uint32_t *base_positions, const uint32_t *const *req_tokens,
-    const uint32_t *req_token_counts, MultiReqSpecPlan *plan) {
+    const uint32_t *req_token_counts, uint32_t max_per_req, uint32_t max_total,
+    MultiReqSpecPlan *plan) {
   if (!plan)
     return 0u;
   plan->n_reqs = 0u;
@@ -458,12 +475,14 @@ static inline uint32_t batch_slots_build_spec_plan(
     plan->token_counts[r] = 0u;
     plan->token_offsets[r] = 0u;
   }
-  for (uint32_t t = 0u; t < AIAH_MULTIREQ_MAX_SPEC_TOTAL; t++) {
+  for (uint32_t t = 0u; t < AIAH_MULTIREQ_MAX_DIRECT_TOTAL; t++) {
     plan->tokens[t] = 0u;
     plan->positions[t] = 0u;
     plan->req_of_tok[t] = 0u;
   }
-  if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS || !slot_ids ||
+  if (max_per_req == 0u || max_per_req > AIAH_MULTIREQ_MAX_DIRECT_PER_REQ ||
+      max_total == 0u || max_total > AIAH_MULTIREQ_MAX_DIRECT_TOTAL ||
+      n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS || !slot_ids ||
       !base_positions || !req_tokens || !req_token_counts) {
     return 0u;
   }
@@ -471,8 +490,7 @@ static inline uint32_t batch_slots_build_spec_plan(
   for (uint32_t r = 0u; r < n_reqs; r++) {
     uint32_t cnt = req_token_counts[r];
     const uint32_t *toks = req_tokens[r];
-    if (cnt == 0u || cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ || !toks ||
-        total + cnt > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
+    if (cnt == 0u || cnt > max_per_req || !toks || total + cnt > max_total) {
       plan->n_reqs = 0u;
       plan->shared_prefix_len = 0u;
       plan->total_tokens = 0u;
@@ -500,6 +518,17 @@ static inline uint32_t batch_slots_build_spec_plan(
   plan->shared_prefix_len = shared_prefix_len;
   plan->total_tokens = total;
   return total;
+}
+
+// Default speculative wave packer (1..8 tokens/req, total <= 32).
+static inline uint32_t batch_slots_build_spec_plan(
+    uint32_t n_reqs, uint32_t shared_prefix_len, const uint32_t *slot_ids,
+    const uint32_t *base_positions, const uint32_t *const *req_tokens,
+    const uint32_t *req_token_counts, MultiReqSpecPlan *plan) {
+  return batch_slots_build_spec_plan_ex(
+      n_reqs, shared_prefix_len, slot_ids, base_positions, req_tokens,
+      req_token_counts, AIAH_MULTIREQ_MAX_SPEC_PER_REQ,
+      AIAH_MULTIREQ_MAX_SPEC_TOTAL, plan);
 }
 
 // Computes the 64-bit LM-head forced-skip mask for `plan->reserved` prefill
