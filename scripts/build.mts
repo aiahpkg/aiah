@@ -58,7 +58,7 @@ async function main(): Promise<void> {
       new URL('./bin/cli.mjs', import.meta.resolve('rolldown/package.json')),
     ),
     '--config',
-    '.config/repo/rolldown.config.mts',
+    '.config/rolldown.config.mts',
   ])
   if (exitCode !== 0) {
     logger.error('Source bundle failed')

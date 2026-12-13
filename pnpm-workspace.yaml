@@ -266,7 +266,7 @@ overrides:
   'which@>=4': '7.0.0'
 
 packages:
-  - '.config/repo/oxlint-plugin/*'
+  - '.config/oxlint-plugin/*'
 trustPolicyExcludePrune: true
 autoInstallPeers: true
 

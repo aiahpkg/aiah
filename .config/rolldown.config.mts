@@ -10,7 +10,7 @@ import { acornWasmPlugin } from './rolldown-plugin/acorn.mts'
 
 const rootPath = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
-  '../..',
+  '..',
 )
 const srcPath = path.join(rootPath, 'src')
 const distPath = path.join(rootPath, 'dist')
