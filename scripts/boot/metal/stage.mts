@@ -4,6 +4,7 @@ import type { BigIntStats } from 'node:fs'
 import { constants } from 'node:fs'
 import {
   access,
+  copyFile,
   mkdir,
   mkdtemp,
   open,
@@ -35,6 +36,9 @@ export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
 export const vocab = activeProfile.vocabSize
 export const modelBase = 4 * 1024 * 1024 * 1024
+export const modelMaxBytes = activeProfile.modelWindowBytes
+export const draftModelBase = activeProfile.draftModelBase
+export const draftCacheBase = activeProfile.draftCacheBase
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
@@ -205,14 +209,18 @@ export function verifyWeightPinCoupling(
   return parsed
 }
 
-export async function waitForReadyFile(path: string, timeoutMs = 60_000) {
+export async function waitForReadyFile(
+  path: string,
+  timeoutMs = 60_000,
+  pollMs = 25,
+) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
       await access(path)
       return
     } catch {
-      await new Promise(resolve => setTimeout(resolve, 25))
+      await new Promise(resolve => setTimeout(resolve, pollMs))
     }
   }
 }
@@ -458,11 +466,9 @@ async function resolveMtpPackBin(): Promise<{
 export async function stageMtp(
   dir: string,
   spec: MtpPinSpec = mtpPin!,
+  beforeWrite?: () => Promise<void>,
 ): Promise<void> {
   const mtpPath = join(dir, 'mtp.bin')
-  if (await hasValidMtpBin(mtpPath)) {
-    return
-  }
   const startedMs = Date.now()
   const shardPaths = [
     join(dir, '.mtp-shard-1.bin'),
@@ -473,7 +479,13 @@ export async function stageMtp(
     s =>
       `https://huggingface.co/${spec.repo}/resolve/${spec.commit}/${s.filename}`,
   )
-  const directUrls = await Promise.all(originUrls.map(resolveShardUrl))
+  const [directUrls] = await Promise.all([
+    Promise.all(originUrls.map(resolveShardUrl)),
+    beforeWrite?.() ?? Promise.resolve(),
+  ])
+  if (await hasValidMtpBin(mtpPath)) {
+    return
+  }
 
   interface ChunkJob {
     shardIdx: 0 | 1
@@ -578,25 +590,89 @@ export async function stageMtp(
 
 export interface StageGuestOptions {
   skipMtpDownload?: boolean
+  overlapProvisionWithMount?: boolean
 }
 
-async function shouldStageMtp(
-  dir: string,
-  options?: StageGuestOptions,
-): Promise<boolean> {
+function isMtpEnabled(options?: StageGuestOptions): boolean {
   if (options?.skipMtpDownload || activeProfile.mtp === null || !mtpPin) {
     return false
   }
-  if (process.env.AIAH_METAL_DISABLE_DRAFT === 'true') {
+  return process.env.AIAH_METAL_DISABLE_DRAFT !== 'true'
+}
+
+async function waitForWeightsMount(): Promise<void> {
+  const weightsReadyFile = process.env['AIAH_METAL_WEIGHTS_READY_FILE']
+  if (weightsReadyFile) {
+    await waitForReadyFile(weightsReadyFile, 60_000, 5)
+  }
+}
+
+export function assertModelSizeWithinWindow(
+  bytes = modelBytes,
+  maxBytes = modelMaxBytes,
+  displayName = activeProfile.displayName,
+): void {
+  if (bytes > maxBytes) {
+    throw new Error(
+      `Pinned model size (${bytes} bytes) exceeds ${displayName} guest window (${maxBytes} bytes)`,
+    )
+  }
+}
+
+async function tryUsePrepackedMtp(
+  dir: string,
+  beforeWrite?: () => Promise<void>,
+): Promise<boolean> {
+  const prepackedPath = process.env['AIAH_METAL_PREPACKED_MTP_BIN']
+  if (!prepackedPath) {
     return false
   }
-  return !(await hasValidMtpBin(join(dir, 'mtp.bin')))
+  const readyFile = process.env['AIAH_METAL_PREPACKED_MTP_READY_FILE']
+  if (readyFile) {
+    await waitForReadyFile(readyFile)
+  }
+  try {
+    const parsedPin = verifyWeightPinCoupling(
+      await readFile(new URL('./guest.pin', import.meta.url), 'utf8'),
+    )
+    if (!parsedPin.mtpSha256 || !parsedPin.mtpPinSha256) {
+      return false
+    }
+    if (!(await hasValidMtpBin(prepackedPath))) {
+      return false
+    }
+    if ((await sha256File(prepackedPath)) !== parsedPin.mtpSha256) {
+      return false
+    }
+    await beforeWrite?.()
+    const targetPath = join(dir, 'mtp.bin')
+    try {
+      await rename(prepackedPath, targetPath)
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EXDEV') {
+        throw error
+      }
+      await copyFile(prepackedPath, targetPath)
+      await rm(prepackedPath, { force: true })
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function resolveStageDownloadWorkers(): number | undefined {
+  const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
+  if (rawWorkers === undefined || rawWorkers === '') {
+    return 16
+  }
+  return rawWorkers === 'pin' ? undefined : Number(rawWorkers)
 }
 
 export async function stageGuest(
   dir: string,
   input: string | undefined,
-  provision: (dir: string) => Promise<void>,
+  provision: (dir: string, waitForDir?: () => Promise<void>) => Promise<void>,
   options?: StageGuestOptions,
 ) {
   // The guest graph specializes pinned model shapes and quantizations when a digest is pinned.
@@ -608,42 +684,59 @@ export async function stageGuest(
       `Revalidate the bare-metal ${activeProfile.displayName} graph against the new model`,
     )
   }
-  await mkdir(dir, { mode: 0o700 })
+  assertModelSizeWithinWindow()
+  let dirCreated = false
+  const dirReadyPromise = waitForWeightsMount().then(async () => {
+    await mkdir(dir, { mode: 0o700 })
+    dirCreated = true
+  })
+  dirReadyPromise.catch(() => undefined)
+  const waitForDir = () => dirReadyPromise
+
   try {
-    const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')
+    const modelPathPromise = input
+      ? realpath(input)
+      : Promise.resolve(join(dir, 'model.gguf'))
     const readyFile = process.env.AIAH_METAL_PROVISION_READY_FILE
     const runProvision = async () => {
       if (readyFile) {
         await waitForReadyFile(readyFile)
       }
-      await provision(dir)
+      if (options?.overlapProvisionWithMount) {
+        await provision(dir, waitForDir)
+      } else {
+        await waitForDir()
+        await provision(dir)
+      }
     }
     const pinPath = fileURLToPath(
       new URL('../../smolmaxxing/model.pin', import.meta.url),
     )
-    const tasks: Array<Promise<unknown>> = [runProvision()]
+    const tasks: Array<Promise<unknown>> = [dirReadyPromise, runProvision()]
     const needPrimary = !input
-    const needMtp = await shouldStageMtp(dir, options)
-    const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
-    const workers =
-      rawWorkers === undefined || rawWorkers === ''
-        ? 16
-        : rawWorkers === 'pin'
-          ? undefined
-          : Number(rawWorkers)
+    const needMtp = isMtpEnabled(options)
+    const workers = resolveStageDownloadWorkers()
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
     if (needPrimary) {
       tasks.push(
-        download(pinPath, modelPath, {
+        download(pinPath, join(dir, 'model.gguf'), {
           groupRanges: 2,
+          beforeAllocate: waitForDir,
           ...(workers !== undefined ? { workers } : {}),
           ...(range0Ready ? { range0Ready } : {}),
         }),
       )
     }
     if (needMtp && mtpPin) {
-      tasks.push(stageMtp(dir, mtpPin))
+      tasks.push(
+        tryUsePrepackedMtp(dir, waitForDir).then(reused => {
+          if (!reused) {
+            return stageMtp(dir, mtpPin, waitForDir)
+          }
+        }),
+      )
     }
+    const modelPath = await modelPathPromise
     for (const result of await Promise.allSettled(tasks)) {
       if (result.status === 'rejected') {
         throw result.reason
@@ -651,7 +744,9 @@ export async function stageGuest(
     }
     await bindModel(dir, modelPath, Boolean(input))
   } catch (error) {
-    await rm(dir, { recursive: true, force: true })
+    if (dirCreated) {
+      await rm(dir, { recursive: true, force: true })
+    }
     throw error
   }
 }
@@ -659,7 +754,7 @@ export async function stageGuest(
 function shouldWriteTail(): boolean {
   return (
     process.env['AIAH_METAL_VMM'] === 'qemu' ||
-    process.env['AIAH_METAL_SKIP_TAIL'] !== 'true'
+    process.env['AIAH_METAL_SKIP_TAIL'] === 'false'
   )
 }
 

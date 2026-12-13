@@ -28,6 +28,7 @@ export interface BuiltOciLayer {
   tarBytes: Buffer
   blobBytes: Buffer
   gzipBytes?: Buffer
+  remoteOnly?: boolean
   diffId: string
   descriptor: OciDescriptor
 }
@@ -140,7 +141,7 @@ export function buildTar(entries: readonly TarEntryInput[]): Buffer {
 }
 
 export function buildDeterministicGzip(data: Buffer): Buffer {
-  const gz = Buffer.from(gzipSync(data, { level: 9 }))
+  const gz = Buffer.from(gzipSync(data, { level: 6 }))
   // RFC 1952 header: zero MTIME (bytes 4..7) and set OS (byte 9) to Unix (3).
   gz[4] = 0
   gz[5] = 0
@@ -193,11 +194,85 @@ export function buildOciManifest(
   return Buffer.from(JSON.stringify(payload), 'utf8')
 }
 
+interface RemoteMtpLayer2 {
+  digest: string
+  size: number
+}
+
 interface LoadedMtpArtifacts {
-  mtpBin: Buffer
+  mtpBin?: Buffer
+  remoteLayer2?: RemoteMtpLayer2
   mtpSha256: string
   mtpPinSha256: string
   licenseQwen?: Buffer
+}
+
+function readMatchingStringField(
+  record: Record<string, unknown>,
+  field: string,
+  pattern: RegExp,
+  root: string,
+): string {
+  const raw = record[field]
+  const value = typeof raw === 'string' ? raw.trim() : ''
+  if (!pattern.test(value)) {
+    throw new Error(`Invalid mtp-layer2.json ${field} in ${root}: ${value}`)
+  }
+  return value
+}
+
+function parseRemoteMtpLayer2(
+  raw: Buffer,
+  root: string,
+  mtpPinShaOpt: Buffer | undefined,
+): LoadedMtpArtifacts {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw.toString('utf8'))
+  } catch (error) {
+    throw new Error(
+      `Invalid mtp-layer2.json in ${root}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid mtp-layer2.json in ${root}: expected JSON object`)
+  }
+  const record = parsed as Record<string, unknown>
+  const digest = readMatchingStringField(
+    record,
+    'digest',
+    /^sha256:[0-9a-f]{64}$/,
+    root,
+  )
+  const mtpSha256 = readMatchingStringField(
+    record,
+    'mtpSha256',
+    /^[a-f0-9]{64}$/,
+    root,
+  )
+  const mtpPinSha256 = readMatchingStringField(
+    record,
+    'mtpPinSha256',
+    /^[a-f0-9]{64}$/,
+    root,
+  )
+  const size = record.size
+  if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) {
+    throw new Error(`Invalid mtp-layer2.json size in ${root}: ${String(size)}`)
+  }
+  if (mtpPinShaOpt !== undefined) {
+    const filePinSha = mtpPinShaOpt.toString('utf8').trim()
+    if (filePinSha !== mtpPinSha256) {
+      throw new Error(
+        `mtp-layer2.json mtpPinSha256 (${mtpPinSha256}) disagrees with mtp.pin.sha256 (${filePinSha})`,
+      )
+    }
+  }
+  return {
+    remoteLayer2: { digest, size },
+    mtpSha256,
+    mtpPinSha256,
+  }
 }
 
 async function loadMtpArtifacts(
@@ -207,41 +282,53 @@ async function loadMtpArtifacts(
   if (includeMtp === false) {
     return undefined
   }
-  const [mtpBinOpt, mtpPinShaOpt, licenseQwen] = await Promise.all([
-    readOptionalFile(join(root, 'mtp.bin')),
-    readOptionalFile(join(root, 'mtp.pin.sha256')),
-    readOptionalFile(join(root, 'LICENSE-qwen')),
-  ])
+  const [mtpBinOpt, mtpLayer2Opt, mtpPinShaOpt, licenseQwen] =
+    await Promise.all([
+      readOptionalFile(join(root, 'mtp.bin')),
+      readOptionalFile(join(root, 'mtp-layer2.json')),
+      readOptionalFile(join(root, 'mtp.pin.sha256')),
+      readOptionalFile(join(root, 'LICENSE-qwen')),
+    ])
   const shouldInclude =
-    includeMtp === true || mtpBinOpt !== undefined || mtpPinShaOpt !== undefined
+    includeMtp === true ||
+    mtpBinOpt !== undefined ||
+    mtpLayer2Opt !== undefined ||
+    mtpPinShaOpt !== undefined
   if (!shouldInclude) {
     return undefined
   }
-  if (!mtpBinOpt) {
-    throw new Error(
-      `Missing required mtp.bin in ${root} (pass --no-mtp to publish without GHCR Layer 2 MTP weights)`,
-    )
+  if (mtpBinOpt) {
+    if (!mtpPinShaOpt) {
+      throw new Error(
+        `Missing required mtp.pin.sha256 in ${root} (compute sha256sum scripts/smolmaxxing/mtp.pin to couple Layer 2 mtp.bin)`,
+      )
+    }
+    if (mtpBinOpt.subarray(0, 4).toString('ascii') !== 'MTP1') {
+      throw new Error(
+        `Invalid mtp.bin magic in ${root}: expected "MTP1" (4d 54 50 31)`,
+      )
+    }
+    const mtpPinSha256 = mtpPinShaOpt.toString('utf8').trim()
+    if (!/^[a-f0-9]{64}$/.test(mtpPinSha256)) {
+      throw new Error(`Invalid mtp.pin.sha256 contents: ${mtpPinSha256}`)
+    }
+    return {
+      mtpBin: mtpBinOpt,
+      mtpSha256: sha256Hex(mtpBinOpt),
+      mtpPinSha256,
+      licenseQwen,
+    }
   }
-  if (!mtpPinShaOpt) {
-    throw new Error(
-      `Missing required mtp.pin.sha256 in ${root} (compute sha256sum scripts/smolmaxxing/mtp.pin to couple Layer 2 mtp.bin)`,
-    )
+  if (mtpLayer2Opt) {
+    const parsed = parseRemoteMtpLayer2(mtpLayer2Opt, root, mtpPinShaOpt)
+    return {
+      ...parsed,
+      licenseQwen,
+    }
   }
-  if (mtpBinOpt.subarray(0, 4).toString('ascii') !== 'MTP1') {
-    throw new Error(
-      `Invalid mtp.bin magic in ${root}: expected "MTP1" (4d 54 50 31)`,
-    )
-  }
-  const mtpPinSha256 = mtpPinShaOpt.toString('utf8').trim()
-  if (!/^[a-f0-9]{64}$/.test(mtpPinSha256)) {
-    throw new Error(`Invalid mtp.pin.sha256 contents: ${mtpPinSha256}`)
-  }
-  return {
-    mtpBin: mtpBinOpt,
-    mtpSha256: sha256Hex(mtpBinOpt),
-    mtpPinSha256,
-    licenseQwen,
-  }
+  throw new Error(
+    `Missing required mtp.bin in ${root} (pass --no-mtp to publish without GHCR Layer 2 MTP weights)`,
+  )
 }
 
 export async function buildOciImageFromGuestDir(
@@ -334,21 +421,37 @@ export async function buildOciImageFromGuestDir(
   ]
 
   // Layer 2: uncompressed tar carrying pre-packed mtp.bin (~98.98 MB, zero gzip CPU, skipped on HEAD hit).
+  // When mtp-layer2.json is provided instead of mtp.bin, reference the existing GHCR blob directly
+  // (verified via HEAD 200 during publishOciImage) without reading/hashing 98.98 MB.
   if (mtp) {
-    const layer2Tar = buildTar([
-      { name: 'mtp.bin', content: mtp.mtpBin, mode: 0o644 },
-    ])
-    const layer2Digest = `sha256:${sha256Hex(layer2Tar)}`
-    layers.push({
-      tarBytes: layer2Tar,
-      blobBytes: layer2Tar,
-      diffId: layer2Digest,
-      descriptor: {
-        mediaType: 'application/vnd.oci.image.layer.v1.tar',
-        digest: layer2Digest,
-        size: layer2Tar.length,
-      },
-    })
+    if (mtp.remoteLayer2) {
+      layers.push({
+        tarBytes: Buffer.alloc(0),
+        blobBytes: Buffer.alloc(0),
+        remoteOnly: true,
+        diffId: mtp.remoteLayer2.digest,
+        descriptor: {
+          mediaType: 'application/vnd.oci.image.layer.v1.tar',
+          digest: mtp.remoteLayer2.digest,
+          size: mtp.remoteLayer2.size,
+        },
+      })
+    } else {
+      const layer2Tar = buildTar([
+        { name: 'mtp.bin', content: mtp.mtpBin!, mode: 0o644 },
+      ])
+      const layer2Digest = `sha256:${sha256Hex(layer2Tar)}`
+      layers.push({
+        tarBytes: layer2Tar,
+        blobBytes: layer2Tar,
+        diffId: layer2Digest,
+        descriptor: {
+          mediaType: 'application/vnd.oci.image.layer.v1.tar',
+          digest: layer2Digest,
+          size: layer2Tar.length,
+        },
+      })
+    }
   }
 
   const manifestAnnotations: Record<string, string> = {
@@ -428,6 +531,29 @@ async function fetchPushToken(
     throw new Error('GHCR token response missing token field')
   }
   return bearer
+}
+
+async function verifyRemoteBlobExists(
+  registryBase: string,
+  repo: string,
+  digest: string,
+  bearer: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const headRes = await fetchImpl(
+    `${registryBase}/v2/${repo}/blobs/${digest}`,
+    {
+      method: 'HEAD',
+      headers: { Authorization: `Bearer ${bearer}` },
+      signal: AbortSignal.timeout(30_000),
+    },
+  )
+  if (headRes.status === 200) {
+    return false // verified present on GHCR, skipped upload
+  }
+  throw new Error(
+    `GHCR remote Layer 2 blob ${digest} missing in ${repo}: HEAD returned HTTP ${headRes.status}`,
+  )
 }
 
 async function ensureBlobUploaded(
@@ -538,13 +664,22 @@ export async function publishOciImage(options: PublishOptions) {
       fetchImpl,
     ),
     ...built.layers.map((layer, idx) =>
-      ensureBlobUploaded(
-        registryBase,
-        repo,
-        layer.descriptor.digest,
-        layer.blobBytes,
-        bearer,
-        fetchImpl,
+      (layer.remoteOnly
+        ? verifyRemoteBlobExists(
+            registryBase,
+            repo,
+            layer.descriptor.digest,
+            bearer,
+            fetchImpl,
+          )
+        : ensureBlobUploaded(
+            registryBase,
+            repo,
+            layer.descriptor.digest,
+            layer.blobBytes,
+            bearer,
+            fetchImpl,
+          )
       ).then(uploaded => {
         if (!uploaded) {
           skippedLayers.push(idx)

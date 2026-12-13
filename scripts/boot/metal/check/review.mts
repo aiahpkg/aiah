@@ -14,8 +14,16 @@ import {
   countPromptTokens,
   reviewEndpoint,
 } from '../../../pullfrog/review/tokenizer.mts'
+import type * as ToolsModule from './tools.mts'
 
-export async function runReviewCheck(base: string) {
+export interface ReviewCheckOptions {
+  onReviewStarted?: () => void
+}
+
+export async function runReviewCheck(
+  base: string,
+  options?: ReviewCheckOptions,
+) {
   const deadline = AbortSignal.timeout(4 * 60 * 1000)
   const contract =
     'For every finite, non-negative attempt value, retryDelay must return at most 1000 milliseconds.'
@@ -43,14 +51,19 @@ export async function runReviewCheck(base: string) {
     deadline,
     reviewResponseFormat(contract),
   )
-  assert.ok(promptTokens > 128, 'Review must exercise the expanded guest context')
+  assert.ok(
+    promptTokens > 128,
+    'Review must exercise the expanded guest context',
+  )
 
-  const review = await askReviewer(
+  const reviewPromise = askReviewer(
     unit,
     contract,
     reviewEndpoint(base, '/v1/chat/completions'),
     deadline,
   )
+  options?.onReviewStarted?.()
+  const review = await reviewPromise
   const verdict = JSON.parse(review)
   assert.deepEqual(verdict, { verdict: 'no finding' })
 
@@ -92,9 +105,20 @@ if (isMainModule(import.meta.url)) {
   if (!base || positional.length !== 1) {
     throw new Error('check-review.mts http://127.0.0.1:PORT/v1 [--with-tools]')
   }
-  await runReviewCheck(base)
-  if (withTools) {
-    const { runToolsCheck } = await import('./tools.mts')
+  let toolsPromise: Promise<typeof ToolsModule> | null = null
+  await runReviewCheck(
+    base,
+    withTools
+      ? {
+          onReviewStarted: () => {
+            toolsPromise = import('./tools.mts')
+            void toolsPromise.catch(() => {})
+          },
+        }
+      : undefined,
+  )
+  if (toolsPromise !== null) {
+    const { runToolsCheck } = await toolsPromise
     await runToolsCheck(base)
   }
 }

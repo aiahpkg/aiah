@@ -21,11 +21,16 @@ import * as serveEntry from '../../../../../scripts/boot/metal/serve.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import {
   CACHE_ALIAS_BYTES,
+  computeRamResidentMoeBudget,
   CONTEXT,
   DEFAULT_MODEL_FAMILY_PROFILE,
+  DRAFT_CACHE_BASE_BYTES,
+  DRAFT_MODEL_BASE_BYTES,
   GEMMA4_PROFILE,
   LOCAL_CHECKPOINT_BYTES,
+  MODEL_BASE_BYTES,
   MODEL_FAMILY_PROFILES,
+  MODEL_MAX_BYTES,
   mtpCacheLayout,
   mtpRamSlotSlices,
   mtpSlot0Slices,
@@ -40,6 +45,10 @@ import {
   resolveModelFamilyProfile,
   tryResolveModelFamilyProfile,
   VOCAB,
+} from '../../../../../scripts/boot/metal/serve/constants.mts'
+import type {
+  ModelFamilyProfile,
+  MoeProfileConfig,
 } from '../../../../../scripts/boot/metal/serve/constants.mts'
 import {
   computePrefixCacheEnabled,
@@ -170,11 +179,23 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     expect(serveEntry.profileRamSlotStorageOffset).toBe(
       profileRamSlotStorageOffset,
     )
+    expect(serveEntry.computeRamResidentMoeBudget).toBe(
+      computeRamResidentMoeBudget,
+    )
+    expect(MODEL_BASE_BYTES).toBe(0x1_00_00_00_00)
+    expect(MODEL_MAX_BYTES).toBe(12 * 1024 ** 3)
+    expect(DRAFT_MODEL_BASE_BYTES).toBe(0x4_00_00_00_00)
+    expect(DRAFT_CACHE_BASE_BYTES).toBe(0x4_40_00_00_00)
+    expect(MODEL_BASE_BYTES + MODEL_MAX_BYTES).toBe(DRAFT_MODEL_BASE_BYTES)
 
     // Qwen3.5 profile dimensions.
     expect(QWEN35_PROFILE.id).toBe('qwen35')
     expect(QWEN35_PROFILE.kernelFamilyId).toBe(1)
     expect(QWEN35_PROFILE.vocabSize).toBe(248_320)
+    expect(QWEN35_PROFILE.modelWindowBytes).toBe(12 * 1024 ** 3)
+    expect(QWEN35_PROFILE.draftModelBase).toBe(0x4_00_00_00_00)
+    expect(QWEN35_PROFILE.draftCacheBase).toBe(0x4_40_00_00_00)
+    expect(QWEN35_PROFILE.moe).toBeNull()
     expect(QWEN35_PROFILE.prefixCacheAbi).toBe(PREFIX_CACHE_ABI)
     expect(QWEN35_PROFILE.cache.fullLayers).toBe(8)
     expect(QWEN35_PROFILE.cache.localLayers).toBe(24)
@@ -219,6 +240,10 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     expect(GEMMA4_PROFILE.thinkEndTag).toBeNull()
     expect(GEMMA4_PROFILE.defaultEndThinkTokenId).toBeNull()
     expect(GEMMA4_PROFILE.pinnedModelDigest).toBeNull()
+    expect(GEMMA4_PROFILE.modelWindowBytes).toBe(12 * 1024 ** 3)
+    expect(GEMMA4_PROFILE.draftModelBase).toBe(0x4_00_00_00_00)
+    expect(GEMMA4_PROFILE.draftCacheBase).toBe(0x4_40_00_00_00)
+    expect(GEMMA4_PROFILE.moe).toBeNull()
 
     // Resolution helpers.
     expect(resolveModelFamilyProfile()).toBe(QWEN35_PROFILE)
@@ -704,5 +729,103 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     )
     const reqHeader = preadExactSync(samplerFd, 52, PERSISTENT_REQ_BYTES)
     expect(reqHeader.readUInt32LE(44)).toBe(0)
+  })
+
+  it('evaluates RAM-resident MoE and dense budgets against the 12 GiB GPA model window and runner RAM', () => {
+    const gib = 1024 ** 3
+    const moeConfig: MoeProfileConfig = Object.freeze({
+      numExperts: 64,
+      activeExperts: 6,
+      expertFfnDim: 1024,
+      sharedExpertDim: 2048,
+      routerGating: 'softmax',
+      normTopkProb: true,
+      hasRouterBias: false,
+      maxModelBytes: 9 * gib,
+    })
+    const moeProfile: ModelFamilyProfile = Object.freeze({
+      ...GEMMA4_PROFILE,
+      moe: moeConfig,
+    })
+
+    // 9 GiB MoE fits in the 12 GiB GPA window and 14 GiB free runner RAM.
+    const fits14g = computeRamResidentMoeBudget(moeProfile, {
+      freeRunnerRamBytes: 14 * gib,
+    })
+    expect(fits14g.modelBytes).toBe(9 * gib)
+    expect(fits14g.modelWindowBytes).toBe(12 * gib)
+    expect(fits14g.cacheBytes).toBe(
+      profileTotalCacheBytes(moeProfile.defaultContext, moeProfile),
+    )
+    expect(fits14g.draftBytes).toBe(0)
+    expect(fits14g.totalBytes).toBe(9 * gib + fits14g.cacheBytes)
+    expect(fits14g.fitsModelWindow).toBe(true)
+    expect(fits14g.fitsRunnerRam).toBe(true)
+    expect(fits14g.fits).toBe(true)
+    expect(fits14g.headroomWindowBytes).toBe(3 * gib)
+    expect(fits14g.headroomRunnerRamBytes).toBe(14 * gib - fits14g.totalBytes)
+
+    // Without freeRunnerRamBytes, checks the 12 GiB GPA window only.
+    const windowOnly = computeRamResidentMoeBudget(moeProfile)
+    expect(windowOnly.fitsModelWindow).toBe(true)
+    expect(windowOnly.fitsRunnerRam).toBe(true)
+    expect(windowOnly.fits).toBe(true)
+    expect(windowOnly.headroomRunnerRamBytes).toBeNull()
+
+    // Sigmoid-gated MoE exceeding 12 GiB GPA window fails fitsModelWindow.
+    const oversizedProfile: ModelFamilyProfile = Object.freeze({
+      ...GEMMA4_PROFILE,
+      moe: Object.freeze({
+        ...moeConfig,
+        routerGating: 'sigmoid',
+        hasRouterBias: true,
+        maxModelBytes: 13 * gib,
+      }),
+    })
+    const overWindow = computeRamResidentMoeBudget(oversizedProfile, {
+      freeRunnerRamBytes: 32 * gib,
+    })
+    expect(overWindow.fitsModelWindow).toBe(false)
+    expect(overWindow.fitsRunnerRam).toBe(true)
+    expect(overWindow.fits).toBe(false)
+    expect(overWindow.headroomWindowBytes).toBe(-1 * gib)
+
+    // Model fits 12 GiB GPA window, but model + cache + draft exceeds runner RAM.
+    const qwenWithDraft = computeRamResidentMoeBudget(QWEN35_PROFILE, {
+      modelBytes: 11 * gib,
+      freeRunnerRamBytes: 11 * gib + 100 * 1024 ** 2,
+    })
+    expect(qwenWithDraft.draftBytes).toBe(
+      QWEN35_PROFILE.mtp!.expectedBinBytes +
+        QWEN35_PROFILE.mtp!.draftCacheBytes,
+    )
+    expect(qwenWithDraft.fitsModelWindow).toBe(true)
+    expect(qwenWithDraft.fitsRunnerRam).toBe(false)
+    expect(qwenWithDraft.fits).toBe(false)
+
+    // Excluding draft frees draftBytes from totalBytes.
+    const qwenNoDraft = computeRamResidentMoeBudget(QWEN35_PROFILE, {
+      modelBytes: 3.5 * gib,
+      includeDraft: false,
+      freeRunnerRamBytes: 8 * gib,
+    })
+    expect(qwenNoDraft.draftBytes).toBe(0)
+    expect(qwenNoDraft.fits).toBe(true)
+
+    // Invalid context or negative bytes fail cleanly.
+    expect(computeRamResidentMoeBudget(moeProfile, { context: 0 }).fits).toBe(
+      false,
+    )
+    expect(
+      computeRamResidentMoeBudget(moeProfile, {
+        context: moeProfile.context + 1,
+      }).fits,
+    ).toBe(false)
+    expect(
+      computeRamResidentMoeBudget(moeProfile, { modelBytes: -1 }).fits,
+    ).toBe(false)
+    expect(
+      computeRamResidentMoeBudget(moeProfile, { freeRunnerRamBytes: -1 }).fits,
+    ).toBe(false)
   })
 })

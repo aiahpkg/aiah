@@ -28,11 +28,26 @@ case "${1:-}" in
 esac
 
 if [[ $mode == all || $mode == compile ]]; then
-  gcc -O2 -Wall -Wextra -pthread "$root/scripts/boot/metal/aiah-kvm.c" -o "$out"
-  chmod 0755 "$out"
+  kvm_cc_pid=''
+  mtp_cc_pid=''
+  mtp_out=''
+  gcc -O2 -Wall -Wextra -pthread "$root/scripts/boot/metal/aiah-kvm.c" -o "$out" &
+  kvm_cc_pid=$!
   if [[ -f "$root/scripts/boot/metal/build/mtp-pack.c" ]]; then
     mtp_out="$(dirname "$out")/aiah-mtp-pack"
-    gcc -O3 -fno-math-errno -fno-trapping-math -Wall -Wextra -Werror -pthread "$root/scripts/boot/metal/build/mtp-pack.c" -o "$mtp_out" -lm
+    gcc -O3 -fno-math-errno -fno-trapping-math -Wall -Wextra -Werror -pthread "$root/scripts/boot/metal/build/mtp-pack.c" -o "$mtp_out" -lm &
+    mtp_cc_pid=$!
+  fi
+  cc_rc=0
+  wait "$kvm_cc_pid" || cc_rc=$?
+  if [[ -n $mtp_cc_pid ]]; then
+    wait "$mtp_cc_pid" || cc_rc=$?
+  fi
+  if (( cc_rc != 0 )); then
+    exit "$cc_rc"
+  fi
+  chmod 0755 "$out"
+  if [[ -n $mtp_out ]]; then
     chmod 0755 "$mtp_out"
   fi
 fi

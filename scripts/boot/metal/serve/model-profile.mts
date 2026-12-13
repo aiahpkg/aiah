@@ -2,8 +2,45 @@ const LOW_RAM_BYTES = 64 * 1024 * 1024
 const LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
 const CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
 const PAGE_BYTES = 4096
+const HIGH_MODEL_BASE_BYTES = 0x1_00_00_00_00
+const DEFAULT_MODEL_WINDOW_BYTES = 12 * 1024 ** 3
+const DEFAULT_DRAFT_MODEL_BASE = 0x4_00_00_00_00
+const DEFAULT_DRAFT_CACHE_BASE = 0x4_40_00_00_00
 
 export type ModelFamilyId = 'qwen35' | 'gemma4'
+
+export type MoeRouterGating = 'softmax' | 'sigmoid'
+
+export interface MoeProfileConfig {
+  readonly numExperts: number
+  readonly activeExperts: number
+  readonly expertFfnDim: number
+  readonly sharedExpertDim: number
+  readonly routerGating: MoeRouterGating
+  readonly normTopkProb: boolean
+  readonly hasRouterBias: boolean
+  readonly maxModelBytes: number
+}
+
+export interface RamResidentMoeBudgetOptions {
+  readonly context?: number | undefined
+  readonly modelBytes?: number | undefined
+  readonly freeRunnerRamBytes?: number | undefined
+  readonly includeDraft?: boolean | undefined
+}
+
+export interface RamResidentMoeBudget {
+  readonly modelBytes: number
+  readonly modelWindowBytes: number
+  readonly cacheBytes: number
+  readonly draftBytes: number
+  readonly totalBytes: number
+  readonly fitsModelWindow: boolean
+  readonly fitsRunnerRam: boolean
+  readonly fits: boolean
+  readonly headroomWindowBytes: number
+  readonly headroomRunnerRamBytes: number | null
+}
 
 export interface MtpProfileConfig {
   readonly hidden: number
@@ -62,8 +99,12 @@ export interface ModelFamilyProfile {
   readonly thinkEndTag: string | null
   readonly defaultEndThinkTokenId: number | null
   readonly pinnedModelDigest: string | null
+  readonly modelWindowBytes: number
+  readonly draftModelBase: number
+  readonly draftCacheBase: number
   readonly cache: CacheLayoutProfile
   readonly mtp: MtpProfileConfig | null
+  readonly moe: MoeProfileConfig | null
 }
 
 const QWEN35_VOCAB = 248_320
@@ -111,6 +152,9 @@ export const QWEN35_PROFILE: ModelFamilyProfile = Object.freeze({
   defaultEndThinkTokenId: 248_069,
   pinnedModelDigest:
     'fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66',
+  modelWindowBytes: DEFAULT_MODEL_WINDOW_BYTES,
+  draftModelBase: DEFAULT_DRAFT_MODEL_BASE,
+  draftCacheBase: DEFAULT_DRAFT_CACHE_BASE,
   cache: Object.freeze({
     fullLayers: QWEN35_FULL_LAYERS,
     localLayers: QWEN35_LOCAL_LAYERS,
@@ -151,6 +195,7 @@ export const QWEN35_PROFILE: ModelFamilyProfile = Object.freeze({
     weightType: 14, // GGML_TYPE_Q6_K
     q6kMask: 0,
   }),
+  moe: null,
 })
 
 const GEMMA4_FULL_LAYERS = 3
@@ -181,6 +226,9 @@ export const GEMMA4_PROFILE: ModelFamilyProfile = Object.freeze({
   thinkEndTag: null,
   defaultEndThinkTokenId: null,
   pinnedModelDigest: null,
+  modelWindowBytes: DEFAULT_MODEL_WINDOW_BYTES,
+  draftModelBase: DEFAULT_DRAFT_MODEL_BASE,
+  draftCacheBase: DEFAULT_DRAFT_CACHE_BASE,
   cache: Object.freeze({
     fullLayers: GEMMA4_FULL_LAYERS,
     localLayers: GEMMA4_LOCAL_LAYERS,
@@ -201,6 +249,7 @@ export const GEMMA4_PROFILE: ModelFamilyProfile = Object.freeze({
     headRowBytes: GEMMA4_HEAD_DIM * 2,
   }),
   mtp: null,
+  moe: null,
 })
 
 export const MODEL_FAMILY_PROFILES: Readonly<
@@ -289,4 +338,109 @@ export function profileRamSlotStorageOffset(
     return null
   }
   return base + (slotId - 1) * cache.ramSlotBytes
+}
+
+function isNonNegativeFinite(value: number): boolean {
+  return Number.isFinite(value) && value >= 0
+}
+
+function resolveDraftBudgetBytes(
+  profile: ModelFamilyProfile,
+  includeDraft: boolean | undefined,
+): number {
+  if (includeDraft === false || profile.mtp === null) {
+    return 0
+  }
+  return profile.mtp.expectedBinBytes + profile.mtp.draftCacheBytes
+}
+
+function evaluateRunnerRamFit(
+  freeRam: number | undefined,
+  totalBytes: number,
+  inputsValid: boolean,
+): {
+  readonly fitsRunnerRam: boolean
+  readonly headroomRunnerRamBytes: number | null
+} {
+  if (freeRam === undefined) {
+    return { fitsRunnerRam: true, headroomRunnerRamBytes: null }
+  }
+  if (!isNonNegativeFinite(freeRam) || !Number.isFinite(totalBytes)) {
+    return {
+      fitsRunnerRam: false,
+      headroomRunnerRamBytes: Number.NEGATIVE_INFINITY,
+    }
+  }
+  return {
+    fitsRunnerRam: inputsValid && totalBytes <= freeRam,
+    headroomRunnerRamBytes: freeRam - totalBytes,
+  }
+}
+
+function isValidProfileContext(
+  context: number,
+  profile: ModelFamilyProfile,
+): boolean {
+  return Number.isInteger(context) && context >= 1 && context <= profile.context
+}
+
+function evaluateModelWindowFit(
+  profile: ModelFamilyProfile,
+  modelBytes: number,
+  inputsValid: boolean,
+): {
+  readonly fitsModelWindow: boolean
+  readonly headroomWindowBytes: number
+} {
+  const availableGpaWindow = profile.draftModelBase - HIGH_MODEL_BASE_BYTES
+  const windowValid =
+    profile.modelWindowBytes > 0 &&
+    profile.modelWindowBytes <= availableGpaWindow
+  const headroomWindowBytes = isNonNegativeFinite(modelBytes)
+    ? profile.modelWindowBytes - modelBytes
+    : Number.NEGATIVE_INFINITY
+  return {
+    fitsModelWindow:
+      inputsValid && windowValid && modelBytes <= profile.modelWindowBytes,
+    headroomWindowBytes,
+  }
+}
+
+export function computeRamResidentMoeBudget(
+  profile: ModelFamilyProfile,
+  options: RamResidentMoeBudgetOptions = {},
+): RamResidentMoeBudget {
+  const context = options.context ?? profile.defaultContext
+  const validContext = isValidProfileContext(context, profile)
+  const modelBytes = options.modelBytes ?? profile.moe?.maxModelBytes ?? 0
+  const validModelBytes = isNonNegativeFinite(modelBytes)
+  const inputsValid = validContext && validModelBytes
+  const cacheBytes = validContext ? profileTotalCacheBytes(context, profile) : 0
+  const draftBytes = resolveDraftBudgetBytes(profile, options.includeDraft)
+  const totalBytes = validModelBytes
+    ? modelBytes + cacheBytes + draftBytes
+    : Number.POSITIVE_INFINITY
+  const { fitsModelWindow, headroomWindowBytes } = evaluateModelWindowFit(
+    profile,
+    modelBytes,
+    inputsValid,
+  )
+  const { fitsRunnerRam, headroomRunnerRamBytes } = evaluateRunnerRamFit(
+    options.freeRunnerRamBytes,
+    totalBytes,
+    inputsValid,
+  )
+
+  return {
+    modelBytes,
+    modelWindowBytes: profile.modelWindowBytes,
+    cacheBytes,
+    draftBytes,
+    totalBytes,
+    fitsModelWindow,
+    fitsRunnerRam,
+    fits: fitsModelWindow && fitsRunnerRam,
+    headroomWindowBytes,
+    headroomRunnerRamBytes,
+  }
 }

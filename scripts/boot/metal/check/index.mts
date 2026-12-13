@@ -21,11 +21,10 @@ import {
   context as defaultContext,
   identity,
   lowRamBytes,
-  mappedBytes,
+  lowRamLimit,
   modelBase,
   modelBytes,
   modelDigest,
-  ramSize,
   samplerSyncBase,
   tokenBase,
   vocab,
@@ -182,6 +181,8 @@ async function startWarmGuest(
       ' sampler=0 vcpus=' +
       vcpus +
       ' reuse=0 save=0 persistent=1'
+    const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
+    const kvmRamSize = lowRamLimit + kvmMappedBytes
     const vm = spawn(
       kvmBin,
       [
@@ -195,10 +196,9 @@ async function startWarmGuest(
         '--model-base',
         String(modelBase),
         '--mapped-bytes',
-        String(mappedBytes),
-        ...(modelBytes === mappedBytes ? [] : ['--tail', 'tail.bin']),
+        String(kvmMappedBytes),
         '--ram-size',
-        String(ramSize),
+        String(kvmRamSize),
         '--sampler-file',
         samplerPath,
         '--vcpus',

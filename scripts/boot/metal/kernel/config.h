@@ -31,6 +31,7 @@
 #define AIAH_ENABLE_SWIGLU 1
 #define AIAH_ENABLE_GEGLU 0
 #define AIAH_ENABLE_PARTIAL_ROPE 1
+#define AIAH_ENABLE_MOE 0
 #define AIAH_ENABLE_BATCH_PREFILL 1
 #define AIAH_PREFILL_BATCH 128
 #ifndef AIAH_ENABLE_LEGACY_DRAFT
@@ -54,6 +55,7 @@
 #define AIAH_ENABLE_SWIGLU 0
 #define AIAH_ENABLE_GEGLU 1
 #define AIAH_ENABLE_PARTIAL_ROPE 0
+#define AIAH_ENABLE_MOE 0
 #define AIAH_ENABLE_BATCH_PREFILL 0
 #define AIAH_PREFILL_BATCH 1
 #define AIAH_EOS_ID_0 1u
@@ -61,6 +63,10 @@
 #define AIAH_EOS_ID_2 106u
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
+#endif
+
+#ifndef AIAH_ENABLE_MOE
+#define AIAH_ENABLE_MOE 0
 #endif
 
 static inline __attribute__((always_inline)) int
@@ -124,7 +130,11 @@ enum {
 #define AIAH_DEF_AVX2 AIAH_TU_QUANT_AVX2
 #define AIAH_DEF_QWEN35 AIAH_TU_QWEN35
 #else
+#ifdef AIAH_HOST_TEST
+#define AIAH_API static __attribute__((unused))
+#else
 #define AIAH_API static
+#endif
 #define AIAH_DEF_MAIN 1
 #define AIAH_DEF_AVX512 1
 #define AIAH_DEF_AVX2 1

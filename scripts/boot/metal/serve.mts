@@ -261,6 +261,7 @@ export async function main(argv?: readonly string[]): Promise<void> {
     model: args.model,
     draftModel: args.draftModel,
     startWarmGuest: true,
+    deferWarmGuest: true,
     waitForStageFile: args.waitForStageFile,
     asyncPersist: true,
   })
@@ -269,7 +270,9 @@ export async function main(argv?: readonly string[]): Promise<void> {
     const bound = await listenServer(server, args.host, args.port)
     installShutdownHandlers(server, () => adapter.close())
     process.stdout.write(`metal-ready ${bound.url}\n`)
-    adapter.startWarmGuestBackground()
+    setImmediate(() => {
+      adapter.startWarmGuestBackground()
+    })
   } catch (error) {
     try {
       await closeServer(server)

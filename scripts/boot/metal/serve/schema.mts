@@ -876,6 +876,41 @@ function validateTemplateResponseFormat(
   return responseFormat as JsonObjectResponseFormat
 }
 
+function hasToolHistory(messages: readonly NormalizedMessage[]): boolean {
+  return messages.some(
+    msg =>
+      msg.role === 'tool' ||
+      (Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0),
+  )
+}
+
+function resolveTemplateToolsAndChoice(
+  normalizedMessages: readonly NormalizedMessage[],
+  validatedFormat: ResponseFormat | null,
+  tools: readonly NormalizedTool[] | null,
+  toolChoice: string | null,
+): {
+  readonly tools: NormalizedTool[]
+  readonly toolChoice: 'auto' | 'none' | 'required'
+} {
+  const keepTools =
+    toolChoice !== 'none' ||
+    (validatedFormat === null && hasToolHistory(normalizedMessages))
+  const templateTools = keepTools ? [...(tools ?? [])] : []
+  const rawChoice = toolChoice || 'auto'
+  if (
+    rawChoice === 'auto' ||
+    rawChoice === 'none' ||
+    rawChoice === 'required'
+  ) {
+    return { tools: templateTools, toolChoice: rawChoice }
+  }
+  return {
+    tools: templateTools.filter(item => item.function.name === rawChoice),
+    toolChoice: 'required',
+  }
+}
+
 export function buildTemplatePayload(
   messages: unknown,
   responseFormat: unknown = null,
@@ -889,26 +924,16 @@ export function buildTemplatePayload(
   const normalizedMessages = messages.map(normalizeTemplateMessage)
   const validatedFormat = validateTemplateResponseFormat(responseFormat)
   const prepared = prepareMessages(normalizedMessages, validatedFormat)
-  let templateTools: NormalizedTool[] =
-    toolChoice !== 'none' ? [...(tools ?? [])] : []
-  const rawChoice = toolChoice || 'auto'
-  let templateChoice: 'auto' | 'none' | 'required'
-  if (
-    rawChoice === 'auto' ||
-    rawChoice === 'none' ||
-    rawChoice === 'required'
-  ) {
-    templateChoice = rawChoice
-  } else {
-    templateTools = templateTools.filter(
-      item => item.function.name === rawChoice,
-    )
-    templateChoice = 'required'
-  }
+  const resolved = resolveTemplateToolsAndChoice(
+    normalizedMessages,
+    validatedFormat,
+    tools,
+    toolChoice,
+  )
   const payload: TemplatePayload = {
     messages: prepared,
-    tools: templateTools,
-    tool_choice: templateChoice,
+    tools: resolved.tools,
+    tool_choice: resolved.toolChoice,
     parallel_tool_calls: parallelToolCalls,
   }
   if (validatedFormat !== null) {
@@ -1058,6 +1083,8 @@ function extractSchemaBranches(
 }
 
 const MAX_SCHEMA_SKELETON_HINTS = 8
+const MAX_SCHEMA_ALT_LAYOUT_HINTS = 8
+const MAX_SCHEMA_PRETTY_HINT_CHARS = 256
 const MAX_SCHEMA_TRANSITION_HINTS = 12
 
 function transitionOpenSuffix(sampleVal: unknown): string {
@@ -1167,6 +1194,45 @@ function emitBranchHintFragments(
   }
 }
 
+function emitBranchAltLayoutFragments(
+  branch: Record<string, unknown>,
+  thinkPrefix: string,
+  singleNewlinePrefix: string,
+  addFrag: (text: string) => void,
+  count: () => number,
+  limit: number,
+): void {
+  if (count() >= limit) {
+    return
+  }
+  const variants = schemaSampleVariants(branch, 3)
+  for (let idx = 0; idx < variants.length && count() < limit; idx++) {
+    const sample = variants[idx]
+    const compact = JSON.stringify(sample)
+    if (singleNewlinePrefix.length > 0) {
+      addFrag(`${singleNewlinePrefix}${compact}`)
+      if (count() >= limit) {
+        return
+      }
+      if (idx < 2) {
+        const spaced = stringifySpacedJson(sample)
+        if (spaced !== compact) {
+          addFrag(`${singleNewlinePrefix}${spaced}`)
+          if (count() >= limit) {
+            return
+          }
+        }
+      }
+    }
+    if (idx < 2) {
+      const pretty = JSON.stringify(sample, null, 2)
+      if (pretty !== compact && pretty.length <= MAX_SCHEMA_PRETTY_HINT_CHARS) {
+        addFrag(`${thinkPrefix}${pretty}`)
+      }
+    }
+  }
+}
+
 function collectSchemaHintFragments(
   fmt: unknown,
   thinkPrefix: string,
@@ -1188,6 +1254,23 @@ function collectSchemaHintFragments(
   for (const branch of branches) {
     emitBranchHintFragments(branch, thinkPrefix, addFrag, count)
     if (count() >= MAX_SCHEMA_SKELETON_HINTS) {
+      break
+    }
+  }
+  const singleNewlinePrefix = thinkPrefix.endsWith('\n\n')
+    ? thinkPrefix.slice(0, -1)
+    : ''
+  const altLayoutLimit = count() + MAX_SCHEMA_ALT_LAYOUT_HINTS
+  for (const branch of branches) {
+    emitBranchAltLayoutFragments(
+      branch,
+      thinkPrefix,
+      singleNewlinePrefix,
+      addFrag,
+      count,
+      altLayoutLimit,
+    )
+    if (count() >= altLayoutLimit) {
       break
     }
   }

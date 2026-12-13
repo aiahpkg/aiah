@@ -29,13 +29,17 @@
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
 #define SAMPLER_SYNC_BASE (57ULL * 1024ULL * 1024ULL)
 #define SAMPLER_DIRECT_IPC_OFF 24ULL
+#define SAMPLER_BYPASS_SAMPLE_EVENTS_OFF 36ULL
+#define SAMPLER_BYPASS_SPEC_EVENTS_OFF 40ULL
+#define SAMPLER_BYPASS_SPEC_ACCEPTED_OFF 44ULL
 #define LOW_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
 #define LOW_ANON_BYTES (56ULL * 1024ULL * 1024ULL)
 #define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
 #define DEFAULT_MODEL_BASE HIGH_MEM_BASE
-#define DEFAULT_DRAFT_BASE 0x200000000ULL
-#define DEFAULT_DRAFT_CACHE_BASE 0x240000000ULL
+#define DEFAULT_MODEL_MAX_BYTES (12ULL * 1024ULL * 1024ULL * 1024ULL)
+#define DEFAULT_DRAFT_BASE 0x400000000ULL
+#define DEFAULT_DRAFT_CACHE_BASE 0x440000000ULL
 #define DEFAULT_DRAFT_CACHE_BYTES 0x40000000ULL
 #define MAX_DRAFT_MODEL_BYTES 0x40000000ULL
 #define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
@@ -50,7 +54,8 @@
 #define MAX_VCPUS 4
 #define STDOUT_BUF_CAP 256U
 #define SHUFFLE_BLOCK_BYTES 65536ULL
-#define SYNC_FILE_SPLIT_THRESHOLD (4ULL * 1024ULL * 1024ULL)
+#define SHUFFLE_IO_BYTES (1024ULL * 1024ULL)
+#define SYNC_FILE_SPLIT_THRESHOLD (2ULL * 1024ULL * 1024ULL)
 #define SYNC_FILE_THREADS 4
 
 typedef struct {
@@ -62,6 +67,10 @@ typedef struct {
 
 static VcpuCtx g_vcpus[MAX_VCPUS];
 static int g_num_vcpus = 1;
+#ifdef __linux__
+static int g_cpu_ids[MAX_VCPUS];
+static size_t g_avail_cpus = 0;
+#endif
 static atomic_int g_stop_flag = 0;
 static atomic_int g_exit_code = 1;
 
@@ -123,6 +132,7 @@ static uint64_t g_cache_ram_bytes = 0;
 static uint8_t *g_draft_cache_ptr = NULL;
 static uint64_t g_draft_cache_bytes = 0;
 
+static const char *g_sampler_ipc_sock = NULL;
 static int g_sampler_ipc_fd = -1;
 static uint64_t g_req_start_ns = 0;
 static uint64_t g_sample_total_ns = 0;
@@ -145,9 +155,24 @@ static void reset_sampler_stats(uint64_t now_ns) {
   g_sample_events = 0;
   g_spec_events = 0;
   g_spec_accepted = 0;
+  if (g_low_ram != NULL) {
+    __atomic_store_n(
+        (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                             SAMPLER_BYPASS_SAMPLE_EVENTS_OFF),
+        0u, __ATOMIC_RELAXED);
+    __atomic_store_n(
+        (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                             SAMPLER_BYPASS_SPEC_EVENTS_OFF),
+        0u, __ATOMIC_RELAXED);
+    __atomic_store_n(
+        (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                             SAMPLER_BYPASS_SPEC_ACCEPTED_OFF),
+        0u, __ATOMIC_RELAXED);
+  }
 }
 
-static int connect_sampler_ipc(const char *path) {
+static int connect_sampler_ipc(const char *path, int max_attempts,
+                               int warn_on_fail) {
   struct sockaddr_un addr;
   size_t path_len = strlen(path);
   if (path_len == 0 || path_len >= sizeof(addr.sun_path)) {
@@ -159,7 +184,7 @@ static int connect_sampler_ipc(const char *path) {
   memcpy(addr.sun_path, path, path_len + 1);
 
   int last_err = 0;
-  for (int attempt = 0; attempt < 50; attempt++) {
+  for (int attempt = 0; attempt < max_attempts; attempt++) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
       perror("socket --sampler-ipc-sock");
@@ -173,13 +198,17 @@ static int connect_sampler_ipc(const char *path) {
     if (last_err != ENOENT && last_err != ECONNREFUSED && last_err != EAGAIN) {
       break;
     }
-    struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000L};
-    (void)nanosleep(&ts, NULL);
+    if (attempt + 1 < max_attempts) {
+      struct timespec ts = {.tv_sec = 0, .tv_nsec = 2000000L};
+      (void)nanosleep(&ts, NULL);
+    }
   }
-  fprintf(stderr,
-          "aiah-kvm: warning: cannot connect --sampler-ipc-sock %s (%s), "
-          "falling back to stdio sampler IPC\n",
-          path, strerror(last_err));
+  if (warn_on_fail) {
+    fprintf(stderr,
+            "aiah-kvm: warning: cannot connect --sampler-ipc-sock %s (%s), "
+            "falling back to stdio sampler IPC\n",
+            path, strerror(last_err));
+  }
   return -1;
 }
 
@@ -550,6 +579,20 @@ static int push_sync_task(SyncFileTask **tasks, size_t *count, size_t *cap,
   return 0;
 }
 
+static int compare_sync_task_desc(const void *a, const void *b) {
+  const SyncFileTask *ta = (const SyncFileTask *)a;
+  const SyncFileTask *tb = (const SyncFileTask *)b;
+  if (ta->len < tb->len)
+    return 1;
+  if (ta->len > tb->len)
+    return -1;
+  if (ta->file_off < tb->file_off)
+    return -1;
+  if (ta->file_off > tb->file_off)
+    return 1;
+  return 0;
+}
+
 static void *sync_file_worker(void *arg) {
   SyncFileWorkCtx *ctx = (SyncFileWorkCtx *)arg;
   uint8_t *scratch = NULL;
@@ -572,7 +615,7 @@ static void *sync_file_worker(void *arg) {
       }
     } else {
       if (scratch == NULL) {
-        scratch = (uint8_t *)malloc((size_t)SHUFFLE_BLOCK_BYTES);
+        scratch = (uint8_t *)malloc((size_t)SHUFFLE_IO_BYTES);
         if (scratch == NULL) {
           atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
           break;
@@ -581,24 +624,38 @@ static void *sync_file_worker(void *arg) {
       uint64_t pos = 0;
       while (pos < t->len) {
         uint64_t rem = t->len - pos;
-        size_t blk = rem > SHUFFLE_BLOCK_BYTES ? (size_t)SHUFFLE_BLOCK_BYTES
+        size_t io_len = rem > SHUFFLE_IO_BYTES ? (size_t)SHUFFLE_IO_BYTES
                                                : (size_t)rem;
         if (ctx->is_out) {
-          shuffle_block(g_cache_ptr + t->ram_off + pos, scratch, blk,
-                        t->shuffle, ctx->use_avx2);
-          if (pwrite_exact(ctx->fd, scratch, blk, (off_t)(t->file_off + pos)) < 0) {
+          size_t off = 0;
+          while (off < io_len) {
+            size_t blk = (io_len - off) > SHUFFLE_BLOCK_BYTES
+                             ? (size_t)SHUFFLE_BLOCK_BYTES
+                             : (io_len - off);
+            shuffle_block(g_cache_ptr + t->ram_off + pos + off, scratch + off,
+                          blk, t->shuffle, ctx->use_avx2);
+            off += blk;
+          }
+          if (pwrite_exact(ctx->fd, scratch, io_len, (off_t)(t->file_off + pos)) < 0) {
             atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
             break;
           }
         } else {
-          if (pread_exact(ctx->fd, scratch, blk, (off_t)(t->file_off + pos)) < 0) {
+          if (pread_exact(ctx->fd, scratch, io_len, (off_t)(t->file_off + pos)) < 0) {
             atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
             break;
           }
-          unshuffle_block(scratch, g_cache_ptr + t->ram_off + pos, blk,
-                          t->shuffle, ctx->use_avx2);
+          size_t off = 0;
+          while (off < io_len) {
+            size_t blk = (io_len - off) > SHUFFLE_BLOCK_BYTES
+                             ? (size_t)SHUFFLE_BLOCK_BYTES
+                             : (io_len - off);
+            unshuffle_block(scratch + off, g_cache_ptr + t->ram_off + pos + off,
+                            blk, t->shuffle, ctx->use_avx2);
+            off += blk;
+          }
         }
-        pos += (uint64_t)blk;
+        pos += (uint64_t)io_len;
       }
     }
   }
@@ -662,12 +719,7 @@ static int handle_sync_file(int is_out, char *args) {
       continue;
     }
     if (len > SYNC_FILE_SPLIT_THRESHOLD) {
-      uint64_t raw_chunk = len / (uint64_t)SYNC_FILE_THREADS;
-      uint64_t chunk =
-          (raw_chunk + SHUFFLE_BLOCK_BYTES - 1ULL) & ~(SHUFFLE_BLOCK_BYTES - 1ULL);
-      if (chunk < SHUFFLE_BLOCK_BYTES) {
-        chunk = SHUFFLE_BLOCK_BYTES;
-      }
+      const uint64_t chunk = SYNC_FILE_SPLIT_THRESHOLD;
       int push_ok = 1;
       for (uint64_t pos = 0; pos < len; pos += chunk) {
         uint64_t take = (len - pos) > chunk ? chunk : (len - pos);
@@ -710,6 +762,9 @@ static int handle_sync_file(int is_out, char *args) {
   }
 
   if (ok && num_tasks > 0u) {
+    if (num_tasks > 1u) {
+      qsort(tasks, num_tasks, sizeof(SyncFileTask), compare_sync_task_desc);
+    }
     SyncFileWorkCtx wctx;
     wctx.fd = fd;
     wctx.is_out = is_out;
@@ -725,7 +780,22 @@ static int handle_sync_file(int is_out, char *args) {
     pthread_t workers[SYNC_FILE_THREADS];
     int spawned = 0;
     for (int t = 1; t < n_threads; t++) {
-      if (pthread_create(&workers[spawned], NULL, sync_file_worker, &wctx) == 0) {
+      pthread_attr_t attr;
+      int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+      if (attr_ready && g_avail_cpus > 0u) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(g_cpu_ids[(size_t)t % g_avail_cpus], &cpuset);
+        (void)pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
+      }
+#endif
+      int rc = pthread_create(&workers[spawned], attr_ready ? &attr : NULL,
+                              sync_file_worker, &wctx);
+      if (attr_ready) {
+        (void)pthread_attr_destroy(&attr);
+      }
+      if (rc == 0) {
         spawned++;
       }
     }
@@ -1151,6 +1221,20 @@ static void *vcpu_loop(void *arg) {
           g_spec_events += 1u;
           g_spec_accepted += (accepted_n > 0u ? accepted_n - 1u : 0u);
         } else if (op == 6u) {
+          if (g_low_ram != NULL) {
+            g_sample_events += __atomic_exchange_n(
+                (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                                     SAMPLER_BYPASS_SAMPLE_EVENTS_OFF),
+                0u, __ATOMIC_ACQ_REL);
+            g_spec_events += __atomic_exchange_n(
+                (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                                     SAMPLER_BYPASS_SPEC_EVENTS_OFF),
+                0u, __ATOMIC_ACQ_REL);
+            g_spec_accepted += __atomic_exchange_n(
+                (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                                     SAMPLER_BYPASS_SPEC_ACCEPTED_OFF),
+                0u, __ATOMIC_ACQ_REL);
+          }
           uint64_t sample_us = g_sample_total_ns / 1000ULL;
           int64_t first_sample_us =
               g_first_sample_ns >= 0 ? g_first_sample_ns / 1000LL : -1LL;
@@ -1173,6 +1257,16 @@ static void *vcpu_loop(void *arg) {
           int cont = 0;
           while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
             if (strncmp(line, "go", 2) == 0) {
+              if (g_sampler_ipc_fd < 0 && g_sampler_ipc_sock != NULL) {
+                g_sampler_ipc_fd =
+                    connect_sampler_ipc(g_sampler_ipc_sock, 250, 1);
+                if (g_sampler_ipc_fd >= 0 && g_low_ram != NULL) {
+                  __atomic_store_n(
+                      (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
+                                           SAMPLER_DIRECT_IPC_OFF),
+                      1u, __ATOMIC_RELEASE);
+                }
+              }
               reset_sampler_stats(monotonic_ns());
               cont = 1;
               break;
@@ -1383,6 +1477,7 @@ int main(int argc, char **argv) {
   }
   if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
       (mapped_bytes & 0xfffULL) != 0 || token_base >= LOW_RAM_BYTES ||
+      mapped_bytes > UINT64_MAX - LOW_MEM_LIMIT ||
       ram_size < LOW_MEM_LIMIT + mapped_bytes) {
     fprintf(stderr, "aiah-kvm: invalid memory layout parameters\n");
     return 1;
@@ -1392,6 +1487,20 @@ int main(int argc, char **argv) {
   uint64_t tail_ram_bytes = ram_size - LOW_MEM_LIMIT - mapped_bytes;
   if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
     fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
+    return 1;
+  }
+
+  uint64_t model_window_limit =
+      (draft_base > model_base &&
+       draft_base - model_base <= DEFAULT_MODEL_MAX_BYTES)
+          ? (draft_base - model_base)
+          : DEFAULT_MODEL_MAX_BYTES;
+  if (model_base > UINT64_MAX - model_window_limit ||
+      mapped_bytes > model_window_limit ||
+      tail_ram_bytes > model_window_limit - mapped_bytes) {
+    fprintf(stderr,
+            "aiah-kvm: model mapping exceeds %" PRIu64 "-byte guest model window\n",
+            model_window_limit);
     return 1;
   }
 
@@ -1440,19 +1549,20 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  int cpu_ids[MAX_VCPUS];
-  int avail_cpus = 0;
+#ifdef __linux__
+  g_avail_cpus = 0;
   {
     cpu_set_t base_set;
     CPU_ZERO(&base_set);
     if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
-      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
+      for (int c = 0; c < CPU_SETSIZE && g_avail_cpus < (size_t)MAX_VCPUS; c++) {
         if (CPU_ISSET(c, &base_set)) {
-          cpu_ids[avail_cpus++] = c;
+          g_cpu_ids[g_avail_cpus++] = c;
         }
       }
     }
   }
+#endif
 
   int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
   if (vm_fd < 0) {
@@ -1461,7 +1571,7 @@ int main(int argc, char **argv) {
   }
 
 #if defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
-  if (vcpus > 1 && avail_cpus >= vcpus) {
+  if (vcpus > 1 && g_avail_cpus >= (size_t)vcpus) {
     int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
     if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
       struct kvm_enable_cap cap;
@@ -1805,8 +1915,10 @@ int main(int argc, char **argv) {
   free(supported_cpuid);
 
   signal(SIGPIPE, SIG_IGN);
-  if (sampler_ipc_sock != NULL) {
-    g_sampler_ipc_fd = connect_sampler_ipc(sampler_ipc_sock);
+  g_sampler_ipc_sock = sampler_ipc_sock;
+  if (g_sampler_ipc_sock != NULL) {
+    g_sampler_ipc_fd =
+        connect_sampler_ipc(g_sampler_ipc_sock, 5, !g_persistent);
   }
   __atomic_store_n(
       (uint32_t *)(void *)(low_ram + SAMPLER_SYNC_BASE + SAMPLER_DIRECT_IPC_OFF),
@@ -1832,15 +1944,31 @@ int main(int argc, char **argv) {
   }
 
   g_vcpus[0].thread = pthread_self();
-  if (avail_cpus >= vcpus) {
+#ifdef __linux__
+  if (g_avail_cpus >= (size_t)vcpus) {
     cpu_set_t set0;
     CPU_ZERO(&set0);
-    CPU_SET(cpu_ids[0], &set0);
+    CPU_SET(g_cpu_ids[0], &set0);
     (void)pthread_setaffinity_np(g_vcpus[0].thread, sizeof(set0), &set0);
   }
+#endif
   int started_aps = 0;
   for (int i = 1; i < vcpus; i++) {
-    int rc = pthread_create(&g_vcpus[i].thread, NULL, vcpu_loop, &g_vcpus[i]);
+    pthread_attr_t attr;
+    int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+    if (attr_ready && g_avail_cpus >= (size_t)vcpus) {
+      cpu_set_t seti;
+      CPU_ZERO(&seti);
+      CPU_SET(g_cpu_ids[i], &seti);
+      (void)pthread_attr_setaffinity_np(&attr, sizeof(seti), &seti);
+    }
+#endif
+    int rc = pthread_create(&g_vcpus[i].thread, attr_ready ? &attr : NULL,
+                            vcpu_loop, &g_vcpus[i]);
+    if (attr_ready) {
+      (void)pthread_attr_destroy(&attr);
+    }
     if (rc != 0) {
       errno = rc;
       perror("pthread_create");
@@ -1854,12 +1982,14 @@ int main(int argc, char **argv) {
       }
       return 1;
     }
-    if (avail_cpus >= vcpus) {
+#ifdef __linux__
+    if (!attr_ready && g_avail_cpus >= (size_t)vcpus) {
       cpu_set_t seti;
       CPU_ZERO(&seti);
-      CPU_SET(cpu_ids[i], &seti);
+      CPU_SET(g_cpu_ids[i], &seti);
       (void)pthread_setaffinity_np(g_vcpus[i].thread, sizeof(seti), &seti);
     }
+#endif
     started_aps++;
   }
 
