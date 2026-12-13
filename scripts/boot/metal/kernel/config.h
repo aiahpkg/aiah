@@ -12,6 +12,7 @@
 // model_checkpoint, model_forward).
 #define AIAH_MODEL_QWEN35 1
 #define AIAH_MODEL_GEMMA4 2
+#define AIAH_MODEL_MOE 3
 
 #ifndef AIAH_MODEL_FAMILY
 #define AIAH_MODEL_FAMILY AIAH_MODEL_QWEN35
@@ -56,11 +57,31 @@
 #define AIAH_ENABLE_GEGLU 1
 #define AIAH_ENABLE_PARTIAL_ROPE 0
 #define AIAH_ENABLE_MOE 0
-#define AIAH_ENABLE_BATCH_PREFILL 0
-#define AIAH_PREFILL_BATCH 1
+#define AIAH_ENABLE_BATCH_PREFILL 1
+#define AIAH_PREFILL_BATCH 32
 #define AIAH_EOS_ID_0 1u
 #define AIAH_EOS_ID_1 50u
 #define AIAH_EOS_ID_2 106u
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+#define AIAH_MODEL_NAME "OLMoE-1B-7B / Qwen3-MoE"
+#define AIAH_ENABLE_Q6_K 1
+#define AIAH_ENABLE_Q4_K 1
+#define AIAH_ENABLE_Q8_0 1
+#define AIAH_ENABLE_Q4_0 1
+#define AIAH_ENABLE_BF16 0
+#define AIAH_ENABLE_DELTANET 0
+#define AIAH_ENABLE_GQA_GATED 0
+#define AIAH_ENABLE_GQA_SWA 0
+#define AIAH_ENABLE_PLE 0
+#define AIAH_ENABLE_SWIGLU 1
+#define AIAH_ENABLE_GEGLU 0
+#define AIAH_ENABLE_PARTIAL_ROPE 0
+#define AIAH_ENABLE_MOE 1
+#define AIAH_ENABLE_BATCH_PREFILL 1
+#define AIAH_PREFILL_BATCH 64
+#define AIAH_EOS_ID_0 50279u
+#define AIAH_EOS_ID_1 151645u
+#define AIAH_EOS_ID_2 151643u
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
 #endif
@@ -100,13 +121,15 @@ enum {
   GGML_TYPE_Q8_0 = 8,
   GGML_TYPE_Q4_K = 12,
   GGML_TYPE_Q6_K = 14,
-  GGML_TYPE_BF16 = 30
+  GGML_TYPE_BF16 = 30,
+  GGML_TYPE_Q6_K_TILE4 = 128
 };
 
-// Optional 4-TU parallel compilation support (A7):
+// Optional 5-TU parallel compilation support (A7 + Round 32B AMX):
 // When AIAH_MULTI_TU == 0 (gemma4, host C tests, single-TU builds), all symbols
 // stay `static` and compile in one TU. When AIAH_MULTI_TU == 1, release.mts
-// compiles quant_avx512.c, quant_avx2.c, qwen35_tu.c, and main.c concurrently.
+// compiles quant_avx512.c, quant_amx.c, quant_avx2.c, qwen35_tu.c, and main.c
+// concurrently.
 #ifndef AIAH_MULTI_TU
 #define AIAH_MULTI_TU 0
 #endif
@@ -118,6 +141,9 @@ enum {
 #ifndef AIAH_TU_QUANT_AVX512
 #define AIAH_TU_QUANT_AVX512 0
 #endif
+#ifndef AIAH_TU_QUANT_AMX
+#define AIAH_TU_QUANT_AMX 0
+#endif
 #ifndef AIAH_TU_QUANT_AVX2
 #define AIAH_TU_QUANT_AVX2 0
 #endif
@@ -127,6 +153,7 @@ enum {
 #define AIAH_API
 #define AIAH_DEF_MAIN AIAH_TU_MAIN
 #define AIAH_DEF_AVX512 AIAH_TU_QUANT_AVX512
+#define AIAH_DEF_AMX AIAH_TU_QUANT_AMX
 #define AIAH_DEF_AVX2 AIAH_TU_QUANT_AVX2
 #define AIAH_DEF_QWEN35 AIAH_TU_QWEN35
 #else
@@ -137,6 +164,7 @@ enum {
 #endif
 #define AIAH_DEF_MAIN 1
 #define AIAH_DEF_AVX512 1
+#define AIAH_DEF_AMX 1
 #define AIAH_DEF_AVX2 1
 #define AIAH_DEF_QWEN35 1
 #endif

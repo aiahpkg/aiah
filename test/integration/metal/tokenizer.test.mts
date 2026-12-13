@@ -2907,6 +2907,141 @@ function defineSuite(
         }
       },
     )
+
+    testCase(
+      'selects exact 0-ULP grammar-subset argmax with lowest-ID tie-break when Top-512 are all rejected',
+      async () => {
+        const schema = {
+          type: 'object',
+          properties: {
+            verdict: {
+              type: 'string',
+              enum: ['regression', 'no finding', 'unknown'],
+            },
+            summary: { type: 'string' },
+          },
+          required: ['verdict', 'summary'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Return JSON verdict.' }],
+          reasoning_budget: 0,
+          response_format: {
+            type: 'json_schema',
+            json_schema: { name: 'subset_fallback_check', strict: true, schema },
+          },
+        })
+        const prefixEnum = (
+          await request({
+            op: 'tokenize',
+            content: '{"verdict":',
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-subset-fallback-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab)
+          const clearMagic = Buffer.alloc(4)
+          const writeLogits = () => {
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+          }
+          const readU32 = (rel: number): number => {
+            const buf = Buffer.alloc(4)
+            readSync(fd, buf, 0, 4, tokenOffset + rel)
+            return buf.readUInt32LE(0)
+          }
+          const readSubset = (): number[] => {
+            const count = readU32(grammarSubsetCountRel)
+            if (count === 0) {
+              return []
+            }
+            const buf = Buffer.alloc(count * 4)
+            readSync(fd, buf, 0, buf.length, tokenOffset + grammarSubsetIdsRel)
+            return Array.from({ length: count }, (_, i) =>
+              buf.readUInt32LE(i * 4),
+            )
+          }
+          const advanceToEnum = async () => {
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+              reasoning_budget: 0,
+            })
+            for (const tok of prefixEnum) {
+              logits.fill(-100)
+              logits[tok] = 100
+              writeLogits()
+              assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+            }
+          }
+
+          await advanceToEnum()
+          const exactSubset = readSubset()
+          assert.ok(
+            exactSubset.length >= 2 && exactSubset.length <= 128,
+            `Expected exact subset in [2, 128] before enum value, got ${exactSubset.length}`,
+          )
+          const allowedLo = exactSubset[0]!
+          const allowedHi = exactSubset[exactSubset.length - 1]!
+          assert.ok(allowedLo < allowedHi)
+
+          const allowedSet = new Set(exactSubset)
+          const disallowedIds: number[] = []
+          for (let id = 0; id < vocab && disallowedIds.length < 520; id++) {
+            if (!allowedSet.has(id)) {
+              disallowedIds.push(id)
+            }
+          }
+          assert.equal(disallowedIds.length, 520)
+
+          // Case 1: All Top-512 logits are grammar-rejected; allowedHi > allowedLo outside Top-512.
+          logits.fill(-100)
+          for (let i = 0; i < disallowedIds.length; i++) {
+            logits[disallowedIds[i]!] = 200 - i * 0.1
+          }
+          logits[allowedLo] = -10
+          logits[allowedHi] = -5
+          writeLogits()
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: allowedHi,
+          })
+
+          // Case 2: Exact tie outside Top-512 must pick the lower token ID (0-ULP greedy contract).
+          await advanceToEnum()
+          logits.fill(-100)
+          for (let i = 0; i < disallowedIds.length; i++) {
+            logits[disallowedIds[i]!] = 200 - i * 0.1
+          }
+          logits[allowedLo] = -5
+          logits[allowedHi] = -5
+          writeLogits()
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: allowedLo,
+          })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
   })
 }
 

@@ -7,7 +7,7 @@ const DEFAULT_MODEL_WINDOW_BYTES = 12 * 1024 ** 3
 const DEFAULT_DRAFT_MODEL_BASE = 0x4_00_00_00_00
 const DEFAULT_DRAFT_CACHE_BASE = 0x4_40_00_00_00
 
-export type ModelFamilyId = 'qwen35' | 'gemma4'
+export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
 
 export type MoeRouterGating = 'softmax' | 'sigmoid'
 
@@ -252,11 +252,76 @@ export const GEMMA4_PROFILE: ModelFamilyProfile = Object.freeze({
   moe: null,
 })
 
+const MOE_FULL_LAYERS = 16
+const MOE_ATTN_HEADS = 16
+const MOE_KV_HEADS = 16
+const MOE_HEAD_DIM = 128
+const MOE_KV_DIM = MOE_KV_HEADS * MOE_HEAD_DIM
+
+export const MOE_PROFILE: ModelFamilyProfile = Object.freeze({
+  id: 'moe',
+  kernelFamilyId: 3,
+  displayName: 'OLMoE-1B-7B / Qwen3-MoE',
+  architectures: Object.freeze([
+    'olmoe',
+    'qwen3moe',
+    'qwen3_moe',
+    'qwen35moe',
+    'moe',
+  ]),
+  context: 4096,
+  defaultContext: 4096,
+  vocabSize: 50_304,
+  prefixCacheAbi: 'moe-ram-v1',
+  prefixCheckpointTokens: 16,
+  defaultStopTokenIds: new Set([50_279, 151_645, 151_643]),
+  defaultEndoftextTokenId: 50_279,
+  defaultEndoftextText: '<|endoftext|>',
+  thinkStartTag: null,
+  thinkEndTag: null,
+  defaultEndThinkTokenId: null,
+  pinnedModelDigest: null,
+  modelWindowBytes: DEFAULT_MODEL_WINDOW_BYTES,
+  draftModelBase: DEFAULT_DRAFT_MODEL_BASE,
+  draftCacheBase: DEFAULT_DRAFT_CACHE_BASE,
+  cache: Object.freeze({
+    fullLayers: MOE_FULL_LAYERS,
+    localLayers: 0,
+    attnHeads: MOE_ATTN_HEADS,
+    kvHeads: MOE_KV_HEADS,
+    headDim: MOE_HEAD_DIM,
+    kvDim: MOE_KV_DIM,
+    localCheckpointBytes: 0,
+    localStateCopies: 0,
+    specScratchBytes: 0,
+    ramCacheSlots: 0,
+    ramCacheMaxTokens: 0,
+    ramSlotKvStride: 0,
+    ramSlotKvBytes: 0,
+    ramSlotBytes: 0,
+    ramSlotIds: Object.freeze([]),
+    headSliceCount: MOE_FULL_LAYERS * 2 * MOE_KV_HEADS,
+    headRowBytes: MOE_HEAD_DIM * 2,
+  }),
+  mtp: null,
+  moe: Object.freeze({
+    numExperts: 64,
+    activeExperts: 8,
+    expertFfnDim: 1024,
+    sharedExpertDim: 0,
+    routerGating: 'softmax',
+    normTopkProb: false,
+    hasRouterBias: false,
+    maxModelBytes: 6 * 1024 ** 3,
+  }),
+})
+
 export const MODEL_FAMILY_PROFILES: Readonly<
   Record<ModelFamilyId, ModelFamilyProfile>
 > = Object.freeze({
   qwen35: QWEN35_PROFILE,
   gemma4: GEMMA4_PROFILE,
+  moe: MOE_PROFILE,
 })
 
 export const DEFAULT_MODEL_FAMILY_PROFILE: ModelFamilyProfile = QWEN35_PROFILE

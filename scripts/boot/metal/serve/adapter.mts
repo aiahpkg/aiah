@@ -24,6 +24,23 @@ import type { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 
 import {
+  ContinuousBatchScheduler,
+  DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_MAX_QUEUE_SIZE,
+  MAX_CONCURRENT_REQUESTS,
+  ServerBusyError,
+} from './batch-scheduler.mts'
+import type {
+  BatchSlotHandle,
+  BatchStepResult,
+  BatchWaveStats,
+  ContinuousBatchExecutor,
+  ContinuousBatchOptions,
+  ContinuousBatchRunResult,
+  ContinuousBatchSubmitOptions,
+  ContinuousBatchTelemetry,
+} from './batch-scheduler.mts'
+import {
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
   DEFAULT_CONTEXT,
@@ -175,6 +192,33 @@ export type SpawnLike = (
   options: SpawnOptions,
 ) => ChildProcess
 
+export {
+  ContinuousBatchScheduler,
+  DEFAULT_COALESCE_WINDOW_MS,
+  DEFAULT_MAX_QUEUE_SIZE,
+  MAX_CONCURRENT_REQUESTS,
+  ServerBusyError,
+}
+export type {
+  BatchSlotHandle,
+  BatchStepResult,
+  BatchWaveStats,
+  ContinuousBatchExecutor,
+  ContinuousBatchOptions,
+  ContinuousBatchRunResult,
+  ContinuousBatchSubmitOptions,
+  ContinuousBatchTelemetry,
+}
+
+export interface BatchCompletionRequest {
+  readonly validated: ValidatedCompletionBody
+  readonly tokens: readonly number[]
+  readonly count: number
+  readonly promptOpensThink: boolean
+  readonly reuseCheckpoint: number
+  readonly saveCheckpoint: number
+}
+
 export interface MetalAdapterOptions {
   guestDir: string
   model?: string | null | undefined
@@ -207,6 +251,13 @@ export interface MetalAdapterOptions {
   stderrWrite?: ((s: string) => void) | undefined
   nodeBin?: string | undefined
   kvmBin?: string | null | undefined
+  maxConcurrentRequests?: number | undefined
+  maxBatchQueueSize?: number | undefined
+  batchCoalesceWindowMs?: number | undefined
+  batchExecutor?:
+    | ContinuousBatchExecutor<BatchCompletionRequest, number>
+    | undefined
+  onBatchWave?: ((stats: BatchWaveStats) => void) | undefined
 }
 
 export interface MetalAdapterInitOptions {
@@ -518,6 +569,10 @@ function delay(ms: number): Promise<void> {
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100
 }
 
 function formatErrorMessage(error: unknown): string {
@@ -940,6 +995,69 @@ function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
     return null
   }
   return rawTokens as number[]
+}
+
+function resolveMaxConcurrentRequests(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.maxConcurrentRequests !== undefined &&
+    Number.isFinite(options.maxConcurrentRequests)
+  ) {
+    return Math.max(
+      1,
+      Math.min(MAX_CONCURRENT_REQUESTS, Math.trunc(options.maxConcurrentRequests)),
+    )
+  }
+  const raw = env['AIAH_METAL_MAX_BATCH']?.trim()
+  if (raw !== undefined && DECIMAL_RE.test(raw)) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 1) {
+      return Math.max(1, Math.min(MAX_CONCURRENT_REQUESTS, parsed))
+    }
+  }
+  return 1
+}
+
+function resolveBatchQueueSize(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.maxBatchQueueSize !== undefined &&
+    Number.isFinite(options.maxBatchQueueSize)
+  ) {
+    return Math.max(0, Math.trunc(options.maxBatchQueueSize))
+  }
+  const raw = env['AIAH_METAL_MAX_BATCH_QUEUE']?.trim()
+  if (raw !== undefined && DECIMAL_RE.test(raw)) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isSafeInteger(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+  return DEFAULT_MAX_QUEUE_SIZE
+}
+
+function resolveBatchCoalesceWindowMs(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    options.batchCoalesceWindowMs !== undefined &&
+    Number.isFinite(options.batchCoalesceWindowMs)
+  ) {
+    return Math.max(0, options.batchCoalesceWindowMs)
+  }
+  const raw = env['AIAH_METAL_BATCH_COALESCE_MS']?.trim()
+  if (raw !== undefined && raw.length > 0) {
+    const parsed = Number(raw)
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed
+    }
+  }
+  return DEFAULT_COALESCE_WINDOW_MS
 }
 
 function resolveRuntimeIo(
@@ -1644,10 +1762,23 @@ export class MetalAdapter {
   readonly prefixCache: PrefixCacheManager
   readonly lock = new AsyncLock()
   readonly transactionLock = new AsyncLock()
+  readonly maxConcurrentRequests: number
 
   lockTimeoutMs: number
   draftModelPath: string | null
   lastPromptOpensThink = false
+
+  private readonly _batchExecutor:
+    | ContinuousBatchExecutor<BatchCompletionRequest, number>
+    | undefined
+  private readonly _batchScheduler: ContinuousBatchScheduler<
+    BatchCompletionRequest,
+    number
+  > | null
+  private readonly _batchFallbackBuffers = new Map<
+    string,
+    { readonly tokens: readonly number[]; cursor: number }
+  >()
 
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
@@ -1680,6 +1811,7 @@ export class MetalAdapter {
   private _endThinkTokenId: number | null
 
   private _tokenizer: TokenizerClient | TokenizerFn | null
+  private _modelBytes = 0
   private _initialized = false
   private _closing = false
   private _persistentPrefixLoaded = false
@@ -1814,7 +1946,45 @@ export class MetalAdapter {
       isMtpActive: () => this.isMtpActive(),
       warmBridge: this._createWarmBridge(),
     })
+    this.maxConcurrentRequests = resolveMaxConcurrentRequests(
+      options,
+      this._env,
+    )
+    this._batchExecutor = options.batchExecutor
+    this._batchScheduler = this._createBatchScheduler(options)
     this._applyTokenizerModelInfo()
+  }
+
+  private _createBatchScheduler(
+    options: MetalAdapterOptions,
+  ): ContinuousBatchScheduler<BatchCompletionRequest, number> | null {
+    if (this.maxConcurrentRequests <= 1) {
+      return null
+    }
+    return new ContinuousBatchScheduler<BatchCompletionRequest, number>(
+      {
+        executeWave: batch => this.executeBatchWave(batch),
+        onSlotRelease: (handle, reason) =>
+          this._onBatchSlotRelease(handle, reason),
+      },
+      {
+        maxBatchSize: this.maxConcurrentRequests,
+        maxQueueSize: resolveBatchQueueSize(options, this._env),
+        coalesceWindowMs: resolveBatchCoalesceWindowMs(options, this._env),
+        onWave: options.onBatchWave,
+      },
+    )
+  }
+
+  get batchScheduler(): ContinuousBatchScheduler<
+    BatchCompletionRequest,
+    number
+  > | null {
+    return this._batchScheduler
+  }
+
+  getBatchTelemetry(): ContinuousBatchTelemetry | null {
+    return this._batchScheduler?.getTelemetry() ?? null
   }
 
   get profile(): ModelFamilyProfile {
@@ -1976,6 +2146,8 @@ export class MetalAdapter {
 
   async close(): Promise<void> {
     this._closing = true
+    this._batchScheduler?.close()
+    this._batchFallbackBuffers.clear()
     this._notifyPrefixWaitCeilingWaiters()
     this._cancelScheduledBackgroundHydration()
     await this._awaitBackgroundHydration()
@@ -2313,6 +2485,9 @@ export class MetalAdapter {
     body: unknown,
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
+    if (this._batchScheduler !== null) {
+      return await this._completionBatched(body, callbacks)
+    }
     const acquired = await this.transactionLock.acquire(this.lockTimeoutMs)
     if (!acquired) {
       throw new AdapterError('The metal guest is busy', 503, 'server_busy')
@@ -2335,6 +2510,147 @@ export class MetalAdapter {
     }
   }
 
+  protected async executeBatchWave(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<ReadonlyArray<BatchStepResult<number>>> {
+    if (this._batchExecutor !== undefined) {
+      return await this._batchExecutor.executeWave(batch)
+    }
+    const results: Array<BatchStepResult<number>> = []
+    for (const handle of batch) {
+      let state = this._batchFallbackBuffers.get(handle.requestId)
+      if (state === undefined) {
+        const generated = await this.generate(
+          handle.request.tokens,
+          handle.request.count,
+          {},
+        )
+        state = { tokens: generated, cursor: 0 }
+        this._batchFallbackBuffers.set(handle.requestId, state)
+      }
+      const idx = state.cursor
+      if (idx >= state.tokens.length) {
+        results.push({
+          token: this._endoftextTokenId,
+          done: true,
+          finishReason: 'stop',
+        })
+        continue
+      }
+      const token = state.tokens[idx]!
+      state.cursor = idx + 1
+      const isStop = this._stopTokenIds.has(token)
+      const isLast = state.cursor >= state.tokens.length
+      results.push({
+        token,
+        done: isStop || isLast,
+        finishReason: isStop
+          ? 'stop'
+          : isLast && state.tokens.length >= handle.request.count
+            ? 'length'
+            : 'stop',
+      })
+    }
+    return results
+  }
+
+  private async _onBatchSlotRelease(
+    handle: BatchSlotHandle<BatchCompletionRequest>,
+    reason: 'completed' | 'cancelled' | 'error',
+  ): Promise<void> {
+    this._batchFallbackBuffers.delete(handle.requestId)
+    if (this._batchExecutor?.onSlotRelease !== undefined) {
+      await this._batchExecutor.onSlotRelease(handle, reason)
+    }
+  }
+
+  private async _tokenizePromptSerialized(
+    validated: ValidatedCompletionBody,
+  ): Promise<{ readonly tokens: number[]; readonly promptOpensThink: boolean }> {
+    const tokAcquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!tokAcquired) {
+      throw new ServerBusyError('The metal guest is busy')
+    }
+    try {
+      const tokens = await this.tokenizePrompt(
+        validated.messages,
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.parallelToolCalls,
+      )
+      return { tokens, promptOpensThink: this.lastPromptOpensThink }
+    } finally {
+      this.transactionLock.release()
+    }
+  }
+
+  private async _completionBatched(
+    body: unknown,
+    callbacks?: CompletionCallbacks,
+  ): Promise<CompletionResult> {
+    const scheduler = this._batchScheduler!
+    const validated = validateCompletionBody(body, this._vocabSize)
+    if (callbacks?.signal?.aborted) {
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    const { tokens, promptOpensThink } =
+      await this._tokenizePromptSerialized(validated)
+    if (callbacks?.signal?.aborted) {
+      throw new AdapterError('Client disconnected', 499, 'client_cancelled')
+    }
+    const count = resolveCompletionBudget(
+      validated,
+      tokens.length,
+      this.context,
+    )
+    const req: CompletionRequestContext = {
+      validated,
+      tokens,
+      count,
+      promptOpensThink,
+      reuseCheckpoint: 0,
+      saveCheckpoint: 0,
+      prefixWaitMs: 0,
+      onText: callbacks?.onText,
+      onTool: callbacks?.onTool,
+      signal: callbacks?.signal,
+    }
+    const tracker = new CompletionStreamTracker(this, req)
+    const inspectEachToken =
+      validated.stopSequences.length > 0 ||
+      tracker.canStreamText ||
+      (validated.tools.length > 0 &&
+        validated.toolChoice !== 'none' &&
+        req.onTool !== undefined)
+    const emittedTokens: number[] = []
+    const batchReq: BatchCompletionRequest = {
+      validated,
+      tokens,
+      count,
+      promptOpensThink,
+      reuseCheckpoint: 0,
+      saveCheckpoint: 0,
+    }
+    const runResult = await scheduler.submit(batchReq, {
+      startPos: tokens.length,
+      maxTokens: count,
+      signal: callbacks?.signal,
+      onToken: async token => {
+        emittedTokens.push(token)
+        if (this._stopTokenIds.has(token)) {
+          return false
+        }
+        if (inspectEachToken) {
+          const shouldStop = await tracker.emitProgress(emittedTokens)
+          return !shouldStop
+        }
+        return true
+      },
+    })
+    return await this._assembleCompletionResult(req, tracker, runResult.tokens)
+  }
+
   private _resolveKvmBin(): string | null {
     if (this._kvmBin !== undefined) {
       return this._kvmBin
@@ -2346,6 +2662,8 @@ export class MetalAdapter {
   private _refreshModelMetadata(modelPath: string): void {
     const identity = getModelIdentity(modelPath)
     const modelSize = Number(identity[2])
+    this._modelBytes =
+      Number.isFinite(modelSize) && modelSize > 0 ? modelSize : 0
     this.prefixCache.prefixModelIdentity = identity
     this.prefixCache.highRamBytes = CACHE_ALIAS_BYTES
     this.prefixCache.checkpointMarkerOffset = checkpointMarkerOffset(modelSize)
@@ -2354,6 +2672,23 @@ export class MetalAdapter {
       modelSize,
       this._profile,
     )
+  }
+
+  private _resolveModelBytes(): number {
+    if (this._modelBytes > 0) {
+      return this._modelBytes
+    }
+    if (this.modelPath === null) {
+      return 0
+    }
+    try {
+      const size = statSync(this.modelPath).size
+      if (Number.isFinite(size) && size > 0) {
+        this._modelBytes = size
+        return size
+      }
+    } catch {}
+    return 0
   }
 
   private _allocateHighRam(): void {
@@ -4321,7 +4656,45 @@ export class MetalAdapter {
     throw error
   }
 
+  private _attachRooflineTelemetry(
+    telemetry: Record<string, unknown>,
+    ctx: GenerateRunContext,
+    totalMs: number,
+    prefillSuffixTokens: number,
+  ): void {
+    telemetry['decode_tok_s'] =
+      totalMs > 0 ? round1((ctx.generated.length * 1000) / totalMs) : 0
+    if (ctx.specEvents > 0) {
+      telemetry['spec_accept_avg'] = round2(
+        (ctx.specAcceptedDrafts + ctx.specEvents) / ctx.specEvents,
+      )
+    }
+    if (ctx.draftDrafted > 0) {
+      telemetry['draft_hit_pct'] = round1(
+        (ctx.draftAccepted * 100) / ctx.draftDrafted,
+      )
+    }
+    const modelBytes = this._resolveModelBytes()
+    const activeMs = Math.max(
+      1,
+      totalMs - ctx.prefixWaitMs - (ctx.warmWaitMs ?? 0),
+    )
+    if (modelBytes > 0 && activeMs > 0) {
+      const prefillPasses = Math.max(1, Math.ceil(prefillSuffixTokens / 128))
+      const specTokens =
+        ctx.specEvents > 0 ? ctx.specAcceptedDrafts + ctx.specEvents : 0
+      const singleTokSteps = Math.max(0, ctx.generated.length - specTokens - 1)
+      const weightBytesRead =
+        (ctx.specEvents + prefillPasses + singleTokSteps) * modelBytes
+      telemetry['est_dram_gb_s'] = round1(
+        weightBytesRead / 1e9 / (activeMs / 1000),
+      )
+    }
+  }
+
   private _emitTelemetry(ctx: GenerateRunContext): void {
+    const prefillSuffixTokens = ctx.tokens.length - ctx.reuseCheckpoint
+    const totalMs = round1(performance.now() - ctx.startedAt)
     const telemetry: Record<string, unknown> = {
       input_tokens: ctx.tokens.length,
       first_token_ms: ctx.firstTokenMs,
@@ -4333,8 +4706,8 @@ export class MetalAdapter {
       saved_prefix_tokens: ctx.skipSlot0Save
         ? ctx.saveCheckpoint
         : ctx.lastSaved,
-      prefill_suffix_tokens: ctx.tokens.length - ctx.reuseCheckpoint,
-      total_ms: round1(performance.now() - ctx.startedAt),
+      prefill_suffix_tokens: prefillSuffixTokens,
+      total_ms: totalMs,
       vcpus: ctx.vcpus,
       isa: ctx.isa,
       warm_guest: ctx.useWarm,
@@ -4352,6 +4725,7 @@ export class MetalAdapter {
       telemetry['draft_accepted'] = ctx.draftAccepted
       telemetry['draft_drafted'] = ctx.draftDrafted
     }
+    this._attachRooflineTelemetry(telemetry, ctx, totalMs, prefillSuffixTokens)
     if (ctx.reuseSlot > 0) {
       telemetry['reuse_slot'] = ctx.reuseSlot
     }
@@ -4795,4 +5169,230 @@ export class MetalAdapter {
     }
     this.invalidatePrefixCache()
   }
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+interface RooflineRowMetrics {
+  readonly tokens: number
+  readonly wallMs: number
+  readonly tokS: number
+  readonly specEvents: number
+  readonly specAcceptedDrafts: number | null
+  readonly specAcceptAvg: number | null
+  readonly draftAccepted: number
+  readonly draftDrafted: number
+  readonly draftHitPct: number | null
+  readonly estDramGbS: number | null
+  readonly activeMs: number
+}
+
+interface RooflineTotals {
+  tokens: number
+  wallMs: number
+  specEvents: number
+  specEmitted: number
+  draftAccepted: number
+  draftDrafted: number
+  draftHitPctSum: number
+  draftHitPctCount: number
+  dramWeightedSum: number
+  dramWeightMs: number
+}
+
+function extractRooflineRow(rec: Record<string, unknown>): RooflineRowMetrics {
+  const tokens = finiteNumber(rec['output_tokens']) ?? 0
+  const wallMs = finiteNumber(rec['total_ms']) ?? 0
+  const tokS =
+    finiteNumber(rec['decode_tok_s']) ??
+    (wallMs > 0 ? round1((tokens * 1000) / wallMs) : 0)
+  const specEvents = finiteNumber(rec['spec_events']) ?? 0
+  const specAcceptedDrafts = finiteNumber(rec['spec_accepted_drafts'])
+  const specAcceptAvg =
+    finiteNumber(rec['spec_accept_avg']) ??
+    (specEvents > 0 && specAcceptedDrafts !== null
+      ? round2((specAcceptedDrafts + specEvents) / specEvents)
+      : null)
+  const draftAccepted = finiteNumber(rec['draft_accepted']) ?? 0
+  const draftDrafted = finiteNumber(rec['draft_drafted']) ?? 0
+  const draftHitPct =
+    finiteNumber(rec['draft_hit_pct']) ??
+    (draftDrafted > 0 ? round1((draftAccepted * 100) / draftDrafted) : null)
+  const estDramGbS = finiteNumber(rec['est_dram_gb_s'])
+  const prefixWaitMs = finiteNumber(rec['prefix_wait_ms']) ?? 0
+  const warmWaitMs = finiteNumber(rec['warm_wait_ms']) ?? 0
+  const activeMs = Math.max(1, wallMs - prefixWaitMs - warmWaitMs)
+  return {
+    tokens,
+    wallMs,
+    tokS,
+    specEvents,
+    specAcceptedDrafts,
+    specAcceptAvg,
+    draftAccepted,
+    draftDrafted,
+    draftHitPct,
+    estDramGbS,
+    activeMs,
+  }
+}
+
+function accumulateRooflineTotals(
+  totals: RooflineTotals,
+  row: RooflineRowMetrics,
+): void {
+  totals.tokens += row.tokens
+  totals.wallMs += row.wallMs
+  if (row.specEvents > 0) {
+    totals.specEvents += row.specEvents
+    if (row.specAcceptedDrafts !== null) {
+      totals.specEmitted += row.specAcceptedDrafts + row.specEvents
+    } else if (row.specAcceptAvg !== null) {
+      totals.specEmitted += row.specAcceptAvg * row.specEvents
+    }
+  }
+  if (row.draftDrafted > 0) {
+    totals.draftAccepted += row.draftAccepted
+    totals.draftDrafted += row.draftDrafted
+  }
+  if (row.draftHitPct !== null) {
+    totals.draftHitPctSum += row.draftHitPct
+    totals.draftHitPctCount += 1
+  }
+  if (row.estDramGbS !== null) {
+    totals.dramWeightedSum += row.estDramGbS * row.activeMs
+    totals.dramWeightMs += row.activeMs
+  }
+}
+
+function formatRooflineCells(
+  label: string,
+  tokens: number,
+  wallMs: number,
+  tokS: number,
+  specEvents: number,
+  specAcceptAvg: number | null,
+  draftHitPct: number | null,
+  estDramGbS: number | null,
+): string[] {
+  return [
+    label,
+    String(Math.round(tokens)),
+    wallMs.toFixed(1),
+    tokS.toFixed(1),
+    specEvents > 0 ? String(Math.round(specEvents)) : '-',
+    specAcceptAvg !== null ? specAcceptAvg.toFixed(2) : '-',
+    draftHitPct !== null ? `${draftHitPct.toFixed(1)}%` : '-',
+    estDramGbS !== null ? estDramGbS.toFixed(1) : '-',
+  ]
+}
+
+function formatRooflineTotalsCells(totals: RooflineTotals): string[] {
+  const roundedWallMs = round1(totals.wallMs)
+  const totalTokS =
+    roundedWallMs > 0 ? round1((totals.tokens * 1000) / roundedWallMs) : 0
+  const totalSpecAcceptAvg =
+    totals.specEvents > 0
+      ? round2(totals.specEmitted / totals.specEvents)
+      : null
+  const totalDraftHitPct =
+    totals.draftDrafted > 0
+      ? round1((totals.draftAccepted * 100) / totals.draftDrafted)
+      : totals.draftHitPctCount > 0
+        ? round1(totals.draftHitPctSum / totals.draftHitPctCount)
+        : null
+  const totalEstDramGbS =
+    totals.dramWeightMs > 0
+      ? round1(totals.dramWeightedSum / totals.dramWeightMs)
+      : null
+  return formatRooflineCells(
+    'Total',
+    totals.tokens,
+    roundedWallMs,
+    totalTokS,
+    totals.specEvents,
+    totalSpecAcceptAvg,
+    totalDraftHitPct,
+    totalEstDramGbS,
+  )
+}
+
+function renderRooflineTable(
+  headers: readonly string[],
+  rows: ReadonlyArray<readonly string[]>,
+): string {
+  const widths = headers.map((header, col) =>
+    Math.max(header.length, 3, ...rows.map(row => row[col]!.length)),
+  )
+  const formatRow = (cells: readonly string[]): string =>
+    `| ${cells
+      .map((cell, col) =>
+        col === 0 ? cell.padEnd(widths[col]!) : cell.padStart(widths[col]!),
+      )
+      .join(' | ')} |`
+  const separator = `| ${widths
+    .map((width, col) =>
+      col === 0 ? `:${'-'.repeat(width - 1)}` : `${'-'.repeat(width - 1)}:`,
+    )
+    .join(' | ')} |`
+  return [formatRow(headers), separator, ...rows.map(formatRow)].join('\n')
+}
+
+/**
+ * Formats a compact Markdown/terminal Roofline X-Ray summary table from
+ * `metal-generation` telemetry records.
+ */
+export function formatRooflineXRay(
+  records: ReadonlyArray<Record<string, unknown>>,
+): string {
+  if (records.length === 0) {
+    return ''
+  }
+
+  const headers = [
+    'Call',
+    'Tokens',
+    'Wall ms',
+    'tok/s',
+    'Spec',
+    'Avg Accept',
+    'Draft Hit %',
+    'Est DRAM GB/s',
+  ] as const
+
+  const totals: RooflineTotals = {
+    tokens: 0,
+    wallMs: 0,
+    specEvents: 0,
+    specEmitted: 0,
+    draftAccepted: 0,
+    draftDrafted: 0,
+    draftHitPctSum: 0,
+    draftHitPctCount: 0,
+    dramWeightedSum: 0,
+    dramWeightMs: 0,
+  }
+
+  const rows: string[][] = []
+  for (let i = 0; i < records.length; i++) {
+    const row = extractRooflineRow(records[i]!)
+    accumulateRooflineTotals(totals, row)
+    rows.push(
+      formatRooflineCells(
+        String(i + 1),
+        row.tokens,
+        row.wallMs,
+        row.tokS,
+        row.specEvents,
+        row.specAcceptAvg,
+        row.draftHitPct,
+        row.estDramGbS,
+      ),
+    )
+  }
+  rows.push(formatRooflineTotalsCells(totals))
+
+  return renderRooflineTable(headers, rows)
 }
