@@ -5,6 +5,10 @@ import { execFileSync } from 'node:child_process'
 import { isMainModule } from '../../src/is-main-module.mts'
 import { readJsonResponse } from '../../src/json/response.mts'
 import {
+  formatProofCommentBadge,
+  parseInferenceProof,
+} from '../../src/proof.mts'
+import {
   collectVerifiedFindings,
   formatVerifiedFinding,
   readChanges,
@@ -19,6 +23,24 @@ export interface PublishOptions {
   expectedHead: string
   token: string
   local?: boolean
+  /**
+   * Optional verified `X-Aiah-Proof` header value to render as a compact
+   * verifiable badge (`0-ULP verified · sha256:... · <isa>`) in the PR comment.
+   */
+  proofHeader?: string | undefined
+}
+
+export function renderProofBadgeSection(
+  proofHeader: string | undefined,
+): string | undefined {
+  if (!proofHeader) {
+    return undefined
+  }
+  const parsed = parseInferenceProof(proofHeader)
+  if (parsed === null) {
+    return undefined
+  }
+  return formatProofCommentBadge(parsed)
 }
 
 type ExistingReview = {
@@ -165,6 +187,7 @@ export async function publishVerifiedReview(
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
+  const proofSection = renderProofBadgeSection(options.proofHeader)
   const body = [
     marker,
     '### Aiah verified findings',
@@ -176,6 +199,7 @@ export async function publishVerifiedReview(
     `| ${supported} | ${unverified.length} | ${changes.gaps.length} |`,
     '',
     '<pre>' + evidence + '</pre>',
+    ...(proofSection !== undefined ? ['', proofSection] : []),
   ].join('\n')
   assert(
     Buffer.byteLength(body) <= 60_000,
@@ -226,7 +250,16 @@ export function readLocalPublishOptions(
     },
     cwd,
   )
-  return { ...refs, repository, pull, expectedHead, token, local: true }
+  const proofHeader = process.env.AIAH_PROOF_HEADER?.trim() || undefined
+  return {
+    ...refs,
+    repository,
+    pull,
+    expectedHead,
+    token,
+    local: true,
+    ...(proofHeader !== undefined ? { proofHeader } : {}),
+  }
 }
 
 if (isMainModule(import.meta.url)) {
@@ -235,6 +268,7 @@ if (isMainModule(import.meta.url)) {
     mode === undefined || mode === '--local',
     'Use --local PR HEAD to publish from a local checkout',
   )
+  const proofHeader = process.env.AIAH_PROOF_HEADER?.trim() || undefined
   const options =
     mode === '--local'
       ? readLocalPublishOptions(pull, head)
@@ -245,6 +279,7 @@ if (isMainModule(import.meta.url)) {
           head: process.env.REVIEW_HEAD_SHA ?? '',
           expectedHead: process.env.EXPECTED_HEAD ?? '',
           token: process.env.GH_TOKEN ?? '',
+          ...(proofHeader !== undefined ? { proofHeader } : {}),
         }
   delete process.env.GH_TOKEN
   delete process.env.GITHUB_TOKEN

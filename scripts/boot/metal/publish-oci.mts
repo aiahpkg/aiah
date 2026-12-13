@@ -6,10 +6,88 @@
 // Pushes config + manifest with weight-coupling annotations and emits guest.pin.
 // Uses only Node built-in modules so the publish job needs no repo checkout or Docker.
 import { createHash } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { appendFile, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
+
+export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
+
+interface OciFamilyMeta {
+  readonly id: ModelFamilyId
+  readonly architectures: readonly string[]
+  readonly defaultTag: string
+  readonly prefixCacheAbi: string
+  readonly hasMtp: boolean
+}
+
+// Self-contained family metadata so publish-oci.mts runs 100% standalone
+// (zero relative repo imports; the CI publish job downloads only this file).
+const OCI_FAMILY_META: Readonly<Record<ModelFamilyId, OciFamilyMeta>> =
+  Object.freeze({
+    qwen35: Object.freeze({
+      id: 'qwen35',
+      architectures: Object.freeze(['qwen35', 'qwen3_5', 'qwen3.5']),
+      defaultTag: 'gemma-metal',
+      prefixCacheAbi: 'qwen35-4b-q6_k-prefix-v5',
+      hasMtp: true,
+    }),
+    gemma4: Object.freeze({
+      id: 'gemma4',
+      architectures: Object.freeze(['gemma4', 'gemma4e']),
+      defaultTag: 'gemma4-metal',
+      prefixCacheAbi: 'gemma4-e2b-prefix-v1',
+      hasMtp: false,
+    }),
+    moe: Object.freeze({
+      id: 'moe',
+      architectures: Object.freeze([
+        'olmoe',
+        'qwen3moe',
+        'qwen3_moe',
+        'qwen35moe',
+        'moe',
+      ]),
+      defaultTag: 'moe-metal',
+      prefixCacheAbi: 'moe-ram-v1',
+      hasMtp: false,
+    }),
+  })
+
+function resolveOciFamilyMeta(familyOrArch?: string | null): OciFamilyMeta {
+  if (
+    familyOrArch === undefined ||
+    familyOrArch === null ||
+    familyOrArch.trim().length === 0
+  ) {
+    return OCI_FAMILY_META.qwen35
+  }
+  const normalized = familyOrArch.trim().toLowerCase()
+  for (const meta of Object.values(OCI_FAMILY_META)) {
+    if (
+      meta.id === normalized ||
+      meta.architectures.some(arch => arch === normalized)
+    ) {
+      return meta
+    }
+  }
+  const supported = Object.keys(OCI_FAMILY_META).join(', ')
+  throw new Error(
+    `Unsupported metal model family or architecture: "${familyOrArch}" (supported: ${supported})`,
+  )
+}
+
+export const OCI_FAMILY_DEFAULT_TAGS: Readonly<Record<ModelFamilyId, string>> =
+  Object.freeze({
+    qwen35: OCI_FAMILY_META.qwen35.defaultTag,
+    gemma4: OCI_FAMILY_META.gemma4.defaultTag,
+    moe: OCI_FAMILY_META.moe.defaultTag,
+  })
+
+export function defaultOciTagForFamily(family: ModelFamilyId): string {
+  return OCI_FAMILY_DEFAULT_TAGS[family]
+}
 
 export interface TarEntryInput {
   name: string
@@ -42,18 +120,21 @@ export interface BuiltOciImage {
   elfSha256: string
   modelSha256: string
   tokenizerSha256: string
+  family?: ModelFamilyId
   mtpSha256?: string
   mtpPinSha256?: string
 }
 
 export interface BuildOciOptions {
+  family?: ModelFamilyId
   includeMtp?: boolean
 }
 
 export interface PublishOptions {
   guestDir: string
   repo: string
-  tag: string
+  tag?: string
+  family?: ModelFamilyId
   token?: string
   actor?: string
   labels?: Record<string, string>
@@ -331,22 +412,108 @@ async function loadMtpArtifacts(
   )
 }
 
+function buildLayer0Entries(params: {
+  elf: Buffer
+  license: Buffer
+  licenseLlama: Buffer | null
+  licenseSmol: Buffer | null
+  licenseGemma4: Buffer | null
+  licenseOlmoe: Buffer | null
+  modelShaRaw: Buffer
+  familyId: ModelFamilyId | undefined
+  mtp: Awaited<ReturnType<typeof loadMtpArtifacts>>
+}): TarEntryInput[] {
+  const entries: TarEntryInput[] = [
+    { name: 'LICENSE', content: params.license, mode: 0o644 },
+  ]
+  const optionalFiles: Array<readonly [string, Buffer | null | undefined]> = [
+    ['LICENSE-llama', params.licenseLlama],
+    ['LICENSE-smolmaxxing', params.licenseSmol],
+    ['LICENSE-gemma4', params.licenseGemma4],
+    ['LICENSE-olmoe', params.licenseOlmoe],
+    ['LICENSE-qwen', params.mtp?.licenseQwen],
+  ]
+  for (const [name, content] of optionalFiles) {
+    if (content) {
+      entries.push({ name, content, mode: 0o644 })
+    }
+  }
+  entries.push(
+    { name: 'aiah-metal.elf', content: params.elf, mode: 0o644 },
+    { name: 'model.sha256', content: params.modelShaRaw, mode: 0o644 },
+  )
+  if (params.familyId !== undefined && params.familyId !== 'qwen35') {
+    entries.push({
+      name: 'model-family.txt',
+      content: Buffer.from(params.familyId + '\n', 'utf8'),
+      mode: 0o644,
+    })
+  }
+  if (params.mtp) {
+    entries.push(
+      {
+        name: 'mtp.sha256',
+        content: Buffer.from(params.mtp.mtpSha256 + '\n', 'utf8'),
+        mode: 0o644,
+      },
+      {
+        name: 'mtp.pin.sha256',
+        content: Buffer.from(params.mtp.mtpPinSha256 + '\n', 'utf8'),
+        mode: 0o644,
+      },
+    )
+  }
+  return entries
+}
+
+function resolveEffectiveIncludeMtp(
+  includeMtp: boolean | undefined,
+  profile: OciFamilyMeta | undefined,
+): boolean | undefined {
+  if (includeMtp !== undefined) {
+    return includeMtp
+  }
+  return profile !== undefined && !profile.hasMtp ? false : undefined
+}
+
 export async function buildOciImageFromGuestDir(
   guestDir: string,
   labels: Record<string, string> = {},
   options: BuildOciOptions = {},
 ): Promise<BuiltOciImage> {
   const root = resolve(guestDir)
-  const [elf, license, licenseLlama, licenseSmol, modelShaRaw, tokenizer, mtp] =
-    await Promise.all([
-      readFile(join(root, 'aiah-metal.elf')),
-      readFile(join(root, 'LICENSE')),
-      readFile(join(root, 'LICENSE-llama')),
-      readFile(join(root, 'LICENSE-smolmaxxing')),
-      readFile(join(root, 'model.sha256')),
-      readFile(join(root, 'aiah-metal-tokenizer')),
-      loadMtpArtifacts(root, options.includeMtp),
-    ])
+  const profile =
+    options.family !== undefined
+      ? resolveOciFamilyMeta(options.family)
+      : undefined
+  const isNonQwen = profile !== undefined && profile.id !== 'qwen35'
+  const effectiveIncludeMtp = resolveEffectiveIncludeMtp(
+    options.includeMtp,
+    profile,
+  )
+  const readRequiredOrOptional = (file: string) =>
+    isNonQwen ? readOptionalFile(file) : readFile(file)
+  const [
+    elf,
+    license,
+    licenseLlama,
+    licenseSmol,
+    licenseGemma4,
+    licenseOlmoe,
+    modelShaRaw,
+    tokenizer,
+    mtp,
+  ] = await Promise.all([
+    readFile(join(root, 'aiah-metal.elf')),
+    readFile(join(root, 'LICENSE')),
+    readRequiredOrOptional(join(root, 'LICENSE-llama')),
+    readRequiredOrOptional(join(root, 'LICENSE-smolmaxxing')),
+    readOptionalFile(join(root, 'LICENSE-gemma4')),
+    readOptionalFile(join(root, 'LICENSE-olmoe')),
+    readFile(join(root, 'model.sha256')),
+    readFile(join(root, 'aiah-metal-tokenizer')),
+    loadMtpArtifacts(root, effectiveIncludeMtp),
+  ])
   const modelSha256 = modelShaRaw.toString('utf8').trim()
   if (!/^[a-f0-9]{64}$/.test(modelSha256)) {
     throw new Error(`Invalid model.sha256 contents: ${modelSha256}`)
@@ -354,31 +521,18 @@ export async function buildOciImageFromGuestDir(
   const elfSha256 = sha256Hex(elf)
   const tokenizerSha256 = sha256Hex(tokenizer)
 
-  // Layer 0: kernel ELF + licenses + model.sha256 (+ mtp.sha256 + mtp.pin.sha256 when MTP included, ~90 KB).
-  const layer0Entries: TarEntryInput[] = [
-    { name: 'LICENSE', content: license, mode: 0o644 },
-    { name: 'LICENSE-llama', content: licenseLlama, mode: 0o644 },
-    { name: 'LICENSE-smolmaxxing', content: licenseSmol, mode: 0o644 },
-    ...(mtp?.licenseQwen
-      ? [{ name: 'LICENSE-qwen', content: mtp.licenseQwen, mode: 0o644 }]
-      : []),
-    { name: 'aiah-metal.elf', content: elf, mode: 0o644 },
-    { name: 'model.sha256', content: modelShaRaw, mode: 0o644 },
-    ...(mtp
-      ? [
-          {
-            name: 'mtp.sha256',
-            content: Buffer.from(mtp.mtpSha256 + '\n', 'utf8'),
-            mode: 0o644,
-          },
-          {
-            name: 'mtp.pin.sha256',
-            content: Buffer.from(mtp.mtpPinSha256 + '\n', 'utf8'),
-            mode: 0o644,
-          },
-        ]
-      : []),
-  ]
+  // Layer 0: kernel ELF + licenses + model.sha256 (+ model-family.txt for non-qwen35, + mtp digests when MTP included).
+  const layer0Entries = buildLayer0Entries({
+    elf,
+    license,
+    licenseLlama,
+    licenseSmol,
+    licenseGemma4,
+    licenseOlmoe,
+    modelShaRaw,
+    familyId: profile?.id,
+    mtp,
+  })
   const layer0Tar = buildTar(layer0Entries)
   const layer0Gz = buildDeterministicGzip(layer0Tar)
 
@@ -457,6 +611,12 @@ export async function buildOciImageFromGuestDir(
   const manifestAnnotations: Record<string, string> = {
     ...labels,
     'org.aiah.model.sha256': modelSha256,
+    ...(profile !== undefined
+      ? {
+          'org.aiah.model.family': profile.id,
+          'org.aiah.prefix.abi': profile.prefixCacheAbi,
+        }
+      : {}),
     ...(mtp
       ? {
           'org.aiah.mtp.sha256': mtp.mtpSha256,
@@ -490,6 +650,7 @@ export async function buildOciImageFromGuestDir(
     elfSha256,
     modelSha256,
     tokenizerSha256,
+    ...(profile !== undefined ? { family: profile.id } : {}),
     ...(mtp
       ? { mtpSha256: mtp.mtpSha256, mtpPinSha256: mtp.mtpPinSha256 }
       : {}),
@@ -614,11 +775,52 @@ async function ensureBlobUploaded(
   return true
 }
 
+async function putOciManifest(params: {
+  registryBase: string
+  repo: string
+  tag: string
+  bearer: string
+  built: BuiltOciImage
+  fetchImpl: typeof fetch
+}): Promise<string> {
+  const { registryBase, repo, tag, bearer, built, fetchImpl } = params
+  const manifestRes = await fetchImpl(
+    `${registryBase}/v2/${repo}/manifests/${tag}`,
+    {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${bearer}`,
+        'Content-Type': 'application/vnd.oci.image.manifest.v1+json',
+        'Content-Length': String(built.manifestBytes.length),
+      },
+      body: new Uint8Array(built.manifestBytes),
+      signal: AbortSignal.timeout(30_000),
+    },
+  )
+  if (manifestRes.status !== 201) {
+    throw new Error(
+      `GHCR manifest PUT failed: HTTP ${manifestRes.status} ${await manifestRes.text()}`,
+    )
+  }
+  const serverDigest =
+    manifestRes.headers.get('docker-content-digest') ?? built.manifestDigest
+  if (!/^sha256:[0-9a-f]{64}$/.test(serverDigest)) {
+    throw new Error(`Invalid Docker-Content-Digest header: ${serverDigest}`)
+  }
+  if (serverDigest !== built.manifestDigest) {
+    throw new Error(
+      `Manifest digest mismatch: registry returned ${serverDigest}, local computed ${built.manifestDigest}`,
+    )
+  }
+  return serverDigest
+}
+
 export async function publishOciImage(options: PublishOptions) {
   const {
     guestDir,
     repo,
-    tag,
+    family,
+    tag = family !== undefined ? defaultOciTagForFamily(family) : 'gemma-metal',
     token,
     actor = 'token',
     labels = {},
@@ -635,6 +837,7 @@ export async function publishOciImage(options: PublishOptions) {
     throw new Error(`Invalid OCI tag: ${tag}`)
   }
   const built = await buildOciImageFromGuestDir(guestDir, labels, {
+    ...(family !== undefined ? { family } : {}),
     includeMtp,
   })
   const image = `ghcr.io/${repo}`
@@ -654,7 +857,7 @@ export async function publishOciImage(options: PublishOptions) {
   const skippedLayers: number[] = []
 
   // Upload config + layers in parallel (unchanged layers skip via HEAD 200).
-  const uploadResults = await Promise.all([
+  await Promise.all([
     ensureBlobUploaded(
       registryBase,
       repo,
@@ -688,45 +891,38 @@ export async function publishOciImage(options: PublishOptions) {
       }),
     ),
   ])
-  void uploadResults
 
-  const manifestRes = await fetchImpl(
-    `${registryBase}/v2/${repo}/manifests/${tag}`,
-    {
-      method: 'PUT',
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        'Content-Type': 'application/vnd.oci.image.manifest.v1+json',
-        'Content-Length': String(built.manifestBytes.length),
-      },
-      body: new Uint8Array(built.manifestBytes),
-      signal: AbortSignal.timeout(30_000),
-    },
-  )
-  if (manifestRes.status !== 201) {
-    throw new Error(
-      `GHCR manifest PUT failed: HTTP ${manifestRes.status} ${await manifestRes.text()}`,
-    )
-  }
-  const serverDigest =
-    manifestRes.headers.get('docker-content-digest') ?? built.manifestDigest
-  if (!/^sha256:[0-9a-f]{64}$/.test(serverDigest)) {
-    throw new Error(`Invalid Docker-Content-Digest header: ${serverDigest}`)
-  }
-  if (serverDigest !== built.manifestDigest) {
-    throw new Error(
-      `Manifest digest mismatch: registry returned ${serverDigest}, local computed ${built.manifestDigest}`,
-    )
-  }
+  const serverDigest = await putOciManifest({
+    registryBase,
+    repo,
+    tag,
+    bearer,
+    built,
+    fetchImpl,
+  })
   const pin = formatGuestPin(image, serverDigest, built)
   return { digest: serverDigest, pin, skippedLayers, built }
+}
+
+function resolvePublishCliDefaults(
+  family: ModelFamilyId | undefined,
+  tag: string | undefined,
+  includeMtp: boolean | undefined,
+): { tag: string; includeMtp: boolean } {
+  const resolvedTag =
+    tag ??
+    (family !== undefined ? defaultOciTagForFamily(family) : 'gemma-metal')
+  const resolvedIncludeMtp =
+    includeMtp ?? (family === undefined || resolveOciFamilyMeta(family).hasMtp)
+  return { tag: resolvedTag, includeMtp: resolvedIncludeMtp }
 }
 
 function parseCliArgs(args: readonly string[]) {
   let guestDir: string | undefined
   let repo = `${(process.env.GITHUB_REPOSITORY_OWNER || 'aiahpkg').toLowerCase()}/aiah-llama`
-  let tag = 'gemma-metal'
-  let includeMtp = true
+  let family: ModelFamilyId | undefined
+  let tag: string | undefined
+  let includeMtp: boolean | undefined
   let dryRun = false
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
@@ -734,6 +930,8 @@ function parseCliArgs(args: readonly string[]) {
       dryRun = true
     } else if (arg === '--no-mtp') {
       includeMtp = false
+    } else if (arg === '--family') {
+      family = resolveOciFamilyMeta(args[++i] ?? '').id
     } else if (arg === '--repo') {
       repo = args[++i] ?? ''
     } else if (arg === '--tag') {
@@ -746,14 +944,22 @@ function parseCliArgs(args: readonly string[]) {
   }
   if (!guestDir) {
     throw new Error(
-      'Usage: publish-oci.mts GUEST_DIR [--repo OWNER/NAME] [--tag TAG] [--no-mtp] [--dry-run]',
+      'Usage: publish-oci.mts GUEST_DIR [--family qwen35|gemma4|moe] [--repo OWNER/NAME] [--tag TAG] [--no-mtp] [--dry-run]',
     )
   }
-  return { guestDir, repo, tag, includeMtp, dryRun }
+  const defaults = resolvePublishCliDefaults(family, tag, includeMtp)
+  return {
+    guestDir,
+    repo,
+    family,
+    tag: defaults.tag,
+    includeMtp: defaults.includeMtp,
+    dryRun,
+  }
 }
 
 async function main() {
-  const { guestDir, repo, tag, includeMtp, dryRun } = parseCliArgs(
+  const { guestDir, repo, family, tag, includeMtp, dryRun } = parseCliArgs(
     process.argv.slice(2),
   )
   const labels: Record<string, string> = {}
@@ -771,6 +977,7 @@ async function main() {
   const result = await publishOciImage({
     guestDir,
     repo,
+    ...(family !== undefined ? { family } : {}),
     tag,
     token,
     actor,
@@ -789,9 +996,21 @@ async function main() {
   }
 }
 
-if (
-  process.argv[1] &&
-  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
-) {
+function isDirectCliExecution(entryArg: string | undefined): boolean {
+  if (!entryArg) {
+    return false
+  }
+  const resolved = resolve(entryArg)
+  if (import.meta.url === pathToFileURL(resolved).href) {
+    return true
+  }
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(resolved)).href
+  } catch {
+    return false
+  }
+}
+
+if (isDirectCliExecution(process.argv[1])) {
   await main()
 }

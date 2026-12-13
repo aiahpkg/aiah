@@ -198,3 +198,22 @@ export type {
   AiahOperationContext,
   AiahOperationOptions,
 } from './lifecycle.mts'
+
+export {
+  formatProofBadge,
+  formatProofCommentBadge,
+  formatProofHeader,
+  parseInferenceProof,
+  parseProofHeader,
+  PROOF_OF_INFERENCE_DOMAIN,
+  PROOF_OF_INFERENCE_HEADER_NAME,
+  PROOF_OF_INFERENCE_VERSION,
+  readProofFromHeaders,
+} from './proof.mts'
+export type {
+  InferenceProof,
+  InferenceReceipt,
+  InferenceReceiptInput,
+  ParsedProofHeader,
+  ProofBadgeOptions,
+} from './proof.mts'

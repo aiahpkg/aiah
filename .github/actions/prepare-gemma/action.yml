@@ -21,6 +21,15 @@ inputs:
   runtime:
     description: Local inference runtime for the job-scoped endpoint
     default: 'llama-server'
+  batch-concurrency:
+    description: Max concurrent requests for metal continuous batching (1-4; empty uses default)
+    required: false
+  snapshot-cow:
+    description: Enable automatic AIAH_SNAP_V2 CoW snapshot save/restore caching for metal warm starts
+    default: 'false'
+  model-family:
+    description: Optional metal model family (qwen35, gemma4, or moe; defaults to qwen35)
+    required: false
 outputs:
   endpoint:
     description: Local OpenAI-compatible base URL when serve is enabled

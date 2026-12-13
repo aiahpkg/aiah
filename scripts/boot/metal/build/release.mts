@@ -4,6 +4,7 @@
 // so unused model families and quantizations emit zero bytes into the ELF.
 import { execFile } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
+import { mkdir, writeFile } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +12,7 @@ import { isMainModule } from '../../../../src/is-main-module.mts'
 import { resolveModelFamilyProfile } from '../serve/model-profile.mts'
 import type { ModelFamilyId } from '../serve/model-profile.mts'
 import {
+  stageFamilyGuest,
   stageGuest,
   cacheMapBytes,
   modelBase,
@@ -157,10 +159,69 @@ export async function buildGuest(
     cwd: dir,
   })
 }
-if (isMainModule(import.meta.url)) {
-  const [dir] = process.argv.slice(2)
-  if (!dir || process.argv.length !== 3) {
-    throw new Error('build-release.mts NEW_DIRECTORY')
+export async function buildFamilyGuestDir(
+  dir: string,
+  family: MetalModelFamily,
+  options?: { readonly modelPath?: string | undefined } | undefined,
+): Promise<void> {
+  const profile = resolveModelFamilyProfile(family)
+  const resolvedDir = resolve(dir)
+  if (options?.modelPath) {
+    await stageFamilyGuest(
+      resolvedDir,
+      options.modelPath,
+      profile.id,
+      buildGuest,
+    )
+    return
   }
-  await stageGuest(resolve(dir), undefined, buildGuest)
+  await mkdir(resolvedDir, { recursive: true })
+  await buildGuest(resolvedDir, profile.id)
+  await writeFile(
+    join(resolvedDir, 'model-family.txt'),
+    `${profile.id}\n`,
+    'utf8',
+  )
+}
+
+if (isMainModule(import.meta.url)) {
+  const args = process.argv.slice(2)
+  let dir: string | undefined
+  let family: MetalModelFamily =
+    (process.env.AIAH_METAL_MODEL_FAMILY as MetalModelFamily | undefined) ??
+    'qwen35'
+  let modelPath: string | undefined
+  let elfOnly = false
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    if (arg === '--family') {
+      family = resolveModelFamilyProfile(args[++i] ?? '').id
+    } else if (arg === '--model') {
+      modelPath = args[++i] ?? ''
+    } else if (arg === '--elf-only') {
+      elfOnly = true
+    } else if (!arg.startsWith('-') && !dir) {
+      dir = arg
+    } else {
+      throw new Error(
+        'Usage: release.mts NEW_DIRECTORY [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
+      )
+    }
+  }
+  if (!dir) {
+    throw new Error(
+      'Usage: release.mts NEW_DIRECTORY [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
+    )
+  }
+  if (elfOnly || modelPath || family !== 'qwen35') {
+    await buildFamilyGuestDir(
+      resolve(dir),
+      family,
+      modelPath ? { modelPath } : {},
+    )
+  } else {
+    await stageGuest(resolve(dir), undefined, targetDir =>
+      buildGuest(targetDir, family),
+    )
+  }
 }

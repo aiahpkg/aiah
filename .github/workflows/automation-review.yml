@@ -114,6 +114,7 @@ jobs:
           token: ${{ github.token }}
           serve: 'true'
           warmup: 'false'
+          batch-concurrency: '4'
           runtime: ${{ inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal') }}
       - if: steps.discover.outputs.work == 'true'
         env:

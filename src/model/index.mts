@@ -20,6 +20,7 @@ import type {
   StructuredPromptOptions,
   TaskResult,
 } from '../types.mts'
+import type { InferenceProof } from '../proof.mts'
 import type { StreamOptions } from '../stream.mts'
 
 export type { CreateSessionOptions, LanguageModelState }
@@ -32,7 +33,7 @@ export interface AiahModel {
   promptStreaming(
     userContent: string,
     options?: StreamOptions | undefined,
-  ): Promise<{ raw: string }>
+  ): Promise<{ proof?: InferenceProof | undefined; raw: string }>
   rawSession(): SessionLike
 }
 
@@ -133,7 +134,7 @@ export function createModelFromState(
     async promptStreaming(
       userContent: string,
       streamOptions: StreamOptions = {},
-    ): Promise<{ raw: string }> {
+    ): Promise<{ proof?: InferenceProof | undefined; raw: string }> {
       const signal =
         abortSignal === undefined
           ? streamOptions.abortSignal
@@ -155,7 +156,10 @@ export function createModelFromState(
           }),
           signal,
         )
-        return { raw: result.raw }
+        return {
+          ...(result.proof !== undefined ? { proof: result.proof } : {}),
+          raw: result.raw,
+        }
       } finally {
         if (session !== state.session) {
           destroySession(session)

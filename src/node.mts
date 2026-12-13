@@ -28,6 +28,13 @@ export {
   AIAH_KEV_URL_ENV_VAR,
 } from './kev.mts'
 export { createMockModel, createMockSession } from './mock.mts'
+export {
+  computeInferenceReceipt,
+  verifyInferenceReceipt,
+  verifyProofHeader,
+  verifyProofPayload,
+  verifyReceiptTranscript,
+} from './proof-verify.mts'
 
 export type { AppleFmBackendOptions } from './backends/apple-fm/index.mts'
 export type { BackendProbeOptions } from './availability.mts'
@@ -56,3 +63,4 @@ export type {
   KevScoreQuestion,
 } from './kev.mts'
 export type { MockSessionOptions } from './mock.mts'
+export type { OfflineProofVerificationResult } from './proof-verify.mts'

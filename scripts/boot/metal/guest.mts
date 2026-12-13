@@ -4,6 +4,7 @@ import {
   accessSync,
   closeSync,
   constants,
+  existsSync,
   lstatSync,
   openSync,
   writeSync,
@@ -51,7 +52,11 @@ import {
 } from './stage.mts'
 import type { PhaseCyclesSummary } from './serve/roofline-report.mts'
 const execute = promisify(execFile)
-const source = fileURLToPath(new URL('.', import.meta.url))
+const SELF_FILE = fileURLToPath(import.meta.url)
+const SELF_DIR = dirname(SELF_FILE)
+const source = existsSync(join(SELF_DIR, 'guest.pin'))
+  ? SELF_DIR
+  : resolve(SELF_DIR, '..', 'scripts', 'boot', 'metal')
 export class PinIntegrityError extends Error {}
 
 function sha256Hex(data: Buffer): string {
@@ -2004,6 +2009,8 @@ export interface KvmFeatureOptions {
   readonly snapshotCowPath?: string | undefined
   readonly snapshotSavePath?: string | undefined
   readonly repackTile4?: boolean | undefined
+  readonly repackInPlace?: boolean | undefined
+  readonly repackCachePath?: string | undefined
   readonly env?: NodeJS.ProcessEnv | undefined
 }
 
@@ -2017,6 +2024,23 @@ export interface ShmPhaseCyclesReading extends PhaseCyclesSummary {
   readonly diffTrieDrafted: number
   readonly reserved: number
   readonly phaseCycles: PhaseCyclesSummary
+}
+
+function appendRepackStorageArgs(
+  args: string[],
+  options: KvmFeatureOptions,
+  env: NodeJS.ProcessEnv,
+): void {
+  const repackCachePath = (
+    options.repackCachePath ?? env['AIAH_METAL_REPACK_CACHE']
+  )?.trim()
+  if (repackCachePath) {
+    args.push('--repack-cache', repackCachePath)
+    return
+  }
+  if (options.repackInPlace ?? env['AIAH_METAL_REPACK_IN_PLACE'] === '1') {
+    args.push('--repack-in-place')
+  }
 }
 
 export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
@@ -2039,6 +2063,7 @@ export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
   if (repackTile4) {
     args.push('--repack-tile4')
   }
+  appendRepackStorageArgs(args, options, env)
   return args
 }
 
@@ -2126,12 +2151,28 @@ export const MULTIREQ_PERSISTENT_SENTINEL = 0x4d_52_51_31
 export const MULTIREQ_PACKET_VERSION = 1
 export const MULTIREQ_MAX_REQS = 4
 export const MULTIREQ_MAX_TOKENS = 32
+export const MULTIREQ_MAX_PREFILL_TOKENS = 96
+export const MULTIREQ_PREFILL_EXT_OFFSET = 352
+export const MULTIREQ_DRAFT_FLAG_MTP = 0x00_01_00_00
+export const MULTIREQ_TOK_COUNT_MASK = 0x00_00_ff_ff
+export const MULTIREQ_TOK_FLAG_SKIP_LM = 0x00_02_00_00
+export const MULTIREQ_TOK_FLAG_LM_LAST_ONLY = 0x00_04_00_00
+export const MULTIREQ_TOK_FLAG_DIRECT_COMMIT = 0x00_08_00_00
+export const MULTIREQ_AUTOCOMMIT_EXT_OFFSET = 640
+export const MULTIREQ_AUTOCOMMIT_EXT_BYTES = 96
+export const MULTIREQ_AUTOCOMMIT_MAGIC = 0x41_43_4d_31
+export const MULTIREQ_AUTOCOMMIT_DONE_MAGIC = 0x41_43_44_31
+export const MULTIREQ_REASONING_INACTIVE = 0xff_ff_ff_ff
+export const MULTIREQ_MAX_STOP_TOKENS = 8
 export const MULTIREQ_OP_RESET_SLOT = 1
 export const MULTIREQ_OP_RUN_LOCKSTEP = 2
 export const MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3
 export const MULTIREQ_OP_COMMIT_SPEC = 4
 export const MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5
 export const MULTIREQ_OP_PREFILL_SHARED = 6
+export const MULTIREQ_OP_DRAFT_MTP_BATCH = 7
+export const MULTIREQ_OP_RESTORE_SHARED_SLOT0 = 8
+export const MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP = 9
 export const MULTIREQ_STATUS_IDLE = 0
 export const MULTIREQ_STATUS_PENDING = 1
 export const MULTIREQ_STATUS_DONE = 2
@@ -2152,6 +2193,13 @@ const MULTIREQ_OFF_TOKENS = 80
 const MULTIREQ_OFF_ARGMAX_OUT = 208
 const MULTIREQ_OFF_WAVE_CYCLES = 336
 
+export interface MultiReqAutoCommitConfig {
+  readonly endThinkTok: number
+  readonly stopTokens: readonly number[]
+  readonly reasoningRem: readonly number[]
+  readonly remainingBudget: readonly number[]
+}
+
 export interface MultiReqWaveInput {
   readonly op: number
   readonly status?: number | undefined
@@ -2165,6 +2213,7 @@ export interface MultiReqWaveInput {
   readonly tokens?: readonly number[] | undefined
   readonly argmaxOut?: readonly number[] | undefined
   readonly waveCycles?: bigint | number | undefined
+  readonly autoCommit?: MultiReqAutoCommitConfig | undefined
 }
 
 export interface MultiReqWaveOutput {
@@ -2182,6 +2231,8 @@ export interface MultiReqWaveOutput {
   readonly tokens: readonly number[]
   readonly argmaxOut: readonly number[]
   readonly waveCycles: number
+  readonly autoCommitted?: boolean | undefined
+  readonly autoAcceptCounts?: readonly number[] | undefined
 }
 
 function writeU32Slice(
@@ -2236,9 +2287,35 @@ function toWaveCyclesBigInt(value: bigint | number | undefined): bigint {
   return BigInt(Math.trunc(value))
 }
 
-export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
-  const nReqs = packet.nReqs ?? packet.slotIds.length
-  const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+export function encodeMultiReqPrefillExt(
+  tokens: readonly number[] | undefined,
+): Uint8Array {
+  if (tokens === undefined || tokens.length <= MULTIREQ_MAX_TOKENS) {
+    return new Uint8Array(0)
+  }
+  if (tokens.length > MULTIREQ_MAX_PREFILL_TOKENS) {
+    throw new RangeError(
+      `prefill tokens length (${String(tokens.length)}) exceeds max ${String(MULTIREQ_MAX_PREFILL_TOKENS)}`,
+    )
+  }
+  const extraCount = tokens.length - MULTIREQ_MAX_TOKENS
+  const buf = new Uint8Array(extraCount * 4)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  for (let i = 0; i < extraCount; i++) {
+    view.setUint32(i * 4, tokens[MULTIREQ_MAX_TOKENS + i]! >>> 0, true)
+  }
+  return buf
+}
+
+function validateMultiReqPacketBounds(
+  packet: MultiReqWaveInput,
+  nReqs: number,
+  totalTokens: number,
+): void {
+  const maxTokensAllowed =
+    packet.op === MULTIREQ_OP_PREFILL_SHARED
+      ? MULTIREQ_MAX_PREFILL_TOKENS
+      : MULTIREQ_MAX_TOKENS
   if (!Number.isInteger(nReqs) || nReqs < 1 || nReqs > MULTIREQ_MAX_REQS) {
     throw new RangeError(
       `nReqs must be an integer in 1..${String(MULTIREQ_MAX_REQS)}, got ${String(nReqs)}`,
@@ -2247,12 +2324,23 @@ export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
   if (
     !Number.isInteger(totalTokens) ||
     totalTokens < 0 ||
-    totalTokens > MULTIREQ_MAX_TOKENS
+    totalTokens > maxTokensAllowed
   ) {
     throw new RangeError(
-      `totalTokens must be an integer in 0..${String(MULTIREQ_MAX_TOKENS)}, got ${String(totalTokens)}`,
+      `totalTokens must be an integer in 0..${String(maxTokensAllowed)}, got ${String(totalTokens)}`,
     )
   }
+  if (packet.tokens !== undefined && packet.tokens.length > maxTokensAllowed) {
+    throw new RangeError(
+      `tokens length (${String(packet.tokens.length)}) exceeds max ${String(maxTokensAllowed)}`,
+    )
+  }
+}
+
+export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
+  const nReqs = packet.nReqs ?? packet.slotIds.length
+  const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+  validateMultiReqPacketBounds(packet, nReqs, totalTokens)
   const buf = new Uint8Array(SAMPLER_MULTIREQ_PACKET_BYTES)
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
   view.setUint32(MULTIREQ_OFF_MAGIC, MULTIREQ_PERSISTENT_SENTINEL >>> 0, true)
@@ -2292,10 +2380,14 @@ export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
     MULTIREQ_MAX_REQS,
     'tokenCounts',
   )
+  const inlineTokens =
+    packet.tokens !== undefined && packet.tokens.length > MULTIREQ_MAX_TOKENS
+      ? packet.tokens.slice(0, MULTIREQ_MAX_TOKENS)
+      : packet.tokens
   writeU32Slice(
     view,
     MULTIREQ_OFF_TOKENS,
-    packet.tokens,
+    inlineTokens,
     MULTIREQ_MAX_TOKENS,
     'tokens',
   )
@@ -2353,6 +2445,64 @@ export function decodeMultiReqPacket(buf: Uint8Array): MultiReqWaveOutput {
   }
 }
 
+export function encodeMultiReqAutoCommitExt(
+  cfg: MultiReqAutoCommitConfig,
+): Uint8Array {
+  if (cfg.stopTokens.length > MULTIREQ_MAX_STOP_TOKENS) {
+    throw new RangeError(
+      `autoCommit.stopTokens length (${String(cfg.stopTokens.length)}) exceeds max ${String(MULTIREQ_MAX_STOP_TOKENS)}`,
+    )
+  }
+  const buf = new Uint8Array(MULTIREQ_AUTOCOMMIT_EXT_BYTES)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  view.setUint32(0, MULTIREQ_AUTOCOMMIT_MAGIC >>> 0, true)
+  view.setUint32(4, 0, true)
+  view.setUint32(8, cfg.endThinkTok >>> 0, true)
+  view.setUint32(12, cfg.stopTokens.length >>> 0, true)
+  for (let i = 0; i < MULTIREQ_MAX_REQS; i++) {
+    const rr = cfg.reasoningRem[i]
+    view.setUint32(
+      16 + i * 4,
+      (rr === undefined ? MULTIREQ_REASONING_INACTIVE : rr) >>> 0,
+      true,
+    )
+    const rb = cfg.remainingBudget[i]
+    view.setUint32(32 + i * 4, (rb === undefined ? 0 : rb) >>> 0, true)
+  }
+  for (let i = 0; i < cfg.stopTokens.length; i++) {
+    view.setUint32(48 + i * 4, cfg.stopTokens[i]! >>> 0, true)
+  }
+  return buf
+}
+
+export function decodeMultiReqAutoCommitExt(
+  buf: Uint8Array,
+  reqCount: number,
+): {
+  readonly magic: number
+  readonly autoCommitted: boolean
+  readonly acceptCountsOut: readonly number[]
+} {
+  if (buf.byteLength < MULTIREQ_AUTOCOMMIT_EXT_BYTES) {
+    throw new RangeError(
+      `MultiReq autoCommit buffer (${String(buf.byteLength)} B) smaller than ${String(MULTIREQ_AUTOCOMMIT_EXT_BYTES)} B`,
+    )
+  }
+  const view = new DataView(
+    buf.buffer,
+    buf.byteOffset,
+    MULTIREQ_AUTOCOMMIT_EXT_BYTES,
+  )
+  const magic = view.getUint32(0, true)
+  const autoCommitted = magic === MULTIREQ_AUTOCOMMIT_DONE_MAGIC
+  const count = Math.min(Math.max(0, reqCount), MULTIREQ_MAX_REQS)
+  return {
+    magic,
+    autoCommitted,
+    acceptCountsOut: autoCommitted ? readU32Slice(view, 80, count) : [],
+  }
+}
+
 export function writeMultiReqPacketToShm(
   shmView: Uint8Array,
   syncOffset: number,
@@ -2369,7 +2519,39 @@ export function writeMultiReqPacketToShm(
       `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
     )
   }
-  shmView.set(encodeMultiReqPacket(packet), base)
+  const encoded = encodeMultiReqPacket(packet)
+  if (
+    packet.op === MULTIREQ_OP_PREFILL_SHARED &&
+    packet.tokens !== undefined &&
+    packet.tokens.length > MULTIREQ_MAX_TOKENS
+  ) {
+    const ext = encodeMultiReqPrefillExt(packet.tokens)
+    const extEnd = base + MULTIREQ_PREFILL_EXT_OFFSET + ext.byteLength
+    if (extEnd > shmView.byteLength) {
+      throw new RangeError(
+        `SHM view (${String(shmView.byteLength)} B) too small for multi-req prefill ext at offset ${String(base + MULTIREQ_PREFILL_EXT_OFFSET)}`,
+      )
+    }
+    shmView.set(ext, base + MULTIREQ_PREFILL_EXT_OFFSET)
+  }
+  if (packet.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+    const acBase = base + MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+    if (packet.autoCommit !== undefined) {
+      const acBuf = encodeMultiReqAutoCommitExt(packet.autoCommit)
+      if (acBase + acBuf.byteLength > shmView.byteLength) {
+        throw new RangeError(
+          `SHM view (${String(shmView.byteLength)} B) too small for multi-req autoCommit ext at offset ${String(acBase)}`,
+        )
+      }
+      shmView.set(acBuf, acBase)
+    } else if (acBase + 4 <= shmView.byteLength) {
+      shmView[acBase] = 0
+      shmView[acBase + 1] = 0
+      shmView[acBase + 2] = 0
+      shmView[acBase + 3] = 0
+    }
+  }
+  shmView.set(encoded, base)
 }
 
 export function readMultiReqPacketFromShm(
@@ -2387,9 +2569,47 @@ export function readMultiReqPacketFromShm(
       `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
     )
   }
-  return decodeMultiReqPacket(
+  const decoded = decodeMultiReqPacket(
     shmView.subarray(base, base + SAMPLER_MULTIREQ_PACKET_BYTES),
   )
+  if (
+    decoded.op === MULTIREQ_OP_PREFILL_SHARED &&
+    decoded.totalTokens > MULTIREQ_MAX_TOKENS
+  ) {
+    const extraCount =
+      Math.min(decoded.totalTokens, MULTIREQ_MAX_PREFILL_TOKENS) -
+      MULTIREQ_MAX_TOKENS
+    const extBase = base + MULTIREQ_PREFILL_EXT_OFFSET
+    const extBytes = extraCount * 4
+    if (extBase + extBytes <= shmView.byteLength) {
+      const extView = new DataView(
+        shmView.buffer,
+        shmView.byteOffset + extBase,
+        extBytes,
+      )
+      return {
+        ...decoded,
+        tokens: [...decoded.tokens, ...readU32Slice(extView, 0, extraCount)],
+      }
+    }
+  }
+  if (decoded.op === MULTIREQ_OP_DRAFT_AND_RUN_LOCKSTEP) {
+    const acBase = base + MULTIREQ_AUTOCOMMIT_EXT_OFFSET
+    if (acBase + MULTIREQ_AUTOCOMMIT_EXT_BYTES <= shmView.byteLength) {
+      const ext = decodeMultiReqAutoCommitExt(
+        shmView.subarray(acBase, acBase + MULTIREQ_AUTOCOMMIT_EXT_BYTES),
+        decoded.nReqs,
+      )
+      if (ext.autoCommitted) {
+        return {
+          ...decoded,
+          autoCommitted: true,
+          autoAcceptCounts: ext.acceptCountsOut,
+        }
+      }
+    }
+  }
+  return decoded
 }
 
 interface GuestRunEnv {
@@ -2502,6 +2722,8 @@ function parseGuestRunEnv(): GuestRunEnv {
       snapshotCowPath: process.env.AIAH_METAL_SNAPSHOT_COW,
       snapshotSavePath: process.env.AIAH_METAL_SNAPSHOT_SAVE,
       repackTile4: process.env.AIAH_METAL_REPACK_TILE4 === '1',
+      repackInPlace: process.env.AIAH_METAL_REPACK_IN_PLACE === '1',
+      repackCachePath: process.env.AIAH_METAL_REPACK_CACHE,
       env: process.env,
     },
   }
@@ -2724,6 +2946,21 @@ async function runGuestFetchMtp(dir: string): Promise<void> {
   ])
 }
 
+async function openModelFdForRun(
+  modelPath: string,
+  repackInPlace: boolean,
+  repackCachePath: string | undefined,
+): Promise<FileHandle> {
+  if (repackInPlace && !repackCachePath) {
+    try {
+      return await open(modelPath, 'r+')
+    } catch {
+      return open(modelPath, 'r')
+    }
+  }
+  return open(modelPath, 'r')
+}
+
 async function runGuestVm(
   dir: string,
   input: string,
@@ -2745,7 +2982,11 @@ async function runGuestVm(
     : 1
   const descriptor = join(dir, modelDigest + '.json')
   const saved = JSON.parse(await readFile(descriptor, 'utf8'))
-  const file = await open(saved.modelPath, 'r')
+  const file = await openModelFdForRun(
+    saved.modelPath,
+    env.kvmFeatures.repackInPlace,
+    env.kvmFeatures.repackCachePath,
+  )
   const tokenDir = await mkdtemp(join(tmpdir(), 'aiah-metal-'))
   try {
     if (identity(await file.stat({ bigint: true })) !== saved.identity) {
@@ -2770,6 +3011,10 @@ async function runGuestVm(
       env.saveTokens +
       (env.checkpointStride !== undefined
         ? ' stride=' + env.checkpointStride
+        : '') +
+      (process.env.AIAH_METAL_MOE_SELF_SPEC === '1' ||
+      process.env.AIAH_METAL_MOE_SELF_SPEC?.toLowerCase() === 'true'
+        ? ' moe_self_spec=1'
         : '')
     const useNativeKvm =
       kvm && kvmBin !== undefined && process.env.AIAH_METAL_VMM !== 'qemu'
@@ -2859,7 +3104,8 @@ async function main(): Promise<void> {
 
 if (
   process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
+  basename(SELF_FILE) === 'guest.mts' &&
+  resolve(process.argv[1]) === SELF_FILE
 ) {
   await main()
 }

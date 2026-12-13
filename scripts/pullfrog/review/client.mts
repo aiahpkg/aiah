@@ -1,5 +1,10 @@
 // Lightweight review request/prompt helpers with minimal imports for smoke checks.
 import { readJsonResponse } from '../../../src/json/response.mts'
+import {
+  readProofFromHeaders,
+  parseInferenceProof,
+} from '../../../src/proof.mts'
+import type { InferenceProof } from '../../../src/proof.mts'
 import { REVIEW_REQUEST_TIMEOUT_MS } from '../../smolmaxxing/context.mts'
 import { REVIEW_OUTPUT_TOKENS } from '../context.mts'
 import { selectReviewFocus } from './focus.mts'
@@ -119,14 +124,58 @@ export function reviewResponseFormat(contract: string) {
     : genericReviewFormat
 }
 
-export async function requestReviewCompletion(
+export interface ReviewCompletionResult {
+  readonly content: string
+  readonly proof?: InferenceProof | undefined
+}
+
+function resolveBodyProof(
+  headerProof: InferenceProof | undefined,
+  rawBodyProof: unknown,
+): InferenceProof | undefined {
+  if (headerProof !== undefined) {
+    return headerProof
+  }
+  if (typeof rawBodyProof !== 'string') {
+    return undefined
+  }
+  return parseInferenceProof(rawBodyProof) ?? undefined
+}
+
+function extractReviewCompletion(
+  headerProof: InferenceProof | undefined,
+  body: { choices?: unknown; error?: unknown; x_aiah_proof?: unknown } | null,
+): ReviewCompletionResult {
+  const choices = body?.choices
+  if (body?.error != null || !Array.isArray(choices) || choices.length !== 1) {
+    throw new Error('Incomplete local model response')
+  }
+  const choice = choices[0] as {
+    finish_reason?: unknown
+    index?: unknown
+    message?: { content?: unknown }
+  }
+  if (
+    choice?.finish_reason !== 'stop' ||
+    (choice.index !== undefined && choice.index !== 0) ||
+    typeof choice.message?.content !== 'string'
+  ) {
+    throw new Error('Incomplete local model response')
+  }
+  const proof = resolveBodyProof(headerProof, body?.x_aiah_proof)
+  return proof !== undefined
+    ? { content: choice.message.content, proof }
+    : { content: choice.message.content }
+}
+
+export async function requestReviewCompletionWithProof(
   messages: ReviewMessage[],
   endpoint: URL,
   signal: AbortSignal,
   responseFormat:
     | typeof genericReviewFormat
     | typeof focusedReviewFormat = genericReviewFormat,
-): Promise<string> {
+): Promise<ReviewCompletionResult> {
   const requestSignal = AbortSignal.any([
     signal,
     AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
@@ -149,27 +198,43 @@ export async function requestReviewCompletion(
     void response.body?.cancel().catch(() => undefined)
     throw new Error('Local model returned HTTP ' + response.status)
   }
+  const headerProof = readProofFromHeaders(response.headers)
   const body = (await readJsonResponse(response, requestSignal, {
     bytes: MAX_MODEL_RESPONSE_BYTES,
     source: 'Local model',
-  })) as { choices?: unknown; error?: unknown } | null
-  const choices = body?.choices
-  if (body?.error != null || !Array.isArray(choices) || choices.length !== 1) {
-    throw new Error('Incomplete local model response')
-  }
-  const choice = choices[0] as {
-    finish_reason?: unknown
-    index?: unknown
-    message?: { content?: unknown }
-  }
-  if (
-    choice?.finish_reason !== 'stop' ||
-    (choice.index !== undefined && choice.index !== 0) ||
-    typeof choice.message?.content !== 'string'
-  ) {
-    throw new Error('Incomplete local model response')
-  }
-  return choice.message.content
+  })) as { choices?: unknown; error?: unknown; x_aiah_proof?: unknown } | null
+  return extractReviewCompletion(headerProof, body)
+}
+
+export async function requestReviewCompletion(
+  messages: ReviewMessage[],
+  endpoint: URL,
+  signal: AbortSignal,
+  responseFormat:
+    | typeof genericReviewFormat
+    | typeof focusedReviewFormat = genericReviewFormat,
+): Promise<string> {
+  const result = await requestReviewCompletionWithProof(
+    messages,
+    endpoint,
+    signal,
+    responseFormat,
+  )
+  return result.content
+}
+
+export async function askReviewerWithProof(
+  unit: ReviewUnit,
+  contract: string,
+  endpoint: URL,
+  signal: AbortSignal,
+): Promise<ReviewCompletionResult> {
+  return requestReviewCompletionWithProof(
+    reviewMessages(unit, contract),
+    endpoint,
+    signal,
+    reviewResponseFormat(contract),
+  )
 }
 
 export async function askReviewer(

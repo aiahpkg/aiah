@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import type { BigIntStats } from 'node:fs'
-import { constants } from 'node:fs'
+import { constants, existsSync } from 'node:fs'
 import {
   access,
   copyFile,
@@ -20,7 +20,16 @@ import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
 import { download } from '../../smolmaxxing/download-model.mts'
-import { resolveModelFamilyProfile } from './serve/model-profile.mts'
+import {
+  applyQwen35QuantProfile,
+  resolveModelFamilyProfile,
+  resolveQwen35QuantProfile,
+  type ModelFamilyId,
+} from './serve/model-profile.mts'
+
+export function guestPinFileForFamily(family: ModelFamilyId): string {
+  return family === 'qwen35' ? 'guest.pin' : `guest-${family}.pin`
+}
 
 const execute = promisify(execFile)
 export const activeProfile = resolveModelFamilyProfile(
@@ -103,15 +112,18 @@ export function parseMtpPin(raw: string): MtpPinSpec {
   }
 }
 
+const METAL_DIR_URL = existsSync(
+  fileURLToPath(new URL('./guest.pin', import.meta.url)),
+)
+  ? new URL('.', import.meta.url)
+  : new URL('../scripts/boot/metal/', import.meta.url)
+
 const pin = (
-  await readFile(
-    new URL('../../smolmaxxing/model.pin', import.meta.url),
-    'utf8',
-  )
+  await readFile(new URL('../../smolmaxxing/model.pin', METAL_DIR_URL), 'utf8')
 ).split('\n')
 export const modelBytes = Number(pin[4])
 
-const mtpPinUrl = new URL('../../smolmaxxing/mtp.pin', import.meta.url)
+const mtpPinUrl = new URL('../../smolmaxxing/mtp.pin', METAL_DIR_URL)
 let mtpPin: MtpPinSpec | undefined
 let mtpPinSha256 = ''
 try {
@@ -432,7 +444,7 @@ async function resolveMtpPackBin(): Promise<{
     }
   }
   // Compile on the fly into os.tmpdir() (outside noexec tmpfs) as a fallback.
-  const srcPath = fileURLToPath(new URL('./build/mtp-pack.c', import.meta.url))
+  const srcPath = fileURLToPath(new URL('./build/mtp-pack.c', METAL_DIR_URL))
   const buildDir = await mkdtemp(join(tmpdir(), 'aiah-mtp-pack-'))
   const binPath = join(buildDir, 'aiah-mtp-pack')
   try {
@@ -633,7 +645,7 @@ async function tryUsePrepackedMtp(
   }
   try {
     const parsedPin = verifyWeightPinCoupling(
-      await readFile(new URL('./guest.pin', import.meta.url), 'utf8'),
+      await readFile(new URL('./guest.pin', METAL_DIR_URL), 'utf8'),
     )
     if (!parsedPin.mtpSha256 || !parsedPin.mtpPinSha256) {
       return false
@@ -710,7 +722,7 @@ export async function stageGuest(
       }
     }
     const pinPath = fileURLToPath(
-      new URL('../../smolmaxxing/model.pin', import.meta.url),
+      new URL('../../smolmaxxing/model.pin', METAL_DIR_URL),
     )
     const tasks: Array<Promise<unknown>> = [dirReadyPromise, runProvision()]
     const needPrimary = !input
@@ -812,6 +824,106 @@ async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
       JSON.stringify({ modelPath, identity: identity(before) }),
       { mode: 0o600 },
     )
+  } finally {
+    await file.close()
+  }
+}
+
+export interface StagedFamilyGuest {
+  readonly dir: string
+  readonly family: ModelFamilyId
+  readonly modelPath: string
+  readonly modelSha256: string
+  readonly modelBytes: number
+  readonly prefixCacheAbi: string
+  readonly quantProfile?: string | undefined
+}
+
+export interface StageFamilyGuestOptions {
+  readonly quantProfile?: string | null | undefined
+}
+
+/**
+ * Stages a persistent bare-metal guest directory for any supported model family
+ * (`qwen35`, `gemma4`, or `moe`) against a local verified GGUF file without
+ * hardcoding Qwen3.5's `model.pin` size or digest. Writes `model.sha256`,
+ * `<modelSha256>.json`, and `model-family.json` so `serve.mts` boots with full
+ * prefix cache and deterministic `X-Aiah-Proof` receipts.
+ */
+export async function stageFamilyGuest(
+  dir: string,
+  modelPathInput: string,
+  family: ModelFamilyId,
+  provision?: (dir: string, family: ModelFamilyId) => Promise<void>,
+  options?: StageFamilyGuestOptions,
+): Promise<StagedFamilyGuest> {
+  const baseProfile = resolveModelFamilyProfile(family)
+  const rawQuant =
+    options?.quantProfile ?? process.env['AIAH_METAL_QUANT_PROFILE']
+  const profile = applyQwen35QuantProfile(baseProfile, rawQuant)
+  const quantProfile =
+    profile.id === 'qwen35' ? resolveQwen35QuantProfile(rawQuant).id : undefined
+  const resolvedModelPath = await realpath(modelPathInput)
+  const file = await open(resolvedModelPath, 'r')
+  try {
+    const before = await file.stat({ bigint: true })
+    const actualBytes = Number(before.size)
+    assertModelSizeWithinWindow(
+      actualBytes,
+      profile.modelWindowBytes,
+      profile.displayName,
+    )
+    const hash = createHash('sha256')
+    for await (const chunk of file.createReadStream({
+      autoClose: false,
+      start: 0,
+      highWaterMark: 1024 ** 2,
+    })) {
+      hash.update(chunk)
+    }
+    const modelSha256 = hash.digest('hex')
+    if (identity(await file.stat({ bigint: true })) !== identity(before)) {
+      throw new Error('Model file changed during staging')
+    }
+    await mkdir(dir, { recursive: true, mode: 0o700 })
+    if (provision !== undefined) {
+      await provision(dir, profile.id)
+    }
+    await Promise.all([
+      writeFile(join(dir, 'model.sha256'), `${modelSha256}\n`, { mode: 0o644 }),
+      writeFile(
+        join(dir, `${modelSha256}.json`),
+        JSON.stringify({
+          modelPath: resolvedModelPath,
+          identity: identity(before),
+          family: profile.id,
+          modelBytes: actualBytes,
+          ...(quantProfile !== undefined ? { quantProfile } : {}),
+        }),
+        { mode: 0o600 },
+      ),
+      writeFile(
+        join(dir, 'model-family.json'),
+        JSON.stringify({
+          family: profile.id,
+          displayName: profile.displayName,
+          prefixCacheAbi: profile.prefixCacheAbi,
+          modelSha256,
+          modelBytes: actualBytes,
+          ...(quantProfile !== undefined ? { quantProfile } : {}),
+        }),
+        { mode: 0o644 },
+      ),
+    ])
+    return {
+      dir,
+      family: profile.id,
+      modelPath: resolvedModelPath,
+      modelSha256,
+      modelBytes: actualBytes,
+      prefixCacheAbi: profile.prefixCacheAbi,
+      ...(quantProfile !== undefined ? { quantProfile } : {}),
+    }
   } finally {
     await file.close()
   }

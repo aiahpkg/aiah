@@ -103,6 +103,7 @@ export interface HttpCompletionCallbacks {
 export interface HttpAdapter {
   readonly lastCachedTokens?: number
   readonly maxConcurrentRequests?: number
+  readonly modelFamily?: string | undefined
   getBatchTelemetry?: () => ContinuousBatchTelemetry | null
   getRooflineRecords?: () => readonly RooflineCallRecord[]
   getRooflineStepSummary?: (options?: RooflineSummaryOptions) => string
@@ -576,6 +577,18 @@ function handleRooflineMetricsGet(
   return 200
 }
 
+function buildHealthPayload(adapter: HttpAdapter): Record<string, unknown> {
+  const telemetry = adapter.getBatchTelemetry?.() ?? null
+  const payload: Record<string, unknown> = { status: 'ok' }
+  if (adapter.modelFamily !== undefined && adapter.modelFamily !== 'qwen35') {
+    payload['model_family'] = adapter.modelFamily
+  }
+  if (telemetry !== null) {
+    payload['batching'] = telemetry
+  }
+  return payload
+}
+
 function handleGet(
   adapter: HttpAdapter,
   res: ServerResponse,
@@ -587,12 +600,7 @@ function handleGet(
     return handleRooflineMetricsGet(adapter, res, searchParams)
   }
   if (HEALTH_PATHS.has(path)) {
-    const telemetry = adapter.getBatchTelemetry?.() ?? null
-    if (telemetry !== null) {
-      sendJson(res, 200, { status: 'ok', batching: telemetry })
-    } else {
-      sendJson(res, 200, { status: 'ok' })
-    }
+    sendJson(res, 200, buildHealthPayload(adapter))
     return 200
   }
   if (METRICS_PATHS.has(path)) {

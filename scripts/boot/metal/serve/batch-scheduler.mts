@@ -54,6 +54,7 @@ export interface ContinuousBatchTelemetry {
   readonly avgBatchSize: number
   readonly maxBatchSizeObserved: number
   readonly estimatedWeightReadSavingsPct: number
+  readonly recentWaves?: readonly BatchWaveStats[] | undefined
 }
 
 export interface ContinuousBatchOptions {
@@ -174,6 +175,7 @@ export class ContinuousBatchScheduler<TReq, TToken> {
   private _totalWaves = 0
   private _totalTokenSteps = 0
   private _maxBatchSizeObserved = 0
+  private readonly _recentWaves: BatchWaveStats[] = []
 
   constructor(
     executor: ContinuousBatchExecutor<TReq, TToken>,
@@ -222,6 +224,10 @@ export class ContinuousBatchScheduler<TReq, TToken> {
       avgBatchSize: round2(avgBatchSize),
       maxBatchSizeObserved: this._maxBatchSizeObserved,
       estimatedWeightReadSavingsPct: round2(savingsPct),
+      recentWaves: this._recentWaves.map(w => ({
+        ...w,
+        slotIds: [...w.slotIds],
+      })),
     }
   }
 
@@ -231,7 +237,9 @@ export class ContinuousBatchScheduler<TReq, TToken> {
   ): Promise<ContinuousBatchRunResult<TToken>> {
     if (this._closed) {
       this._totalRejected += 1
-      return Promise.reject(new ServerBusyError('The batch scheduler is closed'))
+      return Promise.reject(
+        new ServerBusyError('The batch scheduler is closed'),
+      )
     }
     if (options.signal?.aborted) {
       this._totalCancelled += 1
@@ -395,7 +403,10 @@ export class ContinuousBatchScheduler<TReq, TToken> {
         this._microtaskScheduled = true
         queueMicrotask(() => {
           this._microtaskScheduled = false
-          if (!this._running && (this._active.size > 0 || this._pending.length > 0)) {
+          if (
+            !this._running &&
+            (this._active.size > 0 || this._pending.length > 0)
+          ) {
             void this._runLoop()
           }
         })
@@ -405,7 +416,10 @@ export class ContinuousBatchScheduler<TReq, TToken> {
     if (this._coalesceTimer === null) {
       this._coalesceTimer = setTimeout(() => {
         this._coalesceTimer = null
-        if (!this._running && (this._active.size > 0 || this._pending.length > 0)) {
+        if (
+          !this._running &&
+          (this._active.size > 0 || this._pending.length > 0)
+        ) {
           void this._runLoop()
         }
       }, this.coalesceWindowMs)
@@ -640,7 +654,7 @@ export class ContinuousBatchScheduler<TReq, TToken> {
       }
     }
 
-    this._onWave?.({
+    const waveStats: BatchWaveStats = {
       waveIndex: this._totalWaves,
       batchSize: handles.length,
       slotIds,
@@ -648,7 +662,12 @@ export class ContinuousBatchScheduler<TReq, TToken> {
       completedCount,
       cancelledCount: cancelledInWave,
       durationMs: round2(durationMs),
-    })
+    }
+    this._recentWaves.push(waveStats)
+    if (this._recentWaves.length > 16) {
+      this._recentWaves.shift()
+    }
+    this._onWave?.(waveStats)
   }
 
   private async _runLoop(): Promise<void> {

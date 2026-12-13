@@ -21,7 +21,14 @@ import http from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
 import { availableParallelism } from 'node:os'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+} from 'node:path'
 import { performance } from 'node:perf_hooks'
 import type { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
@@ -2721,6 +2728,10 @@ export async function main(
 
 if (!isMainThread && isDownloadWorkerData(workerData)) {
   await runDownloadWorker(workerData)
-} else if (isMainThread && isMainModule(import.meta.url)) {
+} else if (
+  isMainThread &&
+  basename(fileURLToPath(import.meta.url)) === 'download-model.mts' &&
+  isMainModule(import.meta.url)
+) {
   await main()
 }

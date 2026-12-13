@@ -9,6 +9,18 @@ const DEFAULT_DRAFT_CACHE_BASE = 0x4_40_00_00_00
 
 export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
 
+export type Qwen35QuantId = 'q6_k' | 'q5_k_m' | 'q4_k_m'
+
+export interface Qwen35QuantProfile {
+  readonly id: Qwen35QuantId
+  readonly label: string
+  readonly prefixCacheAbi: string
+  readonly ggufFilenamePattern: RegExp
+  readonly approxModelBytes: number
+  readonly pinnedModelDigest: string | null
+  readonly isProductionDefault: boolean
+}
+
 export type MoeRouterGating = 'softmax' | 'sigmoid'
 
 export interface MoeProfileConfig {
@@ -325,6 +337,95 @@ export const MODEL_FAMILY_PROFILES: Readonly<
 })
 
 export const DEFAULT_MODEL_FAMILY_PROFILE: ModelFamilyProfile = QWEN35_PROFILE
+
+export const DEFAULT_QWEN35_QUANT_ID: Qwen35QuantId = 'q6_k'
+
+export const QWEN35_QUANT_PROFILES: Readonly<
+  Record<Qwen35QuantId, Qwen35QuantProfile>
+> = Object.freeze({
+  q6_k: Object.freeze({
+    id: 'q6_k',
+    label: 'Q6_K',
+    prefixCacheAbi: QWEN35_PROFILE.prefixCacheAbi,
+    ggufFilenamePattern: /q6_k\.gguf$/i,
+    approxModelBytes: 3_565_200_000,
+    pinnedModelDigest: QWEN35_PROFILE.pinnedModelDigest,
+    isProductionDefault: true,
+  }),
+  q5_k_m: Object.freeze({
+    id: 'q5_k_m',
+    label: 'Q5_K_M',
+    prefixCacheAbi: 'qwen35-4b-q5_k_m-prefix-v5',
+    ggufFilenamePattern: /q5_k_m\.gguf$/i,
+    approxModelBytes: 3_080_000_000,
+    pinnedModelDigest: null,
+    isProductionDefault: false,
+  }),
+  q4_k_m: Object.freeze({
+    id: 'q4_k_m',
+    label: 'Q4_K_M',
+    prefixCacheAbi: 'qwen35-4b-q4_k_m-prefix-v5',
+    ggufFilenamePattern: /q4_k_m\.gguf$/i,
+    approxModelBytes: 2_690_000_000,
+    pinnedModelDigest: null,
+    isProductionDefault: false,
+  }),
+})
+
+export function tryResolveQwen35QuantProfile(
+  quant?: string | null,
+): Qwen35QuantProfile | null {
+  if (quant === undefined || quant === null) {
+    return null
+  }
+  const normalized = quant.trim().toLowerCase().replaceAll('-', '_')
+  if (normalized.length === 0) {
+    return null
+  }
+  if (
+    normalized === 'q6_k' ||
+    normalized === 'q5_k_m' ||
+    normalized === 'q4_k_m'
+  ) {
+    return QWEN35_QUANT_PROFILES[normalized]
+  }
+  return null
+}
+
+export function resolveQwen35QuantProfile(
+  quant?: string | null,
+): Qwen35QuantProfile {
+  if (quant === undefined || quant === null || quant.trim().length === 0) {
+    return QWEN35_QUANT_PROFILES[DEFAULT_QWEN35_QUANT_ID]
+  }
+  const resolved = tryResolveQwen35QuantProfile(quant)
+  if (resolved !== null) {
+    return resolved
+  }
+  const supported = Object.keys(QWEN35_QUANT_PROFILES).join(', ')
+  throw new Error(
+    `Unsupported Qwen3.5 quant profile: "${quant}" (supported: ${supported})`,
+  )
+}
+
+export function applyQwen35QuantProfile(
+  profile: ModelFamilyProfile,
+  quant?: string | null,
+): ModelFamilyProfile {
+  if (profile.id !== 'qwen35') {
+    return profile
+  }
+  const resolved = resolveQwen35QuantProfile(quant)
+  if (resolved.isProductionDefault) {
+    return profile
+  }
+  return Object.freeze({
+    ...profile,
+    displayName: `${profile.displayName} (${resolved.label})`,
+    prefixCacheAbi: resolved.prefixCacheAbi,
+    pinnedModelDigest: resolved.pinnedModelDigest,
+  })
+}
 
 export function tryResolveModelFamilyProfile(
   familyOrArch?: string | null,

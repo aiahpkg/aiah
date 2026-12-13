@@ -1,14 +1,27 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  copyFileSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gunzipSync, gzipSync } from 'node:zlib'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import {
   buildDeterministicGzip,
   buildOciImageFromGuestDir,
+  defaultOciTagForFamily,
   publishOciImage,
 } from '../../../../scripts/boot/metal/publish-oci.mts'
+import {
+  MODEL_FAMILY_PROFILES,
+  type ModelFamilyId,
+} from '../../../../scripts/boot/metal/serve/model-profile.mts'
 
 function verifyUstarArchive(tar: Buffer): number {
   expect(tar.length % 512).toBe(0)
@@ -324,5 +337,126 @@ describe('publish-oci deterministic tar, manifest, and Layer 1 HEAD skip', () =>
     await expect(
       buildOciImageFromGuestDir(reuseDir, labels, { includeMtp: true }),
     ).rejects.toThrow(/disagrees with mtp\.pin\.sha256/)
+  })
+
+  it('remains 100% standalone (node:* imports only) and executes from an isolated temp directory', async () => {
+    const publishOciPath = fileURLToPath(
+      new URL(
+        '../../../../scripts/boot/metal/publish-oci.mts',
+        import.meta.url,
+      ),
+    )
+    const source = readFileSync(publishOciPath, 'utf8')
+    const importSpecifiers = [
+      ...Array.from(
+        source.matchAll(
+          /^\s*(?:import|export)\b[^'"]*from\s+['"]([^'"]+)['"]/gm,
+        ),
+        match => match[1]!,
+      ),
+      ...Array.from(
+        source.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm),
+        match => match[1]!,
+      ),
+      ...Array.from(
+        source.matchAll(/\b(?:import|require)\s*\(\s*['"]([^'"]+)['"]\s*\)/g),
+        match => match[1]!,
+      ),
+    ]
+    expect(importSpecifiers.length).toBeGreaterThan(0)
+    for (const specifier of importSpecifiers) {
+      expect(specifier).toMatch(/^node:/)
+    }
+
+    // Copy ONLY publish-oci.mts into an isolated directory (mirroring CI publish job).
+    const isolatedDir = mkdtempSync(join(tmpdir(), 'aiah-publish-standalone-'))
+    const guestDir = mkdtempSync(join(tmpdir(), 'aiah-publish-guest-'))
+    tempDirs.push(isolatedDir, guestDir)
+
+    const standaloneScript = join(isolatedDir, 'publish-oci.mts')
+    copyFileSync(publishOciPath, standaloneScript)
+
+    const modelSha = 'e'.repeat(64)
+    const mtpSha = 'a'.repeat(64)
+    const mtpPinSha = 'b'.repeat(64)
+    writeFileSync(
+      join(guestDir, 'aiah-metal.elf'),
+      Buffer.concat([Buffer.from('\x7fELF'), Buffer.alloc(64, 5)]),
+    )
+    writeFileSync(join(guestDir, 'LICENSE'), 'MIT\n', 'utf8')
+    writeFileSync(join(guestDir, 'LICENSE-llama'), 'MIT-llama\n', 'utf8')
+    writeFileSync(join(guestDir, 'LICENSE-smolmaxxing'), 'MIT-smol\n', 'utf8')
+    writeFileSync(join(guestDir, 'model.sha256'), `${modelSha}\n`, 'utf8')
+    writeFileSync(
+      join(guestDir, 'aiah-metal-tokenizer'),
+      Buffer.from('#!/bin/sh\necho tok\n'),
+    )
+    writeFileSync(join(guestDir, 'mtp.pin.sha256'), `${mtpPinSha}\n`, 'utf8')
+    writeFileSync(
+      join(guestDir, 'mtp-layer2.json'),
+      JSON.stringify({
+        digest: `sha256:${'c'.repeat(64)}`,
+        size: 1024,
+        mtpSha256: mtpSha,
+        mtpPinSha256: mtpPinSha,
+      }),
+      'utf8',
+    )
+
+    // Execute exact CI publish job invocation shape (default qwen35 with Layer 2 reuse)
+    // plus --no-mtp and family/architecture dry runs from isolated temp directory.
+    const ciDefaultPin = execFileSync(
+      process.execPath,
+      [standaloneScript, guestDir, '--dry-run'],
+      { cwd: isolatedDir, encoding: 'utf8' },
+    ).trim()
+    expect(ciDefaultPin.split(' ')).toHaveLength(6)
+    expect(ciDefaultPin).toContain(` ${modelSha} `)
+    expect(ciDefaultPin).toContain(` ${mtpSha} ${mtpPinSha}`)
+
+    const noMtpPin = execFileSync(
+      process.execPath,
+      [standaloneScript, guestDir, '--no-mtp', '--dry-run'],
+      { cwd: isolatedDir, encoding: 'utf8' },
+    ).trim()
+    expect(noMtpPin.split(' ')).toHaveLength(4)
+    expect(noMtpPin).toContain(` ${modelSha} `)
+
+    for (const family of [
+      'qwen35',
+      'gemma4',
+      'moe',
+    ] as const satisfies readonly ModelFamilyId[]) {
+      const profile = MODEL_FAMILY_PROFILES[family]
+      expect(defaultOciTagForFamily(family)).toMatch(/^[a-z0-9-]+$/)
+      const built = await buildOciImageFromGuestDir(
+        guestDir,
+        {},
+        { family, includeMtp: false },
+      )
+      const manifest = JSON.parse(built.manifestBytes.toString('utf8')) as {
+        annotations?: Record<string, string>
+      }
+      expect(manifest.annotations?.['org.aiah.model.family']).toBe(profile.id)
+      expect(manifest.annotations?.['org.aiah.prefix.abi']).toBe(
+        profile.prefixCacheAbi,
+      )
+      if (profile.mtp === null) {
+        const famPin = execFileSync(
+          process.execPath,
+          [standaloneScript, guestDir, '--family', family, '--dry-run'],
+          { cwd: isolatedDir, encoding: 'utf8' },
+        ).trim()
+        expect(famPin.split(' ')).toHaveLength(4)
+        for (const alias of profile.architectures) {
+          const aliasPin = execFileSync(
+            process.execPath,
+            [standaloneScript, guestDir, '--family', alias, '--dry-run'],
+            { cwd: isolatedDir, encoding: 'utf8' },
+          ).trim()
+          expect(aliasPin).toBe(famPin)
+        }
+      }
+    }
   })
 })

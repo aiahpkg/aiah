@@ -9,6 +9,13 @@ import {
 import { dirname, isAbsolute, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import {
+  formatProofBadge,
+  parseInferenceProof,
+  readProofFromHeaders,
+} from '../../../src/proof.mts'
+import type { InferenceProof } from '../../../src/proof.mts'
+
 const DEFAULT_BASE_URL = 'http://127.0.0.1:8402/v1'
 const DEFAULT_API_KEY = 'local'
 const DEFAULT_MODEL = 'llama-server'
@@ -65,6 +72,7 @@ type ChatMessage =
 interface CompletionTurn {
   content: string
   finishReason: string
+  proof?: InferenceProof | undefined
   toolCalls: ToolCall[]
 }
 
@@ -454,6 +462,7 @@ async function readSseCompletion(response: Response): Promise<CompletionTurn> {
   let buffer = ''
   let content = ''
   let finishReason = 'stop'
+  let proof = readProofFromHeaders(response.headers)
   const toolCalls = new Map<number, ToolCall>()
 
   const processEvent = (block: string): boolean => {
@@ -469,6 +478,12 @@ async function readSseCompletion(response: Response): Promise<CompletionTurn> {
       return true
     }
     const frame = JSON.parse(data) as Record<string, unknown>
+    if (typeof frame['x_aiah_proof'] === 'string') {
+      const parsed = parseInferenceProof(frame['x_aiah_proof'])
+      if (parsed !== null) {
+        proof = parsed
+      }
+    }
     if (isPlainRecord(frame['error'])) {
       const msg = frame['error']['message']
       throw new Error(
@@ -506,6 +521,7 @@ async function readSseCompletion(response: Response): Promise<CompletionTurn> {
         return {
           content,
           finishReason,
+          ...(proof !== undefined ? { proof } : {}),
           toolCalls: [...toolCalls.entries()]
             .toSorted(([a], [b]) => a - b)
             .map(([, call]) => call),
@@ -520,6 +536,7 @@ async function readSseCompletion(response: Response): Promise<CompletionTurn> {
   return {
     content,
     finishReason,
+    ...(proof !== undefined ? { proof } : {}),
     toolCalls: [...toolCalls.entries()]
       .toSorted(([a], [b]) => a - b)
       .map(([, call]) => call),
@@ -527,6 +544,7 @@ async function readSseCompletion(response: Response): Promise<CompletionTurn> {
 }
 
 async function readJsonCompletion(response: Response): Promise<CompletionTurn> {
+  const headerProof = readProofFromHeaders(response.headers)
   const data = (await response.json()) as Record<string, unknown>
   if (isPlainRecord(data['error'])) {
     const msg = data['error']['message']
@@ -543,12 +561,18 @@ async function readJsonCompletion(response: Response): Promise<CompletionTurn> {
   const rawCalls = Array.isArray(message['tool_calls'])
     ? (message['tool_calls'] as ToolCall[])
     : []
+  const proof =
+    headerProof ??
+    (typeof data['x_aiah_proof'] === 'string'
+      ? (parseInferenceProof(data['x_aiah_proof']) ?? undefined)
+      : undefined)
   return {
     content: typeof message['content'] === 'string' ? message['content'] : '',
     finishReason:
       typeof choice['finish_reason'] === 'string'
         ? choice['finish_reason']
         : 'stop',
+    ...(proof !== undefined ? { proof } : {}),
     toolCalls: rawCalls,
   }
 }
@@ -645,22 +669,35 @@ function buildTools(
   return tools
 }
 
-function writeGitHubOutput(
+function writeGitHubOutputField(
   githubOutput: string | undefined,
-  result: string,
+  name: string,
+  value: string,
 ): void {
   if (!githubOutput) {
     return
   }
   let delimiter = `EOF_${randomUUID().replaceAll('-', '')}`
-  while (result.includes(delimiter)) {
+  while (value.includes(delimiter)) {
     delimiter = `EOF_${randomUUID().replaceAll('-', '')}`
   }
   appendFileSync(
     githubOutput,
-    `result<<${delimiter}\n${result}\n${delimiter}\n`,
+    `${name}<<${delimiter}\n${value}\n${delimiter}\n`,
     'utf8',
   )
+}
+
+function writeGitHubOutput(
+  githubOutput: string | undefined,
+  result: string,
+  proof?: InferenceProof | undefined,
+): void {
+  writeGitHubOutputField(githubOutput, 'result', result)
+  if (proof !== undefined) {
+    writeGitHubOutputField(githubOutput, 'proof', proof.rawHeader)
+    writeGitHubOutputField(githubOutput, 'proof_badge', formatProofBadge(proof))
+  }
 }
 
 function parseOutputSchema(raw: string | undefined): JsonSchema | undefined {
@@ -746,6 +783,19 @@ function loadActionConfig(env: NodeJS.ProcessEnv) {
   }
 }
 
+function formatTurnSummary(
+  turn: number,
+  reply: {
+    finishReason: string
+    proof?: InferenceProof | undefined
+    toolCalls: readonly unknown[]
+  },
+): string {
+  const proofSuffix =
+    reply.proof !== undefined ? ` proof="${formatProofBadge(reply.proof)}"` : ''
+  return `[pullfrog] turn=${turn} finish_reason=${reply.finishReason} tool_calls=${reply.toolCalls.length}${proofSuffix}`
+}
+
 /**
  * Execute the inlined Pullfrog OpenAI-compatible agent loop.
  */
@@ -759,6 +809,7 @@ export async function runPullfrogAction(
   let recordedOutput: string | undefined
   let finalText = ''
   let completed = false
+  let lastProof: InferenceProof | undefined
 
   for (let turn = 1; turn <= MAX_TURNS; turn++) {
     const requestBody: Record<string, unknown> = {
@@ -777,9 +828,10 @@ export async function runPullfrogAction(
       requestBody,
       signal,
     )
-    console.log(
-      `[pullfrog] turn=${turn} finish_reason=${reply.finishReason} tool_calls=${reply.toolCalls.length}`,
-    )
+    if (reply.proof !== undefined) {
+      lastProof = reply.proof
+    }
+    console.log(formatTurnSummary(turn, reply))
     if (reply.toolCalls.length === 0) {
       finalText = reply.content
       completed = true
@@ -822,7 +874,7 @@ export async function runPullfrogAction(
   } else if (result) {
     console.log(result)
   }
-  writeGitHubOutput(env['GITHUB_OUTPUT'], result)
+  writeGitHubOutput(env['GITHUB_OUTPUT'], result, lastProof)
   return result
 }
 

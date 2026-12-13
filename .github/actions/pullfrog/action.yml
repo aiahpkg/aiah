@@ -34,6 +34,10 @@ inputs:
 outputs:
   result:
     description: Structured JSON output or final text reply
+  proof:
+    description: Raw X-Aiah-Proof header captured from the final model turn, when emitted
+  proof_badge:
+    description: Compact verifiable Proof-of-Inference badge (0-ULP verified · sha256:... · <isa>)
 
 runs:
   using: node24

@@ -12,23 +12,24 @@ omit the field keep the existing automatic detection.
 
 The main entrypoint exports model factories, task helpers, backend selection, and control-token utilities from [`src/index.mts`](../src/index.mts).
 
-| Export                                                                  | Declaration                                                           |
-| ----------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `createAiahModel`                                                       | [Model construction and options](../src/model/index.mts)              |
-| `probeBackendAvailability`                                              | [Backend availability result](../src/availability.mts)                |
-| `createBackend`, `selectBackend`, `backendNames`, `defaultProbeOrder`   | [Backend registry](../src/backends/registry.mts)                      |
-| `createAppleFmBackend`                                                  | [Apple Foundation Models backend](../src/backends/apple-fm/index.mts) |
-| `createLlamaServerBackend`                                              | [llama-server backend](../src/backends/llama-server.mts)              |
-| `createSimulatorBackend`                                                | [Simulator backend](../src/backends/simulator.mts)                    |
-| `createWindowsPhiSilicaBackend`                                         | [Windows Phi Silica backend](../src/backends/windows-phi-silica.mts)  |
-| `classifyDependencyChange`, `classifyReleaseBump`, `dedupeDependencies` | [Dependency task implementations](../src/tasks/classify/deps.mts)     |
-| `assessHoistSafety`, `decideHoistVerdict`                               | [Hoist task](../src/tasks/hoist.mts)                                  |
-| `assessSecurityFix`, `decideSecurityFix`                                | [Security-fix task](../src/tasks/security-fix.mts)                    |
-| `generateCodePatch`                                                     | [Patch task](../src/tasks/patch.mts)                                  |
-| `reasonAboutLockfile`, `analyzeLockstep`                                | [Lockfile and lockstep tasks](../src/tasks/lockfile.mts)              |
-| `summarizeText`, `triageAlerts`, `suggestCommitMessage`                 | [Text and finding tasks](../src/tasks/summarize.mts)                  |
-| `createConversation`, `createAiahConversation`                          | [Conversation entrypoints](../src/conversation/create.mts)            |
-| `CONTROL_TOKENS`, `formatControlTokens`, `parseControlTokens`           | [Control-token protocol](../src/control-tokens.mts)                   |
+| Export                                                                                                         | Declaration                                                           |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `createAiahModel`                                                                                              | [Model construction and options](../src/model/index.mts)              |
+| `probeBackendAvailability`                                                                                     | [Backend availability result](../src/availability.mts)                |
+| `createBackend`, `selectBackend`, `backendNames`, `defaultProbeOrder`                                          | [Backend registry](../src/backends/registry.mts)                      |
+| `createAppleFmBackend`                                                                                         | [Apple Foundation Models backend](../src/backends/apple-fm/index.mts) |
+| `createLlamaServerBackend`                                                                                     | [llama-server backend](../src/backends/llama-server.mts)              |
+| `createSimulatorBackend`                                                                                       | [Simulator backend](../src/backends/simulator.mts)                    |
+| `createWindowsPhiSilicaBackend`                                                                                | [Windows Phi Silica backend](../src/backends/windows-phi-silica.mts)  |
+| `classifyDependencyChange`, `classifyReleaseBump`, `dedupeDependencies`                                        | [Dependency task implementations](../src/tasks/classify/deps.mts)     |
+| `assessHoistSafety`, `decideHoistVerdict`                                                                      | [Hoist task](../src/tasks/hoist.mts)                                  |
+| `assessSecurityFix`, `decideSecurityFix`                                                                       | [Security-fix task](../src/tasks/security-fix.mts)                    |
+| `generateCodePatch`                                                                                            | [Patch task](../src/tasks/patch.mts)                                  |
+| `reasonAboutLockfile`, `analyzeLockstep`                                                                       | [Lockfile and lockstep tasks](../src/tasks/lockfile.mts)              |
+| `summarizeText`, `triageAlerts`, `suggestCommitMessage`                                                        | [Text and finding tasks](../src/tasks/summarize.mts)                  |
+| `createConversation`, `createAiahConversation`                                                                 | [Conversation entrypoints](../src/conversation/create.mts)            |
+| `CONTROL_TOKENS`, `formatControlTokens`, `parseControlTokens`                                                  | [Control-token protocol](../src/control-tokens.mts)                   |
+| `parseProofHeader`, `formatProofHeader`, `formatProofBadge`, `formatProofCommentBadge`, `readProofFromHeaders` | [Proof-of-Inference receipts](../src/proof.mts)                       |
 
 Function signatures, option fields, return types, and validation rules are documented in the linked declarations. The browser entrypoint does not export Node built-ins.
 
@@ -36,13 +37,14 @@ Function signatures, option fields, return types, and validation rules are docum
 
 The Node subpath exports task and prompt helpers, backend interfaces, CLI execution, and conversation lifecycle helpers from [`src/node.mts`](../src/node.mts).
 
-| Export group                                                        | Source                                                                                      |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| `runCli`, `runBatchEntries`, `parseBatchManifest`                   | [CLI runtime](../src/cli/run.mts) and [batch parser](../src/cli/batch.mts)                  |
-| `withAiahModel`                                                     | [Model lifecycle](../src/lifecycle.mts)                                                     |
-| `createMockModel`, `createMockSession`, `LanguageModelSimulator`    | [Explicit simulators](../src/mock.mts) and [simulator implementation](../src/simulator.mts) |
-| `createKevClient`, `assertKevLoopbackUrl`                           | [KEV client](../src/kev/client.mts)                                                         |
-| `analyzeLockstep`, `parseLockstepInput`, `validateLockstepAnalysis` | [Lockstep operations](../src/tasks/lockstep.mts)                                            |
+| Export group                                                                                                              | Source                                                                                      |
+| ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| `runCli`, `runBatchEntries`, `parseBatchManifest`                                                                         | [CLI runtime](../src/cli/run.mts) and [batch parser](../src/cli/batch.mts)                  |
+| `withAiahModel`                                                                                                           | [Model lifecycle](../src/lifecycle.mts)                                                     |
+| `createMockModel`, `createMockSession`, `LanguageModelSimulator`                                                          | [Explicit simulators](../src/mock.mts) and [simulator implementation](../src/simulator.mts) |
+| `createKevClient`, `assertKevLoopbackUrl`                                                                                 | [KEV client](../src/kev/client.mts)                                                         |
+| `analyzeLockstep`, `parseLockstepInput`, `validateLockstepAnalysis`                                                       | [Lockstep operations](../src/tasks/lockstep.mts)                                            |
+| `computeInferenceReceipt`, `verifyInferenceReceipt`, `verifyProofHeader`, `verifyProofPayload`, `verifyReceiptTranscript` | [Offline proof verification](../src/proof-verify.mts)                                       |
 
 The same `src/node.mts` declaration lists Node-only option and result types. The package's [`types/`](../types/) directory provides the published API contract and helpers for consumers that need standalone type imports.
 

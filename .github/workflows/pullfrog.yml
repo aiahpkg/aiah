@@ -135,6 +135,7 @@ jobs:
           serve: 'true'
           warmup: 'false'
           context: ${{ env.AIAH_CONTEXT }}
+          batch-concurrency: ${{ inputs.review != '' && '4' || '' }}
           runtime: ${{ (inputs.runtime && inputs.runtime != 'auto' && inputs.runtime) || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal') }}
       - name: Start Aiah and verify its model
         if: inputs.review == ''
@@ -157,6 +158,7 @@ jobs:
       - name: Run focused review diagnostics
         if: ${{ !cancelled() && steps.review-refs.outcome == 'success' && env.REVIEW_DIAGNOSTICS == 'true' }}
         env:
+          AIAH_METAL_BATCH_CONCURRENCY: '4'
           AIAH_REVIEW_BASE_URL: ${{ steps.gemma.outcome == 'success' && steps.gemma.outputs.endpoint || '' }}
           REVIEW_BASE_SHA: ${{ steps.review-refs.outputs.base }}
           REVIEW_CONTRACT: ${{ inputs.contract }}

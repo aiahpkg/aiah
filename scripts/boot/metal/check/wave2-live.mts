@@ -21,6 +21,8 @@ import { parseArgs } from 'node:util'
 import {
   decodeMultiReqPacket,
   encodeMultiReqPacket,
+  encodeMultiReqPrefillExt,
+  MULTIREQ_MAX_TOKENS,
   MULTIREQ_OP_COMMIT_SPEC,
   MULTIREQ_OP_PREFILL_SHARED,
   MULTIREQ_OP_RESET_SLOT,
@@ -28,8 +30,11 @@ import {
   MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
   MULTIREQ_OP_SNAPSHOT_DN_SLOT,
   MULTIREQ_PERSISTENT_SENTINEL,
+  MULTIREQ_PREFILL_EXT_OFFSET,
   MULTIREQ_STATUS_DONE,
   MULTIREQ_STATUS_PENDING,
+  MULTIREQ_TOK_FLAG_LM_LAST_ONLY,
+  MULTIREQ_TOK_FLAG_SKIP_LM,
   SAMPLER_MULTIREQ_OFFSET,
   SAMPLER_MULTIREQ_PACKET_BYTES,
 } from '../guest.mts'
@@ -77,10 +82,9 @@ const DIVERGENT_PROMPTS: ReadonlyArray<readonly number[]> = [
 // "<|im_start|>user\nWhat is 22 + 2?\nWhat is 35 + 5?\nWhat is 7 + 1 + "
 // followed by "{2|5|8|9}?<|im_end|>\n<|im_start|>assistant\n<think>".
 const RADIX_SHARED_PREFIX: readonly number[] = [
-  248_045, 846, 198,
-  3710, 369, 220, 17, 17, 478, 220, 17, 30, 198,
-  3710, 369, 220, 18, 20, 478, 220, 20, 30, 198,
-  3710, 369, 220, 22, 478, 220, 16, 478, 220,
+  248_045, 846, 198, 3710, 369, 220, 17, 17, 478, 220, 17, 30, 198, 3710, 369,
+  220, 18, 20, 478, 220, 20, 30, 198, 3710, 369, 220, 22, 478, 220, 16, 478,
+  220,
 ]
 
 const RADIX_SUFFIXES: ReadonlyArray<readonly number[]> = [
@@ -119,6 +123,8 @@ interface LockstepCheckResult {
   readonly decodeSteps: number
   readonly serialTotalMs: number
   readonly lockstepTotalMs: number
+  readonly lockstepPrefillMs: number
+  readonly lockstepPrefillWaves: number
   readonly lockstepAvgWaveMs: number
   readonly lockstepDecodeWaveMs: readonly number[]
   readonly lockstepDecodeCycles: readonly number[]
@@ -501,6 +507,18 @@ async function startWarmVm(opts: StartWarmVmOptions): Promise<WarmVmHandle> {
           ...input,
           status: MULTIREQ_STATUS_PENDING,
         })
+        if (
+          input.op === MULTIREQ_OP_PREFILL_SHARED &&
+          input.tokens !== undefined &&
+          input.tokens.length > MULTIREQ_MAX_TOKENS
+        ) {
+          const prefillExt = encodeMultiReqPrefillExt(input.tokens)
+          await writeExact(
+            samplerFile,
+            prefillExt,
+            MULTIREQ_PACKET_OFFSET + MULTIREQ_PREFILL_EXT_OFFSET,
+          )
+        }
         await writeExact(samplerFile, encoded, MULTIREQ_PACKET_OFFSET)
         reqBuf.fill(0)
         reqBuf.writeUInt32LE(MULTIREQ_PERSISTENT_SENTINEL >>> 0, 0)
@@ -676,36 +694,49 @@ async function verifyFourWayLockstep(
     const lockstepDecodeWaveMs: number[] = []
     const lockstepDecodeCycles: number[] = []
     const lockstepStart = performance.now()
+    const prefillChunkMax = 8
+    let lockstepPrefillWaves = 0
 
-    for (let pos = 0; pos < promptLen; pos++) {
+    for (let pos = 0; pos < promptLen; pos += prefillChunkMax) {
+      const cnt = Math.min(prefillChunkMax, promptLen - pos)
+      const isFinal = pos + cnt >= promptLen
+      const lmFlag = isFinal
+        ? MULTIREQ_TOK_FLAG_LM_LAST_ONLY
+        : MULTIREQ_TOK_FLAG_SKIP_LM
+      const packedTokens: number[] = []
+      for (const prompt of DIVERGENT_PROMPTS) {
+        for (let k = 0; k < cnt; k++) {
+          packedTokens.push(prompt[pos + k]!)
+        }
+      }
       const wave = await vm.runMultiReqWave({
         op: MULTIREQ_OP_RUN_LOCKSTEP,
         nReqs: 4,
         sharedPrefixLen: 0,
-        totalTokens: 4,
+        totalTokens: packedTokens.length,
         slotIds,
         basePositions: [pos, pos, pos, pos],
-        tokenCounts: [1, 1, 1, 1],
-        tokens: DIVERGENT_PROMPTS.map(p => p[pos]!),
+        tokenCounts: [cnt | lmFlag, cnt | lmFlag, cnt | lmFlag, cnt | lmFlag],
+        tokens: packedTokens,
       })
       assert.equal(
         wave.output.status,
         MULTIREQ_STATUS_DONE,
-        `OP_RUN_LOCKSTEP prompt pos=${String(pos)} failed (status=${String(wave.output.status)})`,
+        `OP_RUN_LOCKSTEP prompt pos=${String(pos)} cnt=${String(cnt)} failed (status=${String(wave.output.status)})`,
       )
       assert.equal(
         wave.output.nanMask,
         0,
-        `NaN detected in 4-way lockstep prompt pos=${String(pos)}`,
+        `NaN detected in 4-way lockstep prompt pos=${String(pos)} cnt=${String(cnt)}`,
       )
-      if (pos === promptLen - 1) {
-        lockstepDecodeWaveMs.push(Math.round(wave.elapsedMs * 10) / 10)
-        lockstepDecodeCycles.push(wave.output.waveCycles)
+      lockstepPrefillWaves += 1
+      if (isFinal) {
         for (let r = 0; r < 4; r++) {
-          lockstepTokens[r]!.push(wave.output.argmaxOut[r]!)
+          lockstepTokens[r]!.push(wave.output.argmaxOut[r * cnt + (cnt - 1)]!)
         }
       }
     }
+    const lockstepPrefillMs = performance.now() - lockstepStart
 
     for (let step = 1; step < config.decodeSteps; step++) {
       const pos = promptLen + step - 1
@@ -755,6 +786,8 @@ async function verifyFourWayLockstep(
       decodeSteps: config.decodeSteps,
       serialTotalMs: Math.round(serialTotalMs * 10) / 10,
       lockstepTotalMs: Math.round(lockstepTotalMs * 10) / 10,
+      lockstepPrefillMs: Math.round(lockstepPrefillMs * 10) / 10,
+      lockstepPrefillWaves,
       lockstepAvgWaveMs: Math.round(avgWaveMs * 10) / 10,
       lockstepDecodeWaveMs,
       lockstepDecodeCycles,
@@ -810,11 +843,7 @@ function buildRadixDecodeWaveBatch(
     if (remaining >= 2) {
       const wantAccept = (r + decodeWaves) % 2 === 0
       const expectedNext = serialTokens[r]![have]!
-      const draftTok = wantAccept
-        ? expectedNext
-        : expectedNext === 17
-          ? 18
-          : 17
+      const draftTok = wantAccept ? expectedNext : expectedNext === 17 ? 18 : 17
       tokenCounts.push(2)
       packedTokens.push(rootTok, draftTok)
       plannedDrafts.push(draftTok)
@@ -1014,7 +1043,9 @@ async function verifyFourWayRadixSpec(
     )
 
     // 3. Prefill all 4 private 8-token suffixes in ONE OP_RUN_LOCKSTEP_SPEC
-    //    wave (32 packed tokens total) + OP_COMMIT_SPEC.
+    //    wave (32 packed tokens total, LM head on final token of each slot only)
+    //    + OP_COMMIT_SPEC.
+    const suffixCountFlagged = suffixLen | MULTIREQ_TOK_FLAG_LM_LAST_ONLY
     const suffixWave = await vm.runMultiReqWave({
       op: MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
       nReqs: 4,
@@ -1027,7 +1058,12 @@ async function verifyFourWayRadixSpec(
         sharedPrefixLen,
         sharedPrefixLen,
       ],
-      tokenCounts: [suffixLen, suffixLen, suffixLen, suffixLen],
+      tokenCounts: [
+        suffixCountFlagged,
+        suffixCountFlagged,
+        suffixCountFlagged,
+        suffixCountFlagged,
+      ],
       tokens: RADIX_SUFFIXES.flat(),
     })
     assert.equal(
@@ -1089,8 +1125,7 @@ async function verifyFourWayRadixSpec(
       )
     }
 
-    const speedup =
-      radixSpecTotalMs > 0 ? serialTotalMs / radixSpecTotalMs : 0
+    const speedup = radixSpecTotalMs > 0 ? serialTotalMs / radixSpecTotalMs : 0
 
     return {
       sharedPrefixLen,

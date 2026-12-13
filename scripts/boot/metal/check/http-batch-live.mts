@@ -11,10 +11,10 @@
 import assert from 'node:assert/strict'
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
-import { accessSync, constants } from 'node:fs'
+import { accessSync, constants, existsSync } from 'node:fs'
 import { appendFile, mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -30,11 +30,18 @@ const DEFAULT_MAX_TOKENS = 32
 const DIFF_TRIE_MAX_TOKENS = 384
 const REQUEST_TIMEOUT_MS = 120_000
 const READY_TIMEOUT_MS = 90_000
-const SERVE_SCRIPT = resolve(
+const SERVE_BUNDLE_SCRIPT = resolve(
   dirname(fileURLToPath(import.meta.url)),
   '..',
-  'serve.mts',
+  '..',
+  '..',
+  '..',
+  'dist',
+  'metal-serve.mjs',
 )
+const SERVE_SCRIPT = existsSync(SERVE_BUNDLE_SCRIPT)
+  ? SERVE_BUNDLE_SCRIPT
+  : resolve(dirname(fileURLToPath(import.meta.url)), '..', 'serve.mts')
 
 const SHARED_SYSTEM_PROMPT = [
   'You are a concise deterministic calculator for automated CI verification.',
@@ -81,7 +88,7 @@ interface SpawnedServeHandle {
   readonly url: string
   readonly readyMs: number
   readonly proc: ChildProcess
-  readonly generations: Record<string, unknown>[]
+  readonly generations: Array<Record<string, unknown>>
   readonly stderrTail: string[]
   stop: () => Promise<void>
 }
@@ -96,6 +103,14 @@ interface ChatCallResult {
   readonly completionTokens: number
 }
 
+interface BatchWaveTelemetryJson {
+  readonly waveIndex: number
+  readonly batchSize: number
+  readonly admittedCount: number
+  readonly completedCount: number
+  readonly durationMs: number
+}
+
 interface BatchTelemetryJson {
   readonly maxBatchSize: number
   readonly totalRequests: number
@@ -105,6 +120,7 @@ interface BatchTelemetryJson {
   readonly avgBatchSize: number
   readonly maxBatchSizeObserved: number
   readonly estimatedWeightReadSavingsPct: number
+  readonly recentWaves?: readonly BatchWaveTelemetryJson[] | undefined
 }
 
 interface RooflineJsonResponse {
@@ -197,6 +213,86 @@ async function stopProcess(proc: ChildProcess): Promise<void> {
   })
 }
 
+interface TokenizerSidecarHandle {
+  readonly controlSock: string
+  readonly samplerIpcSock: string
+  readonly startMs: number
+  stop: () => Promise<void>
+}
+
+async function startTokenizerSidecar(
+  config: HttpBatchCheckConfig,
+  workDir: string,
+  vocabCachePath: string,
+): Promise<TokenizerSidecarHandle | null> {
+  const controlSock = join(workDir, 'tokenizer-ctrl.sock')
+  const samplerIpcSock = join(workDir, 'tokenizer-sampler.sock')
+  const startedAt = performance.now()
+  const proc = spawn(
+    config.tokenizerBin,
+    [
+      '--model',
+      config.modelPath,
+      '--vocab-cache',
+      vocabCachePath,
+      '--control-sock',
+      controlSock,
+      '--sampler-ipc-sock',
+      samplerIpcSock,
+    ],
+    {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  )
+  const stdoutLines = createInterface({ input: proc.stdout! })
+  const stderrTail: string[] = []
+  const stderrLines = createInterface({ input: proc.stderr! })
+  stderrLines.on('line', line => {
+    stderrTail.push(line)
+    if (stderrTail.length > 30) {
+      stderrTail.shift()
+    }
+  })
+  const ok = await new Promise<boolean>(resolveReady => {
+    let settled = false
+    const done = (val: boolean): void => {
+      if (!settled) {
+        settled = true
+        clearTimeout(timer)
+        resolveReady(val)
+      }
+    }
+    const timer = setTimeout(() => done(false), 30_000)
+    stdoutLines.on('line', line => {
+      try {
+        const parsed = JSON.parse(line) as Record<string, unknown>
+        if (parsed['ready'] === true) {
+          done(true)
+        }
+      } catch {}
+    })
+    proc.once('exit', () => done(false))
+    proc.once('error', () => done(false))
+  })
+  if (!ok) {
+    stdoutLines.close()
+    stderrLines.close()
+    await stopProcess(proc)
+    return null
+  }
+  const startMs = performance.now() - startedAt
+  return {
+    controlSock,
+    samplerIpcSock,
+    startMs,
+    stop: async () => {
+      stdoutLines.close()
+      stderrLines.close()
+      await stopProcess(proc)
+    },
+  }
+}
+
 async function spawnServe(
   config: HttpBatchCheckConfig,
   opts: {
@@ -204,6 +300,8 @@ async function spawnServe(
     readonly batchCoalesceMs?: number
     readonly snapshotSave?: string
     readonly snapshotCow?: string
+    readonly vocabCache?: string
+    readonly tokenizerSock?: string
   },
 ): Promise<SpawnedServeHandle> {
   const args = [
@@ -225,6 +323,12 @@ async function spawnServe(
   if (opts.snapshotCow) {
     args.push('--snapshot-cow', opts.snapshotCow)
   }
+  if (opts.vocabCache) {
+    args.push('--vocab-cache', opts.vocabCache)
+  }
+  if (opts.tokenizerSock) {
+    args.push('--tokenizer-sock', opts.tokenizerSock)
+  }
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     AIAH_REQUIRE_KVM: 'true',
@@ -244,7 +348,7 @@ async function spawnServe(
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
-  const generations: Record<string, unknown>[] = []
+  const generations: Array<Record<string, unknown>> = []
   const stderrTail: string[] = []
   const stdoutLines = createInterface({ input: proc.stdout! })
   const stderrLines = createInterface({ input: proc.stderr! })
@@ -381,7 +485,9 @@ async function appendSummary(
   report: {
     readonly isa: string
     readonly serialWallMs: number
+    readonly serialPerReqMs: readonly number[]
     readonly concurrentWallMs: number
+    readonly concurrentPerReqMs: readonly number[]
     readonly speedup: number
     readonly snapshotBytes: number
     readonly cowReadyMs: number
@@ -397,6 +503,15 @@ async function appendSummary(
     return
   }
   const snapMiB = (report.snapshotBytes / (1024 * 1024)).toFixed(1)
+  const serialPerReqLabel = report.serialPerReqMs
+    .map(v => `${v.toFixed(1)}`)
+    .join(' / ')
+  const concurrentPerReqLabel = report.concurrentPerReqMs
+    .map(v => `${v.toFixed(1)}`)
+    .join(' / ')
+  const waveDurationLabel = (report.batching.recentWaves ?? [])
+    .map(w => `W${String(w.waveIndex)}=${w.durationMs.toFixed(1)}ms`)
+    .join(', ')
   const lines = [
     '## Live 4-Way HTTP Concurrency, `X-Aiah-Proof`, `/metrics/roofline`, CoW Fork & PR-Diff `diff_trie`',
     '',
@@ -404,9 +519,9 @@ async function appendSummary(
     '',
     '| Check | Measured Result |',
     '|:---|---:|',
-    `| 4x Serial HTTP total wall | ${report.serialWallMs.toFixed(1)} ms |`,
-    `| 4-Way Concurrent HTTP total wall | **${report.concurrentWallMs.toFixed(1)} ms** (**${report.speedup.toFixed(2)}×**) |`,
-    `| Observed HTTP batch waves / max / avg | ${String(report.batching.totalWaves)} waves · max ${String(report.batching.maxBatchSizeObserved)} · avg ${report.batching.avgBatchSize.toFixed(2)} |`,
+    `| 4x Serial HTTP total wall | ${report.serialWallMs.toFixed(1)} ms (per-req: \`${serialPerReqLabel}\` ms) |`,
+    `| 4-Way Concurrent HTTP total wall | **${report.concurrentWallMs.toFixed(1)} ms** (**${report.speedup.toFixed(2)}×**; per-req: \`${concurrentPerReqLabel}\` ms) |`,
+    `| Observed HTTP batch waves / max / avg | ${String(report.batching.totalWaves)} waves · max ${String(report.batching.maxBatchSizeObserved)} · avg ${report.batching.avgBatchSize.toFixed(2)}${waveDurationLabel ? ` (${waveDurationLabel})` : ''} |`,
     `| Est. weight-read bandwidth savings | **${report.batching.estimatedWeightReadSavingsPct.toFixed(1)}%** |`,
     `| Production CoW snapshot HTTP restart | **${report.cowReadyMs.toFixed(1)} ms** ready (${snapMiB} MiB \`AIAH_SNAP_V2\`) |`,
     `| Live PR-diff \`diff_trie\` hits / drafted | **${String(report.diffTrieHits)} hits / ${String(report.diffTrieDrafted)} drafted** |`,
@@ -416,24 +531,193 @@ async function appendSummary(
   await appendFile(summaryFile, lines.join('\n') + '\n', 'utf8')
 }
 
-async function main(): Promise<void> {
-  const config = parseCliArgs(process.argv.slice(2))
-  assert.equal(process.platform, 'linux', 'http-batch-live.mts requires Linux KVM')
+function assertLivePrerequisites(config: HttpBatchCheckConfig): void {
+  assert.equal(
+    process.platform,
+    'linux',
+    'http-batch-live.mts requires Linux KVM',
+  )
   accessSync('/dev/kvm', constants.R_OK | constants.W_OK)
   accessSync(config.kvmBin, constants.X_OK)
   accessSync(config.tokenizerBin, constants.X_OK)
   accessSync(join(config.guestDir, 'aiah-metal.elf'), constants.R_OK)
   accessSync(config.modelPath, constants.R_OK)
+}
 
-  const workDir = await mkdtemp(join(process.env['RUNNER_TEMP'] || tmpdir(), 'aiah-http-batch-'))
+function summarizeDiffTrieGenerations(
+  diffGenerations: ReadonlyArray<Record<string, unknown>>,
+): {
+  readonly diffTrieHits: number
+  readonly diffTrieDrafted: number
+  readonly phaseCyclesPresent: boolean
+} {
+  let diffTrieHits = 0
+  let diffTrieDrafted = 0
+  let phaseCyclesPresent = false
+  for (const rec of diffGenerations) {
+    if (typeof rec['diff_trie_hits'] === 'number') {
+      diffTrieHits += rec['diff_trie_hits']
+    }
+    if (typeof rec['diff_trie_drafted'] === 'number') {
+      diffTrieDrafted += rec['diff_trie_drafted']
+    }
+    if (rec['phase_cycles'] && typeof rec['phase_cycles'] === 'object') {
+      phaseCyclesPresent = true
+    }
+  }
+  return { diffTrieHits, diffTrieDrafted, phaseCyclesPresent }
+}
+
+async function verifyRooflineEndpoints(
+  baseUrl: string,
+  expectedMinCount: number,
+): Promise<RooflineJsonResponse> {
+  const rooflineJsonRes = await fetch(
+    new URL('/metrics/roofline?format=json', baseUrl),
+    { signal: AbortSignal.timeout(10_000) },
+  )
+  assert.equal(
+    rooflineJsonRes.status,
+    200,
+    'GET /metrics/roofline?format=json failed',
+  )
+  const rooflineJson = (await rooflineJsonRes.json()) as RooflineJsonResponse
+  assert.equal(rooflineJson.status, 'ok')
+  assert.ok(
+    rooflineJson.count >= expectedMinCount,
+    `Expected >= ${String(expectedMinCount)} roofline records, got ${String(rooflineJson.count)}`,
+  )
+  assert.ok(
+    rooflineJson.batching && rooflineJson.batching.maxBatchSizeObserved >= 2,
+    'Expected batching telemetry on /metrics/roofline?format=json',
+  )
+  for (const rec of rooflineJson.records) {
+    assert.equal(
+      typeof rec['proofReceiptSha256'],
+      'string',
+      `Missing proofReceiptSha256 on roofline record: ${JSON.stringify(rec)}`,
+    )
+  }
+
+  const rooflineMdRes = await fetch(new URL('/metrics/roofline', baseUrl), {
+    signal: AbortSignal.timeout(10_000),
+  })
+  assert.equal(rooflineMdRes.status, 200, 'GET /metrics/roofline failed')
+  const rooflineMarkdown = await rooflineMdRes.text()
+  assert.ok(
+    rooflineMarkdown.includes('## Aiah Metal Roofline X-Ray'),
+    'Missing Roofline X-Ray heading in GET /metrics/roofline Markdown',
+  )
+  assert.ok(
+    rooflineMarkdown.includes('**Proof-of-Inference:** `0-ULP`'),
+    'Missing 0-ULP Proof-of-Inference badge in GET /metrics/roofline Markdown',
+  )
+  assert.ok(
+    rooflineMarkdown.includes('| **Total** |'),
+    'Missing Total row in GET /metrics/roofline Markdown',
+  )
+  return rooflineJson
+}
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10
+}
+
+function optionalRound1(v: unknown): number | null {
+  return typeof v === 'number' ? round1(v) : null
+}
+
+function optionalNumber(v: unknown): number | null {
+  return typeof v === 'number' ? v : null
+}
+
+function optionalObject(v: unknown): unknown {
+  return v && typeof v === 'object' ? v : null
+}
+
+function buildTimingTelemetry(
+  serialResults: readonly ChatCallResult[],
+  concurrentResults: readonly ChatCallResult[],
+  serialGenerations: ReadonlyArray<Record<string, unknown>>,
+  rooflineRecords: ReadonlyArray<Record<string, unknown>>,
+  batching: BatchTelemetryJson,
+) {
+  const serialPerReqMs = serialResults.map(r => round1(r.latencyMs))
+  const concurrentPerReqMs = concurrentResults.map(r => round1(r.latencyMs))
+  const serialAvgMs =
+    serialPerReqMs.length > 0
+      ? round1(
+          serialPerReqMs.reduce((acc, v) => acc + v, 0) / serialPerReqMs.length,
+        )
+      : 0
+  const concurrentMinMs =
+    concurrentPerReqMs.length > 0 ? Math.min(...concurrentPerReqMs) : 0
+  const concurrentMaxMs =
+    concurrentPerReqMs.length > 0 ? Math.max(...concurrentPerReqMs) : 0
+  const serialGenTimings = serialGenerations
+    .slice(0, CONCURRENT_USER_PROMPTS.length)
+    .map(rec => ({
+      totalMs: optionalRound1(rec['total_ms']),
+      firstTokenMs: optionalRound1(rec['first_token_ms']),
+      outputTokens: optionalNumber(rec['output_tokens']),
+      reusedPrefixTokens: optionalNumber(rec['reused_prefix_tokens']),
+      prefillSuffixTokens: optionalNumber(rec['prefill_suffix_tokens']),
+      decodeTokS: optionalRound1(rec['decode_tok_s']),
+      estDramGbS: optionalRound1(rec['est_dram_gb_s']),
+      draftHitPct: optionalRound1(rec['draft_hit_pct']),
+      phaseCycles: optionalObject(rec['phase_cycles']),
+    }))
+  const concurrentWaveTimings = (batching.recentWaves ?? []).map(w => ({
+    waveIndex: w.waveIndex,
+    batchSize: w.batchSize,
+    admittedCount: w.admittedCount,
+    completedCount: w.completedCount,
+    durationMs: round1(w.durationMs),
+  }))
+  const concurrentRooflineTimings = rooflineRecords.map(rec => ({
+    inputTokens: optionalNumber(rec['inputTokens']),
+    reusedPrefixTokens: optionalNumber(rec['reusedPrefixTokens']),
+    outputTokens: optionalNumber(rec['outputTokens']),
+    totalMs: optionalRound1(rec['totalMs']),
+    decodeTokS: optionalRound1(rec['decodeTokS']),
+    phaseCycles: optionalObject(rec['phaseCycles']),
+  }))
+  return {
+    serialAvgMs,
+    serialPerReqMs,
+    serialGenTimings,
+    concurrentMinMs,
+    concurrentMaxMs,
+    concurrentPerReqMs,
+    concurrentWaveTimings,
+    concurrentRooflineTimings,
+  }
+}
+
+async function main(): Promise<void> {
+  const config = parseCliArgs(process.argv.slice(2))
+  assertLivePrerequisites(config)
+
+  const workDir = await mkdtemp(
+    join(process.env['RUNNER_TEMP'] || tmpdir(), 'aiah-http-batch-'),
+  )
   const snapshotPath = join(workDir, 'warm-v2.snap')
+  const vocabCachePath = join(workDir, 'vocab.cache')
+  let sidecar: TokenizerSidecarHandle | null = null
   try {
+    // Keep one warm persistent tokenizer sidecar across both Phase 1 and Phase 2
+    // so CoW-forked serve.mts skips vocab/template loading (~150-180 ms).
+    sidecar = await startTokenizerSidecar(config, workDir, vocabCachePath)
+    const tokenizerSock = sidecar?.controlSock
+
     // -------------------------------------------------------------------------
     // Phase 1: Serial baseline + --snapshot-save + live PR-diff diff_trie
     // -------------------------------------------------------------------------
     const serialServe = await spawnServe(config, {
       batchConcurrency: 1,
       snapshotSave: snapshotPath,
+      vocabCache: vocabCachePath,
+      ...(tokenizerSock ? { tokenizerSock } : {}),
     })
     const serialResults: ChatCallResult[] = []
     let serialWallMs = 0
@@ -465,17 +749,10 @@ async function main(): Promise<void> {
       // Give stdout readline a brief tick to flush the metal-generation line.
       await new Promise(resolveTick => setTimeout(resolveTick, 50))
       const diffGenerations = serialServe.generations.slice(genBeforeDiff)
-      for (const rec of diffGenerations) {
-        if (typeof rec['diff_trie_hits'] === 'number') {
-          diffTrieHits += rec['diff_trie_hits']
-        }
-        if (typeof rec['diff_trie_drafted'] === 'number') {
-          diffTrieDrafted += rec['diff_trie_drafted']
-        }
-        if (rec['phase_cycles'] && typeof rec['phase_cycles'] === 'object') {
-          phaseCyclesPresent = true
-        }
-      }
+      const diffStats = summarizeDiffTrieGenerations(diffGenerations)
+      diffTrieHits = diffStats.diffTrieHits
+      diffTrieDrafted = diffStats.diffTrieDrafted
+      phaseCyclesPresent = diffStats.phaseCyclesPresent
       assert.ok(
         diffTrieResult.content.includes('backoff-policy.mts') ||
           diffTrieResult.content.includes('computeExponentialBackoffDelayMs'),
@@ -506,12 +783,13 @@ async function main(): Promise<void> {
       batchConcurrency: 4,
       batchCoalesceMs: 50,
       snapshotCow: snapshotPath,
+      vocabCache: vocabCachePath,
+      ...(tokenizerSock ? { tokenizerSock } : {}),
     })
     let concurrentResults: ChatCallResult[] = []
     let concurrentWallMs = 0
     let batching: BatchTelemetryJson
     let rooflineJson: RooflineJsonResponse
-    let rooflineMarkdown = ''
     try {
       const concurrentStarted = performance.now()
       concurrentResults = await Promise.all(
@@ -552,9 +830,15 @@ async function main(): Promise<void> {
       }
       assert.equal(metricsPayload.status, 'ok')
       assert.equal(metricsPayload.max_concurrent_requests, 4)
-      assert.ok(metricsPayload.batching !== null, 'Missing batching telemetry on /metrics')
+      assert.ok(
+        metricsPayload.batching !== null,
+        'Missing batching telemetry on /metrics',
+      )
       batching = metricsPayload.batching
-      assert.ok(batching.totalWaves > 0, `Expected totalWaves > 0, got ${String(batching.totalWaves)}`)
+      assert.ok(
+        batching.totalWaves > 0,
+        `Expected totalWaves > 0, got ${String(batching.totalWaves)}`,
+      )
       assert.ok(
         batching.maxBatchSizeObserved >= 2,
         `Expected maxBatchSizeObserved >= 2, got ${String(batching.maxBatchSizeObserved)}`,
@@ -568,60 +852,46 @@ async function main(): Promise<void> {
         `Expected estimatedWeightReadSavingsPct > 0, got ${String(batching.estimatedWeightReadSavingsPct)}`,
       )
 
-      const rooflineJsonRes = await fetch(
-        new URL('/metrics/roofline?format=json', batchServe.url),
-        { signal: AbortSignal.timeout(10_000) },
-      )
-      assert.equal(rooflineJsonRes.status, 200, 'GET /metrics/roofline?format=json failed')
-      rooflineJson = (await rooflineJsonRes.json()) as RooflineJsonResponse
-      assert.equal(rooflineJson.status, 'ok')
-      assert.ok(
-        rooflineJson.count >= CONCURRENT_USER_PROMPTS.length,
-        `Expected >= 4 roofline records, got ${String(rooflineJson.count)}`,
-      )
-      assert.ok(
-        rooflineJson.batching && rooflineJson.batching.maxBatchSizeObserved >= 2,
-        'Expected batching telemetry on /metrics/roofline?format=json',
-      )
-      for (const rec of rooflineJson.records) {
-        assert.equal(
-          typeof rec['proofReceiptSha256'],
-          'string',
-          `Missing proofReceiptSha256 on roofline record: ${JSON.stringify(rec)}`,
-        )
-      }
-
-      const rooflineMdRes = await fetch(
-        new URL('/metrics/roofline', batchServe.url),
-        { signal: AbortSignal.timeout(10_000) },
-      )
-      assert.equal(rooflineMdRes.status, 200, 'GET /metrics/roofline failed')
-      rooflineMarkdown = await rooflineMdRes.text()
-      assert.ok(
-        rooflineMarkdown.includes('## Aiah Metal Roofline X-Ray'),
-        'Missing Roofline X-Ray heading in GET /metrics/roofline Markdown',
-      )
-      assert.ok(
-        rooflineMarkdown.includes('**Proof-of-Inference:** `0-ULP`'),
-        'Missing 0-ULP Proof-of-Inference badge in GET /metrics/roofline Markdown',
-      )
-      assert.ok(
-        rooflineMarkdown.includes('| **Total** |'),
-        'Missing Total row in GET /metrics/roofline Markdown',
+      rooflineJson = await verifyRooflineEndpoints(
+        batchServe.url,
+        CONCURRENT_USER_PROMPTS.length,
       )
     } finally {
       await batchServe.stop()
     }
 
+    const timingTelemetry = buildTimingTelemetry(
+      serialResults,
+      concurrentResults,
+      serialServe.generations,
+      rooflineJson.records,
+      batching,
+    )
     const isa = concurrentResults[0]?.isa ?? serialResults[0]?.isa ?? 'unknown'
     const speedup = serialWallMs / Math.max(1, concurrentWallMs)
     const report = {
       isa,
-      serialWallMs: Math.round(serialWallMs * 10) / 10,
-      concurrentWallMs: Math.round(concurrentWallMs * 10) / 10,
+      serveEntry: basename(SERVE_SCRIPT),
+      tokenizerSidecar: sidecar !== null,
+      sidecarStartMs: sidecar !== null ? round1(sidecar.startMs) : null,
+      serialReadyMs: round1(serialServe.readyMs),
+      serialWallMs: round1(serialWallMs),
+      serialAvgMs: timingTelemetry.serialAvgMs,
+      serialPerReqMs: timingTelemetry.serialPerReqMs,
+      serialCompletionTokens: serialResults.map(r => r.completionTokens),
+      serialGenTimings: timingTelemetry.serialGenTimings,
+      concurrentWallMs: round1(concurrentWallMs),
+      concurrentMinMs: timingTelemetry.concurrentMinMs,
+      concurrentMaxMs: timingTelemetry.concurrentMaxMs,
+      concurrentPerReqMs: timingTelemetry.concurrentPerReqMs,
+      concurrentCompletionTokens: concurrentResults.map(
+        r => r.completionTokens,
+      ),
+      concurrentWaveTimings: timingTelemetry.concurrentWaveTimings,
+      concurrentRooflineTimings: timingTelemetry.concurrentRooflineTimings,
       speedup: Math.round(speedup * 100) / 100,
       snapshotBytes: snapStat.size,
-      cowReadyMs: Math.round(batchServe.readyMs * 10) / 10,
+      cowReadyMs: round1(batchServe.readyMs),
       batching,
       diffTrieHits,
       diffTrieDrafted,
@@ -634,6 +904,9 @@ async function main(): Promise<void> {
     console.log(JSON.stringify({ httpBatchLiveVerification: report }))
     await appendSummary(config.summaryFile, report)
   } finally {
+    if (sidecar !== null) {
+      await sidecar.stop().catch(() => {})
+    }
     await rm(workDir, { recursive: true, force: true }).catch(() => {})
   }
 }

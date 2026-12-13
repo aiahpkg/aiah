@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "elf32-loader.h"
+#include "kernel/q4_0_repack.h"
 #include "kernel/q6k_tile4.h"
 
 #ifndef MAP_NORESERVE
@@ -87,6 +88,11 @@ static atomic_int g_exit_code = 1;
 static pthread_mutex_t g_stdout_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_stdout_buf[STDOUT_BUF_CAP];
 static size_t g_stdout_len = 0;
+static const char MTP_READY_BANNER_LINE[] = "Draft model ready (Qwen3.5-4B-MTP)";
+static char g_stdout_line_buf[64];
+static size_t g_stdout_line_len = 0;
+static int g_stdout_line_overflow = 0;
+static atomic_int g_guest_mtp_ready = 0;
 
 static void sigusr1_handler(int sig) {
   (void)sig;
@@ -123,6 +129,22 @@ static void append_stdout_bytes(const uint8_t *data, size_t count) {
   pthread_mutex_lock(&g_stdout_lock);
   for (size_t i = 0; i < count; i++) {
     char c = (char)data[i];
+    if (c == '\n') {
+      if (!g_stdout_line_overflow &&
+          g_stdout_line_len == sizeof(MTP_READY_BANNER_LINE) - 1U &&
+          memcmp(g_stdout_line_buf, MTP_READY_BANNER_LINE,
+                 sizeof(MTP_READY_BANNER_LINE) - 1U) == 0) {
+        atomic_store_explicit(&g_guest_mtp_ready, 1, memory_order_release);
+      }
+      g_stdout_line_len = 0;
+      g_stdout_line_overflow = 0;
+    } else if (c != '\r') {
+      if (g_stdout_line_len < sizeof(g_stdout_line_buf)) {
+        g_stdout_line_buf[g_stdout_line_len++] = c;
+      } else {
+        g_stdout_line_overflow = 1;
+      }
+    }
     g_stdout_buf[g_stdout_len++] = c;
     if (c == '\n' || g_stdout_len == STDOUT_BUF_CAP) {
       flush_stdout_locked();
@@ -146,6 +168,7 @@ static uint64_t g_draft_cache_bytes = 0;
 static const char *g_snapshot_save_path = NULL;
 static uint64_t g_snapshot_entry_rip = 0;
 static uint64_t g_snapshot_model_bytes = 0;
+static uint32_t g_snapshot_repack_flags = 0U;
 static int g_snapshot_saved_at_ready = 0;
 
 static const char *g_sampler_ipc_sock = NULL;
@@ -299,6 +322,13 @@ static int pwrite_exact(int fd, const void *buf, size_t len, off_t offset) {
 #define SNAPSHOT_V2_FLAG_HAS_CACHE (1U << 3)
 #define SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE (1U << 4)
 #define SNAPSHOT_V2_FLAG_WARM_READY (1U << 5)
+#define SNAPSHOT_V2_FLAG_REPACK_TILE4 (1U << 6)
+#define SNAPSHOT_V2_FLAG_REPACK_Q4_0 (1U << 7)
+#define SNAPSHOT_V2_FLAG_MTP_READY (1U << 8)
+#define SNAPSHOT_V2_FLAG_MTP_KNOWN (1U << 9)
+#define SNAPSHOT_V2_REPACK_MASK                                                \
+  (SNAPSHOT_V2_FLAG_REPACK_TILE4 | SNAPSHOT_V2_FLAG_REPACK_Q4_0)
+#define AIAH_MTP_MAGIC 0x3150544DU /* "MTP1" */
 
 static const uint8_t SNAPSHOT_MAGIC[SNAPSHOT_MAGIC_LEN] = {
     'A', 'I', 'A', 'H', '_', 'S', 'N', 'A',
@@ -495,6 +525,30 @@ static int snapshot_v2_validate_header(const SnapshotHeaderV2 *hdr,
     return -1;
   }
   return 0;
+}
+
+static int snapshot_v2_should_emit_mtp_ready(const SnapshotHeaderV2 *hdr,
+                                             int use_draft,
+                                             const void *draft_ptr,
+                                             uint64_t draft_bytes,
+                                             uint64_t draft_cache_bytes) {
+  if (hdr == NULL || !use_draft || draft_ptr == NULL || draft_bytes < 4ULL ||
+      (hdr->f.flags & SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE) == 0U ||
+      hdr->f.draft_cache_bytes == 0ULL ||
+      hdr->f.draft_cache_bytes > draft_cache_bytes) {
+    return 0;
+  }
+  uint32_t dmagic = 0U;
+  memcpy(&dmagic, draft_ptr, sizeof(dmagic));
+  if (dmagic != AIAH_MTP_MAGIC) {
+    return 0;
+  }
+  if ((hdr->f.flags & SNAPSHOT_V2_FLAG_MTP_KNOWN) != 0U) {
+    return (hdr->f.flags & SNAPSHOT_V2_FLAG_MTP_READY) != 0U ? 1 : 0;
+  }
+  // Backwards compatibility for V2 snapshots saved before
+  // SNAPSHOT_V2_FLAG_MTP_KNOWN: active draft cache + MTP1 magic implies MTP.
+  return 1;
 }
 
 static int open_cow_snapshot_v2(const char *path, uint64_t low_ram_size,
@@ -803,6 +857,12 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
   if (draft_bytes_out > 0ULL) {
     hdr.f.flags |= SNAPSHOT_V2_FLAG_HAS_DRAFT_CACHE;
   }
+  hdr.f.flags |= SNAPSHOT_V2_FLAG_MTP_KNOWN;
+  if (draft_bytes_out > 0ULL &&
+      atomic_load_explicit(&g_guest_mtp_ready, memory_order_acquire) != 0) {
+    hdr.f.flags |= SNAPSHOT_V2_FLAG_MTP_READY;
+  }
+  hdr.f.flags |= (g_snapshot_repack_flags & SNAPSHOT_V2_REPACK_MASK);
 #ifdef __linux__
   if (save_vcpu && vcpu_ctxs != NULL && vcpu_count >= 1U &&
       vcpu_count <= (uint32_t)MAX_VCPUS) {
@@ -910,9 +970,16 @@ static int save_ram_snapshot_v2(const char *path, const VcpuCtx *vcpu_ctxs,
 #define GGUF_MAGIC_LE 0x46554747U /* "GGUF" */
 #define GGUF_VERSION_3 3U
 #define GGUF_DEFAULT_ALIGNMENT 32ULL
+#define GGML_TYPE_Q4_0 2U
 #define GGML_TYPE_Q6_K 14U
 #define REPACK_TILE4_MAX_THREADS 4
-#define REPACK_TILE4_STACK_SCRATCH (80U * 1024U)
+#define REPACK_HUGE_PAGE_BYTES (2ULL * 1024ULL * 1024ULL)
+#define REPACK_COPY_CHUNK_BYTES (2ULL * 1024ULL * 1024ULL)
+#define REPACK_2D_CHUNK_BYTES (4ULL * 1024ULL * 1024ULL)
+#define REPACK_SLICE_CHUNK 16U
+#ifndef MADV_COLLAPSE
+#define MADV_COLLAPSE 25
+#endif
 
 typedef struct {
   uint8_t *base;
@@ -1014,22 +1081,54 @@ static int gguf_skip_value(GgufCursor *c, uint32_t vtype, int depth) {
 }
 
 typedef struct {
-  uint8_t *type_ptr;
+  size_t type_offset;
   uint64_t data_offset;
-  uint8_t *data_ptr;
   unsigned width;
   unsigned rows;
+  unsigned slices;
   size_t row_bytes;
-  size_t tile_bytes;
+  size_t slice_bytes;
   size_t total_bytes;
+  uint32_t target_type;
 } RepackTensorTask;
 
 typedef struct {
-  RepackTensorTask *tasks;
-  size_t num_tasks;
+  size_t start;
+  size_t end;
+} RepackDirtyInterval;
+
+typedef enum {
+  REPACK_WORK_COPY = 0,
+  REPACK_WORK_Q4_0_4X8 = 1,
+  REPACK_WORK_Q6K_TILE4 = 2,
+  REPACK_WORK_Q4_0_4X8_INPLACE = 3,
+  REPACK_WORK_Q6K_TILE4_INPLACE = 4,
+} RepackWorkKind;
+
+typedef struct {
+  RepackWorkKind kind;
+  size_t offset;
+  size_t len;
+  unsigned width;
+  unsigned rows;
+  unsigned slice_start;
+  unsigned slice_end;
+  size_t slice_bytes;
+} RepackWorkItem;
+
+typedef struct {
+  const uint8_t *src_base;
+  uint8_t *dst_base;
+  const RepackWorkItem *items;
+  size_t num_items;
   atomic_size_t next_idx;
   atomic_int error;
 } RepackWorkCtx;
+
+typedef struct {
+  RepackWorkCtx *ctx;
+  uint8_t *tile_scratch;
+} RepackWorkerArg;
 
 static int compare_repack_task_offset(const void *a, const void *b) {
   const RepackTensorTask *ta = (const RepackTensorTask *)a;
@@ -1041,56 +1140,634 @@ static int compare_repack_task_offset(const void *a, const void *b) {
   return 0;
 }
 
+static int append_dirty_interval(RepackDirtyInterval **intervals,
+                                 size_t *num_intervals, size_t *cap_intervals,
+                                 size_t start, size_t end,
+                                 size_t mapped_bytes) {
+  if (start >= end || start >= mapped_bytes)
+    return 0;
+  if (end > mapped_bytes)
+    end = mapped_bytes;
+  const size_t hp = (size_t)REPACK_HUGE_PAGE_BYTES;
+  size_t a = start & ~(hp - 1u);
+  size_t b = (end > SIZE_MAX - (hp - 1u))
+                 ? mapped_bytes
+                 : ((end + hp - 1u) & ~(hp - 1u));
+  if (b > mapped_bytes)
+    b = mapped_bytes;
+  if (*num_intervals > 0u) {
+    RepackDirtyInterval *prev = &(*intervals)[*num_intervals - 1u];
+    if (a <= prev->end) {
+      if (b > prev->end)
+        prev->end = b;
+      return 0;
+    }
+  }
+  if (*num_intervals == *cap_intervals) {
+    size_t next_cap = (*cap_intervals == 0u) ? 32u : (*cap_intervals * 2u);
+    if (next_cap < *cap_intervals ||
+        next_cap > SIZE_MAX / sizeof(RepackDirtyInterval)) {
+      return -1;
+    }
+    RepackDirtyInterval *grown = (RepackDirtyInterval *)realloc(
+        *intervals, next_cap * sizeof(RepackDirtyInterval));
+    if (grown == NULL)
+      return -1;
+    *intervals = grown;
+    *cap_intervals = next_cap;
+  }
+  (*intervals)[(*num_intervals)++] = (RepackDirtyInterval){
+      .start = a,
+      .end = b,
+  };
+  return 0;
+}
+
+static int append_work_item(RepackWorkItem **items, size_t *num_items,
+                            size_t *cap_items, RepackWorkItem item) {
+  if (*num_items == *cap_items) {
+    size_t next_cap = (*cap_items == 0u) ? 64u : (*cap_items * 2u);
+    if (next_cap < *cap_items || next_cap > SIZE_MAX / sizeof(RepackWorkItem)) {
+      return -1;
+    }
+    RepackWorkItem *grown = (RepackWorkItem *)realloc(
+        *items, next_cap * sizeof(RepackWorkItem));
+    if (grown == NULL)
+      return -1;
+    *items = grown;
+    *cap_items = next_cap;
+  }
+  (*items)[(*num_items)++] = item;
+  return 0;
+}
+
+static int append_copy_range(RepackWorkItem **items, size_t *num_items,
+                             size_t *cap_items, size_t start, size_t end) {
+  while (start < end) {
+    size_t chunk = end - start;
+    if (chunk > (size_t)REPACK_COPY_CHUNK_BYTES)
+      chunk = (size_t)REPACK_COPY_CHUNK_BYTES;
+    if (append_work_item(items, num_items, cap_items,
+                         (RepackWorkItem){
+                             .kind = REPACK_WORK_COPY,
+                             .offset = start,
+                             .len = chunk,
+                         }) < 0) {
+      return -1;
+    }
+    start += chunk;
+  }
+  return 0;
+}
+
+static int q6k_repack_matrix_to_tile4_inplace(uint8_t *mat, unsigned rows,
+                                              unsigned width,
+                                              uint8_t *tile_scratch) {
+  if ((rows & 3u) != 0u || (width & 255u) != 0u || tile_scratch == NULL)
+    return -1;
+  size_t row_bytes = ((size_t)width / 256u) * (size_t)AIAH_Q6K_BLK_BYTES;
+  size_t tile_bytes = row_bytes * 4u;
+  for (unsigned r = 0u; r < rows; r += 4u) {
+    uint8_t *tile = mat + (size_t)r * row_bytes;
+    memcpy(tile_scratch, tile, tile_bytes);
+    q6k_repack_4rows_to_tile4(tile_scratch, row_bytes, width, tile);
+  }
+  return 0;
+}
+
 static void *repack_tile4_worker(void *arg) {
-  RepackWorkCtx *ctx = (RepackWorkCtx *)arg;
-  uint8_t stack_buf[REPACK_TILE4_STACK_SCRATCH];
-  uint8_t *heap_buf = NULL;
-  size_t heap_cap = 0;
+  RepackWorkerArg *warg = (RepackWorkerArg *)arg;
+  RepackWorkCtx *ctx = warg->ctx;
+  uint8_t *tile_scratch = warg->tile_scratch;
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
+  int did_nt_q4_0 = 0;
+#endif
 
   for (;;) {
     if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
       break;
     size_t idx =
         atomic_fetch_add_explicit(&ctx->next_idx, 1u, memory_order_relaxed);
-    if (idx >= ctx->num_tasks)
+    if (idx >= ctx->num_items)
       break;
-    const RepackTensorTask *t = &ctx->tasks[idx];
-    uint8_t *tile_buf = stack_buf;
-    if (t->tile_bytes > sizeof(stack_buf)) {
-      if (t->tile_bytes > heap_cap) {
-        uint8_t *grown = (uint8_t *)realloc(heap_buf, t->tile_bytes);
-        if (grown == NULL) {
+    const RepackWorkItem *item = &ctx->items[idx];
+    if (item->kind == REPACK_WORK_COPY) {
+      if (item->len > 0u) {
+        memcpy(ctx->dst_base + item->offset, ctx->src_base + item->offset,
+               item->len);
+      }
+    } else if (item->kind == REPACK_WORK_Q4_0_4X8) {
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
+      did_nt_q4_0 = 1;
+#endif
+      for (unsigned s = item->slice_start; s < item->slice_end; s++) {
+        size_t slice_off = item->offset + (size_t)s * item->slice_bytes;
+        if (q4_0_repack_matrix_to_4x8_nofence(ctx->src_base + slice_off,
+                                              item->rows, item->width,
+                                              ctx->dst_base + slice_off) != 0) {
           atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
           break;
         }
-        heap_buf = grown;
-        heap_cap = t->tile_bytes;
       }
-      tile_buf = heap_buf;
-    }
-    for (unsigned r = 0u; r < t->rows; r += (unsigned)AIAH_Q6K_TILE4_ROWS) {
-      uint8_t *group_ptr = t->data_ptr + (size_t)r * t->row_bytes;
-      if (q6k_repack_matrix_to_tile4(group_ptr, (unsigned)AIAH_Q6K_TILE4_ROWS,
-                                     t->width, tile_buf) != 0) {
+    } else if (item->kind == REPACK_WORK_Q4_0_4X8_INPLACE) {
+      for (unsigned s = item->slice_start; s < item->slice_end; s++) {
+        size_t slice_off = item->offset + (size_t)s * item->slice_bytes;
+        if (q4_0_repack_matrix_to_4x8_inplace(ctx->dst_base + slice_off,
+                                              item->rows, item->width,
+                                              tile_scratch) != 0) {
+          atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+          break;
+        }
+      }
+    } else if (item->kind == REPACK_WORK_Q6K_TILE4_INPLACE) {
+      if (q6k_repack_matrix_to_tile4_inplace(ctx->dst_base + item->offset,
+                                             item->rows, item->width,
+                                             tile_scratch) != 0) {
         atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
         break;
       }
-      memcpy(group_ptr, tile_buf, t->tile_bytes);
+    } else {
+      if (q6k_repack_matrix_to_tile4(ctx->src_base + item->offset, item->rows,
+                                     item->width,
+                                     ctx->dst_base + item->offset) != 0) {
+        atomic_store_explicit(&ctx->error, 1, memory_order_relaxed);
+        break;
+      }
     }
-    if (atomic_load_explicit(&ctx->error, memory_order_relaxed) != 0)
-      break;
-    uint32_t new_type = (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4;
-    memcpy(t->type_ptr, &new_type, sizeof(new_type));
   }
 
-  free(heap_buf);
+#if defined(AIAH_Q4_0_REPACK_USE_NT) && AIAH_Q4_0_REPACK_USE_NT
+  if (did_nt_q4_0) {
+    q4_0_repack_fence();
+  }
+#endif
   return NULL;
 }
 
-static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
-                                    int n_threads) {
-  if (base == NULL || file_bytes < 24u)
+static int run_repack_workers(const uint8_t *src_base, uint8_t *dst_base,
+                              const RepackWorkItem *items, size_t num_items,
+                              int n_threads) {
+  if (num_items == 0u)
+    return 1;
+  int threads = n_threads;
+  if (threads < 1)
+    threads = 1;
+  if (threads > REPACK_TILE4_MAX_THREADS)
+    threads = REPACK_TILE4_MAX_THREADS;
+  if ((size_t)threads > num_items)
+    threads = (int)num_items;
+
+  // Pre-allocate per-thread 4-row scratch BEFORE mutating any dst_base bytes so
+  // in-place MAP_SHARED repacking cannot fail halfway through on OOM.
+  size_t max_scratch = 0u;
+  for (size_t i = 0u; i < num_items; i++) {
+    size_t need = 0u;
+    if (items[i].kind == REPACK_WORK_Q4_0_4X8_INPLACE) {
+      need = ((size_t)items[i].width / 32u) * (size_t)AIAH_Q4_0_4X8_BLK_BYTES;
+    } else if (items[i].kind == REPACK_WORK_Q6K_TILE4_INPLACE) {
+      need = ((size_t)items[i].width / 256u) * (size_t)AIAH_Q6K_TILE4_BLK_BYTES;
+    }
+    if (need > max_scratch)
+      max_scratch = need;
+  }
+  uint8_t *scratch_pool = NULL;
+  size_t scratch_stride = (max_scratch + 63u) & ~(size_t)63u;
+  if (scratch_stride > 0u) {
+    scratch_pool = (uint8_t *)malloc((size_t)threads * scratch_stride);
+    if (scratch_pool == NULL)
+      return 0;
+  }
+
+  RepackWorkCtx wctx;
+  wctx.src_base = src_base;
+  wctx.dst_base = dst_base;
+  wctx.items = items;
+  wctx.num_items = num_items;
+  atomic_init(&wctx.next_idx, 0u);
+  atomic_init(&wctx.error, 0);
+
+  RepackWorkerArg wargs[REPACK_TILE4_MAX_THREADS];
+  for (int t = 0; t < threads; t++) {
+    wargs[t].ctx = &wctx;
+    wargs[t].tile_scratch =
+        scratch_pool ? (scratch_pool + (size_t)t * scratch_stride) : NULL;
+  }
+
+  pthread_t workers[REPACK_TILE4_MAX_THREADS];
+  int spawned = 0;
+  for (int t = 1; t < threads; t++) {
+    pthread_attr_t attr;
+    int attr_ready = (pthread_attr_init(&attr) == 0);
+#ifdef __linux__
+    if (attr_ready && g_avail_cpus > 0u) {
+      cpu_set_t cpuset;
+      CPU_ZERO(&cpuset);
+      CPU_SET(g_cpu_ids[(size_t)t % g_avail_cpus], &cpuset);
+      (void)pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
+    }
+#endif
+    int rc = pthread_create(&workers[spawned], attr_ready ? &attr : NULL,
+                            repack_tile4_worker, &wargs[t]);
+    if (attr_ready) {
+      (void)pthread_attr_destroy(&attr);
+    }
+    if (rc == 0) {
+      spawned++;
+    }
+  }
+  (void)repack_tile4_worker(&wargs[0]);
+  for (int t = 0; t < spawned; t++) {
+    pthread_join(workers[t], NULL);
+  }
+  free(scratch_pool);
+  return atomic_load_explicit(&wctx.error, memory_order_relaxed) == 0;
+}
+
+static int append_task_work_items(RepackWorkItem **items, size_t *num_items,
+                                  size_t *cap_items, const RepackTensorTask *t,
+                                  size_t t_start, int inplace) {
+  if (t->slices > 1u) {
+    RepackWorkKind kind = inplace ? REPACK_WORK_Q4_0_4X8_INPLACE
+                                  : REPACK_WORK_Q4_0_4X8;
+    for (unsigned s = 0u; s < t->slices; s += (unsigned)REPACK_SLICE_CHUNK) {
+      unsigned s_end = (t->slices - s < (unsigned)REPACK_SLICE_CHUNK)
+                           ? t->slices
+                           : (s + (unsigned)REPACK_SLICE_CHUNK);
+      if (append_work_item(items, num_items, cap_items,
+                           (RepackWorkItem){
+                               .kind = kind,
+                               .offset = t_start,
+                               .len = (size_t)(s_end - s) * t->slice_bytes,
+                               .width = t->width,
+                               .rows = t->rows,
+                               .slice_start = s,
+                               .slice_end = s_end,
+                               .slice_bytes = t->slice_bytes,
+                           }) < 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
+  RepackWorkKind kind =
+      (t->target_type == (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8)
+          ? (inplace ? REPACK_WORK_Q4_0_4X8_INPLACE : REPACK_WORK_Q4_0_4X8)
+          : (inplace ? REPACK_WORK_Q6K_TILE4_INPLACE : REPACK_WORK_Q6K_TILE4);
+  size_t rows_per_chunk =
+      ((size_t)REPACK_2D_CHUNK_BYTES / t->row_bytes) & ~(size_t)3u;
+  if (rows_per_chunk < 4u)
+    rows_per_chunk = 4u;
+  if (rows_per_chunk > (size_t)t->rows)
+    rows_per_chunk = (size_t)t->rows;
+  unsigned chunk_step = (unsigned)rows_per_chunk;
+  for (unsigned r = 0u; r < t->rows; r += chunk_step) {
+    unsigned r_end = (t->rows - r < chunk_step) ? t->rows : (r + chunk_step);
+    unsigned chunk_rows = r_end - r;
+    size_t chunk_off = t_start + (size_t)r * t->row_bytes;
+    size_t chunk_bytes = (size_t)chunk_rows * t->row_bytes;
+    if (append_work_item(items, num_items, cap_items,
+                         (RepackWorkItem){
+                             .kind = kind,
+                             .offset = chunk_off,
+                             .len = chunk_bytes,
+                             .width = t->width,
+                             .rows = chunk_rows,
+                             .slice_start = 0u,
+                             .slice_end = 1u,
+                             .slice_bytes = chunk_bytes,
+                         }) < 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static void *mmap_aligned_2m(size_t size, int prot, int flags, int fd,
+                             off_t offset);
+
+static int try_open_repack_cache_hit(const char *cache_path,
+                                     const uint8_t *src_base,
+                                     size_t mapped_bytes, size_t file_bytes,
+                                     size_t data_start,
+                                     const RepackTensorTask *tasks,
+                                     size_t num_tasks, void **out_ptr) {
+  if (data_start == 0u || data_start > file_bytes)
+    return 0;
+  int cfd = open(cache_path, O_RDONLY | O_CLOEXEC);
+  if (cfd < 0)
+    return 0;
+  struct stat cst;
+  if (fstat(cfd, &cst) < 0 || cst.st_size < 0 ||
+      (size_t)cst.st_size != file_bytes) {
+    close(cfd);
+    return 0;
+  }
+  void *cptr = mmap_aligned_2m(mapped_bytes, PROT_READ, MAP_SHARED, cfd, 0);
+  close(cfd);
+  if (cptr == MAP_FAILED)
+    return 0;
+#ifdef MADV_HUGEPAGE
+  (void)madvise(cptr, mapped_bytes, MADV_HUGEPAGE);
+#endif
+  // Build the exact expected GGUF header + KV metadata + tensor directory
+  // [0..data_start) with ONLY the requested tasks patched to target_type, then
+  // verify byte-for-byte equality so mismatched repack flags (e.g. Q6_K_TILE4
+  // vs Q6_K) or altered tensor directories can never produce a false cache hit.
+  uint8_t *expected_hdr = (uint8_t *)malloc(data_start);
+  if (expected_hdr == NULL) {
+    (void)munmap(cptr, mapped_bytes);
+    return 0;
+  }
+  memcpy(expected_hdr, src_base, data_start);
+  for (size_t i = 0u; i < num_tasks; i++) {
+    if (tasks[i].type_offset + sizeof(uint32_t) > data_start) {
+      free(expected_hdr);
+      (void)munmap(cptr, mapped_bytes);
+      return 0;
+    }
+    uint32_t target = tasks[i].target_type;
+    memcpy(expected_hdr + tasks[i].type_offset, &target, sizeof(target));
+  }
+  int match = (memcmp(cptr, expected_hdr, data_start) == 0);
+  free(expected_hdr);
+  if (!match) {
+    (void)munmap(cptr, mapped_bytes);
+    return 0;
+  }
+  *out_ptr = cptr;
+  return 1;
+}
+
+static int build_repack_cache_atomic(const char *cache_path,
+                                     const uint8_t *src_base,
+                                     size_t mapped_bytes, size_t file_bytes,
+                                     size_t data_start,
+                                     const RepackTensorTask *tasks,
+                                     size_t num_tasks, int n_threads,
+                                     void **out_ptr) {
+  size_t path_len = strlen(cache_path);
+  if (path_len == 0u || path_len > 3800u)
     return -1;
+  char tmp_path[4096];
+  int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld", cache_path,
+                   (long)getpid());
+  if (n <= 0 || (size_t)n >= sizeof(tmp_path))
+    return -1;
+
+  (void)unlink(tmp_path);
+  int tfd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (tfd < 0)
+    return -1;
+  if (ftruncate(tfd, (off_t)file_bytes) < 0) {
+    close(tfd);
+    (void)unlink(tmp_path);
+    return -1;
+  }
+  void *tptr =
+      mmap(NULL, mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+  if (tptr == MAP_FAILED) {
+    close(tfd);
+    (void)unlink(tmp_path);
+    return -1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(tptr, mapped_bytes, MADV_HUGEPAGE);
+#endif
+
+  RepackWorkItem *items = NULL;
+  size_t num_items = 0u;
+  size_t cap_items = 0u;
+  size_t pos = 0u;
+  for (size_t i = 0u; i < num_tasks; i++) {
+    size_t t_start = data_start + (size_t)tasks[i].data_offset;
+    size_t t_end = t_start + tasks[i].total_bytes;
+    if (pos < t_start &&
+        append_copy_range(&items, &num_items, &cap_items, pos, t_start) < 0) {
+      free(items);
+      (void)munmap(tptr, mapped_bytes);
+      close(tfd);
+      (void)unlink(tmp_path);
+      return -1;
+    }
+    if (append_task_work_items(&items, &num_items, &cap_items, &tasks[i],
+                               t_start, 0) < 0) {
+      free(items);
+      (void)munmap(tptr, mapped_bytes);
+      close(tfd);
+      (void)unlink(tmp_path);
+      return -1;
+    }
+    pos = t_end;
+  }
+  if (pos < file_bytes &&
+      append_copy_range(&items, &num_items, &cap_items, pos, file_bytes) < 0) {
+    free(items);
+    (void)munmap(tptr, mapped_bytes);
+    close(tfd);
+    (void)unlink(tmp_path);
+    return -1;
+  }
+
+  int ok = run_repack_workers(src_base, (uint8_t *)tptr, items, num_items,
+                              n_threads);
+  free(items);
+  if (ok) {
+    for (size_t i = 0u; i < num_tasks; i++) {
+      uint32_t new_type = tasks[i].target_type;
+      memcpy((uint8_t *)tptr + tasks[i].type_offset, &new_type,
+             sizeof(new_type));
+    }
+  }
+  (void)munmap(tptr, mapped_bytes);
+  close(tfd);
+  if (!ok) {
+    (void)unlink(tmp_path);
+    return -1;
+  }
+  if (rename(tmp_path, cache_path) < 0) {
+    (void)unlink(tmp_path);
+    return -1;
+  }
+
+  int cfd = open(cache_path, O_RDONLY | O_CLOEXEC);
+  if (cfd < 0)
+    return -1;
+  void *cptr = mmap_aligned_2m(mapped_bytes, PROT_READ, MAP_SHARED, cfd, 0);
+  close(cfd);
+  if (cptr == MAP_FAILED)
+    return -1;
+#ifdef MADV_HUGEPAGE
+  (void)madvise(cptr, mapped_bytes, MADV_HUGEPAGE);
+#endif
+  *out_ptr = cptr;
+  return 0;
+}
+
+static int repack_gguf_in_place_shared(int model_fd, size_t mapped_bytes,
+                                       size_t data_start,
+                                       const RepackTensorTask *tasks,
+                                       size_t num_tasks, int n_threads) {
+  int rw_fd = -1;
+  int close_rw_fd = 0;
+  int fl = fcntl(model_fd, F_GETFL);
+  if (fl >= 0 && (fl & O_ACCMODE) == O_RDWR) {
+    rw_fd = model_fd;
+  } else {
+    char proc_fd[64];
+    int n = snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", model_fd);
+    if (n > 0 && (size_t)n < sizeof(proc_fd)) {
+      rw_fd = open(proc_fd, O_RDWR | O_CLOEXEC);
+      if (rw_fd >= 0)
+        close_rw_fd = 1;
+    }
+  }
+  if (rw_fd < 0)
+    return -1;
+
+  void *rw_ptr =
+      mmap(NULL, mapped_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, rw_fd, 0);
+  if (rw_ptr == MAP_FAILED) {
+    if (close_rw_fd)
+      close(rw_fd);
+    return -1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(rw_ptr, mapped_bytes, MADV_HUGEPAGE);
+#endif
+
+  RepackWorkItem *items = NULL;
+  size_t num_items = 0u;
+  size_t cap_items = 0u;
+  for (size_t i = 0u; i < num_tasks; i++) {
+    size_t t_start = data_start + (size_t)tasks[i].data_offset;
+    if (append_task_work_items(&items, &num_items, &cap_items, &tasks[i],
+                               t_start, 1) < 0) {
+      free(items);
+      (void)munmap(rw_ptr, mapped_bytes);
+      if (close_rw_fd)
+        close(rw_fd);
+      return -1;
+    }
+  }
+
+  int ok = run_repack_workers((const uint8_t *)rw_ptr, (uint8_t *)rw_ptr, items,
+                              num_items, n_threads);
+  free(items);
+  if (ok) {
+    for (size_t i = 0u; i < num_tasks; i++) {
+      uint32_t new_type = tasks[i].target_type;
+      memcpy((uint8_t *)rw_ptr + tasks[i].type_offset, &new_type,
+             sizeof(new_type));
+    }
+  }
+  (void)munmap(rw_ptr, mapped_bytes);
+  if (close_rw_fd)
+    close(rw_fd);
+  return ok ? 0 : -1;
+}
+
+typedef struct {
+  uint8_t *base;
+  const RepackDirtyInterval *intervals;
+  size_t num_intervals;
+  size_t total_chunks;
+  _Atomic size_t next_chunk;
+} MadvCollapseCtx;
+
+static void *madv_collapse_worker_fn(void *arg) {
+  MadvCollapseCtx *ctx = (MadvCollapseCtx *)arg;
+  const size_t chunk_bytes = (size_t)REPACK_HUGE_PAGE_BYTES * 8u; // 16 MiB
+  for (;;) {
+    size_t ci =
+        atomic_fetch_add_explicit(&ctx->next_chunk, 1u, memory_order_relaxed);
+    if (ci >= ctx->total_chunks)
+      break;
+    size_t acc = 0u;
+    for (size_t k = 0u; k < ctx->num_intervals; k++) {
+      size_t iv_start = ctx->intervals[k].start;
+      size_t iv_len = ctx->intervals[k].end - iv_start;
+      size_t huge_len = iv_len & ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
+      size_t iv_chunks = (huge_len + chunk_bytes - 1u) / chunk_bytes;
+      if (ci < acc + iv_chunks) {
+        size_t local = ci - acc;
+        size_t off = local * chunk_bytes;
+        size_t len = huge_len - off;
+        if (len > chunk_bytes)
+          len = chunk_bytes;
+        if (len > 0u)
+          (void)madvise(ctx->base + iv_start + off, len, MADV_COLLAPSE);
+        break;
+      }
+      acc += iv_chunks;
+    }
+  }
+  return NULL;
+}
+
+static void run_madv_collapse_workers(uint8_t *base,
+                                      const RepackDirtyInterval *intervals,
+                                      size_t num_intervals, int n_threads) {
+  const size_t chunk_bytes = (size_t)REPACK_HUGE_PAGE_BYTES * 8u;
+  size_t total_chunks = 0u;
+  for (size_t k = 0u; k < num_intervals; k++) {
+    size_t huge_len = (intervals[k].end - intervals[k].start) &
+                      ~((size_t)REPACK_HUGE_PAGE_BYTES - 1u);
+    total_chunks += (huge_len + chunk_bytes - 1u) / chunk_bytes;
+  }
+  if (total_chunks == 0u)
+    return;
+  int threads = n_threads;
+  if (threads < 1)
+    threads = 1;
+  if (threads > REPACK_TILE4_MAX_THREADS)
+    threads = REPACK_TILE4_MAX_THREADS;
+  if ((size_t)threads > total_chunks)
+    threads = (int)total_chunks;
+
+  MadvCollapseCtx ctx = {
+      .base = base,
+      .intervals = intervals,
+      .num_intervals = num_intervals,
+      .total_chunks = total_chunks,
+      .next_chunk = 0u,
+  };
+  if (threads == 1) {
+    (void)madv_collapse_worker_fn(&ctx);
+    return;
+  }
+  pthread_t tids[REPACK_TILE4_MAX_THREADS];
+  int spawned = 0;
+  for (int i = 1; i < threads; i++) {
+    if (pthread_create(&tids[i], NULL, madv_collapse_worker_fn, &ctx) == 0) {
+      spawned++;
+    } else {
+      break;
+    }
+  }
+  (void)madv_collapse_worker_fn(&ctx);
+  for (int i = 1; i <= spawned; i++) {
+    (void)pthread_join(tids[i], NULL);
+  }
+}
+
+// Single-pass 2 MiB THP-preserving parallel GGUF v3 repacker:
+// - Untouched 2 MiB regions remain zero-copy MAP_SHARED over model_fd.
+// - Only 2 MiB-aligned intervals covering header type patches and repacked
+//   tensors are replaced with MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED +
+//   MADV_HUGEPAGE and populated in one out-of-place pass from a read-only
+//   MAP_SHARED alias of model_fd.
+// - Prevents Linux MAP_PRIVATE file CoW from splitting 2 MiB hugepages into
+//   hundreds of thousands of 4 KiB PTEs (which caused 4 KiB KVM EPT storms).
+static int repack_gguf_weights_parallel(int model_fd, void **model_ptr_inout,
+                                        size_t mapped_bytes, size_t file_bytes,
+                                        int n_threads, int do_q6k_tile4,
+                                        int do_q4_0_4x8, int repack_in_place,
+                                        const char *repack_cache_path) {
+  if (model_fd < 0 || model_ptr_inout == NULL || *model_ptr_inout == NULL ||
+      mapped_bytes == 0u || file_bytes < 24u || file_bytes > mapped_bytes) {
+    return -1;
+  }
+  uint8_t *base = (uint8_t *)(*model_ptr_inout);
   uint64_t t0 = monotonic_ns();
 
   GgufCursor c = {.base = base, .size = file_bytes, .pos = 0u};
@@ -1172,6 +1849,7 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
   RepackTensorTask *tasks = NULL;
   size_t num_tasks = 0;
   size_t cap_tasks = 0;
+  size_t already_repacked = 0;
 
   for (uint64_t i = 0; i < n_tensors; i++) {
     const char *name = NULL;
@@ -1200,7 +1878,7 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
       free(tasks);
       return -1;
     }
-    uint8_t *type_ptr = c.base + c.pos;
+    size_t type_offset = c.pos;
     uint32_t ttype = 0;
     uint64_t data_offset = 0;
     if (gguf_read_u32(&c, &ttype) < 0 ||
@@ -1209,35 +1887,54 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
       return -1;
     }
 
-    if (ttype != GGML_TYPE_Q6_K || n_dims != 2u) {
+    if ((do_q6k_tile4 && ttype == (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4) ||
+        (do_q4_0_4x8 && ttype == (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8)) {
+      already_repacked++;
       continue;
     }
-    if (gguf_name_eq(name, name_len, "token_embd.weight") ||
-        gguf_name_eq(name, name_len, "output.weight")) {
+    int is_q6k = (do_q6k_tile4 && ttype == GGML_TYPE_Q6_K && n_dims == 2u);
+    int is_q4_0 =
+        (do_q4_0_4x8 && ttype == GGML_TYPE_Q4_0 && (n_dims == 2u || n_dims == 3u));
+    if (!is_q6k && !is_q4_0) {
+      continue;
+    }
+    if ((is_q6k && gguf_name_eq(name, name_len, "token_embd.weight")) ||
+        gguf_name_eq(name, name_len, "per_layer_token_embd.weight") ||
+        (is_q6k && gguf_name_eq(name, name_len, "output.weight"))) {
       continue;
     }
     uint64_t width = dims[0];
     uint64_t rows = dims[1];
-    if (width < (uint64_t)AIAH_Q6K_BLK_ELEMS ||
-        (width % (uint64_t)AIAH_Q6K_BLK_ELEMS) != 0ULL ||
-        rows < (uint64_t)AIAH_Q6K_TILE4_ROWS ||
-        (rows % (uint64_t)AIAH_Q6K_TILE4_ROWS) != 0ULL ||
-        width > (uint64_t)UINT32_MAX || rows > (uint64_t)UINT32_MAX) {
+    uint64_t slices = (n_dims == 3u) ? dims[2] : 1ULL;
+    uint64_t blk_elems =
+        is_q6k ? (uint64_t)AIAH_Q6K_BLK_ELEMS : (uint64_t)AIAH_Q4_0_BLK_ELEMS;
+    size_t blk_bytes =
+        is_q6k ? (size_t)AIAH_Q6K_BLK_BYTES : (size_t)AIAH_Q4_0_BLK_BYTES;
+    size_t tile_rows =
+        is_q6k ? (size_t)AIAH_Q6K_TILE4_ROWS : (size_t)AIAH_Q4_0_4X8_ROWS;
+    if (width < blk_elems || (width % blk_elems) != 0ULL ||
+        rows < (uint64_t)tile_rows || (rows % (uint64_t)tile_rows) != 0ULL ||
+        slices == 0ULL || width > (uint64_t)UINT32_MAX ||
+        rows > (uint64_t)UINT32_MAX || slices > (uint64_t)UINT32_MAX) {
       continue;
     }
-    uint64_t nb = width / (uint64_t)AIAH_Q6K_BLK_ELEMS;
-    if (nb > (uint64_t)(SIZE_MAX / (size_t)AIAH_Q6K_BLK_BYTES)) {
+    uint64_t nb = width / blk_elems;
+    if (nb > (uint64_t)(SIZE_MAX / blk_bytes)) {
       free(tasks);
       return -1;
     }
-    size_t row_bytes = (size_t)nb * (size_t)AIAH_Q6K_BLK_BYTES;
-    if (row_bytes > SIZE_MAX / (size_t)AIAH_Q6K_TILE4_ROWS ||
+    size_t row_bytes = (size_t)nb * blk_bytes;
+    if (row_bytes > SIZE_MAX / tile_rows ||
         rows > (uint64_t)(SIZE_MAX / row_bytes)) {
       free(tasks);
       return -1;
     }
-    size_t tile_bytes = row_bytes * (size_t)AIAH_Q6K_TILE4_ROWS;
-    size_t total_bytes = (size_t)rows * row_bytes;
+    size_t slice_bytes = (size_t)rows * row_bytes;
+    if (slices > (uint64_t)(SIZE_MAX / slice_bytes)) {
+      free(tasks);
+      return -1;
+    }
+    size_t total_bytes = (size_t)slices * slice_bytes;
 
     if (num_tasks == cap_tasks) {
       size_t next_cap = cap_tasks == 0u ? 64u : cap_tasks * 2u;
@@ -1256,14 +1953,16 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
       cap_tasks = next_cap;
     }
     tasks[num_tasks++] = (RepackTensorTask){
-        .type_ptr = type_ptr,
+        .type_offset = type_offset,
         .data_offset = data_offset,
-        .data_ptr = NULL,
         .width = (unsigned)width,
         .rows = (unsigned)rows,
+        .slices = (unsigned)slices,
         .row_bytes = row_bytes,
-        .tile_bytes = tile_bytes,
+        .slice_bytes = slice_bytes,
         .total_bytes = total_bytes,
+        .target_type = is_q6k ? (uint32_t)AIAH_GGML_TYPE_Q6_K_TILE4
+                              : (uint32_t)AIAH_GGML_TYPE_Q4_0_4X8,
     };
   }
 
@@ -1285,6 +1984,8 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
   }
 
   uint64_t total_repack_bytes = 0;
+  size_t min_type_off = SIZE_MAX;
+  size_t max_type_end = 0u;
   for (size_t i = 0; i < num_tasks; i++) {
     if (tasks[i].data_offset > (uint64_t)data_region ||
         tasks[i].total_bytes > data_region - (size_t)tasks[i].data_offset) {
@@ -1299,68 +2000,264 @@ static int repack_gguf_q6k_to_tile4(uint8_t *base, size_t file_bytes,
         return -1;
       }
     }
-    tasks[i].data_ptr = base + data_start + (size_t)tasks[i].data_offset;
+    if (tasks[i].type_offset < min_type_off)
+      min_type_off = tasks[i].type_offset;
+    if (tasks[i].type_offset + sizeof(uint32_t) > max_type_end)
+      max_type_end = tasks[i].type_offset + sizeof(uint32_t);
     total_repack_bytes += (uint64_t)tasks[i].total_bytes;
   }
 
-  int ok = 1;
-  if (num_tasks > 0u) {
-    int threads = n_threads;
-    if (threads < 1)
-      threads = 1;
-    if (threads > REPACK_TILE4_MAX_THREADS)
-      threads = REPACK_TILE4_MAX_THREADS;
-    if ((size_t)threads > num_tasks)
-      threads = (int)num_tasks;
-
-    RepackWorkCtx wctx;
-    wctx.tasks = tasks;
-    wctx.num_tasks = num_tasks;
-    atomic_init(&wctx.next_idx, 0u);
-    atomic_init(&wctx.error, 0);
-
-    pthread_t workers[REPACK_TILE4_MAX_THREADS];
-    int spawned = 0;
-    for (int t = 1; t < threads; t++) {
-      pthread_attr_t attr;
-      int attr_ready = (pthread_attr_init(&attr) == 0);
-#ifdef __linux__
-      if (attr_ready && g_avail_cpus > 0u) {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(g_cpu_ids[(size_t)t % g_avail_cpus], &cpuset);
-        (void)pthread_attr_setaffinity_np(&attr, sizeof(cpuset), &cpuset);
-      }
-#endif
-      int rc = pthread_create(&workers[spawned], attr_ready ? &attr : NULL,
-                              repack_tile4_worker, &wctx);
-      if (attr_ready) {
-        (void)pthread_attr_destroy(&attr);
-      }
-      if (rc == 0) {
-        spawned++;
-      }
+  if (num_tasks == 0u) {
+    free(tasks);
+    if (already_repacked > 0u) {
+      uint64_t t1 = monotonic_ns();
+      double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+      fprintf(stderr,
+              "aiah-kvm: repack: %u tensors already repacked (%.2f ms, "
+              "zero-copy MAP_SHARED)\n",
+              (unsigned)already_repacked, elapsed_ms);
     }
-    (void)repack_tile4_worker(&wctx);
-    for (int t = 0; t < spawned; t++) {
-      pthread_join(workers[t], NULL);
+    return 0;
+  }
+
+  // Fast path 1: --repack-cache PATH (mmap pre-repacked MAP_SHARED hugepages
+  // in < 0.1 ms on repeat starts/CoW forks, or build atomically on miss).
+  if (repack_cache_path != NULL) {
+    void *cached_ptr = NULL;
+    if (try_open_repack_cache_hit(repack_cache_path, base, mapped_bytes,
+                                  file_bytes, data_start, tasks, num_tasks,
+                                  &cached_ptr)) {
+      (void)munmap(base, mapped_bytes);
+      *model_ptr_inout = cached_ptr;
+      free(tasks);
+      uint64_t t1 = monotonic_ns();
+      double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+      fprintf(stderr,
+              "aiah-kvm: repack-cache hit '%s' (%u tensors, %.2f ms, "
+              "zero-copy MAP_SHARED)\n",
+              repack_cache_path, (unsigned)num_tasks, elapsed_ms);
+      return 0;
     }
-    if (atomic_load_explicit(&wctx.error, memory_order_relaxed) != 0) {
-      ok = 0;
+    if (build_repack_cache_atomic(repack_cache_path, base, mapped_bytes,
+                                  file_bytes, data_start, tasks, num_tasks,
+                                  n_threads, &cached_ptr) == 0) {
+      (void)munmap(base, mapped_bytes);
+      *model_ptr_inout = cached_ptr;
+      free(tasks);
+      uint64_t t1 = monotonic_ns();
+      double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+      fprintf(stderr,
+              "aiah-kvm: repack-cache built '%s' (%u tensors, %.1f MiB, "
+              "%.1f ms, MAP_SHARED)\n",
+              repack_cache_path, (unsigned)num_tasks,
+              (double)total_repack_bytes / (1024.0 * 1024.0), elapsed_ms);
+      return 0;
+    }
+    fprintf(stderr,
+            "aiah-kvm: warning: --repack-cache '%s' failed; falling back to "
+            "anonymous 2 MiB THP repack\n",
+            repack_cache_path);
+  }
+
+  // Fast path 2: --repack-in-place (MAP_SHARED in-place repack for disposable
+  // job-local /dev/shm GGUFs: 0 extra RAM, 0 CoW splits, 0 ms repeat repack).
+  if (repack_in_place) {
+    if (repack_gguf_in_place_shared(model_fd, mapped_bytes, data_start, tasks,
+                                    num_tasks, n_threads) == 0) {
+      free(tasks);
+      uint64_t t1 = monotonic_ns();
+      double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
+      fprintf(stderr,
+              "aiah-kvm: repacked %u tensors in-place (%.1f MiB, "
+              "0 extra RAM, MAP_SHARED, q6k=%d q4_0=%d) in %.1f ms\n",
+              (unsigned)num_tasks,
+              (double)total_repack_bytes / (1024.0 * 1024.0), do_q6k_tile4,
+              do_q4_0_4x8, elapsed_ms);
+      return 0;
+    }
+    fprintf(stderr,
+            "aiah-kvm: warning: --repack-in-place failed (read-only model fd?); "
+            "falling back to anonymous 2 MiB THP repack\n");
+  }
+
+  // Merge 2 MiB-aligned dirty intervals covering header type patches and
+  // repacked tensors. Untouched 2 MiB regions remain zero-copy MAP_SHARED.
+  RepackDirtyInterval *intervals = NULL;
+  size_t num_intervals = 0u;
+  size_t cap_intervals = 0u;
+  if (append_dirty_interval(&intervals, &num_intervals, &cap_intervals,
+                            min_type_off, max_type_end, mapped_bytes) < 0) {
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+  for (size_t i = 0; i < num_tasks; i++) {
+    size_t t_start = data_start + (size_t)tasks[i].data_offset;
+    size_t t_end = t_start + tasks[i].total_bytes;
+    if (append_dirty_interval(&intervals, &num_intervals, &cap_intervals,
+                              t_start, t_end, mapped_bytes) < 0) {
+      free(intervals);
+      free(tasks);
+      return -1;
     }
   }
 
-  free(tasks);
-  if (!ok)
+  // Build flat parallel copy + single-pass repack work items covering 100% of
+  // every dirty interval with zero gaps and zero overlaps.
+  RepackWorkItem *items = NULL;
+  size_t num_items = 0u;
+  size_t cap_items = 0u;
+  size_t task_idx = 0u;
+  uint64_t total_anon_bytes = 0u;
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_end = intervals[k].end;
+    total_anon_bytes += (uint64_t)(iv_end - iv_start);
+    size_t copy_limit = iv_end < file_bytes ? iv_end : file_bytes;
+    size_t pos = iv_start;
+    while (task_idx < num_tasks) {
+      size_t t_start = data_start + (size_t)tasks[task_idx].data_offset;
+      size_t t_end = t_start + tasks[task_idx].total_bytes;
+      if (t_start >= iv_end)
+        break;
+      if (pos < t_start) {
+        size_t gap_end = t_start < copy_limit ? t_start : copy_limit;
+        if (append_copy_range(&items, &num_items, &cap_items, pos, gap_end) <
+            0) {
+          free(items);
+          free(intervals);
+          free(tasks);
+          return -1;
+        }
+      }
+      const RepackTensorTask *t = &tasks[task_idx];
+      if (append_task_work_items(&items, &num_items, &cap_items, t, t_start,
+                                 0) < 0) {
+        free(items);
+        free(intervals);
+        free(tasks);
+        return -1;
+      }
+      pos = t_end;
+      task_idx++;
+    }
+    if (pos < copy_limit) {
+      if (append_copy_range(&items, &num_items, &cap_items, pos, copy_limit) <
+          0) {
+        free(items);
+        free(intervals);
+        free(tasks);
+        return -1;
+      }
+    }
+  }
+
+  void *src_ptr = mmap(NULL, mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
+  if (src_ptr == MAP_FAILED) {
+    free(items);
+    free(intervals);
+    free(tasks);
     return -1;
+  }
+#ifdef MADV_SEQUENTIAL
+  (void)madvise(src_ptr, mapped_bytes, MADV_SEQUENTIAL);
+#endif
+
+  int mapped_ok = 1;
+#ifdef MADV_HUGEPAGE
+  int all_thp_advised = 1;
+#else
+  int all_thp_advised = 0;
+#endif
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_len = intervals[k].end - iv_start;
+    void *r = mmap(base + iv_start, iv_len, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (r == MAP_FAILED) {
+      mapped_ok = 0;
+      break;
+    }
+#ifdef MADV_HUGEPAGE
+    if (madvise(r, iv_len, MADV_HUGEPAGE) != 0) {
+      all_thp_advised = 0;
+    }
+#endif
+  }
+  if (!mapped_ok) {
+    (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, model_fd,
+               0);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+    (void)munmap(src_ptr, mapped_bytes);
+    free(items);
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+
+  int ok = run_repack_workers((const uint8_t *)src_ptr, base, items, num_items,
+                              n_threads);
+
+  (void)munmap(src_ptr, mapped_bytes);
+  free(items);
+
+  if (!ok) {
+    (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED, model_fd,
+               0);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+    free(intervals);
+    free(tasks);
+    return -1;
+  }
+
+  // Patch GGUF tensor type fields in the header after all copy workers join.
+  for (size_t i = 0; i < num_tasks; i++) {
+    uint32_t new_type = tasks[i].target_type;
+    memcpy(base + tasks[i].type_offset, &new_type, sizeof(new_type));
+  }
+
+  // Skip redundant synchronous single-threaded MADV_COLLAPSE when
+  // MADV_HUGEPAGE already succeeded on every anonymous 2 MiB-aligned interval
+  // (Linux faults 2 MiB THPs directly in parallel across the repack workers).
+  // If MADV_HUGEPAGE failed or AIAH_KVM_FORCE_MADV_COLLAPSE=1 is set, run
+  // MADV_COLLAPSE in parallel across the repack worker threads.
+  const char *force_collapse_env = getenv("AIAH_KVM_FORCE_MADV_COLLAPSE");
+  int want_collapse =
+      !all_thp_advised ||
+      (force_collapse_env != NULL && strcmp(force_collapse_env, "1") == 0);
+  if (want_collapse) {
+    run_madv_collapse_workers(base, intervals, num_intervals, n_threads);
+  }
+  for (size_t k = 0; k < num_intervals; k++) {
+    size_t iv_start = intervals[k].start;
+    size_t iv_len = intervals[k].end - iv_start;
+    if (mprotect(base + iv_start, iv_len, PROT_READ) < 0) {
+      (void)mmap(base, mapped_bytes, PROT_READ, MAP_SHARED | MAP_FIXED,
+                 model_fd, 0);
+#ifdef MADV_HUGEPAGE
+      (void)madvise(base, mapped_bytes, MADV_HUGEPAGE);
+#endif
+      free(intervals);
+      free(tasks);
+      return -1;
+    }
+  }
+
+  free(intervals);
+  free(tasks);
 
   uint64_t t1 = monotonic_ns();
   double elapsed_ms = (t1 >= t0) ? (double)(t1 - t0) / 1e6 : 0.0;
   fprintf(stderr,
-          "aiah-kvm: repacked %u Q6_K tensors (%.1f MiB) to Q6K_TILE4 in "
-          "%.1f ms\n",
+          "aiah-kvm: repacked %u tensors (%.1f MiB, anon_thp=%.1f MiB, "
+          "q6k=%d q4_0=%d) in %.1f ms\n",
           (unsigned)num_tasks, (double)total_repack_bytes / (1024.0 * 1024.0),
-          elapsed_ms);
+          (double)total_anon_bytes / (1024.0 * 1024.0), do_q6k_tile4,
+          do_q4_0_4x8, elapsed_ms);
   return 0;
 }
 
@@ -2246,6 +3143,10 @@ static int persistent_wait_for_go(const VcpuCtx *ctx) {
               (uint32_t *)(void *)(g_low_ram + SAMPLER_SYNC_BASE +
                                    SAMPLER_DIRECT_IPC_OFF),
               1u, __ATOMIC_RELEASE);
+        } else if (g_sampler_ipc_fd < 0) {
+          // Already waited 500 ms and logged fallback to stdio sampler IPC;
+          // avoid repeating the 500 ms connect timeout on every subsequent go.
+          g_sampler_ipc_sock = NULL;
         }
       }
       reset_sampler_stats(monotonic_ns());
@@ -2542,6 +3443,9 @@ int main(int argc, char **argv) {
   int vcpus = 1;
   int vcpus_explicit = 0;
   int repack_tile4 = -1;
+  int repack_q4_0 = -1;
+  int repack_in_place = -1;
+  const char *repack_cache_path = NULL;
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
@@ -2555,6 +3459,18 @@ int main(int argc, char **argv) {
     }
     if (strcmp(arg, "--no-repack-tile4") == 0) {
       repack_tile4 = 0;
+      continue;
+    }
+    if (strcmp(arg, "--repack-q4-0") == 0) {
+      repack_q4_0 = 1;
+      continue;
+    }
+    if (strcmp(arg, "--no-repack-q4-0") == 0) {
+      repack_q4_0 = 0;
+      continue;
+    }
+    if (strcmp(arg, "--repack-in-place") == 0) {
+      repack_in_place = 1;
       continue;
     }
     if (i + 1 >= argc) {
@@ -2642,6 +3558,12 @@ int main(int argc, char **argv) {
         return 1;
       }
       snapshot_save_path = val;
+    } else if (strcmp(arg, "--repack-cache") == 0) {
+      if (val[0] == '\0') {
+        fprintf(stderr, "aiah-kvm: --repack-cache requires a non-empty path\n");
+        return 1;
+      }
+      repack_cache_path = val;
     } else if (strcmp(arg, "--vcpus") == 0) {
       if (parse_int(val, &vcpus) < 0 || vcpus < 1 || vcpus > MAX_VCPUS) {
         fprintf(stderr, "aiah-kvm: --vcpus must be 1..%d\n", MAX_VCPUS);
@@ -2659,6 +3581,34 @@ int main(int argc, char **argv) {
   if (repack_tile4 < 0) {
     const char *env_repack = getenv("AIAH_METAL_REPACK_TILE4");
     repack_tile4 = (env_repack != NULL && strcmp(env_repack, "1") == 0) ? 1 : 0;
+  }
+  if (repack_q4_0 < 0) {
+    const char *env_repack_q4 = getenv("AIAH_METAL_REPACK_Q4_0");
+    repack_q4_0 =
+        (env_repack_q4 != NULL && strcmp(env_repack_q4, "1") == 0) ? 1 : 0;
+  }
+  int cli_repack_in_place = (repack_in_place > 0);
+  int cli_repack_cache = (repack_cache_path != NULL);
+  if (cli_repack_in_place && cli_repack_cache) {
+    fprintf(stderr,
+            "aiah-kvm: --repack-in-place and --repack-cache are mutually "
+            "exclusive\n");
+    return 1;
+  }
+  if (repack_cache_path == NULL && !cli_repack_in_place) {
+    const char *env_repack_cache = getenv("AIAH_METAL_REPACK_CACHE");
+    if (env_repack_cache != NULL && env_repack_cache[0] != '\0') {
+      repack_cache_path = env_repack_cache;
+    }
+  }
+  if (repack_in_place < 0) {
+    if (repack_cache_path != NULL) {
+      repack_in_place = 0;
+    } else {
+      const char *env_repack_ip = getenv("AIAH_METAL_REPACK_IN_PLACE");
+      repack_in_place =
+          (env_repack_ip != NULL && strcmp(env_repack_ip, "1") == 0) ? 1 : 0;
+    }
   }
 
   if (snapshot_cow_path != NULL && snapshot_load_path != NULL) {
@@ -2928,9 +3878,12 @@ int main(int argc, char **argv) {
     if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
   }
-  int model_prot = repack_tile4 ? (PROT_READ | PROT_WRITE) : PROT_READ;
-  int model_flags = repack_tile4 ? MAP_PRIVATE : MAP_SHARED;
-  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, model_prot, model_flags, model_fd, 0);
+  int need_repack = repack_tile4 || repack_q4_0;
+  g_snapshot_repack_flags =
+      (repack_tile4 ? SNAPSHOT_V2_FLAG_REPACK_TILE4 : 0U) |
+      (repack_q4_0 ? SNAPSHOT_V2_FLAG_REPACK_Q4_0 : 0U);
+  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, PROT_READ, MAP_SHARED,
+                                    model_fd, 0);
   if (model_ptr == MAP_FAILED) {
     perror("mmap model");
     if (snap_cow_fd >= 0) close(snap_cow_fd);
@@ -2939,21 +3892,19 @@ int main(int argc, char **argv) {
 #ifdef MADV_HUGEPAGE
   (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
 #endif
-  if (repack_tile4) {
+  if (need_repack) {
     size_t repack_bytes = (uint64_t)model_st.st_size < mapped_bytes
                               ? (size_t)model_st.st_size
                               : (size_t)mapped_bytes;
     int repack_threads = REPACK_TILE4_MAX_THREADS;
-    if (repack_gguf_q6k_to_tile4((uint8_t *)model_ptr, repack_bytes,
-                                 repack_threads) < 0) {
+    if (repack_gguf_weights_parallel(model_fd, &model_ptr,
+                                     (size_t)mapped_bytes, repack_bytes,
+                                     repack_threads, repack_tile4, repack_q4_0,
+                                     repack_in_place, repack_cache_path) < 0) {
+      g_snapshot_repack_flags = 0U;
       fprintf(stderr,
-              "aiah-kvm: warning: --repack-tile4 skipped (invalid or non-v3 "
-              "GGUF)\n");
-    }
-    if (mprotect(model_ptr, (size_t)mapped_bytes, PROT_READ) < 0) {
-      perror("mprotect model PROT_READ");
-      if (snap_cow_fd >= 0) close(snap_cow_fd);
-      return 1;
+              "aiah-kvm: warning: in-RAM weight repack skipped (invalid or "
+              "non-v3 GGUF)\n");
     }
   }
   if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0) {
@@ -3066,6 +4017,17 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (snap_v2_loaded) {
+    uint32_t snap_repack = snap_v2_hdr.f.flags & SNAPSHOT_V2_REPACK_MASK;
+    uint32_t expected_repack = g_snapshot_repack_flags & SNAPSHOT_V2_REPACK_MASK;
+    if (snap_repack != expected_repack) {
+      fprintf(stderr,
+              "aiah-kvm: snapshot weight-repack mismatch (snapshot=0x%x, "
+              "runtime=0x%x)\n",
+              snap_repack, expected_repack);
+      return 1;
+    }
+  }
   int snap_v2_warm_ready =
       (snap_v2_has_vcpu &&
        (snap_v2_hdr.f.flags & SNAPSHOT_V2_FLAG_WARM_READY) != 0U);
@@ -3408,18 +4370,24 @@ int main(int argc, char **argv) {
     // Saved BSP RIP points at outl(0u, 0xf5) (Linux KVM advances RIP in
     // complete_fast_pio_out on the next KVM_RUN), so vcpu_loop will immediately
     // re-execute outl(0u, 0xf5), flush this banner, and block once in
-    // persistent_wait_for_go(). Emit SMP/ISA lines before "guest-ready\n" so
-    // persistent hosts resuming via --snapshot-cow observe the exact same ISA
-    // (for X-Aiah-Proof and /metrics/roofline) and vCPU count as cold boots.
-    char ready_banner[128];
+    // persistent_wait_for_go(). Emit SMP/ISA lines (and the MTP draft ready
+    // line when the snapshot includes an active MTP draft cache) before
+    // "guest-ready\n" so persistent hosts resuming via --snapshot-cow observe
+    // the exact same ISA (for X-Aiah-Proof and /metrics/roofline), vCPU count,
+    // and MTP capability (for batched OP_DRAFT_MTP_BATCH) as cold boots.
+    int snap_mtp_ready = snapshot_v2_should_emit_mtp_ready(
+        &snap_v2_hdr, use_draft, draft_ptr, draft_bytes, draft_cache_bytes);
+    const char *draft_line =
+        snap_mtp_ready ? "Draft model ready (Qwen3.5-4B-MTP)\n" : "";
+    char ready_banner[256];
     int banner_len =
         vcpus > 1
             ? snprintf(ready_banner, sizeof(ready_banner),
-                       "SMP workers ready: %d\nISA: %s\nguest-ready\n", vcpus,
-                       detected_isa)
+                       "SMP workers ready: %d\nISA: %s\n%sguest-ready\n",
+                       vcpus, detected_isa, draft_line)
             : snprintf(ready_banner, sizeof(ready_banner),
-                       "SMP unavailable; using one CPU\nISA: %s\nguest-ready\n",
-                       detected_isa);
+                       "SMP unavailable; using one CPU\nISA: %s\n%sguest-ready\n",
+                       detected_isa, draft_line);
     if (banner_len > 0 && (size_t)banner_len < sizeof(ready_banner)) {
       append_stdout_bytes((const uint8_t *)ready_banner, (size_t)banner_len);
     } else {

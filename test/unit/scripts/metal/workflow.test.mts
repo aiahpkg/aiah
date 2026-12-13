@@ -28,7 +28,17 @@ describe('metal review runtime wiring', () => {
     ])
 
     expect(definition).toMatch(/runtime:[\s\S]*?default: 'llama-server'/)
+    expect(definition).toMatch(/batch-concurrency:/)
+    expect(definition).toMatch(/snapshot-cow:[\s\S]*?default: 'false'/)
+    expect(definition).toMatch(/model-family:/)
     expect(script).toContain('INPUT_RUNTIME:-llama-server')
+    expect(script).toContain('INPUT_BATCH_CONCURRENCY')
+    expect(script).toContain('INPUT_SNAPSHOT_COW')
+    expect(script).toContain(
+      'metal-snap-v2-${_target_family}-${_snap_isa}-v${_snap_vcpus}',
+    )
+    expect(script).toContain('kernel/q4_0_repack.h')
+    expect(script).toContain('kernel/q6k_tile4.h')
     expect(script).toContain('DOCKER_CONFIG="$metal_docker_config"')
     expect(script).toContain('--tokenizer-bin "$metal_bin"')
     expect(script).not.toContain('--helper-url')
@@ -59,6 +69,8 @@ describe('metal review runtime wiring', () => {
     expect(script).toContain('AIAH_METAL_PREFIX_SLOTS_READY_FILE=')
     expect(script).toContain('prefix-cache-slots.json')
     expect(script).toContain('AIAH_METAL_TOK_READY_FILE="$tok_ready_file"')
+    expect(script).toContain('dist/metal-serve.mjs')
+    expect(script).toContain('--vocab-cache')
     expect(script).toContain('scripts/boot/metal/serve/model-profile.mts')
     expect(script).toContain('mem_avail_kb * 1024 >= model_size + 3221225472')
     // Every sudo runuser invocation in prepare.sh must forward AIAH_METAL_MODEL_FAMILY.
@@ -167,6 +179,15 @@ describe('metal review runtime wiring', () => {
       'fuzz-kvm-elf',
     )
     expect(gemmaBoot.slice(compareIdx, verifyIdx)).toContain('fuzz-kvm-elf')
+    // Item #6: optional AMX-INT8 workflow dispatch target + opt-in quant_profile choice.
+    expect(gemmaBoot).toContain(
+      'options: [metal, review, publish-metal, moe, gemma4, amx]',
+    )
+    expect(gemmaBoot).toContain('options: [q6_k, q5_k_m, q4_k_m]')
+    expect(gemmaBoot).toContain('amx-check:')
+    expect(gemmaBoot).toContain("grep -q 'tdpbusd'")
+    expect(gemmaBoot).toContain("grep -q 'tileloadd'")
+    expect(gemmaBoot).toContain('--repack-tile4')
   })
 
   it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {
@@ -216,7 +237,12 @@ describe('metal review runtime wiring', () => {
     expect(pullfrogWorkflow).toContain(
       "vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal'",
     )
+    expect(pullfrogWorkflow).toContain(
+      "batch-concurrency: ${{ inputs.review != '' && '4' || '' }}",
+    )
+    expect(pullfrogWorkflow).toContain("AIAH_METAL_BATCH_CONCURRENCY: '4'")
     expect(automationWorkflow).toMatch(/runtime:[\s\S]*?default: 'metal'/)
+    expect(automationWorkflow).toContain("batch-concurrency: '4'")
     expect(automationWorkflow).toContain(
       "inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal')",
     )

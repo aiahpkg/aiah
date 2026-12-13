@@ -10,6 +10,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -3670,6 +3671,37 @@ bool write_ipc_byte(int fd, char value) {
   }
 }
 
+bool write_ipc_bytes(int fd, const char *data, size_t len) {
+  size_t written = 0;
+  while (written < len) {
+    const ssize_t n = write(fd, data + written, len - written);
+    if (n > 0) {
+      written += static_cast<size_t>(n);
+      continue;
+    }
+    if (n == 0)
+      return false;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      struct pollfd pfd {};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      const int prc = poll(&pfd, 1, 5000);
+      if (prc > 0 && (pfd.revents & POLLOUT) != 0)
+        continue;
+      if (prc < 0 && errno == EINTR)
+        continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+volatile sig_atomic_t g_control_shutdown = 0;
+
+void on_control_shutdown_signal(int /*sig*/) { g_control_shutdown = 1; }
+
 struct SamplerIpcServer {
   std::string path;
   int listen_fd = -1;
@@ -3748,26 +3780,386 @@ struct SamplerIpcServer {
   }
 };
 
+struct VocabCacheFingerprint {
+  uint64_t file_size = 0;
+  int64_t mtime_sec = 0;
+  uint64_t head_fnv1a = 0;
+  uint32_t n_vocab = 0;
+  bool valid = false;
+};
+
+constexpr char kVocabCacheMagic[8] = {'A', 'T', 'V', 'C', '0', '0', '0', '1'};
+constexpr uint32_t kVocabCacheVersion = 1u;
+
+uint64_t fnv1a_64_update(uint64_t h, const uint8_t *data, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    h ^= static_cast<uint64_t>(data[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+VocabCacheFingerprint compute_model_vocab_fingerprint(
+    const std::string &model_path, const llama_vocab *vocab) {
+  VocabCacheFingerprint fp;
+  struct stat st{};
+  if (::stat(model_path.c_str(), &st) != 0 || st.st_size < 0) {
+    return fp;
+  }
+  const int fd = ::open(model_path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return fp;
+  }
+  uint8_t buf[65536];
+  size_t total_read = 0;
+  uint64_t h = 14695981039346656037ull;
+  while (total_read < sizeof(buf)) {
+    const ssize_t n = ::read(fd, buf, sizeof(buf) - total_read);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      return fp;
+    }
+    if (n == 0) {
+      break;
+    }
+    h = fnv1a_64_update(h, buf, static_cast<size_t>(n));
+    total_read += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  fp.file_size = static_cast<uint64_t>(st.st_size);
+  fp.mtime_sec = static_cast<int64_t>(st.st_mtime);
+  fp.head_fnv1a = h;
+  const int32_t nv = llama_vocab_n_tokens(vocab);
+  fp.n_vocab = nv > 0 ? static_cast<uint32_t>(nv) : 0u;
+  fp.valid = fp.n_vocab > 0u;
+  return fp;
+}
+
+void vocab_cache_append_bytes(std::vector<uint8_t> &out, const void *src,
+                              size_t len) {
+  if (len == 0u) {
+    return;
+  }
+  const auto *p = static_cast<const uint8_t *>(src);
+  out.insert(out.end(), p, p + len);
+}
+
+template <typename T>
+void vocab_cache_append_pod(std::vector<uint8_t> &out, const T &val) {
+  vocab_cache_append_bytes(out, &val, sizeof(T));
+}
+
+template <typename T>
+void vocab_cache_append_vec(std::vector<uint8_t> &out,
+                            const std::vector<T> &vec) {
+  const uint32_t cnt = static_cast<uint32_t>(vec.size());
+  vocab_cache_append_pod(out, cnt);
+  if (cnt > 0u) {
+    vocab_cache_append_bytes(out, vec.data(),
+                             static_cast<size_t>(cnt) * sizeof(T));
+  }
+}
+
+struct VocabCacheReader {
+  const uint8_t *data = nullptr;
+  size_t size = 0;
+  size_t pos = 0;
+
+  bool read_bytes(void *dst, size_t len) {
+    if (len > size - pos) {
+      return false;
+    }
+    if (len > 0u) {
+      std::memcpy(dst, data + pos, len);
+      pos += len;
+    }
+    return true;
+  }
+
+  template <typename T> bool read_pod(T &val) {
+    return read_bytes(&val, sizeof(T));
+  }
+
+  template <typename T> bool read_vec(std::vector<T> &vec, size_t max_elems) {
+    uint32_t cnt = 0;
+    if (!read_pod(cnt) || cnt > max_elems) {
+      return false;
+    }
+    const size_t bytes = static_cast<size_t>(cnt) * sizeof(T);
+    if (bytes > size - pos) {
+      return false;
+    }
+    vec.resize(cnt);
+    if (bytes > 0u) {
+      std::memcpy(vec.data(), data + pos, bytes);
+      pos += bytes;
+    }
+    return true;
+  }
+};
+
+struct VocabCacheHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t n_vocab;
+  uint64_t file_size;
+  int64_t mtime_sec;
+  uint64_t head_fnv1a;
+  uint64_t payload_fnv1a;
+};
+
+static_assert(sizeof(VocabCacheHeader) == 48u,
+              "VocabCacheHeader must be 48 bytes");
+
+bool load_vocab_cache(const std::string &cache_path,
+                      const VocabCacheFingerprint &fp,
+                      common_json &model_info_out,
+                      std::vector<uint32_t> &shortlist_out,
+                      SafeThinkBitmap &think_out,
+                      VocabGrammarIndex &grammar_out) {
+  if (!fp.valid || cache_path.empty()) {
+    return false;
+  }
+  const int fd = ::open(cache_path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return false;
+  }
+  struct stat st{};
+  if (::fstat(fd, &st) != 0 ||
+      st.st_size < static_cast<off_t>(sizeof(VocabCacheHeader)) ||
+      st.st_size > 64 * 1024 * 1024) {
+    ::close(fd);
+    return false;
+  }
+  std::vector<uint8_t> buf(static_cast<size_t>(st.st_size));
+  size_t off = 0;
+  while (off < buf.size()) {
+    const ssize_t n = ::read(fd, buf.data() + off, buf.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      ::close(fd);
+      return false;
+    }
+    if (n == 0) {
+      ::close(fd);
+      return false;
+    }
+    off += static_cast<size_t>(n);
+  }
+  ::close(fd);
+
+  VocabCacheHeader hdr{};
+  std::memcpy(&hdr, buf.data(), sizeof(hdr));
+  if (std::memcmp(hdr.magic, kVocabCacheMagic, sizeof(kVocabCacheMagic)) != 0 ||
+      hdr.version != kVocabCacheVersion || hdr.n_vocab != fp.n_vocab ||
+      hdr.file_size != fp.file_size || hdr.mtime_sec != fp.mtime_sec ||
+      hdr.head_fnv1a != fp.head_fnv1a) {
+    return false;
+  }
+  const uint8_t *payload = buf.data() + sizeof(hdr);
+  const size_t payload_len = buf.size() - sizeof(hdr);
+  const uint64_t actual_hash =
+      fnv1a_64_update(14695981039346656037ull, payload, payload_len);
+  if (actual_hash != hdr.payload_fnv1a) {
+    return false;
+  }
+
+  VocabCacheReader r{payload, payload_len, 0u};
+  uint32_t info_len = 0;
+  if (!r.read_pod(info_len) || info_len == 0u ||
+      info_len > 4u * 1024u * 1024u) {
+    return false;
+  }
+  std::string info_str(info_len, '\0');
+  if (!r.read_bytes(info_str.data(), info_len)) {
+    return false;
+  }
+  common_json parsed_info;
+  try {
+    parsed_info = common_json::parse(info_str);
+  } catch (...) {
+    return false;
+  }
+
+  std::vector<uint32_t> parsed_shortlist;
+  if (!r.read_vec(parsed_shortlist, kMaxShortlistIds)) {
+    return false;
+  }
+
+  SafeThinkBitmap parsed_think;
+  int32_t probe_letter = LLAMA_TOKEN_NULL;
+  int32_t probe_space = LLAMA_TOKEN_NULL;
+  if (!r.read_pod(probe_letter) || !r.read_pod(probe_space) ||
+      !r.read_vec(parsed_think.bits, kThinkBitmapBytes)) {
+    return false;
+  }
+  parsed_think.probe_letter = static_cast<llama_token>(probe_letter);
+  parsed_think.probe_space = static_cast<llama_token>(probe_space);
+
+  VocabGrammarIndex parsed_grammar;
+  uint8_t valid_u8 = 0;
+  uint8_t non_ascii_u8 = 0;
+  if (!r.read_pod(valid_u8) || !r.read_pod(non_ascii_u8) ||
+      !r.read_bytes(parsed_grammar.ascii_probe,
+                    sizeof(parsed_grammar.ascii_probe)) ||
+      !r.read_pod(parsed_grammar.non_ascii_probe_a) ||
+      !r.read_pod(parsed_grammar.non_ascii_probe_b)) {
+    return false;
+  }
+  parsed_grammar.valid = (valid_u8 != 0u);
+  parsed_grammar.has_any_non_ascii_token = (non_ascii_u8 != 0u);
+  const size_t max_tok = static_cast<size_t>(fp.n_vocab);
+  if (!r.read_vec(parsed_grammar.eog_tokens, max_tok) ||
+      !r.read_vec(parsed_grammar.always_test_tokens, max_tok)) {
+    return false;
+  }
+  for (int c = 0; c < 128; ++c) {
+    auto &g = parsed_grammar.ascii_groups[c];
+    if (!r.read_vec(g.all, max_tok) || !r.read_vec(g.len1, max_tok) ||
+        !r.read_vec(g.cp1_non_ascii, max_tok) ||
+        !r.read_vec(g.cp1_always, max_tok) ||
+        !r.read_vec(g.cp1_ascii_ids, max_tok) ||
+        !r.read_bytes(g.cp1_offsets, sizeof(g.cp1_offsets))) {
+      return false;
+    }
+    if (g.cp1_offsets[0] != 0u ||
+        g.cp1_offsets[128] != static_cast<uint32_t>(g.cp1_ascii_ids.size())) {
+      return false;
+    }
+    for (int k = 0; k < 128; ++k) {
+      if (g.cp1_offsets[k] > g.cp1_offsets[k + 1]) {
+        return false;
+      }
+    }
+  }
+  if (r.pos != r.size) {
+    return false;
+  }
+
+  model_info_out = std::move(parsed_info);
+  shortlist_out = std::move(parsed_shortlist);
+  think_out = std::move(parsed_think);
+  grammar_out = std::move(parsed_grammar);
+  return true;
+}
+
+void save_vocab_cache_atomic(const std::string &cache_path,
+                             const VocabCacheFingerprint &fp,
+                             const common_json &model_info,
+                             const std::vector<uint32_t> &shortlist,
+                             const SafeThinkBitmap &think,
+                             const VocabGrammarIndex &grammar) {
+  if (!fp.valid || cache_path.empty()) {
+    return;
+  }
+  std::vector<uint8_t> payload;
+  payload.reserve(4u * 1024u * 1024u);
+  const std::string info_str = model_info.dump();
+  const uint32_t info_len = static_cast<uint32_t>(info_str.size());
+  vocab_cache_append_pod(payload, info_len);
+  vocab_cache_append_bytes(payload, info_str.data(), info_str.size());
+  vocab_cache_append_vec(payload, shortlist);
+  const int32_t probe_letter = static_cast<int32_t>(think.probe_letter);
+  const int32_t probe_space = static_cast<int32_t>(think.probe_space);
+  vocab_cache_append_pod(payload, probe_letter);
+  vocab_cache_append_pod(payload, probe_space);
+  vocab_cache_append_vec(payload, think.bits);
+  const uint8_t valid_u8 = grammar.valid ? 1u : 0u;
+  const uint8_t non_ascii_u8 = grammar.has_any_non_ascii_token ? 1u : 0u;
+  vocab_cache_append_pod(payload, valid_u8);
+  vocab_cache_append_pod(payload, non_ascii_u8);
+  vocab_cache_append_bytes(payload, grammar.ascii_probe,
+                           sizeof(grammar.ascii_probe));
+  vocab_cache_append_pod(payload, grammar.non_ascii_probe_a);
+  vocab_cache_append_pod(payload, grammar.non_ascii_probe_b);
+  vocab_cache_append_vec(payload, grammar.eog_tokens);
+  vocab_cache_append_vec(payload, grammar.always_test_tokens);
+  for (int c = 0; c < 128; ++c) {
+    const auto &g = grammar.ascii_groups[c];
+    vocab_cache_append_vec(payload, g.all);
+    vocab_cache_append_vec(payload, g.len1);
+    vocab_cache_append_vec(payload, g.cp1_non_ascii);
+    vocab_cache_append_vec(payload, g.cp1_always);
+    vocab_cache_append_vec(payload, g.cp1_ascii_ids);
+    vocab_cache_append_bytes(payload, g.cp1_offsets, sizeof(g.cp1_offsets));
+  }
+
+  VocabCacheHeader hdr{};
+  std::memcpy(hdr.magic, kVocabCacheMagic, sizeof(kVocabCacheMagic));
+  hdr.version = kVocabCacheVersion;
+  hdr.n_vocab = fp.n_vocab;
+  hdr.file_size = fp.file_size;
+  hdr.mtime_sec = fp.mtime_sec;
+  hdr.head_fnv1a = fp.head_fnv1a;
+  hdr.payload_fnv1a =
+      fnv1a_64_update(14695981039346656037ull, payload.data(), payload.size());
+
+  const std::string tmp_path = cache_path + "." +
+                               std::to_string(static_cast<long>(::getpid())) +
+                               ".tmp";
+  const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    return;
+  }
+  auto write_exact = [&](const uint8_t *p, size_t len) -> bool {
+    size_t written = 0;
+    while (written < len) {
+      const ssize_t n = ::write(fd, p + written, len - written);
+      if (n < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return false;
+      }
+      if (n == 0) {
+        return false;
+      }
+      written += static_cast<size_t>(n);
+    }
+    return true;
+  };
+  const bool ok =
+      write_exact(reinterpret_cast<const uint8_t *>(&hdr), sizeof(hdr)) &&
+      write_exact(payload.data(), payload.size());
+  ::close(fd);
+  if (!ok || ::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
+    ::unlink(tmp_path.c_str());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   std::string model_path;
   std::string sampler_ipc_sock;
+  std::string control_sock;
+  std::string vocab_cache_path;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     if (arg == "--model" && i + 1 < argc) {
       model_path = argv[++i];
     } else if (arg == "--sampler-ipc-sock" && i + 1 < argc) {
       sampler_ipc_sock = argv[++i];
+    } else if (arg == "--control-sock" && i + 1 < argc) {
+      control_sock = argv[++i];
+    } else if (arg == "--vocab-cache" && i + 1 < argc) {
+      vocab_cache_path = argv[++i];
     } else {
       std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
-                   "[--sampler-ipc-sock PATH]\n";
+                   "[--sampler-ipc-sock PATH] [--control-sock PATH] "
+                   "[--vocab-cache PATH]\n";
       return 2;
     }
   }
   if (model_path.empty()) {
     std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
-                 "[--sampler-ipc-sock PATH]\n";
+                 "[--sampler-ipc-sock PATH] [--control-sock PATH] "
+                 "[--vocab-cache PATH]\n";
     return 2;
   }
 
@@ -3801,10 +4193,25 @@ int main(int argc, char **argv) {
   SafeThinkBitmap safe_think_bitmap;
   VocabGrammarIndex vocab_grammar_index;
   try {
-    model_info = build_model_info(model, vocab);
-    ascii_shortlist_ids = build_ascii_shortlist(vocab);
-    safe_think_bitmap = build_safe_think_bitmap(vocab);
-    vocab_grammar_index = build_vocab_grammar_index(vocab);
+    bool cache_hit = false;
+    VocabCacheFingerprint cache_fp;
+    if (!vocab_cache_path.empty()) {
+      cache_fp = compute_model_vocab_fingerprint(model_path, vocab);
+      cache_hit = load_vocab_cache(vocab_cache_path, cache_fp, model_info,
+                                   ascii_shortlist_ids, safe_think_bitmap,
+                                   vocab_grammar_index);
+    }
+    if (!cache_hit) {
+      model_info = build_model_info(model, vocab);
+      ascii_shortlist_ids = build_ascii_shortlist(vocab);
+      safe_think_bitmap = build_safe_think_bitmap(vocab);
+      vocab_grammar_index = build_vocab_grammar_index(vocab);
+      if (!vocab_cache_path.empty() && cache_fp.valid) {
+        save_vocab_cache_atomic(vocab_cache_path, cache_fp, model_info,
+                                ascii_shortlist_ids, safe_think_bitmap,
+                                vocab_grammar_index);
+      }
+    }
   } catch (const std::exception &error) {
     std::cerr << "failed to inspect GGUF metadata: " << error.what() << '\n';
     templates.reset();
@@ -3816,6 +4223,15 @@ int main(int argc, char **argv) {
   SamplerIpcServer ipc_server;
   if (!sampler_ipc_sock.empty() &&
       !ipc_server.open_listening(sampler_ipc_sock)) {
+    templates.reset();
+    llama_model_free(model);
+    llama_backend_free();
+    return 1;
+  }
+
+  SamplerIpcServer control_server;
+  if (!control_sock.empty() && !control_server.open_listening(control_sock)) {
+    ipc_server.close_all();
     templates.reset();
     llama_model_free(model);
     llama_backend_free();
@@ -3836,110 +4252,301 @@ int main(int argc, char **argv) {
   std::vector<uint32_t> spec_out;
   spec_out.reserve(kMaxSpecBatch);
 
-  auto process_stdin_line = [&](const std::string &req_line) {
+  auto reset_session_state = [&]() {
+    parser_state = common_chat_parser_params{};
+    prompt_state = common_chat_prompt{};
+    grammar_state.clear();
+    grammar_lazy_state = false;
+    grammar_triggers_state.clear();
+    generation_prompt_state.clear();
+    grammar_prefill_state = false;
+    has_parser_state = false;
+    sampler_state.reset();
+    ipc_server.close_client();
+  };
+
+  auto format_request_response = [&](const std::string &req_line) -> std::string {
     if (req_line.size() > kMaxLineBytes) {
-      std::cout << common_json::object(
-                       {{"error", "request exceeds maximum line size"}})
-                       .dump()
-                << '\n';
-      std::cout.flush();
-      return;
+      std::string out =
+          common_json::object({{"error", "request exceeds maximum line size"}})
+              .dump();
+      out.push_back('\n');
+      return out;
     }
     try {
       if (req_line == "S") {
         const uint32_t token = sample_once(
             vocab, vocab_grammar_index, sampler_state, safe_think_bitmap.bits);
-        std::cout << token << '\n';
-        std::cout.flush();
-        return;
+        return std::to_string(token) + '\n';
       }
       if (req_line == "P") {
         sample_spec_once(vocab, vocab_grammar_index, sampler_state,
                          safe_think_bitmap.bits, spec_out);
+        std::string out;
         for (size_t i = 0; i < spec_out.size(); ++i) {
           if (i > 0)
-            std::cout << ',';
-          std::cout << spec_out[i];
+            out.push_back(',');
+          out += std::to_string(spec_out[i]);
         }
-        std::cout << '\n';
-        std::cout.flush();
-        return;
+        out.push_back('\n');
+        return out;
       }
       const common_json request = common_json::parse(req_line);
-      std::cout << handle(request, model, vocab, templates.get(), model_info,
-                          ascii_shortlist_ids, safe_think_bitmap,
-                          vocab_grammar_index, parser_state, prompt_state,
-                          grammar_state, grammar_lazy_state,
-                          grammar_triggers_state, generation_prompt_state,
-                          grammar_prefill_state, has_parser_state,
-                          sampler_state, grammar_cache)
-                       .dump()
-                << '\n';
+      common_json response =
+          handle(request, model, vocab, templates.get(), model_info,
+                 ascii_shortlist_ids, safe_think_bitmap, vocab_grammar_index,
+                 parser_state, prompt_state, grammar_state, grammar_lazy_state,
+                 grammar_triggers_state, generation_prompt_state,
+                 grammar_prefill_state, has_parser_state, sampler_state,
+                 grammar_cache);
+      if (!control_sock.empty() && !sampler_ipc_sock.empty() &&
+          request.is_object() && string_field(request, "op") == "ready") {
+        response["sampler_ipc_sock"] = sampler_ipc_sock;
+      }
+      std::string out = response.dump();
+      out.push_back('\n');
+      return out;
     } catch (const std::exception &error) {
-      std::cout << common_json::object({{"error", error.what()}}).dump()
-                << '\n';
+      std::string out =
+          common_json::object({{"error", error.what()}}).dump();
+      out.push_back('\n');
+      return out;
     }
+  };
+
+  auto process_stdin_line = [&](const std::string &req_line) {
+    const std::string resp = format_request_response(req_line);
+    std::cout.write(resp.data(), static_cast<std::streamsize>(resp.size()));
     std::cout.flush();
   };
 
-  if (ipc_server.listen_fd < 0) {
+  auto handle_ipc_client_read = [&]() {
+    if (ipc_server.client_fd < 0)
+      return;
+    char cmd = 0;
+    const ssize_t n = read(ipc_server.client_fd, &cmd, 1);
+    if (n < 0) {
+      if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+        return;
+      ipc_server.close_client();
+      return;
+    }
+    if (n == 0) {
+      ipc_server.close_client();
+      return;
+    }
+    char reply = 'K';
+    try {
+      if (cmd == 'S') {
+        (void)sample_once(vocab, vocab_grammar_index, sampler_state,
+                          safe_think_bitmap.bits);
+      } else if (cmd == 'P') {
+        sample_spec_once(vocab, vocab_grammar_index, sampler_state,
+                         safe_think_bitmap.bits, spec_out);
+      } else {
+        reply = 'E';
+      }
+    } catch (const std::exception &error) {
+      std::cerr << "sampler-ipc error: " << error.what() << '\n';
+      reply = 'E';
+    }
+    if (!write_ipc_byte(ipc_server.client_fd, reply)) {
+      ipc_server.close_client();
+    }
+  };
+
+  auto service_ipc_client_nonblocking = [&]() {
+    while (ipc_server.client_fd >= 0) {
+      struct pollfd cpfd {};
+      cpfd.fd = ipc_server.client_fd;
+      cpfd.events = POLLIN;
+      const int rc = poll(&cpfd, 1, 0);
+      if (rc <= 0)
+        break;
+      if ((cpfd.revents & POLLIN) != 0) {
+        handle_ipc_client_read();
+      } else if ((cpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+        ipc_server.close_client();
+      } else {
+        break;
+      }
+    }
+  };
+
+  if (control_server.listen_fd >= 0) {
+    g_control_shutdown = 0;
+    std::signal(SIGTERM, on_control_shutdown_signal);
+    std::signal(SIGINT, on_control_shutdown_signal);
+    common_json banner = model_info;
+    banner["ready"] = true;
+    banner["control_sock"] = control_sock;
+    if (!sampler_ipc_sock.empty()) {
+      banner["sampler_ipc_sock"] = sampler_ipc_sock;
+    }
+    std::cout << banner.dump() << '\n';
+    std::cout.flush();
+
+    std::string ctrl_buf;
+    char read_chunk[8192];
+    while (!g_control_shutdown) {
+      struct pollfd pfds[4] {};
+      nfds_t nfds = 0;
+      int ipc_client_idx = -1;
+      int ipc_listen_idx = -1;
+      int ctrl_client_idx = -1;
+      int ctrl_listen_idx = -1;
+
+      if (ipc_server.client_fd >= 0) {
+        ipc_client_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = ipc_server.client_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+      }
+      if (ipc_server.listen_fd >= 0) {
+        ipc_listen_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = ipc_server.listen_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+      }
+      if (control_server.client_fd >= 0) {
+        ctrl_client_idx = static_cast<int>(nfds);
+        pfds[nfds].fd = control_server.client_fd;
+        pfds[nfds].events = POLLIN;
+        ++nfds;
+      }
+      ctrl_listen_idx = static_cast<int>(nfds);
+      pfds[nfds].fd = control_server.listen_fd;
+      pfds[nfds].events = POLLIN;
+      ++nfds;
+
+      const int rc = poll(pfds, nfds, 1000);
+      if (rc < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if (rc == 0)
+        continue;
+
+      if (ipc_client_idx >= 0 && pfds[ipc_client_idx].revents != 0) {
+        if ((pfds[ipc_client_idx].revents & POLLIN) != 0) {
+          handle_ipc_client_read();
+        } else if ((pfds[ipc_client_idx].revents &
+                    (POLLHUP | POLLERR | POLLNVAL)) != 0) {
+          ipc_server.close_client();
+        }
+        continue;
+      }
+
+      if (ctrl_listen_idx >= 0 &&
+          (pfds[ctrl_listen_idx].revents & POLLIN) != 0) {
+        bool accepted_ctrl = false;
+        for (;;) {
+          const int new_fd = accept(control_server.listen_fd, nullptr, nullptr);
+          if (new_fd < 0) {
+            if (errno == EINTR)
+              continue;
+            break;
+          }
+          if (!set_fd_cloexec_nonblock(new_fd, true)) {
+            close(new_fd);
+            continue;
+          }
+          control_server.close_client();
+          ctrl_buf.clear();
+          reset_session_state();
+          control_server.client_fd = new_fd;
+          accepted_ctrl = true;
+        }
+        if (accepted_ctrl)
+          continue;
+      }
+
+      if (ipc_listen_idx >= 0 && (pfds[ipc_listen_idx].revents & POLLIN) != 0) {
+        for (;;) {
+          const int new_fd = accept(ipc_server.listen_fd, nullptr, nullptr);
+          if (new_fd < 0) {
+            if (errno == EINTR)
+              continue;
+            break;
+          }
+          if (!set_fd_cloexec_nonblock(new_fd, true)) {
+            close(new_fd);
+            continue;
+          }
+          ipc_server.close_client();
+          ipc_server.client_fd = new_fd;
+        }
+      }
+
+      if (ctrl_client_idx >= 0 && control_server.client_fd >= 0 &&
+          pfds[ctrl_client_idx].revents != 0) {
+        if ((pfds[ctrl_client_idx].revents & (POLLIN | POLLHUP)) != 0) {
+          bool client_eof = false;
+          for (;;) {
+            const ssize_t n =
+                read(control_server.client_fd, read_chunk, sizeof(read_chunk));
+            if (n > 0) {
+              ctrl_buf.append(read_chunk, static_cast<size_t>(n));
+              if (ctrl_buf.size() > kMaxLineBytes + 1024) {
+                client_eof = true;
+                break;
+              }
+              continue;
+            }
+            if (n == 0) {
+              client_eof = true;
+              break;
+            }
+            if (errno == EINTR)
+              continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+              break;
+            client_eof = true;
+            break;
+          }
+          size_t start = 0;
+          bool write_ok = true;
+          for (;;) {
+            const size_t nl = ctrl_buf.find('\n', start);
+            if (nl == std::string::npos)
+              break;
+            line.assign(ctrl_buf, start, nl - start);
+            if (!line.empty() && line.back() == '\r') {
+              line.pop_back();
+            }
+            start = nl + 1;
+            const std::string resp = format_request_response(line);
+            if (!write_ipc_bytes(control_server.client_fd, resp.data(),
+                                 resp.size())) {
+              write_ok = false;
+              break;
+            }
+            if (start < ctrl_buf.size()) {
+              service_ipc_client_nonblocking();
+            }
+          }
+          if (start > 0) {
+            ctrl_buf.erase(0, start);
+          }
+          if (!write_ok || client_eof) {
+            control_server.close_client();
+            ctrl_buf.clear();
+            reset_session_state();
+          }
+        } else if ((pfds[ctrl_client_idx].revents & (POLLERR | POLLNVAL)) !=
+                   0) {
+          control_server.close_client();
+          ctrl_buf.clear();
+          reset_session_state();
+        }
+      }
+    }
+  } else if (ipc_server.listen_fd < 0) {
     while (std::getline(std::cin, line)) {
       process_stdin_line(line);
     }
   } else {
-    auto handle_ipc_client_read = [&]() {
-      if (ipc_server.client_fd < 0)
-        return;
-      char cmd = 0;
-      const ssize_t n = read(ipc_server.client_fd, &cmd, 1);
-      if (n < 0) {
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-          return;
-        ipc_server.close_client();
-        return;
-      }
-      if (n == 0) {
-        ipc_server.close_client();
-        return;
-      }
-      char reply = 'K';
-      try {
-        if (cmd == 'S') {
-          (void)sample_once(vocab, vocab_grammar_index, sampler_state,
-                            safe_think_bitmap.bits);
-        } else if (cmd == 'P') {
-          sample_spec_once(vocab, vocab_grammar_index, sampler_state,
-                           safe_think_bitmap.bits, spec_out);
-        } else {
-          reply = 'E';
-        }
-      } catch (const std::exception &error) {
-        std::cerr << "sampler-ipc error: " << error.what() << '\n';
-        reply = 'E';
-      }
-      if (!write_ipc_byte(ipc_server.client_fd, reply)) {
-        ipc_server.close_client();
-      }
-    };
-
-    auto service_ipc_client_nonblocking = [&]() {
-      while (ipc_server.client_fd >= 0) {
-        struct pollfd cpfd {};
-        cpfd.fd = ipc_server.client_fd;
-        cpfd.events = POLLIN;
-        const int rc = poll(&cpfd, 1, 0);
-        if (rc <= 0)
-          break;
-        if ((cpfd.revents & POLLIN) != 0) {
-          handle_ipc_client_read();
-        } else if ((cpfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
-          ipc_server.close_client();
-        } else {
-          break;
-        }
-      }
-    };
-
     const int stdin_flags = fcntl(STDIN_FILENO, F_GETFL);
     if (stdin_flags >= 0) {
       (void)fcntl(STDIN_FILENO, F_SETFL, stdin_flags | O_NONBLOCK);
@@ -4060,6 +4667,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  control_server.close_all();
   ipc_server.close_all();
   grammar_cache.clear();
   sampler_state.reset();

@@ -1,6 +1,6 @@
 # Command Reference
 
-The `aiah` executable accepts task commands, backend operations, and a loopback server command. Task names and descriptions come from [`src/cli/commands.mts`](../src/cli/commands.mts). The CLI also accepts `--input`, `--timeout`, `--backend`, `--raw`, `--instruction`, and command-specific options parsed in [`src/cli/args.mts`](../src/cli/args.mts).
+The `aiah` executable accepts task commands, backend operations, and a loopback server command. Task names and descriptions come from [`src/cli/commands.mts`](../src/cli/commands.mts). The CLI also accepts `--input`, `--timeout`, `--backend`, `--raw`, `--proof`, `--instruction`, and command-specific options parsed in [`src/cli/args.mts`](../src/cli/args.mts).
 
 ## Task commands
 
@@ -39,11 +39,12 @@ The update planner never assumes a patch should carry forward automatically.
 
 ## Backend and server commands
 
-| Command    | Behavior                                            | Options                                      |
-| ---------- | --------------------------------------------------- | -------------------------------------------- |
-| `backends` | Print availability details for registered backends. | None.                                        |
-| `serve`    | Start the loopback compatibility server.            | `--port`, `--backend`.                       |
-| `batch`    | Run JSONL tasks over one backend launch.            | `--input`, `--timeout`; `--raw` is rejected. |
+| Command        | Behavior                                                       | Options                                                |
+| -------------- | -------------------------------------------------------------- | ------------------------------------------------------ |
+| `backends`     | Print availability details for registered backends.            | None.                                                  |
+| `serve`        | Start the loopback compatibility server.                       | `--port`, `--backend`.                                 |
+| `batch`        | Run JSONL tasks over one backend launch.                       | `--input`, `--timeout`; `--raw` is rejected.           |
+| `verify-proof` | Offline verification of `X-Aiah-Proof` headers or transcripts. | `--input`; `--proof` is rejected; no backend required. |
 
 The server listens on `127.0.0.1`; `--port 0` requests an available port. See the [service reference](./service.md) for routes and supported request behavior.
 

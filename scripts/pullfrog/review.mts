@@ -7,6 +7,12 @@ import { createRequire } from 'node:module'
 import { isMainModule } from '../../src/is-main-module.mts'
 import { readJsonResponse } from '../../src/json/response.mts'
 import { extractJsonFence } from '../../src/json/index.mts'
+import {
+  formatProofBadge,
+  parseInferenceProof,
+  readProofFromHeaders,
+} from '../../src/proof.mts'
+import type { InferenceProof } from '../../src/proof.mts'
 import { selectReviewFocus } from './review/focus.mts'
 import {
   FOCUSED_REVIEW_TARGET_MS,
@@ -523,6 +529,25 @@ export function reviewResponseFormat(contract: string) {
     : genericReviewFormat
 }
 
+export interface ReviewCompletionResult {
+  readonly content: string
+  readonly proof?: InferenceProof | undefined
+}
+
+export async function askReviewerWithProof(
+  unit: ReviewUnit,
+  contract: string,
+  endpoint: URL,
+  signal: AbortSignal,
+): Promise<ReviewCompletionResult> {
+  return requestReviewCompletionWithProof(
+    reviewMessages(unit, contract),
+    endpoint,
+    signal,
+    reviewResponseFormat(contract),
+  )
+}
+
 export async function askReviewer(
   unit: ReviewUnit,
   contract: string,
@@ -537,14 +562,49 @@ export async function askReviewer(
   )
 }
 
-export async function requestReviewCompletion(
+function resolveBodyProof(
+  headerProof: InferenceProof | undefined,
+  rawBodyProof: unknown,
+): InferenceProof | undefined {
+  if (headerProof !== undefined) {
+    return headerProof
+  }
+  if (typeof rawBodyProof !== 'string') {
+    return undefined
+  }
+  return parseInferenceProof(rawBodyProof) ?? undefined
+}
+
+function extractReviewCompletion(
+  headerProof: InferenceProof | undefined,
+  body: { choices?: unknown; error?: unknown; x_aiah_proof?: unknown } | null,
+): ReviewCompletionResult {
+  const choices = body?.choices
+  if (body?.error != null || !Array.isArray(choices) || choices.length !== 1) {
+    throw new Error('Incomplete local model response')
+  }
+  const choice = choices[0]
+  if (
+    choice?.finish_reason !== 'stop' ||
+    (choice.index !== undefined && choice.index !== 0) ||
+    typeof choice.message?.content !== 'string'
+  ) {
+    throw new Error('Incomplete local model response')
+  }
+  const proof = resolveBodyProof(headerProof, body?.x_aiah_proof)
+  return proof !== undefined
+    ? { content: choice.message.content, proof }
+    : { content: choice.message.content }
+}
+
+export async function requestReviewCompletionWithProof(
   messages: ReviewMessage[],
   endpoint: URL,
   signal: AbortSignal,
   responseFormat:
     | typeof genericReviewFormat
     | typeof focusedReviewFormat = genericReviewFormat,
-): Promise<string> {
+): Promise<ReviewCompletionResult> {
   const requestSignal = AbortSignal.any([
     signal,
     AbortSignal.timeout(REVIEW_REQUEST_TIMEOUT_MS),
@@ -567,23 +627,29 @@ export async function requestReviewCompletion(
     void response.body?.cancel().catch(() => undefined)
     throw new Error('Local model returned HTTP ' + response.status)
   }
+  const headerProof = readProofFromHeaders(response.headers)
   const body = (await readJsonResponse(response, requestSignal, {
     bytes: MAX_MODEL_RESPONSE_BYTES,
     source: 'Local model',
-  })) as { choices?: unknown; error?: unknown } | null
-  const choices = body?.choices
-  if (body?.error != null || !Array.isArray(choices) || choices.length !== 1) {
-    throw new Error('Incomplete local model response')
-  }
-  const choice = choices[0]
-  if (
-    choice?.finish_reason !== 'stop' ||
-    (choice.index !== undefined && choice.index !== 0) ||
-    typeof choice.message?.content !== 'string'
-  ) {
-    throw new Error('Incomplete local model response')
-  }
-  return choice.message.content
+  })) as { choices?: unknown; error?: unknown; x_aiah_proof?: unknown } | null
+  return extractReviewCompletion(headerProof, body)
+}
+
+export async function requestReviewCompletion(
+  messages: ReviewMessage[],
+  endpoint: URL,
+  signal: AbortSignal,
+  responseFormat:
+    | typeof genericReviewFormat
+    | typeof focusedReviewFormat = genericReviewFormat,
+): Promise<string> {
+  const result = await requestReviewCompletionWithProof(
+    messages,
+    endpoint,
+    signal,
+    responseFormat,
+  )
+  return result.content
 }
 
 export function isCandidate(result: Record<string, unknown>): boolean {
@@ -631,7 +697,9 @@ export function assess(
       detail: 'candidate changed the supplied caller contract',
     }
   }
-  const { verifyCounterexample } = createRequire(import.meta.url)('./review/verify.mts')
+  const { verifyCounterexample } = createRequire(import.meta.url)(
+    './review/verify.mts',
+  )
   const observed = verifyCounterexample(unit.patch, unit.path, result.input)
   if (!observed) {
     return {
@@ -773,47 +841,122 @@ export function reportVerifiedFindings(
   }
 }
 
+export function resolveReviewConcurrency(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const raw =
+    env['AIAH_REVIEW_CONCURRENCY'] ?? env['AIAH_METAL_BATCH_CONCURRENCY']
+  if (!raw?.trim()) {
+    return 1
+  }
+  const parsed = Number.parseInt(raw.trim(), 10)
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return 1
+  }
+  return Math.min(parsed, 8)
+}
+
+export interface ReportDiagnosticsOptions {
+  readonly concurrency?: number | undefined
+}
+
 export async function reportDiagnostics(
   units: ReviewUnit[],
   contract: string,
   endpoint: URL,
   signal: AbortSignal,
-): Promise<void> {
+  options?: ReportDiagnosticsOptions | undefined,
+): Promise<readonly InferenceProof[]> {
   const counts = { candidate: 0, unknown: 0, 'no finding': 0 }
-  let failed = 0
-  let attempted = 0
-  for (const unit of units) {
-    if (signal.aborted) {
-      break
-    }
-    attempted++
-    let result: Verdict
-    try {
-      result = assess(
-        unit,
-        await askReviewer(unit, contract, endpoint, signal),
-        contract,
-      )
-    } catch (error) {
-      failed++
-      result = {
-        status: 'unknown',
-        detail: error instanceof Error ? error.message : 'review failed',
+  const concurrency = Math.max(
+    1,
+    Math.min(options?.concurrency ?? resolveReviewConcurrency(), 8),
+  )
+  const outcomes: Array<
+    | {
+        readonly unit: ReviewUnit
+        readonly result: Verdict
+        readonly failed: boolean
+        readonly proof?: InferenceProof | undefined
+      }
+    | undefined
+  > = Array.from({ length: units.length }, () => undefined)
+  let nextIndex = 0
+
+  async function runWorker(): Promise<void> {
+    while (true) {
+      if (signal.aborted) {
+        return
+      }
+      const index = nextIndex
+      if (index >= units.length) {
+        return
+      }
+      nextIndex = index + 1
+      const unit = units[index]!
+      try {
+        const completion = await askReviewerWithProof(
+          unit,
+          contract,
+          endpoint,
+          signal,
+        )
+        outcomes[index] = {
+          unit,
+          result: assess(unit, completion.content, contract),
+          failed: false,
+          ...(completion.proof !== undefined
+            ? { proof: completion.proof }
+            : {}),
+        }
+      } catch (error) {
+        outcomes[index] = {
+          unit,
+          result: {
+            status: 'unknown',
+            detail: error instanceof Error ? error.message : 'review failed',
+          },
+          failed: true,
+        }
       }
     }
-    counts[result.status]++
+  }
+
+  const workerCount = Math.min(concurrency, Math.max(1, units.length))
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+
+  let failed = 0
+  let attempted = 0
+  const proofs: InferenceProof[] = []
+  for (const outcome of outcomes) {
+    if (outcome === undefined) {
+      continue
+    }
+    attempted++
+    if (outcome.failed) {
+      failed++
+    }
+    counts[outcome.result.status]++
     console.error(
-      JSON.stringify(unit.path) +
+      JSON.stringify(outcome.unit.path) +
         ':' +
-        unit.line +
+        outcome.unit.line +
         ' — diagnostic: ' +
-        result.status +
+        outcome.result.status +
         ' — ' +
-        result.detail,
+        outcome.result.detail,
     )
-    if (unit.countedTokens !== undefined) {
+    if (outcome.proof !== undefined) {
+      proofs.push(outcome.proof)
       console.error(
-        'Formatted prompt: ' + unit.countedTokens + ' tokens (native count)',
+        `Proof-of-Inference: ${formatProofBadge(outcome.proof)} (X-Aiah-Proof: ${outcome.proof.rawHeader})`,
+      )
+    }
+    if (outcome.unit.countedTokens !== undefined) {
+      console.error(
+        'Formatted prompt: ' +
+          outcome.unit.countedTokens +
+          ' tokens (native count)',
       )
     }
   }
@@ -821,6 +964,13 @@ export async function reportDiagnostics(
   console.log(
     `Model diagnostics attempted ${attempted} of ${units.length} eligible hunks, with ${failed} request errors.`,
   )
+  if (proofs.length > 0) {
+    const latest = proofs.at(-1)!
+    console.log(
+      `Proof-of-Inference: ${formatProofBadge(latest)} (${proofs.length} receipt${proofs.length === 1 ? '' : 's'})`,
+    )
+    console.log(`X-Aiah-Proof: ${latest.rawHeader}`)
+  }
   if (signal.aborted) {
     console.log('Model diagnostics reached the shared deadline.')
   }
@@ -830,6 +980,7 @@ export async function reportDiagnostics(
   if (signal.aborted) {
     throw new Error('Model diagnostics exceeded the shared deadline.')
   }
+  return proofs
 }
 
 // oxlint-disable-next-line complexity -- CLI options, diagnostics, and assertion-only modes share the same bounded review pipeline.

@@ -9,6 +9,7 @@ import {
   DIFF_TRIE_MAX_SPAN,
   DIFF_TRIE_VERSION,
   extractDiffTrieCandidates,
+  extractSchemaTrieCandidates,
   lookupDiffTrie,
   packDiffTrieBuffer,
 } from '../../../../../scripts/boot/metal/serve/diff-trie.mts'
@@ -221,5 +222,198 @@ describe('packDiffTrieBuffer and lookupDiffTrie', () => {
     // Invalid query args
     expect(lookupDiffTrie(valid, -1, 20)).toEqual([])
     expect(lookupDiffTrie(valid, 10, 20, 0)).toEqual([])
+  })
+})
+
+describe('schema- and symbol-enriched diff-trie for Pullfrog reviews', () => {
+  it('extracts structured JSON schema keys, key-colon-quote patterns, enums, and closed skeletons', () => {
+    const pullfrogFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'review',
+        strict: true,
+        schema: {
+          oneOf: [
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: [
+                'verdict',
+                'contract',
+                'explanation',
+                'input',
+                'expected',
+              ],
+              properties: {
+                verdict: { const: 'regression' },
+                contract: { type: 'string', maxLength: 300 },
+                explanation: { type: 'string', maxLength: 180 },
+                input: { type: 'object', additionalProperties: true },
+                expected: {},
+                assertion: {
+                  type: 'object',
+                  required: ['test', 'line'],
+                  properties: {
+                    test: { type: 'string' },
+                    line: { type: 'integer' },
+                  },
+                  additionalProperties: false,
+                },
+              },
+            },
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['verdict'],
+              properties: { verdict: { enum: ['no finding', 'unknown'] } },
+            },
+          ],
+        },
+      },
+    }
+
+    const schemaCandidates = extractSchemaTrieCandidates(pullfrogFormat, 64)
+    expect(schemaCandidates).toContain('{"verdict":"no finding"}')
+    expect(schemaCandidates).toContain('{"verdict":"unknown"}')
+    expect(schemaCandidates).toContain('{"verdict":"regression","contract":"')
+    expect(schemaCandidates).toContain('"verdict":"regression"')
+    expect(schemaCandidates).toContain('"contract":"')
+    expect(schemaCandidates).toContain(',"explanation":"')
+    expect(schemaCandidates).toContain(',"input":{')
+    expect(schemaCandidates).toContain(',"expected":')
+    expect(schemaCandidates).toContain('"test":"')
+    expect(schemaCandidates).toContain(',"line":')
+
+    const findingsFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'findings',
+        schema: {
+          type: 'object',
+          required: ['findings'],
+          properties: {
+            findings: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['file', 'line', 'severity', 'message'],
+                properties: {
+                  file: { type: 'string' },
+                  line: { type: 'integer' },
+                  severity: { type: 'string', enum: ['high', 'medium', 'low'] },
+                  message: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
+    }
+
+    const findingCandidates = extractSchemaTrieCandidates(findingsFormat, 64)
+    expect(findingCandidates).toContain('"findings":[')
+    expect(findingCandidates).toContain('{"findings":[{"file":"')
+    expect(findingCandidates).toContain('"file":"')
+    expect(findingCandidates).toContain(',"line":')
+    expect(findingCandidates).toContain('","line":')
+    expect(findingCandidates).toContain(',"severity":"')
+    expect(findingCandidates).toContain(',"message":"')
+    expect(findingCandidates).toContain('","message":"')
+    expect(findingCandidates).toContain('"severity":"high"')
+    expect(findingCandidates).toContain('"severity":"high","message":"')
+    expect(findingCandidates).toContain('"severity":"medium"')
+    expect(findingCandidates).toContain('"severity":"low"')
+
+    // $defs and allOf schemas (common in Zod / JSON Schema Draft 2020-12).
+    const defsSchema = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'zod_review',
+        schema: {
+          $defs: {
+            Diagnostic: {
+              allOf: [
+                {
+                  type: 'object',
+                  required: ['ruleId', 'status'],
+                  properties: {
+                    ruleId: { type: 'string' },
+                    status: { type: 'string', enum: ['pass', 'fail'] },
+                  },
+                },
+              ],
+            },
+          },
+          properties: {
+            diagnostics: {
+              type: 'array',
+              items: { $ref: '#/$defs/Diagnostic' },
+            },
+          },
+        },
+      },
+    }
+    const defsCandidates = extractSchemaTrieCandidates(defsSchema, 64)
+    expect(defsCandidates).toContain('"ruleId":"')
+    expect(defsCandidates).toContain('","status":"')
+    expect(defsCandidates).toContain('"status":"fail"')
+  })
+
+  it('unescapes JSON-encoded diffs in a single pass without corrupting literal \\\\n sequences', () => {
+    const patch = [
+      'diff --git a/src/fmt/escape.mts b/src/fmt/escape.mts',
+      '+++ b/src/fmt/escape.mts',
+      '@@ -1,2 +1,2 @@ export function escapeLiteral(s: string): string {',
+      '+  return s.replaceAll("\\n", "\\\\n")',
+      ' }',
+    ].join('\n')
+    const jsonPrompt = JSON.stringify({ patch })
+    const candidates = extractDiffTrieCandidates(jsonPrompt, 96)
+    expect(candidates).toContain('src/fmt/escape.mts')
+    expect(candidates).toContain('return s.replaceAll("\\n", "\\\\n")')
+  })
+
+  it('extracts JSON-escaped Pullfrog diffs, hunk headers with context, and multi-token identifier paths', () => {
+    const patch = [
+      'diff --git a/src/retry/policy.mts b/src/retry/policy.mts',
+      '--- a/src/retry/policy.mts',
+      '+++ b/src/retry/policy.mts',
+      '@@ -10,4 +10,5 @@ export function computeRetryDelay(cfg: RetryConfig): number {',
+      '-  return Math.min(cfg.baseDelayMs * 2, cfg.maxDelayMs)',
+      '+  return Math.min(cfg.baseDelayMs * cfg.backoffFactor, std::limits::max_delay)',
+    ].join('\n')
+
+    const jsonUserPrompt = JSON.stringify({
+      path: 'src/retry/policy.mts',
+      contract: 'computeRetryDelay must never exceed cfg.maxDelayMs',
+      patch,
+    })
+
+    const candidates = extractDiffTrieCandidates(jsonUserPrompt, 96)
+    expect(candidates).toContain('src/retry/policy.mts')
+    expect(candidates).toContain('@@ -10,4 +10,5 @@')
+    expect(candidates).toContain(
+      'export function computeRetryDelay(cfg: RetryConfig): number {',
+    )
+    expect(candidates).toContain('cfg.baseDelayMs')
+    expect(candidates).toContain('cfg.backoffFactor')
+    expect(candidates).toContain('std::limits::max_delay')
+    expect(candidates).toContain('computeRetryDelay')
+  })
+
+  it('safely bounds deeply nested or invalid schemas without throwing', () => {
+    expect(extractSchemaTrieCandidates(null)).toEqual([])
+    expect(extractSchemaTrieCandidates({ type: 'json_object' })).toEqual([])
+    const root: Record<string, unknown> = { type: 'object', properties: {} }
+    let cur = root
+    for (let i = 0; i < 32; i++) {
+      const next: Record<string, unknown> = { type: 'object', properties: {} }
+      ;(cur['properties'] as Record<string, unknown>)[`level_${String(i)}`] =
+        next
+      cur = next
+    }
+    const res = extractSchemaTrieCandidates(root, 32)
+    expect(res.length).toBeGreaterThan(0)
+    expect(res.length).toBeLessThanOrEqual(32)
   })
 })

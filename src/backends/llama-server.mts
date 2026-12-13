@@ -13,6 +13,8 @@ import { errorMessage } from '@socketsecurity/lib/errors/message'
 
 import { awaitCancellable } from '../cancellation.mts'
 import { readJsonResponse, readTextResponse } from '../json/response.mts'
+import { parseInferenceProof, readProofFromHeaders } from '../proof.mts'
+import type { InferenceProof } from '../proof.mts'
 import type { CreateOptions } from '../session.mts'
 import type { LanguageModelLike, Message, SessionLike } from '../types.mts'
 import type { BackendAvailability, AiahBackend } from './types.mts'
@@ -73,6 +75,7 @@ export interface SseEvent {
   delta: string | undefined
   done: boolean
   error?: string | undefined
+  proof?: string | undefined
 }
 
 export class LlamaCompletionError extends Error {
@@ -328,15 +331,20 @@ export function createLlamaSession(
   createOptions: CreateOptions,
 ): SessionLike {
   const controller = new AbortController()
+  let lastCapturedProof: InferenceProof | undefined
   return {
     streamChunkMode: 'delta',
     destroy(): void {
       controller.abort(new DOMException('Session closed', 'AbortError'))
     },
+    lastProof(): InferenceProof | undefined {
+      return lastCapturedProof
+    },
     async prompt(
       messages: Message[],
       promptOptions?: Parameters<SessionLike['prompt']>[1],
     ): Promise<string> {
+      lastCapturedProof = undefined
       const abortSignal = AbortSignal.any([
         controller.signal,
         ...(promptOptions?.abortSignal === undefined
@@ -353,10 +361,20 @@ export function createLlamaSession(
         { abortSignal },
         signal,
       )
+      const headerProof = readProofFromHeaders(response.headers)
       const payload = await readJsonResponse(response, signal, {
         bytes: MAX_LLAMA_RESPONSE_BYTES,
         source: 'llama-server completion',
       })
+      const bodyProofRaw =
+        isLlamaRecord(payload) && typeof payload['x_aiah_proof'] === 'string'
+          ? payload['x_aiah_proof']
+          : undefined
+      lastCapturedProof =
+        headerProof ??
+        (bodyProofRaw !== undefined
+          ? (parseInferenceProof(bodyProofRaw) ?? undefined)
+          : undefined)
       const choice = readLlamaChoice(payload, 'completion')
       const content = readLlamaContent(choice?.['message'])
       assertLlamaFinishReason(choice?.['finish_reason'], content)
@@ -376,12 +394,16 @@ export function createLlamaSession(
       messages: Message[],
       options?: { abortSignal?: AbortSignal | undefined } | undefined,
     ): AsyncIterable<string> {
+      lastCapturedProof = undefined
       const opts = { __proto__: null, ...options } as typeof options
       return streamChat(config, createOptions, messages, {
         abortSignal: AbortSignal.any([
           controller.signal,
           ...(opts?.abortSignal === undefined ? [] : [opts.abortSignal]),
         ]),
+        onProof: proof => {
+          lastCapturedProof = proof
+        },
       })
     },
   }
@@ -512,6 +534,10 @@ export function parseSsePayload(parsed: unknown): SseEvent {
   const choice = readLlamaChoice(parsed, 'stream')
   const content = readLlamaContent(choice?.['delta'])
   const finishReason = choice?.['finish_reason']
+  const proof =
+    isLlamaRecord(parsed) && typeof parsed['x_aiah_proof'] === 'string'
+      ? parsed['x_aiah_proof']
+      : undefined
   assertLlamaFinishReason(finishReason, content)
   return {
     delta: content,
@@ -519,6 +545,7 @@ export function parseSsePayload(parsed: unknown): SseEvent {
     // the optional [DONE] sentinel. Treat the protocol's terminal choice as
     // complete, while rejecting a connection that simply drops mid-response.
     done: finishReason === 'stop',
+    ...(proof !== undefined ? { proof } : {}),
   }
 }
 
@@ -652,11 +679,40 @@ export async function readErrorDetail(
   return ` — ${trimmed.slice(0, ERROR_DETAIL_MAX_LENGTH)}`
 }
 
+function emitEventProof(
+  event: { proof?: string | undefined } | null | undefined,
+  onProof?: ((proof: InferenceProof) => void) | undefined,
+): void {
+  if (event?.proof === undefined || onProof === undefined) {
+    return
+  }
+  const parsed = parseInferenceProof(event.proof)
+  if (parsed !== null) {
+    onProof(parsed)
+  }
+}
+
+function emitHeaderProof(
+  headers: Headers,
+  onProof?: ((proof: InferenceProof) => void) | undefined,
+): void {
+  if (onProof === undefined) {
+    return
+  }
+  const headerProof = readProofFromHeaders(headers)
+  if (headerProof !== undefined) {
+    onProof(headerProof)
+  }
+}
+
 export async function* streamChat(
   config: LlamaConfig,
   createOptions: CreateOptions,
   messages: Message[],
-  options: { abortSignal?: AbortSignal | undefined } = {},
+  options: {
+    abortSignal?: AbortSignal | undefined
+    onProof?: ((proof: InferenceProof) => void) | undefined
+  } = {},
 ): AsyncGenerator<string> {
   const signal = llamaRequestSignal(config, options.abortSignal)
   const response = await postChat(
@@ -665,6 +721,7 @@ export async function* streamChat(
     options,
     signal,
   )
+  emitHeaderProof(response.headers, options.onProof)
   const body = response.body
   if (body === null) {
     throw new Error(
@@ -690,6 +747,7 @@ export async function* streamChat(
       while (separator !== null) {
         const event = parseSseEvent(buffer.slice(0, separator.index))
         buffer = buffer.slice(separator.index + separator[0].length)
+        emitEventProof(event, options.onProof)
         if (event?.delta !== undefined) {
           yield event.delta
         }
@@ -700,6 +758,7 @@ export async function* streamChat(
       }
     }
     const tail = parseSseEvent(buffer + decoder.decode())
+    emitEventProof(tail, options.onProof)
     if (tail?.delta !== undefined) {
       yield tail.delta
     }
