@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { createRequire } from 'node:module'
 
 import { isMainModule } from '../../src/is-main-module.mts'
 import { readJsonResponse } from '../../src/json/response.mts'
@@ -30,7 +31,8 @@ import {
   MAX_MODEL_REQUEST_HUNKS,
   modelHunkPriority,
 } from './review/priority.mts'
-import { verifyCounterexample } from './review/verify.mts'
+// verifyCounterexample is lazy-imported at call site so lightweight consumers
+// (e.g. scripts/boot/metal/check/review.mts) do not pull in rolldown/parseAst.
 import {
   assertFindingsOnChangedLines,
   changedHeadLines,
@@ -629,6 +631,7 @@ export function assess(
       detail: 'candidate changed the supplied caller contract',
     }
   }
+  const { verifyCounterexample } = createRequire(import.meta.url)('./review/verify.mts')
   const observed = verifyCounterexample(unit.patch, unit.path, result.input)
   if (!observed) {
     return {

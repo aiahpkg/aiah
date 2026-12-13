@@ -268,7 +268,7 @@ class ModelRanges(unittest.TestCase):
         project = self.root / "aiah"
         script_dir = project / "scripts/smolmaxxing"
         script_dir.mkdir(parents=True)
-        (script_dir / "gemma.pin").write_bytes(self.pin.read_bytes())
+        (script_dir / "model.pin").write_bytes(self.pin.read_bytes())
         runtime = "ghcr.io/example/aiah@sha256:" + "b" * 64
         (script_dir / "images.pin").write_text(f"runtime {runtime}\n")
         bin_dir = self.root / "bin"
@@ -353,7 +353,7 @@ with patch("urllib.request.urlopen", response):
             "RANGE_TRACE": str(ranges),
             "TEST_DOWNLOADER": str(SCRIPTS / "download-model.py"),
             "TEST_GGUF_BYTES": DATA.hex(),
-            "TEST_PIN": str(script_dir / "gemma.pin"),
+            "TEST_PIN": str(script_dir / "model.pin"),
             "TEST_PULL_ERROR": pull_error,
             "TEST_IMAGE_MATCHES": str(image_matches).lower(),
             "TEST_RUNTIME_IMAGE": runtime,

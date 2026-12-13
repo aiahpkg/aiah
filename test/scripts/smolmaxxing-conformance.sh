@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exercise the actual prebake on the pinned Gemma model. A GGUF may be supplied
+# Exercise the actual prebake on the pinned Qwen3.5-4B Q6_K model. A GGUF may be supplied
 # by the caller when testing offline.
 set -euo pipefail
 server=${1:?Supply the path to llama-server}
@@ -12,7 +12,7 @@ cleanup() {
 trap cleanup EXIT
 model=${2:-"$tmp/model.gguf"}
 root=$(cd "$(dirname "$0")/../.." && pwd)
-{ read -r repo; read -r revision; read -r filename; read -r digest; } < "$root/scripts/smolmaxxing/gemma.pin"
+{ read -r repo; read -r revision; read -r filename; read -r digest; } < "$root/scripts/smolmaxxing/model.pin"
 if [[ $# == 1 ]]; then
   python3 "$root/scripts/smolmaxxing/download-model.py" "$model"
 else
@@ -20,8 +20,8 @@ else
 fi
 check_response() {
 port=${AIAH_TEST_PORT:-18080}
-"$server" --host 127.0.0.1 --port "$port" -m "$model" -t 2 -c 4096 -np 1 \
-  --reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}' >"$tmp/server.log" 2>&1 &
+"$server" --jinja --host 127.0.0.1 --port "$port" -m "$model" -t 2 -c 4096 -np 1 \
+  --reasoning-budget 256 >"$tmp/server.log" 2>&1 &
 pid=$!
 for ((i=0; i<90; i++)); do
   kill -0 "$pid" || { cat "$tmp/server.log" >&2; exit 1; }

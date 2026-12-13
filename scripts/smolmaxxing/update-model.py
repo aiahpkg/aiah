@@ -34,7 +34,7 @@ def write_pin(model, source, target):
         temporary.replace(target)
     finally:
         temporary.unlink(missing_ok=True)
-    print(f"Gemma pin: ranges={len(digests)} unique={len(set(digests))}")
+    print(f"Model pin: ranges={len(digests)} unique={len(set(digests))}")
 
 
 def published_model(repo, revision, filename):
@@ -59,7 +59,7 @@ def main():
     parser.add_argument("revision")
     parser.add_argument("filename")
     parser.add_argument("--source", type=Path, help="Use an existing GGUF after verifying it")
-    parser.add_argument("--pin", type=Path, default=Path(__file__).with_name("gemma.pin"))
+    parser.add_argument("--pin", type=Path, default=Path(__file__).with_name("model.pin"))
     args = parser.parse_args()
     model = published_model(args.repo, args.revision, args.filename)
     if args.source is not None:

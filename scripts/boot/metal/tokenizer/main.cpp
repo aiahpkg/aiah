@@ -22,6 +22,12 @@ namespace {
 constexpr size_t kMaxLineBytes = 8 * 1024 * 1024;
 constexpr off_t kLogitsOffset = 56 * 1024 * 1024;
 constexpr off_t kSampledTokenOffset = 57 * 1024 * 1024;
+constexpr size_t kSamplerMapBytes =
+    static_cast<size_t>(kSampledTokenOffset - kLogitsOffset) + 4096;
+constexpr uint32_t kGuestArgmaxSentinel = 0x4152474du;
+constexpr uint32_t kMaxSpecBatch = 13;
+constexpr uint32_t kMaxGrammarDraft = 12;
+constexpr int32_t kDefaultReasoningBudget = 256;
 static_assert(kSampledTokenOffset % alignof(uint32_t) == 0,
               "sampled-token offset must be naturally aligned");
 
@@ -29,8 +35,27 @@ struct SamplerState {
   llama_sampler *grammar = nullptr;
   llama_sampler *chain = nullptr;
   int logits_fd = -1;
-  void *sampled_token_mapping = nullptr;
+  void *sampler_mapping = nullptr;
+  const float *logits_map = nullptr;
   uint32_t *sampled_token = nullptr;
+  const uint32_t *guest_argmax = nullptr;
+  const uint32_t *guest_argmax_magic = nullptr;
+  uint32_t *spec_cap = nullptr;
+  const uint32_t *spec_count = nullptr;
+  uint32_t *spec_argmax = nullptr;
+  const uint32_t *spec_draft = nullptr;
+  const uint32_t *spec_nan_mask = nullptr;
+  uint32_t *grammar_draft_count = nullptr;
+  uint32_t *grammar_draft = nullptr;
+  std::vector<llama_token_data> candidates;
+  std::vector<std::vector<uint32_t>> grammar_hints;
+  std::vector<llama_token> structural_vocab;
+  std::vector<uint32_t> emitted_tail;
+  bool is_pure_greedy = false;
+  int32_t reasoning_budget = 0;
+  int32_t reasoning_tokens = 0;
+  bool in_thinking = false;
+  llama_token end_think_token = LLAMA_TOKEN_NULL;
 
   ~SamplerState() { reset(); }
 
@@ -39,15 +64,34 @@ struct SamplerState {
       llama_sampler_free(grammar);
     if (chain != nullptr)
       llama_sampler_free(chain);
-    if (sampled_token_mapping != nullptr)
-      munmap(sampled_token_mapping, sizeof(uint32_t));
+    if (sampler_mapping != nullptr)
+      munmap(sampler_mapping, kSamplerMapBytes);
     if (logits_fd >= 0)
       close(logits_fd);
     grammar = nullptr;
     chain = nullptr;
     logits_fd = -1;
-    sampled_token_mapping = nullptr;
+    sampler_mapping = nullptr;
+    logits_map = nullptr;
     sampled_token = nullptr;
+    guest_argmax = nullptr;
+    guest_argmax_magic = nullptr;
+    spec_cap = nullptr;
+    spec_count = nullptr;
+    spec_argmax = nullptr;
+    spec_draft = nullptr;
+    spec_nan_mask = nullptr;
+    grammar_draft_count = nullptr;
+    grammar_draft = nullptr;
+    candidates.clear();
+    grammar_hints.clear();
+    structural_vocab.clear();
+    emitted_tail.clear();
+    is_pure_greedy = false;
+    reasoning_budget = 0;
+    reasoning_tokens = 0;
+    in_thinking = false;
+    end_think_token = LLAMA_TOKEN_NULL;
   }
 };
 
@@ -193,8 +237,19 @@ common_json handle(const common_json &request, const llama_model *model,
     }
     common_chat_templates_inputs inputs;
     inputs.messages = common_chat_msgs_parse_oaicompat(request.at("messages"));
-    inputs.enable_thinking = false;
-    inputs.chat_template_kwargs["enable_thinking"] = "false";
+    int32_t reasoning_budget = kDefaultReasoningBudget;
+    if (request.contains("reasoning_budget") &&
+        request.at("reasoning_budget").is_number_integer()) {
+      reasoning_budget =
+          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
+      if (reasoning_budget < 0)
+        throw std::runtime_error("reasoning_budget must be non-negative");
+    }
+    const bool enable_thinking = reasoning_budget > 0;
+    inputs.enable_thinking = enable_thinking;
+    inputs.reasoning_format = COMMON_REASONING_FORMAT_AUTO;
+    inputs.chat_template_kwargs["enable_thinking"] =
+        enable_thinking ? "true" : "false";
     inputs.add_generation_prompt =
         !request.contains("add_generation_prompt") ||
         !request.at("add_generation_prompt").is_boolean() ||
@@ -390,11 +445,16 @@ common_json handle(const common_json &request, const llama_model *model,
       const auto &key = item.key();
       if (key != "op" && key != "logits_path" && key != "temperature" &&
           key != "top_p" && key != "top_k" && key != "seed" &&
-          key != "presence_penalty" && key != "frequency_penalty") {
+          key != "presence_penalty" && key != "frequency_penalty" &&
+          key != "reasoning_budget" && key != "draft_hints") {
         if (key == "prompt_tokens")
           continue;
         throw std::runtime_error("unsupported sampler option: " + key);
       }
+    }
+    if (request.contains("draft_hints") &&
+        !request.at("draft_hints").is_array()) {
+      throw std::runtime_error("draft_hints must be an array");
     }
     if ((presence_penalty != 0.0f || frequency_penalty != 0.0f) &&
         (!request.contains("prompt_tokens") ||
@@ -505,16 +565,68 @@ common_json handle(const common_json &request, const llama_model *model,
         llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(id));
       }
     }
-    sampler_state.sampled_token_mapping = mmap(
-        nullptr, sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED,
-        sampler_state.logits_fd, kSampledTokenOffset);
-    if (sampler_state.sampled_token_mapping == MAP_FAILED) {
-      sampler_state.sampled_token_mapping = nullptr;
+    sampler_state.sampler_mapping = mmap(
+        nullptr, kSamplerMapBytes, PROT_READ | PROT_WRITE, MAP_SHARED,
+        sampler_state.logits_fd, kLogitsOffset);
+    if (sampler_state.sampler_mapping == MAP_FAILED) {
+      sampler_state.sampler_mapping = nullptr;
       sampler_state.reset();
-      throw std::runtime_error("cannot map sampled-token rendezvous");
+      throw std::runtime_error("cannot map shared sampler region");
     }
-    sampler_state.sampled_token = static_cast<uint32_t *>(
-        sampler_state.sampled_token_mapping);
+    auto *map_bytes = static_cast<uint8_t *>(sampler_state.sampler_mapping);
+    sampler_state.logits_map = reinterpret_cast<const float *>(map_bytes);
+    sampler_state.sampled_token = reinterpret_cast<uint32_t *>(
+        map_bytes + (kSampledTokenOffset - kLogitsOffset));
+    sampler_state.guest_argmax = sampler_state.sampled_token + 1;
+    sampler_state.guest_argmax_magic = sampler_state.sampled_token + 2;
+    sampler_state.spec_cap = sampler_state.sampled_token + 3;
+    sampler_state.spec_count = sampler_state.sampled_token + 4;
+    sampler_state.spec_nan_mask = sampler_state.sampled_token + 5;
+    sampler_state.spec_argmax = sampler_state.sampled_token + 32;
+    sampler_state.spec_draft = sampler_state.sampled_token + 48;
+    sampler_state.grammar_draft_count = sampler_state.sampled_token + 64;
+    sampler_state.grammar_draft = sampler_state.sampled_token + 65;
+    sampler_state.is_pure_greedy =
+        (temperature == 0.0f || top_k == 1) &&
+        presence_penalty == 0.0f && frequency_penalty == 0.0f;
+    __atomic_store_n(sampler_state.spec_cap,
+                     sampler_state.is_pure_greedy ? 1u : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(sampler_state.grammar_draft_count, 0u, __ATOMIC_RELEASE);
+    if (request.contains("draft_hints") &&
+        request.at("draft_hints").is_array()) {
+      const int32_t nv = llama_vocab_n_tokens(vocab);
+      for (const auto &seq_json : request.at("draft_hints")) {
+        if (!seq_json.is_array())
+          continue;
+        std::vector<uint32_t> seq;
+        seq.reserve(seq_json.size());
+        for (const auto &item : seq_json) {
+          if (!item.is_number_integer())
+            continue;
+          const int64_t tid = item.get<int64_t>();
+          if (tid >= 0 && tid < nv)
+            seq.push_back(static_cast<uint32_t>(tid));
+        }
+        if (seq.size() >= 3u)
+          sampler_state.grammar_hints.push_back(std::move(seq));
+      }
+      if (!sampler_state.grammar_hints.empty()) {
+        std::vector<llama_token> uniq;
+        for (const auto &seq : sampler_state.grammar_hints) {
+          for (uint32_t tid : seq)
+            uniq.push_back(static_cast<llama_token>(tid));
+        }
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        if (uniq.size() > 96u)
+          uniq.resize(96u);
+        sampler_state.structural_vocab = std::move(uniq);
+      }
+    }
+    if (!sampler_state.is_pure_greedy || sampler_state.grammar != nullptr) {
+      sampler_state.candidates.resize(
+          static_cast<size_t>(llama_vocab_n_tokens(vocab)));
+    }
     if (reinterpret_cast<uintptr_t>(sampler_state.sampled_token) %
             alignof(uint32_t) !=
         0 ||
@@ -523,57 +635,496 @@ common_json handle(const common_json &request, const llama_model *model,
       throw std::runtime_error(
           "sampled-token rendezvous does not support aligned atomic stores");
     }
+    const auto end_think_seq = tokenize(vocab, "</think>", false, true);
+    const bool prompt_opens_think =
+        !generation_prompt_state.empty() &&
+        generation_prompt_state.find("<think>") != std::string::npos &&
+        generation_prompt_state.find("</think>") == std::string::npos;
+    if (request.contains("reasoning_budget") &&
+        request.at("reasoning_budget").is_number_integer()) {
+      sampler_state.reasoning_budget =
+          static_cast<int32_t>(request.at("reasoning_budget").get<int64_t>());
+    } else if (prompt_opens_think) {
+      sampler_state.reasoning_budget = kDefaultReasoningBudget;
+    }
+    if (prompt_opens_think && !end_think_seq.empty()) {
+      sampler_state.in_thinking = true;
+      sampler_state.end_think_token = end_think_seq.front();
+    }
     return common_json::object({{"ready", true}});
   }
-  if (op == "sample") {
+  if (op == "sample" || op == "sample-spec") {
     if (sampler_state.chain == nullptr || sampler_state.logits_fd < 0 ||
         sampler_state.sampled_token == nullptr) {
       throw std::runtime_error("init-sampler must be called before sample");
     }
     const int32_t n_vocab = llama_vocab_n_tokens(vocab);
-    std::vector<float> logits(static_cast<size_t>(n_vocab));
-    read_exact_at(sampler_state.logits_fd, logits.data(),
-                  logits.size() * sizeof(float), kLogitsOffset);
-    std::vector<llama_token_data> data(static_cast<size_t>(n_vocab));
-    for (int32_t i = 0; i < n_vocab; ++i) {
-      if (std::isnan(logits[static_cast<size_t>(i)]))
-        throw std::runtime_error("shared logits contain NaN");
-      data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)], 0.0f};
-    }
-    llama_token_data_array candidates = {data.data(), data.size(), -1, false};
-    llama_sampler_apply(sampler_state.chain, &candidates);
-    if (candidates.selected < 0 ||
-        static_cast<size_t>(candidates.selected) >= candidates.size) {
-      throw std::runtime_error("native sampler selected no token");
-    }
-    llama_token sampled = candidates.data[candidates.selected].id;
-    if (sampler_state.grammar != nullptr) {
-      llama_token_data single_data = {sampled, 1.0f, 0.0f};
+    const bool apply_grammar = sampler_state.grammar != nullptr;
+
+    auto grammar_allows_token = [&](llama_token tok) -> bool {
+      if (!apply_grammar)
+        return true;
+      llama_token_data single_data = {tok, 1.0f, 0.0f};
       llama_token_data_array single = {&single_data, 1, -1, false};
       llama_sampler_apply(sampler_state.grammar, &single);
-      if (single.data[0].logit == -INFINITY) {
-        for (int32_t i = 0; i < n_vocab; ++i) {
-          data[static_cast<size_t>(i)] = {i, logits[static_cast<size_t>(i)],
-                                          0.0f};
+      return single.data[0].logit != -INFINITY;
+    };
+
+    auto sample_slot0 = [&]() -> uint32_t {
+      // Enforce bounded thinking (<= reasoning_budget tokens) by forcing the
+      // single </think> token once the budget is exhausted (keeping any active
+      // grammar synchronized so post-think JSON / tool calls stay valid).
+      if (sampler_state.in_thinking &&
+          sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+          sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+          grammar_allows_token(sampler_state.end_think_token)) {
+        sampler_state.in_thinking = false;
+        const llama_token forced = sampler_state.end_think_token;
+        if (apply_grammar)
+          llama_sampler_accept(sampler_state.grammar, forced);
+        llama_sampler_accept(sampler_state.chain, forced);
+        return static_cast<uint32_t>(forced);
+      }
+      const float *logits = sampler_state.logits_map;
+      llama_token sampled = LLAMA_TOKEN_NULL;
+      bool need_full_scan = true;
+      if (sampler_state.is_pure_greedy &&
+          __atomic_load_n(sampler_state.guest_argmax_magic, __ATOMIC_ACQUIRE) ==
+              kGuestArgmaxSentinel) {
+        const uint32_t gid =
+            __atomic_load_n(sampler_state.guest_argmax, __ATOMIC_ACQUIRE);
+        if (gid < static_cast<uint32_t>(n_vocab) && !std::isnan(logits[gid])) {
+          sampled = static_cast<llama_token>(gid);
+          if (grammar_allows_token(sampled)) {
+            need_full_scan = false;
+          }
         }
-        candidates = {data.data(), data.size(), -1, false};
-        llama_sampler_apply(sampler_state.grammar, &candidates);
+      }
+      // Top-512 greedy grammar fast-path: when greedy argmax is rejected by a
+      // grammar, a single linear scan with a 512-element binary min-heap finds
+      // the exact top-512 (logit desc, id asc) candidates (~0.2 ms) and tests
+      // grammar_allows_token on each in order. The first allowed candidate is
+      // mathematically guaranteed to equal the full-vocab grammar-constrained
+      // greedy argmax, avoiding the ~55 ms full 248,320-token grammar pass.
+      if (need_full_scan && sampler_state.is_pure_greedy && apply_grammar &&
+          n_vocab > 0) {
+        constexpr int32_t kTopCap = 512;
+        struct TopCand {
+          float logit;
+          int32_t id;
+        };
+        TopCand top[kTopCap];
+        const int32_t kTopN = std::min<int32_t>(kTopCap, n_vocab);
+        auto is_worse = [](const TopCand &a, const TopCand &b) -> bool {
+          return a.logit < b.logit || (a.logit == b.logit && a.id > b.id);
+        };
+        auto sift_down = [&](int32_t idx) {
+          for (;;) {
+            int32_t l = idx * 2 + 1;
+            if (l >= kTopN)
+              break;
+            int32_t worst = l;
+            int32_t r = l + 1;
+            if (r < kTopN && is_worse(top[r], top[l]))
+              worst = r;
+            if (!is_worse(top[worst], top[idx]))
+              break;
+            std::swap(top[idx], top[worst]);
+            idx = worst;
+          }
+        };
+        for (int32_t i = 0; i < kTopN; ++i) {
+          const float v = logits[i];
+          if (std::isnan(v))
+            throw std::runtime_error("shared logits contain NaN");
+          top[i] = {v, i};
+        }
+        for (int32_t p = kTopN / 2 - 1; p >= 0; --p)
+          sift_down(p);
+        for (int32_t i = kTopN; i < n_vocab; ++i) {
+          const float v = logits[i];
+          if (std::isnan(v))
+            throw std::runtime_error("shared logits contain NaN");
+          // Because i > every id currently in top[], a tie (v == top[0].logit)
+          // always loses to the earlier id. Strict v > top[0].logit is exact.
+          if (v > top[0].logit) {
+            top[0] = {v, i};
+            sift_down(0);
+          }
+        }
+        std::sort(top, top + kTopN, [](const TopCand &a, const TopCand &b) {
+          return a.logit > b.logit || (a.logit == b.logit && a.id < b.id);
+        });
+        for (int32_t k = 0; k < kTopN; ++k) {
+          const llama_token cand = static_cast<llama_token>(top[k].id);
+          if (grammar_allows_token(cand)) {
+            sampled = cand;
+            need_full_scan = false;
+            break;
+          }
+        }
+      }
+      if (need_full_scan) {
+        auto &data = sampler_state.candidates;
+        if (data.size() != static_cast<size_t>(n_vocab)) {
+          data.resize(static_cast<size_t>(n_vocab));
+        }
+        for (int32_t i = 0; i < n_vocab; ++i) {
+          const float v = logits[i];
+          if (std::isnan(v))
+            throw std::runtime_error("shared logits contain NaN");
+          data[static_cast<size_t>(i)] = {i, v, 0.0f};
+        }
+        llama_token_data_array candidates = {data.data(), data.size(), -1,
+                                             false};
         llama_sampler_apply(sampler_state.chain, &candidates);
         if (candidates.selected < 0 ||
             static_cast<size_t>(candidates.selected) >= candidates.size) {
-          throw std::runtime_error("native grammar sampler selected no token");
+          throw std::runtime_error("native sampler selected no token");
         }
         sampled = candidates.data[candidates.selected].id;
+        if (apply_grammar && !grammar_allows_token(sampled)) {
+          for (int32_t i = 0; i < n_vocab; ++i) {
+            data[static_cast<size_t>(i)] = {i, logits[i], 0.0f};
+          }
+          candidates = {data.data(), data.size(), -1, false};
+          llama_sampler_apply(sampler_state.grammar, &candidates);
+          llama_sampler_apply(sampler_state.chain, &candidates);
+          if (candidates.selected < 0 ||
+              static_cast<size_t>(candidates.selected) >= candidates.size) {
+            throw std::runtime_error(
+                "native grammar sampler selected no token");
+          }
+          sampled = candidates.data[candidates.selected].id;
+        }
+      }
+      if (sampler_state.in_thinking) {
+        sampler_state.reasoning_tokens += 1;
+        if (sampled == sampler_state.end_think_token) {
+          sampler_state.in_thinking = false;
+        }
+      }
+      const uint32_t token = static_cast<uint32_t>(sampled);
+      if (apply_grammar)
+        llama_sampler_accept(sampler_state.grammar, sampled);
+      llama_sampler_accept(sampler_state.chain, sampled);
+      return token;
+    };
+
+    auto record_tail_and_publish_draft = [&](const uint32_t *toks,
+                                             size_t n_toks) {
+      for (size_t i = 0; i < n_toks; ++i) {
+        sampler_state.emitted_tail.push_back(toks[i]);
+      }
+      if (sampler_state.emitted_tail.size() > 8u) {
+        sampler_state.emitted_tail.erase(
+            sampler_state.emitted_tail.begin(),
+            sampler_state.emitted_tail.end() - 8);
+      }
+      uint32_t best_k = 0;
+      uint32_t best_draft[kMaxGrammarDraft];
+      // Speculate straight across a forced </think> reasoning-budget boundary
+      // into the opening schema/tool-call skeleton when grammar hints exist.
+      if (sampler_state.is_pure_greedy && sampler_state.in_thinking &&
+          sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+          sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+          !sampler_state.grammar_hints.empty() &&
+          grammar_allows_token(sampler_state.end_think_token)) {
+        const uint32_t et = static_cast<uint32_t>(sampler_state.end_think_token);
+        best_draft[0] = et;
+        best_k = 1u;
+        for (const auto &seq : sampler_state.grammar_hints) {
+          if (seq.size() < 2u || seq[0] != et)
+            continue;
+          uint32_t k = 1u;
+          if (apply_grammar) {
+            llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+            if (gclone != nullptr) {
+              llama_sampler_accept(gclone, sampler_state.end_think_token);
+              llama_token_data td = {0, 0.0f, 0.0f};
+              llama_token_data_array tda = {&td, 1, -1, false};
+              while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+                const llama_token cand = static_cast<llama_token>(seq[k]);
+                td = {cand, 0.0f, 0.0f};
+                tda.selected = -1;
+                llama_sampler_apply(gclone, &tda);
+                if (tda.data[0].logit <= -1e30f)
+                  break;
+                llama_sampler_accept(gclone, cand);
+                best_draft[k] = seq[k];
+                k++;
+                if (llama_vocab_is_eog(vocab, cand))
+                  break;
+              }
+              llama_sampler_free(gclone);
+            }
+          } else {
+            while (k < 8u && k < kMaxGrammarDraft && k < seq.size()) {
+              const uint32_t dt = seq[k];
+              best_draft[k] = dt;
+              k++;
+              if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+                break;
+            }
+          }
+          if (k > best_k) {
+            best_k = k;
+            break;
+          }
+        }
+      }
+      if (best_k == 0u && sampler_state.is_pure_greedy && apply_grammar &&
+          !sampler_state.in_thinking && !sampler_state.grammar_hints.empty() &&
+          !sampler_state.emitted_tail.empty() &&
+          !llama_vocab_is_eog(
+              vocab, static_cast<llama_token>(sampler_state.emitted_tail.back()))) {
+        const auto &tail = sampler_state.emitted_tail;
+        const size_t max_m = std::min<size_t>(4u, tail.size());
+        for (size_t m = max_m; m >= 1u && best_k == 0u; --m) {
+          for (const auto &seq : sampler_state.grammar_hints) {
+            if (seq.size() < m + 2u)
+              continue;
+            for (size_t pos = 0; pos + m + 2u <= seq.size(); ++pos) {
+              bool eq = true;
+              for (size_t i = 0; i < m; ++i) {
+                if (seq[pos + i] != tail[tail.size() - m + i]) {
+                  eq = false;
+                  break;
+                }
+              }
+              if (!eq)
+                continue;
+              const size_t start = pos + m;
+              if (!grammar_allows_token(static_cast<llama_token>(seq[start])))
+                continue;
+              uint32_t k = 0;
+              if (apply_grammar) {
+                llama_sampler *gclone =
+                    llama_sampler_clone(sampler_state.grammar);
+                if (gclone != nullptr) {
+                  llama_token_data td = {0, 0.0f, 0.0f};
+                  llama_token_data_array tda = {&td, 1, -1, false};
+                  while (k < kMaxGrammarDraft && start + k < seq.size()) {
+                    const llama_token cand =
+                        static_cast<llama_token>(seq[start + k]);
+                    td = {cand, 0.0f, 0.0f};
+                    tda.selected = -1;
+                    llama_sampler_apply(gclone, &tda);
+                    if (tda.data[0].logit <= -1e30f)
+                      break;
+                    llama_sampler_accept(gclone, cand);
+                    k++;
+                    if (llama_vocab_is_eog(vocab, cand))
+                      break;
+                  }
+                  llama_sampler_free(gclone);
+                }
+              } else {
+                while (k < kMaxGrammarDraft && start + k < seq.size()) {
+                  const uint32_t dt = seq[start + k];
+                  k++;
+                  if (llama_vocab_is_eog(vocab, static_cast<llama_token>(dt)))
+                    break;
+                }
+              }
+              if (k >= 2u && k > best_k) {
+                best_k = k;
+                for (uint32_t i = 0; i < k; ++i)
+                  best_draft[i] = seq[start + i];
+              }
+            }
+          }
+        }
+      }
+      if (best_k < 2u && apply_grammar &&
+          !sampler_state.structural_vocab.empty()) {
+        // Step 1 is read-only (llama_sampler_apply without accept), so avoid
+        // cloning sampler_state.grammar unless step 1 finds a unique forced token.
+        llama_token_data td = {0, 0.0f, 0.0f};
+        llama_token_data_array tda = {&td, 1, -1, false};
+        llama_token first_tok = LLAMA_TOKEN_NULL;
+        int matches = 0;
+        for (llama_token cand : sampler_state.structural_vocab) {
+          td = {cand, 0.0f, 0.0f};
+          tda.selected = -1;
+          llama_sampler_apply(sampler_state.grammar, &tda);
+          if (tda.data[0].logit > -1e30f) {
+            first_tok = cand;
+            if (++matches > 1)
+              break;
+          }
+        }
+        if (matches == 1 && !llama_vocab_is_eog(vocab, first_tok)) {
+          llama_sampler *gclone = llama_sampler_clone(sampler_state.grammar);
+          if (gclone != nullptr) {
+            uint32_t forced_k = 0;
+            uint32_t forced_draft[kMaxGrammarDraft];
+            forced_draft[forced_k++] = static_cast<uint32_t>(first_tok);
+            llama_sampler_accept(gclone, first_tok);
+            while (forced_k < 8u && forced_k < kMaxGrammarDraft) {
+              llama_token only_tok = LLAMA_TOKEN_NULL;
+              int m2 = 0;
+              for (llama_token cand : sampler_state.structural_vocab) {
+                td = {cand, 0.0f, 0.0f};
+                tda.selected = -1;
+                llama_sampler_apply(gclone, &tda);
+                if (tda.data[0].logit > -1e30f) {
+                  only_tok = cand;
+                  if (++m2 > 1)
+                    break;
+                }
+              }
+              if (m2 != 1)
+                break;
+              forced_draft[forced_k++] = static_cast<uint32_t>(only_tok);
+              llama_sampler_accept(gclone, only_tok);
+              if (llama_vocab_is_eog(vocab, only_tok))
+                break;
+            }
+            if (forced_k >= 1u && forced_k < 8u &&
+                !sampler_state.grammar_hints.empty()) {
+              const uint32_t ft = forced_draft[forced_k - 1u];
+              const uint32_t ft_prev =
+                  forced_k >= 2u ? forced_draft[forced_k - 2u] : 0xffffffffu;
+              const uint32_t base_k = forced_k;
+              for (int require_pair = (forced_k >= 2u ? 1 : 0);
+                   require_pair >= 0 && forced_k == base_k; --require_pair) {
+                for (const auto &seq : sampler_state.grammar_hints) {
+                  for (size_t i = (require_pair ? 1u : 0u); i + 1 < seq.size();
+                       ++i) {
+                    if (seq[i] != ft)
+                      continue;
+                    if (require_pair && seq[i - 1u] != ft_prev)
+                      continue;
+                    uint32_t k = base_k;
+                    for (size_t j = i + 1;
+                         j < seq.size() && k < 8u && k < kMaxGrammarDraft;
+                         ++j) {
+                      llama_token nt = static_cast<llama_token>(seq[j]);
+                      td = {nt, 0.0f, 0.0f};
+                      tda.selected = -1;
+                      llama_sampler_apply(gclone, &tda);
+                      if (tda.data[0].logit <= -1e30f)
+                        break;
+                      forced_draft[k++] = seq[j];
+                      llama_sampler_accept(gclone, nt);
+                      if (llama_vocab_is_eog(vocab, nt))
+                        break;
+                    }
+                    if (k > base_k) {
+                      forced_k = k;
+                      break;
+                    }
+                  }
+                  if (forced_k > base_k)
+                    break;
+                }
+              }
+            }
+            llama_sampler_free(gclone);
+            if (forced_k >= 1u) {
+              best_k = forced_k;
+              for (uint32_t i = 0; i < forced_k; ++i)
+                best_draft[i] = forced_draft[i];
+            }
+          }
+        }
+      }
+      for (uint32_t i = 0; i < best_k; ++i) {
+        __atomic_store_n(sampler_state.grammar_draft + i, best_draft[i],
+                         __ATOMIC_RELAXED);
+      }
+      __atomic_store_n(sampler_state.grammar_draft_count, best_k,
+                       __ATOMIC_RELEASE);
+    };
+
+    if (op == "sample") {
+      const uint32_t token = sample_slot0();
+      record_tail_and_publish_draft(&token, 1u);
+      // The guest polls this shared word while it waits for the sampled token.
+      __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
+      return common_json::object({{"token", token}});
+    }
+
+    if (!sampler_state.is_pure_greedy) {
+      throw std::runtime_error("sample-spec requires pure greedy sampling");
+    }
+    const uint32_t batch_n =
+        __atomic_load_n(sampler_state.spec_count, __ATOMIC_ACQUIRE);
+    if (batch_n < 2u || batch_n > kMaxSpecBatch) {
+      throw std::runtime_error("invalid speculative verification batch size");
+    }
+    uint32_t argmax[kMaxSpecBatch];
+    uint32_t draft[kMaxSpecBatch];
+    for (uint32_t m = 0; m < batch_n; ++m)
+      argmax[m] = __atomic_load_n(sampler_state.spec_argmax + m,
+                                  __ATOMIC_ACQUIRE);
+    for (uint32_t m = 0; m + 1u < batch_n; ++m)
+      draft[m] =
+          __atomic_load_n(sampler_state.spec_draft + m, __ATOMIC_ACQUIRE);
+    const uint32_t nan_mask =
+        __atomic_load_n(sampler_state.spec_nan_mask, __ATOMIC_ACQUIRE);
+
+    std::vector<uint32_t> accepted;
+    accepted.reserve(batch_n);
+    const uint32_t tok0 = sample_slot0();
+    accepted.push_back(tok0);
+    if (tok0 == draft[0] &&
+        !llama_vocab_is_eog(vocab, static_cast<llama_token>(tok0))) {
+      for (uint32_t m = 1u; m < batch_n; ++m) {
+        if (sampler_state.in_thinking &&
+            sampler_state.reasoning_tokens >= sampler_state.reasoning_budget &&
+            sampler_state.end_think_token != LLAMA_TOKEN_NULL &&
+            grammar_allows_token(sampler_state.end_think_token)) {
+          sampler_state.in_thinking = false;
+          const llama_token forced = sampler_state.end_think_token;
+          if (apply_grammar)
+            llama_sampler_accept(sampler_state.grammar, forced);
+          llama_sampler_accept(sampler_state.chain, forced);
+          const uint32_t ftok = static_cast<uint32_t>(forced);
+          accepted.push_back(ftok);
+          if (llama_vocab_is_eog(vocab, forced) || m + 1u >= batch_n ||
+              ftok != draft[m]) {
+            break;
+          }
+          continue;
+        }
+        if ((nan_mask & (1u << m)) != 0u ||
+            argmax[m] >= static_cast<uint32_t>(n_vocab)) {
+          break;
+        }
+        const llama_token cand = static_cast<llama_token>(argmax[m]);
+        if (!grammar_allows_token(cand)) {
+          // Stop before slot m so the guest falls back to single-token full
+          // logits sampling for slot m.
+          break;
+        }
+        if (sampler_state.in_thinking) {
+          sampler_state.reasoning_tokens += 1;
+          if (cand == sampler_state.end_think_token) {
+            sampler_state.in_thinking = false;
+          }
+        }
+        if (apply_grammar)
+          llama_sampler_accept(sampler_state.grammar, cand);
+        llama_sampler_accept(sampler_state.chain, cand);
+        accepted.push_back(argmax[m]);
+        if (llama_vocab_is_eog(vocab, cand) || m + 1u >= batch_n ||
+            argmax[m] != draft[m]) {
+          break;
+        }
       }
     }
-    const uint32_t token = static_cast<uint32_t>(sampled);
-    if (sampler_state.grammar != nullptr)
-      llama_sampler_accept(sampler_state.grammar,
-                           static_cast<llama_token>(token));
-    llama_sampler_accept(sampler_state.chain, static_cast<llama_token>(token));
-    // The guest polls this shared word while it waits for the sampled token.
-    __atomic_store_n(sampler_state.sampled_token, token, __ATOMIC_RELEASE);
-    return common_json::object({{"token", token}});
+    const uint32_t k = static_cast<uint32_t>(accepted.size());
+    common_json tokens_json = common_json::array();
+    for (uint32_t m = 0; m < k; ++m) {
+      __atomic_store_n(sampler_state.spec_argmax + m, accepted[m],
+                       __ATOMIC_RELAXED);
+      tokens_json.push_back(common_json(accepted[m]));
+    }
+    record_tail_and_publish_draft(accepted.data(), k);
+    __atomic_store_n(sampler_state.sampled_token, k, __ATOMIC_RELEASE);
+    return common_json::object({{"tokens", tokens_json}});
   }
   (void)model;
   throw std::runtime_error("unsupported operation");
@@ -640,6 +1191,33 @@ int main(int argc, char **argv) {
       continue;
     }
     try {
+      if (line == "S") {
+        const auto res = handle(common_json::object({{"op", "sample"}}), model,
+                                vocab, templates.get(), parser_state,
+                                prompt_state, grammar_state, grammar_lazy_state,
+                                grammar_triggers_state, generation_prompt_state,
+                                grammar_prefill_state, has_parser_state,
+                                sampler_state);
+        std::cout << res.at("token").get<uint32_t>() << '\n';
+        std::cout.flush();
+        continue;
+      }
+      if (line == "P") {
+        const auto res = handle(
+            common_json::object({{"op", "sample-spec"}}), model, vocab,
+            templates.get(), parser_state, prompt_state, grammar_state,
+            grammar_lazy_state, grammar_triggers_state, generation_prompt_state,
+            grammar_prefill_state, has_parser_state, sampler_state);
+        const auto &toks = res.at("tokens");
+        for (size_t i = 0; i < toks.size(); ++i) {
+          if (i > 0)
+            std::cout << ',';
+          std::cout << toks[i].get<uint32_t>();
+        }
+        std::cout << '\n';
+        std::cout.flush();
+        continue;
+      }
       const common_json request = common_json::parse(line);
       std::cout << handle(request, model, vocab, templates.get(), parser_state,
                           prompt_state, grammar_state, grammar_lazy_state,

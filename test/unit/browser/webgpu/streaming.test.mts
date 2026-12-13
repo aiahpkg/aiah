@@ -9,16 +9,21 @@ import {
   GGUF_MAGIC,
   MAX_WEBGPU_CHUNK_BYTES,
   MIN_REQUIRED_BUFFER_BYTES,
+  buildConv1dSiluShader,
+  buildDeltaNetShader,
   buildGeGluShader,
   buildQ4_0MatvecShader,
+  buildQ6_KMatvecShader,
+  buildQ8_0MatvecShader,
   buildRmsNormShader,
   buildRopeShader,
+  buildSwiGluShader,
   createMemoryChunkStore,
   createOpfsChunkStore,
   createWebGpuBackend,
-  extractGemmaConfig,
+  extractModelConfig,
   ggmlTensorByteLength,
-  loadWebGpuGemmaModel,
+  loadWebGpuModel,
   parseGgufHeader,
   planModelChunks,
   planTensorBuffers,
@@ -387,7 +392,7 @@ describe('browser GGUF parser and WebGPU buffer planner', () => {
     expect(header.metadata['meta.i64']).toBe(-99n)
     expect(header.metadata['meta.f64']).toBe(3.5)
 
-    const config = extractGemmaConfig(header)
+    const config = extractModelConfig(header)
     expect(config.architecture).toBe('gemma4')
     expect(config.blockCount).toBe(35)
     expect(config.embeddingLength).toBe(1536)
@@ -437,11 +442,13 @@ describe('browser GGUF parser and WebGPU buffer planner', () => {
       }),
     ).toThrow('positive safe integer')
 
-    const defaultConfig = extractGemmaConfig(
+    const defaultConfig = extractModelConfig(
       parseGgufHeader(buildSyntheticGguf({ tensors: [] })),
     )
-    expect(defaultConfig.architecture).toBe('gemma4')
-    expect(defaultConfig.vocabSize).toBe(262_144)
+    expect(defaultConfig.architecture).toBe('qwen35')
+    expect(defaultConfig.vocabSize).toBe(248_320)
+    expect(defaultConfig.blockCount).toBe(32)
+    expect(defaultConfig.embeddingLength).toBe(2560)
   })
 
   it('plans 256 MiB and 32 MiB download chunks accurately', () => {
@@ -646,17 +653,23 @@ describe('ChunkedModelReader and OPFS persistence', () => {
 
 describe('WebGPU shaders and createWebGpuBackend', () => {
   it('generates WGSL shaders with and without f16 and subgroups extensions', () => {
-    const baseline = buildQ4_0MatvecShader()
+    const baseline = buildQ6_KMatvecShader()
     expect(baseline).not.toContain('enable f16;')
     expect(baseline).not.toContain('enable subgroups;')
     expect(baseline).toContain('workgroupBarrier()')
+    expect(baseline).toContain('210u')
 
-    const fast = buildQ4_0MatvecShader({ useF16: true, useSubgroups: true })
+    const fast = buildQ6_KMatvecShader({ useF16: true, useSubgroups: true })
     expect(fast).toContain('enable f16;')
     expect(fast).toContain('enable subgroups;')
     expect(fast).toContain('subgroupAdd(acc)')
 
+    expect(buildQ8_0MatvecShader()).toContain('34u')
+    expect(buildQ4_0MatvecShader()).toContain('18u')
     expect(buildRmsNormShader()).toContain('inverseSqrt')
+    expect(buildSwiGluShader()).toContain('exp(-x)')
+    expect(buildConv1dSiluShader()).toContain('conv_state')
+    expect(buildDeltaNetShader()).toContain('state_mat')
     expect(buildGeGluShader()).toContain('tanh(inner)')
     expect(buildRopeShader()).toContain('params.theta')
   })
@@ -717,7 +730,34 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
       subgroups: true,
     })
 
-    const loaded = await loadWebGpuGemmaModel({
+    // Also verify Qwen3.5 Q6_K shader selection in loadWebGpuModel
+    const qwenGguf = buildSyntheticGguf({
+      metadata: [{ key: 'general.architecture', type: 8, value: 'qwen35' }],
+      tensors: [
+        {
+          dims: [256, 1],
+          ggmlType: GGML_TYPE.Q6_K,
+          name: 'token_embd.weight',
+          payload: new Uint8Array(210).fill(0x33),
+        },
+      ],
+    })
+    const qwenGpu = createMockGpu({ f16: true, subgroups: true })
+    const qwenLoaded = await loadWebGpuModel({
+      fetch: createRangeFetch(qwenGguf),
+      gpu: qwenGpu.gpu,
+      modelBytes: qwenGguf.byteLength,
+      storage: createMemoryChunkStore(),
+    })
+    expect(qwenLoaded.config.architecture).toBe('qwen35')
+    expect(qwenLoaded.shaders.matvecQ6_K).toContain('210u')
+    expect(qwenLoaded.shaders.matvecQ8_0).toContain('34u')
+    expect(qwenLoaded.shaders.deltaNet).toContain('state_mat')
+    expect(qwenLoaded.shaders.matvecQ4_0).toBeUndefined()
+    expect(qwenLoaded.uploadedTensors[0]!.buffer.size).toBe(212)
+    qwenLoaded.destroy()
+
+    const loaded = await loadWebGpuModel({
       chunkBytes: 64,
       fetch: createRangeFetch(gguf),
       gpu: mockGpu.gpu,
@@ -774,11 +814,9 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
     await expect(createWebGpuBackend().languageModel()).rejects.toThrow(
       'WebGPU is unavailable',
     )
-    await expect(loadWebGpuGemmaModel()).rejects.toThrow(
-      'WebGPU is unavailable',
-    )
+    await expect(loadWebGpuModel()).rejects.toThrow('WebGPU is unavailable')
     await expect(
-      loadWebGpuGemmaModel({
+      loadWebGpuModel({
         gpu: {
           async requestAdapter() {
             return null
@@ -847,7 +885,7 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
       },
     }
 
-    const loaded = await loadWebGpuGemmaModel({
+    const loaded = await loadWebGpuModel({
       fetch: createRangeFetch(gguf),
       gpu: zeroLimitGpu,
       keepPleInOpfs: false,

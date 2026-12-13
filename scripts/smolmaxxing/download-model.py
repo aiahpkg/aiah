@@ -232,7 +232,7 @@ def fetch_range(model, bounds, target, offset, expected, cancel=None, parts=None
                                        network=True, last=index == len(segments) - 1)
             return attempt
         except TransientRangeError as error:
-            print(f"Gemma range {start}-{end}: attempt={attempt+1} error={type(error).__name__}", flush=True)
+            print(f"Model range {start}-{end}: attempt={attempt+1} error={type(error).__name__}", flush=True)
             if attempt + 1 == MAX_ATTEMPTS:
                 raise
             delay = error.retry_after
@@ -317,7 +317,7 @@ def download(pin, target, group_ranges=1):
     finally:
         if fd is not None:
             os.close(fd)
-    print(f"Gemma download: bytes={pin.model.size} ranges={len(pin.bounds)} workers={workers} "
+    print(f"Model download: bytes={pin.model.size} ranges={len(pin.bounds)} workers={workers} "
           f"http_ranges={len(results)} "
           f"retries={sum(results)} "
           f"transfer_verify_ms={(time.monotonic()-started)*1000:.0f}", flush=True)
@@ -326,7 +326,7 @@ def download(pin, target, group_ranges=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
-    parser.add_argument("--pin", type=Path, default=Path(__file__).with_name("gemma.pin"))
+    parser.add_argument("--pin", type=Path, default=Path(__file__).with_name("model.pin"))
     parser.add_argument("--group-ranges", type=int, default=1)
     args = parser.parse_args()
     download(args.pin, args.target, args.group_ranges)

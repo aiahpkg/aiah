@@ -12,7 +12,7 @@ export const prebakePaths = [
   '!patches/smolmaxxing/**/*.md',
   'scripts/prebake/runtime.Dockerfile',
   'scripts/smolmaxxing/runtime.pin',
-  'scripts/smolmaxxing/gemma.pin',
+  'scripts/smolmaxxing/model.pin',
 ] as const
 
 const sha = /^(?!0{40}$)[a-f0-9]{40}$/
@@ -153,7 +153,7 @@ export function prebakePlan(env = process.env, cwd = process.cwd()) {
   const before = env.PREBAKE_BEFORE ?? ''
   const gemmaOnly =
     env.GITHUB_EVENT_NAME === 'push' &&
-    changedInputs(cwd, before, after, ['scripts/smolmaxxing/gemma.pin'], env) &&
+    changedInputs(cwd, before, after, ['scripts/smolmaxxing/model.pin'], env) &&
     runtimeFingerprint(cwd, before) === runtimeKey
   return { prebake: true, gemmaOnly, runtimeKey }
 }

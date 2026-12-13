@@ -2,17 +2,17 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { mkdtemp, open, rm } from 'node:fs/promises'
+import { access, mkdtemp, open, rm } from 'node:fs/promises'
 import { availableParallelism, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { mappedBytes, modelBase, ramSize } from '../stage.mts'
+import { cacheMapBytes, vocab } from '../stage.mts'
 
 const [dir, endpoint] = process.argv.slice(2)
 if (!dir || !endpoint) {
   throw new Error('check.mts GUEST_DIRECTORY LLAMA_URL')
 }
-const launcher = fileURLToPath(new URL('../gemma.mts', import.meta.url))
+const launcher = fileURLToPath(new URL('../guest.mts', import.meta.url))
 async function post(path: string, body: object) {
   const response = await fetch(new URL(path, endpoint), {
     method: 'POST',
@@ -25,6 +25,13 @@ async function post(path: string, body: object) {
   }
   return response.json()
 }
+const prefixSource = await post('/tokenize', {
+  content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
+  add_special: true,
+})
+const interruptedPrompt = prefixSource.tokens.slice(0, 1153)
+assert.equal(interruptedPrompt.length, 1153)
+let uninterrupted: { tokens: number[] } | undefined
 for (const { prompt, count, ignoreEos, long, positions } of [
   ...[517, 907].map(length => ({
     prompt: 'A quick brown fox jumps over the lazy dog. '.repeat(120),
@@ -33,16 +40,26 @@ for (const { prompt, count, ignoreEos, long, positions } of [
     count: 1,
     long: true,
   })),
-  { prompt: '2 + 2 =', count: 3 },
-  { prompt: 'function add(a, b) { return', count: 3 },
-  { prompt: 'The capital of France is', count: 5 },
-  { prompt: 'The capital of France is', count: 3, ignoreEos: true },
   {
     prompt: `${'A quick brown fox jumps over the lazy dog. '.repeat(90)}2 + 2 =`,
     count: 1,
     long: true,
   },
+  { prompt: '2 + 2 =', count: 3 },
+  { prompt: 'function add(a, b) { return', count: 3 },
+  { prompt: 'The capital of France is', count: 5 },
+  { prompt: 'The capital of France is', count: 3, ignoreEos: true },
 ]) {
+  // Fetch the 1153-token fox reference while llama-server still holds the
+  // 900-token fox prefix in its KV cache (before the short prompts evict it).
+  if (!long && !uninterrupted) {
+    uninterrupted = await post('/completion', {
+      prompt: interruptedPrompt,
+      temperature: 0,
+      n_predict: 1,
+      return_tokens: true,
+    })
+  }
   const tokenized = await post('/tokenize', {
     content: prompt,
     add_special: true,
@@ -91,13 +108,18 @@ for (const { prompt, count, ignoreEos, long, positions } of [
   const result: number[] = []
   let ready: number | undefined, first: number | undefined
   let onlineCpus: number | undefined
+  let isa: string | undefined
   for await (const line of createInterface({ input: guest.stdout })) {
-    if (line === 'Gemma weights ready') {
+    if (line.startsWith('Aiah weights ready')) {
       ready = Math.round(performance.now() - start)
     }
     const smp = /^SMP workers ready: (\d+)$/.exec(line)
     if (smp) {
       onlineCpus = Number(smp[1])
+    }
+    const isaMatch = /^ISA: (.+)$/.exec(line)
+    if (isaMatch) {
+      isa = isaMatch[1]
     }
     const match = /^token (\d+)$/.exec(line)
     if (match) {
@@ -110,20 +132,21 @@ for (const { prompt, count, ignoreEos, long, positions } of [
     const configuredCpus = Number(process.env.AIAH_METAL_VCPUS ?? 1)
     assert.equal(
       onlineCpus,
-      Math.min(configuredCpus, availableParallelism(), 2),
+      Math.min(configuredCpus, availableParallelism(), 4),
       'The guest did not start its requested vCPUs',
     )
   }
   assert.deepEqual(
     result,
     reference.tokens,
-    JSON.stringify({ prompt, guest: result, reference: reference.tokens }),
+    JSON.stringify({ prompt, isa, guest: result, reference: reference.tokens }),
   )
   console.log(
     JSON.stringify({
       prompt: long ? '[long prompt]' : prompt,
       promptTokens: tokens.length,
       ignoreEos: Boolean(ignoreEos),
+      isa,
       tokens: result,
       readyMs: ready,
       firstTokenMs: first,
@@ -134,21 +157,24 @@ for (const { prompt, count, ignoreEos, long, positions } of [
 // Exercise the shared high-RAM checkpoint with real guest inference. The file
 // is private to this check process and remains sparse except for touched KV
 // and local-ring pages.
-const prefixSource = await post('/tokenize', {
-  content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
-  add_special: true,
-})
 const prefix = prefixSource.tokens.slice(0, 129)
 assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
 const checkpoint = 128
 const changed = [...prefix]
-changed[10] = (changed[10] + 1) % 262_144
+changed[10] = (changed[10] + 1) % vocab
 assert.notEqual(changed[10], prefix[10])
-const cacheDir = await mkdtemp(join(tmpdir(), 'aiah-metal-prefix-check-'))
+const shmRoot = '/dev/shm'
+let cacheParent = tmpdir()
+try {
+  await access(shmRoot)
+  cacheParent = shmRoot
+} catch {}
+const cacheDir = await mkdtemp(join(cacheParent, 'aiah-metal-prefix-check-'))
 const highRamPath = join(cacheDir, 'high-ram.sparse')
 const highRam = await open(highRamPath, 'w', 0o600)
-await highRam.truncate(ramSize - modelBase - mappedBytes)
+await highRam.truncate(cacheMapBytes)
 await highRam.close()
+const prefixVcpus = Math.min(availableParallelism(), 4)
 async function runWithPrefixCache(
   tokens: number[],
   reuse: number,
@@ -164,7 +190,7 @@ async function runWithPrefixCache(
       stdio: ['pipe', 'pipe', 'inherit'],
       env: {
         ...process.env,
-        AIAH_METAL_VCPUS: '2',
+        AIAH_METAL_VCPUS: String(prefixVcpus),
         AIAH_REQUIRE_KVM: 'true',
         AIAH_METAL_HIGH_RAM_FILE: highRamPath,
         AIAH_METAL_REUSE_TOKENS: String(reuse),
@@ -213,7 +239,11 @@ async function runWithPrefixCache(
     }
   }
   assert.equal(status, 0)
-  assert.equal(onlineCpus, 2, 'The prefix-cache guest must use both vCPUs')
+  assert.equal(
+    onlineCpus,
+    prefixVcpus,
+    'The prefix-cache guest must use all configured vCPUs',
+  )
   if (reuse) {
     assert.ok(restored, 'Guest did not restore the requested checkpoint')
   }
@@ -236,16 +266,9 @@ try {
     'Reusing the 128-token prefix did not reduce inference time',
   )
 
-  const interruptedPrompt = prefixSource.tokens.slice(0, 1153)
-  assert.equal(interruptedPrompt.length, 1153)
   await runWithPrefixCache(interruptedPrompt, 0, 1152, 1024)
   const resumed = await runWithPrefixCache(interruptedPrompt, 1024, 1152)
-  const uninterrupted = await post('/completion', {
-    prompt: interruptedPrompt,
-    temperature: 0,
-    n_predict: 1,
-    return_tokens: true,
-  })
+  assert.ok(uninterrupted)
   assert.deepEqual(resumed.tokens, uninterrupted.tokens)
 
   const changedCold = await runWithPrefixCache(changed, 0, checkpoint)

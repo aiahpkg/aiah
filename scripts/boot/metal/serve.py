@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""OpenAI-compatible adapter for bare-metal Gemma generation."""
+"""OpenAI-compatible adapter for bare-metal Aiah model generation."""
 
 import argparse
 from enum import Enum
@@ -12,6 +12,7 @@ import signal
 import select
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -21,32 +22,37 @@ import re
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CONTEXT = 131072
+CONTEXT = 32768
 DEFAULT_CONTEXT = 4096
-VOCAB = 262144
+VOCAB = 248320
 SAMPLER_BYTES = 64 * 1024 * 1024
-MODEL_BASE_BYTES = 64 * 1024 * 1024
-GUEST_RAM_BYTES = 3584 * 1024 * 1024
+SAMPLER_SYNC_BYTES = 57 * 1024 * 1024
+PERSISTENT_REQ_BYTES = SAMPLER_SYNC_BYTES + 64
+SAMPLER_HINT_COUNT_BYTES = SAMPLER_SYNC_BYTES + 508
+SAMPLER_HINT_TOKENS_BYTES = SAMPLER_SYNC_BYTES + 512
+SAMPLER_HINT_MAX_TOKENS = 512
+TOKEN_BASE_BYTES = 62 * 1024 * 1024
+MODEL_BASE_BYTES = 0x100000000
+LOW_RAM_BYTES = 64 * 1024 * 1024
+LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
+GUEST_RAM_BYTES = 5416 * 1024 * 1024
 MODEL_MAPPING_ALIGNMENT = 8 * 1024 * 1024
 PAGE_BYTES = 4096
-LOW_RAM_BYTES = 3 * 1024 ** 3
-CACHE_ALIAS_BYTES = 400 * 2 * 1024 * 1024
-LOCAL_CHECKPOINT_BYTES = 12 * 1024 * 1024
-PREFIX_CACHE_ABI = "gemma-e2b-q4_0-prefix-v2"
-PREFIX_CHECKPOINT_TOKENS = 128
+CACHE_ALIAS_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
+LOCAL_CHECKPOINT_BYTES = (24 * 32 * 128 * 128 + 24 * 3 * 8192) * 4
+PREFIX_CACHE_ABI = "qwen35-4b-q6_k-prefix-v2"
+PREFIX_CHECKPOINT_TOKENS = 16
 MODEL_ID = "llama-server"
 
 
 def checkpoint_marker_offset(model_size):
-    mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-    return LOW_RAM_BYTES - MODEL_BASE_BYTES - mapped_model_bytes
+    del model_size
+    return 0
 
 
 def cache_capacity(model_size):
-    huge_page = 2 * 1024 ** 2
-    low_start = (MODEL_BASE_BYTES + model_size + huge_page - 1) // huge_page * huge_page
-    available = GUEST_RAM_BYTES - LOW_RAM_BYTES + (LOW_RAM_BYTES - huge_page - low_start)
-    return max(0, min(CACHE_ALIAS_BYTES, available) - PAGE_BYTES)
+    del model_size
+    return max(0, CACHE_ALIAS_BYTES - PAGE_BYTES)
 
 
 def _pread_exact(fd, length, offset):
@@ -328,6 +334,37 @@ class TokenizerProcess:
             except (OSError, ValueError, json.JSONDecodeError) as error:
                 raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
 
+    def sample_fast(self):
+        with self.lock:
+            if self.child.poll() is not None:
+                raise AdapterError("Tokenizer process exited", 502, "tokenizer_error")
+            try:
+                self.child.stdin.write("S\n")
+                self.child.stdin.flush()
+                line = self.child.stdout.readline().strip()
+                if not line.isdecimal():
+                    raise ValueError("invalid fast sample response")
+                return int(line)
+            except (OSError, ValueError) as error:
+                raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
+
+    def sample_spec_fast(self):
+        with self.lock:
+            if self.child.poll() is not None:
+                raise AdapterError("Tokenizer process exited", 502, "tokenizer_error")
+            try:
+                self.child.stdin.write("P\n")
+                self.child.stdin.flush()
+                line = self.child.stdout.readline().strip()
+                if not line:
+                    raise ValueError("empty fast sample-spec response")
+                parts = line.split(",")
+                if any(not p.isdecimal() for p in parts):
+                    raise ValueError("invalid fast sample-spec response")
+                return [int(p) for p in parts]
+            except (OSError, ValueError) as error:
+                raise AdapterError("Tokenizer process returned an invalid response", 502, "tokenizer_error") from error
+
     def close(self):
         child = getattr(self, "child", None)
         if child:
@@ -373,19 +410,31 @@ class MetalAdapter:
         self._last_full_tokens = None
         self._allow_persistent_promotion = False
         self.lock_timeout = 2.0
+        self._warm_proc = None
+        self._warm_sampler_fd = None
+        self._warm_sampler_path = None
+        self._warm_vcpus = None
+        self._warm_isa = None
+        self._ram_prefix_slots = {}
+        self._ram_prefix_clock = 0
+        self._ram_prefix_max_tokens = 1024
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
+        self._pending_hint_tokens = []
+        self._pending_hint_key = None
+        self._seeded_hint_keys = set()
+        self._active_draft_hints = []
+        self._hint_sequences_cache = {}
         if model is not None:
             self.prefix_model_identity = self._model_identity(model)
             model_size = self.prefix_model_identity[2]
-            mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-            self.high_ram_bytes = GUEST_RAM_BYTES - MODEL_BASE_BYTES - mapped_model_bytes
-            if self.high_ram_bytes <= 0:
-                raise ValueError("The model leaves no high RAM for the metal guest")
+            self.high_ram_bytes = CACHE_ALIAS_BYTES
             self.checkpoint_marker_offset = checkpoint_marker_offset(model_size)
-            if not 0 <= self.checkpoint_marker_offset < self.high_ram_bytes:
-                raise ValueError("The cache marker is outside the high RAM mapping")
-            global_cache_bytes = self.context * 512 * 2 * 3 * 2
+            global_cache_bytes = self.context * 1024 * 2 * 8 * 2
             self.prefix_cache_enabled = (
-                global_cache_bytes + LOCAL_CHECKPOINT_BYTES
+                global_cache_bytes + LOCAL_CHECKPOINT_BYTES * 2
                 <= cache_capacity(model_size)
             )
             self.high_ram_fd, self.high_ram_path = tempfile.mkstemp(prefix="aiah-metal-high-")
@@ -435,6 +484,52 @@ class MetalAdapter:
         self.last_prefix_mismatch_at = None
         self._persist_next_commit = True
         self._pending_full_tokens = None
+        self._ram_prefix_slots.clear()
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
+
+    def _best_ram_slot_hit(self, tokens):
+        if not self._ram_prefix_slots or not self.prefix_cache_enabled or self.high_ram_path is None:
+            return 0, 0
+        try:
+            if self._model_identity(self.model_path) != self.prefix_model_identity:
+                return 0, 0
+        except (AttributeError, OSError):
+            return 0, 0
+        best_slot = 0
+        best_cp = 0
+        for slot_id, entry in self._ram_prefix_slots.items():
+            cp = entry.get("checkpoint", 0)
+            if (
+                type(cp) is int
+                and cp > best_cp
+                and len(tokens) > cp
+                and tokens[:cp] == entry.get("tokens")
+            ):
+                best_slot = slot_id
+                best_cp = cp
+        return best_slot, best_cp
+
+    def _choose_ram_save_slot(self, tokens, save, reuse_slot, exclude_slot=0):
+        if not (0 < save <= self._ram_prefix_max_tokens and self._can_use_warm_guest()):
+            return 0
+        prefix = tokens[:save]
+        for slot_id, entry in self._ram_prefix_slots.items():
+            if entry.get("checkpoint") == save and entry.get("tokens") == prefix:
+                self._ram_prefix_clock += 1
+                entry["last_used"] = self._ram_prefix_clock
+                return 0
+        for slot_id in (1, 2, 3):
+            if slot_id != exclude_slot and slot_id not in self._ram_prefix_slots:
+                return slot_id
+        candidates = [
+            s for s in (1, 2, 3) if s != reuse_slot and s != exclude_slot
+        ]
+        if not candidates:
+            candidates = [s for s in (1, 2, 3) if s != exclude_slot] or [1, 2, 3]
+        return min(candidates, key=lambda s: self._ram_prefix_slots[s].get("last_used", 0))
 
     def _prefix_cache_hits(self, tokens):
         cache = self.prefix_machine.cache
@@ -472,16 +567,21 @@ class MetalAdapter:
             if not isinstance(message, dict) or message.get("role") not in ("system", "developer"):
                 break
             leading_messages.append(message)
-        if not leading_messages and not tools:
+        if not leading_messages and not tools and response_format is None:
             return 0
-        probe_messages = leading_messages if leading_messages else [{"role": "user", "content": ""}]
-        static_tokens = self.prompt_tokens(
-            probe_messages,
-            response_format=response_format,
-            tools=tools,
-            tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls,
-        )
+        # Chat templates such as Qwen3.5 require at least one user turn, so
+        # always append an empty user message when probing the leading static prefix.
+        probe_messages = [*leading_messages, {"role": "user", "content": ""}]
+        try:
+            static_tokens = self.prompt_tokens(
+                probe_messages,
+                response_format=response_format,
+                tools=tools,
+                tool_choice=tool_choice,
+                parallel_tool_calls=parallel_tool_calls,
+            )
+        except AdapterError:
+            return 0
         if full_tokens is None:
             full_tokens = self.prompt_tokens(
                 messages,
@@ -509,11 +609,19 @@ class MetalAdapter:
         self._pending_full_tokens = list(tokens)
         full_save = max(0, ((len(tokens) - 1) // PREFIX_CHECKPOINT_TOKENS) * PREFIX_CHECKPOINT_TOKENS)
         cache = self.prefix_machine.cache
-        if self._prefix_cache_hits(tokens):
-            reuse = cache["checkpoint"]
+        slot0_cp = cache["checkpoint"] if self._prefix_cache_hits(tokens) else 0
+        ram_slot, ram_cp = self._best_ram_slot_hit(tokens)
+        if ram_cp > slot0_cp:
+            reuse = ram_cp
+            reuse_slot = ram_slot
+            self.last_prefix_mismatch_at = None
+        elif slot0_cp > 0:
+            reuse = slot0_cp
+            reuse_slot = 0
             self.last_prefix_mismatch_at = None
         else:
             reuse = 0
+            reuse_slot = 0
             if cache is not None and type(cache.get("checkpoint")) is int and cache["checkpoint"] > 0:
                 cached_tokens = cache.get("tokens") or []
                 self.last_prefix_mismatch_at = _token_lcp(tokens, cached_tokens)
@@ -527,7 +635,8 @@ class MetalAdapter:
         )
         if reuse > 0:
             if (
-                self.prefix_cache_dir is not None
+                reuse_slot == 0
+                and self.prefix_cache_dir is not None
                 and self._allow_persistent_promotion
                 and self.persistent_last_tokens is not None
                 and self.persistent_checkpoint == reuse
@@ -550,15 +659,38 @@ class MetalAdapter:
                 else 0
             )
             target_cp = min(max(aligned_static, mismatch_cp), full_save)
-            if target_cp >= PREFIX_CHECKPOINT_TOKENS:
+            if self._can_use_warm_guest():
+                save = full_save
+            elif target_cp >= PREFIX_CHECKPOINT_TOKENS:
                 save = target_cp
             else:
                 save = full_save
-            self._persist_next_commit = True
+            self._persist_next_commit = (
+                save > getattr(self, "persistent_checkpoint", 0)
+                or (getattr(self, "persistent_checkpoint", 0) == 0 and save >= 64)
+            )
         else:
             save = full_save
-            self._persist_next_commit = True
+            self._persist_next_commit = False
 
+        self._pending_reuse_slot = reuse_slot
+        self._pending_save_ram_slot = self._choose_ram_save_slot(tokens, save, reuse_slot)
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
+        if (
+            self._can_use_warm_guest()
+            and reuse < aligned_static < save
+            and aligned_static <= self._ram_prefix_max_tokens
+        ):
+            slot2 = self._choose_ram_save_slot(
+                tokens,
+                aligned_static,
+                reuse_slot,
+                exclude_slot=self._pending_save_ram_slot,
+            )
+            if slot2 > 0:
+                self._pending_save_checkpoint_2 = aligned_static
+                self._pending_save_ram_slot_2 = slot2
         self.prefix_machine.plan(tokens, save, reuse)
         return reuse, save
 
@@ -588,31 +720,9 @@ class MetalAdapter:
         ):
             return None
         cache_offset = PAGE_BYTES + storage_offset
-        if cache_offset + size > CACHE_ALIAS_BYTES:
+        if cache_offset + size > self.high_ram_bytes:
             return None
-        above_4g_bytes = GUEST_RAM_BYTES - LOW_RAM_BYTES
-        segments = []
-        if cache_offset < above_4g_bytes:
-            chunk = min(size, above_4g_bytes - cache_offset)
-            fd_start = self.checkpoint_marker_offset + cache_offset
-            if fd_start < 0 or fd_start + chunk > self.high_ram_bytes:
-                return None
-            segments.append((fd_start, chunk))
-            cache_offset += chunk
-            size -= chunk
-        if size > 0:
-            # Mirrors entry.S: virtual addresses past CACHE_ALIAS_BASE + 512 MiB wrap to CACHE_LOW_START.
-            model_size = self.prefix_model_identity[2]
-            mapped_model_bytes = model_size // MODEL_MAPPING_ALIGNMENT * MODEL_MAPPING_ALIGNMENT
-            huge_page = 2 * 1024 ** 2
-            low_start = (MODEL_BASE_BYTES + model_size + huge_page - 1) // huge_page * huge_page
-            low_cache_base = low_start - MODEL_BASE_BYTES - mapped_model_bytes
-            low_limit = self.checkpoint_marker_offset - huge_page
-            fd_start = low_cache_base + (cache_offset - above_4g_bytes)
-            if low_cache_base < 0 or fd_start < low_cache_base or fd_start + size > low_limit:
-                return None
-            segments.append((fd_start, size))
-        return segments
+        return [(self.checkpoint_marker_offset + cache_offset, size)]
 
     def _prefix_cache_slices(self, checkpoint):
         if (
@@ -623,11 +733,13 @@ class MetalAdapter:
             or checkpoint % PREFIX_CHECKPOINT_TOKENS != 0
         ):
             return None
-        row_bytes = 512 * 2
-        array_stride = self.context * row_bytes
-        global_cache_bytes = array_stride * 3 * 2
-        slice_bytes = checkpoint * row_bytes
-        specs = [(index * array_stride, slice_bytes) for index in range(6)]
+        # Head-major FP16 KV layout: 8 full-attn layers x 2 (K, V) x 4 KV heads
+        # = 64 contiguous head sub-arrays of stride (context * 256 * 2).
+        head_row_bytes = 256 * 2
+        head_stride = self.context * head_row_bytes
+        global_cache_bytes = head_stride * 4 * 8 * 2
+        slice_bytes = checkpoint * head_row_bytes
+        specs = [(index * head_stride, slice_bytes) for index in range(64)]
         specs.append((global_cache_bytes, LOCAL_CHECKPOINT_BYTES))
         segments_per_slice = []
         for storage_offset, size in specs:
@@ -747,6 +859,12 @@ class MetalAdapter:
         slices = self._prefix_cache_slices(checkpoint)
         if slices is None:
             return False
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
+                self._warm_proc.stdin.write(f"sync-out {fd_offset} {chunk_len}\n")
+                self._warm_proc.stdin.flush()
+                if self._warm_proc.stdout.readline().strip() != "synced":
+                    return False
         if last_tokens is None:
             last_tokens = getattr(self, "_last_full_tokens", None)
         model_size = self.prefix_model_identity[2]
@@ -774,7 +892,6 @@ class MetalAdapter:
                             remaining -= step
                             pos += step
                 tmp_bin.flush()
-                os.fsync(tmp_bin.fileno())
             os.replace(tmp_bin_path, bin_path)
             tmp_bin_path = None
 
@@ -802,7 +919,6 @@ class MetalAdapter:
                 os.fchmod(tmp_json.fileno(), 0o600)
                 json.dump(payload, tmp_json, separators=(",", ":"))
                 tmp_json.flush()
-                os.fsync(tmp_json.fileno())
             os.replace(tmp_json_path, json_path)
             tmp_json_path = None
             return True
@@ -820,6 +936,37 @@ class MetalAdapter:
     def _commit_prefix_cache(self):
         self.prefix_machine.commit(self.context, self.prefix_model_identity, PREFIX_CACHE_ABI)
         cache = self.prefix_machine.cache
+        if self._pending_reuse_slot in self._ram_prefix_slots:
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_reuse_slot]["last_used"] = self._ram_prefix_clock
+        if (
+            self._pending_save_ram_slot > 0
+            and cache is not None
+            and 0 < cache["checkpoint"] <= self._ram_prefix_max_tokens
+        ):
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_save_ram_slot] = {
+                "checkpoint": cache["checkpoint"],
+                "tokens": list(cache["tokens"]),
+                "last_used": self._ram_prefix_clock,
+            }
+        full_tokens = getattr(self, "_pending_full_tokens", None)
+        if (
+            self._pending_save_ram_slot_2 > 0
+            and 0 < self._pending_save_checkpoint_2 <= self._ram_prefix_max_tokens
+            and isinstance(full_tokens, list)
+            and len(full_tokens) > self._pending_save_checkpoint_2
+        ):
+            self._ram_prefix_clock += 1
+            self._ram_prefix_slots[self._pending_save_ram_slot_2] = {
+                "checkpoint": self._pending_save_checkpoint_2,
+                "tokens": list(full_tokens[:self._pending_save_checkpoint_2]),
+                "last_used": self._ram_prefix_clock,
+            }
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
         if (
             self.prefix_cache_dir is not None
             and cache is not None
@@ -834,7 +981,174 @@ class MetalAdapter:
                 self._persist_next_commit = False
         self._pending_full_tokens = None
 
+    def _can_use_warm_guest(self):
+        if os.environ.get("AIAH_METAL_WARM_GUEST", "1") == "0":
+            return False
+        if os.environ.get("AIAH_METAL_VMM", "") == "qemu":
+            return False
+        if self.model_path is None or self.high_ram_path is None:
+            return False
+        kvm_bin = os.environ.get("AIAH_METAL_KVM_BIN")
+        if not kvm_bin or not os.access(kvm_bin, os.X_OK) or not os.path.exists("/dev/kvm"):
+            return False
+        return os.path.isfile(os.path.join(self.guest, "aiah-metal.elf"))
+
+    @staticmethod
+    def _sampler_temp_dir():
+        if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK | os.X_OK):
+            try:
+                st = os.statvfs("/dev/shm")
+                if st.f_bavail * st.f_frsize >= 128 * 1024 * 1024:
+                    return "/dev/shm"
+            except OSError:
+                pass
+        return None
+
+    def _close_warm_guest(self):
+        proc = self._warm_proc
+        self._warm_proc = None
+        self._warm_vcpus = None
+        self._warm_isa = None
+        self._ram_prefix_slots.clear()
+        self._pending_reuse_slot = 0
+        self._pending_save_ram_slot = 0
+        self._pending_save_checkpoint_2 = 0
+        self._pending_save_ram_slot_2 = 0
+        self._pending_hint_tokens = []
+        self._pending_hint_key = None
+        self._seeded_hint_keys.clear()
+        self._active_draft_hints = []
+        if proc is not None and self.prefix_cache_dir is None:
+            self.prefix_machine.invalidate()
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.write("quit\n")
+                        proc.stdin.flush()
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+        if self._warm_sampler_fd is not None:
+            try:
+                os.close(self._warm_sampler_fd)
+            except OSError:
+                pass
+            self._warm_sampler_fd = None
+        if self._warm_sampler_path is not None:
+            try:
+                os.unlink(self._warm_sampler_path)
+            except FileNotFoundError:
+                pass
+            self._warm_sampler_path = None
+
+    def _ensure_warm_guest(self):
+        if self._warm_proc is not None and self._warm_proc.poll() is None:
+            return self._warm_proc
+        self._close_warm_guest()
+        kvm_bin = os.environ["AIAH_METAL_KVM_BIN"]
+        model_fd = os.open(self.model_path, os.O_RDONLY)
+        try:
+            model_size = os.fstat(model_fd).st_size
+            mapped_bytes = (model_size // MODEL_MAPPING_ALIGNMENT) * MODEL_MAPPING_ALIGNMENT
+            tail_ram_bytes = 0 if model_size == mapped_bytes else MODEL_MAPPING_ALIGNMENT
+            ram_size = LOW_RAM_BELOW_4G + mapped_bytes + tail_ram_bytes
+            sampler_fd, sampler_path = tempfile.mkstemp(
+                prefix="aiah-metal-warm-", dir=self._sampler_temp_dir()
+            )
+            os.fchmod(sampler_fd, 0o600)
+            os.ftruncate(sampler_fd, SAMPLER_BYTES)
+            self._warm_sampler_fd = sampler_fd
+            self._warm_sampler_path = sampler_path
+            raw_vcpus = os.environ.get("AIAH_METAL_VCPUS")
+            vcpus = int(raw_vcpus) if (raw_vcpus and raw_vcpus.isdecimal()) else min(4, os.cpu_count() or 1)
+            vcpus = max(1, min(4, vcpus))
+            cmdline = (
+                f"tokens= count=1 ignore_eos=0 context={self.context} "
+                f"sampler=0 vcpus={vcpus} reuse=0 save=0 persistent=1"
+            )
+            args = [
+                kvm_bin,
+                "--persistent",
+                "--kernel", os.path.join(self.guest, "aiah-metal.elf"),
+                "--token-base", str(TOKEN_BASE_BYTES),
+                "--model-fd", str(model_fd),
+                "--model-base", str(MODEL_BASE_BYTES),
+                "--mapped-bytes", str(mapped_bytes),
+            ]
+            if tail_ram_bytes > 0:
+                args.extend(["--tail", os.path.join(self.guest, "tail.bin")])
+            args.extend([
+                "--ram-size", str(ram_size),
+                "--sampler-file", sampler_path,
+            ])
+            # Only file-back high RAM when disk prefix persistence is enabled;
+            # otherwise let aiah-kvm map 1.98 GiB anonymous 2 MiB THP (zero ext4
+            # writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
+            if self.prefix_cache_dir is not None and self.high_ram_path is not None:
+                args.extend(["--high-ram-file", self.high_ram_path])
+            args.extend([
+                "--vcpus", str(vcpus),
+                "--cmdline", cmdline,
+            ])
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                text=True,
+                pass_fds=(model_fd,),
+                start_new_session=True,
+            )
+        finally:
+            os.close(model_fd)
+        self._warm_proc = proc
+        for line in proc.stdout:
+            if line.startswith("SMP workers ready: "):
+                val = line.removeprefix("SMP workers ready: ").strip()
+                if val.isdecimal():
+                    self._warm_vcpus = int(val)
+            elif line.startswith("SMP unavailable"):
+                self._warm_vcpus = 1
+            elif line.startswith("ISA: "):
+                self._warm_isa = line.removeprefix("ISA: ").strip()
+            elif line.strip() == "guest-ready":
+                cache = self.prefix_machine.cache
+                if (
+                    self.prefix_cache_dir is not None
+                    and self.high_ram_fd is not None
+                    and cache is not None
+                    and type(cache.get("checkpoint")) is int
+                    and cache["checkpoint"] > 0
+                ):
+                    slices = self._prefix_cache_slices(cache["checkpoint"])
+                    if slices is not None:
+                        for fd_offset, chunk_len in [(0, 4)] + [seg for _size, segments in slices for seg in segments]:
+                            proc.stdin.write(f"sync-in {fd_offset} {chunk_len}\n")
+                            proc.stdin.flush()
+                            if proc.stdout.readline().strip() != "synced":
+                                self._close_warm_guest()
+                                raise AdapterError("Failed to sync prefix cache into warm guest", 502, "guest_error")
+                return proc
+        self._close_warm_guest()
+        raise AdapterError("Persistent metal guest failed to boot", 502, "guest_error")
+
     def close(self):
+        self._close_warm_guest()
         child = self.child
         if child is not None and child.poll() is None:
             try:
@@ -934,6 +1248,9 @@ class MetalAdapter:
         prompt = template.get("prompt") if isinstance(template, dict) else None
         if not isinstance(prompt, str):
             raise AdapterError("Tokenizer helper did not return a rendered prompt", 502, "tokenizer_error")
+        last_think = prompt.rfind("<think>")
+        last_end_think = prompt.rfind("</think>")
+        self.last_prompt_opens_think = last_think >= 0 and last_end_think < last_think
         encoded = self.tokenizer_request("prompt-tokens", {})
         tokens = encoded.get("tokens") if isinstance(encoded, dict) else None
         if not isinstance(tokens, list) or not tokens or any(type(t) is not int or t < 0 for t in tokens):
@@ -1003,8 +1320,184 @@ class MetalAdapter:
             raise AdapterError("Tokenizer helper did not return decoded text", 502, "tokenizer_error")
         return content
 
+    @staticmethod
+    def _schema_sample_value(schema, depth=0):
+        if not isinstance(schema, dict) or depth > 3:
+            return ""
+        if "const" in schema:
+            return schema["const"]
+        if isinstance(schema.get("enum"), list) and schema["enum"]:
+            return schema["enum"][0]
+        kind = schema.get("type")
+        if kind == "object" or "properties" in schema:
+            props = schema.get("properties")
+            if isinstance(props, dict):
+                return {
+                    k: MetalAdapter._schema_sample_value(v, depth + 1)
+                    for k, v in list(props.items())[:12]
+                }
+            return {}
+        if kind == "array":
+            item = schema.get("items")
+            return [MetalAdapter._schema_sample_value(item, depth + 1)] if isinstance(item, dict) else []
+        if kind == "boolean":
+            return False
+        if kind in ("integer", "number"):
+            return 0
+        return ""
+
+    @classmethod
+    def _schema_sample_variants(cls, schema, max_variants=4):
+        base = cls._schema_sample_value(schema)
+        if not isinstance(base, dict) or not base:
+            return []
+        variants = [base]
+        props = schema.get("properties") if isinstance(schema, dict) else None
+        if isinstance(props, dict):
+            # Vary enum values (up to 3 alternatives) and empty-array forms so
+            # constrained JSON decoding hits multi-token grammar drafts across
+            # all common schema branches (e.g. "no finding", "unknown", "finding").
+            for k, prop in list(props.items())[:12]:
+                if not isinstance(prop, dict):
+                    continue
+                enum_vals = prop.get("enum")
+                if isinstance(enum_vals, list) and len(enum_vals) > 1:
+                    for alt in enum_vals[1:4]:
+                        if len(variants) >= max_variants:
+                            break
+                        v = dict(base)
+                        v[k] = alt
+                        variants.append(v)
+                elif prop.get("type") == "array" and base.get(k):
+                    if len(variants) < max_variants:
+                        v = dict(base)
+                        v[k] = []
+                        variants.append(v)
+                if len(variants) >= max_variants:
+                    break
+        return variants
+
+    @classmethod
+    def _build_draft_hint_fragments(cls, fmt, tools, choice):
+        fragments = []
+        seen = set()
+
+        def add_frag(text):
+            if text not in seen:
+                seen.add(text)
+                fragments.append(text)
+
+        if isinstance(fmt, dict) and fmt.get("type") == "json_schema":
+            schema = (fmt.get("json_schema") or {}).get("schema")
+            if isinstance(schema, dict):
+                branches = []
+                for key in ("oneOf", "anyOf"):
+                    if isinstance(schema.get(key), list):
+                        branches.extend(b for b in schema[key] if isinstance(b, dict))
+                if not branches:
+                    branches = [schema]
+                for branch in branches[:4]:
+                    variants = cls._schema_sample_variants(branch, max_variants=4)
+                    for idx, sample in enumerate(variants):
+                        compact = json.dumps(sample, separators=(",", ":"))
+                        add_frag("</think>\n\n" + compact)
+                        if idx < 2:
+                            spaced = json.dumps(sample, separators=(", ", ": "))
+                            if spaced != compact:
+                                add_frag("</think>\n\n" + spaced)
+                        if len(fragments) >= 8:
+                            break
+                    if len(fragments) >= 8:
+                        break
+        if tools and choice != "none":
+            selected = (
+                [t for t in tools if t["function"]["name"] == choice]
+                if choice not in ("auto", "required")
+                else tools[:6]
+            )
+            for tool in selected:
+                fn = tool.get("function") or {}
+                name = fn.get("name", "")
+                if not name:
+                    continue
+                params = (fn.get("parameters") or {}).get("properties") or {}
+                if not params:
+                    add_frag(
+                        f"</think>\n\n<tool_call>\n<function={name}>\n</function>\n</tool_call>"
+                    )
+                else:
+                    param_items = list(params.items())[:8]
+                    body = "".join(f"<parameter={p}>\n</parameter>\n" for p, _ in param_items)
+                    add_frag(
+                        f"</think>\n\n<tool_call>\n<function={name}>\n{body}</function>\n</tool_call>"
+                    )
+                    # Seed enum parameter values when declared so grammar drafts
+                    # can speculate straight through constrained argument values.
+                    enum_parts = []
+                    for p, pschema in param_items:
+                        if isinstance(pschema, dict) and isinstance(pschema.get("enum"), list):
+                            for ev in pschema["enum"][:3]:
+                                enum_parts.append(f"<parameter={p}>\n{ev}\n</parameter>\n")
+                    if enum_parts:
+                        add_frag(
+                            f"<tool_call>\n<function={name}>\n{''.join(enum_parts)}</function>\n</tool_call>"
+                        )
+        return fragments
+
+    def _prepare_draft_hints(self, fmt, tools, choice):
+        self._pending_hint_tokens = []
+        self._pending_hint_key = None
+        self._active_draft_hints = []
+        fragments = self._build_draft_hint_fragments(fmt, tools, choice)
+        if not fragments:
+            return
+        key = "\0".join(fragments)
+        cached_seqs = self._hint_sequences_cache.get(key)
+        if cached_seqs is None:
+            cached_seqs = []
+            for frag in fragments:
+                try:
+                    encoded = self.tokenizer_request(
+                        "tokenize",
+                        {"content": frag, "add_special": False, "parse_special": True},
+                    )
+                except Exception:
+                    return
+                toks = encoded.get("tokens") if isinstance(encoded, dict) else None
+                if not isinstance(toks, list):
+                    continue
+                valid = [t for t in toks if type(t) is int and 0 <= t < VOCAB]
+                if len(valid) >= 3:
+                    cached_seqs.append(valid)
+            self._hint_sequences_cache[key] = cached_seqs
+        if not cached_seqs:
+            return
+        self._active_draft_hints = cached_seqs
+        if not self._can_use_warm_guest() or key in self._seeded_hint_keys:
+            return
+        hint_tokens = []
+        for valid in cached_seqs:
+            if hint_tokens:
+                hint_tokens.append(0xFFFFFFFF)
+            hint_tokens.extend(valid)
+            if len(hint_tokens) >= SAMPLER_HINT_MAX_TOKENS:
+                hint_tokens = hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
+                break
+        if hint_tokens:
+            self._pending_hint_tokens = hint_tokens
+            self._pending_hint_key = key
+
     def generate(self, tokens, count, on_token=None, sampler=None, cancel_event=None,
-                 reuse_checkpoint=0, save_checkpoint=0):
+                 reuse_checkpoint=0, save_checkpoint=0, reuse_slot=None, save_ram_slot=None,
+                 save_checkpoint_2=None, save_ram_slot_2=None):
+        if reuse_slot is None:
+            reuse_slot = getattr(self, "_pending_reuse_slot", 0)
+        if save_ram_slot is None:
+            save_ram_slot = getattr(self, "_pending_save_ram_slot", 0)
+        if save_checkpoint_2 is None:
+            save_checkpoint_2 = getattr(self, "_pending_save_checkpoint_2", 0)
+        if save_ram_slot_2 is None:
+            save_ram_slot_2 = getattr(self, "_pending_save_ram_slot_2", 0)
         if len(tokens) + count - 1 > self.context:
             raise AdapterError(f"Request exceeds the {self.context}-token guest context", 400, "context_length_exceeded")
         if not self.lock.acquire(blocking=False):
@@ -1015,6 +1508,8 @@ class MetalAdapter:
         sample_total_ms = 0.0
         generated = []
         sample_events = 0
+        spec_events = 0
+        spec_accepted_drafts = 0
         vcpus = None
         isa = None
         profile = None
@@ -1024,6 +1519,8 @@ class MetalAdapter:
         sampler_path = None
         cache_restored = False
         last_saved = 0
+        use_warm = False
+        warm_completed = False
         run = GuestRunMachine()
 
         def stop_child():
@@ -1045,6 +1542,9 @@ class MetalAdapter:
         cancel_monitor = None
 
         def cleanup_child():
+            if use_warm:
+                self._close_warm_guest()
+                return
             stop_child()
             if process and process.poll() is None:
                 try:
@@ -1057,27 +1557,90 @@ class MetalAdapter:
                     process.wait()
 
         try:
-            child_env = {**os.environ, "AIAH_CONTEXT": str(self.context)}
-            if self.high_ram_path is not None:
-                child_env["AIAH_METAL_HIGH_RAM_FILE"] = self.high_ram_path
-                child_env["AIAH_METAL_REUSE_TOKENS"] = str(reuse_checkpoint)
-                child_env["AIAH_METAL_SAVE_TOKENS"] = str(save_checkpoint)
-            elif reuse_checkpoint or save_checkpoint:
-                raise AdapterError("Prefix cache backing is unavailable", 500, "cache_error")
-            if sampler is not None:
-                sampler_fd, sampler_path = tempfile.mkstemp(prefix="aiah-metal-sampler-")
-                os.ftruncate(sampler_fd, SAMPLER_BYTES)
-                os.close(sampler_fd)
-                child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
-                self.tokenizer_request("init-sampler", {"logits_path": sampler_path, **sampler})
-            launcher = Path(__file__).resolve().with_name("gemma.mts")
-            process = subprocess.Popen(
-                [os.environ.get("AIAH_NODE", "node"), str(launcher),
-                 "run", self.guest, "--tokens-stdin", str(count)],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
-                start_new_session=True,
-                env=child_env,
-            )
+            active_hints = self._active_draft_hints
+            self._active_draft_hints = []
+            hint_tokens = self._pending_hint_tokens[:SAMPLER_HINT_MAX_TOKENS]
+            self._pending_hint_tokens = []
+            hint_key = self._pending_hint_key
+            self._pending_hint_key = None
+            use_warm = self._can_use_warm_guest()
+            if use_warm:
+                token_csv = (",".join(map(str, tokens)) + "\0").encode("ascii")
+                if len(token_csv) > SAMPLER_BYTES - TOKEN_BASE_BYTES:
+                    raise AdapterError("Prompt exceeds guest token buffer", 400, "context_length_exceeded")
+                process = self._ensure_warm_guest()
+                vcpus = self._warm_vcpus
+                isa = self._warm_isa
+                if sampler is not None:
+                    init_payload = {"logits_path": self._warm_sampler_path, **sampler}
+                    if active_hints:
+                        init_payload["draft_hints"] = active_hints
+                    self.tokenizer_request("init-sampler", init_payload)
+                if save_ram_slot > 0:
+                    self._ram_prefix_slots.pop(save_ram_slot, None)
+                if save_ram_slot_2 > 0:
+                    self._ram_prefix_slots.pop(save_ram_slot_2, None)
+                if hint_tokens:
+                    _pwrite_all(
+                        self._warm_sampler_fd,
+                        struct.pack(f"<{len(hint_tokens)}I", *hint_tokens),
+                        SAMPLER_HINT_TOKENS_BYTES,
+                    )
+                    if hint_key is not None:
+                        self._seeded_hint_keys.add(hint_key)
+                _pwrite_all(
+                    self._warm_sampler_fd,
+                    struct.pack("<I", len(hint_tokens)),
+                    SAMPLER_HINT_COUNT_BYTES,
+                )
+                _pwrite_all(self._warm_sampler_fd, token_csv, TOKEN_BASE_BYTES)
+                _pwrite_all(
+                    self._warm_sampler_fd,
+                    struct.pack(
+                        "<13I",
+                        count,
+                        0,
+                        1 if sampler is not None else 0,
+                        reuse_checkpoint,
+                        save_checkpoint,
+                        0,
+                        reuse_slot,
+                        save_ram_slot,
+                        save_checkpoint_2,
+                        save_ram_slot_2,
+                        int(getattr(self, "_pending_reasoning_budget", 0) or 0),
+                        int(getattr(self, "_pending_end_think_token", 0) or 0),
+                        1 if sampler is not None else 0,
+                    ),
+                    PERSISTENT_REQ_BYTES,
+                )
+            else:
+                child_env = {**os.environ, "AIAH_CONTEXT": str(self.context)}
+                if self.high_ram_path is not None:
+                    child_env["AIAH_METAL_HIGH_RAM_FILE"] = self.high_ram_path
+                    child_env["AIAH_METAL_REUSE_TOKENS"] = str(reuse_checkpoint)
+                    child_env["AIAH_METAL_SAVE_TOKENS"] = str(save_checkpoint)
+                elif reuse_checkpoint or save_checkpoint:
+                    raise AdapterError("Prefix cache backing is unavailable", 500, "cache_error")
+                if sampler is not None:
+                    sampler_fd, sampler_path = tempfile.mkstemp(
+                        prefix="aiah-metal-sampler-", dir=self._sampler_temp_dir()
+                    )
+                    os.ftruncate(sampler_fd, SAMPLER_BYTES)
+                    os.close(sampler_fd)
+                    child_env["AIAH_METAL_SAMPLER_FILE"] = sampler_path
+                    init_payload = {"logits_path": sampler_path, **sampler}
+                    if active_hints:
+                        init_payload["draft_hints"] = active_hints
+                    self.tokenizer_request("init-sampler", init_payload)
+                launcher = Path(__file__).resolve().with_name("guest.mts")
+                process = subprocess.Popen(
+                    [os.environ.get("AIAH_NODE", "node"), str(launcher),
+                     "run", self.guest, "--tokens-stdin", str(count)],
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True,
+                    start_new_session=True,
+                    env=child_env,
+                )
             self.child = process
             if cancel_event is not None:
                 cancel_monitor = threading.Thread(target=kill_on_cancel, daemon=True)
@@ -1094,13 +1657,20 @@ class MetalAdapter:
             timer = threading.Timer(300, deadline)
             timer.daemon = True
             timer.start()
-            process.stdin.write(",".join(map(str, tokens)) + "\n")
-            process.stdin.close()
+            if use_warm:
+                process.stdin.write("go\n")
+                process.stdin.flush()
+            else:
+                process.stdin.write(",".join(map(str, tokens)) + "\n")
+                process.stdin.close()
             if run.transition(GuestRunState.RUNNING):
                 for line in process.stdout:
                     if run.is_terminal:
                         break
                     diagnostic = line.strip()
+                    if use_warm and diagnostic == "request-done":
+                        warm_completed = True
+                        break
                     if diagnostic in {
                         "Invalid model or boot input",
                         "guest invalid sampler token id",
@@ -1146,12 +1716,41 @@ class MetalAdapter:
                         sample_started = time.monotonic()
                         if first_sample_ms is None:
                             first_sample_ms = round((sample_started - started_at) * 1000, 1)
-                        sampled = self.tokenizer_request("sample", {})
+                        if isinstance(self.tokenizer, TokenizerProcess):
+                            token = self.tokenizer.sample_fast()
+                        else:
+                            sampled = self.tokenizer_request("sample", {})
+                            token = sampled.get("token") if isinstance(sampled, dict) else None
                         sample_total_ms += (time.monotonic() - sample_started) * 1000
-                        token = sampled.get("token") if isinstance(sampled, dict) else None
                         if type(token) is not int or not 0 <= token < VOCAB:
                             raise AdapterError("Native sampler returned an invalid token", 502, "tokenizer_error")
                         sample_events += 1
+                        if not run.transition(GuestRunState.RUNNING):
+                            break
+                        continue
+                    if line.strip() == "sample-spec":
+                        if sampler is None:
+                            raise AdapterError("Guest requested an unavailable sampler", 502, "guest_error")
+                        if not run.transition(GuestRunState.SAMPLING):
+                            break
+                        sample_started = time.monotonic()
+                        if first_sample_ms is None:
+                            first_sample_ms = round((sample_started - started_at) * 1000, 1)
+                        if isinstance(self.tokenizer, TokenizerProcess):
+                            spec_tokens = self.tokenizer.sample_spec_fast()
+                        else:
+                            sampled = self.tokenizer_request("sample-spec", {})
+                            spec_tokens = sampled.get("tokens") if isinstance(sampled, dict) else None
+                        sample_total_ms += (time.monotonic() - sample_started) * 1000
+                        if (
+                            not isinstance(spec_tokens, list)
+                            or not spec_tokens
+                            or any(type(t) is not int or not 0 <= t < VOCAB for t in spec_tokens)
+                        ):
+                            raise AdapterError("Native sampler returned invalid speculative tokens", 502, "tokenizer_error")
+                        sample_events += len(spec_tokens)
+                        spec_events += 1
+                        spec_accepted_drafts += len(spec_tokens) - 1
                         if not run.transition(GuestRunState.RUNNING):
                             break
                         continue
@@ -1164,27 +1763,69 @@ class MetalAdapter:
                             first_token_ms = round((time.monotonic() - started_at) * 1000, 1)
                         if on_token and on_token(generated):
                             if run.transition(GuestRunState.STOPPED_BY_CALLBACK):
-                                stop_child()
+                                if use_warm:
+                                    _pwrite_all(
+                                        self._warm_sampler_fd,
+                                        struct.pack("<I", 1),
+                                        PERSISTENT_REQ_BYTES + 20,
+                                    )
+                                    for drain_line in process.stdout:
+                                        ds = drain_line.strip()
+                                        if ds == "request-done":
+                                            warm_completed = True
+                                            break
+                                        if ds == "sample":
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                b"\x00\x00\x00\x00",
+                                                SAMPLER_SYNC_BYTES,
+                                            )
+                                        elif ds == "sample-spec":
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                b"\x00\x00\x00\x00",
+                                                SAMPLER_SYNC_BYTES + 128,
+                                            )
+                                            _pwrite_all(
+                                                self._warm_sampler_fd,
+                                                struct.pack("<I", 1),
+                                                SAMPLER_SYNC_BYTES,
+                                            )
+                                else:
+                                    stop_child()
                             break
 
-            status = process.wait()
+            if use_warm:
+                if warm_completed:
+                    status = 0
+                else:
+                    self._close_warm_guest()
+                    status = 1
+            else:
+                status = process.wait()
             if timer:
                 timer.cancel()
             run.transition(GuestRunState.FAILED if status else GuestRunState.COMPLETED)
             terminal_state = run.state
             if terminal_state is GuestRunState.TIMED_OUT:
-                raise AdapterError("Gemma guest exceeded its 300 second deadline", 504, "guest_timeout")
+                raise AdapterError("Metal guest exceeded its 300 second deadline", 504, "guest_timeout")
             if terminal_state is GuestRunState.CANCELLED:
                 if not reuse_checkpoint or cache_restored:
                     self._confirm_cancelled_prefix(last_saved, save_checkpoint)
                 raise AdapterError("Client disconnected", 499, "client_cancelled")
             if terminal_state is GuestRunState.FAILED:
-                raise AdapterError("Gemma guest failed", 502, "guest_error")
+                raise AdapterError("Metal guest failed", 502, "guest_error")
             if terminal_state not in (GuestRunState.COMPLETED, GuestRunState.STOPPED_BY_CALLBACK):
                 raise StateTransitionError(f"Unexpected guest run state: {terminal_state.value}")
             if not generated:
-                raise AdapterError("Gemma guest returned no tokens", 502, "guest_error")
-            if sampler is not None and sample_events != len(generated):
+                raise AdapterError("Metal guest returned no tokens", 502, "guest_error")
+            if sampler is not None and (
+                (terminal_state is GuestRunState.COMPLETED and sample_events != len(generated))
+                or (
+                    terminal_state is GuestRunState.STOPPED_BY_CALLBACK
+                    and not (len(generated) <= sample_events <= len(generated) + 12)
+                )
+            ):
                 raise AdapterError("Guest and native sampler token counts differ", 502, "tokenizer_error")
             if reuse_checkpoint and not cache_restored:
                 raise AdapterError("Guest did not restore the requested prefix checkpoint", 502, "guest_error")
@@ -1200,7 +1841,7 @@ class MetalAdapter:
             if run.state is GuestRunState.TIMED_OUT:
                 error_code = "guest_timeout"
                 cleanup_child()
-                raise AdapterError("Gemma guest exceeded its 300 second deadline", 504, "guest_timeout") from error
+                raise AdapterError("Metal guest exceeded its 300 second deadline", 504, "guest_timeout") from error
             if run.state is GuestRunState.CANCELLED:
                 error_code = "client_cancelled"
                 cleanup_child()
@@ -1211,7 +1852,7 @@ class MetalAdapter:
             error_code = "guest_error"
             cleanup_child()
             if isinstance(error, (BrokenPipeError, OSError)):
-                raise AdapterError("Could not run the Gemma guest", 502, "guest_error") from error
+                raise AdapterError("Could not run the metal guest", 502, "guest_error") from error
             raise
         finally:
             cancel_monitor_stop.set()
@@ -1230,10 +1871,16 @@ class MetalAdapter:
                 "total_ms": round((time.monotonic() - started_at) * 1000, 1),
                 "vcpus": vcpus,
                 "isa": isa,
+                "warm_guest": use_warm,
                 "error": error_code,
             }
             if profile is not None:
                 telemetry["profile"] = profile
+            if spec_events > 0:
+                telemetry["spec_events"] = spec_events
+                telemetry["spec_accepted_drafts"] = spec_accepted_drafts
+            if reuse_slot > 0:
+                telemetry["reuse_slot"] = reuse_slot
             if getattr(self, "last_prefix_mismatch_at", None) is not None:
                 telemetry["prefix_mismatch_at"] = self.last_prefix_mismatch_at
             print(
@@ -1380,11 +2027,22 @@ class MetalAdapter:
             reuse_checkpoint, save_checkpoint = 0, 0
         else:
             static_checkpoint = 0
+            has_static_header = bool(
+                tools
+                or fmt is not None
+                or (
+                    messages
+                    and isinstance(messages[0], dict)
+                    and messages[0].get("role") in ("system", "developer")
+                )
+            )
             if (
-                self.prefix_cache_dir is not None
+                (self.prefix_cache_dir is not None or self._can_use_warm_guest())
                 and self.prefix_cache_enabled
                 and self.high_ram_path is not None
+                and has_static_header
                 and not self._prefix_cache_hits(tokens)
+                and self._best_ram_slot_hit(tokens)[1] == 0
             ):
                 static_checkpoint = self.static_prefix_checkpoint(
                     messages,
@@ -1396,24 +2054,36 @@ class MetalAdapter:
                 )
                 # static_prefix_checkpoint invokes apply-template on the leading prefix;
                 # re-apply the full prompt when using TokenizerProcess so parser/grammar state matches.
-                if isinstance(self.tokenizer, TokenizerProcess) and (
-                    tools or (messages and messages[0].get("role") in ("system", "developer"))
-                ):
+                if isinstance(self.tokenizer, TokenizerProcess):
                     self.prompt_tokens(messages, fmt, tools, choice, parallel)
             reuse_checkpoint, save_checkpoint = self._prefix_plan(tokens, static_checkpoint=static_checkpoint)
         self.last_cached_tokens = reuse_checkpoint
         can_stream_text = on_text is not None and fmt is None and (not tools or choice == "none")
         can_stream_parsed_text = on_text is not None and fmt is None and bool(tools) and choice != "none"
         last_text = ""
+        decoded_raw_cache = ""
+        decoded_raw_len = 0
         stopped_by_sequence = False
         stop_window = max((len(item) for item in stop_sequences), default=0)
         streamed_tools = {}
 
+        stop_ids = frozenset({1, 50, 106, 248044, 248046})
+        prompt_opens_think = bool(getattr(self, "last_prompt_opens_think", False))
+
+        def strip_thinking(raw_text):
+            if not prompt_opens_think:
+                return raw_text, True
+            marker = "</think>"
+            idx = raw_text.find(marker)
+            if idx < 0:
+                return "", False
+            return raw_text[idx + len(marker):].lstrip("\n"), True
+
         def emit_partial_tool_calls(current_tokens):
             if not tools or choice == "none":
                 return None
-            visible = current_tokens[:-1] if current_tokens and current_tokens[-1] in (1, 50, 106) else current_tokens
-            if not visible:
+            visible = current_tokens[:-1] if current_tokens and current_tokens[-1] in stop_ids else current_tokens
+            if not visible or (prompt_opens_think and 248069 not in visible):
                 return None
             partial = self.tokenizer_request("parse-chat", {"tokens": visible, "partial": True})
             message = partial.get("message") if isinstance(partial, dict) else None
@@ -1470,7 +2140,7 @@ class MetalAdapter:
             return message
 
         def emit_progress(current):
-            nonlocal last_text, stopped_by_sequence
+            nonlocal last_text, decoded_raw_cache, decoded_raw_len, stopped_by_sequence
             partial_message = emit_partial_tool_calls(current)
             if can_stream_parsed_text:
                 content = partial_message.get("content", "") if partial_message is not None else ""
@@ -1496,9 +2166,36 @@ class MetalAdapter:
                 return False
             if stop_window == 0 and not can_stream_text:
                 return False
-            visible = current[:-1] if current and current[-1] in (1, 50, 106) else current
-            decoded = self.decode(visible)
+            visible = current[:-1] if current and current[-1] in stop_ids else current
+            if prompt_opens_think and 248069 not in visible:
+                return False
+            if len(visible) < decoded_raw_len:
+                decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
+            elif len(visible) == decoded_raw_len:
+                decoded = decoded_raw_cache
+            elif decoded_raw_len >= 8 and len(visible) - decoded_raw_len <= 16:
+                ctx_start = decoded_raw_len - 4
+                ctx_base = self.decode(visible[ctx_start:decoded_raw_len])
+                if ctx_base and decoded_raw_cache.endswith(ctx_base):
+                    ctx_full = self.decode(visible[ctx_start:])
+                    if ctx_full.startswith(ctx_base):
+                        decoded = decoded_raw_cache + ctx_full[len(ctx_base):]
+                    else:
+                        decoded = self.decode(visible)
+                else:
+                    decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
+            else:
+                decoded = self.decode(visible)
+                decoded_raw_cache = decoded
+                decoded_raw_len = len(visible)
             decoded = decoded.rstrip("\ufffd")
+            decoded, think_done = strip_thinking(decoded)
+            if not think_done:
+                return False
             matches = [decoded.find(item) for item in stop_sequences if decoded.find(item) >= 0]
             if matches:
                 stopped_by_sequence = True
@@ -1521,10 +2218,19 @@ class MetalAdapter:
         constrained = bool(fmt is not None or (tools and choice != "none"))
         use_sampler = constrained or params["temperature"] != 0 or params["top_p"] != 1 or params["top_k"] != 1 or params["presence_penalty"] != 0 or params["frequency_penalty"] != 0 or params["seed"] is not None
         sampler_params = {key: value for key, value in params.items() if value is not None}
+        if prompt_opens_think:
+            guest_reasoning_budget = min(256, max(0, count - 64)) if count < 320 else 256
+            if count < 320:
+                sampler_params["reasoning_budget"] = guest_reasoning_budget
+        else:
+            guest_reasoning_budget = 0
         if params["presence_penalty"] != 0 or params["frequency_penalty"] != 0:
             sampler_params["prompt_tokens"] = tokens
         inspect_each_token = bool(stop_sequences) or can_stream_text or (bool(tools) and choice != "none" and on_tool is not None)
+        self._prepare_draft_hints(fmt, tools, choice)
         self.prefix_machine.mark_started()
+        self._pending_reasoning_budget = guest_reasoning_budget
+        self._pending_end_think_token = 248069 if prompt_opens_think else 0
         output_tokens = self.generate(
             tokens,
             count,
@@ -1535,10 +2241,11 @@ class MetalAdapter:
             save_checkpoint=save_checkpoint,
         )
         self.prefix_machine.mark_saved()
-        stop_ids = {1, 50, 106}
         stopped = bool(output_tokens and output_tokens[-1] in stop_ids)
         visible_tokens = output_tokens[:-1] if stopped else output_tokens
         text = self.decode(visible_tokens)
+        if not tools:
+            text, _ = strip_thinking(text)
         stop_positions = [text.find(item) for item in stop_sequences if text.find(item) >= 0]
         if stop_positions:
             text = text[:min(stop_positions)]
@@ -1968,7 +2675,7 @@ def create_server(adapter, host, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared gemma.mts guest directory")
+    parser.add_argument("--guest-dir", dest="guest", required=True, help="prepared guest.mts guest directory")
     parser.add_argument("--model", required=True, help="verified model GGUF used by the native tokenizer")
     parser.add_argument("--tokenizer-bin", required=True, help="native persistent tokenizer/template helper executable")
     parser.add_argument("--host", default="127.0.0.1")

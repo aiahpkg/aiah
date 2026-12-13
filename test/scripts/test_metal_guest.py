@@ -14,14 +14,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CLANG = shutil.which("clang")
 LD_LLD = shutil.which("ld.lld")
 QEMU = shutil.which("qemu-system-x86_64")
-MODEL_BASE = 64 * 1024 * 1024
+LOW_RAM_BYTES = 64 * 1024 * 1024
+LOW_RAM_BELOW_4G = 2048 * 1024 * 1024
+CACHE_MAP_BYTES = LOW_RAM_BELOW_4G - LOW_RAM_BYTES
+MODEL_BASE = 0x100000000
 TOKEN_BASE = 62 * 1024 * 1024
 SAMPLER_LOGITS = 56 * 1024 * 1024
 SAMPLER_SYNC = 57 * 1024 * 1024
 MODEL_BYTES = int(
-    (ROOT / "scripts/smolmaxxing/gemma.pin").read_text().splitlines()[4]
+    (ROOT / "scripts/smolmaxxing/model.pin").read_text().splitlines()[4]
 )
-MAX_CONTEXT = 131_072
+MAX_CONTEXT = 32_768
+VOCAB = 248_320
 
 
 GUEST_C = r"""
@@ -45,29 +49,26 @@ static void stop(unsigned status) {
   for (;;) __asm__ volatile("hlt");
 }
 
-void gemma_main(uint32_t magic, const uint32_t *info) {
-  volatile uint32_t *cache_start = (volatile uint32_t *)CACHE_STORAGE_BASE;
-  volatile uint32_t *cache_end = (volatile uint32_t *)
-      (CACHE_STORAGE_BASE + CACHE_GLOBAL_BYTES(MODEL_CONTEXT) - 4);
+void aiah_main(uint32_t magic, const uint32_t *info) {
   volatile uint32_t *marker = CACHE_MARKER;
-  volatile uint32_t *low_end = (volatile uint32_t *)0xbfdffffcu;
-  volatile uint32_t *high_start = (volatile uint32_t *)(CACHE_BASE + 64);
-  volatile uint32_t *high_end = (volatile uint32_t *)(CACHE_ALIAS_END - 4);
+  volatile uint32_t *cache_start = (volatile uint32_t *)(uintptr_t)CACHE_STORAGE_BASE;
+  volatile uint32_t *cache_end = (volatile uint32_t *)(uintptr_t)
+      (CACHE_STORAGE_BASE + CACHE_GLOBAL_BYTES(MODEL_CONTEXT) - 4);
+  volatile uint32_t *cache_limit = (volatile uint32_t *)(uintptr_t)(CACHE_ALIAS_END - 4);
+  volatile uint32_t *high_model_start = (volatile uint32_t *)(uintptr_t)MODEL_BASE;
   *marker = 0x60708090u;
   *cache_start = 0x10203040u;
   *cache_end = 0x20304050u;
-  *low_end = 0x30405060u;
-  *high_start = 0x40506070u;
-  *high_end = 0x50607080u;
+  *cache_limit = 0x30405060u;
+  *high_model_start = 0x40506070u;
   if (magic != 0x2badb002u || !info || *marker != 0x60708090u ||
-      *cache_start != 0x10203040u ||
-      *cache_end != 0x20304050u || *low_end != 0x30405060u ||
-      *high_start != 0x40506070u || *high_end != 0x50607080u)
+      *cache_start != 0x10203040u || *cache_end != 0x20304050u ||
+      *cache_limit != 0x30405060u || *high_model_start != 0x40506070u)
     stop(1);
 
-  volatile float *logits = (volatile float *)SAMPLER_LOGITS;
-  for (unsigned i = 0; i < 262144; i++) logits[i] = (float)i * 0.25f;
-  volatile uint32_t *sync = (volatile uint32_t *)SAMPLER_SYNC;
+  volatile float *logits = (volatile float *)(uintptr_t)SAMPLER_LOGITS;
+  for (unsigned i = 0; i < MODEL_VOCAB; i++) logits[i] = (float)i * 0.25f;
+  volatile uint32_t *sync = (volatile uint32_t *)(uintptr_t)SAMPLER_SYNC;
   *sync = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
   print("sample\n");
@@ -76,7 +77,7 @@ void gemma_main(uint32_t magic, const uint32_t *info) {
     token = *sync;
     __asm__ volatile("pause" ::: "memory");
   } while (token == 0xffffffffu);
-  if (token >= 262144 || logits[10] != 2.5f) stop(1);
+  if (token >= MODEL_VOCAB || logits[10] != 2.5f) stop(1);
   print("token ");
   number(token);
   put('\n');
@@ -103,7 +104,7 @@ class MetalGuestMemoryTests(unittest.TestCase):
         finally:
             selector.close()
 
-    def test_pae_cache_boundaries_and_shared_sampler_response(self):
+    def test_64bit_high_model_cache_boundaries_and_sampler_handoff(self):
         with tempfile.TemporaryDirectory(prefix="aiah-metal-guest-") as temp:
             directory = pathlib.Path(temp)
             source = directory / "probe.c"
@@ -113,22 +114,22 @@ class MetalGuestMemoryTests(unittest.TestCase):
             shared = directory / "shared.bin"
             source.write_text(GUEST_C)
             with shared.open("wb") as stream:
-                stream.truncate(64 * 1024 * 1024)
+                stream.truncate(LOW_RAM_BYTES)
             os.chmod(shared, 0o600)
 
             common = [
                 "--target=x86_64-none-elf",
-                f"-DCACHE_LOW_START={((MODEL_BASE + MODEL_BYTES + 2**21 - 1) // 2**21) * 2**21}",
-                f"-DCACHE_MAP_BYTES={400 * 2 * 1024**2}",
-                f"-DRAM_BYTES={3584 * 1024 * 1024}ull",
+                f"-DCACHE_MAP_BYTES={CACHE_MAP_BYTES}ull",
+                f"-DMODEL_BASE={MODEL_BASE}ull",
                 "-ffreestanding",
                 "-fno-pic",
                 "-fno-stack-protector",
             ]
             guest_defines = [
-                f"-DMODEL_BASE={MODEL_BASE}u",
-                f"-DMODEL_BYTES={MODEL_BYTES}u",
+                "-DAIAH_MODEL_FAMILY=1",
+                f"-DMODEL_BYTES={MODEL_BYTES}ull",
                 f"-DMODEL_CONTEXT={MAX_CONTEXT}u",
+                f"-DMODEL_VOCAB={VOCAB}u",
                 f"-DSAMPLER_LOGITS={SAMPLER_LOGITS}u",
                 f"-DSAMPLER_SYNC={SAMPLER_SYNC}u",
             ]
@@ -177,26 +178,29 @@ class MetalGuestMemoryTests(unittest.TestCase):
                 check=True,
             )
 
-            low_size = 64 * 1024 * 1024
-            ram_size = 3584 * 1024 * 1024
-            high_size = ram_size - low_size
+            high_model_probe = 64 * 1024 * 1024
+            ram_size = LOW_RAM_BELOW_4G + high_model_probe
             command = [
                 QEMU,
                 "-nodefaults",
                 "-machine",
-                "pc,max-ram-below-4g=3G,accel=tcg",
+                "pc,max-ram-below-4g=2G,accel=tcg",
                 "-cpu",
                 "max",
                 "-m",
-                "3584M",
+                f"{ram_size // (1024 * 1024)}M",
                 "-object",
-                f"memory-backend-file,id=low,size={low_size},mem-path={shared},share=on",
+                f"memory-backend-file,id=low,size={LOW_RAM_BYTES},mem-path={shared},share=on",
                 "-object",
-                f"memory-backend-ram,id=high,size={high_size}",
+                f"memory-backend-ram,id=cache,size={CACHE_MAP_BYTES}",
+                "-object",
+                f"memory-backend-ram,id=weights,size={high_model_probe}",
                 "-numa",
                 "node,nodeid=0,memdev=low,cpus=0",
                 "-numa",
-                "node,nodeid=1,memdev=high",
+                "node,nodeid=1,memdev=cache",
+                "-numa",
+                "node,nodeid=2,memdev=weights",
                 "-kernel",
                 str(guest),
                 "-display",
@@ -215,7 +219,7 @@ class MetalGuestMemoryTests(unittest.TestCase):
                 command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0
             )
             fd = os.open(shared, os.O_RDWR)
-            mapped = mmap.mmap(fd, low_size, access=mmap.ACCESS_READ)
+            mapped = mmap.mmap(fd, LOW_RAM_BYTES, access=mmap.ACCESS_READ)
             output = bytearray()
             try:
                 self.read_until(process, output, b"sample\n", timeout=30)

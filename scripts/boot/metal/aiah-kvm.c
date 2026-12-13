@@ -8,6 +8,7 @@
 #include <inttypes.h>
 #include <linux/kvm.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -22,10 +23,13 @@
 #include "elf32-loader.h"
 
 #define DEFAULT_TOKEN_BASE (62ULL * 1024ULL * 1024ULL)
-#define DEFAULT_MODEL_BASE (64ULL * 1024ULL * 1024ULL)
-#define DEFAULT_RAM_SIZE (3584ULL * 1024ULL * 1024ULL)
-#define LOW_MEM_LIMIT (3ULL << 30)
+#define LOW_RAM_BYTES (64ULL * 1024ULL * 1024ULL)
+#define LOW_ANON_BYTES (56ULL * 1024ULL * 1024ULL)
+#define LOW_MEM_LIMIT (2ULL << 30)
 #define HIGH_MEM_BASE 0x100000000ULL
+#define DEFAULT_MODEL_BASE HIGH_MEM_BASE
+#define TAIL_SLOT_BYTES (8ULL * 1024ULL * 1024ULL)
+#define DEFAULT_RAM_SIZE (5416ULL * 1024ULL * 1024ULL)
 #define MULTIBOOT_INFO_ADDR 0x9000ULL
 #define MULTIBOOT_CMDLINE_ADDR 0x9100ULL
 #define MULTIBOOT_CMDLINE_MAX 1024U
@@ -95,12 +99,45 @@ static void append_stdout_bytes(const uint8_t *data, size_t count) {
   pthread_mutex_unlock(&g_stdout_lock);
 }
 
+static pthread_mutex_t g_idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
+static int g_idle_active = 0;
+static int g_persistent = 0;
+static int g_high_ram_fd = -1;
+static uint8_t *g_cache_ptr = NULL;
+static uint64_t g_cache_ram_bytes = 0;
+
+static int sync_high_ram_range(int is_out, uint64_t offset, uint64_t len) {
+  if (g_high_ram_fd < 0 || g_cache_ptr == NULL ||
+      offset > g_cache_ram_bytes || len > g_cache_ram_bytes - offset) {
+    return -1;
+  }
+  uint8_t *buf = g_cache_ptr + offset;
+  uint64_t done = 0;
+  while (done < len) {
+    ssize_t n = is_out
+        ? pwrite(g_high_ram_fd, buf + done, (size_t)(len - done), (off_t)(offset + done))
+        : pread(g_high_ram_fd, buf + done, (size_t)(len - done), (off_t)(offset + done));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -1;
+    }
+    if (n == 0) break;
+    done += (uint64_t)n;
+  }
+  return done == len ? 0 : -1;
+}
+
 static void request_stop(const VcpuCtx *self, int code) {
   int expected = 0;
   if (atomic_compare_exchange_strong_explicit(
           &g_stop_flag, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
     atomic_store_explicit(&g_exit_code, code, memory_order_release);
   }
+  pthread_mutex_lock(&g_idle_lock);
+  g_idle_active = 0;
+  pthread_cond_broadcast(&g_idle_cond);
+  pthread_mutex_unlock(&g_idle_lock);
   flush_stdout();
   for (int i = 0; i < g_num_vcpus; i++) {
     if (i == self->id)
@@ -153,6 +190,29 @@ static int parse_int(const char *s, int *out) {
     return -1;
   *out = (int)v;
   return 0;
+}
+
+// Reserve a 2 MiB-aligned host virtual address so KVM EPT can back guest
+// memory regions with 2 MiB superpages instead of falling back to 4 KiB EPTs.
+static void *mmap_aligned_2m(size_t size, int prot, int flags, int fd, off_t off) {
+  const size_t align = 2ULL * 1024ULL * 1024ULL;
+  void *res = mmap(NULL, size + align, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (res != MAP_FAILED) {
+    uintptr_t raw = (uintptr_t)res;
+    uintptr_t aligned = (raw + align - 1u) & ~(align - 1u);
+    void *mapped = mmap((void *)aligned, size, prot, flags | MAP_FIXED, fd, off);
+    if (mapped != MAP_FAILED) {
+      if (aligned > raw)
+        (void)munmap((void *)raw, aligned - raw);
+      uintptr_t tail = aligned + size;
+      uintptr_t raw_end = raw + size + align;
+      if (raw_end > tail)
+        (void)munmap((void *)tail, raw_end - tail);
+      return mapped;
+    }
+    (void)munmap(res, size + align);
+  }
+  return mmap(NULL, size, prot, flags, fd, off);
 }
 
 static int set_memory_region(int vm_fd, uint32_t slot, uint64_t gpa, uint64_t size,
@@ -315,6 +375,57 @@ static void *vcpu_loop(void *arg) {
         int code = (int)(((status & 0x7fu) << 1) | 1u);
         request_stop(ctx, code);
         return NULL;
+      } else if (run->io.port == 0xf5 && run->io.direction == KVM_EXIT_IO_OUT) {
+        uint32_t op = 0;
+        size_t copy_bytes = run->io.size < sizeof(op) ? run->io.size : sizeof(op);
+        if (copy_bytes > 0) {
+          memcpy(&op, io_data, copy_bytes);
+        }
+        if (op == 2u) {
+          pthread_mutex_lock(&g_idle_lock);
+          g_idle_active = 1;
+          pthread_mutex_unlock(&g_idle_lock);
+        } else if (op == 1u) {
+          pthread_mutex_lock(&g_idle_lock);
+          while (g_idle_active && !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
+            pthread_cond_wait(&g_idle_cond, &g_idle_lock);
+          }
+          pthread_mutex_unlock(&g_idle_lock);
+        } else if (op == 3u) {
+          sched_yield();
+        } else {
+          flush_stdout();
+          char line[128];
+          int cont = 0;
+          while (g_persistent && fgets(line, sizeof(line), stdin) != NULL) {
+            if (strncmp(line, "go", 2) == 0) {
+              cont = 1;
+              break;
+            }
+            uint64_t off = 0, len = 0;
+            if (sscanf(line, "sync-in %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+              if (sync_high_ram_range(0, off, len) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            if (sscanf(line, "sync-out %" SCNu64 " %" SCNu64, &off, &len) == 2) {
+              if (sync_high_ram_range(1, off, len) < 0) break;
+              printf("synced\n");
+              fflush(stdout);
+              continue;
+            }
+            break;
+          }
+          pthread_mutex_lock(&g_idle_lock);
+          g_idle_active = 0;
+          pthread_cond_broadcast(&g_idle_cond);
+          pthread_mutex_unlock(&g_idle_lock);
+          if (!cont) {
+            request_stop(ctx, 33);
+            return NULL;
+          }
+        }
       } else if (run->io.direction == KVM_EXIT_IO_IN && io_bytes > 0) {
         memset(io_data, 0, io_bytes);
       }
@@ -358,6 +469,10 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < argc; i++) {
     const char *arg = argv[i];
+    if (strcmp(arg, "--persistent") == 0) {
+      g_persistent = 1;
+      continue;
+    }
     if (i + 1 >= argc) {
       fprintf(stderr, "aiah-kvm: missing value for %s\n", arg);
       return 1;
@@ -411,27 +526,28 @@ int main(int argc, char **argv) {
     }
   }
 
-  if (kernel_path == NULL || tokens_path == NULL || model_fd < 0 || mapped_bytes == 0) {
-    fprintf(stderr, "aiah-kvm: --kernel, --tokens, --model-fd, and --mapped-bytes are required\n");
+  if (kernel_path == NULL || (!g_persistent && tokens_path == NULL) ||
+      model_fd < 0 || mapped_bytes == 0) {
+    fprintf(stderr, "aiah-kvm: --kernel, --tokens (unless --persistent), --model-fd, and --mapped-bytes are required\n");
     return 1;
   }
-  if (model_base == 0 || (model_base & 0xfffULL) != 0 || (mapped_bytes & 0xfffULL) != 0 ||
-      token_base >= model_base || ram_size <= LOW_MEM_LIMIT ||
-      model_base + mapped_bytes >= LOW_MEM_LIMIT) {
+  if (model_base < HIGH_MEM_BASE || (model_base & 0xfffULL) != 0 ||
+      (mapped_bytes & 0xfffULL) != 0 || token_base >= LOW_RAM_BYTES ||
+      ram_size < LOW_MEM_LIMIT + mapped_bytes) {
     fprintf(stderr, "aiah-kvm: invalid memory layout parameters\n");
     return 1;
   }
 
-  uint64_t low_high_bytes = LOW_MEM_LIMIT - (model_base + mapped_bytes);
-  uint64_t above_4g_bytes = ram_size - LOW_MEM_LIMIT;
-  if ((low_high_bytes & 0xfffULL) != 0 || (above_4g_bytes & 0xfffULL) != 0) {
-    fprintf(stderr, "aiah-kvm: high RAM regions must be page-aligned\n");
+  uint64_t cache_ram_bytes = LOW_MEM_LIMIT - LOW_RAM_BYTES;
+  uint64_t tail_ram_bytes = ram_size - LOW_MEM_LIMIT - mapped_bytes;
+  if ((cache_ram_bytes & 0xfffULL) != 0 || (tail_ram_bytes & 0xfffULL) != 0) {
+    fprintf(stderr, "aiah-kvm: RAM regions must be page-aligned\n");
     return 1;
   }
 
   size_t cmdline_len = strlen(cmdline) + 1;
   if (cmdline_len > MULTIBOOT_CMDLINE_MAX ||
-      MULTIBOOT_CMDLINE_ADDR + cmdline_len > model_base) {
+      MULTIBOOT_CMDLINE_ADDR + cmdline_len > LOW_RAM_BYTES) {
     fprintf(stderr, "aiah-kvm: cmdline too long\n");
     return 1;
   }
@@ -452,11 +568,38 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  int cpu_ids[MAX_VCPUS];
+  int avail_cpus = 0;
+  {
+    cpu_set_t base_set;
+    CPU_ZERO(&base_set);
+    if (sched_getaffinity(0, sizeof(base_set), &base_set) == 0) {
+      for (int c = 0; c < CPU_SETSIZE && avail_cpus < MAX_VCPUS; c++) {
+        if (CPU_ISSET(c, &base_set)) {
+          cpu_ids[avail_cpus++] = c;
+        }
+      }
+    }
+  }
+
   int vm_fd = ioctl(kvm_fd, KVM_CREATE_VM, 0UL);
   if (vm_fd < 0) {
     perror("KVM_CREATE_VM");
     return 1;
   }
+
+#if defined(KVM_CAP_X86_DISABLE_EXITS) && defined(KVM_X86_DISABLE_EXITS_PAUSE)
+  if (vcpus > 1 && avail_cpus >= vcpus) {
+    int exits_cap = ioctl(kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_X86_DISABLE_EXITS);
+    if (exits_cap > 0 && (exits_cap & KVM_X86_DISABLE_EXITS_PAUSE) != 0) {
+      struct kvm_enable_cap cap;
+      memset(&cap, 0, sizeof(cap));
+      cap.cap = KVM_CAP_X86_DISABLE_EXITS;
+      cap.args[0] = KVM_X86_DISABLE_EXITS_PAUSE;
+      (void)ioctl(vm_fd, KVM_ENABLE_CAP, &cap);
+    }
+  }
+#endif
 
   if (ioctl(vm_fd, KVM_SET_TSS_ADDR, TSS_ADDR) < 0) {
     perror("KVM_SET_TSS_ADDR");
@@ -472,7 +615,19 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  uint8_t *low_ram = NULL;
+  // Always back guest low RAM [0..shared_base) with anonymous 2 MiB THP so the
+  // kernel ELF, 25 MiB BSS scratch, and stacks never suffer 4 KiB ext4 EPT
+  // walks or dirty page writeback; only overmap [shared_base..64 MiB) from
+  // --sampler-file for host/guest logits, sync, and token-CSV rendezvous.
+  uint8_t *low_ram = mmap_aligned_2m((size_t)LOW_RAM_BYTES, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (low_ram == MAP_FAILED) {
+    perror("mmap low_ram");
+    return 1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(low_ram, (size_t)LOW_RAM_BYTES, MADV_HUGEPAGE);
+#endif
   if (sampler_file != NULL) {
     int sfd = open(sampler_file, O_RDWR | O_CLOEXEC);
     if (sfd < 0) {
@@ -480,46 +635,31 @@ int main(int argc, char **argv) {
       return 1;
     }
     struct stat st;
-    if (fstat(sfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < model_base) {
-      fprintf(stderr, "aiah-kvm: --sampler-file smaller than model_base\n");
+    if (fstat(sfd, &st) < 0 || st.st_size < 0 || (uint64_t)st.st_size < LOW_RAM_BYTES) {
+      fprintf(stderr, "aiah-kvm: --sampler-file smaller than LOW_RAM_BYTES\n");
       close(sfd);
       return 1;
     }
-    low_ram = mmap(NULL, (size_t)model_base, PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+    uint64_t shared_base = LOW_ANON_BYTES;
+    if (token_base < shared_base) {
+      shared_base = token_base & ~((2ULL << 20) - 1ULL);
+    }
+    size_t shared_len = (size_t)(LOW_RAM_BYTES - shared_base);
+    void *shared = mmap(low_ram + shared_base, shared_len, PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_FIXED, sfd, (off_t)shared_base);
     close(sfd);
-  } else {
-    low_ram = mmap(NULL, (size_t)model_base, PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  }
-  if (low_ram == MAP_FAILED) {
-    perror("mmap low_ram");
-    return 1;
-  }
-  if (madvise(low_ram, (size_t)model_base, MADV_HUGEPAGE) < 0) {
-    /* Best-effort THP hint. */
-  }
-  if (set_memory_region(vm_fd, 0, 0, model_base, low_ram, 0) < 0)
-    return 1;
-
-  struct stat model_st;
-  if (fstat(model_fd, &model_st) < 0 || model_st.st_size < 0 ||
-      (uint64_t)model_st.st_size < mapped_bytes) {
-    fprintf(stderr, "aiah-kvm: model fd smaller than --mapped-bytes\n");
-    return 1;
-  }
-  void *model_ptr = mmap(NULL, (size_t)mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
-  if (model_ptr == MAP_FAILED) {
-    perror("mmap model");
-    return 1;
-  }
+    if (shared == MAP_FAILED) {
+      perror("mmap --sampler-file");
+      return 1;
+    }
 #ifdef MADV_HUGEPAGE
-  (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
+    (void)madvise(shared, shared_len, MADV_HUGEPAGE);
 #endif
-  if (set_memory_region(vm_fd, 1, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
+  }
+  if (set_memory_region(vm_fd, 0, 0, LOW_RAM_BYTES, low_ram, 0) < 0)
     return 1;
 
-  uint8_t *slot2_ptr = NULL;
-  void *slot3_ptr = NULL;
+  uint8_t *cache_ptr = NULL;
   if (high_ram_file != NULL) {
     int hfd = open(high_ram_file, O_RDWR | O_CLOEXEC);
     if (hfd < 0) {
@@ -528,40 +668,74 @@ int main(int argc, char **argv) {
     }
     struct stat st;
     if (fstat(hfd, &st) < 0 || st.st_size < 0 ||
-        (uint64_t)st.st_size < low_high_bytes + above_4g_bytes) {
-      fprintf(stderr, "aiah-kvm: --high-ram-file smaller than high RAM\n");
+        (uint64_t)st.st_size < cache_ram_bytes) {
+      fprintf(stderr, "aiah-kvm: --high-ram-file smaller than cache RAM\n");
       close(hfd);
       return 1;
     }
-    slot2_ptr = mmap(NULL, (size_t)low_high_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
-    slot3_ptr = mmap(NULL, (size_t)above_4g_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd,
-                     (off_t)low_high_bytes);
-    close(hfd);
+    if (g_persistent) {
+      g_high_ram_fd = hfd;
+      cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    } else {
+      cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, hfd, 0);
+      close(hfd);
+    }
   } else {
-    slot2_ptr = mmap(NULL, (size_t)low_high_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    slot3_ptr = mmap(NULL, (size_t)above_4g_bytes, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    cache_ptr = mmap_aligned_2m((size_t)cache_ram_bytes, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   }
-  if (slot2_ptr == MAP_FAILED || slot3_ptr == MAP_FAILED) {
-    perror("mmap high RAM");
+  if (cache_ptr == MAP_FAILED) {
+    perror("mmap cache RAM");
     return 1;
   }
 #ifdef MADV_HUGEPAGE
-  (void)madvise(slot2_ptr, (size_t)low_high_bytes, MADV_HUGEPAGE);
-  (void)madvise(slot3_ptr, (size_t)above_4g_bytes, MADV_HUGEPAGE);
+  (void)madvise(cache_ptr, (size_t)cache_ram_bytes, MADV_HUGEPAGE);
 #endif
-  if (set_memory_region(vm_fd, 2, model_base + mapped_bytes, low_high_bytes, slot2_ptr, 0) < 0)
-    return 1;
-  if (set_memory_region(vm_fd, 3, HIGH_MEM_BASE, above_4g_bytes, slot3_ptr, 0) < 0)
+  g_cache_ptr = cache_ptr;
+  g_cache_ram_bytes = cache_ram_bytes;
+  if (set_memory_region(vm_fd, 1, LOW_RAM_BYTES, cache_ram_bytes, cache_ptr, 0) < 0)
     return 1;
 
+  struct stat model_st;
+  if (fstat(model_fd, &model_st) < 0 || model_st.st_size < 0 ||
+      (uint64_t)model_st.st_size < mapped_bytes) {
+    fprintf(stderr, "aiah-kvm: model fd smaller than --mapped-bytes\n");
+    return 1;
+  }
+  void *model_ptr = mmap_aligned_2m((size_t)mapped_bytes, PROT_READ, MAP_SHARED, model_fd, 0);
+  if (model_ptr == MAP_FAILED) {
+    perror("mmap model");
+    return 1;
+  }
+#ifdef MADV_HUGEPAGE
+  (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_POPULATE_READ
+  (void)madvise(model_ptr, (size_t)mapped_bytes, MADV_POPULATE_READ);
+#endif
+  if (set_memory_region(vm_fd, 2, model_base, mapped_bytes, model_ptr, KVM_MEM_READONLY) < 0)
+    return 1;
+
+  uint8_t *tail_ptr = NULL;
+  if (tail_ram_bytes > 0) {
+    tail_ptr = mmap(NULL, (size_t)tail_ram_bytes, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tail_ptr == MAP_FAILED) {
+      perror("mmap tail RAM");
+      return 1;
+    }
+    if (set_memory_region(vm_fd, 3, model_base + mapped_bytes, tail_ram_bytes, tail_ptr, 0) < 0)
+      return 1;
+  }
+
   uint64_t entry = 0;
-  if (load_elf32(kernel_path, low_ram, model_base, &entry) < 0)
+  if (load_elf32(kernel_path, low_ram, LOW_RAM_BYTES, &entry) < 0)
     return 1;
-  if (load_blob(tokens_path, low_ram + token_base, model_base - token_base, 1) < 0)
+  if (tokens_path != NULL &&
+      load_blob(tokens_path, low_ram + token_base, LOW_RAM_BYTES - token_base, 1) < 0)
     return 1;
-  if (tail_path != NULL && load_blob(tail_path, slot2_ptr, low_high_bytes, 0) < 0)
+  if (tail_path != NULL && (tail_ptr == NULL || load_blob(tail_path, tail_ptr, tail_ram_bytes, 0) < 0))
     return 1;
 
   memset(low_ram + MULTIBOOT_INFO_ADDR, 0, 128);
@@ -735,6 +909,12 @@ int main(int argc, char **argv) {
   }
 
   g_vcpus[0].thread = pthread_self();
+  if (avail_cpus >= vcpus) {
+    cpu_set_t set0;
+    CPU_ZERO(&set0);
+    CPU_SET(cpu_ids[0], &set0);
+    (void)pthread_setaffinity_np(g_vcpus[0].thread, sizeof(set0), &set0);
+  }
   int started_aps = 0;
   for (int i = 1; i < vcpus; i++) {
     int rc = pthread_create(&g_vcpus[i].thread, NULL, vcpu_loop, &g_vcpus[i]);
@@ -750,6 +930,12 @@ int main(int argc, char **argv) {
         pthread_join(g_vcpus[j].thread, NULL);
       }
       return 1;
+    }
+    if (avail_cpus >= vcpus) {
+      cpu_set_t seti;
+      CPU_ZERO(&seti);
+      CPU_SET(cpu_ids[i], &seti);
+      (void)pthread_setaffinity_np(g_vcpus[i].thread, sizeof(seti), &seti);
     }
     started_aps++;
   }

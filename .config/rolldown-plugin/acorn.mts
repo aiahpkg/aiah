@@ -19,14 +19,17 @@ export function acornWasmPlugin(): Plugin {
   const binary = readFileSync(path.join(path.dirname(entry), 'acorn.wasm'))
   return {
     name: 'acorn-wasm-browser',
-    transform(code, id) {
-      if (id !== entry) {
-        return undefined
-      }
-      return {
-        __proto__: null,
-        code: inlineAcornWasm(code, binary),
-      }
+    transform: {
+      cache: true,
+      handler(code, id) {
+        if (id !== entry) {
+          return undefined
+        }
+        return {
+          __proto__: null,
+          code: inlineAcornWasm(code, binary),
+        }
+      },
     },
   }
 }

@@ -20,6 +20,8 @@ export const IDENTITY_PROMPT =
   'What model are you? Answer with just the model name.'
 
 const KNOWN_MODELS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/qwen\s*3\.5/i, 'Qwen 3.5'],
+  [/qwen/i, 'Qwen'],
   [/gemma\s*4/i, 'Gemma 4'],
   [/gemma/i, 'Gemma'],
   [/gemini\s*nano/i, 'Gemini Nano'],

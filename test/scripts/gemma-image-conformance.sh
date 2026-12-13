@@ -16,11 +16,11 @@ check_mode() {
   container=$(docker run -d -p 127.0.0.1::8080 \
     -e "AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache" -v "$model:/model.gguf:ro" "$image" \
     --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t 2 -c 4096 -np 1 \
-    --reasoning-budget 0 --chat-template-kwargs '{"enable_thinking":false}')
+    --reasoning-budget 256)
   endpoint="http://$(docker port "$container" 8080/tcp)"
   for ((attempt=0; attempt<90; attempt++)); do
     if curl -fsS --max-time 1 "$endpoint/health" >/dev/null 2>&1; then
-      echo "Checking Gemma response with AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache"
+      echo "Checking Qwen3.5 response with AIAH_KEEP_MODEL_FILE_CACHE=$keep_cache"
       python3 "$root/gemma-response.py" "$endpoint/v1"
       python3 "$root/gemma-response.py" "$endpoint/v1"
       cleanup

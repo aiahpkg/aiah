@@ -1,17 +1,17 @@
 /**
  * @file Browser-safe GGUF v2/v3 header parser, chunk download planner, and
- *   WebGPU buffer slicer for streaming Gemma weights into the browser without
+ *   WebGPU buffer slicer for streaming model weights into the browser without
  *   exceeding WebGPU's 256 MiB maxBufferSize / 128 MiB storage binding limits.
  */
 
 export const GGUF_MAGIC = 0x46_55_47_47 // 'GGUF' little-endian
 export const GGUF_DEFAULT_ALIGNMENT = 32
-export const DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024 // 32 MiB (matches gemma.pin)
+export const DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024 // 32 MiB (matches model.pin)
 export const MAX_WEBGPU_CHUNK_BYTES = 256 * 1024 * 1024 // 256 MiB WebGPU default maxBufferSize
 export const DEFAULT_MAX_BINDING_BYTES = 128 * 1024 * 1024 // 128 MiB WebGPU default maxStorageBufferBindingSize
 
 /**
- * GGML tensor quantization types used by Gemma GGUF checkpoints.
+ * GGML tensor quantization types used by Aiah GGUF checkpoints.
  */
 export const GGML_TYPE = {
   BF16: 30,
@@ -97,17 +97,25 @@ export interface TensorBufferPlan {
   readonly slices: readonly TensorBufferSlice[]
 }
 
-export interface GemmaModelConfig {
+export interface GgufModelConfig {
   readonly architecture: string
   readonly blockCount: number
   readonly embeddingLength: number
   readonly feedForwardLength: number
+  readonly fullAttentionInterval: number
   readonly headCount: number
   readonly headCountKv: number
+  readonly headDim: number
   readonly perLayerEmbeddingLength: number
   readonly rmsNormEps: number
+  readonly ropeDimCount: number
   readonly ropeTheta: number
   readonly slidingWindow: number
+  readonly ssmConvKernel: number
+  readonly ssmGroupCount: number
+  readonly ssmInnerSize: number
+  readonly ssmStateSize: number
+  readonly ssmTimeStepRank: number
   readonly vocabSize: number
 }
 
@@ -355,7 +363,7 @@ export function parseGgufHeader(bytes: Uint8Array): GgufHeader {
 
 /**
  * Splits a total model byte length into bounded download chunks (e.g. 32 MiB
- * matching `gemma.pin` or 256 MiB matching WebGPU's `maxBufferSize` ceiling).
+ * matching `model.pin` or 256 MiB matching WebGPU's `maxBufferSize` ceiling).
  */
 export function planModelChunks(
   totalBytes: number,
@@ -492,60 +500,153 @@ function readNumericMeta(
   return fallback
 }
 
+const QWEN35_DEFAULTS = {
+  blockCount: 32,
+  embeddingLength: 2560,
+  feedForwardLength: 9216,
+  fullAttentionInterval: 4,
+  headCount: 16,
+  headCountKv: 4,
+  headDim: 256,
+  perLayerEmbeddingLength: 0,
+  ropeDimCount: 64,
+  ropeTheta: 10_000_000,
+  slidingWindow: 0,
+  ssmConvKernel: 4,
+  ssmGroupCount: 16,
+  ssmInnerSize: 4096,
+  ssmStateSize: 128,
+  ssmTimeStepRank: 32,
+  vocabSize: 248_320,
+} as const
+
+const GEMMA4_DEFAULTS = {
+  blockCount: 35,
+  embeddingLength: 1536,
+  feedForwardLength: 6144,
+  fullAttentionInterval: 0,
+  headCount: 8,
+  headCountKv: 1,
+  headDim: 0,
+  perLayerEmbeddingLength: 256,
+  ropeDimCount: 0,
+  ropeTheta: 1_000_000,
+  slidingWindow: 512,
+  ssmConvKernel: 0,
+  ssmGroupCount: 0,
+  ssmInnerSize: 0,
+  ssmStateSize: 0,
+  ssmTimeStepRank: 0,
+  vocabSize: 262_144,
+} as const
+
 /**
- * Extracts Gemma architecture hyperparameters from parsed GGUF metadata.
+ * Extracts model architecture hyperparameters from parsed GGUF metadata.
+ * Defaults to Aiah's pinned Qwen3.5-4B Q6_K configuration when keys are
+ * omitted.
  */
-export function extractGemmaConfig(header: GgufHeader): GemmaModelConfig {
+export function extractModelConfig(header: GgufHeader): GgufModelConfig {
   const arch =
     typeof header.metadata['general.architecture'] === 'string'
       ? header.metadata['general.architecture']
-      : 'gemma4'
+      : 'qwen35'
   const prefix = `${arch}.`
+  const defaults = arch.startsWith('gemma') ? GEMMA4_DEFAULTS : QWEN35_DEFAULTS
   const tokens = header.metadata['tokenizer.ggml.tokens']
-  const vocabSize = Array.isArray(tokens) ? tokens.length : 262_144
+  const vocabSize = Array.isArray(tokens) ? tokens.length : defaults.vocabSize
+
+  const embeddingLength = readNumericMeta(
+    header.metadata,
+    [`${prefix}embedding_length`],
+    defaults.embeddingLength,
+  )
+  const headCount = readNumericMeta(
+    header.metadata,
+    [`${prefix}attention.head_count`],
+    defaults.headCount,
+  )
+  const fallbackHeadDim =
+    defaults.headDim || Math.floor(embeddingLength / Math.max(1, headCount))
+  const headDim = readNumericMeta(
+    header.metadata,
+    [`${prefix}attention.key_length`],
+    fallbackHeadDim,
+  )
 
   return {
     architecture: arch,
-    blockCount: readNumericMeta(header.metadata, [`${prefix}block_count`], 35),
-    embeddingLength: readNumericMeta(
+    blockCount: readNumericMeta(
       header.metadata,
-      [`${prefix}embedding_length`],
-      1536,
+      [`${prefix}block_count`],
+      defaults.blockCount,
     ),
+    embeddingLength,
     feedForwardLength: readNumericMeta(
       header.metadata,
       [`${prefix}feed_forward_length`],
-      6144,
+      defaults.feedForwardLength,
     ),
-    headCount: readNumericMeta(
+    fullAttentionInterval: readNumericMeta(
       header.metadata,
-      [`${prefix}attention.head_count`],
-      8,
+      [`${prefix}full_attention_interval`],
+      defaults.fullAttentionInterval,
     ),
+    headCount,
     headCountKv: readNumericMeta(
       header.metadata,
       [`${prefix}attention.head_count_kv`],
-      1,
+      defaults.headCountKv,
     ),
+    headDim,
     perLayerEmbeddingLength: readNumericMeta(
       header.metadata,
       [`${prefix}embedding_length_per_layer_input`],
-      256,
+      defaults.perLayerEmbeddingLength,
     ),
     rmsNormEps: readNumericMeta(
       header.metadata,
       [`${prefix}attention.layer_norm_rms_epsilon`],
       1e-6,
     ),
+    ropeDimCount: readNumericMeta(
+      header.metadata,
+      [`${prefix}rope.dimension_count`],
+      defaults.ropeDimCount || headDim,
+    ),
     ropeTheta: readNumericMeta(
       header.metadata,
       [`${prefix}rope.freq_base`],
-      1_000_000,
+      defaults.ropeTheta,
     ),
     slidingWindow: readNumericMeta(
       header.metadata,
       [`${prefix}attention.sliding_window`],
-      512,
+      defaults.slidingWindow,
+    ),
+    ssmConvKernel: readNumericMeta(
+      header.metadata,
+      [`${prefix}ssm.conv_kernel`],
+      defaults.ssmConvKernel,
+    ),
+    ssmGroupCount: readNumericMeta(
+      header.metadata,
+      [`${prefix}ssm.group_count`],
+      defaults.ssmGroupCount,
+    ),
+    ssmInnerSize: readNumericMeta(
+      header.metadata,
+      [`${prefix}ssm.inner_size`],
+      defaults.ssmInnerSize,
+    ),
+    ssmStateSize: readNumericMeta(
+      header.metadata,
+      [`${prefix}ssm.state_size`],
+      defaults.ssmStateSize,
+    ),
+    ssmTimeStepRank: readNumericMeta(
+      header.metadata,
+      [`${prefix}ssm.time_step_rank`],
+      defaults.ssmTimeStepRank,
     ),
     vocabSize,
   }

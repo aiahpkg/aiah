@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-pin="$AIAH_ROOT/scripts/smolmaxxing/gemma.pin"
+pin="$AIAH_ROOT/scripts/smolmaxxing/model.pin"
+if [[ -n ${GITHUB_PATH:-} && -n ${AIAH_NODE:-} ]]; then
+  echo "$(dirname "$AIAH_NODE")" >> "$GITHUB_PATH"
+fi
 { read -r repo; read -r revision; read -r filename; read -r digest; } < "$pin"
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
 key="aiah-gguf-v1-$digest"
@@ -11,7 +14,11 @@ if [[ ${1:-} == save ]]; then
   if [[ -n ${STATE_metal_pid:-} ]]; then
     kill -- -"$STATE_metal_pid" >/dev/null 2>&1 || kill "$STATE_metal_pid" >/dev/null 2>&1 || true
     # Include timings and token counts for diagnosing client deadlines.
-    grep -E '^metal-generation |^Error: Gemma guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
+    grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
+  fi
+  if [[ -n ${STATE_metal_bin_save_dir:-} && -n ${STATE_metal_bin_key:-} && -d ${STATE_metal_bin_save_dir:-} ]]; then
+    "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_bin_key" --path "$STATE_metal_bin_save_dir" || true
+    rm -rf -- "$STATE_metal_bin_save_dir"
   fi
   if [[ -n ${STATE_metal_prefix_cache:-} && -n ${STATE_metal_prefix_key:-} && -d ${STATE_metal_prefix_cache:-} ]]; then
     post_sig=$(find "$STATE_metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
@@ -117,7 +124,7 @@ kvm_build_pid=''
 udev_pid=''
 prefix_restore_pid=''
 rt_restore_pid=''
-if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@sinclair/typebox ]]; then
+if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
   (
     cd "$AIAH_ROOT"
     rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
@@ -126,9 +133,11 @@ if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_module
     rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
     rm -f "$rt_out"
     if [[ "${rt_hit:-false}" != "true" ]]; then
+      tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
+      sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
       npm install --no-save --ignore-scripts --no-audit --no-fund \
-        "$("$AIAH_NODE" -p "const p=require('./package.json').dependencies; '@sinclair/typebox@'+p['@sinclair/typebox']")" \
-        "$("$AIAH_NODE" -p "const p=require('./package.json').dependencies; '@socketsecurity/lib@'+p['@socketsecurity/lib']")"
+        "@sinclair/typebox@${tb_ver:-0.34.52}" \
+        "@socketsecurity/lib@${sl_ver:-7.1.0}"
       "$AIAH_NODE" .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
     fi
   ) &
@@ -142,8 +151,17 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
   echo "metal_docker_config=$metal_docker_config" >> "$GITHUB_STATE"
   metal_bin_dir="$RUNNER_TEMP/aiah-metal-bin"
   bin_key="aiah-metal-bin-v1-$(sha256sum "$AIAH_ROOT/scripts/boot/metal/guest.pin" "$AIAH_ROOT/scripts/boot/metal/aiah-kvm.c" "$AIAH_ROOT/scripts/boot/metal/elf32-loader.h" "$AIAH_ROOT/scripts/boot/metal/fuzz-kvm-elf.c" | sha256sum | awk '{print $1}')"
-  "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
+  bin_out=$(mktemp)
+  GITHUB_OUTPUT="$bin_out" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/restore.mts" --key "$bin_key" --path "$metal_bin_dir" || true
+  bin_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$bin_out" | tail -n 1)
+  rm -f "$bin_out"
   mkdir -p "$metal_bin_dir"
+  if [[ "${bin_hit:-false}" != "true" ]]; then
+    {
+      echo "metal_bin_save_dir=$metal_bin_dir"
+      echo "metal_bin_key=$bin_key"
+    } >> "$GITHUB_STATE"
+  fi
   if [[ -x $metal_bin_dir/aiah-kvm ]]; then
     metal_kvm="$metal_bin_dir/aiah-kvm"
   elif command -v gcc >/dev/null && [[ -f $AIAH_ROOT/scripts/boot/metal/aiah-kvm.c ]]; then
@@ -169,7 +187,7 @@ if [[ ${INPUT_SERVE:-false} == true && ${INPUT_RUNTIME:-llama-server} == metal ]
 fi
 if [[ -n $metal_dir && ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
   # Fetch verifies the model ranges while downloading directly into the guest mount.
-  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/gemma.mts" fetch "$metal_dir"
+  AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir"
   cached="$metal_dir/model.gguf"
 elif ! valid; then
   restored=false
@@ -205,8 +223,12 @@ if [[ -n $metal_dir ]]; then
     pre_sig=$(find "$metal_prefix_cache" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
     echo "metal_prefix_sig=$pre_sig" >> "$GITHUB_STATE"
   fi
-  if [[ ! -f $metal_dir/gemma.elf ]]; then
-    DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/gemma.mts" prepare "$metal_dir" "$cached"
+  if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
+    DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+  fi
+  if [[ "${bin_hit:-false}" != "true" ]]; then
+    [[ -f $metal_dir/aiah-metal.elf ]] && cp -f "$metal_dir/aiah-metal.elf" "$metal_bin_dir/aiah-metal.elf" || true
+    [[ -f $metal_dir/aiah-metal-tokenizer ]] && cp -f "$metal_dir/aiah-metal-tokenizer" "$metal_bin_dir/aiah-metal-tokenizer" || true
   fi
   # The private weights filesystem is mounted noexec.
   metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")
@@ -236,8 +258,7 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
   if [[ ${INPUT_WARMUP:-true} == false ]]; then warmup_args+=(--no-warmup); fi
   start_ms=$(date +%s%3N)
   id=$(docker run -d -p 127.0.0.1::8080 -v "$cached:/model.gguf:ro" "$INPUT_IMAGE" \
-    --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t "$(nproc)" -c "$context" -np 1 --reasoning-budget 0 ${warmup_args[@]+"${warmup_args[@]}"} \
-    --chat-template-kwargs '{"enable_thinking":false}')
+    --jinja --host 0.0.0.0 --port 8080 -m /model.gguf -t "$(nproc)" -c "$context" -np 1 --reasoning-budget 256 ${warmup_args[@]+"${warmup_args[@]}"})
   echo "container=$id" >> "$GITHUB_STATE"
   port=$(docker port "$id" 8080/tcp)
   endpoint="http://$port"

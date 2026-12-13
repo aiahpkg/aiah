@@ -285,10 +285,10 @@ speed guarantee. The review fit check enforces this prompt budget for both
 its conservative byte estimate and Gemma's native token count. The
 `AIAH_CONTEXT` repository variable can override the focused default up to the
 model limit. Ordinary Pullfrog prompts keep the generic 32,768-token default.
-The shared Gemma action defaults to 4,096 tokens. The pinned Gemma 4 E2B GGUF
-supports up to 131,072 tokens, though that maximum is too slow for routine CI
+The shared model action defaults to 4,096 tokens. The pinned Qwen3.5-4B `Q6_K` GGUF
+supports up to 262,144 tokens, though that maximum is too slow for routine CI
 reviews.
-[Gemma model card](https://huggingface.co/google/gemma-4-E2B-it#models-overview)
+[Qwen3.5-4B GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF)
 
 On 2026-11-22, context stress tests on fresh two-core `ubuntu-24.04` runners
 measured time to first text with prompt caching disabled. A 511-token prompt

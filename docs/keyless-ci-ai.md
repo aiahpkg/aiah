@@ -16,8 +16,8 @@ to a hosted service or require provider API keys.
 
 ## Provisioning
 
-Use the pinned on-disk Gemma model with a loopback `llama-server`. The
-[Gemma preparation action](../.github/actions/prepare-gemma/action.yml)
+Use the pinned on-disk Qwen3.5-4B `Q6_K` model with a loopback `llama-server`. The
+[model preparation action](../.github/actions/prepare-gemma/action.yml)
 downloads the pinned GGUF and starts a job-scoped server. The [runtime guide](smolmaxxing.md)
 covers image selection, parallel downloads, and model caching.
 
@@ -32,7 +32,7 @@ Measure a model/backend combination with `pnpm run bench`. Treat the result as
 specific to the model, prompt, runtime, and hardware tested. A passing local
 benchmark does not guarantee the same backend is available on every CI runner.
 
-## Run Gemma in GitHub Actions
+## Run local models in GitHub Actions
 
 Use `./.github/actions/prepare-gemma` with `serve: 'true'`. Pass its `endpoint`
 output to the next step or set `AIAH_LLAMA_URL` to the same URL without the
@@ -45,7 +45,7 @@ automation reviews select metal by default, as does supervised repair with
 standalone OpenCode v2. Manual runs can select either
 runtime. An explicit automation server image selects `llama-server` on scheduled and PR runs. The job exposes a loopback endpoint
 and cleans up the processes, model mount, and temporary credentials on exit.
-See [Gemma boot](gemma-boot.md) for local setup and verification.
+See [Bare-metal boot](gemma-boot.md) for local setup and verification.
 
 ## Set up the PR bot and Release bot
 

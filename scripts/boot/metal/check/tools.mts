@@ -35,7 +35,7 @@ async function post(path: string, body: object) {
       'content-type': 'application/json',
       'anthropic-version': '2023-06-01',
     },
-    body: JSON.stringify({ model: 'llama-server', max_tokens: 120, ...body }),
+    body: JSON.stringify({ model: 'llama-server', max_tokens: 384, ...body }),
     signal: AbortSignal.timeout(120_000),
   })
   const result = await response.json()
@@ -88,7 +88,7 @@ try {
       messages,
       tools,
       tool_choice: 'required',
-      max_tokens: 120,
+      max_tokens: 384,
       stream: true,
     }),
     signal: AbortSignal.timeout(120_000),

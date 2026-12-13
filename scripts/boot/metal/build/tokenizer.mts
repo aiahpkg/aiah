@@ -1,5 +1,6 @@
 // Build the host executable that renders chats and handles vocabulary tokens.
 import { execFileSync } from 'node:child_process'
+import { availableParallelism } from 'node:os'
 import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -40,7 +41,7 @@ export async function buildTokenizer(tree: string, output: string) {
         '--target',
         'aiah-metal-tokenizer',
         '--parallel',
-        process.env.CMAKE_BUILD_PARALLEL_LEVEL || '2',
+        process.env.CMAKE_BUILD_PARALLEL_LEVEL || String(availableParallelism()),
       ],
       { stdio: 'inherit' },
     )

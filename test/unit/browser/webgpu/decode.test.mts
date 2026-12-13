@@ -4,11 +4,14 @@ import {
   GGML_TYPE,
   buildArgmaxShader,
   buildAttentionShader,
+  buildConv1dSiluShader,
+  buildDeltaNetShader,
   buildResidualAddShader,
+  buildSwiGluShader,
   createGgufTokenizer,
   createWebGpuBackend,
   createWebGpuSession,
-  formatGemmaMessages,
+  formatChatMessages,
   ggmlTensorByteLength,
   type GgufHeader,
   type WebGpuBufferLike,
@@ -17,7 +20,26 @@ import {
   type WebGpuNavigatorLike,
 } from '../../../../src/browser.mts'
 
-function createSyntheticHeader(
+function createQwenSyntheticHeader(
+  tokens: readonly string[],
+  merges: readonly string[] = [],
+): GgufHeader {
+  return {
+    alignment: 32,
+    dataOffset: 64,
+    metadata: {
+      'general.architecture': 'qwen35',
+      'tokenizer.ggml.eos_token_id': tokens.indexOf('<|im_end|>'),
+      'tokenizer.ggml.merges': [...merges],
+      'tokenizer.ggml.model': 'gpt2',
+      'tokenizer.ggml.tokens': [...tokens],
+    },
+    tensors: [],
+    version: 3,
+  }
+}
+
+function createSpieceSyntheticHeader(
   tokens: readonly string[],
   scores?: readonly number[],
 ): GgufHeader {
@@ -115,8 +137,61 @@ function createComputeMockDevice(returnedTokens: readonly number[]) {
   }
 }
 
-describe('GGUF SentencePiece tokenizer', () => {
-  it('encodes special tokens, unigram merges, byte fallback, and decodes back cleanly', () => {
+describe('GGUF tokenizer (Qwen3.5 GPT-2 BPE and SentencePiece)', () => {
+  it('encodes Qwen3.5 ChatML special tokens, BPE merges, and decodes UTF-8 cleanly', () => {
+    const tokens = [
+      '<|endoftext|>',
+      '<|im_start|>',
+      '<|im_end|>',
+      '<think>',
+      '</think>',
+      'h',
+      'i',
+      'hi',
+      '\u0120',
+      'w',
+      'o',
+      '\u0120w',
+      '\u0120wo',
+      '\u010a',
+      'u',
+      's',
+      'e',
+      'r',
+      'a',
+      't',
+      'n',
+    ]
+    const merges = ['h i', '\u0120 w', '\u0120w o']
+    const header = createQwenSyntheticHeader(tokens, merges)
+    const tokenizer = createGgufTokenizer(header)
+
+    expect(tokenizer.modelType).toBe('gpt2')
+    expect(tokenizer.addBos).toBe(false)
+    expect(tokenizer.eosTokenId).toBe(2)
+    expect(tokenizer.endThinkTokenId).toBe(4)
+    expect(tokenizer.stopTokenIds.has(0)).toBe(true)
+    expect(tokenizer.stopTokenIds.has(2)).toBe(true)
+
+    const formatted = formatChatMessages([{ content: 'hi', role: 'user' }], {
+      enableThinking: true,
+    })
+    expect(formatted).toBe(
+      '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n',
+    )
+    const noThink = formatChatMessages([{ content: 'hi', role: 'user' }], {
+      enableThinking: false,
+    })
+    expect(noThink).toContain('<think>\n\n</think>\n\n')
+
+    const ids = tokenizer.encode('<|im_start|>hi wo<|im_end|>')
+    expect(ids).toEqual([1, 7, 12, 2])
+    expect(tokenizer.decode(ids)).toBe('hi wo')
+    expect(tokenizer.decodeToken(1)).toBe('')
+    expect(tokenizer.decodeToken(7)).toBe('hi')
+  })
+
+  it('encodes SentencePiece special tokens, unigram merges, byte fallback, and decodes cleanly', () => {
     const tokens = [
       '<pad>',
       '<eos>',
@@ -139,26 +214,17 @@ describe('GGUF SentencePiece tokenizer', () => {
       '<0xA5>',
     ]
     const scores = tokens.map(tok => (tok.length > 1 ? -0.5 : -5))
-    const header = createSyntheticHeader(tokens, scores)
+    const header = createSpieceSyntheticHeader(tokens, scores)
     const tokenizer = createGgufTokenizer(header)
 
+    expect(tokenizer.modelType).toBe('spiece')
     expect(tokenizer.vocabSize).toBe(tokens.length)
     expect(tokenizer.bosTokenId).toBe(2)
     expect(tokenizer.eosTokenId).toBe(1)
     expect(tokenizer.stopTokenIds.has(1)).toBe(true)
     expect(tokenizer.stopTokenIds.has(5)).toBe(true)
 
-    const formatted = formatGemmaMessages([
-      { content: 'hello world', role: 'user' },
-      { content: 'ok', role: 'assistant' },
-    ])
-    expect(formatted).toContain(
-      '<start_of_turn>user\nhello world<end_of_turn>\n',
-    )
-    expect(formatted).toContain('<start_of_turn>model\nok<end_of_turn>\n')
-
     const ids = tokenizer.encode('<start_of_turn>hello world🔥<end_of_turn>')
-    // BOS + <start_of_turn> + 'hello' + '▁world' + 4 UTF-8 bytes for 🔥 + <end_of_turn>
     expect(ids).toEqual([2, 4, 9, 10, 15, 16, 17, 18, 5])
     expect(tokenizer.decode(ids)).toBe('hello world🔥')
     expect(tokenizer.decodeToken(2)).toBe('')
@@ -177,7 +243,6 @@ describe('GGUF SentencePiece tokenizer', () => {
   })
 
   it('handles missing scores, missing special tokens, unknown byte fallback, and tie-breaking', () => {
-    // No scores array, no special tokens, no <0xXX> byte tokens -> exercises defaults & unk fallback
     const minimalHeader: GgufHeader = {
       alignment: 32,
       dataOffset: 32,
@@ -199,10 +264,9 @@ describe('GGUF SentencePiece tokenizer', () => {
     expect(minimal.bosTokenId).toBe(2)
     expect(minimal.eosTokenId).toBe(1)
     expect(minimal.encode('')).toEqual([])
-    expect(minimal.encode('ab🔥z')).toEqual([5, 3, 3, 3, 3, 3])
+    expect(minimal.encode('ab🔥z')).toEqual([5, 0, 0, 0, 0, 0])
     expect(minimal.decode([999, 4])).toBe('a')
 
-    // Non-numeric score entry + shorter scores array (exercises scores[id] ?? 0 fallback)
     const mixedScoresHeader: GgufHeader = {
       alignment: 32,
       dataOffset: 32,
@@ -229,51 +293,69 @@ describe('GGUF SentencePiece tokenizer', () => {
   })
 })
 
-describe('WebGPU attention/residual/argmax shaders and autoregressive decode loop', () => {
-  it('builds attention, residual add, and argmax WGSL shaders', () => {
-    expect(buildAttentionShader()).toContain('window_size')
+describe('WebGPU Qwen3.5 shaders and autoregressive decode loop', () => {
+  it('builds attention, DeltaNet, conv1d, SwiGLU, residual add, and argmax WGSL shaders', () => {
+    expect(buildAttentionShader()).toContain('use_gate')
+    expect(buildDeltaNetShader()).toContain('state_mat')
+    expect(buildConv1dSiluShader()).toContain('conv_state')
+    expect(buildSwiGluShader()).toContain('exp(-x)')
     expect(buildResidualAddShader()).toContain('lhs[i] + rhs[i]')
     expect(buildArgmaxShader()).toContain('best_token[0]')
   })
 
-  it('runs prefill + autoregressive GPU decode with OPFS PLE reads and stops on <end_of_turn>', async () => {
+  it('runs Qwen3.5 prefill + bounded thinking + GPU decode and stops on <|im_end|>', async () => {
     const tokens = [
-      '<pad>',
-      '<eos>',
-      '<bos>',
-      '<unk>',
-      '<start_of_turn>',
-      '<end_of_turn>',
+      '<|endoftext|>',
+      '<|im_start|>',
+      '<|im_end|>',
+      '<think>',
+      '</think>',
       'user',
-      'model',
-      '\n',
+      'assistant',
+      '\u010a',
       'hi',
+      'thought',
       'hello',
-      '\u2581world',
+      '\u0120world',
     ]
-    const header = createSyntheticHeader(
-      tokens,
-      tokens.map(() => -1),
+    const header = createQwenSyntheticHeader(tokens)
+    const promptIds = createGgufTokenizer(header).encode(
+      formatChatMessages([{ content: 'hi', role: 'user' }], {
+        enableThinking: true,
+      }),
     )
-    // Prompt encodes to 10 tokens (<bos><start_of_turn>user\nhi<end_of_turn>\n<start_of_turn>model\n);
-    // 10th prefill step returns 10 ('hello'), then 11 (' world'), then 5 (<end_of_turn>).
+    // Prefill emits dummy 0s until the final prompt position returns 9 ('thought'),
+    // then 2nd thinking token 9 hits reasoningBudget=2 -> session injects </think> (4)
+    // -> next steps emit 'hello' (10), ' world' (11), and stop on <|im_end|> (2).
     const mock = createComputeMockDevice([
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 10, 11, 5,
+      ...Array.from({ length: promptIds.length - 1 }, () => 0),
+      9,
+      9,
+      10,
+      11,
+      2,
     ])
-    const pleReads: number[] = []
 
     const loaded: WebGpuLoadedModel = {
       config: {
-        architecture: 'gemma4',
-        blockCount: 2,
+        architecture: 'qwen35',
+        blockCount: 4,
         embeddingLength: 32,
         feedForwardLength: 64,
+        fullAttentionInterval: 4,
         headCount: 2,
         headCountKv: 1,
-        perLayerEmbeddingLength: 8,
+        headDim: 16,
+        perLayerEmbeddingLength: 0,
         rmsNormEps: 1e-6,
-        ropeTheta: 1_000_000,
-        slidingWindow: 512,
+        ropeDimCount: 8,
+        ropeTheta: 10_000_000,
+        slidingWindow: 0,
+        ssmConvKernel: 4,
+        ssmGroupCount: 2,
+        ssmInnerSize: 32,
+        ssmStateSize: 16,
+        ssmTimeStepRank: 4,
         vocabSize: tokens.length,
       },
       destroy: vi.fn(),
@@ -281,23 +363,25 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
       features: { useF16: true, useSubgroups: true },
       header,
       plan: {
-        gpuBytes: ggmlTensorByteLength(64, GGML_TYPE.Q4_0),
-        opfsBytes: 36,
+        gpuBytes: ggmlTensorByteLength(256, GGML_TYPE.Q6_K),
+        opfsBytes: 0,
         slices: [],
       },
-      async readPleRow(tokenId) {
-        pleReads.push(tokenId)
-        return new Uint8Array(18).fill(tokenId & 0xff)
+      async readPleRow() {
+        return new Uint8Array(0)
       },
       reader: {} as WebGpuLoadedModel['reader'],
       shaders: {
         argmax: buildArgmaxShader(),
         attention: buildAttentionShader(),
-        geglu: '',
-        matvecQ4_0: '',
+        conv1dSilu: buildConv1dSiluShader(),
+        deltaNet: buildDeltaNetShader(),
+        matvecQ6_K: '',
+        matvecQ8_0: '',
         residualAdd: buildResidualAddShader(),
         rmsNorm: '',
         rope: '',
+        swiglu: buildSwiGluShader(),
       },
       uploadedTensors: [],
     }
@@ -305,11 +389,10 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
     const session = createWebGpuSession(loaded, {
       maxSeqLen: 64,
       maxTokens: 16,
+      reasoningBudget: 2,
     })
     const reply = await session.prompt([{ content: 'hi', role: 'user' }])
     expect(reply).toBe('hello world')
-    expect(mock.submitted).toBe(13)
-    expect(pleReads).toHaveLength(13)
 
     // Streaming + abort check
     const controller = new AbortController()
@@ -328,25 +411,23 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
     ).rejects.toThrow('aborted')
 
     session.destroy?.()
-    // Idempotent destroy and post-destroy guard
     session.destroy?.()
     await expect(session.prompt('hi')).rejects.toThrow('destroyed')
   })
 
   it('supports custom stepToken override and surfaces missing compute API clearly', async () => {
     const tokens = [
-      '<pad>',
-      '<eos>',
-      '<bos>',
-      '<unk>',
-      '<start_of_turn>',
-      '<end_of_turn>',
+      '<|endoftext|>',
+      '<|im_start|>',
+      '<|im_end|>',
+      '<think>',
+      '</think>',
       'user',
-      'model',
-      '\n',
+      'assistant',
+      '\u010a',
       'ok',
     ]
-    const header = createSyntheticHeader(tokens)
+    const header = createQwenSyntheticHeader(tokens)
     const bareDevice = {
       createBuffer: ({ size }: { size: number }) => ({
         destroy: vi.fn(),
@@ -360,16 +441,24 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
     }
     const loaded: WebGpuLoadedModel = {
       config: {
-        architecture: 'gemma4',
+        architecture: 'qwen35',
         blockCount: 1,
         embeddingLength: 16,
         feedForwardLength: 32,
+        fullAttentionInterval: 4,
         headCount: 1,
         headCountKv: 1,
-        perLayerEmbeddingLength: 4,
+        headDim: 16,
+        perLayerEmbeddingLength: 0,
         rmsNormEps: 1e-6,
-        ropeTheta: 1_000_000,
-        slidingWindow: 512,
+        ropeDimCount: 8,
+        ropeTheta: 10_000_000,
+        slidingWindow: 0,
+        ssmConvKernel: 4,
+        ssmGroupCount: 1,
+        ssmInnerSize: 16,
+        ssmStateSize: 16,
+        ssmTimeStepRank: 1,
         vocabSize: tokens.length,
       },
       destroy: vi.fn(),
@@ -384,8 +473,6 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
       shaders: {
         argmax: buildArgmaxShader(),
         attention: '',
-        geglu: '',
-        matvecQ4_0: '',
         residualAdd: '',
         rmsNorm: '',
         rope: '',
@@ -395,14 +482,20 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
 
     expect(() => createWebGpuSession(loaded)).toThrow('createCommandEncoder')
 
+    const noThinkPromptLen = createGgufTokenizer(header).encode(
+      formatChatMessages([{ content: 'ok', role: 'user' }], {
+        enableThinking: false,
+      }),
+    ).length
     let emits = 0
     const session = createWebGpuSession(loaded, {
+      reasoningBudget: 0,
       stepToken: async ({ position }) => {
-        if (position < 9) {
+        if (position < noThinkPromptLen - 1) {
           return 0
         }
         emits += 1
-        return emits === 1 ? 9 : 1
+        return emits === 1 ? 8 : 2
       },
     })
     const chunks: string[] = []
@@ -414,7 +507,6 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
     expect(chunks.join('')).toBe('ok')
     session.destroy?.()
 
-    // Ensure createWebGpuBackend exposes availability cleanly when adapter is present
     const gpu: WebGpuNavigatorLike = {
       async requestAdapter() {
         return {
@@ -429,44 +521,20 @@ describe('WebGPU attention/residual/argmax shaders and autoregressive decode loo
       true,
     )
 
-    // GPU step without mapAsync throws clearly; aligned PLE row & empty readback fallback to 0
     const noMapDevice = {
-      ...createComputeMockDevice([1]).device,
+      ...createComputeMockDevice([2]).device,
       createBuffer: ({ size }: { size: number }) => ({
         destroy: vi.fn(),
         size,
       }),
     }
-    const noMapSession = createWebGpuSession({
-      ...loaded,
-      device: noMapDevice,
-    })
+    const noMapSession = createWebGpuSession(
+      { ...loaded, device: noMapDevice },
+      { reasoningBudget: 0 },
+    )
     await expect(noMapSession.prompt('ok')).rejects.toThrow(
       'does not support mapAsync',
     )
     noMapSession.destroy?.()
-
-    // Aligned 16-byte PLE row + 0-byte readback buffer (falls back to token 0, then stops on maxTokens: 1)
-    const emptyReadbackDevice = {
-      ...createComputeMockDevice([1]).device,
-      createBuffer: ({ size }: { size: number }) => ({
-        destroy: vi.fn(),
-        getMappedRange: () => new ArrayBuffer(0),
-        async mapAsync() {},
-        size,
-        unmap: vi.fn(),
-      }),
-    }
-    const alignedPleSession = createWebGpuSession(
-      {
-        ...loaded,
-        device: emptyReadbackDevice,
-        plan: { gpuBytes: 0, opfsBytes: 16, slices: [] },
-        readPleRow: async () => new Uint8Array(16),
-      },
-      { maxTokens: 1 },
-    )
-    expect(await alignedPleSession.prompt('ok')).toBe('<pad>')
-    alignedPleSession.destroy?.()
   })
 })

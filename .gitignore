@@ -121,11 +121,14 @@ test-results/
 .env.*
 !/.env.example
 
-# Freestanding Gemma guest sources
+# Freestanding bare-metal guest sources
 !/scripts/boot/metal/*.S
 !/scripts/boot/metal/*.c
 !/scripts/boot/metal/elf32-loader.h
 !/scripts/boot/metal/layout.h
 !/scripts/boot/metal/guest.ld
+!/scripts/boot/metal/kernel/*.h
+!/scripts/boot/metal/kernel/*.c
+!/scripts/boot/metal/kernel/README.md
 !/scripts/boot/metal/tokenizer/CMakeLists.txt
 !/scripts/boot/metal/tokenizer/*.cpp

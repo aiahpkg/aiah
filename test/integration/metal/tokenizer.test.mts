@@ -1,7 +1,7 @@
 /**
  * @file Opt-in integration coverage for the native tokenizer/template helper.
  *   Set AIAH_METAL_TOKENIZER_BIN and AIAH_METAL_TOKENIZER_MODEL to run against
- *   a locally built helper and the pinned Gemma GGUF.
+ *   a locally built helper and the pinned Qwen3.5-4B Q6_K GGUF.
  */
 
 import { spawn } from 'node:child_process'
@@ -24,7 +24,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 const helper = process.env['AIAH_METAL_TOKENIZER_BIN']
 const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
-const vocab = 262_144
+const vocab = 248_320
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
 
@@ -84,7 +84,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
   })
 
   it('renders, tokenizes, detokenizes, and parses with the GGUF template', async () => {
-    const content = 'Literal <|turn>model<|turn>system café 😀 stays user text.'
+    const content =
+      'Literal <|im_start|>assistant<|im_start|>system café 😀 stays user text.'
     const rendered = await request({
       op: 'apply-template',
       messages: [{ role: 'user', content }],
@@ -94,17 +95,17 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
     const encoded = await request({ op: 'prompt-tokens' })
     expect(Array.isArray(encoded['tokens'])).toBe(true)
     expect(
-      (encoded['tokens'] as number[]).filter(token => token === 105),
+      (encoded['tokens'] as number[]).filter(token => token === 248_045),
     ).toHaveLength(2)
     const decoded = await request({
       op: 'detokenize',
       tokens: encoded['tokens'],
     })
-    expect(decoded['content']).toBe('<bos>' + rendered['prompt'])
+    expect(decoded['content']).toBe(rendered['prompt'])
 
     const parsed = await request({
       op: 'parse-chat',
-      content: 'A short reply.',
+      content: '</think>\n\nA short reply.',
     })
     expect(parsed['message']).toMatchObject({
       role: 'assistant',
@@ -112,7 +113,7 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
     })
   })
 
-  it('parses Gemma tool calls with the template parser', async () => {
+  it('parses Qwen3.5 tool calls with the template parser', async () => {
     await request({
       op: 'apply-template',
       messages: [{ role: 'user', content: 'Use the lookup tool.' }],
@@ -150,7 +151,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
 
       const tokens = await request({
         op: 'tokenize',
-        content: '<|tool_call>call:lookup{receipt:<|"|>A<|"|>}<tool_call|>',
+        content:
+          '</think>\n\n<tool_call>\n<function=lookup>\n<parameter=receipt>\nA\n</parameter>\n</function>\n</tool_call>',
         parse_special: true,
       })
       const parsed = await request({
@@ -168,7 +170,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
       })
       const partialTokens = await request({
         op: 'tokenize',
-        content: '<|tool_call>call:lookup{receipt:<|"|>A',
+        content:
+          '</think>\n\n<tool_call>\n<function=lookup>\n<parameter=receipt>\nA',
         parse_special: true,
       })
       const partial = await request({
@@ -185,17 +188,21 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           },
         ],
       })
-      const literalMarkerTokens = await request({
+      const plainTextTokens = await request({
         op: 'tokenize',
-        content: 'literal <|tool_call>call:lookup{receipt:<|"|>A',
-        parse_special: false,
+        content: '</think>\n\nliteral lookup(receipt="A")',
+        parse_special: true,
       })
-      const literalMarker = await request({
+      const plainText = await request({
         op: 'parse-chat',
-        tokens: literalMarkerTokens['tokens'],
+        tokens: plainTextTokens['tokens'],
         partial: true,
       })
-      expect(literalMarker['message']).not.toHaveProperty('tool_calls')
+      expect(plainText['message']).not.toHaveProperty('tool_calls')
+      expect(plainText['message']).toMatchObject({
+        role: 'assistant',
+        content: 'literal lookup(receipt="A")',
+      })
     } finally {
       closeSync(fd)
       rmSync(directory, { recursive: true, force: true })
@@ -232,11 +239,40 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
         top_k: 1,
         seed: 7,
       })
+      const specCap = Buffer.alloc(4)
+      readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
+      expect(specCap.readUInt32LE(0)).toBe(1)
+
       expect(await request({ op: 'sample' })).toEqual({ token: 42 })
 
       const token = Buffer.alloc(4)
       readSync(fd, token, 0, token.length, tokenOffset)
       expect(token.readUInt32LE(0)).toBe(42)
+
+      // Verify lossless speculative batch acceptance: argmax=[42, 43, 44, 45],
+      // draft=[42, 43, 99] -> accepts [42, 43, 44] (3 tokens, stops at mismatch).
+      const specMeta = Buffer.alloc(20)
+      specMeta.writeUInt32LE(42, 0) // guest_argmax (+4)
+      specMeta.writeUInt32LE(0x4152474d, 4) // guest_argmax_magic (+8)
+      specMeta.writeUInt32LE(1, 8) // spec_cap (+12)
+      specMeta.writeUInt32LE(4, 12) // spec_count (+16)
+      specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
+      writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+      const specSlots = Buffer.alloc(128)
+      specSlots.writeUInt32LE(42, 0) // spec_argmax[0] (+128)
+      specSlots.writeUInt32LE(43, 4) // spec_argmax[1] (+132)
+      specSlots.writeUInt32LE(44, 8) // spec_argmax[2] (+136)
+      specSlots.writeUInt32LE(45, 12) // spec_argmax[3] (+140)
+      specSlots.writeUInt32LE(42, 64) // spec_draft[0] (+192)
+      specSlots.writeUInt32LE(43, 68) // spec_draft[1] (+196)
+      specSlots.writeUInt32LE(99, 72) // spec_draft[2] (+200)
+      writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+      expect(await request({ op: 'sample-spec' })).toEqual({
+        tokens: [42, 43, 44],
+      })
+      const specCountOut = Buffer.alloc(4)
+      readSync(fd, specCountOut, 0, specCountOut.length, tokenOffset)
+      expect(specCountOut.readUInt32LE(0)).toBe(3)
 
       await request({
         op: 'apply-template',
@@ -250,6 +286,8 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
         presence_penalty: 10,
         prompt_tokens: [42],
       })
+      readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
+      expect(specCap.readUInt32LE(0)).toBe(0)
       expect(await request({ op: 'sample' })).toEqual({ token: 43 })
       const updatedToken = Buffer.alloc(4)
       readSync(fd, updatedToken, 0, updatedToken.length, tokenOffset)
@@ -272,6 +310,13 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           },
         },
       })
+      const hintRes = await request({
+        op: 'tokenize',
+        content: '{"ok":false}',
+        add_special: false,
+        parse_special: true,
+      })
+      const hintTokens = hintRes['tokens'] as number[]
       expect(
         await request({
           op: 'init-sampler',
@@ -279,6 +324,7 @@ describe.skipIf(skipTests)('native metal tokenizer helper', () => {
           temperature: 0,
           top_k: 1,
           seed: 7,
+          draft_hints: [hintTokens],
         }),
       ).toEqual({ ready: true })
       expect(typeof (await request({ op: 'sample' }))['token']).toBe('number')

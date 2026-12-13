@@ -1,7 +1,8 @@
 import { isMainModule } from '../../src/is-main-module.mts'
 
-// gemma4.context_length in the GGUF revision recorded in gemma.pin.
-export const GEMMA_CONTEXT_LIMIT = 131_072
+// qwen35.context_length in the GGUF revision recorded in model.pin.
+export const MODEL_CONTEXT_LIMIT = 262_144
+export const GEMMA_CONTEXT_LIMIT = MODEL_CONTEXT_LIMIT
 export const FOCUSED_REVIEW_TARGET_MS = 3 * 60 * 1000
 // Aiah's llama backend currently ends each request after 120 seconds. Keep
 // the context within that stricter per-request limit while preserving the
