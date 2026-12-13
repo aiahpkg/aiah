@@ -8,21 +8,37 @@
 // slots 1..4 (out of the 8 demand-paged RAM cache slots in qwen35.c).
 #define AIAH_MAX_CONCURRENT_REQS 4u
 
-// Shared-memory IPC offset for optional future multi-request wave dispatch.
+// Shared-memory IPC offset for live multi-request wave dispatch.
 // Placed strictly after SAMPLER_THINK_BITMAP (65536 + 32768 = 98304) so zero
-// existing SAMPLER_SYNC offsets [0 .. 98303] are disturbed.
+// existing SAMPLER_SYNC offsets [0 .. 98303] are disturbed (32 KiB window
+// 98304..131071, strictly before SAMPLER_DIFF_TRIE at 131072).
 #define AIAH_MULTIREQ_SHM_OFFSET 98304u
 #define AIAH_MULTIREQ_SHM_MAGIC 0x4d525131u // "MRQ1"
+#define AIAH_MULTIREQ_PERSISTENT_SENTINEL 0x4d525131u // "MRQ1"
 #define AIAH_MULTIREQ_SHM_VERSION 1u
 
 #ifdef SAMPLER_SYNC_BASE
 #define SAMPLER_MULTIREQ_BASE (SAMPLER_SYNC_BASE + AIAH_MULTIREQ_SHM_OFFSET)
+#define SAMPLER_MULTIREQ                                                       \
+  ((volatile MultiReqShmPacket *)(uintptr_t)SAMPLER_MULTIREQ_BASE)
 #endif
+
+// Multi-request shared-memory operations.
+enum {
+  AIAH_MULTIREQ_OP_RESET_SLOT = 1u,
+  AIAH_MULTIREQ_OP_RUN_LOCKSTEP = 2u,
+  AIAH_MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3u,
+  AIAH_MULTIREQ_OP_COMMIT_SPEC = 4u,
+  AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5u,
+  AIAH_MULTIREQ_OP_PREFILL_SHARED = 6u,
+};
 
 // Multi-request shared-memory status values.
 enum {
   AIAH_MULTIREQ_STATUS_IDLE = 0u,
+  AIAH_MULTIREQ_STATUS_PENDING = 1u,
   AIAH_MULTIREQ_STATUS_HOST_READY = 1u,
+  AIAH_MULTIREQ_STATUS_DONE = 2u,
   AIAH_MULTIREQ_STATUS_GUEST_DONE = 2u,
   AIAH_MULTIREQ_STATUS_ERROR = 3u,
 };
@@ -76,16 +92,20 @@ _Static_assert(sizeof(MultiReqTable) ==
                "MultiReqTable layout");
 
 // Contiguous lockstep execution plan built from active non-EOS slots.
+// When shared_prefix_len > 0, tokens 0..shared_prefix_len - 1 are read from
+// shared slot 0 / active KV cache while suffix tokens shared_prefix_len..pos
+// live in each request's private RAM slot 1..4 (Shared-Prefix Radix KV).
 typedef struct {
   uint32_t n_active;
   uint32_t req_indices[AIAH_MAX_CONCURRENT_REQS];
   uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
   uint32_t tokens[AIAH_MAX_CONCURRENT_REQS];
   uint32_t positions[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t shared_prefix_len;
 } MultiReqBatchPlan;
 
 _Static_assert(sizeof(MultiReqBatchPlan) ==
-                   4u + 16u * AIAH_MAX_CONCURRENT_REQS,
+                   8u + 16u * AIAH_MAX_CONCURRENT_REQS,
                "MultiReqBatchPlan layout");
 _Static_assert(offsetof(MultiReqBatchPlan, req_indices) == 4u,
                "MultiReqBatchPlan.req_indices offset");
@@ -95,6 +115,39 @@ _Static_assert(offsetof(MultiReqBatchPlan, tokens) == 36u,
                "MultiReqBatchPlan.tokens offset");
 _Static_assert(offsetof(MultiReqBatchPlan, positions) == 52u,
                "MultiReqBatchPlan.positions offset");
+_Static_assert(offsetof(MultiReqBatchPlan, shared_prefix_len) == 68u,
+               "MultiReqBatchPlan.shared_prefix_len offset");
+
+// Maximum packed tokens across all concurrent requests in a speculative wave.
+#define AIAH_MULTIREQ_MAX_SPEC_TOTAL 32u
+#define AIAH_MULTIREQ_MAX_SPEC_PER_REQ 8u
+
+// Flat lockstep speculative batching plan packing 1..4 concurrent requests
+// (each with 1..8 root+draft tokens, total <= 32) into a single shared weight
+// pass with optional Shared-Prefix Radix KV (shared_prefix_len > 0).
+typedef struct {
+  uint32_t n_reqs;
+  uint32_t shared_prefix_len;
+  uint32_t total_tokens;
+  uint32_t reserved;
+  uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t token_offsets[AIAH_MAX_CONCURRENT_REQS];
+  uint32_t tokens[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+  uint32_t positions[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+  uint32_t req_of_tok[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+} MultiReqSpecPlan;
+
+_Static_assert(sizeof(MultiReqSpecPlan) ==
+                   16u + 16u * AIAH_MAX_CONCURRENT_REQS +
+                       12u * AIAH_MULTIREQ_MAX_SPEC_TOTAL,
+               "MultiReqSpecPlan layout");
+_Static_assert(offsetof(MultiReqSpecPlan, slot_ids) == 16u,
+               "MultiReqSpecPlan.slot_ids offset");
+_Static_assert(offsetof(MultiReqSpecPlan, tokens) ==
+                   16u + 16u * AIAH_MAX_CONCURRENT_REQS,
+               "MultiReqSpecPlan.tokens offset");
 
 // Optional shared-memory IPC header at SAMPLER_MULTIREQ_BASE (96 bytes).
 typedef struct {
@@ -122,6 +175,56 @@ _Static_assert(offsetof(MultiReqShmHeader, positions) == 64u,
                "MultiReqShmHeader.positions offset");
 _Static_assert(offsetof(MultiReqShmHeader, argmax_out) == 80u,
                "MultiReqShmHeader.argmax_out offset");
+
+// Fixed-layout shared-memory IPC packet at SAMPLER_MULTIREQ_BASE (344 bytes).
+// Matches Track B TypeScript SAMPLER_MULTIREQ wire protocol byte-for-byte.
+typedef struct {
+  uint32_t magic;                                    // 0: 0x4D525131 ("MRQ1")
+  uint32_t version;                                  // 4: 1
+  uint32_t op;                                       // 8: 1..6
+  uint32_t status;                                   // 12: 0..3
+  uint32_t n_reqs;                                   // 16: 1..4
+  uint32_t shared_prefix_len;                        // 20: 0..active_context
+  uint32_t total_tokens;                             // 24: 1..32
+  uint32_t nan_mask;                                 // 28: output bitmask
+  uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];       // 32: 1..4
+  uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS]; // 48: per-req position
+  uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];   // 64: spec counts / commits
+  uint32_t tokens[AIAH_MULTIREQ_MAX_SPEC_TOTAL];     // 80: input token IDs
+  uint32_t argmax_out[AIAH_MULTIREQ_MAX_SPEC_TOTAL]; // 208: output argmax IDs
+  uint64_t wave_cycles;                              // 336: rdtsc cycles
+} MultiReqShmPacket;
+
+_Static_assert(offsetof(MultiReqShmPacket, magic) == 0u,
+               "MultiReqShmPacket.magic offset");
+_Static_assert(offsetof(MultiReqShmPacket, version) == 4u,
+               "MultiReqShmPacket.version offset");
+_Static_assert(offsetof(MultiReqShmPacket, op) == 8u,
+               "MultiReqShmPacket.op offset");
+_Static_assert(offsetof(MultiReqShmPacket, status) == 12u,
+               "MultiReqShmPacket.status offset");
+_Static_assert(offsetof(MultiReqShmPacket, n_reqs) == 16u,
+               "MultiReqShmPacket.n_reqs offset");
+_Static_assert(offsetof(MultiReqShmPacket, shared_prefix_len) == 20u,
+               "MultiReqShmPacket.shared_prefix_len offset");
+_Static_assert(offsetof(MultiReqShmPacket, total_tokens) == 24u,
+               "MultiReqShmPacket.total_tokens offset");
+_Static_assert(offsetof(MultiReqShmPacket, nan_mask) == 28u,
+               "MultiReqShmPacket.nan_mask offset");
+_Static_assert(offsetof(MultiReqShmPacket, slot_ids) == 32u,
+               "MultiReqShmPacket.slot_ids offset");
+_Static_assert(offsetof(MultiReqShmPacket, base_positions) == 48u,
+               "MultiReqShmPacket.base_positions offset");
+_Static_assert(offsetof(MultiReqShmPacket, token_counts) == 64u,
+               "MultiReqShmPacket.token_counts offset");
+_Static_assert(offsetof(MultiReqShmPacket, tokens) == 80u,
+               "MultiReqShmPacket.tokens offset");
+_Static_assert(offsetof(MultiReqShmPacket, argmax_out) == 208u,
+               "MultiReqShmPacket.argmax_out offset");
+_Static_assert(offsetof(MultiReqShmPacket, wave_cycles) == 336u,
+               "MultiReqShmPacket.wave_cycles offset");
+_Static_assert(sizeof(MultiReqShmPacket) == 344u,
+               "MultiReqShmPacket must be 344 bytes");
 
 static inline void batch_slots_init(MultiReqTable *tbl) {
   if (!tbl)
@@ -195,6 +298,7 @@ static inline uint32_t batch_slots_build_plan(const MultiReqTable *tbl,
   if (!plan)
     return 0u;
   plan->n_active = 0u;
+  plan->shared_prefix_len = 0u;
   for (uint32_t i = 0u; i < AIAH_MAX_CONCURRENT_REQS; i++) {
     plan->req_indices[i] = 0u;
     plan->slot_ids[i] = 0u;
@@ -247,6 +351,71 @@ static inline void batch_slots_commit_step(MultiReqTable *tbl,
     if (is_eos || hit_max)
       s->eos_hit = 1u;
   }
+}
+
+// Zero-allocation packer combining 1..AIAH_MAX_CONCURRENT_REQS concurrent
+// requests and their per-request root+draft speculative token sequences
+// (1..AIAH_MULTIREQ_MAX_SPEC_PER_REQ tokens per request, total <= 32) into a
+// flat MultiReqSpecPlan with optional Shared-Prefix Radix KV.
+// Returns plan->total_tokens (0 if any argument or bound is invalid).
+static inline uint32_t batch_slots_build_spec_plan(
+    uint32_t n_reqs, uint32_t shared_prefix_len, const uint32_t *slot_ids,
+    const uint32_t *base_positions, const uint32_t *const *req_tokens,
+    const uint32_t *req_token_counts, MultiReqSpecPlan *plan) {
+  if (!plan)
+    return 0u;
+  plan->n_reqs = 0u;
+  plan->shared_prefix_len = 0u;
+  plan->total_tokens = 0u;
+  plan->reserved = 0u;
+  for (uint32_t r = 0u; r < AIAH_MAX_CONCURRENT_REQS; r++) {
+    plan->slot_ids[r] = 0u;
+    plan->base_positions[r] = 0u;
+    plan->token_counts[r] = 0u;
+    plan->token_offsets[r] = 0u;
+  }
+  for (uint32_t t = 0u; t < AIAH_MULTIREQ_MAX_SPEC_TOTAL; t++) {
+    plan->tokens[t] = 0u;
+    plan->positions[t] = 0u;
+    plan->req_of_tok[t] = 0u;
+  }
+  if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS || !slot_ids ||
+      !base_positions || !req_tokens || !req_token_counts) {
+    return 0u;
+  }
+  uint32_t total = 0u;
+  for (uint32_t r = 0u; r < n_reqs; r++) {
+    uint32_t cnt = req_token_counts[r];
+    const uint32_t *toks = req_tokens[r];
+    if (cnt == 0u || cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ || !toks ||
+        total + cnt > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
+      plan->n_reqs = 0u;
+      plan->shared_prefix_len = 0u;
+      plan->total_tokens = 0u;
+      return 0u;
+    }
+    uint32_t base_pos = base_positions[r];
+    if (shared_prefix_len > 0u && base_pos < shared_prefix_len) {
+      plan->n_reqs = 0u;
+      plan->shared_prefix_len = 0u;
+      plan->total_tokens = 0u;
+      return 0u;
+    }
+    plan->slot_ids[r] = slot_ids[r];
+    plan->base_positions[r] = base_pos;
+    plan->token_counts[r] = cnt;
+    plan->token_offsets[r] = total;
+    for (uint32_t k = 0u; k < cnt; k++) {
+      plan->tokens[total + k] = toks[k];
+      plan->positions[total + k] = base_pos + k;
+      plan->req_of_tok[total + k] = r;
+    }
+    total += cnt;
+  }
+  plan->n_reqs = n_reqs;
+  plan->shared_prefix_len = shared_prefix_len;
+  plan->total_tokens = total;
+  return total;
 }
 
 #endif

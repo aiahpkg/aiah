@@ -25,6 +25,7 @@ export interface BatchSlotHandle<TReq> {
 
 export interface BatchStepResult<TToken> {
   readonly token: TToken
+  readonly tokens?: readonly TToken[] | undefined
   readonly done: boolean
   readonly finishReason?: string | undefined
 }
@@ -476,15 +477,30 @@ export class ContinuousBatchScheduler<TReq, TToken> {
     return entry.cancelled || entry.signal?.aborted === true
   }
 
+  private _hasReachedMaxTokens(
+    entry: InternalRequestEntry<TReq, TToken>,
+  ): boolean {
+    return (
+      entry.maxTokens !== undefined &&
+      entry.maxTokens > 0 &&
+      entry.tokensGenerated >= entry.maxTokens
+    )
+  }
+
   private _resolveFinishReason(
     entry: InternalRequestEntry<TReq, TToken>,
     step: BatchStepResult<TToken>,
     stoppedByCallback: boolean,
+    truncatedByMax: boolean,
+    truncatedByCallback: boolean,
   ): string | null {
-    const hitMax =
-      entry.maxTokens !== undefined &&
-      entry.maxTokens > 0 &&
-      entry.tokensGenerated >= entry.maxTokens
+    if (truncatedByMax) {
+      return 'length'
+    }
+    if (truncatedByCallback) {
+      return 'stop'
+    }
+    const hitMax = this._hasReachedMaxTokens(entry)
     if (!step.done && !hitMax && !stoppedByCallback) {
       return null
     }
@@ -494,47 +510,80 @@ export class ContinuousBatchScheduler<TReq, TToken> {
   private async _applyWaveStep(
     entry: InternalRequestEntry<TReq, TToken>,
     step: BatchStepResult<TToken>,
-  ): Promise<'active' | 'completed' | 'cancelled' | 'error'> {
+  ): Promise<{
+    readonly outcome: 'active' | 'completed' | 'cancelled' | 'error'
+    readonly tokensEmitted: number
+  }> {
     if (this._isEntryCancelled(entry)) {
       await this._cancelActiveInWave(entry)
-      return 'cancelled'
+      return { outcome: 'cancelled', tokensEmitted: 0 }
     }
 
-    const stepIdx = entry.tokensGenerated
-    entry.tokens.push(step.token)
-    entry.pos += 1
-    entry.tokensGenerated += 1
+    const waveTokens: readonly TToken[] =
+      step.tokens !== undefined && step.tokens.length > 0
+        ? step.tokens
+        : [step.token]
+
     entry.wavesParticipated += 1
-
+    let tokensEmitted = 0
     let stoppedByCallback = false
-    if (entry.onToken !== undefined) {
-      try {
-        const keepGoing = await entry.onToken(step.token, stepIdx)
-        stoppedByCallback = keepGoing === false
-      } catch (cbError: unknown) {
-        await this._releaseActiveSlot(entry, 'error')
-        this._rejectEntry(entry, cbError)
-        return 'error'
-      }
-    }
+    let hitMax = false
 
-    if (this._isEntryCancelled(entry)) {
-      await this._cancelActiveInWave(entry)
-      return 'cancelled'
+    for (let i = 0; i < waveTokens.length; i++) {
+      if (this._isEntryCancelled(entry)) {
+        await this._cancelActiveInWave(entry)
+        return { outcome: 'cancelled', tokensEmitted }
+      }
+      if (this._hasReachedMaxTokens(entry)) {
+        hitMax = true
+        break
+      }
+
+      const token = waveTokens[i]!
+      const stepIdx = entry.tokensGenerated
+      entry.tokens.push(token)
+      entry.pos += 1
+      entry.tokensGenerated += 1
+      tokensEmitted += 1
+
+      if (entry.onToken !== undefined) {
+        try {
+          const keepGoing = await entry.onToken(token, stepIdx)
+          if (keepGoing === false) {
+            stoppedByCallback = true
+            break
+          }
+        } catch (cbError: unknown) {
+          await this._releaseActiveSlot(entry, 'error')
+          this._rejectEntry(entry, cbError)
+          return { outcome: 'error', tokensEmitted }
+        }
+      }
+
+      if (this._isEntryCancelled(entry)) {
+        await this._cancelActiveInWave(entry)
+        return { outcome: 'cancelled', tokensEmitted }
+      }
+      if (this._hasReachedMaxTokens(entry)) {
+        hitMax = true
+        break
+      }
     }
 
     const finishReason = this._resolveFinishReason(
       entry,
       step,
       stoppedByCallback,
+      hitMax && tokensEmitted < waveTokens.length,
+      stoppedByCallback && tokensEmitted < waveTokens.length,
     )
     if (finishReason !== null) {
       await this._releaseActiveSlot(entry, 'completed')
       this._totalCompleted += 1
       this._resolveEntry(entry, finishReason)
-      return 'completed'
+      return { outcome: 'completed', tokensEmitted }
     }
-    return 'active'
+    return { outcome: 'active', tokensEmitted }
   }
 
   private async _executeSingleWave(): Promise<void> {
@@ -573,17 +622,17 @@ export class ContinuousBatchScheduler<TReq, TToken> {
 
     const durationMs = performance.now() - waveStart
     this._totalWaves += 1
-    this._totalTokenSteps += handles.length
     if (handles.length > this._maxBatchSizeObserved) {
       this._maxBatchSizeObserved = handles.length
     }
 
     let completedCount = 0
     for (let i = 0; i < orderedEntries.length; i++) {
-      const outcome = await this._applyWaveStep(
+      const { outcome, tokensEmitted } = await this._applyWaveStep(
         orderedEntries[i]!,
         stepResults[i]!,
       )
+      this._totalTokenSteps += tokensEmitted
       if (outcome === 'completed') {
         completedCount += 1
       } else if (outcome === 'cancelled') {

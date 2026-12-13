@@ -4,6 +4,7 @@
 #include "config.h"
 #include "core.h"
 #include "quant.h"
+#include "diff_trie.h"
 
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
 #include "qwen35.c"
@@ -20,6 +21,12 @@
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
 #endif
+
+#define AIAH_ENABLE_NGRAM_SPEC                                                 \
+  ((AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 ||                                  \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                     \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4) &&                                 \
+   AIAH_ENABLE_BATCH_PREFILL)
 
 #define SAMPLER_LOGITS ((float *)(uintptr_t)SAMPLER_LOGITS_BASE)
 #define SAMPLER_SYNC ((volatile uint32_t *)(uintptr_t)SAMPLER_SYNC_BASE)
@@ -56,6 +63,47 @@
 #define SAMPLER_SHORTLIST_MAX 15344u
 #define SAMPLER_ARGMAX_SENTINEL 0x4152474du
 #define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
+#define SAMPLER_PHASE_CYCLES_OFFSET 128u
+#define SAMPLER_PHASE_CYCLES                                                   \
+  ((volatile uint64_t *)(uintptr_t)(SAMPLER_SYNC_BASE +                        \
+                                    SAMPLER_PHASE_CYCLES_OFFSET))
+
+// Phase profiler slot indices at SAMPLER_PHASE_CYCLES[0..7] (+128..+191 B):
+//   [0] prefill_cycles, [1] spec_verify_cycles, [2] mtp_draft_cycles,
+//   [3] lm_head_cycles, [4] sampler_wait_cycles, [5] diff_trie_hits,
+//   [6] diff_trie_drafted, [7] reserved.
+enum {
+  PHASE_IDX_PREFILL = 0u,
+  PHASE_IDX_SPEC_VERIFY = 1u,
+  PHASE_IDX_MTP_DRAFT = 2u,
+  PHASE_IDX_LM_HEAD = 3u,
+  PHASE_IDX_SAMPLER_WAIT = 4u,
+  PHASE_IDX_DIFF_TRIE_HITS = 5u,
+  PHASE_IDX_DIFF_TRIE_DRAFTED = 6u,
+  PHASE_IDX_RESERVED = 7u,
+};
+
+_Static_assert(SAMPLER_PHASE_CYCLES_OFFSET == 128u &&
+                   SAMPLER_PHASE_CYCLES_OFFSET + 64u <= 508u,
+               "SAMPLER_PHASE_CYCLES must sit at +128..+191 B between PERSISTENT_REQ and SAMPLER_HINT_COUNT");
+
+static inline void phase_cycles_reset(void) {
+#ifndef AIAH_HOST_TEST
+  for (unsigned i = 0u; i < 8u; i++)
+    __atomic_store_n(&SAMPLER_PHASE_CYCLES[i], 0ull, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+#endif
+}
+
+static inline void phase_cycles_add(unsigned idx, uint64_t delta) {
+#ifndef AIAH_HOST_TEST
+  uint64_t cur = __atomic_load_n(&SAMPLER_PHASE_CYCLES[idx], __ATOMIC_RELAXED);
+  __atomic_store_n(&SAMPLER_PHASE_CYCLES[idx], cur + delta, __ATOMIC_RELAXED);
+#else
+  (void)idx;
+  (void)delta;
+#endif
+}
 
 typedef struct {
   uint32_t count;
@@ -119,6 +167,8 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
     }
   } else {
     float best_v = -1e30f;
+    float second_best_v = -1e30f;
+    int found_cnt = 0;
     if (use_sampler) {
       for (unsigned i = 0; i < n_vocab; i++) {
         float v = vocab_logits[i];
@@ -129,9 +179,15 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
         }
         if (ignore_eos && model_end_of_generation(i))
           continue;
-        if (v > best_v) {
+        if (found_cnt == 0 || v > best_v) {
+          if (found_cnt >= 1)
+            second_best_v = best_v;
           best_v = v;
           best = i;
+          found_cnt = (found_cnt == 0) ? 1 : 2;
+        } else if (found_cnt == 1 || v > second_best_v) {
+          second_best_v = v;
+          found_cnt = 2;
         }
       }
     } else {
@@ -143,12 +199,21 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
         }
         if (ignore_eos && model_end_of_generation(i))
           continue;
-        if (v > best_v) {
+        if (found_cnt == 0 || v > best_v) {
+          if (found_cnt >= 1)
+            second_best_v = best_v;
           best_v = v;
           best = i;
+          found_cnt = (found_cnt == 0) ? 1 : 2;
+        } else if (found_cnt == 1 || v > second_best_v) {
+          second_best_v = v;
+          found_cnt = 2;
         }
       }
     }
+    model_argmax_margin =
+        (found_cnt >= 2 && best_v > second_best_v) ? (best_v - second_best_v)
+                                                   : 0.0f;
   }
   if (!use_sampler) {
     if (in_thinking && end_think_token > 0u) {
@@ -192,6 +257,7 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
     __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
                      __ATOMIC_RELEASE);
   }
+  uint64_t t_wait0 = aiah_rdtsc();
   *SAMPLER_SYNC = 0xffffffffu;
 #ifndef AIAH_HOST_TEST
   __asm__ volatile("mfence" ::: "memory");
@@ -232,6 +298,7 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
 #endif
     }
   }
+  phase_cycles_add(PHASE_IDX_SAMPLER_WAIT, aiah_rdtsc() - t_wait0);
   if (id >= n_vocab || (ignore_eos && model_end_of_generation(id))) {
     print(id >= n_vocab ? "guest invalid sampler token id\n"
                         : "guest sampler returned forbidden end token\n");
@@ -240,7 +307,7 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   return id;
 }
 
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
 enum {
   PERSIST_HIST_CAP = 16384,
   PERSIST_HIST_TRIM = 4096,
@@ -251,8 +318,10 @@ enum {
 static uint32_t token_hist[MODEL_CONTEXT];
 static uint32_t persist_hist[PERSIST_HIST_CAP];
 static unsigned persist_len;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
 static uint32_t draft_hint_toks[SAMPLER_HINT_MAX];
 static unsigned draft_hint_count;
+#endif
 // O(1) linked hash-chains keyed on trailing 2-gram (a, b): stores start = idx + 1
 // (fits in uint16_t since MODEL_CONTEXT == 32768 and PERSIST_HIST_CAP == 16384).
 static uint32_t ngram_hist_head[NGRAM_HASH_SIZE];
@@ -607,6 +676,7 @@ static unsigned lookup_unique_prompt_anchor_draft(const uint32_t *hist,
   return k >= 2u ? k : 0u;
 }
 
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
 static unsigned lookup_hint_after_end_think(uint32_t *out, unsigned max_k) {
   if (!end_think_token || !draft_hint_count || !max_k)
     return 0u;
@@ -649,6 +719,7 @@ static unsigned lookup_hint_after_end_think(uint32_t *out, unsigned max_k) {
     out[j] = draft_hint_toks[best_start + j];
   return best_k;
 }
+#endif
 
 static unsigned verify_spec_nosampler(unsigned batch_n,
                                       const unsigned *argmax_out,
@@ -714,6 +785,7 @@ static unsigned verify_spec_sampler(unsigned batch_n,
                                     unsigned ignore_eos,
                                     unsigned *accepted_out) {
   unsigned n_vocab = model_vocab_size();
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
   // Safe-think guest-local bypass: resolve pure-greedy all-safe-ASCII <think>
   // batches locally with 0 VM-exits / 0 socket roundtrips while strictly
   // preserving r_rem == 1 (reasoning_tokens + cand_k < reasoning_budget - 1u)
@@ -765,6 +837,7 @@ static unsigned verify_spec_sampler(unsigned batch_n,
       return cand_k;
     }
   }
+#endif
   *SAMPLER_ARGMAX_ID = argmax_out[0];
   *SAMPLER_ARGMAX_MAGIC =
       (!nan_out[0] && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
@@ -781,6 +854,7 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   *SAMPLER_SPEC_NAN_MASK_HI = (uint32_t)(nan_mask >> 32);
   __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
                    __ATOMIC_RELEASE);
+  uint64_t t_wait0 = aiah_rdtsc();
   *SAMPLER_SYNC = 0xffffffffu;
 #ifndef AIAH_HOST_TEST
   __asm__ volatile("mfence" ::: "memory");
@@ -821,6 +895,7 @@ static unsigned verify_spec_sampler(unsigned batch_n,
 #endif
     }
   }
+  phase_cycles_add(PHASE_IDX_SAMPLER_WAIT, aiah_rdtsc() - t_wait0);
   if (!k || k > batch_n) {
     print("guest invalid sampler token id\n");
     fail();
@@ -837,6 +912,7 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   return k;
 }
 
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
 static inline int neural_draft_enabled(void) {
 #if AIAH_ENABLE_LEGACY_DRAFT
   return mtp_enabled || draft_enabled;
@@ -860,6 +936,18 @@ static inline unsigned neural_clamp_k(unsigned k_want, unsigned max_k_cap,
       cap = r_cap;
   }
   return k_want > cap ? cap : k_want;
+}
+
+// Margin-adaptive MTP horizon helper: uses real top-2 logit margin from both
+// 1-token LM head and spec-verify tip slot to conservatively clamp razor-thin
+// pivots (< 0.15 -> <= 2, < 0.35 -> <= 3) while leaving confident steps
+// (margin >= 0.35) and forced/unavailable steps (margin == 0.0f) unchanged.
+static inline unsigned adaptive_mtp_horizon(float margin, unsigned base_cap) {
+  if (margin > 0.0f && margin < 0.15f)
+    return base_cap < 2u ? base_cap : 2u;
+  if (margin > 0.0f && margin < 0.35f)
+    return base_cap < 3u ? base_cap : 3u;
+  return base_cap;
 }
 
 static inline unsigned neural_update_adaptive_k(unsigned cur_k,
@@ -969,7 +1057,8 @@ static inline void neural_sync_after_verify(unsigned accepted_k) {
     draft_sync_after_verify(accepted_k);
 #endif
 }
-#endif
+#endif // AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
+#endif // AIAH_ENABLE_NGRAM_SPEC
 
 static unsigned decimal(const char **str) {
   const char *s = *str;
@@ -1007,11 +1096,365 @@ static int str_key_equals(const char *s, size_t len, const char *lit) {
   return i == len && !lit[i];
 }
 
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+static int multireq_has_last_spec = 0;
+static MultiReqSpecPlan multireq_last_splan;
+
+static void handle_multireq_wave(volatile MultiReqShmPacket *pkt,
+                                 unsigned n_vocab, unsigned active_ctx,
+                                 int *cache_clean_ptr) {
+#ifndef AIAH_HOST_TEST
+  enum { AIAH_MULTIREQ_FA4_MAX_LEN = 4096u };
+#endif
+  if (!pkt)
+    return;
+  uint32_t magic = __atomic_load_n(&pkt->magic, __ATOMIC_ACQUIRE);
+  uint32_t version = __atomic_load_n(&pkt->version, __ATOMIC_ACQUIRE);
+  uint32_t op = __atomic_load_n(&pkt->op, __ATOMIC_ACQUIRE);
+  if (magic != AIAH_MULTIREQ_PERSISTENT_SENTINEL ||
+      version != AIAH_MULTIREQ_SHM_VERSION) {
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = 0ull;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                     __ATOMIC_RELEASE);
+    return;
+  }
+
+  switch (op) {
+  case AIAH_MULTIREQ_OP_RESET_SLOT: {
+    uint32_t slot_id = pkt->slot_ids[0];
+    if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    model_multireq_reset_slot(slot_id);
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_RUN_LOCKSTEP: {
+    uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
+        shared_prefix_len > active_ctx) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    MultiReqBatchPlan plan;
+    memset(&plan, 0, sizeof(plan));
+    plan.n_active = n_reqs;
+    plan.shared_prefix_len = shared_prefix_len;
+    uint32_t seen_slots = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      uint32_t pos = pkt->base_positions[r];
+      uint32_t tok = pkt->tokens[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS ||
+          tok >= n_vocab || pos < shared_prefix_len ||
+          (pos - shared_prefix_len) >= QWEN_RAM_CACHE_MAX_TOKENS ||
+          pos >= active_ctx) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#ifndef AIAH_HOST_TEST
+      if (pos >= AIAH_MULTIREQ_FA4_MAX_LEN) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#endif
+      uint32_t slot_bit = 1u << (slot_id - 1u);
+      if ((seen_slots & slot_bit) != 0u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      seen_slots |= slot_bit;
+      plan.req_indices[r] = r;
+      plan.slot_ids[r] = slot_id;
+      plan.tokens[r] = tok;
+      plan.positions[r] = pos;
+    }
+    model_argmax_ignore_eos = 0;
+    model_argmax_valid = 0;
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
+    uint32_t argmax_tmp[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    uint32_t nan_mask = 0u;
+    if (cache_clean_ptr)
+      *cache_clean_ptr = 0;
+    uint64_t t0 = aiah_rdtsc();
+    model_forward_batch_multi_req(&plan, (float *)0, argmax_tmp, &nan_mask);
+    uint64_t elapsed = aiah_rdtsc() - t0;
+    for (uint32_t r = 0u; r < n_reqs; r++)
+      pkt->argmax_out[r] = argmax_tmp[r];
+    pkt->nan_mask = nan_mask;
+    pkt->wave_cycles = elapsed;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_RUN_LOCKSTEP_SPEC: {
+    uint32_t n_reqs = pkt->n_reqs;
+    uint32_t shared_prefix_len = pkt->shared_prefix_len;
+    uint32_t pkt_total = pkt->total_tokens;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS ||
+        shared_prefix_len > active_ctx || pkt_total == 0u ||
+        pkt_total > AIAH_MULTIREQ_MAX_SPEC_TOTAL) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t base_positions[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t token_counts[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t tokens_buf[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+    const uint32_t *req_ptrs[AIAH_MAX_CONCURRENT_REQS];
+    uint32_t total = 0u;
+    uint32_t seen_slots = 0u;
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      uint32_t base_pos = pkt->base_positions[r];
+      uint32_t cnt = pkt->token_counts[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS || cnt == 0u ||
+          cnt > AIAH_MULTIREQ_MAX_SPEC_PER_REQ ||
+          total + cnt > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+          base_pos < shared_prefix_len) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      uint32_t slot_bit = 1u << (slot_id - 1u);
+      if ((seen_slots & slot_bit) != 0u) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      seen_slots |= slot_bit;
+      uint32_t last_pos = base_pos + cnt - 1u;
+      if (last_pos < base_pos ||
+          (last_pos - shared_prefix_len) >= QWEN_RAM_CACHE_MAX_TOKENS ||
+          last_pos >= active_ctx) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#ifndef AIAH_HOST_TEST
+      if (last_pos >= AIAH_MULTIREQ_FA4_MAX_LEN) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+#endif
+      slot_ids[r] = slot_id;
+      base_positions[r] = base_pos;
+      token_counts[r] = cnt;
+      req_ptrs[r] = &tokens_buf[total];
+      for (uint32_t k = 0u; k < cnt; k++) {
+        uint32_t tok = pkt->tokens[total + k];
+        if (tok >= n_vocab) {
+          pkt->nan_mask = 0u;
+          pkt->wave_cycles = 0ull;
+          __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                           __ATOMIC_RELEASE);
+          return;
+        }
+        tokens_buf[total + k] = tok;
+      }
+      total += cnt;
+    }
+    if (total != pkt_total) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    MultiReqSpecPlan splan;
+    uint32_t built = batch_slots_build_spec_plan(
+        n_reqs, shared_prefix_len, slot_ids, base_positions, req_ptrs,
+        token_counts, &splan);
+    if (built != total || built == 0u) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    model_argmax_ignore_eos = 0;
+    model_argmax_valid = 0;
+    mv_lm_forced_skip_mask = 0ull;
+    mv_lm_subset_ids = (const uint32_t *)0;
+    mv_lm_subset_count = 0u;
+    uint32_t argmax_tmp[AIAH_MULTIREQ_MAX_SPEC_TOTAL] = {0u};
+    uint32_t nan_mask = 0u;
+    if (cache_clean_ptr)
+      *cache_clean_ptr = 0;
+    uint64_t t0 = aiah_rdtsc();
+    model_forward_batch_multi_req_spec(&splan, (float *)0, argmax_tmp,
+                                       &nan_mask);
+    uint64_t elapsed = aiah_rdtsc() - t0;
+    multireq_last_splan = splan;
+    multireq_has_last_spec = 1;
+    for (uint32_t t = 0u; t < total; t++)
+      pkt->argmax_out[t] = argmax_tmp[t];
+    pkt->nan_mask = nan_mask;
+    pkt->wave_cycles = elapsed;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_COMMIT_SPEC: {
+    if (!multireq_has_last_spec || multireq_last_splan.n_reqs == 0u ||
+        multireq_last_splan.n_reqs > AIAH_MAX_CONCURRENT_REQS) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t pkt_n_reqs = pkt->n_reqs;
+    if (pkt_n_reqs != 0u && pkt_n_reqs != multireq_last_splan.n_reqs) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t accept_counts[AIAH_MAX_CONCURRENT_REQS] = {0u};
+    for (uint32_t r = 0u; r < multireq_last_splan.n_reqs; r++) {
+      uint32_t acc = pkt->token_counts[r];
+      if (acc > multireq_last_splan.token_counts[r]) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      accept_counts[r] = acc;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    model_multireq_spec_commit(accept_counts);
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_SNAPSHOT_DN_SLOT: {
+    uint32_t n_reqs = pkt->n_reqs;
+    if (n_reqs == 0u || n_reqs > AIAH_MAX_CONCURRENT_REQS) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    uint32_t slot_ids[AIAH_MAX_CONCURRENT_REQS];
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      uint32_t slot_id = pkt->slot_ids[r];
+      if (slot_id == 0u || slot_id > AIAH_MAX_CONCURRENT_REQS) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      slot_ids[r] = slot_id;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    for (uint32_t r = 0u; r < n_reqs; r++) {
+      model_multireq_snapshot_dn_slot(slot_ids[r]);
+    }
+    multireq_has_last_spec = 0;
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  case AIAH_MULTIREQ_OP_PREFILL_SHARED: {
+    uint32_t total_tokens = pkt->total_tokens;
+    uint32_t base_pos = pkt->base_positions[0];
+    if (total_tokens == 0u || total_tokens > AIAH_MULTIREQ_MAX_SPEC_TOTAL ||
+        base_pos > active_ctx || total_tokens > active_ctx - base_pos) {
+      pkt->nan_mask = 0u;
+      pkt->wave_cycles = 0ull;
+      __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                       __ATOMIC_RELEASE);
+      return;
+    }
+    unsigned toks[AIAH_MULTIREQ_MAX_SPEC_TOTAL];
+    for (uint32_t k = 0u; k < total_tokens; k++) {
+      uint32_t tok = pkt->tokens[k];
+      if (tok >= n_vocab) {
+        pkt->nan_mask = 0u;
+        pkt->wave_cycles = 0ull;
+        __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                         __ATOMIC_RELEASE);
+        return;
+      }
+      toks[k] = tok;
+    }
+    uint64_t t0 = aiah_rdtsc();
+    if (base_pos == 0u) {
+      size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
+      model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_ctx);
+    }
+    model_argmax_valid = 0;
+    if (total_tokens == 1u) {
+      model_forward(toks[0], base_pos, 0);
+    } else {
+      model_forward_batch(toks, total_tokens, base_pos);
+    }
+    if (cache_clean_ptr)
+      *cache_clean_ptr = 0;
+    multireq_has_last_spec = 0;
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = aiah_rdtsc() - t0;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_DONE, __ATOMIC_RELEASE);
+    return;
+  }
+  default:
+    pkt->nan_mask = 0u;
+    pkt->wave_cycles = 0ull;
+    __atomic_store_n(&pkt->status, AIAH_MULTIREQ_STATUS_ERROR,
+                     __ATOMIC_RELEASE);
+    return;
+  }
+}
+#endif
+
 typedef enum {
   GUEST_PHASE_BOOT = 0,
   GUEST_PHASE_PARSE_CMDLINE,
   GUEST_PHASE_INIT_CACHE_AND_SMP,
   GUEST_PHASE_WAIT_REQUEST,
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+  GUEST_PHASE_MULTIREQ_WAVE,
+#endif
   GUEST_PHASE_PREPARE_REQUEST,
   GUEST_PHASE_RESTORE_CHECKPOINT,
   GUEST_PHASE_PREFILL_PREFIX,
@@ -1035,8 +1478,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
   unsigned next_checkpoint = 0;
   unsigned n_vocab = model_vocab_size();
   uint64_t draft_model_bytes = 0;
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
   unsigned hist_len = 0;
+#endif
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
   unsigned pending_draft_save_slot1 = 0u, pending_draft_save_cp1 = 0u;
   unsigned pending_draft_save_slot2 = 0u, pending_draft_save_cp2 = 0u;
   unsigned pending_kv_save_slot = 0u, pending_kv_save_cp = 0u;
@@ -1202,6 +1647,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
         __atomic_store_n(&ap_lifecycle, AP_LIFECYCLE_RUNNING, __ATOMIC_RELEASE);
 #endif
       count = __atomic_load_n(&PERSISTENT_REQ->count, __ATOMIC_ACQUIRE);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+      if (count == AIAH_MULTIREQ_PERSISTENT_SENTINEL) {
+        phase = GUEST_PHASE_MULTIREQ_WAVE;
+        break;
+      }
+#endif
       ignore_eos = __atomic_load_n(&PERSISTENT_REQ->ignore_eos, __ATOMIC_ACQUIRE);
       sampler_enabled =
           __atomic_load_n(&PERSISTENT_REQ->sampler_enabled, __ATOMIC_ACQUIRE);
@@ -1269,13 +1720,26 @@ void aiah_main(unsigned magic, const unsigned *info) {
         size_t cap = (size_t)(CACHE_ALIAS_END - CACHE_STORAGE_BASE);
         model_init_cache((uintptr_t)CACHE_STORAGE_BASE, cap, active_context);
         cache_clean = 1;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+        multireq_has_last_spec = 0;
+#endif
       }
       phase = GUEST_PHASE_PREPARE_REQUEST;
       break;
     }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+    case GUEST_PHASE_MULTIREQ_WAVE: {
+      handle_multireq_wave(SAMPLER_MULTIREQ, n_vocab, active_context,
+                           &cache_clean);
+      print("request-done\n");
+      phase = GUEST_PHASE_WAIT_REQUEST;
+      break;
+    }
+#endif
     case GUEST_PHASE_PREPARE_REQUEST: {
       cache_clean = 0;
       final_token_fused = 0;
+      phase_cycles_reset();
       __atomic_store_n(SAMPLER_REASONING_TOKENS, reasoning_tokens,
                        __ATOMIC_RELEASE);
       __atomic_store_n(SAMPLER_BYPASS_SAMPLE_EVENTS, 0u, __ATOMIC_RELEASE);
@@ -1310,8 +1774,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
           (reuse_checkpoint && reuse_checkpoint == save_checkpoint);
       checkpoint2_saved = save_checkpoint_2 == 0u;
       pos = 0;
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
       token_hist_reset(&hist_len);
+#endif
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
       pending_draft_save_slot1 = 0u;
       pending_draft_save_cp1 = 0u;
       pending_draft_save_slot2 = 0u;
@@ -1390,9 +1856,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
       }
       while (pos < reuse_checkpoint) {
         unsigned rtok = decimal(&s);
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
         token_hist_push(&hist_len, rtok);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(rtok);
+#endif
 #else
         (void)rtok;
 #endif
@@ -1478,9 +1946,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
               unsigned cp_rel = save_checkpoint - pos;
               if (!skip_slot0)
                 __atomic_store_n(CACHE_MARKER, 0u, __ATOMIC_SEQ_CST);
+              uint64_t t_pf0 = aiah_rdtsc();
               model_forward_batch_last_logits_cp(batch_tokens, total_remain,
                                                  pos, cp_rel, skip_slot0 ? 0 : 1,
                                                  save_ram_slot);
+              phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
               if (!skip_slot0)
                 __atomic_store_n(CACHE_MARKER, save_checkpoint,
                                  __ATOMIC_RELEASE);
@@ -1499,11 +1969,50 @@ void aiah_main(unsigned magic, const unsigned *info) {
               number(save_checkpoint);
               put('\n');
             } else {
+              uint64_t t_pf0 = aiah_rdtsc();
               model_forward_batch_last_logits(batch_tokens, total_remain, pos);
+              phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
             }
             mv_lm_forced_skip_mask = 0ull;
             mv_lm_subset_ids = (const uint32_t *)0;
             mv_lm_subset_count = 0u;
+            pos += total_remain;
+            final_token_fused = 1;
+            break;
+          }
+        }
+#elif AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                   \
+    AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
+        if (!need_cp1 && !need_cp2) {
+          unsigned total_remain = prompt_count - pos;
+          if (total_remain >= 2u && total_remain <= AIAH_PREFILL_BATCH) {
+            unsigned batch_tokens[AIAH_PREFILL_BATCH];
+            for (unsigned bi = 0u; bi < total_remain; bi++) {
+              unsigned tok = decimal(&s);
+              if (tok >= n_vocab)
+                fail();
+              if (bi + 1u < total_remain) {
+                if (*s != ',')
+                  fail();
+                s++;
+              } else if (*s) {
+                fail();
+              }
+              batch_tokens[bi] = tok;
+              token_hist_push(&hist_len, tok);
+            }
+            persist_hist_push_prompt_tail(token_hist, hist_len);
+            model_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : 0;
+            model_argmax_ignore_eos = (int)ignore_eos;
+            model_argmax_valid = 0;
+            {
+              uint64_t t_pf0 = aiah_rdtsc();
+              model_forward_batch_last_logits(batch_tokens, total_remain, pos);
+              phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
+            }
             pos += total_remain;
             final_token_fused = 1;
             break;
@@ -1537,23 +2046,33 @@ void aiah_main(unsigned magic, const unsigned *info) {
             fail();
           s++;
           batch_tokens[bi] = tok;
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
           token_hist_push(&hist_len, tok);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
           neural_dyn_add_token(tok);
 #endif
+#endif
         }
-        if (remain == 1u) {
-          model_forward(batch_tokens[0], pos++, 0);
-        } else {
-          model_forward_batch(batch_tokens, remain, pos);
-          pos += remain;
+        {
+          uint64_t t_pf0 = aiah_rdtsc();
+          if (remain == 1u) {
+            model_forward(batch_tokens[0], pos++, 0);
+          } else {
+            model_forward_batch(batch_tokens, remain, pos);
+            pos += remain;
+          }
+          phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
         }
 #else
         unsigned tok = decimal(&s);
         if (tok >= n_vocab || *s != ',')
           fail();
         s++;
-        model_forward(tok, pos++, 0);
+        {
+          uint64_t t_pf0 = aiah_rdtsc();
+          model_forward(tok, pos++, 0);
+          phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
+        }
 #endif
         if (!checkpoint2_saved && pos == save_checkpoint_2) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
@@ -1613,9 +2132,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
         unsigned final_token = decimal(&s);
         if (final_token >= n_vocab || *s)
           fail();
-#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
+#if AIAH_ENABLE_NGRAM_SPEC
         token_hist_push(&hist_len, final_token);
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35
         neural_dyn_add_token(final_token);
+#endif
         persist_hist_push_prompt_tail(token_hist, hist_len);
 #endif
         model_logits_dst =
@@ -1643,7 +2164,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
           mv_lm_subset_count = 0u;
         }
 #endif
-        model_forward(final_token, pos++, 1);
+        {
+          uint64_t t_pf0 = aiah_rdtsc();
+          model_forward(final_token, pos++, 1);
+          phase_cycles_add(PHASE_IDX_PREFILL, aiah_rdtsc() - t_pf0);
+        }
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
         mv_lm_forced_skip_mask = 0ull;
         mv_lm_subset_ids = (const uint32_t *)0;
@@ -1742,8 +2267,12 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                          pending_draft_save_cp1, token_hist);
                   pending_draft_save_slot1 = 0u;
                 }
-                draft_k = neural_generate(token_hist, pos, cur_token, 1u,
-                                          (int)ignore_eos, draft);
+                {
+                  uint64_t t_mtp0 = aiah_rdtsc();
+                  draft_k = neural_generate(token_hist, pos, cur_token, 1u,
+                                            (int)ignore_eos, draft);
+                  phase_cycles_add(PHASE_IDX_MTP_DRAFT, aiah_rdtsc() - t_mtp0);
+                }
                 if (draft_k >= 1u)
                   from_neural_draft = 1;
                 if (draft_k == 1u && !model_end_of_generation(draft[0]) &&
@@ -1840,6 +2369,44 @@ void aiah_main(unsigned magic, const unsigned *info) {
                          cur_token == end_think_token) {
                 draft_k = lookup_hint_after_end_think(draft, max_k_cap);
               }
+              // Priority 1.5: PR-Diff AST/Symbol Prefix Trie drafter (< 500 ns
+              // O(log N) binary search, zero allocation). Runs right after
+              // Grammar and ahead of O(hist_len) n-gram / neural MTP whenever
+              // SAMPLER_DIFF_TRIE holds DIFF_TRIE_MAGIC and yields a strong
+              // multi-token (valid_tk >= 2) unambiguous diff symbol/hunk
+              // continuation; strictly NEVER appends after MTP (Graveyard #171).
+              if (draft_k == 0u && hist_len >= 2u && max_k_cap >= 2u) {
+#ifndef AIAH_HOST_TEST
+                uint32_t trie_magic = 0u;
+                __builtin_memcpy(&trie_magic, SAMPLER_DIFF_TRIE,
+                                 sizeof(trie_magic));
+                if (trie_magic == DIFF_TRIE_MAGIC) {
+                  unsigned trie_cap = max_k_cap < 12u ? max_k_cap : 12u;
+                  uint32_t prev2 = token_hist[hist_len - 2u];
+                  uint32_t prev1 = token_hist[hist_len - 1u];
+                  unsigned tk = diff_trie_lookup(SAMPLER_DIFF_TRIE,
+                                                 DIFF_TRIE_MAX_BYTES, prev2,
+                                                 prev1, draft, trie_cap);
+                  unsigned valid_tk = 0u;
+                  while (valid_tk < tk) {
+                    uint32_t tok = draft[valid_tk];
+                    if (tok >= n_vocab)
+                      break;
+                    valid_tk++;
+                    if (model_end_of_generation(tok))
+                      break;
+                  }
+                  if (valid_tk >= 2u) {
+                    draft_k = valid_tk;
+                    match_len = 0u;
+                    from_persist = 0;
+                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_HITS, 1ull);
+                    phase_cycles_add(PHASE_IDX_DIFF_TRIE_DRAFTED,
+                                     (uint64_t)valid_tk);
+                  }
+                }
+#endif
+              }
               // Priority 2: N-gram match (0 ms). When neural draft (MTP or 0.8B)
               // is active, accept strong 4+-gram matches (draft_k >= 2) and
               // prompt-copy-only 3-gram matches (draft_k >= 2, or >= 3 when
@@ -1905,9 +2472,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
                       pending_draft_save_slot1 = 0u;
                     }
                     unsigned orig_k = draft_k;
-                    draft_k = mtp_extend_draft(token_hist, pos, cur_token,
-                                               draft, orig_k, ext_k,
-                                               (int)ignore_eos);
+                    {
+                      uint64_t t_mtp0 = aiah_rdtsc();
+                      draft_k = mtp_extend_draft(token_hist, pos, cur_token,
+                                                 draft, orig_k, ext_k,
+                                                 (int)ignore_eos);
+                      phase_cycles_add(PHASE_IDX_MTP_DRAFT,
+                                       aiah_rdtsc() - t_mtp0);
+                    }
                     if (draft_k > orig_k)
                       mtp_ext_prefix = orig_k;
                   }
@@ -1929,15 +2501,21 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 }
                 unsigned k_cap =
                     mtp_enabled
-                        ? MTP_SPEC_MAX_K
+                        ? adaptive_mtp_horizon(model_argmax_margin,
+                                               MTP_SPEC_MAX_K)
                         : (draft_adaptive_k < 10u ? 10u : draft_adaptive_k);
                 unsigned k_want = neural_clamp_k(k_cap, max_k_cap, in_thinking,
                                                  end_think_token,
                                                  reasoning_budget,
                                                  reasoning_tokens);
                 if (k_want >= 1u) {
-                  draft_k = neural_generate(token_hist, pos, cur_token, k_want,
-                                            (int)ignore_eos, draft);
+                  {
+                    uint64_t t_mtp0 = aiah_rdtsc();
+                    draft_k = neural_generate(token_hist, pos, cur_token,
+                                              k_want, (int)ignore_eos, draft);
+                    phase_cycles_add(PHASE_IDX_MTP_DRAFT,
+                                     aiah_rdtsc() - t_mtp0);
+                  }
                   if (draft_k >= 1u) {
                     from_neural_draft = 1;
                     // B3: Natural </think> -> Hint Splice. When MTP drafts
@@ -2036,10 +2614,15 @@ void aiah_main(unsigned magic, const unsigned *info) {
               mv_lm_subset_ids = (const uint32_t *)0;
               mv_lm_subset_count = 0u;
             }
-            model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
-                                     nan_out, spec_logits_dst, (int)ignore_eos,
-                                     draft, spec_prune_start, spec_prune_end,
-                                     skip_slot0_lm, &spec_best_val0);
+            {
+              uint64_t t_sv0 = aiah_rdtsc();
+              model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
+                                       nan_out, spec_logits_dst,
+                                       (int)ignore_eos, draft, spec_prune_start,
+                                       spec_prune_end, skip_slot0_lm,
+                                       &spec_best_val0);
+              phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
+            }
             mv_lm_forced_skip_mask = 0ull;
             mv_lm_subset_ids = (const uint32_t *)0;
             mv_lm_subset_count = 0u;
@@ -2059,6 +2642,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
+            model_argmax_margin =
+                (k >= 1u && k <= batch_n) ? mv_lm_slot_margin[k - 1u] : 0.0f;
             if (from_neural_draft) {
               draft_events++;
               draft_accepted += k - 1u;
@@ -2111,12 +2696,19 @@ void aiah_main(unsigned magic, const unsigned *info) {
                   persistent_mode &&
                   __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE);
               if (k == batch_n) {
+                uint64_t t_sv0 = aiah_rdtsc();
                 model_spec_commit_full();
+                phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
               } else if (!stopped) {
+                uint64_t t_sv0 = aiah_rdtsc();
                 model_spec_rollback(k);
+                phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
               }
-              if ((from_neural_draft || mtp_ext_prefix > 0u) && !stopped)
+              if ((from_neural_draft || mtp_ext_prefix > 0u) && !stopped) {
+                uint64_t t_mtp0 = aiah_rdtsc();
                 neural_sync_after_verify(k);
+                phase_cycles_add(PHASE_IDX_MTP_DRAFT, aiah_rdtsc() - t_mtp0);
+              }
             }
           } else {
             if (spec_cooldown > 0u)
@@ -2149,7 +2741,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
               mv_lm_subset_ids = (const uint32_t *)0;
               mv_lm_subset_count = 0u;
             }
-            model_forward(cur_token, pos++, force_end_think ? 0 : 1);
+            {
+              uint64_t t_lm0 = aiah_rdtsc();
+              model_forward(cur_token, pos++, force_end_think ? 0 : 1);
+              phase_cycles_add(PHASE_IDX_LM_HEAD, aiah_rdtsc() - t_lm0);
+            }
             mv_lm_forced_skip_mask = 0ull;
             mv_lm_subset_ids = (const uint32_t *)0;
             mv_lm_subset_count = 0u;
@@ -2202,6 +2798,195 @@ void aiah_main(unsigned magic, const unsigned *info) {
           }
         }
       }
+#elif (AIAH_MODEL_FAMILY == AIAH_MODEL_MOE ||                                  \
+       AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4) &&                              \
+    AIAH_ENABLE_BATCH_PREFILL
+      {
+        unsigned cur_token = select_token(ignore_eos, sampler_enabled);
+        if (sampler_enabled && in_thinking && end_think_token > 0u) {
+          if (cur_token == end_think_token)
+            in_thinking = 0u;
+          else
+            reasoning_tokens++;
+        }
+        print_token_line(cur_token);
+        unsigned emitted = 1u;
+        token_hist_push(&hist_len, cur_token);
+        persist_hist_push(cur_token);
+        unsigned spec_cooldown = 0u;
+        unsigned spec_max_k = 7u;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+        unsigned last_spec_unique = 0u;
+#endif
+        unsigned guest_spec_events = 0u;
+        unsigned guest_spec_accepted = 0u;
+        while (emitted < count && !model_end_of_generation(cur_token)) {
+          if (persistent_mode &&
+              __atomic_load_n(&PERSISTENT_REQ->stop_early, __ATOMIC_ACQUIRE))
+            break;
+          unsigned remain = count - emitted;
+          enum {
+            NGRAM_SPEC_MAX_DRAFT = 12u,
+            NGRAM_SPEC_MAX_BATCH = NGRAM_SPEC_MAX_DRAFT + 1u
+          };
+          unsigned draft[NGRAM_SPEC_MAX_DRAFT];
+          unsigned draft_k = 0u;
+          unsigned match_len = 0u;
+          int from_persist = 0;
+          int can_spec =
+              remain >= 2u && pos + 2u <= active_context &&
+              (!sampler_enabled ||
+               (!ignore_eos &&
+                __atomic_load_n(SAMPLER_SPEC_CAP, __ATOMIC_ACQUIRE) == 1u));
+          if (can_spec) {
+            unsigned max_k_cap = NGRAM_SPEC_MAX_DRAFT;
+            if (remain - 1u < max_k_cap)
+              max_k_cap = remain - 1u;
+            if (active_context - pos - 1u < max_k_cap)
+              max_k_cap = active_context - pos - 1u;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            if (last_spec_unique > 0u) {
+              unsigned exp_cap = moe_adaptive_draft_limit(
+                  last_spec_unique, moe_top_k, moe_n_experts, max_k_cap);
+              if (exp_cap < max_k_cap)
+                max_k_cap = exp_cap;
+            }
+#endif
+            unsigned max_k = spec_max_k < max_k_cap ? spec_max_k : max_k_cap;
+            if (max_k >= 1u) {
+              unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
+              draft_k = lookup_ngram_draft(token_hist, hist_len, prompt_count,
+                                           0, 0, max_k, max_k_cap, cap_weak,
+                                           draft, &match_len, &from_persist);
+              if (match_len == 2u && spec_cooldown > 1u) {
+                draft_k = 0u;
+                match_len = 0u;
+                from_persist = 0;
+              }
+            }
+            if (draft_k == 0u && max_k >= 2u) {
+              draft_k = lookup_unique_prompt_anchor_draft(
+                  token_hist, hist_len, prompt_count, max_k, draft);
+              if (draft_k >= 2u) {
+                match_len = 2u;
+                from_persist = 0;
+              }
+            }
+          }
+          int from_2gram = (match_len == 2u);
+          if (draft_k >= 2u || (!from_2gram && draft_k >= 1u)) {
+            unsigned batch_n = 1u + draft_k;
+            unsigned verify_toks[NGRAM_SPEC_MAX_BATCH];
+            verify_toks[0] = cur_token;
+            for (unsigned d = 0u; d < draft_k; d++)
+              verify_toks[1u + d] = draft[d];
+            unsigned argmax_out[NGRAM_SPEC_MAX_BATCH];
+            int nan_out[NGRAM_SPEC_MAX_BATCH];
+            float spec_best_val0 = 0.0f;
+            float *spec_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : (float *)0;
+            {
+              uint64_t t_sv0 = aiah_rdtsc();
+              model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
+                                       nan_out, spec_logits_dst,
+                                       (int)ignore_eos, &spec_best_val0);
+              phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
+            }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            last_spec_unique = moe_last_batch_max_unique;
+#endif
+            unsigned accepted[NGRAM_SPEC_MAX_BATCH];
+            unsigned k = 0u;
+            if (!sampler_enabled) {
+              k = verify_spec_nosampler(batch_n, argmax_out, draft, nan_out,
+                                        in_thinking, end_think_token,
+                                        reasoning_budget, reasoning_tokens,
+                                        accepted);
+              guest_spec_events++;
+              guest_spec_accepted += k - 1u;
+            } else {
+              if (!spec_logits_dst && !nan_out[0]) {
+                SAMPLER_LOGITS[argmax_out[0]] = spec_best_val0;
+              }
+              k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
+                                      ignore_eos, accepted);
+            }
+            int weak_draft = (from_2gram || (from_persist && match_len == 3u));
+            if (weak_draft && k == 1u)
+              spec_cooldown = spec_cooldown > 0u ? 2u : 1u;
+            else if (k > 1u)
+              spec_cooldown = 0u;
+            else if (spec_cooldown > 0u)
+              spec_cooldown--;
+            if (k >= 6u)
+              spec_max_k = NGRAM_SPEC_MAX_DRAFT;
+            else if (k < 4u)
+              spec_max_k = 7u;
+            for (unsigned m = 0u; m < k; m++) {
+              cur_token = accepted[m];
+              if (in_thinking && end_think_token > 0u) {
+                if (cur_token == end_think_token)
+                  in_thinking = 0u;
+                else
+                  reasoning_tokens++;
+              }
+              print_token_line(cur_token);
+              emitted++;
+              token_hist_push(&hist_len, cur_token);
+              persist_hist_push(cur_token);
+              if (model_end_of_generation(cur_token) || emitted >= count)
+                break;
+            }
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
+            if (k < batch_n) {
+              uint64_t t_rb0 = aiah_rdtsc();
+              model_spec_rollback(pos, k, batch_n);
+              phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_rb0);
+            }
+#endif
+            // Advance pos by k accepted tokens (for MoE, linear KV overwrites
+            // rejected slots; for Gemma 4, rollback above restored overwritten
+            // local SWA ring slots 0-ULP exact).
+            pos += k;
+          } else {
+            if (spec_cooldown > 0u)
+              spec_cooldown--;
+#if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
+            last_spec_unique = 0u;
+#endif
+            model_logits_dst =
+                (sampler_enabled && (sampler_write_logits || !in_thinking))
+                    ? SAMPLER_LOGITS
+                    : (float *)0;
+            model_argmax_valid = 0;
+            {
+              uint64_t t_lm0 = aiah_rdtsc();
+              model_forward(cur_token, pos++, 1);
+              phase_cycles_add(PHASE_IDX_LM_HEAD, aiah_rdtsc() - t_lm0);
+            }
+            cur_token = select_token(ignore_eos, sampler_enabled);
+            if (sampler_enabled && in_thinking && end_think_token > 0u) {
+              if (cur_token == end_think_token)
+                in_thinking = 0u;
+              else
+                reasoning_tokens++;
+            }
+            print_token_line(cur_token);
+            emitted++;
+            token_hist_push(&hist_len, cur_token);
+            persist_hist_push(cur_token);
+          }
+        }
+        if (!sampler_enabled && guest_spec_events > 0u) {
+          print("spec-stats ");
+          number(guest_spec_events);
+          put(' ');
+          number(guest_spec_accepted);
+          put('\n');
+        }
+      }
 #else
       for (unsigned i = 0; i < count; i++) {
         unsigned id = select_token(ignore_eos, sampler_enabled);
@@ -2213,9 +2998,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
           break;
         if (i + 1u < count) {
           model_argmax_valid = 0;
+          uint64_t t_lm0 = aiah_rdtsc();
           model_forward(id, pos++, 1);
+          phase_cycles_add(PHASE_IDX_LM_HEAD, aiah_rdtsc() - t_lm0);
         }
       }
+#endif
+#ifndef AIAH_HOST_TEST
+      __atomic_thread_fence(__ATOMIC_RELEASE);
 #endif
       if (persistent_mode) {
 #ifndef AIAH_HOST_TEST

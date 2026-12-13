@@ -49,6 +49,7 @@ import {
   vocab,
   waitForReadyFile,
 } from './stage.mts'
+import type { PhaseCyclesSummary } from './serve/roofline-report.mts'
 const execute = promisify(execFile)
 const source = fileURLToPath(new URL('.', import.meta.url))
 export class PinIntegrityError extends Error {}
@@ -1993,6 +1994,404 @@ async function pullGuest(
     )
   }
 }
+export const SAMPLER_PHASE_CYCLES_OFFSET = 128
+export const SAMPLER_PHASE_CYCLES_BYTES = 64
+export const SAMPLER_DIFF_TRIE_OFFSET = 131_072
+export const SAMPLER_DIFF_TRIE_MAX_BYTES = 32_768
+const DIFF_TRIE_HEADER_BYTES = 16
+
+export interface KvmFeatureOptions {
+  readonly snapshotCowPath?: string | undefined
+  readonly snapshotSavePath?: string | undefined
+  readonly repackTile4?: boolean | undefined
+  readonly env?: NodeJS.ProcessEnv | undefined
+}
+
+export interface ShmPhaseCyclesReading extends PhaseCyclesSummary {
+  readonly prefill: number
+  readonly specVerify: number
+  readonly mtpDraft: number
+  readonly lmHead: number
+  readonly sampler: number
+  readonly diffTrieHits: number
+  readonly diffTrieDrafted: number
+  readonly reserved: number
+  readonly phaseCycles: PhaseCyclesSummary
+}
+
+export function buildKvmFeatureArgs(options: KvmFeatureOptions = {}): string[] {
+  const env = options.env ?? process.env
+  const snapshotCowPath = (
+    options.snapshotCowPath ?? env['AIAH_METAL_SNAPSHOT_COW']
+  )?.trim()
+  const snapshotSavePath = (
+    options.snapshotSavePath ?? env['AIAH_METAL_SNAPSHOT_SAVE']
+  )?.trim()
+  const repackTile4 =
+    options.repackTile4 ?? env['AIAH_METAL_REPACK_TILE4'] === '1'
+  const args: string[] = []
+  if (snapshotCowPath) {
+    args.push('--snapshot-cow', snapshotCowPath)
+  }
+  if (snapshotSavePath) {
+    args.push('--snapshot-save', snapshotSavePath)
+  }
+  if (repackTile4) {
+    args.push('--repack-tile4')
+  }
+  return args
+}
+
+export function writeDiffTrieToShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+  trieBuf: Uint8Array,
+): void {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  if (trieBuf.byteLength > SAMPLER_DIFF_TRIE_MAX_BYTES) {
+    throw new RangeError(
+      `Diff-trie buffer (${String(trieBuf.byteLength)} B) exceeds ${String(SAMPLER_DIFF_TRIE_MAX_BYTES)} B limit`,
+    )
+  }
+  const base = syncOffset + SAMPLER_DIFF_TRIE_OFFSET
+  const requiredBytes = Math.max(DIFF_TRIE_HEADER_BYTES, trieBuf.byteLength)
+  if (base + requiredBytes > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for diff-trie write at offset ${String(base)}`,
+    )
+  }
+  if (trieBuf.byteLength === 0) {
+    shmView.fill(0, base, base + DIFF_TRIE_HEADER_BYTES)
+    return
+  }
+  shmView.set(trieBuf, base)
+}
+
+export function readPhaseCyclesFromShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+): ShmPhaseCyclesReading {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  const base = syncOffset + SAMPLER_PHASE_CYCLES_OFFSET
+  if (base + SAMPLER_PHASE_CYCLES_BYTES > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for phase cycles at offset ${String(base)}`,
+    )
+  }
+  const view = new DataView(
+    shmView.buffer,
+    shmView.byteOffset + base,
+    SAMPLER_PHASE_CYCLES_BYTES,
+  )
+  const prefill = Number(view.getBigUint64(0, true))
+  const specVerify = Number(view.getBigUint64(8, true))
+  const mtpDraft = Number(view.getBigUint64(16, true))
+  const lmHead = Number(view.getBigUint64(24, true))
+  const sampler = Number(view.getBigUint64(32, true))
+  const diffTrieHits = Number(view.getBigUint64(40, true))
+  const diffTrieDrafted = Number(view.getBigUint64(48, true))
+  const reserved = Number(view.getBigUint64(56, true))
+  const phaseCycles: PhaseCyclesSummary = {
+    prefill,
+    specVerify,
+    mtpDraft,
+    lmHead,
+    sampler,
+  }
+  return {
+    ...phaseCycles,
+    prefill,
+    specVerify,
+    mtpDraft,
+    lmHead,
+    sampler,
+    diffTrieHits,
+    diffTrieDrafted,
+    reserved,
+    phaseCycles,
+  }
+}
+
+export const SAMPLER_MULTIREQ_OFFSET = 98_304
+export const SAMPLER_MULTIREQ_PACKET_BYTES = 344
+export const MULTIREQ_PERSISTENT_SENTINEL = 0x4d_52_51_31
+export const MULTIREQ_PACKET_VERSION = 1
+export const MULTIREQ_MAX_REQS = 4
+export const MULTIREQ_MAX_TOKENS = 32
+export const MULTIREQ_OP_RESET_SLOT = 1
+export const MULTIREQ_OP_RUN_LOCKSTEP = 2
+export const MULTIREQ_OP_RUN_LOCKSTEP_SPEC = 3
+export const MULTIREQ_OP_COMMIT_SPEC = 4
+export const MULTIREQ_OP_SNAPSHOT_DN_SLOT = 5
+export const MULTIREQ_OP_PREFILL_SHARED = 6
+export const MULTIREQ_STATUS_IDLE = 0
+export const MULTIREQ_STATUS_PENDING = 1
+export const MULTIREQ_STATUS_DONE = 2
+export const MULTIREQ_STATUS_ERROR = 3
+
+const MULTIREQ_OFF_MAGIC = 0
+const MULTIREQ_OFF_VERSION = 4
+const MULTIREQ_OFF_OP = 8
+const MULTIREQ_OFF_STATUS = 12
+const MULTIREQ_OFF_N_REQS = 16
+const MULTIREQ_OFF_SHARED_PREFIX_LEN = 20
+const MULTIREQ_OFF_TOTAL_TOKENS = 24
+const MULTIREQ_OFF_NAN_MASK = 28
+const MULTIREQ_OFF_SLOT_IDS = 32
+const MULTIREQ_OFF_BASE_POSITIONS = 48
+const MULTIREQ_OFF_TOKEN_COUNTS = 64
+const MULTIREQ_OFF_TOKENS = 80
+const MULTIREQ_OFF_ARGMAX_OUT = 208
+const MULTIREQ_OFF_WAVE_CYCLES = 336
+
+export interface MultiReqWaveInput {
+  readonly op: number
+  readonly status?: number | undefined
+  readonly nReqs?: number | undefined
+  readonly sharedPrefixLen?: number | undefined
+  readonly totalTokens?: number | undefined
+  readonly nanMask?: number | undefined
+  readonly slotIds: readonly number[]
+  readonly basePositions?: readonly number[] | undefined
+  readonly tokenCounts?: readonly number[] | undefined
+  readonly tokens?: readonly number[] | undefined
+  readonly argmaxOut?: readonly number[] | undefined
+  readonly waveCycles?: bigint | number | undefined
+}
+
+export interface MultiReqWaveOutput {
+  readonly magic: number
+  readonly version: number
+  readonly op: number
+  readonly status: number
+  readonly nReqs: number
+  readonly sharedPrefixLen: number
+  readonly totalTokens: number
+  readonly nanMask: number
+  readonly slotIds: readonly number[]
+  readonly basePositions: readonly number[]
+  readonly tokenCounts: readonly number[]
+  readonly tokens: readonly number[]
+  readonly argmaxOut: readonly number[]
+  readonly waveCycles: number
+}
+
+function writeU32Slice(
+  view: DataView,
+  byteOffset: number,
+  values: readonly number[] | undefined,
+  maxLen: number,
+  fieldName: string,
+): void {
+  if (values === undefined) {
+    return
+  }
+  if (values.length > maxLen) {
+    throw new RangeError(
+      `${fieldName} length (${String(values.length)}) exceeds max ${String(maxLen)}`,
+    )
+  }
+  for (let i = 0; i < values.length; i++) {
+    view.setUint32(byteOffset + i * 4, values[i]! >>> 0, true)
+  }
+}
+
+function readU32Slice(
+  view: DataView,
+  byteOffset: number,
+  count: number,
+): number[] {
+  const out: number[] = []
+  for (let i = 0; i < count; i++) {
+    out.push(view.getUint32(byteOffset + i * 4, true))
+  }
+  return out
+}
+
+function toWaveCyclesBigInt(value: bigint | number | undefined): bigint {
+  if (value === undefined) {
+    return 0n
+  }
+  if (typeof value === 'bigint') {
+    if (value < 0n) {
+      throw new RangeError(
+        `waveCycles must be non-negative, got ${String(value)}`,
+      )
+    }
+    return value
+  }
+  if (!Number.isFinite(value) || value < 0) {
+    throw new RangeError(
+      `waveCycles must be non-negative, got ${String(value)}`,
+    )
+  }
+  return BigInt(Math.trunc(value))
+}
+
+export function encodeMultiReqPacket(packet: MultiReqWaveInput): Uint8Array {
+  const nReqs = packet.nReqs ?? packet.slotIds.length
+  const totalTokens = packet.totalTokens ?? packet.tokens?.length ?? 0
+  if (!Number.isInteger(nReqs) || nReqs < 1 || nReqs > MULTIREQ_MAX_REQS) {
+    throw new RangeError(
+      `nReqs must be an integer in 1..${String(MULTIREQ_MAX_REQS)}, got ${String(nReqs)}`,
+    )
+  }
+  if (
+    !Number.isInteger(totalTokens) ||
+    totalTokens < 0 ||
+    totalTokens > MULTIREQ_MAX_TOKENS
+  ) {
+    throw new RangeError(
+      `totalTokens must be an integer in 0..${String(MULTIREQ_MAX_TOKENS)}, got ${String(totalTokens)}`,
+    )
+  }
+  const buf = new Uint8Array(SAMPLER_MULTIREQ_PACKET_BYTES)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  view.setUint32(MULTIREQ_OFF_MAGIC, MULTIREQ_PERSISTENT_SENTINEL >>> 0, true)
+  view.setUint32(MULTIREQ_OFF_VERSION, MULTIREQ_PACKET_VERSION, true)
+  view.setUint32(MULTIREQ_OFF_OP, packet.op >>> 0, true)
+  view.setUint32(
+    MULTIREQ_OFF_STATUS,
+    (packet.status ?? MULTIREQ_STATUS_PENDING) >>> 0,
+    true,
+  )
+  view.setUint32(MULTIREQ_OFF_N_REQS, nReqs >>> 0, true)
+  view.setUint32(
+    MULTIREQ_OFF_SHARED_PREFIX_LEN,
+    (packet.sharedPrefixLen ?? 0) >>> 0,
+    true,
+  )
+  view.setUint32(MULTIREQ_OFF_TOTAL_TOKENS, totalTokens >>> 0, true)
+  view.setUint32(MULTIREQ_OFF_NAN_MASK, (packet.nanMask ?? 0) >>> 0, true)
+  writeU32Slice(
+    view,
+    MULTIREQ_OFF_SLOT_IDS,
+    packet.slotIds,
+    MULTIREQ_MAX_REQS,
+    'slotIds',
+  )
+  writeU32Slice(
+    view,
+    MULTIREQ_OFF_BASE_POSITIONS,
+    packet.basePositions,
+    MULTIREQ_MAX_REQS,
+    'basePositions',
+  )
+  writeU32Slice(
+    view,
+    MULTIREQ_OFF_TOKEN_COUNTS,
+    packet.tokenCounts,
+    MULTIREQ_MAX_REQS,
+    'tokenCounts',
+  )
+  writeU32Slice(
+    view,
+    MULTIREQ_OFF_TOKENS,
+    packet.tokens,
+    MULTIREQ_MAX_TOKENS,
+    'tokens',
+  )
+  writeU32Slice(
+    view,
+    MULTIREQ_OFF_ARGMAX_OUT,
+    packet.argmaxOut,
+    MULTIREQ_MAX_TOKENS,
+    'argmaxOut',
+  )
+  view.setBigUint64(
+    MULTIREQ_OFF_WAVE_CYCLES,
+    toWaveCyclesBigInt(packet.waveCycles),
+    true,
+  )
+  return buf
+}
+
+export function decodeMultiReqPacket(buf: Uint8Array): MultiReqWaveOutput {
+  if (buf.byteLength < SAMPLER_MULTIREQ_PACKET_BYTES) {
+    throw new RangeError(
+      `MultiReq packet buffer (${String(buf.byteLength)} B) smaller than ${String(SAMPLER_MULTIREQ_PACKET_BYTES)} B`,
+    )
+  }
+  const view = new DataView(
+    buf.buffer,
+    buf.byteOffset,
+    SAMPLER_MULTIREQ_PACKET_BYTES,
+  )
+  const magic = view.getUint32(MULTIREQ_OFF_MAGIC, true)
+  const version = view.getUint32(MULTIREQ_OFF_VERSION, true)
+  const op = view.getUint32(MULTIREQ_OFF_OP, true)
+  const status = view.getUint32(MULTIREQ_OFF_STATUS, true)
+  const nReqs = view.getUint32(MULTIREQ_OFF_N_REQS, true)
+  const sharedPrefixLen = view.getUint32(MULTIREQ_OFF_SHARED_PREFIX_LEN, true)
+  const totalTokens = view.getUint32(MULTIREQ_OFF_TOTAL_TOKENS, true)
+  const nanMask = view.getUint32(MULTIREQ_OFF_NAN_MASK, true)
+  const reqCount = Math.min(nReqs, MULTIREQ_MAX_REQS)
+  const tokCount = Math.min(totalTokens, MULTIREQ_MAX_TOKENS)
+  return {
+    magic,
+    version,
+    op,
+    status,
+    nReqs,
+    sharedPrefixLen,
+    totalTokens,
+    nanMask,
+    slotIds: readU32Slice(view, MULTIREQ_OFF_SLOT_IDS, reqCount),
+    basePositions: readU32Slice(view, MULTIREQ_OFF_BASE_POSITIONS, reqCount),
+    tokenCounts: readU32Slice(view, MULTIREQ_OFF_TOKEN_COUNTS, reqCount),
+    tokens: readU32Slice(view, MULTIREQ_OFF_TOKENS, tokCount),
+    argmaxOut: readU32Slice(view, MULTIREQ_OFF_ARGMAX_OUT, tokCount),
+    waveCycles: Number(view.getBigUint64(MULTIREQ_OFF_WAVE_CYCLES, true)),
+  }
+}
+
+export function writeMultiReqPacketToShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+  packet: MultiReqWaveInput,
+): void {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  const base = syncOffset + SAMPLER_MULTIREQ_OFFSET
+  if (base + SAMPLER_MULTIREQ_PACKET_BYTES > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
+    )
+  }
+  shmView.set(encodeMultiReqPacket(packet), base)
+}
+
+export function readMultiReqPacketFromShm(
+  shmView: Uint8Array,
+  syncOffset: number,
+): MultiReqWaveOutput {
+  if (!Number.isInteger(syncOffset) || syncOffset < 0) {
+    throw new RangeError(
+      `syncOffset must be a non-negative integer, got ${String(syncOffset)}`,
+    )
+  }
+  const base = syncOffset + SAMPLER_MULTIREQ_OFFSET
+  if (base + SAMPLER_MULTIREQ_PACKET_BYTES > shmView.byteLength) {
+    throw new RangeError(
+      `SHM view (${String(shmView.byteLength)} B) too small for multi-req packet at offset ${String(base)}`,
+    )
+  }
+  return decodeMultiReqPacket(
+    shmView.subarray(base, base + SAMPLER_MULTIREQ_PACKET_BYTES),
+  )
+}
+
 interface GuestRunEnv {
   readonly context: number
   readonly requestedVcpus: number
@@ -2001,6 +2400,7 @@ interface GuestRunEnv {
   readonly reuseTokens: number
   readonly saveTokens: number
   readonly checkpointStride: number | undefined
+  readonly kvmFeatures: KvmFeatureOptions
 }
 
 function validateSparseRamFile(
@@ -2098,6 +2498,12 @@ function parseGuestRunEnv(): GuestRunEnv {
     reuseTokens,
     saveTokens,
     checkpointStride,
+    kvmFeatures: {
+      snapshotCowPath: process.env.AIAH_METAL_SNAPSHOT_COW,
+      snapshotSavePath: process.env.AIAH_METAL_SNAPSHOT_SAVE,
+      repackTile4: process.env.AIAH_METAL_REPACK_TILE4 === '1',
+      env: process.env,
+    },
   }
 }
 
@@ -2195,6 +2601,7 @@ function buildNativeKvmArgs(
   vcpus: number,
   samplerPath: string | undefined,
   highRamPath: string | undefined,
+  kvmFeatures?: KvmFeatureOptions,
 ): string[] {
   const kvmMappedBytes = Math.ceil(modelBytes / 4096) * 4096
   const kvmRamSize = lowRamLimit + kvmMappedBytes
@@ -2215,6 +2622,7 @@ function buildNativeKvmArgs(
     String(kvmRamSize),
     ...(samplerPath === undefined ? [] : ['--sampler-file', samplerPath]),
     ...(highRamPath === undefined ? [] : ['--high-ram-file', highRamPath]),
+    ...(kvmFeatures === undefined ? [] : buildKvmFeatureArgs(kvmFeatures)),
     '--vcpus',
     String(vcpus),
     '--cmdline',
@@ -2372,6 +2780,7 @@ async function runGuestVm(
           vcpus,
           env.samplerPath,
           env.highRamPath,
+          env.kvmFeatures,
         )
       : buildQemuVmArgs(
           tokensFile,
