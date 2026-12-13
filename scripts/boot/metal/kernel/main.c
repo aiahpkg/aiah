@@ -26,6 +26,7 @@
 #define SAMPLER_SPEC_CAP ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 12u))
 #define SAMPLER_SPEC_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 16u))
 #define SAMPLER_SPEC_NAN_MASK ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 20u))
+#define SAMPLER_DIRECT_IPC ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 24u))
 #define SAMPLER_SPEC_ARGMAX ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 128u))
 #define SAMPLER_SPEC_DRAFT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 192u))
 #define SAMPLER_GRAMMAR_DRAFT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 256u))
@@ -34,6 +35,10 @@
 #define SAMPLER_HINT_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 508u))
 #define SAMPLER_HINT_TOKENS ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 512u))
 #define SAMPLER_HINT_MAX 512u
+#define SAMPLER_HINT_CLEAR_SENTINEL 0xffffffffu
+#define SAMPLER_SHORTLIST_COUNT ((volatile uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 4092u))
+#define SAMPLER_SHORTLIST_IDS ((const uint32_t *)(uintptr_t)(SAMPLER_SYNC_BASE + 4096u))
+#define SAMPLER_SHORTLIST_MAX 15344u
 #define SAMPLER_ARGMAX_SENTINEL 0x4152474du
 #define PERSISTENT_REQ ((volatile PersistentRequest *)(uintptr_t)(SAMPLER_SYNC_BASE + 64u))
 
@@ -64,6 +69,11 @@ static unsigned persistent_mode;
 
 static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
   unsigned n_vocab = model_vocab_size();
+  if (!use_sampler && in_thinking && end_think_token > 0u &&
+      end_think_token < n_vocab && reasoning_tokens >= reasoning_budget) {
+    in_thinking = 0u;
+    return end_think_token;
+  }
   unsigned best = 0;
   int has_nan = 0;
   if (model_argmax_valid) {
@@ -126,18 +136,37 @@ static unsigned select_token(unsigned ignore_eos, unsigned use_sampler) {
       (!has_nan && !ignore_eos) ? SAMPLER_ARGMAX_SENTINEL : 0u;
   *SAMPLER_SYNC = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
-  print("sample\n");
-  unsigned id;
-  for (;;) {
-    for (unsigned spin = 0; spin < 64u; spin++) {
-      id = *SAMPLER_SYNC;
+  unsigned id = 0xffffffffu;
+#ifndef AIAH_HOST_TEST
+  if (__atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)4u), "Nd"((uint16_t)0xf5u)
+                     : "memory");
+    id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    while (id == 0xffffffffu) {
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+      id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    }
+  } else
+#endif
+  {
+    print("sample\n");
+    for (;;) {
+      for (unsigned spin = 0; spin < 64u; spin++) {
+        id = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+        if (id != 0xffffffffu)
+          break;
+        __asm__ volatile("pause" ::: "memory");
+      }
       if (id != 0xffffffffu)
         break;
-      __asm__ volatile("pause" ::: "memory");
+#ifndef AIAH_HOST_TEST
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+#endif
     }
-    if (id != 0xffffffffu)
-      break;
-    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
   }
   if (id >= n_vocab || (ignore_eos && model_end_of_generation(id))) {
     print(id >= n_vocab ? "guest invalid sampler token id\n"
@@ -228,6 +257,14 @@ static inline void persist_hist_push(uint32_t tok) {
   persist_len++;
 }
 
+static inline void persist_hist_push_prompt_tail(const uint32_t *hist,
+                                                 unsigned len) {
+  persist_hist_push(0xffffffffu);
+  unsigned p_tail = len > 12u ? 12u : len;
+  for (unsigned p = len - p_tail; p < len; p++)
+    persist_hist_push(hist[p]);
+}
+
 static unsigned search_ngram_chain(const uint32_t *pool, unsigned pool_len,
                                    uint32_t head_start,
                                    const uint16_t *prev_links,
@@ -287,11 +324,14 @@ static unsigned search_ngram_chain(const uint32_t *pool, unsigned pool_len,
 }
 
 // Lossless O(1) hash-chain n-gram drafter calibrated by (source, match_len):
+// - 10..12-gram persist_hist prompt-boundary / exact-repeat matches: checked
+//   first for immediate max_k_long (up to 12 tokens) at emitted == 1
 // - 5-gram matches: immediately allow max_k_long (up to 12 tokens)
 // - 4-gram / active 3-gram matches: allow max_k
 // - persist_hist 3-gram matches: cap to cap_weak (2..3 tokens)
 // - 2-gram fallback: cap to 4 if repeated else cap_weak (2..3 tokens)
 static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
+                                   unsigned prompt_count, int neural_draft,
                                    unsigned max_k, unsigned max_k_long,
                                    unsigned cap_weak, unsigned *draft_out,
                                    unsigned *match_len_out,
@@ -308,14 +348,39 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
   uint32_t persist_head = ngram_persist_head[h];
   unsigned p_len = persist_len > 2u ? persist_len - 2u : 0u;
   unsigned k;
+  if (persist_head && len >= 10u && max_k_long >= 1u) {
+    unsigned n_hi = len < 12u ? len : 12u;
+    for (unsigned n = n_hi; n >= 10u; n--) {
+      k = search_ngram_chain(persist_hist, p_len, persist_head,
+                             ngram_persist_prev, hist, len, n,
+                             PERSIST_HIST_CAP, max_k_long, 1u, draft_out);
+      if (k >= 1u) {
+        *match_len_out = n;
+        *from_persist_out = 1;
+        return k;
+      }
+    }
+  }
   for (unsigned n = 5u; n >= 3u; n--) {
     if (len >= n) {
       unsigned lim_active = (n >= 5u) ? max_k_long : max_k;
+      if (n == 3u && neural_draft) {
+        unsigned p_cap = prompt_count < len ? prompt_count : len;
+        k = search_ngram_chain(hist, p_cap, hist_head, ngram_hist_prev, hist,
+                               len, 3u, MODEL_CONTEXT, lim_active, 2u,
+                               draft_out);
+        if (k >= 2u) {
+          *match_len_out = 3u;
+          *from_persist_out = 0;
+          return k;
+        }
+        return 0;
+      }
       unsigned lim_persist = lim_active;
       if (n == 3u && lim_persist > cap_weak)
         lim_persist = cap_weak;
       k = search_ngram_chain(hist, len, hist_head, ngram_hist_prev, hist, len,
-                             n, 2052u, lim_active, 1u, draft_out);
+                             n, MODEL_CONTEXT, lim_active, 1u, draft_out);
       if (k >= 1u) {
         *match_len_out = n;
         *from_persist_out = 0;
@@ -333,7 +398,7 @@ static unsigned lookup_ngram_draft(const uint32_t *hist, unsigned len,
       }
     }
   }
-  if (max_k < 2u)
+  if (neural_draft || max_k < 2u)
     return 0;
   // O(1) 2-gram hash-chain fallback (active history first, then persistent).
   unsigned n_vocab = model_vocab_size();
@@ -439,18 +504,37 @@ static unsigned verify_spec_sampler(unsigned batch_n,
   *SAMPLER_SPEC_NAN_MASK = nan_mask;
   *SAMPLER_SYNC = 0xffffffffu;
   __asm__ volatile("mfence" ::: "memory");
-  print("sample-spec\n");
-  unsigned k;
-  for (;;) {
-    for (unsigned spin = 0; spin < 64u; spin++) {
-      k = *SAMPLER_SYNC;
+  unsigned k = 0xffffffffu;
+#ifndef AIAH_HOST_TEST
+  if (__atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)5u), "Nd"((uint16_t)0xf5u)
+                     : "memory");
+    k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    while (k == 0xffffffffu) {
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+      k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+    }
+  } else
+#endif
+  {
+    print("sample-spec\n");
+    for (;;) {
+      for (unsigned spin = 0; spin < 64u; spin++) {
+        k = __atomic_load_n(SAMPLER_SYNC, __ATOMIC_ACQUIRE);
+        if (k != 0xffffffffu)
+          break;
+        __asm__ volatile("pause" ::: "memory");
+      }
       if (k != 0xffffffffu)
         break;
-      __asm__ volatile("pause" ::: "memory");
+#ifndef AIAH_HOST_TEST
+      __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u),
+                       "Nd"((uint16_t)0xf5u)
+                       : "memory");
+#endif
     }
-    if (k != 0xffffffffu)
-      break;
-    __asm__ volatile("outl %0, %1" :: "a"((uint32_t)3u), "Nd"((uint16_t)0xf5u));
   }
   if (!k || k > batch_n) {
     print("guest invalid sampler token id\n");
@@ -503,6 +587,18 @@ static inline unsigned neural_update_adaptive_k(unsigned cur_k,
     return 3u;
   }
   return cur_k;
+}
+
+static inline void mtp_try_load_shortlist(void) {
+  if (!mtp_enabled)
+    return;
+  unsigned sl_count =
+      __atomic_load_n(SAMPLER_SHORTLIST_COUNT, __ATOMIC_ACQUIRE);
+  if (sl_count >= 16u && sl_count <= SAMPLER_SHORTLIST_MAX &&
+      (sl_count & 15u) == 0u) {
+    mtp_load_shortlist(SAMPLER_SHORTLIST_IDS, sl_count);
+    __atomic_store_n(SAMPLER_SHORTLIST_COUNT, 0u, __ATOMIC_RELEASE);
+  }
 }
 
 static inline void neural_dyn_reset(void) {
@@ -778,6 +874,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
             if (mtp_init_cache((uintptr_t)DRAFT_CACHE_BASE,
                                (size_t)DRAFT_CACHE_BYTES, active_context)) {
               mtp_fault_weights();
+              mtp_try_load_shortlist();
               qwen_capture_h_f16 = mtp_target_h_f16;
               qwen_capture_h_max = active_context;
               print("Draft model ready (Qwen3.5-4B-MTP)\n");
@@ -852,7 +949,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_ENABLE_BATCH_PREFILL
       {
         unsigned hint_n = __atomic_load_n(SAMPLER_HINT_COUNT, __ATOMIC_ACQUIRE);
-        if (hint_n > 0u) {
+        if (hint_n == SAMPLER_HINT_CLEAR_SENTINEL) {
+          draft_hint_count = 0u;
+          __atomic_store_n(SAMPLER_HINT_COUNT, 0u, __ATOMIC_RELEASE);
+        } else if (hint_n > 0u) {
           if (hint_n > SAMPLER_HINT_MAX)
             hint_n = SAMPLER_HINT_MAX;
           unsigned dh_n = 0u;
@@ -924,6 +1024,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
       pending_kv_save_slot = 0u;
       pending_kv_save_cp = 0u;
       if (neural_draft_enabled()) {
+        mtp_try_load_shortlist();
         neural_dyn_reset();
         if (end_think_token > 0u)
           neural_dyn_add_token(end_think_token);
@@ -1047,7 +1148,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               token_hist_push(&hist_len, tok);
               neural_dyn_add_token(tok);
             }
-            persist_hist_push(0xffffffffu);
+            persist_hist_push_prompt_tail(token_hist, hist_len);
             model_logits_dst =
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
                     ? SAMPLER_LOGITS
@@ -1187,7 +1288,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_QWEN35 && AIAH_ENABLE_BATCH_PREFILL
         token_hist_push(&hist_len, final_token);
         neural_dyn_add_token(final_token);
-        persist_hist_push(0xffffffffu);
+        persist_hist_push_prompt_tail(token_hist, hist_len);
 #endif
         model_logits_dst =
             (sampler_enabled && (sampler_write_logits || !in_thinking))
@@ -1281,14 +1382,17 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                __ATOMIC_RELEASE);
             }
             // Priority 2: N-gram match (0 ms). When neural draft (MTP or 0.8B)
-            // is active, only accept strong 3..5-gram matches (draft_k >= 2)
-            // and delegate weak/miss turns to the neural draft head.
+            // is active, accept strong 4+-gram matches (draft_k >= 2) and
+            // prompt-copy-only 3-gram matches (draft_k >= 2); delegate
+            // generated-prose 3-grams / 2-grams / misses to the neural draft head.
             if (draft_k == 0u && max_k >= 1u) {
               unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
-              draft_k = lookup_ngram_draft(token_hist, hist_len, max_k,
-                                           max_k_cap, cap_weak, draft,
-                                           &match_len, &from_persist);
-              if (neural_draft_enabled()) {
+              int use_neural = neural_draft_enabled();
+              draft_k = lookup_ngram_draft(token_hist, hist_len, prompt_count,
+                                           use_neural, max_k, max_k_cap,
+                                           cap_weak, draft, &match_len,
+                                           &from_persist);
+              if (use_neural) {
                 if (match_len < 3u || draft_k < 2u) {
                   draft_k = 0u;
                   match_len = 0u;
@@ -1343,17 +1447,27 @@ void aiah_main(unsigned magic, const unsigned *info) {
             unsigned spec_prune_start =
                 (!sampler_enabled || in_thinking) ? 0u : 1u;
             unsigned spec_prune_end = batch_n - 1u;
+            int skip_slot0_lm = 0;
             if (in_thinking && end_think_token > 0u) {
               unsigned r_rem = reasoning_budget > reasoning_tokens
                                    ? reasoning_budget - reasoning_tokens
                                    : 0u;
-              if (r_rem < spec_prune_end)
+              if (r_rem == 0u && draft_k >= 1u &&
+                  draft[0] == end_think_token) {
+                spec_prune_start = 1u;
+                spec_prune_end = batch_n - 1u;
+                if (sampler_enabled && from_grammar_draft) {
+                  skip_slot0_lm = 1;
+                  spec_logits_dst = (float *)0;
+                }
+              } else if (r_rem < spec_prune_end) {
                 spec_prune_end = r_rem;
+              }
             }
             model_forward_batch_spec(verify_toks, batch_n, pos, argmax_out,
                                      nan_out, spec_logits_dst, (int)ignore_eos,
                                      draft, spec_prune_start, spec_prune_end,
-                                     &spec_best_val0);
+                                     skip_slot0_lm, &spec_best_val0);
             unsigned accepted[QWEN_SPEC_MAX_BATCH];
             unsigned k = 0;
             if (!sampler_enabled) {
@@ -1368,7 +1482,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
               guest_spec_events++;
               guest_spec_accepted += k - 1u;
             } else {
-              if (!spec_logits_dst && !nan_out[0]) {
+              if (!spec_logits_dst && !nan_out[0] && !skip_slot0_lm) {
                 SAMPLER_LOGITS[argmax_out[0]] = spec_best_val0;
               }
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
@@ -1431,12 +1545,16 @@ void aiah_main(unsigned magic, const unsigned *info) {
             if (spec_cooldown > 0u)
               spec_cooldown--;
             last_grammar_miss = 0;
+            int force_end_think =
+                (!sampler_enabled && in_thinking && end_think_token > 0u &&
+                 end_think_token < n_vocab &&
+                 reasoning_tokens >= reasoning_budget);
             model_logits_dst =
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
                     ? SAMPLER_LOGITS
                     : 0;
             model_argmax_valid = 0;
-            model_forward(cur_token, pos++, 1);
+            model_forward(cur_token, pos++, force_end_think ? 0 : 1);
             cur_token = select_token(ignore_eos, sampler_enabled);
             if (sampler_enabled && in_thinking && end_think_token > 0u) {
               if (cur_token == end_think_token)
@@ -1502,6 +1620,14 @@ void aiah_main(unsigned magic, const unsigned *info) {
       }
 #endif
       if (persistent_mode) {
+#ifndef AIAH_HOST_TEST
+        if (sampler_enabled &&
+            __atomic_load_n(SAMPLER_DIRECT_IPC, __ATOMIC_ACQUIRE) == 1u) {
+          __asm__ volatile("outl %0, %1" :: "a"((uint32_t)6u),
+                           "Nd"((uint16_t)0xf5u)
+                           : "memory");
+        }
+#endif
         print("request-done\n");
         phase = GUEST_PHASE_WAIT_REQUEST;
       } else {

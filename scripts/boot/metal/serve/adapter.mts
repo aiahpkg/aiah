@@ -27,32 +27,34 @@ import {
   CACHE_ALIAS_BYTES,
   checkpointMarkerOffset,
   DEFAULT_CONTEXT,
-  ENDOFTEXT_TOKEN_ID,
   formatDraftSlicesCmd,
   LOW_RAM_BELOW_4G,
   MODEL_BASE_BYTES,
-  MODEL_MAPPING_ALIGNMENT,
+  PAGE_BYTES,
   PERSISTENT_REQ_BYTES,
-  PREFIX_CHECKPOINT_TOKENS,
   pwriteAllSync,
+  resolveModelFamilyProfile,
   SAMPLER_BYTES,
+  SAMPLER_HINT_CLEAR_SENTINEL,
   SAMPLER_HINT_COUNT_BYTES,
   SAMPLER_HINT_MAX_TOKENS,
   SAMPLER_HINT_TOKENS_BYTES,
   SAMPLER_SYNC_BYTES,
   samplerTempDir,
   stableStringify,
-  STOP_TOKEN_IDS,
   TOKEN_BASE_BYTES,
   tokenLcp,
-  VOCAB,
+  tryResolveModelFamilyProfile,
 } from './constants.mts'
+import type { ModelFamilyProfile } from './constants.mts'
 import {
   computePrefixCacheEnabled,
   formatSyncFileInCmd,
+  formatSyncFileOutCmd,
   formatSyncInBatchCmd,
   formatSyncOutBatchCmd,
   getModelIdentity,
+  modelSizeFromIdentity,
   PrefixCacheManager,
 } from './prefix-cache.mts'
 import type { WarmGuestSyncBridge } from './prefix-cache.mts'
@@ -91,8 +93,8 @@ const STAGE_POLL_INTERVAL_MS = 10
 const WARM_CLOSE_GRACE_MS = 1500
 const WARM_BOOT_CLOSE_WAIT_MS = 2000
 const COLD_CLOSE_GRACE_MS = 1000
-const END_THINK_TOKEN_ID = 248_069
 const DECIMAL_RE = /^\d+$/
+const SIGNED_DECIMAL_RE = /^-?\d+$/
 
 const DIAGNOSTIC_LINES: ReadonlySet<string> = new Set([
   'Invalid model or boot input',
@@ -149,6 +151,7 @@ export interface GenerateOptions {
   onToken?:
     | ((tokens: readonly number[]) => Promise<boolean> | boolean)
     | undefined
+  batchTokenDrain?: boolean | undefined
   sampler?: Record<string, unknown> | null | undefined
   signal?: AbortSignal | undefined
   reuseCheckpoint?: number | undefined
@@ -171,7 +174,10 @@ export interface MetalAdapterOptions {
   draftModel?: string | null | undefined
   tokenizerBin?: string | null | undefined
   context?: number | undefined
+  modelFamily?: string | null | undefined
+  modelProfile?: ModelFamilyProfile | undefined
   waitForStageFile?: string | null | undefined
+  prefixReadyFile?: string | null | undefined
   stageWaitTimeoutMs?: number | undefined
   prefixCacheDir?: string | null | undefined
   lockTimeoutMs?: number | undefined
@@ -213,6 +219,7 @@ interface GenerateRunContext {
   readonly onToken:
     | ((tokens: readonly number[]) => Promise<boolean> | boolean)
     | undefined
+  readonly batchTokenDrain: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
   readonly guestSaveCheckpoint: number
@@ -231,6 +238,8 @@ interface GenerateRunContext {
   generated: number[]
   firstTokenMs: number | null
   firstSampleMs: number | null
+  warmWaitMs: number | null
+  initSamplerMs: number | null
   sampleTotalMs: number
   sampleEvents: number
   specEvents: number
@@ -245,6 +254,13 @@ interface GenerateRunContext {
   lastSaved: number
   warmCompleted: boolean
   errorCode: string
+}
+
+interface PendingDraftHints {
+  readonly activeHints: readonly number[][]
+  readonly hintTokens: readonly number[]
+  readonly hintKey: string | null
+  readonly clearHints: boolean
 }
 
 interface StreamedToolState {
@@ -492,12 +508,12 @@ function isTokenizerClient(
   )
 }
 
-function isValidTokenId(value: unknown): value is number {
+function isValidTokenId(value: unknown, vocabSize: number): value is number {
   return (
     typeof value === 'number' &&
     Number.isInteger(value) &&
     value >= 0 &&
-    value < VOCAB
+    value < vocabSize
   )
 }
 
@@ -597,6 +613,43 @@ function parseDraftStatsLine(
   return null
 }
 
+function parseSamplerStatsLine(
+  line: string,
+): readonly [number, number, number, number, number] | null {
+  const parts = line.trim().split(/\s+/)
+  if (
+    parts.length === 6 &&
+    DECIMAL_RE.test(parts[1]!) &&
+    DECIMAL_RE.test(parts[2]!) &&
+    DECIMAL_RE.test(parts[3]!) &&
+    DECIMAL_RE.test(parts[4]!) &&
+    SIGNED_DECIMAL_RE.test(parts[5]!)
+  ) {
+    return [
+      Number.parseInt(parts[1]!, 10),
+      Number.parseInt(parts[2]!, 10),
+      Number.parseInt(parts[3]!, 10),
+      Number.parseInt(parts[4]!, 10),
+      Number.parseInt(parts[5]!, 10),
+    ]
+  }
+  return null
+}
+
+function applySamplerStatsLine(ctx: GenerateRunContext, line: string): void {
+  const stats = parseSamplerStatsLine(line)
+  if (stats === null) {
+    return
+  }
+  ctx.sampleEvents += stats[0]
+  ctx.specEvents += stats[1]
+  ctx.specAcceptedDrafts += stats[2]
+  ctx.sampleTotalMs += stats[3] / 1000
+  if (ctx.firstSampleMs === null && stats[4] >= 0) {
+    ctx.firstSampleMs = round1(stats[4] / 1000)
+  }
+}
+
 function resolveVcpus(env: NodeJS.ProcessEnv): number {
   const raw = env['AIAH_METAL_VCPUS']
   const parsed =
@@ -615,6 +668,7 @@ function buildWarmGuestArgs(params: {
   readonly draftBytes: number
   readonly hasDraft: boolean
   readonly samplerPath: string
+  readonly samplerIpcSockPath: string | null
   readonly highRamPath: string | null
   readonly persistEnabled: boolean
   readonly vcpus: number
@@ -650,6 +704,9 @@ function buildWarmGuestArgs(params: {
     '--sampler-file',
     params.samplerPath,
   )
+  if (params.samplerIpcSockPath !== null) {
+    args.push('--sampler-ipc-sock', params.samplerIpcSockPath)
+  }
   // Only file-back high RAM when disk prefix persistence is enabled;
   // otherwise let aiah-kvm map 1.98 GiB anonymous 2 MiB THP (zero ext4
   // writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
@@ -674,14 +731,29 @@ function findEarliestStopIndex(
   return earliest
 }
 
-function computeOpensThink(prompt: string): boolean {
-  const lastThink = prompt.lastIndexOf('<think>')
-  const lastEndThink = prompt.lastIndexOf('</think>')
+function computeOpensThink(
+  prompt: string,
+  thinkStartTag: string | null,
+  thinkEndTag: string | null,
+): boolean {
+  if (
+    thinkStartTag === null ||
+    thinkStartTag.length === 0 ||
+    thinkEndTag === null ||
+    thinkEndTag.length === 0
+  ) {
+    return false
+  }
+  const lastThink = prompt.lastIndexOf(thinkStartTag)
+  const lastEndThink = prompt.lastIndexOf(thinkEndTag)
   return lastThink >= 0 && lastEndThink < lastThink
 }
 
-function stripTrailingStopToken(tokens: readonly number[]): readonly number[] {
-  if (tokens.length > 0 && STOP_TOKEN_IDS.has(tokens[tokens.length - 1]!)) {
+function stripTrailingStopToken(
+  tokens: readonly number[],
+  stopTokenIds: ReadonlySet<number>,
+): readonly number[] {
+  if (tokens.length > 0 && stopTokenIds.has(tokens[tokens.length - 1]!)) {
     return tokens.slice(0, -1)
   }
   return tokens
@@ -690,6 +762,7 @@ function stripTrailingStopToken(tokens: readonly number[]): readonly number[] {
 function alignStaticCheckpoint(
   staticTokens: readonly number[],
   fullTokens: readonly number[],
+  checkpointTokens: number,
 ): number {
   if (fullTokens.length === 0) {
     return 0
@@ -697,14 +770,13 @@ function alignStaticCheckpoint(
   const lcp = tokenLcp(staticTokens, fullTokens)
   const maxCp = Math.max(
     0,
-    Math.floor((fullTokens.length - 1) / PREFIX_CHECKPOINT_TOKENS) *
-      PREFIX_CHECKPOINT_TOKENS,
+    Math.floor((fullTokens.length - 1) / checkpointTokens) * checkpointTokens,
   )
   const staticCp = Math.min(
-    Math.floor(lcp / PREFIX_CHECKPOINT_TOKENS) * PREFIX_CHECKPOINT_TOKENS,
+    Math.floor(lcp / checkpointTokens) * checkpointTokens,
     maxCp,
   )
-  return staticCp >= PREFIX_CHECKPOINT_TOKENS ? staticCp : 0
+  return staticCp >= checkpointTokens ? staticCp : 0
 }
 
 function requiresNativeSampler(validated: ValidatedCompletionBody): boolean {
@@ -745,6 +817,30 @@ function resolvePrefixCacheDir(
       ? options.prefixCacheDir
       : (env['AIAH_METAL_PREFIX_CACHE_DIR'] ?? null)
   return raw !== null && raw.length > 0 ? raw : null
+}
+
+function resolvePrefixReadyFile(
+  options: MetalAdapterOptions,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const raw =
+    options.prefixReadyFile !== undefined
+      ? options.prefixReadyFile
+      : (env['AIAH_METAL_PREFIX_READY_FILE'] ?? null)
+  return raw !== null && raw.length > 0 ? raw : null
+}
+
+function parseOptionalPromptTokens(rawTokens: unknown): number[] | null {
+  if (
+    !Array.isArray(rawTokens) ||
+    rawTokens.length === 0 ||
+    rawTokens.some(
+      (t): boolean => typeof t !== 'number' || !Number.isInteger(t) || t < 0,
+    )
+  ) {
+    return null
+  }
+  return rawTokens as number[]
 }
 
 function resolveRuntimeIo(
@@ -1002,10 +1098,16 @@ class CompletionStreamTracker {
     if (this._tools.length === 0 || this._choice === 'none') {
       return null
     }
-    const visible = stripTrailingStopToken(currentTokens)
+    const visible = stripTrailingStopToken(
+      currentTokens,
+      this._adapter.stopTokenIds,
+    )
+    const endThinkTokenId = this._adapter.endThinkTokenId
     if (
       visible.length === 0 ||
-      (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID))
+      (this._promptOpensThink &&
+        endThinkTokenId !== null &&
+        !visible.includes(endThinkTokenId))
     ) {
       return null
     }
@@ -1212,11 +1314,13 @@ class CompletionStreamTracker {
   private async _emitRawTextProgress(
     current: readonly number[],
   ): Promise<boolean> {
-    const visible =
-      current.length > 0 && STOP_TOKEN_IDS.has(current[current.length - 1]!)
-        ? current.slice(0, -1)
-        : current
-    if (this._promptOpensThink && !visible.includes(END_THINK_TOKEN_ID)) {
+    const visible = stripTrailingStopToken(current, this._adapter.stopTokenIds)
+    const endThinkTokenId = this._adapter.endThinkTokenId
+    if (
+      this._promptOpensThink &&
+      endThinkTokenId !== null &&
+      !visible.includes(endThinkTokenId)
+    ) {
       return false
     }
     const rawDecoded = (await this._incrementalDecode(visible)).replace(
@@ -1226,6 +1330,7 @@ class CompletionStreamTracker {
     const [decoded, thinkDone] = stripThinking(
       rawDecoded,
       this._promptOpensThink,
+      this._adapter.profile.thinkEndTag,
     )
     if (!thinkDone) {
       return false
@@ -1301,6 +1406,7 @@ export class MetalAdapter {
   private readonly _explicitDraftModel: string | null
   private readonly _tokenizerBin: string | null
   private readonly _waitForStageFilePath: string | null
+  private readonly _prefixReadyFilePath: string | null
   private readonly _stageWaitTimeoutMs: number
   private readonly _startWarmGuest: boolean
   private readonly _guestLauncherPath: string
@@ -1315,14 +1421,27 @@ export class MetalAdapter {
   private readonly _stderrWrite: (s: string) => void
   private readonly _nodeBin: string
   private readonly _kvmBin: string | null | undefined
+  private readonly _hasExplicitProfile: boolean
+
+  private _profile: ModelFamilyProfile
+  private _vocabSize: number
+  private _stopTokenIds: ReadonlySet<number>
+  private _endoftextTokenId: number
+  private _endoftextText: string
+  private _endThinkTokenId: number | null
 
   private _tokenizer: TokenizerClient | TokenizerFn | null
   private _initialized = false
+  private _closing = false
+  private _persistentPrefixLoaded = false
+  private _prefixLoadPromise: Promise<void> | null = null
+  private _tokenizerInitPromise: Promise<void> | null = null
   private _activeChild: ChildProcess | null = null
   private _warmProc: ChildProcess | null = null
   private _warmReader: LineReader | null = null
   private _warmSamplerFd: number | null = null
   private _warmSamplerPath: string | null = null
+  private _samplerIpcSockPath: string | null = null
   private _warmVcpus: number | null = null
   private _warmIsa: string | null = null
   private readonly _warmBootLock = new AsyncLock()
@@ -1330,15 +1449,17 @@ export class MetalAdapter {
 
   private _pendingHintTokens: number[] = []
   private _pendingHintKey: string | null = null
-  private readonly _seededHintKeys = new Set<string>()
+  private _pendingClearHints = false
+  private _lastSentHintKey = ''
   private _activeDraftHints: number[][] = []
   private readonly _hintSequencesCache = new Map<string, number[][]>()
 
   private _lastTemplateKey: string | null = null
   private _lastTemplateTokens: number[] | null = null
   private _lastTemplateOpensThink = false
+  private _lastTokenizeStatePreserved = false
   private readonly _staticProbeCache = new Map<string, number[]>()
-  private _lastStaticProbeUsedIpc = false
+  private _lastStaticProbeClobberedState = false
 
   private _pendingReasoningBudget = 0
   private _pendingEndThinkToken = 0
@@ -1391,6 +1512,7 @@ export class MetalAdapter {
     this._tokenizer = options.tokenizer ?? null
     this._tokenizerFactory = options.tokenizerFactory
     this._waitForStageFilePath = options.waitForStageFile ?? null
+    this._prefixReadyFilePath = resolvePrefixReadyFile(options, this._env)
     this._startWarmGuest = options.startWarmGuest ?? false
     const timing = resolveTimingConfig(options)
     this._stageWaitTimeoutMs = timing.stageWaitTimeoutMs
@@ -1404,9 +1526,23 @@ export class MetalAdapter {
     this._nodeBin = io.nodeBin
     this._kvmBin = options.kvmBin
     this._devKvmPath = resolveDevKvmPath(options)
+    const explicitFamily =
+      options.modelFamily ?? this._env['AIAH_METAL_MODEL_FAMILY']
+    this._hasExplicitProfile =
+      options.modelProfile !== undefined ||
+      (typeof explicitFamily === 'string' && explicitFamily.trim().length > 0)
+    this._profile =
+      options.modelProfile ?? resolveModelFamilyProfile(explicitFamily)
+    this._vocabSize = this._profile.vocabSize
+    this._stopTokenIds = this._profile.defaultStopTokenIds
+    this._endoftextTokenId = this._profile.defaultEndoftextTokenId
+    this._endoftextText = this._profile.defaultEndoftextText
+    this._endThinkTokenId = this._profile.defaultEndThinkTokenId
 
     this.prefixCache = new PrefixCacheManager({
       context: this.context,
+      profile: this._profile,
+      vocabSize: this._vocabSize,
       modelPath: this.modelPath,
       prefixCacheDir: resolvePrefixCacheDir(options, this._env),
       asyncPersist: options.asyncPersist ?? false,
@@ -1414,6 +1550,31 @@ export class MetalAdapter {
       isMtpActive: () => this.isMtpActive(),
       warmBridge: this._createWarmBridge(),
     })
+    this._applyTokenizerModelInfo()
+  }
+
+  get profile(): ModelFamilyProfile {
+    return this._profile
+  }
+
+  get vocabSize(): number {
+    return this._vocabSize
+  }
+
+  get stopTokenIds(): ReadonlySet<number> {
+    return this._stopTokenIds
+  }
+
+  get endoftextTokenId(): number {
+    return this._endoftextTokenId
+  }
+
+  get endoftextText(): string {
+    return this._endoftextText
+  }
+
+  get endThinkTokenId(): number | null {
+    return this._endThinkTokenId
   }
 
   get warmGuestAlive(): boolean {
@@ -1426,6 +1587,10 @@ export class MetalAdapter {
 
   get warmIsa(): string | null {
     return this._warmIsa
+  }
+
+  get samplerIpcSockPath(): string | null {
+    return this._samplerIpcSockPath
   }
 
   get lastCachedTokens(): number {
@@ -1474,7 +1639,11 @@ export class MetalAdapter {
   }
 
   isMtpActive(): boolean {
-    if (this.draftModelPath === null || this.draftModelPath.length === 0) {
+    if (
+      this._profile.mtp === null ||
+      this.draftModelPath === null ||
+      this.draftModelPath.length === 0
+    ) {
       return false
     }
     if (
@@ -1539,6 +1708,7 @@ export class MetalAdapter {
   }
 
   async close(): Promise<void> {
+    this._closing = true
     await this.prefixCache.joinPersist()
     await this._awaitWarmBootTimeout()
     await this._closeWarmGuest()
@@ -1552,6 +1722,8 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
+    safeUnlinkSync(this._samplerIpcSockPath)
+    this._samplerIpcSockPath = null
     this.prefixCache.invalidate()
     this._releaseHighRam()
   }
@@ -1579,7 +1751,9 @@ export class MetalAdapter {
     tools: readonly NormalizedTool[] | null = null,
     toolChoice: string | null = null,
     parallelToolCalls = true,
+    preserveState = false,
   ): Promise<number[]> {
+    this._lastTokenizeStatePreserved = false
     const templatePayload = buildTemplatePayload(
       messages,
       responseFormat,
@@ -1587,42 +1761,59 @@ export class MetalAdapter {
       toolChoice,
       parallelToolCalls,
     )
-    let templateKey: string | null = null
-    if (isTokenizerClient(this._tokenizer)) {
-      templateKey = stableStringify(templatePayload)
-      if (
-        templateKey === this._lastTemplateKey &&
-        this._lastTemplateTokens !== null
-      ) {
-        this.lastPromptOpensThink = this._lastTemplateOpensThink
-        return [...this._lastTemplateTokens]
-      }
+    const templateKey =
+      !preserveState && isTokenizerClient(this._tokenizer)
+        ? stableStringify(templatePayload)
+        : null
+    const cached = this._lookupCachedTemplateTokens(templateKey)
+    if (cached !== null) {
+      return cached
     }
-    const opensThink = await this._applyPromptTemplate(
-      templatePayload as unknown as Record<string, unknown>,
+    const requestPayload: Record<string, unknown> = {
+      ...(templatePayload as unknown as Record<string, unknown>),
+      return_tokens: true,
+      ...(preserveState ? { preserve_state: true } : {}),
+    }
+    const applied = await this._applyPromptTemplate(
+      requestPayload,
+      !preserveState,
     )
-    const encoded = await this.tokenizerRequest('prompt-tokens', {})
-    const rawTokens = encoded['tokens']
+    const tokens = applied.tokens ?? (await this._fetchFallbackPromptTokens())
+    if (templateKey !== null) {
+      this._lastTemplateKey = templateKey
+      this._lastTemplateTokens = [...tokens]
+      this._lastTemplateOpensThink = applied.opensThink
+    }
+    this._lastTokenizeStatePreserved =
+      preserveState && (applied.statePreserved || applied.tokens !== null)
+    return tokens
+  }
+
+  private _lookupCachedTemplateTokens(
+    templateKey: string | null,
+  ): number[] | null {
     if (
-      !Array.isArray(rawTokens) ||
-      rawTokens.length === 0 ||
-      rawTokens.some(
-        (t): boolean => typeof t !== 'number' || !Number.isInteger(t) || t < 0,
-      )
+      templateKey === null ||
+      templateKey !== this._lastTemplateKey ||
+      this._lastTemplateTokens === null
     ) {
+      return null
+    }
+    this.lastPromptOpensThink = this._lastTemplateOpensThink
+    return [...this._lastTemplateTokens]
+  }
+
+  private async _fetchFallbackPromptTokens(): Promise<number[]> {
+    const encoded = await this.tokenizerRequest('prompt-tokens', {})
+    const parsed = parseOptionalPromptTokens(encoded['tokens'])
+    if (parsed === null) {
       throw new AdapterError(
         'Tokenizer helper returned invalid token IDs',
         502,
         'tokenizer_error',
       )
     }
-    const tokens = rawTokens as number[]
-    if (templateKey !== null) {
-      this._lastTemplateKey = templateKey
-      this._lastTemplateTokens = [...tokens]
-      this._lastTemplateOpensThink = opensThink
-    }
-    return tokens
+    return parsed
   }
 
   async promptTokens(body: unknown): Promise<number> {
@@ -1685,7 +1876,7 @@ export class MetalAdapter {
     parallelToolCalls = true,
     fullTokens: readonly number[] | null = null,
   ): Promise<number> {
-    this._lastStaticProbeUsedIpc = false
+    this._lastStaticProbeClobberedState = false
     if (!Array.isArray(messages) || messages.length === 0) {
       return 0
     }
@@ -1715,7 +1906,11 @@ export class MetalAdapter {
         toolChoice,
         parallelToolCalls,
       ))
-    return alignStaticCheckpoint(staticTokens, resolvedFull)
+    return alignStaticCheckpoint(
+      staticTokens,
+      resolvedFull,
+      this._profile.prefixCheckpointTokens,
+    )
   }
 
   async generate(
@@ -1739,12 +1934,7 @@ export class MetalAdapter {
     try {
       const hints = this._consumePendingHints()
       if (ctx.useWarm) {
-        await this._prepareWarmRun(
-          ctx,
-          hints.activeHints,
-          hints.hintTokens,
-          hints.hintKey,
-        )
+        await this._prepareWarmRun(ctx, hints)
       } else {
         await this._prepareColdRun(ctx, hints.activeHints)
       }
@@ -1813,6 +2003,7 @@ export class MetalAdapter {
     this.prefixCache.prefixCacheEnabled = computePrefixCacheEnabled(
       this.context,
       modelSize,
+      this._profile,
     )
   }
 
@@ -1834,8 +2025,46 @@ export class MetalAdapter {
     this.prefixCache.highRamPath = null
   }
 
+  private _applyTokenizerModelInfo(): void {
+    if (!isTokenizerClient(this._tokenizer)) {
+      return
+    }
+    const info = this._tokenizer.modelInfo ?? null
+    if (info === null) {
+      return
+    }
+    if (!this._hasExplicitProfile && info.architecture !== null) {
+      const detected = tryResolveModelFamilyProfile(info.architecture)
+      if (detected !== null) {
+        this._profile = detected
+      }
+    }
+    this._vocabSize = info.vocabSize
+    this._stopTokenIds =
+      info.eogIds.size > 0 ? info.eogIds : this._profile.defaultStopTokenIds
+    this._endoftextTokenId =
+      info.endoftextId ?? this._profile.defaultEndoftextTokenId
+    this._endoftextText =
+      info.endoftextText ?? this._profile.defaultEndoftextText
+    this._endThinkTokenId = info.endThinkId
+    this.prefixCache.applyProfile(this._profile, this._vocabSize)
+    if (this.prefixCache.prefixModelIdentity !== null) {
+      const modelSize = modelSizeFromIdentity(
+        this.prefixCache.prefixModelIdentity,
+      )
+      if (modelSize !== null) {
+        this.prefixCache.prefixCacheEnabled = computePrefixCacheEnabled(
+          this.context,
+          modelSize,
+          this._profile,
+        )
+      }
+    }
+  }
+
   private async _initTokenizer(): Promise<void> {
     if (this._tokenizer !== null) {
+      this._applyTokenizerModelInfo()
       return
     }
     if (this._tokenizerBin === null || this.modelPath === null) {
@@ -1846,23 +2075,80 @@ export class MetalAdapter {
         this._tokenizerBin,
         this.modelPath,
       )
+      this._applyTokenizerModelInfo()
       return
+    }
+    const useDirectIpc =
+      this._env['AIAH_METAL_DIRECT_SAMPLER_IPC'] !== '0' &&
+      this._devKvmPath !== null
+    if (useDirectIpc) {
+      const sockPath = join(
+        samplerTempDir(),
+        `aiah-metal-tok-${process.pid}-${randomBytes(6).toString('hex')}.sock`,
+      )
+      try {
+        this._tokenizer = await TokenizerProcess.spawn(
+          this._tokenizerBin,
+          this.modelPath,
+          { spawnImpl: this._spawnImpl, samplerIpcSock: sockPath },
+        )
+        this._samplerIpcSockPath = sockPath
+        this._applyTokenizerModelInfo()
+        return
+      } catch {
+        safeUnlinkSync(sockPath)
+        this._samplerIpcSockPath = null
+      }
     }
     this._tokenizer = await TokenizerProcess.spawn(
       this._tokenizerBin,
       this.modelPath,
       { spawnImpl: this._spawnImpl },
     )
+    this._applyTokenizerModelInfo()
   }
 
-  private async _waitForStageFile(stageFilePath: string): Promise<void> {
+  private async _waitForFile(filePath: string, label: string): Promise<void> {
     const deadline = performance.now() + this._stageWaitTimeoutMs
-    while (!existsSync(stageFilePath)) {
+    while (!existsSync(filePath)) {
+      if (this._closing) {
+        throw new Error(`Aborted waiting for ${label}: ${filePath}`)
+      }
       if (performance.now() >= deadline) {
-        throw new Error(`Timed out waiting for stage file: ${stageFilePath}`)
+        throw new Error(`Timed out waiting for ${label}: ${filePath}`)
       }
       await delay(STAGE_POLL_INTERVAL_MS)
     }
+  }
+
+  private async _ensurePersistentPrefixCacheLoaded(): Promise<void> {
+    if (this._persistentPrefixLoaded || this._prefixReadyFilePath === null) {
+      return
+    }
+    if (this._prefixLoadPromise !== null) {
+      return this._prefixLoadPromise
+    }
+    const readyFilePath = this._prefixReadyFilePath
+    const promise = (async () => {
+      if (this._tokenizerInitPromise !== null) {
+        await this._tokenizerInitPromise
+      }
+      await this._waitForFile(readyFilePath, 'prefix ready file')
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
+    })().catch((error: unknown) => {
+      if (this._prefixLoadPromise === promise) {
+        this._prefixLoadPromise = null
+      }
+      throw error
+    })
+    this._prefixLoadPromise = promise
+    return promise
   }
 
   private async _initWithStageWait(
@@ -1872,7 +2158,7 @@ export class MetalAdapter {
     // Start TokenizerProcess FIRST so GGUF metadata & chat templates warm
     // up in parallel while guest ELF / MTP staging finishes.
     await this._initTokenizer()
-    await this._waitForStageFile(stageFilePath)
+    await this._waitForFile(stageFilePath, 'stage file')
     // Refresh model stat identity AFTER staging/download finishes, since
     // download-model updates model.gguf mtime while writing ranges 1..N.
     this._refreshModelMetadata(modelPath)
@@ -1881,11 +2167,14 @@ export class MetalAdapter {
       this._explicitDraftModel,
       this._env,
     )
-    if (
-      this.prefixCache.prefixCacheEnabled &&
-      this.prefixCache.prefixCacheDir !== null
-    ) {
-      this.prefixCache.loadPersistentPrefixCache()
+    if (this._prefixReadyFilePath === null) {
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
     }
     if (this._startWarmGuest) {
       this.startWarmGuestBackground()
@@ -1893,19 +2182,41 @@ export class MetalAdapter {
   }
 
   private async _initWithoutStageWait(): Promise<void> {
-    if (
-      this.prefixCache.prefixCacheEnabled &&
-      this.prefixCache.prefixCacheDir !== null
-    ) {
-      this.prefixCache.loadPersistentPrefixCache()
-    }
-    if (this._startWarmGuest) {
+    const deferWarmForCache =
+      this.prefixCache.prefixCacheDir !== null &&
+      this._prefixReadyFilePath === null
+    let resolveTokenizerInit!: () => void
+    const tokenizerInitDone = new Promise<void>(resolveDone => {
+      resolveTokenizerInit = resolveDone
+    })
+    this._tokenizerInitPromise = tokenizerInitDone
+    if (!deferWarmForCache && this._startWarmGuest) {
       this.startWarmGuestBackground()
     }
-    await this._initTokenizer()
+    try {
+      await this._initTokenizer()
+    } finally {
+      if (this._tokenizerInitPromise === tokenizerInitDone) {
+        this._tokenizerInitPromise = null
+      }
+      resolveTokenizerInit()
+    }
+    if (this._prefixReadyFilePath === null) {
+      if (
+        this.prefixCache.prefixCacheEnabled &&
+        this.prefixCache.prefixCacheDir !== null
+      ) {
+        this.prefixCache.loadPersistentPrefixCache()
+      }
+      this._persistentPrefixLoaded = true
+    }
+    if (deferWarmForCache && this._startWarmGuest) {
+      this.startWarmGuestBackground()
+    }
   }
 
   private async _cleanupFailedInit(): Promise<void> {
+    this._closing = true
     await this._awaitWarmBootTimeout()
     await this._closeWarmGuest()
     if (isTokenizerClient(this._tokenizer)) {
@@ -1914,6 +2225,8 @@ export class MetalAdapter {
       } catch {}
     }
     this._tokenizer = null
+    safeUnlinkSync(this._samplerIpcSockPath)
+    this._samplerIpcSockPath = null
     this._releaseHighRam()
   }
 
@@ -1932,6 +2245,8 @@ export class MetalAdapter {
         this._warmSyncCommand(
           formatSyncFileInCmd(checkpoint, filePath, slices),
         ),
+      syncFileOut: (filePath, slices) =>
+        this._warmSyncCommand(formatSyncFileOutCmd(filePath, slices)),
       syncInBatch: slices =>
         this._warmSyncCommand(formatSyncInBatchCmd(slices)),
       syncOutBatch: slices =>
@@ -1985,7 +2300,8 @@ export class MetalAdapter {
     this._warmIsa = null
     this._pendingHintTokens = []
     this._pendingHintKey = null
-    this._seededHintKeys.clear()
+    this._pendingClearHints = false
+    this._lastSentHintKey = ''
     this._activeDraftHints = []
     this.prefixCache.onWarmGuestClosed(proc !== null)
 
@@ -2048,7 +2364,7 @@ export class MetalAdapter {
     ) {
       await this._closeWarmGuestLocked()
     }
-    const { proc, reader } = this._spawnWarmGuest()
+    const { proc, reader } = await this._spawnWarmGuest()
     this._warmProc = proc
     this._warmReader = reader
     const ready = await this._readUntilGuestReady(reader)
@@ -2061,6 +2377,7 @@ export class MetalAdapter {
       )
     }
     try {
+      await this._ensurePersistentPrefixCacheLoaded()
       await this.prefixCache.hydrateWarmGuest()
     } catch (error: unknown) {
       await this._closeWarmGuestLocked()
@@ -2089,10 +2406,10 @@ export class MetalAdapter {
     return { draftFd: fd, draftBytes: size }
   }
 
-  private _spawnWarmGuest(): {
+  private async _spawnWarmGuest(): Promise<{
     readonly proc: ChildProcess
     readonly reader: LineReader
-  } {
+  }> {
     const kvmBin = this._resolveKvmBin()
     if (kvmBin === null || this.modelPath === null) {
       throw new AdapterError(
@@ -2105,12 +2422,9 @@ export class MetalAdapter {
     let draftFd: number | null = null
     try {
       const modelSize = fstatSync(modelFd).size
-      const mappedBytes =
-        Math.floor(modelSize / MODEL_MAPPING_ALIGNMENT) *
-        MODEL_MAPPING_ALIGNMENT
-      const tailRamBytes =
-        modelSize === mappedBytes ? 0 : MODEL_MAPPING_ALIGNMENT
-      const ramSize = LOW_RAM_BELOW_4G + mappedBytes + tailRamBytes
+      const mappedBytes = Math.ceil(modelSize / PAGE_BYTES) * PAGE_BYTES
+      const tailRamBytes = 0
+      const ramSize = LOW_RAM_BELOW_4G + mappedBytes
       const draftInfo = this._openDraftFd()
       draftFd = draftInfo.draftFd
       const samplerFile = createTempFileSync(
@@ -2120,6 +2434,18 @@ export class MetalAdapter {
       )
       this._warmSamplerFd = samplerFile.fd
       this._warmSamplerPath = samplerFile.path
+      if (this._tokenizer !== null && this.isMtpActive()) {
+        try {
+          await this.tokenizerRequest('write-shortlist', {
+            logits_path: samplerFile.path,
+          })
+        } catch {}
+      }
+      const samplerIpcSockPath =
+        this._samplerIpcSockPath !== null &&
+        existsSync(this._samplerIpcSockPath)
+          ? this._samplerIpcSockPath
+          : null
       const args = buildWarmGuestArgs({
         guestDir: this.guestDir,
         context: this.context,
@@ -2129,6 +2455,7 @@ export class MetalAdapter {
         draftBytes: draftInfo.draftBytes,
         hasDraft: draftFd !== null,
         samplerPath: samplerFile.path,
+        samplerIpcSockPath,
         highRamPath: this.prefixCache.highRamPath,
         persistEnabled: this.prefixCache.prefixCacheDir !== null,
         vcpus: resolveVcpus(this._env),
@@ -2182,11 +2509,17 @@ export class MetalAdapter {
 
   private async _applyPromptTemplate(
     templatePayload: Record<string, unknown>,
-  ): Promise<boolean> {
-    const template = await this.tokenizerRequest(
-      'apply-template',
-      templatePayload,
-    )
+    updateThinkState = true,
+  ): Promise<{
+    readonly opensThink: boolean
+    readonly tokens: number[] | null
+    readonly statePreserved: boolean
+  }> {
+    const template =
+      isTokenizerClient(this._tokenizer) &&
+      typeof this._tokenizer.applyTemplate === 'function'
+        ? await this._tokenizer.applyTemplate(templatePayload)
+        : await this.tokenizerRequest('apply-template', templatePayload)
     const prompt = template['prompt']
     if (typeof prompt !== 'string') {
       throw new AdapterError(
@@ -2195,9 +2528,19 @@ export class MetalAdapter {
         'tokenizer_error',
       )
     }
-    const opensThink = computeOpensThink(prompt)
-    this.lastPromptOpensThink = opensThink
-    return opensThink
+    const opensThink = computeOpensThink(
+      prompt,
+      this._profile.thinkStartTag,
+      this._profile.thinkEndTag,
+    )
+    if (updateThinkState) {
+      this.lastPromptOpensThink = opensThink
+    }
+    return {
+      opensThink,
+      tokens: parseOptionalPromptTokens(template['tokens']),
+      statePreserved: template['state_preserved'] === true,
+    }
   }
 
   private async _restoreTemplateState(
@@ -2216,11 +2559,11 @@ export class MetalAdapter {
       parallelToolCalls,
     )
     const templateKey = stableStringify(templatePayload)
-    const opensThink = await this._applyPromptTemplate(
+    const applied = await this._applyPromptTemplate(
       templatePayload as unknown as Record<string, unknown>,
     )
     this._lastTemplateKey = templateKey
-    this._lastTemplateOpensThink = opensThink
+    this._lastTemplateOpensThink = applied.opensThink
     this._lastTemplateTokens = tokens !== null ? [...tokens] : null
   }
 
@@ -2261,7 +2604,8 @@ export class MetalAdapter {
         return cached
       }
     }
-    this._lastStaticProbeUsedIpc = true
+    this._lastTokenizeStatePreserved = false
+    this._lastStaticProbeClobberedState = true
     let staticTokens: number[]
     try {
       staticTokens = await this.tokenizePrompt(
@@ -2270,7 +2614,9 @@ export class MetalAdapter {
         tools,
         toolChoice,
         parallelToolCalls,
+        true,
       )
+      this._lastStaticProbeClobberedState = !this._lastTokenizeStatePreserved
     } catch (error: unknown) {
       if (error instanceof AdapterError) {
         return null
@@ -2294,27 +2640,35 @@ export class MetalAdapter {
   ): Promise<void> {
     this._pendingHintTokens = []
     this._pendingHintKey = null
+    this._pendingClearHints = false
     this._activeDraftHints = []
-    const fragments = buildDraftHintFragments(fmt, tools, choice, messages)
+    const fragments = buildDraftHintFragments(
+      fmt,
+      tools,
+      choice,
+      messages,
+      this._profile.thinkEndTag,
+    )
     if (fragments.length === 0) {
+      this._pendingClearHints = this._lastSentHintKey !== ''
       return
     }
     const key = fragments.join('\0')
     const cachedSeqs = await this._resolveHintSequences(key, fragments)
     if (cachedSeqs === null || cachedSeqs.length === 0) {
+      this._pendingClearHints = this._lastSentHintKey !== ''
       return
     }
     this._activeDraftHints = cachedSeqs
-    if (!this.canUseWarmGuest() || this._seededHintKeys.has(key)) {
+    if (!this.canUseWarmGuest() || this._lastSentHintKey === key) {
       return
-    }
-    if (this._seededHintKeys.size >= 256) {
-      this._seededHintKeys.clear()
     }
     const hintTokens = this._packHintTokenBuffer(cachedSeqs)
     if (hintTokens.length > 0) {
       this._pendingHintTokens = hintTokens
       this._pendingHintKey = key
+    } else {
+      this._pendingClearHints = this._lastSentHintKey !== ''
     }
   }
 
@@ -2343,16 +2697,19 @@ export class MetalAdapter {
   private async _tokenizeHintFragmentsBatched(
     fragments: readonly string[],
   ): Promise<number[][] | null> {
+    const separatorText = this._endoftextText
+    const separatorTokenId = this._endoftextTokenId
     if (
       !isTokenizerClient(this._tokenizer) ||
       fragments.length <= 1 ||
-      fragments.some(frag => frag.includes('<|endoftext|>'))
+      separatorText.length === 0 ||
+      fragments.some(frag => frag.includes(separatorText))
     ) {
       return null
     }
     try {
       const encoded = await this.tokenizerRequest('tokenize', {
-        content: fragments.join('<|endoftext|>'),
+        content: fragments.join(separatorText),
         add_special: false,
         parse_special: true,
       })
@@ -2363,10 +2720,10 @@ export class MetalAdapter {
       const groups: number[][] = []
       let current: number[] = []
       for (const t of rawToks) {
-        if (t === ENDOFTEXT_TOKEN_ID) {
+        if (t === separatorTokenId) {
           groups.push(current)
           current = []
-        } else if (isValidTokenId(t)) {
+        } else if (isValidTokenId(t, this._vocabSize)) {
           current.push(t)
         }
       }
@@ -2399,7 +2756,7 @@ export class MetalAdapter {
       if (!Array.isArray(rawToks)) {
         continue
       }
-      const valid = rawToks.filter(isValidTokenId)
+      const valid = rawToks.filter(t => isValidTokenId(t, this._vocabSize))
       if (valid.length >= 3) {
         seqs.push(valid)
       }
@@ -2421,18 +2778,16 @@ export class MetalAdapter {
     return hintTokens
   }
 
-  private _consumePendingHints(): {
-    readonly activeHints: number[][]
-    readonly hintTokens: number[]
-    readonly hintKey: string | null
-  } {
+  private _consumePendingHints(): PendingDraftHints {
     const activeHints = this._activeDraftHints
     this._activeDraftHints = []
     const hintTokens = this._pendingHintTokens.slice(0, SAMPLER_HINT_MAX_TOKENS)
     this._pendingHintTokens = []
     const hintKey = this._pendingHintKey
     this._pendingHintKey = null
-    return { activeHints, hintTokens, hintKey }
+    const clearHints = this._pendingClearHints
+    this._pendingClearHints = false
+    return { activeHints, hintTokens, hintKey, clearHints }
   }
 
   private _createGenerateContext(
@@ -2464,6 +2819,7 @@ export class MetalAdapter {
       count,
       sampler: options.sampler ?? null,
       onToken: options.onToken,
+      batchTokenDrain: options.batchTokenDrain ?? false,
       reuseCheckpoint,
       saveCheckpoint,
       guestSaveCheckpoint,
@@ -2482,6 +2838,8 @@ export class MetalAdapter {
       generated: [],
       firstTokenMs: null,
       firstSampleMs: null,
+      warmWaitMs: null,
+      initSamplerMs: null,
       sampleTotalMs: 0,
       sampleEvents: 0,
       specEvents: 0,
@@ -2499,11 +2857,29 @@ export class MetalAdapter {
     }
   }
 
+  private async _initSamplerForPath(
+    ctx: GenerateRunContext,
+    logitsPath: string,
+    activeHints: readonly number[][],
+  ): Promise<void> {
+    if (ctx.sampler === null) {
+      return
+    }
+    const started = performance.now()
+    const initPayload: Record<string, unknown> = {
+      logits_path: logitsPath,
+      ...ctx.sampler,
+    }
+    if (activeHints.length > 0) {
+      initPayload['draft_hints'] = activeHints
+    }
+    await this.tokenizerRequest('init-sampler', initPayload)
+    ctx.initSamplerMs = (ctx.initSamplerMs ?? 0) + (performance.now() - started)
+  }
+
   private async _prepareWarmRun(
     ctx: GenerateRunContext,
-    activeHints: readonly number[][],
-    hintTokens: readonly number[],
-    hintKey: string | null,
+    hints: PendingDraftHints,
   ): Promise<void> {
     const tokenCsv = Buffer.from(`${ctx.tokens.join(',')}\0`, 'ascii')
     if (tokenCsv.byteLength > SAMPLER_BYTES - TOKEN_BASE_BYTES) {
@@ -2513,23 +2889,69 @@ export class MetalAdapter {
         'context_length_exceeded',
       )
     }
-    const { proc, reader } = await this._ensureWarmGuest()
-    ctx.proc = proc
-    ctx.reader = reader
-    ctx.vcpus = this._warmVcpus
-    ctx.isa = this._warmIsa
-    if (ctx.sampler !== null && this._warmSamplerPath !== null) {
-      const initPayload: Record<string, unknown> = {
-        logits_path: this._warmSamplerPath,
-        ...ctx.sampler,
+    const initialSamplerPath = this._warmSamplerPath
+    const canOverlapInit =
+      ctx.sampler !== null &&
+      initialSamplerPath !== null &&
+      (this._warmProc === null || !isChildExited(this._warmProc))
+    const warmWaitStarted = performance.now()
+    const warmPromise = this.prefixCache
+      .joinPersist()
+      .then(() => this._ensureWarmGuest())
+      .then(res => {
+        ctx.warmWaitMs = performance.now() - warmWaitStarted
+        return res
+      })
+    if (canOverlapInit) {
+      let overlapInitError: unknown = null
+      let overlapInitFailed = false
+      const initPromise = this._initSamplerForPath(
+        ctx,
+        initialSamplerPath,
+        hints.activeHints,
+      ).catch((error: unknown) => {
+        overlapInitError = error
+        overlapInitFailed = true
+      })
+      const [warmResult] = await Promise.all([warmPromise, initPromise])
+      ctx.proc = warmResult.proc
+      ctx.reader = warmResult.reader
+      ctx.vcpus = this._warmVcpus
+      ctx.isa = this._warmIsa
+      if (
+        this._warmSamplerPath !== null &&
+        this._warmSamplerPath !== initialSamplerPath
+      ) {
+        await this._initSamplerForPath(
+          ctx,
+          this._warmSamplerPath,
+          hints.activeHints,
+        )
+      } else if (overlapInitFailed) {
+        throw overlapInitError
       }
-      if (activeHints.length > 0) {
-        initPayload['draft_hints'] = activeHints
+    } else {
+      const { proc, reader } = await warmPromise
+      ctx.proc = proc
+      ctx.reader = reader
+      ctx.vcpus = this._warmVcpus
+      ctx.isa = this._warmIsa
+      if (ctx.sampler !== null && this._warmSamplerPath !== null) {
+        await this._initSamplerForPath(
+          ctx,
+          this._warmSamplerPath,
+          hints.activeHints,
+        )
       }
-      await this.tokenizerRequest('init-sampler', initPayload)
     }
     this.prefixCache.evictRamSlotsForWrite(ctx.saveRamSlot, ctx.saveRamSlot2)
-    this._writeWarmSharedRequest(ctx, tokenCsv, hintTokens, hintKey)
+    this._writeWarmSharedRequest(
+      ctx,
+      tokenCsv,
+      hints.hintTokens,
+      hints.hintKey,
+      hints.clearHints,
+    )
   }
 
   private _writeWarmSharedRequest(
@@ -2537,6 +2959,7 @@ export class MetalAdapter {
     tokenCsv: Buffer,
     hintTokens: readonly number[],
     hintKey: string | null,
+    clearHints = false,
   ): void {
     const samplerFd = this._warmSamplerFd
     if (samplerFd === null) {
@@ -2552,15 +2975,22 @@ export class MetalAdapter {
         packUint32Array(hintTokens),
         SAMPLER_HINT_TOKENS_BYTES,
       )
-      if (hintKey !== null) {
-        this._seededHintKeys.add(hintKey)
-      }
+      this._lastSentHintKey = hintKey ?? ''
+      pwriteAllSync(
+        samplerFd,
+        packUint32(hintTokens.length),
+        SAMPLER_HINT_COUNT_BYTES,
+      )
+    } else if (clearHints && this._lastSentHintKey !== '') {
+      this._lastSentHintKey = ''
+      pwriteAllSync(
+        samplerFd,
+        packUint32(SAMPLER_HINT_CLEAR_SENTINEL),
+        SAMPLER_HINT_COUNT_BYTES,
+      )
+    } else {
+      pwriteAllSync(samplerFd, packUint32(0), SAMPLER_HINT_COUNT_BYTES)
     }
-    pwriteAllSync(
-      samplerFd,
-      packUint32(hintTokens.length),
-      SAMPLER_HINT_COUNT_BYTES,
-    )
     pwriteAllSync(samplerFd, tokenCsv, TOKEN_BASE_BYTES)
     const reqBuf = packPersistentRequest({
       count: ctx.count,
@@ -2582,6 +3012,8 @@ export class MetalAdapter {
     ctx: GenerateRunContext,
     activeHints: readonly number[][],
   ): Promise<void> {
+    await this.prefixCache.joinPersist()
+    await this._ensurePersistentPrefixCacheLoaded()
     if (this.prefixCache.deferredPrefixBin !== null) {
       this.prefixCache.materializeDeferredPrefixBin()
     }
@@ -2609,14 +3041,7 @@ export class MetalAdapter {
       safeCloseFd(samplerFile.fd)
       ctx.samplerPath = samplerFile.path
       childEnv['AIAH_METAL_SAMPLER_FILE'] = samplerFile.path
-      const initPayload: Record<string, unknown> = {
-        logits_path: samplerFile.path,
-        ...ctx.sampler,
-      }
-      if (activeHints.length > 0) {
-        initPayload['draft_hints'] = activeHints
-      }
-      await this.tokenizerRequest('init-sampler', initPayload)
+      await this._initSamplerForPath(ctx, samplerFile.path, activeHints)
     }
     const proc = this._spawnImpl(
       this._nodeBin,
@@ -2802,6 +3227,10 @@ export class MetalAdapter {
       }
       return true
     }
+    if (line.startsWith('sampler-stats ')) {
+      applySamplerStatsLine(ctx, line)
+      return true
+    }
     if (line.startsWith('cache restored: ')) {
       ctx.cacheRestored = trimmed === `cache restored: ${ctx.reuseCheckpoint}`
       return true
@@ -2845,7 +3274,7 @@ export class MetalAdapter {
       token = sampled['token']
     }
     ctx.sampleTotalMs += performance.now() - sampleStarted
-    if (!isValidTokenId(token)) {
+    if (!isValidTokenId(token, this._vocabSize)) {
       throw new AdapterError(
         'Native sampler returned an invalid token',
         502,
@@ -2884,7 +3313,7 @@ export class MetalAdapter {
     if (
       !Array.isArray(specTokens) ||
       specTokens.length === 0 ||
-      specTokens.some(token => !isValidTokenId(token))
+      specTokens.some(token => !isValidTokenId(token, this._vocabSize))
     ) {
       throw new AdapterError(
         'Native sampler returned invalid speculative tokens',
@@ -2898,10 +3327,10 @@ export class MetalAdapter {
     return !ctx.run.transition(GuestRunState.RUNNING)
   }
 
-  private async _handleTokenEvent(
+  private _parseAndRecordTokenLine(
     ctx: GenerateRunContext,
     line: string,
-  ): Promise<boolean> {
+  ): number {
     const value = line.slice(6).trim()
     if (!DECIMAL_RE.test(value)) {
       throw new AdapterError(
@@ -2910,9 +3339,36 @@ export class MetalAdapter {
         'guest_error',
       )
     }
-    ctx.generated.push(Number.parseInt(value, 10))
+    const tokenId = Number.parseInt(value, 10)
+    ctx.generated.push(tokenId)
     if (ctx.firstTokenMs === null) {
       ctx.firstTokenMs = round1(performance.now() - ctx.startedAt)
+    }
+    return tokenId
+  }
+
+  private async _handleTokenEvent(
+    ctx: GenerateRunContext,
+    line: string,
+  ): Promise<boolean> {
+    const firstToken = this._parseAndRecordTokenLine(ctx, line)
+    let hitStopToken = this._stopTokenIds.has(firstToken)
+    if (
+      ctx.reader !== null &&
+      (ctx.batchTokenDrain || ctx.onToken === undefined) &&
+      !hitStopToken
+    ) {
+      while (!ctx.run.isTerminal) {
+        const nextLine = ctx.reader.tryReadBufferedLineWithPrefix('token ')
+        if (nextLine === null) {
+          break
+        }
+        const nextToken = this._parseAndRecordTokenLine(ctx, nextLine)
+        if (this._stopTokenIds.has(nextToken)) {
+          hitStopToken = true
+          break
+        }
+      }
     }
     if (ctx.onToken === undefined) {
       return false
@@ -2966,6 +3422,8 @@ export class MetalAdapter {
           ctx.draftAccepted += stats[1]
           ctx.draftDrafted += stats[2]
         }
+      } else if (ds.startsWith('sampler-stats ')) {
+        applySamplerStatsLine(ctx, ds)
       }
     }
   }
@@ -3163,6 +3621,12 @@ export class MetalAdapter {
     if (ctx.reuseSlot > 0) {
       telemetry['reuse_slot'] = ctx.reuseSlot
     }
+    if (ctx.warmWaitMs !== null) {
+      telemetry['warm_wait_ms'] = round1(ctx.warmWaitMs)
+    }
+    if (ctx.initSamplerMs !== null) {
+      telemetry['init_sampler_ms'] = round1(ctx.initSamplerMs)
+    }
     if (this.prefixCache.lastPrefixMismatchAt !== null) {
       telemetry['prefix_mismatch_at'] = this.prefixCache.lastPrefixMismatchAt
     }
@@ -3173,7 +3637,7 @@ export class MetalAdapter {
     body: unknown,
     callbacks?: CompletionCallbacks,
   ): Promise<CompletionResult> {
-    const validated = validateCompletionBody(body)
+    const validated = validateCompletionBody(body, this._vocabSize)
     const tokens = await this.tokenizePrompt(
       validated.messages,
       validated.responseFormat,
@@ -3220,6 +3684,7 @@ export class MetalAdapter {
       this.invalidatePrefixCache()
       return { reuseCheckpoint: 0, saveCheckpoint: 0 }
     }
+    await this._ensurePersistentPrefixCacheLoaded()
     let staticCheckpoint = 0
     if (
       (this.prefixCache.prefixCacheDir !== null || this.canUseWarmGuest()) &&
@@ -3241,7 +3706,10 @@ export class MetalAdapter {
         validated.parallelToolCalls,
         tokens,
       )
-      if (isTokenizerClient(this._tokenizer) && this._lastStaticProbeUsedIpc) {
+      if (
+        isTokenizerClient(this._tokenizer) &&
+        this._lastStaticProbeClobberedState
+      ) {
         await this._restoreTemplateState(
           validated.messages,
           validated.responseFormat,
@@ -3312,11 +3780,15 @@ export class MetalAdapter {
     )
     this.prefixCache.machine.markStarted()
     this._pendingReasoningBudget = reasoningBudget
-    this._pendingEndThinkToken = req.promptOpensThink ? END_THINK_TOKEN_ID : 0
+    this._pendingEndThinkToken =
+      req.promptOpensThink && this._endThinkTokenId !== null
+        ? this._endThinkTokenId
+        : 0
     const outputTokens = await this.generate(req.tokens, req.count, {
       onToken: inspectEachToken
         ? current => tracker.emitProgress(current)
         : undefined,
+      batchTokenDrain: true,
       sampler,
       signal: req.signal,
       reuseCheckpoint: req.reuseCheckpoint,
@@ -3334,11 +3806,15 @@ export class MetalAdapter {
     const { validated } = req
     let stopped =
       outputTokens.length > 0 &&
-      STOP_TOKEN_IDS.has(outputTokens[outputTokens.length - 1]!)
+      this._stopTokenIds.has(outputTokens[outputTokens.length - 1]!)
     const visibleTokens = stopped ? outputTokens.slice(0, -1) : outputTokens
     let text = await this.decode(visibleTokens)
     if (validated.tools.length === 0) {
-      const [stripped] = stripThinking(text, req.promptOpensThink)
+      const [stripped] = stripThinking(
+        text,
+        req.promptOpensThink,
+        this._profile.thinkEndTag,
+      )
       text = stripped
     }
     const stopIdx = findEarliestStopIndex(text, validated.stopSequences)

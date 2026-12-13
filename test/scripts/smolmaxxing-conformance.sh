@@ -28,7 +28,7 @@ for ((i=0; i<90; i++)); do
   if curl --max-time 1 -fs "http://127.0.0.1:$port/health" >/dev/null; then break; fi
   sleep 1
 done
-python3 "$root/test/scripts/gemma-response.py" "http://127.0.0.1:$port/v1"
+node "$root/test/scripts/gemma-response.mts" "http://127.0.0.1:$port/v1"
   kill "$pid"
   wait "$pid" || true
   pid=''

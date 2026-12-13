@@ -36,6 +36,10 @@
 #ifndef AIAH_ENABLE_LEGACY_DRAFT
 #define AIAH_ENABLE_LEGACY_DRAFT 0
 #endif
+#define AIAH_EOS_ID_0 248044u
+#define AIAH_EOS_ID_1 248046u
+#define AIAH_THINK_START_ID 248068u
+#define AIAH_THINK_END_ID 248069u
 #elif AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
 #define AIAH_MODEL_NAME "Gemma 4 E2B"
 #define AIAH_ENABLE_Q6_K 0
@@ -52,9 +56,35 @@
 #define AIAH_ENABLE_PARTIAL_ROPE 0
 #define AIAH_ENABLE_BATCH_PREFILL 0
 #define AIAH_PREFILL_BATCH 1
+#define AIAH_EOS_ID_0 1u
+#define AIAH_EOS_ID_1 50u
+#define AIAH_EOS_ID_2 106u
 #else
 #error "Unsupported AIAH_MODEL_FAMILY"
 #endif
+
+static inline __attribute__((always_inline)) int
+aiah_is_eos_id(unsigned id) {
+#ifdef AIAH_EOS_ID_2
+  return id == AIAH_EOS_ID_0 || id == AIAH_EOS_ID_1 || id == AIAH_EOS_ID_2;
+#else
+  return id == AIAH_EOS_ID_0 || id == AIAH_EOS_ID_1;
+#endif
+}
+
+static inline __attribute__((always_inline)) unsigned
+aiah_eos_tile_mask(unsigned r_base, unsigned width) {
+  unsigned mask = 0u;
+  if (AIAH_EOS_ID_0 >= r_base && AIAH_EOS_ID_0 < r_base + width)
+    mask |= 1u << (AIAH_EOS_ID_0 - r_base);
+  if (AIAH_EOS_ID_1 >= r_base && AIAH_EOS_ID_1 < r_base + width)
+    mask |= 1u << (AIAH_EOS_ID_1 - r_base);
+#ifdef AIAH_EOS_ID_2
+  if (AIAH_EOS_ID_2 >= r_base && AIAH_EOS_ID_2 < r_base + width)
+    mask |= 1u << (AIAH_EOS_ID_2 - r_base);
+#endif
+  return mask;
+}
 
 // GGML tensor type IDs used across supported model families.
 enum {

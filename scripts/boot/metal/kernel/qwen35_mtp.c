@@ -65,6 +65,7 @@ enum {
   MTP_ROPE_HALF = QWEN_ROPE_HALF,                           // 32
   MTP_VOCAB = QWEN_VOCAB,                                   // 248320
   MTP_SHORTLIST_BASE = 15344,
+  MTP_PACKED_SL_MAX = 15344,
   MTP_SPECIAL_COUNT = 9,
   MTP_DYN_CAP = 1024,
   MTP_DYN_TOTAL_MAX = MTP_SPECIAL_COUNT + MTP_DYN_CAP,      // 1033
@@ -141,6 +142,11 @@ static float *mtp_attn_scores;     // [16][active_context] F32
 static uint8_t *mtp_dyn_rows;      // [1040][2100 B] Q6_K (copied from 4B embd)
 static uint32_t *mtp_dyn_ids;      // [1040]
 static uint8_t *mtp_dyn_bitmap;    // [31040 B]
+static uint8_t *mtp_packed_sl_rows; // [15344][2100 B] Q6_K packed shortlist
+static uint32_t mtp_packed_sl_ids[MTP_PACKED_SL_MAX];
+static uint8_t mtp_packed_sl_bitmap[MTP_BITMAP_BYTES];
+static unsigned mtp_packed_sl_count;
+static unsigned mtp_special_dyn_count = MTP_SPECIAL_COUNT;
 static uint8_t *mtp_ram_slot_kv[MTP_RAM_CACHE_SLOTS];
 static uint16_t *mtp_ram_slot_last_h[MTP_RAM_CACHE_SLOTS];
 static unsigned mtp_ram_slot_tokens[MTP_RAM_CACHE_SLOTS];
@@ -149,6 +155,7 @@ static int mtp_ram_cache_ready;
 
 static unsigned mtp_active_context;
 static unsigned mtp_dyn_count;
+static unsigned mtp_dyn_evict_idx;
 // MTP KV window [mtp_kv_start .. mtp_pos - 1] holds exact target-backed K/V.
 static unsigned mtp_kv_start;
 static unsigned mtp_pos;
@@ -245,6 +252,7 @@ static int mtp_bind_tensor(uint64_t off, uint32_t width, uint32_t rows,
 
 static int mtp_index(const uint8_t *base, uint64_t bytes) {
   mtp_enabled = 0;
+  mtp_packed_sl_count = 0u;
   mtp_weights_base = (const uint8_t *)0;
   mtp_qwen_emb_base = (const uint8_t *)0;
   if (!base || bytes < sizeof(AiahMtpHeader) || bytes > 0x40000000ull)
@@ -320,30 +328,112 @@ static int mtp_index(const uint8_t *base, uint64_t bytes) {
 static void mtp_dyn_reset(void) {
   if (!mtp_enabled || !mtp_dyn_bitmap)
     return;
-  zero_bytes_single(mtp_dyn_bitmap, MTP_BITMAP_BYTES);
-  for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
-    uint32_t tok = mtp_special_tokens[i];
+  if (mtp_packed_sl_count > 0u)
+    copy_bytes_single(mtp_dyn_bitmap, mtp_packed_sl_bitmap, MTP_BITMAP_BYTES);
+  else
+    zero_bytes_single(mtp_dyn_bitmap, MTP_BITMAP_BYTES);
+  for (unsigned i = 0u; i < mtp_special_dyn_count; i++) {
+    uint32_t tok = mtp_dyn_ids[i];
     mtp_dyn_bitmap[tok >> 3] |= (uint8_t)(1u << (tok & 7u));
   }
-  mtp_dyn_count = MTP_SPECIAL_COUNT;
+  mtp_dyn_count = mtp_special_dyn_count;
+  mtp_dyn_evict_idx = mtp_special_dyn_count;
 }
 
 static inline void mtp_dyn_add_token(uint32_t tok) {
-  if (!mtp_enabled || tok < MTP_SHORTLIST_BASE || tok >= MTP_VOCAB)
+  if (!mtp_enabled || !mtp_dyn_bitmap || tok >= MTP_VOCAB)
     return;
-  if (mtp_dyn_count >= MTP_DYN_TOTAL_MAX)
+  if (!mtp_packed_sl_count && tok < MTP_SHORTLIST_BASE)
     return;
   uint32_t byte_i = tok >> 3;
   uint8_t bit = (uint8_t)(1u << (tok & 7u));
   if (mtp_dyn_bitmap[byte_i] & bit)
     return;
+  unsigned slot;
+  if (mtp_dyn_count < MTP_DYN_TOTAL_MAX) {
+    slot = mtp_dyn_count++;
+  } else {
+    if (mtp_special_dyn_count >= MTP_DYN_TOTAL_MAX)
+      return;
+    if (mtp_dyn_evict_idx < mtp_special_dyn_count ||
+        mtp_dyn_evict_idx >= MTP_DYN_TOTAL_MAX)
+      mtp_dyn_evict_idx = mtp_special_dyn_count;
+    slot = mtp_dyn_evict_idx++;
+    if (mtp_dyn_evict_idx >= MTP_DYN_TOTAL_MAX)
+      mtp_dyn_evict_idx = mtp_special_dyn_count;
+    uint32_t old_tok = mtp_dyn_ids[slot];
+    if (old_tok < MTP_VOCAB)
+      mtp_dyn_bitmap[old_tok >> 3] &= (uint8_t)~(1u << (old_tok & 7u));
+  }
   mtp_dyn_bitmap[byte_i] |= bit;
   const uint8_t *src =
       mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
-  uint8_t *dst = mtp_dyn_rows + (size_t)mtp_dyn_count * MTP_EMBD_ROW_BYTES;
+  uint8_t *dst = mtp_dyn_rows + (size_t)slot * MTP_EMBD_ROW_BYTES;
   copy_bytes_single(dst, src, MTP_EMBD_ROW_BYTES);
-  mtp_dyn_ids[mtp_dyn_count] = tok;
-  mtp_dyn_count++;
+  mtp_dyn_ids[slot] = tok;
+}
+
+static unsigned mtp_pack_count;
+
+static void mtp_pack_shortlist_worker(unsigned tid) {
+  unsigned nw = ap_workers + 1u;
+  unsigned n = mtp_pack_count;
+  unsigned per = (n + nw - 1u) / nw;
+  unsigned start = tid * per;
+  unsigned end = start + per;
+  if (end > n)
+    end = n;
+  const uint8_t *src_base = mtp_qwen_emb_base;
+  uint8_t *dst_base = mtp_packed_sl_rows;
+  for (unsigned i = start; i < end; i++) {
+    uint32_t tok = mtp_packed_sl_ids[i];
+    copy_bytes_single(dst_base + (size_t)i * MTP_EMBD_ROW_BYTES,
+                      src_base + (size_t)tok * MTP_EMBD_ROW_BYTES,
+                      MTP_EMBD_ROW_BYTES);
+  }
+}
+
+static void mtp_load_shortlist(const uint32_t *ids, unsigned count) {
+  if (!mtp_enabled || !mtp_packed_sl_rows || !ids)
+    return;
+  if (count < 16u || count > MTP_PACKED_SL_MAX || (count & 15u) != 0u)
+    return;
+  if (mtp_packed_sl_count == count && mtp_packed_sl_ids[0] == ids[0] &&
+      mtp_packed_sl_ids[count >> 1] == ids[count >> 1] &&
+      mtp_packed_sl_ids[count - 1u] == ids[count - 1u])
+    return;
+  unsigned n_vocab = qwen_embeddings.rows;
+  uint32_t prev = 0u;
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t tok = ids[i];
+    if (tok >= n_vocab || model_end_of_generation(tok))
+      return;
+    if (i > 0u && tok <= prev)
+      return;
+    prev = tok;
+  }
+  zero_bytes_single(mtp_packed_sl_bitmap, MTP_BITMAP_BYTES);
+  for (unsigned i = 0u; i < count; i++) {
+    uint32_t tok = ids[i];
+    mtp_packed_sl_ids[i] = tok;
+    mtp_packed_sl_bitmap[tok >> 3] |= (uint8_t)(1u << (tok & 7u));
+  }
+  mtp_pack_count = count;
+  run_parallel_tid(mtp_pack_shortlist_worker);
+  unsigned sp_n = 0u;
+  for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
+    uint32_t tok = mtp_special_tokens[i];
+    if (mtp_packed_sl_bitmap[tok >> 3] & (uint8_t)(1u << (tok & 7u)))
+      continue;
+    const uint8_t *src = mtp_qwen_emb_base + (size_t)tok * MTP_EMBD_ROW_BYTES;
+    copy_bytes_single(mtp_dyn_rows + (size_t)sp_n * MTP_EMBD_ROW_BYTES, src,
+                      MTP_EMBD_ROW_BYTES);
+    mtp_dyn_ids[sp_n] = tok;
+    sp_n++;
+  }
+  mtp_special_dyn_count = sp_n;
+  mtp_packed_sl_count = count;
+  mtp_dyn_reset();
 }
 
 static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
@@ -407,6 +497,19 @@ static int mtp_init_cache(uintptr_t storage_base, size_t storage_capacity,
   } else {
     mtp_ram_cache_ready = 0;
   }
+
+  // Optional packed ASCII/English shortlist rows (15,344 * 2,100 B = 30.73 MiB),
+  // placed strictly AFTER all persistent/RAM-slot buffers so zero mtpCacheLayout
+  // offsets change.
+  size_t packed_sl_bytes = (size_t)MTP_PACKED_SL_MAX * MTP_EMBD_ROW_BYTES;
+  if (ptr + packed_sl_bytes <= end_limit) {
+    mtp_packed_sl_rows = (uint8_t *)ptr;
+    ptr = mtp_align64(ptr + packed_sl_bytes);
+  } else {
+    mtp_packed_sl_rows = (uint8_t *)0;
+  }
+  mtp_packed_sl_count = 0u;
+  mtp_special_dyn_count = MTP_SPECIAL_COUNT;
 
   // Pre-pack the 9 fixed special token rows from 4B's embeddings into slots 0..8.
   for (unsigned i = 0u; i < MTP_SPECIAL_COUNT; i++) {
@@ -488,43 +591,39 @@ static void mtp_fault_weights(void) {
 // Parallel Contiguous Top-15,344 + Special + Dynamic Shortlist LM Head
 // (reads 4B's own qwen_embeddings directly in-place, zero boot copy)
 // ---------------------------------------------------------------------------
-static unsigned mtp_lm_tid_best_id[MAX_WORKERS + 1u];
-static float mtp_lm_tid_best_val[MAX_WORKERS + 1u];
-static int mtp_lm_tid_found[MAX_WORKERS + 1u];
-static float mtp_lm_tid_second_val[MAX_WORKERS + 1u];
-static int mtp_lm_tid_second_found[MAX_WORKERS + 1u];
+static unsigned mtp_lm_tid_top_id[MAX_WORKERS + 1u][4];
+static float mtp_lm_tid_top_val[MAX_WORKERS + 1u][4];
+static unsigned mtp_lm_tid_top_n[MAX_WORKERS + 1u];
 static int mtp_lm_ignore_eos;
 
 __attribute__((noinline)) static void
 mtp_lm_head_shortlist_worker(unsigned tid) {
   unsigned nw = ap_workers + 1u;
   int ignore_eos = mtp_lm_ignore_eos;
-  const uint8_t *base = mtp_qwen_emb_base;
+  unsigned packed_n = mtp_packed_sl_count;
+  const uint8_t *base = packed_n ? mtp_packed_sl_rows : mtp_qwen_emb_base;
+  unsigned p1_rows = packed_n ? packed_n : MTP_SHORTLIST_BASE;
   const size_t row_bytes = MTP_EMBD_ROW_BYTES;
-  unsigned local_best_id = 0u;
-  float local_best_val = -1e30f;
-  int local_found = 0;
-  float local_second_val = -1e30f;
-  int local_second_found = 0;
+  unsigned local_top_id[4] = {0u, 0u, 0u, 0u};
+  float local_top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+  unsigned local_top_n = 0u;
 
-  // Pass 1: contiguous base shortlist 0..15343 directly in-place on 4B embeddings.
+  // Pass 1: packed ASCII/English shortlist (up to 15,344 rows) or fallback
+  // contiguous base shortlist 0..15,343 directly in-place on 4B embeddings.
   int did_static = 0;
   unsigned start, end;
-  while (smp_next_range(tid, MTP_SHORTLIST_BASE, 16u, 256u, &did_static, &start,
-                        &end)) {
+  while (smp_next_range(tid, p1_rows, 16u, 256u, &did_static, &start, &end)) {
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
     if (use_avx512_vnni) {
-      matvec_q6k_16rows_track_top2_avx512(
-          base, row_bytes, MTP_HIDDEN, start, end, 0, &local_best_id,
-          &local_best_val, &local_found, &local_second_val,
-          &local_second_found);
+      matvec_q6k_16rows_track_top4_avx512(
+          base, row_bytes, MTP_HIDDEN, start, end, 0, local_top_id,
+          local_top_val, &local_top_n);
       continue;
     }
     if (use_avx2 && use_fma && use_f16c) {
-      matvec_q6k_8rows_track_top2_avx2(base, row_bytes, MTP_HIDDEN, start, end,
-                                       0, &local_best_id, &local_best_val,
-                                       &local_found, &local_second_val,
-                                       &local_second_found);
+      matvec_q6k_8rows_track_top4_avx2(base, row_bytes, MTP_HIDDEN, start, end,
+                                       0, local_top_id, local_top_val,
+                                       &local_top_n);
       continue;
     }
 #endif
@@ -542,39 +641,23 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
         unsigned id = r + k;
         if (v != v)
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          if (local_found) {
-            local_second_val = local_best_val;
-            local_second_found = 1;
-          }
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        } else if (!local_second_found || v > local_second_val) {
-          local_second_val = v;
-          local_second_found = 1;
-        }
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, id, v);
       }
     }
     for (; r < end; r++) {
       float v = dot_q6_k(base + (size_t)r * row_bytes, MTP_HIDDEN);
       if (v != v)
         continue;
-      if (!local_found || v > local_best_val ||
-          (v == local_best_val && r < local_best_id)) {
-        if (local_found) {
-          local_second_val = local_best_val;
-          local_second_found = 1;
-        }
-        local_best_val = v;
-        local_best_id = r;
-        local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
-        local_second_val = v;
-        local_second_found = 1;
-      }
+      quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
     }
+  }
+
+  // Remap packed Pass-1 row indices back to real vocab token IDs before Pass 2.
+  // Because mtp_packed_sl_ids[] is strictly ascending, row-index tie-breaking
+  // inside Pass 1 is 100% identical to lowest-ID tie-breaking.
+  if (packed_n > 0u) {
+    for (unsigned k = 0u; k < local_top_n; k++)
+      local_top_id[k] = mtp_packed_sl_ids[local_top_id[k]];
   }
 
   // Pass 2: 9 special + up to 1,024 dynamic prompt/output/hint tokens.
@@ -600,19 +683,7 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
         continue;
       if (ignore_eos && model_end_of_generation(tok_id))
         continue;
-      if (!local_found || v > local_best_val ||
-          (v == local_best_val && tok_id < local_best_id)) {
-        if (local_found) {
-          local_second_val = local_best_val;
-          local_second_found = 1;
-        }
-        local_best_val = v;
-        local_best_id = tok_id;
-        local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
-        local_second_val = v;
-        local_second_found = 1;
-      }
+      quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
     }
   }
   for (; r < de; r++) {
@@ -622,63 +693,45 @@ mtp_lm_head_shortlist_worker(unsigned tid) {
       continue;
     if (ignore_eos && model_end_of_generation(tok_id))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && tok_id < local_best_id)) {
-      if (local_found) {
-        local_second_val = local_best_val;
-        local_second_found = 1;
-      }
-      local_best_val = v;
-      local_best_id = tok_id;
-      local_found = 1;
-    } else if (!local_second_found || v > local_second_val) {
-      local_second_val = v;
-      local_second_found = 1;
-    }
+    quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
   }
 
-  mtp_lm_tid_best_id[tid] = local_best_id;
-  mtp_lm_tid_best_val[tid] = local_best_val;
-  mtp_lm_tid_found[tid] = local_found;
-  mtp_lm_tid_second_val[tid] = local_second_val;
-  mtp_lm_tid_second_found[tid] = local_second_found;
+  for (unsigned k = 0u; k < 4u; k++) {
+    mtp_lm_tid_top_id[tid][k] = local_top_id[k];
+    mtp_lm_tid_top_val[tid][k] = local_top_val[k];
+  }
+  mtp_lm_tid_top_n[tid] = local_top_n;
 }
 
-static unsigned mtp_lm_reduce_argmax(float *margin_out) {
+static unsigned mtp_lm_reduce_argmax(float *margin_out,
+                                     unsigned *runner_ups_out,
+                                     uint8_t *runner_up_count_out) {
   unsigned nw = ap_workers + 1u;
-  unsigned best_id = 0u;
-  float best_val = -1e30f;
-  int found = 0;
-  float second_val = -1e30f;
-  int second_found = 0;
+  unsigned top_id[4] = {0u, 0u, 0u, 0u};
+  float top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+  unsigned top_n = 0u;
   for (unsigned t = 0u; t < nw; t++) {
-    if (!mtp_lm_tid_found[t])
-      continue;
-    float v = mtp_lm_tid_best_val[t];
-    unsigned id = mtp_lm_tid_best_id[t];
-    if (!found || v > best_val || (v == best_val && id < best_id)) {
-      if (found) {
-        second_val = best_val;
-        second_found = 1;
-      }
-      best_val = v;
-      best_id = id;
-      found = 1;
-    } else if (!second_found || v > second_val) {
-      second_val = v;
-      second_found = 1;
-    }
-    if (mtp_lm_tid_second_found[t]) {
-      float v2 = mtp_lm_tid_second_val[t];
-      if (!second_found || v2 > second_val) {
-        second_val = v2;
-        second_found = 1;
-      }
+    unsigned tn = mtp_lm_tid_top_n[t];
+    if (tn > 4u)
+      tn = 4u;
+    for (unsigned k = 0u; k < tn; k++) {
+      quant_top4_insert(top_id, top_val, &top_n, mtp_lm_tid_top_id[t][k],
+                        mtp_lm_tid_top_val[t][k]);
     }
   }
   if (margin_out)
-    *margin_out = (found && second_found) ? (best_val - second_val) : 10.0f;
-  return best_id;
+    *margin_out = (top_n >= 2u) ? (top_val[0] - top_val[1]) : 10.0f;
+  if (runner_ups_out && runner_up_count_out) {
+    unsigned n_ru = (top_n > 1u) ? (top_n - 1u) : 0u;
+    if (n_ru > MV_LM_MAX_RUNNER_UPS)
+      n_ru = MV_LM_MAX_RUNNER_UPS;
+    for (unsigned i = 0u; i < n_ru; i++)
+      runner_ups_out[i] = top_id[i + 1u];
+    *runner_up_count_out = (uint8_t)n_ru;
+  } else if (runner_up_count_out) {
+    *runner_up_count_out = 0u;
+  }
+  return top_id[0];
 }
 
 // ---------------------------------------------------------------------------
@@ -802,8 +855,8 @@ mtp_full_attn_1tok_worker(unsigned tid, unsigned pos, unsigned rope_slot,
       float inv1 = 1.0f / exp_sub_sum_avx2(sc1, len, m1);
       float inv2 = 1.0f / exp_sub_sum_avx2(sc2, len, m2);
       float inv3 = 1.0f / exp_sub_sum_avx2(sc3, len, m3);
-      accum2_v_gated_f16_avx2(o0, o1, v_win, sc0, sc1, inv0, inv1, g0, g1, len);
-      accum2_v_gated_f16_avx2(o2, o3, v_win, sc2, sc3, inv2, inv3, g2, g3, len);
+      accum4_v_gated_f16_avx2(o0, o1, o2, o3, v_win, sc0, sc1, sc2, sc3, inv0,
+                              inv1, inv2, inv3, g0, g1, g2, g3, len);
       for (unsigned g = 0u; g < 4u; g++) {
         unsigned h = h0 + g;
         prepare_q8_k_block(attended_buf + h * MTP_HEAD_DIM, &act_q8_k[h]);
@@ -985,7 +1038,9 @@ static void mtp_forward_1tok_worker(unsigned tid) {
 static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
                                  const uint16_t *h_in_f16, unsigned pos,
                                  int compute_shortlist, int ignore_eos,
-                                 float *margin_out, float *h_out) {
+                                 float *margin_out, float *h_out,
+                                 unsigned *runner_ups_out,
+                                 uint8_t *runner_up_count_out) {
   const uint8_t *saved_wb = weights_base;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
@@ -1000,7 +1055,10 @@ static unsigned mtp_forward_1tok(unsigned input_tok, const float *h_in_f32,
   ap_bar_sense = 0u;
   run_parallel_tid(mtp_forward_1tok_worker);
   weights_base = saved_wb;
-  return compute_shortlist ? mtp_lm_reduce_argmax(margin_out) : 0u;
+  return compute_shortlist
+             ? mtp_lm_reduce_argmax(margin_out, runner_ups_out,
+                                    runner_up_count_out)
+             : 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -1145,23 +1203,27 @@ static void mtp_kv_fill_batch_worker(unsigned tid) {
 static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
                                   unsigned batch_n, int with_last_1tok,
                                   unsigned last_tok, int ignore_eos,
-                                  float *margin_out, float *h_out) {
+                                  float *margin_out, float *h_out,
+                                  unsigned *runner_ups_out,
+                                  uint8_t *runner_up_count_out) {
   if (batch_n == 1u) {
     unsigned tok = with_last_1tok ? last_tok : hist[start_pos + 1u];
     return mtp_forward_1tok(
         tok, (const float *)0,
         mtp_target_h_f16 + (size_t)start_pos * MTP_HIDDEN, start_pos,
-        with_last_1tok, ignore_eos, margin_out, h_out);
+        with_last_1tok, ignore_eos, margin_out, h_out, runner_ups_out,
+        runner_up_count_out);
   }
   const uint8_t *saved_wb = weights_base;
   int saved_u8 = quant_batch_u8_act;
   mtp_qwen_emb_base = saved_wb + qwen_embeddings.offset;
   weights_base = mtp_weights_base;
-  quant_batch_u8_act = (use_avx512_vnni && mtp_fc.type == GGML_TYPE_Q6_K &&
-                        mtp_k_proj.type == GGML_TYPE_Q6_K &&
-                        mtp_v_proj.type == GGML_TYPE_Q6_K)
-                           ? 1
-                           : 0;
+  quant_batch_u8_act =
+      ((use_avx512_vnni || (use_avx2 && use_fma && use_f16c)) &&
+       mtp_fc.type == GGML_TYPE_Q6_K && mtp_k_proj.type == GGML_TYPE_Q6_K &&
+       mtp_v_proj.type == GGML_TYPE_Q6_K)
+          ? 1
+          : 0;
   mtb_hist = hist;
   mtb_start_pos = start_pos;
   mtb_batch_n = batch_n;
@@ -1174,7 +1236,10 @@ static unsigned mtp_kv_fill_batch(const uint32_t *hist, unsigned start_pos,
   run_parallel_tid(mtp_kv_fill_batch_worker);
   quant_batch_u8_act = saved_u8;
   weights_base = saved_wb;
-  return with_last_1tok ? mtp_lm_reduce_argmax(margin_out) : 0u;
+  return with_last_1tok
+             ? mtp_lm_reduce_argmax(margin_out, runner_ups_out,
+                                    runner_up_count_out)
+             : 0u;
 }
 
 static void mtp_kv_fill_only(const uint32_t *hist, unsigned target_pos) {
@@ -1191,7 +1256,7 @@ static void mtp_kv_fill_only(const uint32_t *hist, unsigned target_pos) {
     if (chunk > AIAH_PREFILL_BATCH)
       chunk = AIAH_PREFILL_BATCH;
     (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
-                            (float *)0);
+                            (float *)0, (unsigned *)0, (uint8_t *)0);
     mtp_pos += chunk;
   }
 }
@@ -1236,7 +1301,7 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
     if (chunk > AIAH_PREFILL_BATCH)
       chunk = AIAH_PREFILL_BATCH;
     (void)mtp_kv_fill_batch(hist, mtp_pos, chunk, 0, 0u, 0, (float *)0,
-                            (float *)0);
+                            (float *)0, (unsigned *)0, (uint8_t *)0);
     mtp_pos += chunk;
   }
 
@@ -1248,10 +1313,13 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
     draft_out[0] = mtp_forward_1tok(
         cur_token, (const float *)0,
         mtp_target_h_f16 + (size_t)(pos - 1u) * MTP_HIDDEN, pos - 1u, 1,
-        ignore_eos, &margin, mtp_h_state);
+        ignore_eos, &margin, mtp_h_state, mv_lm_runner_up[0],
+        &mv_lm_runner_up_count[0]);
   } else {
     draft_out[0] = mtp_kv_fill_batch(hist, mtp_pos, rem, 1, cur_token,
-                                     ignore_eos, &margin, mtp_h_state);
+                                     ignore_eos, &margin, mtp_h_state,
+                                     mv_lm_runner_up[0],
+                                     &mv_lm_runner_up_count[0]);
   }
   mtp_pos = pos;
   mtp_last_base_pos = pos;
@@ -1268,9 +1336,10 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
       cum_conf >= 0.24f) {
     for (unsigned d = 1u; d < k_want; d++) {
       float margin_d = 10.0f;
-      draft_out[d] = mtp_forward_1tok(draft_out[d - 1u], mtp_h_state,
-                                      (const uint16_t *)0, (pos - 1u) + d, 1,
-                                      ignore_eos, &margin_d, mtp_h_state);
+      draft_out[d] = mtp_forward_1tok(
+          draft_out[d - 1u], mtp_h_state, (const uint16_t *)0, (pos - 1u) + d,
+          1, ignore_eos, &margin_d, mtp_h_state, mv_lm_runner_up[d],
+          &mv_lm_runner_up_count[d]);
       k_done = d + 1u;
       if (model_end_of_generation(draft_out[d]))
         break;
@@ -1279,6 +1348,8 @@ static unsigned mtp_generate(const uint32_t *hist, unsigned pos,
         break;
     }
   }
+  for (unsigned d = k_done; d < QUANT_SPEC_MAX_BATCH; d++)
+    mv_lm_runner_up_count[d] = 0u;
   return k_done;
 }
 

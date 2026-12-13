@@ -116,7 +116,7 @@ export const runtimePaths = [
   'scripts/prebake/smolmaxxing.sh',
   'scripts/smolmaxxing/runtime.pin',
   'scripts/smolmaxxing/runtime.sh',
-  'scripts/smolmaxxing/extract-includes.py',
+  'scripts/smolmaxxing/extract-includes.mts',
 ] as const
 
 export function runtimeFingerprint(cwd: string, commit: string): string {

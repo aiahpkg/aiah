@@ -18,23 +18,29 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
+import { download } from '../../smolmaxxing/download-model.mts'
+import { resolveModelFamilyProfile } from './serve/model-profile.mts'
+
 const execute = promisify(execFile)
-export const context = 32_768
-export const maxContext = 32_768
+export const activeProfile = resolveModelFamilyProfile(
+  process.env['AIAH_METAL_MODEL_FAMILY'],
+)
+export const context = activeProfile.context
+export const maxContext = activeProfile.context
 export const lowRamBytes = 64 * 1024 ** 2
 export const lowRamLimit = 2048 * 1024 ** 2
 export const cacheMapBytes = lowRamLimit - lowRamBytes
 export const tokenBase = 62 * 1024 ** 2
 export const samplerLogitsBase = 56 * 1024 ** 2
 export const samplerSyncBase = 57 * 1024 ** 2
-export const vocab = 248_320
+export const vocab = activeProfile.vocabSize
 export const modelBase = 4 * 1024 * 1024 * 1024
 export const mtpMagic = 0x31_50_54_4d // "MTP1"
 export const mtpVersion = 1
 export const mtpHeaderBytes = 4096
-export const mtpWeightType = 14 // GGML_TYPE_Q6_K
-export const mtpQ6kMask = 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
-export const mtpExpectedBytes = 98_975_744
+export const mtpWeightType = activeProfile.mtp?.weightType ?? 14 // GGML_TYPE_Q6_K
+export const mtpQ6kMask = activeProfile.mtp?.q6kMask ?? 0 // uniform Q6_K (outperforms Q4_K/Q4_K_M on avx512-vnni)
+export const mtpExpectedBytes = activeProfile.mtp?.expectedBinBytes ?? 0
 
 export interface MtpShardSpec {
   filename: string
@@ -113,7 +119,8 @@ try {
   mtpPinSha256 = ''
 }
 export { mtpPinSha256 }
-export const mtpBytes = mtpPin ? mtpExpectedBytes : 0
+export const mtpBytes =
+  activeProfile.mtp !== null && mtpPin ? mtpExpectedBytes : 0
 export const draftBytes = mtpBytes
 export const draftDigest = ''
 
@@ -198,7 +205,7 @@ export function verifyWeightPinCoupling(
   return parsed
 }
 
-async function waitForReadyFile(path: string, timeoutMs = 60_000) {
+export async function waitForReadyFile(path: string, timeoutMs = 60_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     try {
@@ -211,6 +218,9 @@ async function waitForReadyFile(path: string, timeoutMs = 60_000) {
 }
 
 export async function hasValidMtpBin(mtpPath: string): Promise<boolean> {
+  if (mtpExpectedBytes <= 0) {
+    return false
+  }
   try {
     const fh = await open(mtpPath, 'r')
     try {
@@ -574,7 +584,7 @@ async function shouldStageMtp(
   dir: string,
   options?: StageGuestOptions,
 ): Promise<boolean> {
-  if (options?.skipMtpDownload || !mtpPin) {
+  if (options?.skipMtpDownload || activeProfile.mtp === null || !mtpPin) {
     return false
   }
   if (process.env.AIAH_METAL_DISABLE_DRAFT === 'true') {
@@ -589,51 +599,46 @@ export async function stageGuest(
   provision: (dir: string) => Promise<void>,
   options?: StageGuestOptions,
 ) {
-  // The guest graph specializes the pinned Qwen3.5-4B Q6_K shapes and quantizations.
+  // The guest graph specializes pinned model shapes and quantizations when a digest is pinned.
   if (
-    modelDigest !==
-    'fdedd781c9ce676ab66b018ca247ff78e8a33c98098a822c1e2d5075e7718f66'
+    activeProfile.pinnedModelDigest !== null &&
+    modelDigest !== activeProfile.pinnedModelDigest
   ) {
     throw new Error(
-      'Revalidate the bare-metal Qwen3.5 graph against the new model',
+      `Revalidate the bare-metal ${activeProfile.displayName} graph against the new model`,
     )
   }
   await mkdir(dir, { mode: 0o700 })
   try {
     const modelPath = input ? await realpath(input) : join(dir, 'model.gguf')
-    const readyFile =
-      process.env.AIAH_METAL_PROVISION_READY_FILE ||
-      process.env.AIAH_METAL_GUEST_CACHE_READY_FILE
+    const readyFile = process.env.AIAH_METAL_PROVISION_READY_FILE
     const runProvision = async () => {
       if (readyFile) {
         await waitForReadyFile(readyFile)
       }
       await provision(dir)
     }
-    const downloadScript = fileURLToPath(
-      new URL('../../smolmaxxing/download-model.mts', import.meta.url),
+    const pinPath = fileURLToPath(
+      new URL('../../smolmaxxing/model.pin', import.meta.url),
     )
     const tasks: Array<Promise<unknown>> = [runProvision()]
     const needPrimary = !input
     const needMtp = await shouldStageMtp(dir, options)
-    const downloadEnv = {
-      ...process.env,
-      AIAH_DOWNLOAD_WORKERS: process.env.AIAH_DOWNLOAD_WORKERS || '16',
-    }
+    const rawWorkers = process.env.AIAH_DOWNLOAD_WORKERS
+    const workers =
+      rawWorkers === undefined || rawWorkers === ''
+        ? 16
+        : rawWorkers === 'pin'
+          ? undefined
+          : Number(rawWorkers)
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
     if (needPrimary) {
       tasks.push(
-        execute(
-          process.execPath,
-          [
-            downloadScript,
-            modelPath,
-            '--group-ranges',
-            '2',
-            ...(range0Ready ? ['--range0-ready', range0Ready] : []),
-          ],
-          { env: downloadEnv },
-        ),
+        download(pinPath, modelPath, {
+          groupRanges: 2,
+          ...(workers !== undefined ? { workers } : {}),
+          ...(range0Ready ? { range0Ready } : {}),
+        }),
       )
     }
     if (needMtp && mtpPin) {
@@ -651,6 +656,37 @@ export async function stageGuest(
   }
 }
 
+function shouldWriteTail(): boolean {
+  return (
+    process.env['AIAH_METAL_VMM'] === 'qemu' ||
+    process.env['AIAH_METAL_SKIP_TAIL'] !== 'true'
+  )
+}
+
+async function readModelTailAndHash(
+  file: Awaited<ReturnType<typeof open>>,
+  verifyFile: boolean,
+  needTail: boolean,
+): Promise<{ readonly digest: string | undefined; readonly tail: Buffer[] }> {
+  const hash = verifyFile ? createHash('sha256') : undefined
+  const tail: Buffer[] = []
+  if (hash !== undefined || needTail) {
+    let offset = hash ? 0 : mappedBytes
+    for await (const chunk of file.createReadStream({
+      autoClose: false,
+      start: offset,
+      highWaterMark: 1024 ** 2,
+    })) {
+      hash?.update(chunk)
+      if (needTail && offset + chunk.length > mappedBytes) {
+        tail.push(chunk.subarray(Math.max(0, mappedBytes - offset)))
+      }
+      offset += chunk.length
+    }
+  }
+  return { digest: hash?.digest('hex'), tail }
+}
+
 async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
   const file = await open(modelPath, 'r')
   try {
@@ -658,28 +694,20 @@ async function bindModel(dir: string, modelPath: string, verifyFile: boolean) {
     if (before.size !== BigInt(modelBytes)) {
       throw new Error('Pinned model size differs')
     }
-    const hash = verifyFile ? createHash('sha256') : undefined
+    const needTail = shouldWriteTail()
     // Fresh downloads already verified every pinned range before returning.
-    let offset = hash ? 0 : mappedBytes
-    const tail: Buffer[] = []
-    for await (const chunk of file.createReadStream({
-      autoClose: false,
-      start: offset,
-      highWaterMark: 1024 ** 2,
-    })) {
-      hash?.update(chunk)
-      if (offset + chunk.length > mappedBytes) {
-        tail.push(chunk.subarray(Math.max(0, mappedBytes - offset)))
-      }
-      offset += chunk.length
-    }
+    const { digest, tail } = await readModelTailAndHash(
+      file,
+      verifyFile,
+      needTail,
+    )
     if (
-      (hash && hash.digest('hex') !== pin[3]) ||
+      (digest !== undefined && digest !== pin[3]) ||
       identity(await file.stat({ bigint: true })) !== identity(before)
     ) {
       throw new Error('Pinned model verification failed')
     }
-    if (tail.length) {
+    if (needTail && tail.length) {
       await writeFile(join(dir, 'tail.bin'), Buffer.concat(tail), {
         mode: 0o600,
       })

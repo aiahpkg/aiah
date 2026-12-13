@@ -183,6 +183,41 @@ export class LineReader {
     return this._enqueueWaiter(maxBytes, signal)
   }
 
+  tryReadBufferedLineWithPrefix(
+    prefix: string,
+    maxBytes?: number,
+  ): string | null {
+    if (this._waiters.length > 0 || this._error !== null || this._closed) {
+      return null
+    }
+    const unread = this._end - this._start
+    if (unread < prefix.length) {
+      return null
+    }
+    const relNl = this._buf.subarray(this._start, this._end).indexOf(LF_BYTE)
+    if (relNl === -1) {
+      return null
+    }
+    const nlPos = this._start + relNl
+    const hasCr = relNl > 0 && this._buf[nlPos - 1] === CR_BYTE
+    const lineEnd = hasCr ? nlPos - 1 : nlPos
+    const lineLen = lineEnd - this._start
+    if (lineLen < prefix.length) {
+      return null
+    }
+    if (maxBytes !== undefined && lineLen > maxBytes) {
+      return null
+    }
+    for (let i = 0; i < prefix.length; i++) {
+      if (this._buf[this._start + i] !== prefix.charCodeAt(i)) {
+        return null
+      }
+    }
+    const value = this._buf.toString('utf8', this._start, lineEnd)
+    this._consume(nlPos + 1)
+    return value
+  }
+
   close(): void {
     if (this._closed) {
       return
@@ -401,13 +436,86 @@ export class LineReader {
   }
 }
 
+export interface TokenizerModelInfo {
+  readonly vocabSize: number
+  readonly eogIds: ReadonlySet<number>
+  readonly eosId: number | null
+  readonly eotId: number | null
+  readonly endoftextId: number | null
+  readonly endoftextText: string | null
+  readonly thinkStartId: number | null
+  readonly endThinkId: number | null
+  readonly architecture: string | null
+}
+
+function parseOptionalTokenId(
+  value: unknown,
+  vocabSize: number,
+): number | null {
+  return typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value < vocabSize
+    ? value
+    : null
+}
+
+function parseOptionalNonEmptyString(
+  value: unknown,
+  trim = false,
+): string | null {
+  if (typeof value !== 'string') {
+    return null
+  }
+  const normalized = trim ? value.trim() : value
+  return normalized.length > 0 ? normalized : null
+}
+
+export function parseTokenizerModelInfo(
+  raw: Record<string, unknown>,
+): TokenizerModelInfo | null {
+  const vocabSize = raw['vocab_size']
+  if (
+    typeof vocabSize !== 'number' ||
+    !Number.isSafeInteger(vocabSize) ||
+    vocabSize <= 0
+  ) {
+    return null
+  }
+  const eogIds = new Set<number>()
+  const rawEogIds = raw['eog_ids']
+  if (Array.isArray(rawEogIds)) {
+    for (const entry of rawEogIds) {
+      const parsed = parseOptionalTokenId(entry, vocabSize)
+      if (parsed !== null) {
+        eogIds.add(parsed)
+      }
+    }
+  }
+  return {
+    vocabSize,
+    eogIds,
+    eosId: parseOptionalTokenId(raw['eos_id'], vocabSize),
+    eotId: parseOptionalTokenId(raw['eot_id'], vocabSize),
+    endoftextId: parseOptionalTokenId(raw['endoftext_id'], vocabSize),
+    endoftextText: parseOptionalNonEmptyString(raw['endoftext_text']),
+    thinkStartId: parseOptionalTokenId(raw['think_start_id'], vocabSize),
+    endThinkId: parseOptionalTokenId(raw['end_think_id'], vocabSize),
+    architecture: parseOptionalNonEmptyString(raw['architecture'], true),
+  }
+}
+
 export type TokenizerFn = (
   op: string,
   payload: Record<string, unknown>,
 ) => Promise<Record<string, unknown>> | Record<string, unknown>
 
 export interface TokenizerClient {
+  readonly modelInfo?: TokenizerModelInfo | null
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>>
+  applyTemplate?(
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>>
   sampleFast(): Promise<number>
   sampleSpecFast(): Promise<number[]>
   close(): Promise<void> | void
@@ -446,6 +554,18 @@ export interface TokenizerSpawnOptions {
   maxResponseBytes?: number
   closeTimeoutMs?: number
   stdioStderr?: 'inherit' | 'ignore' | 'pipe'
+  samplerIpcSock?: string | null | undefined
+}
+
+function buildTokenizerArgs(
+  model: string,
+  samplerIpcSock: string | null | undefined,
+): string[] {
+  const args: string[] = ['--model', model]
+  if (typeof samplerIpcSock === 'string' && samplerIpcSock.length > 0) {
+    args.push('--sampler-ipc-sock', samplerIpcSock)
+  }
+  return args
 }
 
 function spawnChildProcess(
@@ -463,10 +583,11 @@ function spawnChildProcess(
   const maxResponseBytes = options?.maxResponseBytes ?? MAX_RESPONSE_BYTES
   const closeTimeoutMs = options?.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS
   const stderrMode = options?.stdioStderr ?? 'inherit'
+  const args = buildTokenizerArgs(model, options?.samplerIpcSock)
 
   let child: TokenizerChildProcess
   try {
-    child = spawnFn(executable, ['--model', model], {
+    child = spawnFn(executable, args, {
       stdio: ['pipe', 'pipe', stderrMode],
     })
   } catch (error: unknown) {
@@ -504,6 +625,7 @@ export class TokenizerProcess implements TokenizerClient {
   private _exited: boolean
   private _closed = false
   private _closePromise: Promise<void> | null = null
+  private _modelInfo: TokenizerModelInfo | null = null
 
   private constructor(
     child: TokenizerChildProcess,
@@ -530,6 +652,10 @@ export class TokenizerProcess implements TokenizerClient {
     })
   }
 
+  get modelInfo(): TokenizerModelInfo | null {
+    return this._modelInfo
+  }
+
   static async spawn(
     executable: string,
     model: string,
@@ -546,10 +672,10 @@ export class TokenizerProcess implements TokenizerClient {
     )
     try {
       const ready = await instance.request({ op: 'ready' })
-      const keys = Object.keys(ready)
-      if (keys.length !== 1 || ready['ready'] !== true) {
+      if (ready['ready'] !== true) {
         throw new Error('tokenizer did not report ready')
       }
+      instance._modelInfo = parseTokenizerModelInfo(ready)
       return instance
     } catch (error: unknown) {
       await instance.close()
@@ -557,6 +683,15 @@ export class TokenizerProcess implements TokenizerClient {
         cause: error,
       })
     }
+  }
+
+  async queryModelInfo(): Promise<TokenizerModelInfo | null> {
+    const response = await this.request({ op: 'model-info' })
+    const parsed = parseTokenizerModelInfo(response)
+    if (parsed !== null) {
+      this._modelInfo = parsed
+    }
+    return parsed
   }
 
   request(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
@@ -578,6 +713,12 @@ export class TokenizerProcess implements TokenizerClient {
       const line = await this._sendAndReadLine(wireLine)
       return this._parseJsonResponse(line)
     })
+  }
+
+  applyTemplate(
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    return this.request({ op: 'apply-template', ...payload })
   }
 
   sampleFast(): Promise<number> {

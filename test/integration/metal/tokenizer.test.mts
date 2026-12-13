@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
   closeSync,
+  existsSync,
   ftruncateSync,
   mkdtempSync,
   openSync,
@@ -16,6 +17,7 @@ import {
   rmSync,
   writeSync,
 } from 'node:fs'
+import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -24,7 +26,6 @@ import { createInterface } from 'node:readline'
 const helper = process.env['AIAH_METAL_TOKENIZER_BIN']
 const model = process.env['AIAH_METAL_TOKENIZER_MODEL']
 const skipTests = !helper || !model
-const vocab = 248_320
 const logitsOffset = 56 * 1024 * 1024
 const tokenOffset = 57 * 1024 * 1024
 
@@ -61,6 +62,47 @@ function assertMatchesObject(
   }
 }
 
+function assertNullableInt(value: unknown, field: string) {
+  assert.ok(
+    value === null || (typeof value === 'number' && Number.isInteger(value)),
+    `Expected nullable integer at ${field}`,
+  )
+}
+
+function assertNullableString(value: unknown, field: string) {
+  assert.ok(
+    value === null || (typeof value === 'string' && value.length > 0),
+    `Expected nullable non-empty string at ${field}`,
+  )
+}
+
+function assertModelInfo(info: Record<string, unknown>): number {
+  const vocabSize = info['vocab_size']
+  assert.ok(
+    typeof vocabSize === 'number' &&
+      Number.isInteger(vocabSize) &&
+      vocabSize > 0,
+    'Expected positive integer vocab_size',
+  )
+  assert.ok(Array.isArray(info['eog_ids']) && info['eog_ids'].length > 0)
+  for (const id of info['eog_ids'] as unknown[]) {
+    assert.ok(
+      typeof id === 'number' &&
+        Number.isInteger(id) &&
+        id >= 0 &&
+        id < vocabSize,
+    )
+  }
+  assertNullableInt(info['eos_id'], 'eos_id')
+  assertNullableInt(info['eot_id'], 'eot_id')
+  assertNullableInt(info['endoftext_id'], 'endoftext_id')
+  assertNullableString(info['endoftext_text'], 'endoftext_text')
+  assertNullableInt(info['think_start_id'], 'think_start_id')
+  assertNullableInt(info['end_think_id'], 'end_think_id')
+  assertNullableString(info['architecture'], 'architecture')
+  return vocabSize
+}
+
 function defineSuite(
   suite: (name: string, fn: () => void) => void,
   beforeHook: (fn: () => Promise<void>) => void,
@@ -72,6 +114,8 @@ function defineSuite(
     let lines: ReturnType<typeof createInterface>
     let receive: (() => void) | undefined
     let response: string | undefined
+    let readyInfo: Record<string, unknown> = {}
+    let vocab = 0
 
     function request(
       value: Record<string, unknown>,
@@ -114,12 +158,23 @@ function defineSuite(
         receive?.()
         receive = undefined
       })
-      assert.deepEqual(await request({ op: 'ready' }), { ready: true })
+      const ready = await request({ op: 'ready' })
+      assert.equal(ready['ready'], true)
+      vocab = assertModelInfo(ready)
+      readyInfo = ready
     })
 
     afterHook(() => {
       lines?.close()
       child?.kill('SIGTERM')
+    })
+
+    testCase('reports dynamic model-info matching ready metadata', async () => {
+      const info = await request({ op: 'model-info' })
+      const { ready: readyFlag, ...expected } = readyInfo
+      assert.equal(readyFlag, true)
+      assert.deepEqual(info, expected)
+      assert.equal(Object.hasOwn(info, 'ready'), false)
     })
 
     testCase(
@@ -157,6 +212,37 @@ function defineSuite(
           role: 'assistant',
           content: 'A short reply.',
         })
+
+        // Combined apply-template with return_tokens: true matches prompt-tokens exactly.
+        const combined = await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content }],
+          return_tokens: true,
+        })
+        assert.equal(combined['prompt'], rendered['prompt'])
+        assert.deepEqual(combined['tokens'], encoded['tokens'])
+
+        // Stateless probe with preserve_state: true + return_tokens: true leaves prior state intact.
+        const probed = await request({
+          op: 'apply-template',
+          messages: [
+            { role: 'system', content: 'Probe system prompt.' },
+            { role: 'user', content: '' },
+          ],
+          return_tokens: true,
+          preserve_state: true,
+        })
+        assert.equal(probed['state_preserved'], true)
+        assert.ok(
+          typeof probed['prompt'] === 'string' &&
+            probed['prompt'].includes('Probe system prompt.'),
+        )
+        assert.ok(
+          Array.isArray(probed['tokens']) &&
+            (probed['tokens'] as unknown[]).length > 0,
+        )
+        const afterProbe = await request({ op: 'prompt-tokens' })
+        assert.deepEqual(afterProbe['tokens'], encoded['tokens'])
       },
     )
 
@@ -194,7 +280,10 @@ function defineSuite(
           top_k: 1,
           seed: 7,
         })
-        assert.equal(typeof (await request({ op: 'sample' }))['token'], 'number')
+        assert.equal(
+          typeof (await request({ op: 'sample' }))['token'],
+          'number',
+        )
 
         const tokens = await request({
           op: 'tokenize',
@@ -297,6 +386,34 @@ function defineSuite(
           readSync(fd, specCap, 0, specCap.length, tokenOffset + 12)
           assert.equal(specCap.readUInt32LE(0), 1)
 
+          // Verify 16-aligned strictly-ascending ASCII MTP shortlist publication at +4092/+4096.
+          const shortlistCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            shortlistCountBuf,
+            0,
+            shortlistCountBuf.length,
+            tokenOffset + 4092,
+          )
+          const shortlistCount = shortlistCountBuf.readUInt32LE(0)
+          assert.ok(
+            shortlistCount >= 16 &&
+              shortlistCount <= 15_344 &&
+              shortlistCount % 16 === 0,
+            `Expected 16-aligned shortlist count in [16, 15344], got ${shortlistCount}`,
+          )
+          const shortlistBuf = Buffer.alloc(shortlistCount * 4)
+          readSync(fd, shortlistBuf, 0, shortlistBuf.length, tokenOffset + 4096)
+          let prevId = -1
+          for (let i = 0; i < shortlistCount; i++) {
+            const id = shortlistBuf.readUInt32LE(i * 4)
+            assert.ok(
+              id > prevId && id < vocab,
+              `Expected strictly ascending shortlist ID < ${vocab} at index ${i}, got ${id} after ${prevId}`,
+            )
+            prevId = id
+          }
+
           assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
 
           const token = Buffer.alloc(4)
@@ -307,7 +424,7 @@ function defineSuite(
           // draft=[42, 43, 99] -> accepts [42, 43, 44] (3 tokens, stops at mismatch).
           const specMeta = Buffer.alloc(20)
           specMeta.writeUInt32LE(42, 0) // guest_argmax (+4)
-          specMeta.writeUInt32LE(0x4152474d, 4) // guest_argmax_magic (+8)
+          specMeta.writeUInt32LE(0x41_52_47_4d, 4) // guest_argmax_magic (+8)
           specMeta.writeUInt32LE(1, 8) // spec_cap (+12)
           specMeta.writeUInt32LE(4, 12) // spec_count (+16)
           specMeta.writeUInt32LE(0, 16) // spec_nan_mask (+20)
@@ -386,7 +503,830 @@ function defineSuite(
             typeof (await request({ op: 'sample' }))['token'],
             'number',
           )
+
+          // Re-initializing with the same grammar and logits_path hits the LRU grammar cache
+          // (via llama_sampler_clone) and reuses the persistent mmap cleanly.
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+              draft_hints: [hintTokens],
+            }),
+            { ready: true },
+          )
+          assert.equal(
+            typeof (await request({ op: 'sample' }))['token'],
+            'number',
+          )
+
+          // Verify smaller sampler files (< tokenOffset + 65536) gracefully fall back to the 4 KiB mapping.
+          const smallPath = path.join(directory, 'sampler-small.bin')
+          const smallFd = openSync(smallPath, 'w+')
+          try {
+            ftruncateSync(smallFd, tokenOffset + 4096)
+            writeSync(
+              smallFd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            assert.deepEqual(
+              await request({
+                op: 'write-shortlist',
+                logits_path: smallPath,
+              }),
+              { ok: true, count: 0 },
+            )
+            await request({
+              op: 'apply-template',
+              messages: [{ role: 'user', content: 'Small sampler file.' }],
+            })
+            assert.deepEqual(
+              await request({
+                op: 'init-sampler',
+                logits_path: smallPath,
+                temperature: 0,
+                top_k: 1,
+                seed: 7,
+              }),
+              { ready: true },
+            )
+            assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          } finally {
+            closeSync(smallFd)
+          }
         } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'publishes shortlist via write-shortlist and skips redundant rewrite in init-sampler',
+      async () => {
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-shortlist-op-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          const published = await request({
+            op: 'write-shortlist',
+            logits_path: logitsPath,
+          })
+          assert.equal(published['ok'], true)
+          const count = published['count']
+          assert.ok(
+            typeof count === 'number' &&
+              Number.isInteger(count) &&
+              count >= 16 &&
+              count <= 15_344 &&
+              count % 16 === 0,
+            `Expected 16-aligned shortlist count in [16, 15344], got ${String(count)}`,
+          )
+
+          const countBuf = Buffer.alloc(4)
+          readSync(fd, countBuf, 0, countBuf.length, tokenOffset + 4092)
+          assert.equal(countBuf.readUInt32LE(0), count)
+
+          const idsBuf = Buffer.alloc(count * 4)
+          readSync(fd, idsBuf, 0, idsBuf.length, tokenOffset + 4096)
+          let prevId = -1
+          for (let i = 0; i < count; i++) {
+            const id = idsBuf.readUInt32LE(i * 4)
+            assert.ok(
+              id > prevId && id < vocab,
+              `Expected strictly ascending shortlist ID < ${vocab} at index ${i}, got ${id} after ${prevId}`,
+            )
+            prevId = id
+          }
+
+          // Mark slot 0 with a sentinel; subsequent init-sampler on the same path
+          // must skip re-writing because shortlist_written_path already matches.
+          const sentinel = Buffer.alloc(4)
+          sentinel.writeUInt32LE(0xde_ad_be_ef, 0)
+          writeSync(fd, sentinel, 0, sentinel.length, tokenOffset + 4096)
+
+          await request({
+            op: 'apply-template',
+            messages: [
+              { role: 'user', content: 'Reuse prewritten shortlist.' },
+            ],
+          })
+          assert.deepEqual(
+            await request({
+              op: 'init-sampler',
+              logits_path: logitsPath,
+              temperature: 0,
+              top_k: 1,
+              seed: 7,
+            }),
+            { ready: true },
+          )
+          const checkBuf = Buffer.alloc(4)
+          readSync(fd, checkBuf, 0, checkBuf.length, tokenOffset + 4096)
+          assert.equal(checkBuf.readUInt32LE(0), 0xde_ad_be_ef)
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'selects shortest-with-slack </think> hint at both forced and natural </think>',
+      async () => {
+        const endThinkId = readyInfo['end_think_id']
+        if (typeof endThinkId !== 'number') {
+          return
+        }
+        const schema = {
+          type: 'object',
+          properties: {
+            verdict: {
+              type: 'string',
+              enum: ['regression', 'no finding', 'unknown'],
+            },
+            summary: { type: 'string' },
+          },
+          required: ['verdict'],
+          additionalProperties: false,
+        }
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Classify this change.' }],
+          reasoning_budget: 16,
+          response_format: {
+            type: 'json_schema',
+            json_schema: {
+              name: 'review',
+              strict: true,
+              schema,
+            },
+          },
+        })
+        const longHint = (
+          await request({
+            op: 'tokenize',
+            content:
+              '</think>\n\n{"verdict":"regression","summary":"A much longer regression explanation with many extra tokens for testing length tie breaking."}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const enum0Hint = (
+          await request({
+            op: 'tokenize',
+            content: '</think>\n\n{"verdict":"no finding"}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const enum1Hint = (
+          await request({
+            op: 'tokenize',
+            content: '</think>\n\n{"verdict":"unknown"}',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        assert.equal(longHint[0], endThinkId)
+        assert.equal(enum0Hint[0], endThinkId)
+        assert.equal(enum1Hint[0], endThinkId)
+        assert.ok(
+          enum0Hint.length + 2 < longHint.length,
+          `Expected enum0Hint (${enum0Hint.length}) + 2 < longHint (${longHint.length})`,
+        )
+        assert.ok(
+          enum1Hint.length < enum0Hint.length &&
+            enum1Hint.length + 2 >= enum0Hint.length,
+          `Expected enum1Hint (${enum1Hint.length}) within 2 tokens of enum0Hint (${enum0Hint.length})`,
+        )
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-end-think-tiebreak-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          // Forced </think>: budget=1; after sampling 1 thinking token, draft must
+          // choose enum0Hint over longHint and NOT let 1-token-shorter enum1Hint override it.
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 1,
+            draft_hints: [longHint, enum0Hint, enum1Hint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), { token: 42 })
+          const forcedCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            forcedCountBuf,
+            0,
+            forcedCountBuf.length,
+            tokenOffset + 256,
+          )
+          const forcedCount = forcedCountBuf.readUInt32LE(0)
+          assert.ok(
+            forcedCount >= 2,
+            `Expected forced </think> draft count >= 2, got ${forcedCount}`,
+          )
+          const forcedDraftBuf = Buffer.alloc(forcedCount * 4)
+          readSync(
+            fd,
+            forcedDraftBuf,
+            0,
+            forcedDraftBuf.length,
+            tokenOffset + 260,
+          )
+          const forcedDraft = Array.from({ length: forcedCount }, (_, i) =>
+            forcedDraftBuf.readUInt32LE(i * 4),
+          )
+          assert.deepEqual(forcedDraft, enum0Hint.slice(0, forcedCount))
+
+          // Natural </think>: emitting </think> before budget exhaustion must apply
+          // the same shortest-with-slack rule across seq[0] == endThinkId hints.
+          logits[42] = -100
+          logits[endThinkId] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 16,
+            draft_hints: [longHint, enum0Hint, enum1Hint],
+          })
+          assert.deepEqual(await request({ op: 'sample' }), {
+            token: endThinkId,
+          })
+          const naturalCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            naturalCountBuf,
+            0,
+            naturalCountBuf.length,
+            tokenOffset + 256,
+          )
+          const naturalCount = naturalCountBuf.readUInt32LE(0)
+          assert.ok(
+            naturalCount >= 2,
+            `Expected natural </think> draft count >= 2, got ${naturalCount}`,
+          )
+          const naturalDraftBuf = Buffer.alloc(naturalCount * 4)
+          readSync(
+            fd,
+            naturalDraftBuf,
+            0,
+            naturalDraftBuf.length,
+            tokenOffset + 260,
+          )
+          const naturalDraft = Array.from({ length: naturalCount }, (_, i) =>
+            naturalDraftBuf.readUInt32LE(i * 4),
+          )
+          assert.deepEqual(naturalDraft, enum0Hint.slice(1, 1 + naturalCount))
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'preserves high-ID special tokens in structural_vocab when draft_hints exceed cap',
+      async () => {
+        await request({
+          op: 'apply-template',
+          messages: [{ role: 'user', content: 'Use the lookup tool.' }],
+          reasoning_budget: 0,
+          tools: [
+            {
+              type: 'function',
+              function: {
+                name: 'lookup',
+                parameters: {
+                  type: 'object',
+                  properties: { receipt: { type: 'string' } },
+                  required: ['receipt'],
+                },
+              },
+            },
+          ],
+          tool_choice: 'required',
+          parallel_tool_calls: false,
+        })
+        const prefixTokens = (
+          await request({
+            op: 'tokenize',
+            content:
+              '<tool_call>\n<function=lookup>\n<parameter=receipt>\nA\n</parameter>\n</function>\n',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        const closeToolTokens = (
+          await request({
+            op: 'tokenize',
+            content: '</tool_call>',
+            add_special: false,
+            parse_special: true,
+          })
+        )['tokens'] as number[]
+        if (closeToolTokens.length !== 1) {
+          return
+        }
+        const closeToolId = closeToolTokens[0]!
+        const eogIds = readyInfo['eog_ids'] as number[]
+        const endTok = eogIds[0]!
+
+        // Pack > 140 distinct low-ID English word tokens before closeToolId so a
+        // naive sort+truncate would drop high-ID special tokens like </tool_call>
+        // and <|im_end|>, without injecting '<' (which is a valid grammar prefix).
+        const fillerWords = [
+          'alpha',
+          'beta',
+          'gamma',
+          'delta',
+          'epsilon',
+          'zeta',
+          'theta',
+          'lambda',
+          'sigma',
+          'omega',
+          'apple',
+          'banana',
+          'cherry',
+          'date',
+          'elder',
+          'fig',
+          'grape',
+          'honey',
+          'iris',
+          'jade',
+          'kiwi',
+          'lemon',
+          'mango',
+          'nectar',
+          'olive',
+          'peach',
+          'quince',
+          'rose',
+          'sage',
+          'thyme',
+          'umber',
+          'violet',
+          'walnut',
+          'xenon',
+          'yarrow',
+          'zinc',
+          'amber',
+          'birch',
+          'cedar',
+          'dune',
+          'elm',
+          'fern',
+          'grove',
+          'heath',
+          'ivy',
+          'juniper',
+          'kelp',
+          'larch',
+          'maple',
+          'nettle',
+          'oak',
+          'pine',
+          'quartz',
+          'reed',
+          'spruce',
+          'tulip',
+          'urchin',
+          'vale',
+          'willow',
+          'yew',
+          'zenith',
+          'anchor',
+          'bridge',
+          'canyon',
+          'delta',
+          'estuary',
+          'fjord',
+          'glacier',
+          'harbor',
+          'island',
+          'jungle',
+          'knoll',
+          'lagoon',
+          'meadow',
+          'nebula',
+          'oasis',
+          'prairie',
+          'quarry',
+          'ridge',
+          'summit',
+          'tundra',
+          'upland',
+          'valley',
+          'water',
+          'cloud',
+          'storm',
+          'frost',
+          'breeze',
+          'flame',
+          'spark',
+          'stone',
+          'flint',
+          'slate',
+          'chalk',
+          'clay',
+          'sand',
+          'silt',
+          'loam',
+          'moss',
+          'bark',
+          'leaf',
+          'stem',
+          'root',
+          'seed',
+          'bloom',
+          'thorn',
+          'petal',
+          'berry',
+          'acorn',
+          'cone',
+          'branch',
+          'trunk',
+          'crown',
+          'forest',
+          'timber',
+          'lumber',
+          'board',
+          'plank',
+          'beam',
+          'pillar',
+          'arch',
+          'vault',
+          'dome',
+          'spire',
+          'tower',
+          'castle',
+          'palace',
+          'temple',
+          'shrine',
+          'chapel',
+          'abbey',
+          'manor',
+          'villa',
+          'cabin',
+          'lodge',
+          'cottage',
+          'house',
+          'home',
+          'room',
+          'hall',
+          'court',
+          'plaza',
+          'square',
+          'street',
+          'avenue',
+          'lane',
+          'path',
+          'trail',
+          'track',
+          'road',
+          'route',
+          'way',
+          'pass',
+          'gate',
+          'door',
+          'port',
+          'dock',
+          'pier',
+          'wharf',
+          'quay',
+          'slip',
+          'lock',
+          'canal',
+          'river',
+          'brook',
+          'creek',
+          'stream',
+          'spring',
+          'well',
+          'pond',
+          'lake',
+          'marsh',
+          'swamp',
+          'bog',
+          'fen',
+          'moor',
+          'plain',
+          'steppe',
+          'desert',
+          'mesa',
+          'butte',
+          'cliff',
+          'bluff',
+          'crag',
+          'peak',
+          'crest',
+          'slope',
+          'ledge',
+          'shelf',
+        ]
+        const fillerToks = (
+          await request({
+            op: 'tokenize',
+            content: fillerWords.join(' '),
+            add_special: false,
+            parse_special: false,
+          })
+        )['tokens'] as number[]
+        const fillerIds = [...new Set(fillerToks)].filter(
+          id => id < closeToolId,
+        )
+        assert.ok(
+          fillerIds.length >= 140,
+          `Expected >= 140 filler token IDs, got ${fillerIds.length}`,
+        )
+        const fillerHints: number[][] = []
+        for (let i = 0; i + 4 < fillerIds.length; i += 5) {
+          fillerHints.push(fillerIds.slice(i, i + 5))
+        }
+        fillerHints.push([fillerIds[0]!, fillerIds[1]!, closeToolId, endTok])
+
+        const directory = mkdtempSync(
+          path.join(tmpdir(), 'aiah-metal-structural-vocab-test-'),
+        )
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          await request({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+            reasoning_budget: 0,
+            draft_hints: fillerHints,
+          })
+          const logits = new Float32Array(vocab).fill(-100)
+          for (const tok of prefixTokens) {
+            logits.fill(-100)
+            logits[tok] = 100
+            writeSync(
+              fd,
+              Buffer.from(logits.buffer),
+              0,
+              logits.byteLength,
+              logitsOffset,
+            )
+            assert.deepEqual(await request({ op: 'sample' }), { token: tok })
+          }
+          const draftCountBuf = Buffer.alloc(4)
+          readSync(
+            fd,
+            draftCountBuf,
+            0,
+            draftCountBuf.length,
+            tokenOffset + 256,
+          )
+          const draftCount = draftCountBuf.readUInt32LE(0)
+          assert.ok(
+            draftCount >= 1,
+            `Expected structural_vocab to draft </tool_call>, got count=${draftCount}`,
+          )
+          const draftTokBuf = Buffer.alloc(4)
+          readSync(fd, draftTokBuf, 0, draftTokBuf.length, tokenOffset + 260)
+          assert.equal(draftTokBuf.readUInt32LE(0), closeToolId)
+        } finally {
+          closeSync(fd)
+          rmSync(directory, { recursive: true, force: true })
+        }
+      },
+    )
+
+    testCase(
+      'services direct Unix-domain socket sampler IPC and survives client reconnect',
+      async () => {
+        const directory = mkdtempSync(path.join(tmpdir(), 'aiah-ipc-'))
+        const sockPath = path.join(directory, 'ipc.sock')
+        const logitsPath = path.join(directory, 'sampler.bin')
+        const fd = openSync(logitsPath, 'w+')
+        let ipcChild: ReturnType<typeof spawn> | undefined
+        let ipcLines: ReturnType<typeof createInterface> | undefined
+        let sock1: ReturnType<typeof createConnection> | undefined
+        let sock2: ReturnType<typeof createConnection> | undefined
+        try {
+          ftruncateSync(fd, 64 * 1024 * 1024)
+          const logits = new Float32Array(vocab).fill(-100)
+          logits[42] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+
+          ipcChild = spawn(
+            helper!,
+            ['--model', model!, '--sampler-ipc-sock', sockPath],
+            { stdio: ['pipe', 'pipe', 'inherit'] },
+          )
+          ipcLines = createInterface({ input: ipcChild.stdout! })
+          let pendingResolve: ((line: string) => void) | undefined
+          ipcLines.on('line', line => {
+            const resolve = pendingResolve
+            pendingResolve = undefined
+            resolve?.(line)
+          })
+          const ipcRequest = (
+            value: Record<string, unknown>,
+          ): Promise<Record<string, unknown>> =>
+            new Promise((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error('sampler-ipc helper timed out')),
+                10_000,
+              )
+              pendingResolve = line => {
+                clearTimeout(timer)
+                try {
+                  const parsed: unknown = JSON.parse(line)
+                  if (
+                    typeof parsed !== 'object' ||
+                    parsed === null ||
+                    Array.isArray(parsed)
+                  ) {
+                    reject(new Error('sampler-ipc helper returned non-object'))
+                  } else if ('error' in parsed) {
+                    reject(new Error(String(parsed['error'])))
+                  } else {
+                    resolve(parsed as Record<string, unknown>)
+                  }
+                } catch (error) {
+                  reject(error)
+                }
+              }
+              ipcChild!.stdin!.write(JSON.stringify(value) + '\n')
+            })
+
+          const ready = await ipcRequest({ op: 'ready' })
+          assert.equal(ready['ready'], true)
+          assert.equal(existsSync(sockPath), true)
+
+          await ipcRequest({
+            op: 'apply-template',
+            messages: [{ role: 'user', content: 'Direct IPC sample test.' }],
+          })
+          await ipcRequest({
+            op: 'init-sampler',
+            logits_path: logitsPath,
+            temperature: 0,
+            top_k: 1,
+            seed: 7,
+          })
+
+          const connectSocket = (): Promise<
+            ReturnType<typeof createConnection>
+          > =>
+            new Promise((resolve, reject) => {
+              const conn = createConnection(sockPath)
+              conn.once('connect', () => {
+                conn.removeListener('error', reject)
+                resolve(conn)
+              })
+              conn.once('error', reject)
+            })
+
+          const sendByte = (
+            conn: ReturnType<typeof createConnection>,
+            byte: string,
+          ): Promise<string> =>
+            new Promise((resolve, reject) => {
+              const timer = setTimeout(
+                () => reject(new Error(`sampler-ipc timed out on ${byte}`)),
+                10_000,
+              )
+              const onError = (error: Error) => {
+                clearTimeout(timer)
+                conn.removeListener('data', onData)
+                reject(error)
+              }
+              const onData = (chunk: Buffer) => {
+                clearTimeout(timer)
+                conn.removeListener('error', onError)
+                resolve(chunk.toString('utf8'))
+              }
+              conn.once('error', onError)
+              conn.once('data', onData)
+              conn.write(byte)
+            })
+
+          sock1 = await connectSocket()
+          assert.equal(await sendByte(sock1, 'S'), 'K')
+          const tokenBuf = Buffer.alloc(4)
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 42)
+
+          // Verify 'P' (sample-spec) over direct IPC socket.
+          const specMeta = Buffer.alloc(20)
+          specMeta.writeUInt32LE(42, 0)
+          specMeta.writeUInt32LE(0x41_52_47_4d, 4)
+          specMeta.writeUInt32LE(1, 8)
+          specMeta.writeUInt32LE(4, 12)
+          specMeta.writeUInt32LE(0, 16)
+          writeSync(fd, specMeta, 0, specMeta.length, tokenOffset + 4)
+          const specSlots = Buffer.alloc(128)
+          specSlots.writeUInt32LE(42, 0)
+          specSlots.writeUInt32LE(43, 4)
+          specSlots.writeUInt32LE(44, 8)
+          specSlots.writeUInt32LE(45, 12)
+          specSlots.writeUInt32LE(42, 64)
+          specSlots.writeUInt32LE(43, 68)
+          specSlots.writeUInt32LE(99, 72)
+          writeSync(fd, specSlots, 0, specSlots.length, tokenOffset + 128)
+          assert.equal(await sendByte(sock1, 'P'), 'K')
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 3)
+
+          // Disconnect and reconnect to verify warm guest respawn resilience.
+          sock1.destroy()
+          sock1 = undefined
+
+          logits[42] = -100
+          logits[43] = 100
+          writeSync(
+            fd,
+            Buffer.from(logits.buffer),
+            0,
+            logits.byteLength,
+            logitsOffset,
+          )
+          // Clear stale guest_argmax_magic so full logits are sampled.
+          const clearMagic = Buffer.alloc(4)
+          writeSync(fd, clearMagic, 0, clearMagic.length, tokenOffset + 8)
+
+          sock2 = await connectSocket()
+          assert.equal(await sendByte(sock2, 'S'), 'K')
+          readSync(fd, tokenBuf, 0, tokenBuf.length, tokenOffset)
+          assert.equal(tokenBuf.readUInt32LE(0), 43)
+
+          sock2.destroy()
+          sock2 = undefined
+
+          // Clean EOF shutdown must unlink the Unix socket file.
+          const exitCode = await new Promise<number | null>(resolve => {
+            ipcChild!.once('exit', code => resolve(code))
+            ipcChild!.stdin!.end()
+          })
+          assert.equal(exitCode, 0)
+          assert.equal(existsSync(sockPath), false)
+        } finally {
+          sock1?.destroy()
+          sock2?.destroy()
+          ipcLines?.close()
+          if (ipcChild && ipcChild.exitCode === null) {
+            ipcChild.kill('SIGTERM')
+          }
           closeSync(fd)
           rmSync(directory, { recursive: true, force: true })
         }

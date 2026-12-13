@@ -553,11 +553,9 @@ draft_lm_head_shortlist_worker(unsigned tid) {
   int ignore_eos = draft_lm_ignore_eos;
   const uint8_t *base = draft_weights_base + draft_embeddings.offset;
   const size_t row_bytes = DRAFT_EMBD_ROW_BYTES;
-  unsigned local_best_id = 0u;
-  float local_best_val = -1e30f;
-  int local_found = 0;
-  float local_second_val = -1e30f;
-  int local_second_found = 0;
+  unsigned local_top_id[4] = {0u, 0u, 0u, 0u};
+  float local_top_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+  unsigned local_top_n = 0u;
 
   // Pass 1: contiguous base shortlist 0..15343 directly in-place (zero copy).
   int did_static = 0;
@@ -566,17 +564,15 @@ draft_lm_head_shortlist_worker(unsigned tid) {
                         &start, &end)) {
 #if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_Q6_K
     if (use_avx512_vnni) {
-      matvec_q6k_16rows_track_top2_avx512(
-          base, row_bytes, DRAFT_HIDDEN, start, end, 0, &local_best_id,
-          &local_best_val, &local_found, &local_second_val,
-          &local_second_found);
+      matvec_q6k_16rows_track_top4_avx512(
+          base, row_bytes, DRAFT_HIDDEN, start, end, 0, local_top_id,
+          local_top_val, &local_top_n);
       continue;
     }
     if (use_avx2 && use_fma && use_f16c) {
-      matvec_q6k_8rows_track_top2_avx2(base, row_bytes, DRAFT_HIDDEN, start,
-                                       end, 0, &local_best_id, &local_best_val,
-                                       &local_found, &local_second_val,
-                                       &local_second_found);
+      matvec_q6k_8rows_track_top4_avx2(base, row_bytes, DRAFT_HIDDEN, start,
+                                       end, 0, local_top_id, local_top_val,
+                                       &local_top_n);
       continue;
     }
 #endif
@@ -594,38 +590,14 @@ draft_lm_head_shortlist_worker(unsigned tid) {
         unsigned id = r + k;
         if (v != v)
           continue;
-        if (!local_found || v > local_best_val ||
-            (v == local_best_val && id < local_best_id)) {
-          if (local_found) {
-            local_second_val = local_best_val;
-            local_second_found = 1;
-          }
-          local_best_val = v;
-          local_best_id = id;
-          local_found = 1;
-        } else if (!local_second_found || v > local_second_val) {
-          local_second_val = v;
-          local_second_found = 1;
-        }
+        quant_top4_insert(local_top_id, local_top_val, &local_top_n, id, v);
       }
     }
     for (; r < end; r++) {
       float v = dot_q6_k(base + (size_t)r * row_bytes, DRAFT_HIDDEN);
       if (v != v)
         continue;
-      if (!local_found || v > local_best_val ||
-          (v == local_best_val && r < local_best_id)) {
-        if (local_found) {
-          local_second_val = local_best_val;
-          local_second_found = 1;
-        }
-        local_best_val = v;
-        local_best_id = r;
-        local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
-        local_second_val = v;
-        local_second_found = 1;
-      }
+      quant_top4_insert(local_top_id, local_top_val, &local_top_n, r, v);
     }
   }
 
@@ -652,19 +624,7 @@ draft_lm_head_shortlist_worker(unsigned tid) {
         continue;
       if (ignore_eos && model_end_of_generation(tok_id))
         continue;
-      if (!local_found || v > local_best_val ||
-          (v == local_best_val && tok_id < local_best_id)) {
-        if (local_found) {
-          local_second_val = local_best_val;
-          local_second_found = 1;
-        }
-        local_best_val = v;
-        local_best_id = tok_id;
-        local_found = 1;
-      } else if (!local_second_found || v > local_second_val) {
-        local_second_val = v;
-        local_second_found = 1;
-      }
+      quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
     }
   }
   for (; r < de; r++) {
@@ -674,26 +634,14 @@ draft_lm_head_shortlist_worker(unsigned tid) {
       continue;
     if (ignore_eos && model_end_of_generation(tok_id))
       continue;
-    if (!local_found || v > local_best_val ||
-        (v == local_best_val && tok_id < local_best_id)) {
-      if (local_found) {
-        local_second_val = local_best_val;
-        local_second_found = 1;
-      }
-      local_best_val = v;
-      local_best_id = tok_id;
-      local_found = 1;
-    } else if (!local_second_found || v > local_second_val) {
-      local_second_val = v;
-      local_second_found = 1;
-    }
+    quant_top4_insert(local_top_id, local_top_val, &local_top_n, tok_id, v);
   }
 
-  draft_lm_tid_best_id[tid] = local_best_id;
-  draft_lm_tid_best_val[tid] = local_best_val;
-  draft_lm_tid_found[tid] = local_found;
-  draft_lm_tid_second_val[tid] = local_second_val;
-  draft_lm_tid_second_found[tid] = local_second_found;
+  draft_lm_tid_best_id[tid] = local_top_id[0];
+  draft_lm_tid_best_val[tid] = local_top_val[0];
+  draft_lm_tid_found[tid] = (local_top_n >= 1u);
+  draft_lm_tid_second_val[tid] = local_top_val[1];
+  draft_lm_tid_second_found[tid] = (local_top_n >= 2u);
 }
 
 static unsigned draft_lm_reduce_argmax(float *margin_out) {

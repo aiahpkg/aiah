@@ -53,7 +53,7 @@ static unsigned g_active_context;
   ((size_t)GEMMA_LOCAL_LAYERS * GEMMA_LOCAL_WINDOW * GEMMA_LOCAL * sizeof(float))
 
 static inline int model_end_of_generation(unsigned id) {
-  return id == 1u || id == 50u || id == 106u;
+  return aiah_is_eos_id(id);
 }
 
 static inline unsigned model_vocab_size(void) { return GEMMA_VOCAB; }
