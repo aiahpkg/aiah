@@ -199,10 +199,11 @@ async function waitForWorkflowRun(
   deps: PublishNpmDeps,
   repo: string,
   workflow: string,
-  headShaOrBranch: string,
+  target: string,
   isTag = false,
+  branch?: string,
 ): Promise<number> {
-  const branchFlag = isTag ? [] : ['--branch', headShaOrBranch]
+  const branchFlag = branch ? ['--branch', branch] : []
   for (let attempt = 0; attempt < 60; attempt++) {
     const raw = deps.run('gh', [
       'run',
@@ -225,9 +226,7 @@ async function waitForWorkflowRun(
       conclusion: string
     }>
     const match = runs.find(r =>
-      isTag
-        ? r.headBranch === headShaOrBranch
-        : r.headSha === headShaOrBranch || r.headBranch === headShaOrBranch,
+      isTag ? r.headBranch === target : r.headSha === target,
     )
     if (match && match.status === 'completed') {
       assert(
@@ -238,7 +237,7 @@ async function waitForWorkflowRun(
     }
     await deps.sleep(10_000)
   }
-  throw new Error(`Timed out waiting for ${workflow} (${headShaOrBranch})`)
+  throw new Error(`Timed out waiting for ${workflow} (${target})`)
 }
 
 export async function runPublishNpm(
@@ -278,7 +277,7 @@ export async function runPublishNpm(
 
   const releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
   deps.log(`Waiting for ci.yml on ${releaseSha}...`)
-  await waitForWorkflowRun(deps, args.repo, 'ci.yml', releaseSha)
+  await waitForWorkflowRun(deps, args.repo, 'ci.yml', releaseSha, false, args.ref)
 
   deps.log(
     `Dispatching publish-npm.yml (dry_run=${String(args.dryRun)}) for v${targetVersion}...`,
@@ -301,6 +300,8 @@ export async function runPublishNpm(
     args.repo,
     'publish-npm.yml',
     releaseSha,
+    false,
+    args.ref,
   )
   if (args.dryRun) {
     deps.log(`Dry-run publish-npm.yml (${publishRunId}) succeeded.`)
@@ -320,6 +321,9 @@ export async function runPublishNpm(
     staged.length >= packages.length && staged.length > 0,
     `Expected at least ${packages.length} staged package(s), found ${staged.length}`,
   )
+  for (const item of staged) {
+    deps.log(`Staged ${item.pkg}@${item.version} -> ${item.stageId}`)
+  }
   for (const item of staged) {
     deps.log(`Approving ${item.pkg}@${item.version} (${item.stageId})...`)
     deps.run('pnpm', ['stage', 'approve', item.stageId])

@@ -128,6 +128,28 @@ describe('publish-npm orchestrator', () => {
       'pnpm stage approve 11111111-1111-1111-1111-111111111111',
     )
     expect(commands).toContain('git push origin v0.2.1')
+    expect(
+      commands.some(
+        c => c.includes('--workflow ci.yml') && c.includes('--branch main'),
+      ),
+    ).toBe(true)
+    expect(
+      commands.some(
+        c =>
+          c.includes('--workflow publish-npm.yml') &&
+          c.includes('--branch main'),
+      ),
+    ).toBe(true)
+    expect(commands.some(c => c.includes(`--branch ${'a'.repeat(40)}`))).toBe(
+      false,
+    )
+    expect(
+      commands.some(
+        c =>
+          c.includes('--workflow release-github.yml') &&
+          !c.includes('--branch'),
+      ),
+    ).toBe(true)
   })
 
   it('refuses to tag if npm verification fails after approval', async () => {
