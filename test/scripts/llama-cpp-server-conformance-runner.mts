@@ -25,7 +25,6 @@ const logger = getDefaultLogger()
 const ALLOWLIST_PATH = path.join(
   REPO_ROOT,
   '.config',
-  'repo',
   'llama-cpp-server.allowlist',
 )
 

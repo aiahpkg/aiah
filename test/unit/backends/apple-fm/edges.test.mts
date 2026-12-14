@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   createAppleFmBackend,
   probeAppleFm,
+  readEnvShim,
 } from '../../../../src/backends/apple-fm/index.mts'
 
 const shim = vi.hoisted(() => ({
@@ -67,4 +68,16 @@ it('declines a runtime without Node support before loading a shim', async () => 
   vi.unstubAllGlobals()
   expect(result.available).toBe(false)
   expect(shim.host).not.toHaveBeenCalled()
+})
+
+it('reads the shim path from process.env when no env override is supplied', () => {
+  const previous = process.env['AIAH_APPLE_FM_SHIM']
+  delete process.env['AIAH_APPLE_FM_SHIM']
+  try {
+    expect(readEnvShim(undefined)).toBeUndefined()
+  } finally {
+    if (previous !== undefined) {
+      process.env['AIAH_APPLE_FM_SHIM'] = previous
+    }
+  }
 })

@@ -453,4 +453,79 @@ describe('applyAnthropicStopSequences and nativeStreamCallsToAnthropicMessage', 
       },
     })
   })
+
+  it('defensively normalizes malformed blocks, missing ids/inputs, assistant images, non-array content, and omitted max_tokens', () => {
+    expect(
+      hasAnthropicToolHistory([
+        {
+          content: [null as unknown as { text: string; type: 'text' }],
+          role: 'user',
+        },
+      ]),
+    ).toBe(false)
+
+    const translated = anthropicToNativeOpenAiMessages({
+      messages: [
+        {
+          content: [
+            null as unknown as { text: string; type: 'text' },
+            { text: 123 as unknown as string, type: 'text' },
+            { type: 'unknown_extension' } as unknown as {
+              text: string
+              type: 'text'
+            },
+            {
+              content: 'ok',
+              tool_use_id: '',
+              type: 'tool_result',
+            },
+          ],
+          role: 'user',
+        },
+        {
+          content: [
+            null as unknown as { text: string; type: 'text' },
+            { type: 'image' } as unknown as { text: string; type: 'text' },
+            { text: 456 as unknown as string, type: 'text' },
+            {
+              id: '',
+              input: ['not-an-object'] as unknown as Record<string, unknown>,
+              name: 789 as unknown as string,
+              type: 'tool_use',
+            },
+          ],
+          role: 'assistant',
+        },
+        {
+          content: null as unknown as string,
+          role: 'user',
+        },
+      ],
+      model: 'llama-server',
+    } as AnthropicMessagesRequest)
+
+    expect(translated[0]).toEqual({
+      content: 'ok',
+      role: 'tool',
+      tool_call_id: 'unknown',
+    })
+    expect(translated[1]).toMatchObject({
+      content: '[image omitted]',
+      role: 'assistant',
+      tool_calls: [
+        {
+          function: { arguments: '{}', name: '' },
+          id: expect.stringMatching(/^call_/),
+          type: 'function',
+        },
+      ],
+    })
+    expect(translated[2]).toEqual({ content: '', role: 'user' })
+
+    const noMax = anthropicToNativeOpenAiRequest({
+      messages: [{ content: 'hi', role: 'user' }],
+      model: 'llama-server',
+    } as AnthropicMessagesRequest)
+    expect(noMax.max_tokens).toBeUndefined()
+  })
 })

@@ -45,3 +45,11 @@ it('clears the deadline after normalizing a non-Error rejection', async () => {
   await expect(result).rejects.toBeInstanceOf(Error)
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('clears the deadline and preserves an Error rejection', async () => {
+  vi.useFakeTimers()
+  const boom = new Error('fixture failure')
+  const result = withTimeout(Promise.reject(boom), 1000, 'fixture operation')
+  await expect(result).rejects.toBe(boom)
+  expect(vi.getTimerCount()).toBe(0)
+})

@@ -136,9 +136,6 @@ function encodeGpt2BpeSegment(
   unkId: number,
 ): number[] {
   const rawBytes = utf8Encoder.encode(text)
-  if (rawBytes.byteLength === 0) {
-    return []
-  }
   const symbols: string[] = []
   for (let i = 0; i < rawBytes.byteLength; i += 1) {
     symbols.push(GPT2_MAPS.byteToChar[rawBytes[i]!]!)

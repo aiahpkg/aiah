@@ -74,6 +74,15 @@ describe('fetchChangelog', () => {
     const result = await fetchChangelog('some-lib', { root: dir })
     expect(result).toEqual({ source: 'none', text: '' })
   })
+
+  it('falls back when an installed CHANGELOG.md path is unreadable', async () => {
+    mkdirSync(path.join(dir, 'node_modules', 'dir-changelog', 'CHANGELOG.md'), {
+      recursive: true,
+    })
+    httpRequestMock.mockResolvedValue(jsonResponse(404, {}))
+    const result = await fetchChangelog('dir-changelog', { root: dir })
+    expect(result).toEqual({ source: 'none', text: '' })
+  })
 })
 
 afterEach(() => {

@@ -190,3 +190,25 @@ it('does not commit a turn that overflows the native context after generation', 
   })
   chat.destroy()
 })
+
+it('snapshots structured responseConstraint arrays and strips undefined fields', async () => {
+  const fixture = conversationFactory()
+  fixture.responses.push('{"summary":"ok"}')
+  const chat = await createConversation(fixture.factory)
+  const constraint: Record<string, unknown> = {
+    optional: undefined,
+    properties: { summary: { type: 'string' } },
+    required: ['summary'],
+    type: 'object',
+  }
+  const result = await chat.promptStructured('summarize', {
+    prefill: '',
+    responseConstraint: constraint,
+    schema: {
+      parse: value => value as { summary: string },
+    },
+  })
+  expect(result.ok).toBe(true)
+  expect(result.data).toEqual({ summary: 'ok' })
+  chat.destroy()
+})

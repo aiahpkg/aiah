@@ -396,7 +396,7 @@ export function openCodeReadOutcome(
       .join('\n')
     return isOpenCodeReadSuccess(text, expectedPath) ? 'success' : 'unknown'
   }
-  return isOpenCodeReadSuccess(result, expectedPath) ? 'success' : 'unknown'
+  return 'unknown'
 }
 
 // oxlint-disable-next-line complexity -- checks the supported structured error shape.
@@ -1274,15 +1274,11 @@ export async function inspectNativeEvents(
   terminalFrames: string
 }> {
   let terminalFrames = initialTerminalFrames
-  let separator = buffer.search(/\r?\n\r?\n/)
-  while (separator !== -1) {
-    const match = buffer.slice(separator).match(/^\r?\n\r?\n/)
-    if (match === null) {
-      break
-    }
-    const event = buffer.slice(0, separator)
-    const raw = event + match[0]
-    buffer = buffer.slice(separator + match[0].length)
+  let separator = /\r?\n\r?\n/.exec(buffer)
+  while (separator !== null) {
+    const event = buffer.slice(0, separator.index)
+    const raw = event + separator[0]
+    buffer = buffer.slice(separator.index + separator[0].length)
     const kind = inspectEvent(event)
     if (kind === 'done') {
       await writeNativeSseText(
@@ -1303,7 +1299,7 @@ export async function inspectNativeEvents(
         kind === 'delta' ? onWrite : undefined,
       )
     }
-    separator = buffer.search(/\r?\n\r?\n/)
+    separator = /\r?\n\r?\n/.exec(buffer)
   }
   return { buffer, doneSeen: false, terminalFrames }
 }
@@ -1710,14 +1706,10 @@ export async function consumeNativeAnthropicSse(
       )
     }
     buffer += decoder.decode(result.value, { stream: true })
-    let separator = buffer.search(/\r?\n\r?\n/)
-    while (separator !== -1) {
-      const match = buffer.slice(separator).match(/^\r?\n\r?\n/)
-      if (match === null) {
-        break
-      }
-      const event = buffer.slice(0, separator)
-      buffer = buffer.slice(separator + match[0].length)
+    let separator = /\r?\n\r?\n/.exec(buffer)
+    while (separator !== null) {
+      const event = buffer.slice(0, separator.index)
+      buffer = buffer.slice(separator.index + separator[0].length)
       const kind = inspectNativeSseEvent(event, streamState)
       if (kind === 'done') {
         doneSeen = true
@@ -1741,7 +1733,7 @@ export async function consumeNativeAnthropicSse(
           emittedText = end
         }
       }
-      separator = buffer.search(/\r?\n\r?\n/)
+      separator = /\r?\n\r?\n/.exec(buffer)
     }
   }
   buffer += decoder.decode()

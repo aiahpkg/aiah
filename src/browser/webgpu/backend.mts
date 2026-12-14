@@ -385,7 +385,7 @@ export async function loadWebGpuModel(
   )
 
   const isGemma = config.architecture.startsWith('gemma')
-  const shaders: WebGpuLoadedModel['shaders'] = isGemma
+  const shaderMap = isGemma
     ? {
         argmax: buildArgmaxShader(),
         attention: buildAttentionShader(),
@@ -407,10 +407,9 @@ export async function loadWebGpuModel(
         rope: buildRopeShader(),
         swiglu: buildSwiGluShader(),
       }
-  for (const code of Object.values(shaders)) {
-    if (code !== undefined) {
-      device.createShaderModule?.({ code })
-    }
+  const shaders: WebGpuLoadedModel['shaders'] = shaderMap
+  for (const code of Object.values(shaderMap)) {
+    device.createShaderModule?.({ code })
   }
 
   const pleSlice = plan.slices.find(slice => slice.storage === 'opfs')

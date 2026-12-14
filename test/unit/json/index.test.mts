@@ -10,6 +10,7 @@ import {
   promptStructured,
   repairJson,
 } from '../../../src/json/index.mts'
+import { readTextResponse } from '../../../src/json/response.mts'
 import type { Message, SessionLike } from '../../../src/types.mts'
 
 import { identitySchema } from '../../_shared/identity-schema.mts'
@@ -271,5 +272,36 @@ describe('json', () => {
     expect(calls).toBe(2)
     expect(result.ok).toBe(false)
     expect(result.error).toBeDefined()
+  })
+
+  it('preserves escaped quotes inside strings while repairing mismatched closers', () => {
+    expect(repairJson('{"items":["hello \\"world\\""}')).toBe(
+      '{"items":["hello \\"world\\""]}',
+    )
+  })
+
+  it('rejects null response bodies and tolerates reader.cancel() rejections in readTextResponse', async () => {
+    const controller = new AbortController()
+    await expect(
+      readTextResponse(new Response(null), controller.signal, {
+        bytes: 1024,
+        source: 'fixture',
+      }),
+    ).rejects.toThrow('fixture had no response body.')
+
+    const cancelRejectStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        return Promise.reject(new Error('cancel failed'))
+      },
+      start(streamController) {
+        streamController.enqueue(new TextEncoder().encode('oversized'))
+      },
+    })
+    await expect(
+      readTextResponse(new Response(cancelRejectStream), controller.signal, {
+        bytes: 4,
+        source: 'fixture',
+      }),
+    ).rejects.toThrow('fixture exceeded the response size limit.')
   })
 })

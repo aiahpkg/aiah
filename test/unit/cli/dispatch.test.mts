@@ -54,6 +54,7 @@ describe('runTask', () => {
         'security-fix',
         '{"advisory":"a","affectedRange":"<2.0.0","availableVersions":["2.0.0"],"currentVersion":"1.0.0"}',
       ],
+      ['release-bump', '{"firstRelease":false,"commits":["feat: x"]}'],
       ['weekly-update', '{"outdated":"x","soakWindowDays":7}'],
     ] as const
     for (const [command, input] of cases) {

@@ -182,7 +182,83 @@ describe('Proof-of-Inference receipts, client capture, CLI verifier, and Pullfro
     expect(streamRes.raw).toBe('hello world')
     expect(streamRes.proof?.receiptSha256).toBe(receipt.receiptSha256)
     expect(streamRes.proof?.rawHeader).toBe(header)
+
+    // 2. Buffered JSON fallback to body x_aiah_proof (valid & malformed),
+    // streaming HTTP header X-Aiah-Proof, and failed structured parse retaining proof.
+    const extraScope = nock(url)
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: replyJson },
+            finish_reason: 'stop',
+          },
+        ],
+        x_aiah_proof: header,
+      })
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: '{"wrong":1}' },
+            finish_reason: 'stop',
+          },
+        ],
+        x_aiah_proof: header,
+      })
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: replyJson },
+            finish_reason: 'stop',
+          },
+        ],
+        x_aiah_proof: 'malformed-body-proof',
+      })
+      .post('/v1/chat/completions')
+      .reply(
+        200,
+        [
+          'data: {"choices":[{"index":0,"delta":{"content":"hdr"},"finish_reason":"stop"}]}',
+          'data: [DONE]',
+          '',
+        ].join('\n\n'),
+        {
+          'content-type': 'text/event-stream',
+          [PROOF_OF_INFERENCE_HEADER_NAME]: header,
+        },
+      )
+
+    const bodyProofRes = await triageAlerts(model, 'Critical: 2')
+    expect(bodyProofRes.ok).toBe(true)
+    expect(bodyProofRes.proof?.receiptSha256).toBe(receipt.receiptSha256)
+
+    const failedWithProof = await model.promptStructured('return valid json', {
+      prefill: '',
+      retries: 0,
+      schema: {
+        parse(): { answer: string } {
+          throw new Error('schema mismatch')
+        },
+      },
+    })
+    expect(failedWithProof.ok).toBe(false)
+    expect(failedWithProof.proof?.receiptSha256).toBe(receipt.receiptSha256)
+
+    const badBodyProofRes = await triageAlerts(model, 'Critical: 2')
+    expect(badBodyProofRes.ok).toBe(true)
+    expect(badBodyProofRes.proof).toBeUndefined()
+
+    const hdrStreamRes = await model.promptStreaming('Header stream')
+    expect(hdrStreamRes.raw).toBe('hdr')
+    expect(hdrStreamRes.proof?.receiptSha256).toBe(receipt.receiptSha256)
+
     scope.done()
+    extraScope.done()
   })
 
   it('verifies headers, transcripts, and full bundles offline via aiah verify-proof and supports --proof and batch proofs', async () => {
@@ -286,7 +362,7 @@ describe('Proof-of-Inference receipts, client capture, CLI verifier, and Pullfro
       mode: 'invalid',
     })
 
-    // 5d. --proof CLI usage rejections on non-task commands.
+    // 5d. --proof CLI usage rejections on non-task commands and with --raw.
     for (const cmd of ['backends', 'batch', 'serve', 'verify-proof']) {
       expect(
         await runCli([cmd, '--proof'], {
@@ -296,6 +372,34 @@ describe('Proof-of-Inference receipts, client capture, CLI verifier, and Pullfro
         }),
       ).toBe(2)
     }
+    expect(
+      await runCli(['triage', '--raw', '--proof'], {
+        readStdin: async () => '',
+        stdout: () => undefined,
+        stderr: () => undefined,
+      }),
+    ).toBe(2)
+
+    // 5e. verify-proof missing --input file exits 2, unexpected readStdin error propagates.
+    expect(
+      await runCli(
+        ['verify-proof', '--input', '/nonexistent/aiah-proof.json'],
+        {
+          readStdin: async () => '',
+          stdout: () => undefined,
+          stderr: () => undefined,
+        },
+      ),
+    ).toBe(2)
+    await expect(
+      runCli(['verify-proof'], {
+        readStdin: async () => {
+          throw new Error('stdin boom')
+        },
+        stdout: () => undefined,
+        stderr: () => undefined,
+      }),
+    ).rejects.toThrow('stdin boom')
 
     // 6. --proof on a task command wraps { data, proof, badge } and batch attaches proof.
     const url = 'http://127.0.0.1:18492'
@@ -395,7 +499,132 @@ describe('Proof-of-Inference receipts, client capture, CLI verifier, and Pullfro
       ok: true,
       proof: { receiptSha256: receipt.receiptSha256 },
     })
+
+    // 7. Standard task command (without --proof) logs proof header to stderr,
+    // --proof without proof omits badge/proof, and failed batch entry retains proof.
+    const extraCliScope = nock(url)
+      .get('/health')
+      .times(5)
+      .reply(200, { status: 'ok' })
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: 'Qwen3.5-4B' },
+            finish_reason: 'stop',
+          },
+        ],
+      })
+      .post('/v1/chat/completions')
+      .reply(
+        200,
+        {
+          choices: [
+            {
+              index: 0,
+              message: { content: replyJson },
+              finish_reason: 'stop',
+            },
+          ],
+        },
+        { [PROOF_OF_INFERENCE_HEADER_NAME]: header },
+      )
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: 'Qwen3.5-4B' },
+            finish_reason: 'stop',
+          },
+        ],
+      })
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: replyJson },
+            finish_reason: 'stop',
+          },
+        ],
+      })
+      .post('/v1/chat/completions')
+      .reply(200, {
+        choices: [
+          {
+            index: 0,
+            message: { content: 'Qwen3.5-4B' },
+            finish_reason: 'stop',
+          },
+        ],
+      })
+      .post('/v1/chat/completions')
+      .times(3)
+      .reply(
+        200,
+        {
+          choices: [
+            {
+              index: 0,
+              message: { content: '{"bad":"shape"}' },
+              finish_reason: 'stop',
+            },
+          ],
+        },
+        { [PROOF_OF_INFERENCE_HEADER_NAME]: header },
+      )
+
+    const stderrProof: string[] = []
+    expect(
+      await runCli(['triage'], {
+        backend: createLlamaServerBackend({ url }),
+        env: {},
+        readStdin: async () => 'Critical: 1',
+        stdout: () => undefined,
+        stderr: line => stderrProof.push(line),
+      }),
+    ).toBe(0)
+    expect(stderrProof.join('\n')).toContain(`X-Aiah-Proof: ${header}`)
+
+    const noProofEnvelope: string[] = []
+    expect(
+      await runCli(['triage', '--proof'], {
+        backend: createLlamaServerBackend({ url }),
+        env: {},
+        readStdin: async () => 'Critical: 1',
+        stdout: line => noProofEnvelope.push(line),
+        stderr: () => undefined,
+      }),
+    ).toBe(0)
+    expect(JSON.parse(noProofEnvelope[0]!)).toEqual({
+      data: {
+        sentences: ['Critical: 1 issue found.'],
+        topConcern: 'critical',
+      },
+    })
+
+    const failBatchModel = await createAiahModel({
+      backend: createLlamaServerBackend({ url }),
+      temperature: 0,
+      topK: 1,
+    })
+    const failBatchLines: string[] = []
+    await runBatchEntries(
+      failBatchModel,
+      [{ id: 'item-fail', task: 'triage', input: 'Critical: 1' }],
+      10_000,
+      line => failBatchLines.push(line),
+    )
+    expect(JSON.parse(failBatchLines[0]!)).toMatchObject({
+      id: 'item-fail',
+      ok: false,
+      proof: { receiptSha256: receipt.receiptSha256 },
+    })
+
     scope.done()
+    extraCliScope.done()
   })
 
   it('dispatches Pullfrog multi-hunk diagnostics concurrently (4-way batching) and renders PR comment badges', async () => {
@@ -607,5 +836,263 @@ describe('Proof-of-Inference receipts, client capture, CLI verifier, and Pullfro
     )
     expect(sseOut.getStatus()).toBe(200)
     expect(sseOut.getBody()).toContain(`"x_aiah_proof":"${header}"`)
+  })
+
+  it('validates all proof formatting, parsing, badge, and offline verification edge cases', () => {
+    const input = sampleInput()
+    const receipt = computeInferenceReceipt(input)
+    const header = formatProofHeader(receipt)
+
+    // Without mtpSha256, Uint8Array prompt/output, zeroUlp: false, and default zeroUlp: undefined.
+    const noMtpInput = {
+      elfSha256: ELF_SHA,
+      modelSha256: MODEL_SHA,
+      isa: 'avx2',
+      prompt: new TextEncoder().encode('prompt bytes'),
+      output: new TextEncoder().encode('output bytes'),
+      outputTokens: [1, 2],
+      zeroUlp: false,
+    }
+    const noMtpReceipt = computeInferenceReceipt(noMtpInput)
+    expect(noMtpReceipt.mtpSha256).toBeUndefined()
+    expect(noMtpReceipt.zeroUlp).toBe(false)
+    expect(verifyReceiptTranscript(noMtpReceipt)).toBe(true)
+    expect(verifyInferenceReceipt(noMtpReceipt, noMtpInput)).toBe(true)
+    expect(verifyInferenceReceipt(receipt, noMtpInput)).toBe(false)
+    expect(
+      verifyInferenceReceipt(
+        { ...noMtpReceipt, mtpSha256: MTP_SHA },
+        noMtpInput,
+      ),
+    ).toBe(false)
+    expect(
+      verifyInferenceReceipt({ ...receipt, mtpSha256: undefined }, input),
+    ).toBe(false)
+
+    const defaultZeroUlp = computeInferenceReceipt({
+      elfSha256: ELF_SHA,
+      modelSha256: MODEL_SHA,
+      isa: 'avx2',
+      prompt: 'p',
+      output: 'o',
+      outputTokens: [],
+    })
+    expect(defaultZeroUlp.zeroUlp).toBe(true)
+
+    const noMtpHeader = formatProofHeader(noMtpReceipt)
+    expect(noMtpHeader).toContain('ulp=1')
+    expect(noMtpHeader).not.toContain('mtp=')
+    expect(verifyProofHeader(noMtpHeader, noMtpReceipt)).toBe(true)
+    expect(verifyProofHeader(header, noMtpReceipt)).toBe(false)
+    expect(verifyProofHeader('bad-header', receipt)).toBe(false)
+
+    // Parsed header without mtp and non-0-ULP badge formatting.
+    const parsedNoMtp = parseProofHeader(noMtpHeader)!
+    expect(parsedNoMtp.mtpPrefix).toBeUndefined()
+    expect(parsedNoMtp.zeroUlp).toBe(false)
+    expect(formatProofBadge(parsedNoMtp)).toBe(
+      `verified · sha256:${noMtpReceipt.receiptSha256.slice(0, 12)} · avx2`,
+    )
+
+    // formatProofCommentBadge across InferenceProof, InferenceReceipt, and plain ParsedProofHeader.
+    const parsedProof = parseInferenceProof(header)!
+    expect(formatProofCommentBadge(parsedProof)).toContain(
+      `<!-- aiah-proof:${header} -->`,
+    )
+    expect(formatProofCommentBadge(receipt)).toContain(
+      `<!-- aiah-proof:${header} -->`,
+    )
+    expect(formatProofCommentBadge(parsedNoMtp)).toBe(
+      `\`${formatProofBadge(parsedNoMtp)}\``,
+    )
+
+    // Validation errors in proof.mts.
+    expect(() =>
+      formatProofHeader({ ...receipt, receiptSha256: 'not-hex' }),
+    ).toThrow(RangeError)
+    expect(() => formatProofHeader({ ...receipt, isa: 'bad isa!' })).toThrow(
+      RangeError,
+    )
+    expect(() => formatProofBadge('invalid-header')).toThrow(RangeError)
+
+    // Malformed proof headers in parseProofHeader / parseInferenceProof / readProofFromHeaders.
+    for (const bad of [
+      '',
+      'X-Aiah-Proof:   ',
+      'v=1;broken',
+      'v=1;=value',
+      'v=1;unknown=abc',
+      'v=1;v=1',
+      'v=1;isa=  ',
+      `v=1;receipt=${receipt.receiptSha256};model=${MODEL_SHA.slice(0, 12)};elf=${ELF_SHA.slice(0, 12)};isa=avx2;ulp=2`,
+      `v=1;receipt=${receipt.receiptSha256};model=short;elf=${ELF_SHA.slice(0, 12)};isa=avx2;ulp=0`,
+      `v=1;receipt=${receipt.receiptSha256};model=${MODEL_SHA.slice(0, 12)};elf=${ELF_SHA.slice(0, 12)};isa=avx2;ulp=0;mtp=bad`,
+    ]) {
+      expect(parseProofHeader(bad)).toBeNull()
+      expect(parseInferenceProof(bad)).toBeNull()
+    }
+    expect(
+      readProofFromHeaders({
+        get: name => (name === 'x-aiah-proof' ? header : null),
+      })?.receiptSha256,
+    ).toBe(receipt.receiptSha256)
+    expect(
+      readProofFromHeaders(
+        new Headers({ [PROOF_OF_INFERENCE_HEADER_NAME]: 'not-a-proof' }),
+      ),
+    ).toBeUndefined()
+
+    // Validation errors in proof-verify.mts.
+    expect(() =>
+      computeInferenceReceipt({ ...input, elfSha256: 'short' }),
+    ).toThrow(RangeError)
+    expect(() => computeInferenceReceipt({ ...input, isa: ' ' })).toThrow(
+      RangeError,
+    )
+    expect(() =>
+      computeInferenceReceipt({ ...input, outputTokens: [-1] }),
+    ).toThrow(RangeError)
+    expect(() =>
+      computeInferenceReceipt({ ...input, outputTokens: [1.5] }),
+    ).toThrow(RangeError)
+    expect(() =>
+      computeInferenceReceipt({ ...input, outputTokens: [0x1_00_00_00_00] }),
+    ).toThrow(RangeError)
+
+    // verifyReceiptTranscript & verifyInferenceReceipt defensive rejections.
+    expect(
+      verifyReceiptTranscript({
+        ...receipt,
+        version: 2 as unknown as 1,
+      }),
+    ).toBe(false)
+    expect(verifyReceiptTranscript({ ...receipt, tokenCount: -1 })).toBe(false)
+    expect(verifyReceiptTranscript({ ...receipt, elfSha256: 'bad' })).toBe(
+      false,
+    )
+    expect(
+      verifyInferenceReceipt({ ...receipt, version: 2 as unknown as 1 }, input),
+    ).toBe(false)
+    expect(
+      verifyInferenceReceipt(receipt, { ...input, elfSha256: 'bad' }),
+    ).toBe(false)
+    expect(
+      verifyInferenceReceipt({ ...receipt, elfSha256: 'abcd' }, input),
+    ).toBe(false)
+
+    // verifyProofPayload across all modes and error branches.
+    expect(verifyProofPayload('   ')).toMatchObject({
+      ok: false,
+      mode: 'invalid',
+    })
+    expect(verifyProofPayload('{not json')).toMatchObject({
+      ok: false,
+      mode: 'invalid',
+    })
+    expect(verifyProofPayload('{}')).toMatchObject({
+      ok: false,
+      mode: 'invalid',
+    })
+    expect(verifyProofPayload('malformed-header')).toMatchObject({
+      ok: false,
+      mode: 'header',
+    })
+    expect(verifyProofPayload(`X-Aiah-Proof: ${header}`)).toMatchObject({
+      ok: true,
+      mode: 'header',
+      header,
+    })
+    expect(
+      verifyProofPayload(JSON.stringify({ receipt: 'not-an-object' })),
+    ).toMatchObject({ ok: false, mode: 'invalid' })
+    expect(
+      verifyProofPayload(JSON.stringify({ receipt, input: 'not-an-object' })),
+    ).toMatchObject({ ok: false, mode: 'receipt' })
+    expect(
+      verifyProofPayload(JSON.stringify({ receipt, input })),
+    ).toMatchObject({ ok: true, mode: 'receipt', header })
+    expect(
+      verifyProofPayload(
+        JSON.stringify({ receipt, input, header: noMtpHeader }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      mode: 'receipt',
+      headerMatches: false,
+    })
+
+    // header-receipt mode (valid, mismatched header, tampered transcript).
+    expect(
+      verifyProofPayload(JSON.stringify({ receipt, header })),
+    ).toMatchObject({
+      ok: true,
+      mode: 'header-receipt',
+      headerMatches: true,
+    })
+    expect(
+      verifyProofPayload(JSON.stringify({ receipt, header: noMtpHeader })),
+    ).toMatchObject({
+      ok: false,
+      mode: 'header-receipt',
+      headerMatches: false,
+    })
+    expect(
+      verifyProofPayload(
+        JSON.stringify({
+          receipt: { ...receipt, receiptSha256: 'f'.repeat(64) },
+          header,
+        }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      mode: 'header-receipt',
+    })
+
+    // standalone tampered transcript.
+    expect(
+      verifyProofPayload(
+        JSON.stringify({ ...receipt, receiptSha256: 'f'.repeat(64) }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      mode: 'transcript',
+    })
+
+    // rawHeader extraction + header-only malformed.
+    expect(
+      verifyProofPayload(JSON.stringify({ rawHeader: header })),
+    ).toMatchObject({
+      ok: true,
+      mode: 'header',
+      header,
+    })
+    expect(verifyProofPayload(JSON.stringify({ header: 'bad' }))).toMatchObject(
+      {
+        ok: false,
+        mode: 'header',
+      },
+    )
+
+    // header-input error branches.
+    expect(
+      verifyProofPayload(JSON.stringify({ header: 'bad', input })),
+    ).toMatchObject({
+      ok: false,
+      mode: 'header-input',
+    })
+    expect(
+      verifyProofPayload(JSON.stringify({ header, input: 'bad' })),
+    ).toMatchObject({
+      ok: false,
+      mode: 'header-input',
+    })
+    expect(
+      verifyProofPayload(
+        JSON.stringify({ header, input: { ...input, elfSha256: 'bad' } }),
+      ),
+    ).toMatchObject({
+      ok: false,
+      mode: 'header-input',
+    })
   })
 })

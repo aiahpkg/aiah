@@ -1,7 +1,29 @@
+import { EventEmitter } from 'node:events'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { LlamaRequestError } from '../../../../src/backends/llama-server.mts'
-import { startShimServer } from '../../../../src/shim/server.mts'
+import {
+  PROOF_OF_INFERENCE_HEADER_NAME,
+  formatProofHeader,
+  parseInferenceProof,
+} from '../../../../src/proof.mts'
+import { computeInferenceReceipt } from '../../../../src/proof-verify.mts'
+import {
+  consumeNativeAnthropicSse,
+  handleChatCompletions,
+  handleMessages,
+  handleNativeAnthropicMessage,
+  handleNativeChatCompletion,
+  handleRequest,
+  isOpenCodeMissingEnvelope,
+  selectShimBackend,
+  startShimServer,
+  streamNativeAnthropicCompletion,
+  validateAnthropicToolChoice,
+  type ShimServerHandle,
+  type ShimState,
+} from '../../../../src/shim/server.mts'
 import { createScriptedBackend } from '../../../_shared/scripted-backend.mts'
 import type { AiahBackend } from '../../../../src/backends/types.mts'
 import type {
@@ -9,7 +31,6 @@ import type {
   AnthropicMessagesRequest,
 } from '../../../../src/shim/anthropic.mts'
 import type { OpenAiChatRequest } from '../../../../src/shim/openai.mts'
-import type { ShimServerHandle } from '../../../../src/shim/server.mts'
 
 const receiptParameters = {
   additionalProperties: false,
@@ -699,5 +720,473 @@ describe('Anthropic /v1/messages native tool forwarding', () => {
       type: 'tool_use',
     })
     expect(nativeChatCompletion).not.toHaveBeenCalled()
+  })
+
+  it('covers native Anthropic/OpenAI proof forwarding, disconnect cleanup, backpressure, validation, and backend selection edges', async () => {
+    const receipt = computeInferenceReceipt({
+      elfSha256: '1'.repeat(64),
+      isa: 'avx512-vnni',
+      modelSha256: '2'.repeat(64),
+      output: 'ok',
+      outputTokens: [1],
+      prompt: 'hi',
+    })
+    const proofHeader = formatProofHeader(receipt)
+    const parsedProof = parseInferenceProof(proofHeader)!
+
+    // validateAnthropicToolChoice malformed cases.
+    expect(() => validateAnthropicToolChoice(null)).toThrow('tool_choice')
+    expect(() => validateAnthropicToolChoice([])).toThrow('tool_choice')
+    expect(() => validateAnthropicToolChoice({ type: 'bogus' })).toThrow(
+      'tool_choice',
+    )
+    expect(() =>
+      validateAnthropicToolChoice({
+        disable_parallel_tool_use: 'yes',
+        type: 'auto',
+      }),
+    ).toThrow('tool_choice')
+
+    // selectShimBackend fallback to selectBackend for simulator.
+    const simBackend = await selectShimBackend({
+      backendName: 'simulator',
+      env: {},
+    })
+    expect(simBackend.name).toBe('simulator')
+
+    const makeMockRes = (backpressure = false) => {
+      const ee = new EventEmitter()
+      let statusCode = 0
+      let headers: Record<string, string> = {}
+      const chunks: string[] = []
+      let firstWrite = true
+      const res = Object.assign(ee, {
+        destroyed: false,
+        headersSent: false,
+        writableEnded: false,
+        writeHead(status: number, hdrs: Record<string, string>) {
+          statusCode = status
+          headers = hdrs
+          res.headersSent = true
+          return res
+        },
+        write(chunk: string) {
+          chunks.push(chunk)
+          if (backpressure && firstWrite) {
+            firstWrite = false
+            queueMicrotask(() => ee.emit('drain'))
+            return false
+          }
+          return true
+        },
+        end(chunk?: string) {
+          if (chunk !== undefined) {
+            chunks.push(chunk)
+          }
+          res.writableEnded = true
+          return res
+        },
+      })
+      return {
+        ee,
+        getBody: () => chunks.join(''),
+        getHeaders: () => headers,
+        getStatus: () => statusCode,
+        res: res as unknown as ServerResponse,
+      }
+    }
+
+    const baseState: ShimState = {
+      backendName: 'llama-server',
+      factory: {
+        create: async () => ({
+          lastProof: () => parsedProof,
+          prompt: async () => 'hello',
+          promptStreaming: async function* () {
+            yield 'hello'
+          },
+          streamChunkMode: 'delta',
+        }),
+      },
+      log: () => undefined,
+      maxBodyBytes: 1024 * 1024,
+      modelId: 'llama-server',
+      toolTraceEnabled: true,
+    }
+
+    // 1. Missing nativeChatCompletion rejects clearly.
+    await expect(
+      handleNativeAnthropicMessage(
+        baseState,
+        {
+          max_tokens: 16,
+          messages: [{ content: 'hi', role: 'user' }],
+          model: 'llama-server',
+        },
+        4,
+        makeMockRes().res,
+      ),
+    ).rejects.toThrow('Native OpenAI tool forwarding is unavailable')
+
+    // 2. Non-native handleMessages & handleChatCompletions forward session.lastProof() header via promptOnceWithLimit.
+    const nonNativeOut = makeMockRes()
+    await handleMessages(
+      baseState,
+      JSON.stringify({
+        max_tokens: 16,
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+      }),
+      nonNativeOut.res,
+    )
+    expect(nonNativeOut.getStatus()).toBe(200)
+    expect(nonNativeOut.getHeaders()[PROOF_OF_INFERENCE_HEADER_NAME]).toBe(
+      proofHeader,
+    )
+
+    const nonNativeChatOut = makeMockRes()
+    await handleChatCompletions(
+      baseState,
+      JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+      }),
+      nonNativeChatOut.res,
+    )
+    expect(nonNativeChatOut.getStatus()).toBe(200)
+    expect(nonNativeChatOut.getHeaders()[PROOF_OF_INFERENCE_HEADER_NAME]).toBe(
+      proofHeader,
+    )
+
+    // 2b. Native OpenAI SSE stream forwards X-Aiah-Proof header.
+    const nativeChatSseOut = makeMockRes()
+    await handleNativeChatCompletion(
+      {
+        ...baseState,
+        nativeChatCompletion: async () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(
+                  new TextEncoder().encode(
+                    'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+                  ),
+                )
+                controller.close()
+              },
+            }),
+            {
+              headers: {
+                'content-type': 'text/event-stream',
+                [PROOF_OF_INFERENCE_HEADER_NAME]: proofHeader,
+              },
+              status: 200,
+            },
+          ),
+      },
+      {
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+        stream: true,
+      },
+      JSON.stringify({
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+        stream: true,
+      }),
+      nativeChatSseOut.res,
+    )
+    expect(nativeChatSseOut.getHeaders()[PROOF_OF_INFERENCE_HEADER_NAME]).toBe(
+      proofHeader,
+    )
+
+    // 2c. OpenCode missing envelope with empty error body + handleRequest missing url + consumeNativeAnthropicSse with undefined rawText.
+    expect(isOpenCodeMissingEnvelope({ isError: true }, 'missing.txt')).toBe(
+      false,
+    )
+    const noUrlOut = makeMockRes()
+    await handleRequest(
+      baseState,
+      { method: 'GET' } as IncomingMessage,
+      noUrlOut.res,
+    )
+    expect(noUrlOut.getStatus()).toBe(404)
+    const emptyRawStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          new TextEncoder().encode(
+            'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+              'data: [DONE]\n\n',
+          ),
+        )
+        controller.close()
+      },
+    })
+    const emptyRawReader = emptyRawStream.getReader()
+    const consumed = await consumeNativeAnthropicSse(
+      emptyRawReader,
+      new AbortController().signal,
+      {
+        firstOutput: false,
+        rawOutput: '',
+        toolCalls: new Map(),
+        toolPolicy: {
+          allowedNames: new Set(),
+          parallelAllowed: true,
+          required: false,
+        },
+      },
+      [],
+      async () => undefined,
+    )
+    expect(consumed.doneSeen).toBe(true)
+    emptyRawReader.releaseLock()
+
+    // 3. Body x_aiah_proof fallback (valid and malformed) + toolTraceEnabled path.
+    for (const [bodyProof, expectedHeader] of [
+      [proofHeader, proofHeader],
+      ['malformed', undefined],
+    ] as const) {
+      const out = makeMockRes()
+      await handleNativeAnthropicMessage(
+        {
+          ...baseState,
+          nativeChatCompletion: async () =>
+            new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    finish_reason: 'stop',
+                    index: 0,
+                    message: { content: 'done', role: 'assistant' },
+                  },
+                ],
+                x_aiah_proof: bodyProof,
+              }),
+              { headers: { 'content-type': 'application/json' }, status: 200 },
+            ),
+        },
+        {
+          max_tokens: 16,
+          messages: [{ content: 'hi', role: 'user' }],
+          model: 'llama-server',
+        },
+        4,
+        out.res,
+      )
+      expect(out.getHeaders()[PROOF_OF_INFERENCE_HEADER_NAME]).toBe(
+        expectedHeader,
+      )
+    }
+
+    // 4. Client disconnect during pending nativeChatCompletion (both Anthropic and OpenAI) cancels late upstream body.
+    for (const kind of ['anthropic', 'openai'] as const) {
+      let resolveUpstream!: (res: Response) => void
+      const cancelCalled = vi.fn(async () => {
+        throw new Error('ignore cancel rejection')
+      })
+      const lateResponse = {
+        body: { cancel: cancelCalled },
+      } as unknown as Response
+      const out = makeMockRes()
+      const stateWithSlowUpstream: ShimState = {
+        ...baseState,
+        nativeChatCompletion: () =>
+          new Promise<Response>(resolve => {
+            resolveUpstream = resolve
+          }),
+      }
+      const pending =
+        kind === 'anthropic'
+          ? handleNativeAnthropicMessage(
+              stateWithSlowUpstream,
+              {
+                max_tokens: 16,
+                messages: [{ content: 'hi', role: 'user' }],
+                model: 'llama-server',
+              },
+              4,
+              out.res,
+            )
+          : handleNativeChatCompletion(
+              stateWithSlowUpstream,
+              {
+                messages: [{ content: 'hi', role: 'user' }],
+                model: 'llama-server',
+              },
+              '{}',
+              out.res,
+            )
+      out.ee.emit('close')
+      await expect(pending).rejects.toThrow('Client disconnected')
+      resolveUpstream(lateResponse)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(cancelCalled).toHaveBeenCalledTimes(1)
+    }
+
+    // 5. streamNativeAnthropicCompletion null body throws.
+    await expect(
+      streamNativeAnthropicCompletion(
+        baseState,
+        {
+          max_tokens: 16,
+          messages: [{ content: 'hi', role: 'user' }],
+          model: 'llama-server',
+          stream: true,
+        },
+        new Response(null, { status: 200 }),
+        makeMockRes().res,
+        new AbortController().signal,
+        performance.now(),
+        { allowedNames: new Set(), parallelAllowed: true, required: false },
+        4,
+      ),
+    ).rejects.toThrow('had no body')
+
+    // 6. streamNativeAnthropicCompletion forwards X-Aiah-Proof header, handles backpressure drain, and cancels unread reader on error.
+    const sseEncoder = new TextEncoder()
+    const streamOut = makeMockRes(true)
+    const okStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          sseEncoder.encode(
+            'data: {"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}\n\n' +
+              'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n' +
+              'data: [DONE]\n\n',
+          ),
+        )
+        controller.close()
+      },
+    })
+    await streamNativeAnthropicCompletion(
+      baseState,
+      {
+        max_tokens: 16,
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+        stream: true,
+      },
+      new Response(okStream, {
+        headers: {
+          'content-type': 'text/event-stream',
+          [PROOF_OF_INFERENCE_HEADER_NAME]: proofHeader,
+        },
+        status: 200,
+      }),
+      streamOut.res,
+      new AbortController().signal,
+      performance.now(),
+      { allowedNames: new Set(), parallelAllowed: true, required: false },
+      4,
+    )
+    expect(streamOut.getHeaders()[PROOF_OF_INFERENCE_HEADER_NAME]).toBe(
+      proofHeader,
+    )
+    expect(streamOut.getBody()).toContain('message_stop')
+
+    // Reader cancel error swallowed when stream aborts before EOF (bodyEnded=false).
+    const cancelFailStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        return Promise.reject(new Error('cancel failure'))
+      },
+      start(controller) {
+        // Exceed DEFAULT_MAX_BODY_BYTES (32 MiB) in a single chunk without closing.
+        controller.enqueue(new Uint8Array(32 * 1024 * 1024 + 1))
+      },
+    })
+    const oversizedOut = makeMockRes()
+    await streamNativeAnthropicCompletion(
+      baseState,
+      {
+        max_tokens: 16,
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+        stream: true,
+      },
+      new Response(cancelFailStream, { status: 200 }),
+      oversizedOut.res,
+      new AbortController().signal,
+      performance.now(),
+      { allowedNames: new Set(), parallelAllowed: true, required: false },
+      4,
+    )
+    expect(oversizedOut.getBody()).toContain('event: error')
+
+    // 6b. Client abort mid-stream suppresses error frames, and late 'close' after writableEnded is a no-op.
+    const abortController = new AbortController()
+    const abortingStream = new ReadableStream<Uint8Array>({
+      pull() {
+        abortController.abort(
+          new DOMException('Client disconnected', 'AbortError'),
+        )
+        return new Promise(() => {})
+      },
+    })
+    const abortedOut = makeMockRes()
+    await streamNativeAnthropicCompletion(
+      baseState,
+      {
+        max_tokens: 16,
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+        stream: true,
+      },
+      new Response(abortingStream, { status: 200 }),
+      abortedOut.res,
+      abortController.signal,
+      performance.now(),
+      { allowedNames: new Set(), parallelAllowed: true, required: false },
+      4,
+    )
+    expect(abortedOut.getBody()).not.toContain('event: error')
+
+    const endedOut = makeMockRes()
+    await handleNativeAnthropicMessage(
+      {
+        ...baseState,
+        nativeChatCompletion: async () => {
+          endedOut.res.end()
+          endedOut.ee.emit('close')
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'stop',
+                  index: 0,
+                  message: { content: 'done', role: 'assistant' },
+                },
+              ],
+            }),
+            { headers: { 'content-type': 'application/json' }, status: 200 },
+          )
+        },
+      },
+      {
+        max_tokens: 16,
+        messages: [{ content: 'hi', role: 'user' }],
+        model: 'llama-server',
+      },
+      4,
+      endedOut.res,
+    )
+
+    // 7. startShimServer closes backend (swallowing close errors) if listen fails on occupied port.
+    handle = await startShimServer({
+      backend: createScriptedBackend(['ok']),
+    })
+    const closeSpy = vi.fn(async () => {
+      throw new Error('close failure')
+    })
+    await expect(
+      startShimServer({
+        backend: {
+          ...createScriptedBackend(['ok']),
+          close: closeSpy,
+        } as AiahBackend,
+        port: handle.port,
+      }),
+    ).rejects.toThrow()
+    expect(closeSpy).toHaveBeenCalledTimes(1)
   })
 })

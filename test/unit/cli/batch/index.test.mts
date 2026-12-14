@@ -279,6 +279,34 @@ describe('runBatchEntries', () => {
     expect(second.id).toBe('fast')
     expect(second.ok).toBe(true)
   })
+
+  it('uses fallback validation text when a failed task omits result.error', async () => {
+    const model: AiahModel = {
+      async promptStructured<T>(): Promise<TaskResult<T>> {
+        return { ok: false, raw: '' }
+      },
+      async promptStreaming(): Promise<{ raw: string }> {
+        return { raw: '' }
+      },
+      rawSession() {
+        return {
+          prompt: async () => '',
+          promptStreaming: () =>
+            (async function* gen(): AsyncGenerator<string> {})(),
+        }
+      },
+    }
+    const entries = parseBatchManifest(
+      '{"id":"no-err","task":"summarize","input":"x"}',
+    )
+    const out = createCapture()
+    await runBatchEntries(model, entries, 1000, out.write)
+    expect(JSON.parse(out.lines[0]!)).toMatchObject({
+      error: 'the summarize reply failed validation — no parse error recorded',
+      id: 'no-err',
+      ok: false,
+    })
+  })
 })
 
 describe('runCli — batch end-to-end', () => {

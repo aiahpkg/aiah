@@ -173,9 +173,7 @@ describe('GGUF tokenizer (Qwen3.5 GPT-2 BPE and SentencePiece)', () => {
     expect(tokenizer.stopTokenIds.has(0)).toBe(true)
     expect(tokenizer.stopTokenIds.has(2)).toBe(true)
 
-    const formatted = formatChatMessages([{ content: 'hi', role: 'user' }], {
-      enableThinking: true,
-    })
+    const formatted = formatChatMessages([{ content: 'hi', role: 'user' }])
     expect(formatted).toBe(
       '<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n',
     )
@@ -189,6 +187,25 @@ describe('GGUF tokenizer (Qwen3.5 GPT-2 BPE and SentencePiece)', () => {
     expect(tokenizer.decode(ids)).toBe('hi wo')
     expect(tokenizer.decodeToken(1)).toBe('')
     expect(tokenizer.decodeToken(7)).toBe('hi')
+    expect(tokenizer.encode('')).toEqual([])
+
+    // Non-byte-mapped Unicode token piece exercises the UTF-8 fallback in GPT-2 decode.
+    const unicodeTokenizer = createGgufTokenizer(
+      createQwenSyntheticHeader(['<|im_end|>', 'h', '🔥']),
+    )
+    expect(unicodeTokenizer.decodeToken(2)).toBe('🔥')
+    // No special tokens in vocab exercises splitBySpecialTokens non-empty fast path.
+    const plainGpt2 = createGgufTokenizer({
+      alignment: 32,
+      dataOffset: 64,
+      metadata: {
+        'tokenizer.ggml.model': 'gpt2',
+        'tokenizer.ggml.tokens': ['h', 'i'],
+      },
+      tensors: [],
+      version: 3,
+    })
+    expect(plainGpt2.encode('hi')).toEqual([0, 1])
   })
 
   it('encodes SentencePiece special tokens, unigram merges, byte fallback, and decodes cleanly', () => {
@@ -536,5 +553,124 @@ describe('WebGPU Qwen3.5 shaders and autoregressive decode loop', () => {
       'does not support mapAsync',
     )
     noMapSession.destroy?.()
+  })
+
+  it('uploads aligned/unaligned OPFS PLE rows, handles natural </think>, and defaults empty readback to token 0', async () => {
+    const tokens = [
+      '<|endoftext|>',
+      '<|im_start|>',
+      '<|im_end|>',
+      '<think>',
+      '</think>',
+      'user',
+      'assistant',
+      '\u010a',
+      'hi',
+      'yes',
+    ]
+    const header = createQwenSyntheticHeader(tokens)
+    const promptIds = createGgufTokenizer(header).encode(
+      formatChatMessages([{ content: 'hi', role: 'user' }], {
+        enableThinking: true,
+      }),
+    )
+    // Emit natural </think> (4) on first decode step, then non-stop empty token <think> (3),
+    // then 'yes' (9), then <|im_end|> (2).
+    const mock = createComputeMockDevice([
+      ...Array.from({ length: promptIds.length - 1 }, () => 0),
+      4,
+      3,
+      9,
+      2,
+    ])
+    let pleCall = 0
+    const pleRows = [
+      new Uint8Array([1, 2, 3, 4]), // 4-byte aligned PLE upload
+      new Uint8Array([5, 6, 7]), // 3-byte unaligned PLE upload -> padded to 4 bytes
+      new Uint8Array(0), // empty PLE row -> skipped upload
+    ]
+    const loaded: WebGpuLoadedModel = {
+      config: {
+        architecture: 'qwen35',
+        blockCount: 1,
+        embeddingLength: 16,
+        feedForwardLength: 32,
+        fullAttentionInterval: 4,
+        headCount: 1,
+        headCountKv: 1,
+        headDim: 16,
+        perLayerEmbeddingLength: 4,
+        rmsNormEps: 1e-6,
+        ropeDimCount: 8,
+        ropeTheta: 10_000_000,
+        slidingWindow: 0,
+        ssmConvKernel: 4,
+        ssmGroupCount: 1,
+        ssmInnerSize: 16,
+        ssmStateSize: 16,
+        ssmTimeStepRank: 1,
+        vocabSize: tokens.length,
+      },
+      destroy: vi.fn(),
+      device: mock.device,
+      features: { useF16: true, useSubgroups: true },
+      header,
+      plan: { gpuBytes: 64, opfsBytes: 16, slices: [] },
+      async readPleRow() {
+        const row = pleRows[pleCall % pleRows.length]!
+        pleCall += 1
+        return row
+      },
+      reader: {} as WebGpuLoadedModel['reader'],
+      shaders: {
+        argmax: buildArgmaxShader(),
+        attention: '',
+        residualAdd: '',
+        rmsNorm: '',
+        rope: '',
+      },
+      uploadedTensors: [],
+    }
+
+    const session = createWebGpuSession(loaded, {
+      maxSeqLen: 64,
+      maxTokens: 8,
+      reasoningBudget: 4,
+    })
+    expect(await session.prompt([{ content: 'hi', role: 'user' }])).toBe('yes')
+    // Verify the unaligned 3-byte PLE row was zero-padded to 4 bytes before writeBuffer.
+    expect(
+      mock.writes.some(
+        w =>
+          w.byteLength === 4 &&
+          w[0] === 5 &&
+          w[1] === 6 &&
+          w[2] === 7 &&
+          w[3] === 0,
+      ),
+    ).toBe(true)
+    session.destroy?.()
+
+    // Empty mapped range falls back to token 0 (<|endoftext|> stop token).
+    const emptyReadbackDevice = {
+      ...createComputeMockDevice([2]).device,
+      createBuffer: ({ size }: { size: number }) => ({
+        destroy: vi.fn(),
+        getMappedRange: () => new ArrayBuffer(0),
+        async mapAsync() {},
+        size,
+        unmap: vi.fn(),
+      }),
+    }
+    const emptySession = createWebGpuSession(
+      {
+        ...loaded,
+        device: emptyReadbackDevice,
+        plan: { gpuBytes: 64, opfsBytes: 0, slices: [] },
+      },
+      { reasoningBudget: 0 },
+    )
+    expect(await emptySession.prompt('hi')).toBe('')
+    emptySession.destroy?.()
   })
 })

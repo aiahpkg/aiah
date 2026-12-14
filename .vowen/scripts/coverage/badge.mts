@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { coverageBadge } from '../../../../.config/coverage/accumulate.mts'
+import { coverageBadge } from '../../../.config/coverage/accumulate.mts'
 
 const badgePath = 'assets/coverage.svg'
 const existingBadge =

@@ -310,3 +310,66 @@ test('the selected llama factory advertises available sessions', async () => {
   const factory = await backend.languageModel()
   expect(await factory.availability?.()).toBe('available')
 })
+
+test('ignores malformed SSE x_aiah_proof and tolerates body/reader cancel rejections', async () => {
+  const onProof = vi.fn()
+  const stream = new ReadableStream<Uint8Array>({
+    cancel() {
+      return Promise.reject(new Error('reader cancel failure'))
+    },
+    start(controller) {
+      controller.enqueue(
+        new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"x_aiah_proof":"not-a-valid-proof"}\n\ndata: [DONE]\n\n',
+        ),
+      )
+      controller.close()
+    },
+  })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream)))
+  const chunks: string[] = []
+  for await (const chunk of streamChat(config, {}, [], { onProof })) {
+    chunks.push(chunk)
+  }
+  expect(chunks).toEqual(['hi'])
+  expect(onProof).not.toHaveBeenCalled()
+
+  // Non-ok health check tolerates response.body.cancel() rejection.
+  const nonOkCancel = vi.fn(() => Promise.reject(new Error('cancel failed')))
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue({
+      body: { cancel: nonOkCancel },
+      ok: false,
+      status: 503,
+    }),
+  )
+  const backend = createLlamaServerBackend({
+    env: {},
+    healthTimeoutMs: 50,
+    url: config.url,
+  })
+  const nonOkAvailability = await backend.availability()
+  expect(nonOkAvailability.available).toBe(false)
+  expect(nonOkCancel).toHaveBeenCalledTimes(1)
+
+  // Timed-out health check tolerates late response.body.cancel() rejection.
+  let resolveLate!: (value: unknown) => void
+  const lateCancel = vi.fn(() =>
+    Promise.reject(new Error('late cancel failed')),
+  )
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      () =>
+        new Promise(resolve => {
+          resolveLate = resolve
+        }),
+    ),
+  )
+  const slowAvailability = await backend.availability()
+  expect(slowAvailability.available).toBe(false)
+  resolveLate({ body: { cancel: lateCancel }, ok: true, status: 200 })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(lateCancel).toHaveBeenCalledTimes(1)
+})

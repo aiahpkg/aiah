@@ -912,6 +912,22 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
     expect(await session.prompt('ok')).toBe('')
     session.destroy?.()
 
+    // Default modelBytes fallback uses DEFAULT_WEBGPU_MODEL_BYTES when omitted.
+    const paddedChunk = new Uint8Array(1024 * 1024)
+    paddedChunk.set(gguf, 0)
+    const defaultBytesLoaded = await loadWebGpuModel({
+      chunkBytes: paddedChunk.byteLength,
+      fetch: async () => new Response(paddedChunk, { status: 206 }),
+      gpu: zeroLimitGpu,
+      headerBytes: gguf.byteLength,
+      keepPleInOpfs: false,
+      storage: createMemoryChunkStore(),
+    })
+    expect(defaultBytesLoaded.reader.totalBytes).toBeGreaterThan(
+      gguf.byteLength,
+    )
+    defaultBytesLoaded.destroy()
+
     // Availability transitions to unavailable when adapter disappears
     adapterAvailable = false
     expect(await lm.availability?.()).toBe('unavailable')
