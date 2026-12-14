@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: aiah-release-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -30,7 +30,17 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: ./.github/actions/setup-project
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df2991f7f222e4898b00d66ddda # v4.1.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Check release configuration
         run: pnpm run check:release
@@ -40,16 +50,17 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
-      contents: read
+      contents: write
     steps:
       - name: Check out release metadata
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
         with:
-          node-version-file: .node-version
-          package-manager-cache: false
+          node-version: '22'
+
       - name: Resolve release target
         id: target
         env:
@@ -75,6 +86,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "cut_release=$cut_release" >> "$GITHUB_OUTPUT"
+
       - name: Verify release provenance before minting the release token
         id: preflight
         env:
@@ -82,7 +94,8 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}
           RELEASE_SHA: ${{ steps.target.outputs.sha }}
-        run: node scripts/release-github.mts preflight
+        run: node .vowen/scripts/release/github.mts preflight
+
       - name: Print dry-run release plan
         if: steps.target.outputs.cut_release != 'true'
         env:
@@ -90,25 +103,30 @@ jobs:
           RELEASE_SHA: ${{ steps.target.outputs.sha }}
         run: |
           echo "Dry-run only (release=false): would cut GitHub release ${RELEASE_TAG} at ${RELEASE_SHA}."
+
       - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
         id: app
+        continue-on-error: true
         if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
         with:
           app-id: ${{ vars.AIAH_RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
           permission-contents: write
+
       - name: Recheck the tag and CI immediately before release
         id: boundary
         if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
         env:
           RELEASE_CHECK_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}
           RELEASE_SHA: ${{ steps.target.outputs.sha }}
-        run: node scripts/release-github.mts write-check
+        run: node .vowen/scripts/release/github.mts write-check
+
       - name: Create GitHub release
         if: steps.target.outputs.cut_release == 'true' && steps.boundary.outcome == 'success' && steps.boundary.outputs.existing == 'false'
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
           RELEASE_CHECK_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}

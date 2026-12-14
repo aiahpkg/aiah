@@ -429,7 +429,7 @@ function parseAndValidateFile(
 
   const rowIds = new Set<string>()
   const rows: MatrixRow[] = []
-  for (let i = 0; i < doc.rows.length; i++) {
+  for (let i = 0, { length } = doc.rows; i < length; i += 1) {
     const validated = validateRow(file, doc.rows[i], i, rowIds, errors)
     if (validated) {
       rows.push(validated)

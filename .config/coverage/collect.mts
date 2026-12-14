@@ -20,7 +20,7 @@ export function coverageScope(root: string, config: CoverageConfig) {
     ...config.exclude,
     ...(config.platformExclude[process.platform] ?? []),
   ]
-  const files = [...globSync(config.include, { cwd: root, exclude })].sort()
+  const files = [...globSync(config.include, { cwd: root, exclude })].toSorted()
   if (!files.length) throw new Error('Coverage scope is empty')
   return { files, exclude }
 }

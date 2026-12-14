@@ -1,5 +1,4 @@
 {
-  "ignorePatterns": [".config/**", ".vowen/**", "patches/**"],
   "plugins": ["typescript", "unicorn", "import"],
   "jsPlugins": ["oxlint-plugin-slimdeer"],
   "categories": {
@@ -99,5 +98,6 @@
     "unicorn/numeric-separators-style": "error",
     "unicorn/prefer-node-protocol": "error",
     "unicorn/prefer-spread": "off"
-  }
+  },
+  "ignorePatterns": [".config/**", ".vowen/**", "patches/**"]
 }

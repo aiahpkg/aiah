@@ -1,6 +1,23 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
+type CheckTimelessDocsFn = (
+  file: string,
+  content: string,
+) => Array<{ line: number; message: string }>
+
+let checkTimelessDocsText: CheckTimelessDocsFn = () => []
+try {
+  const timelessMod = (await import(
+    '../code-is-law/check-timeless-docs.mts'
+  )) as { checkTimelessDocsText?: CheckTimelessDocsFn }
+  if (typeof timelessMod.checkTimelessDocsText === 'function') {
+    checkTimelessDocsText = timelessMod.checkTimelessDocsText
+  }
+} catch {
+  // Optional when check/code-is-law is not installed in the consumer repo.
+}
+
 export type DocIssueKind = 'placement' | 'link' | 'readability' | 'style'
 
 export interface DocIssue {
@@ -93,7 +110,7 @@ const DEFAULT_MAX_SENTENCE_WORDS = 28
 const MIN_PROSE_WORDS_FOR_FK = 40
 
 function normalizeRel(root: string, file: string): string {
-  return path.relative(root, file).split(path.sep).join('/')
+  return path.relative(root, file).replaceAll(path.sep, '/')
 }
 
 function listAllMarkdownFiles(root: string, dir = root): string[] {
@@ -127,7 +144,7 @@ function isTemplateSourceFile(rel: string): boolean {
   return (
     rel.startsWith('packages/ai/catalog/') ||
     rel.startsWith('template/') ||
-    rel.startsWith('npm/acorn-ag/npm/')
+    rel.startsWith('npm/glnz/npm/')
   )
 }
 
@@ -310,7 +327,8 @@ function checkPlacement(
   }
 }
 
-const AGENTS_DOC_LINK_RE = /\[[^\]]*\]\((?:\.\/)?agents\/[^)]+\.md(?:#[^)]*)?\)/u
+const AGENTS_DOC_LINK_RE =
+  /\[[^\]]*\]\((?:\.\/)?agents\/[^)]+\.md(?:#[^)]*)?\)/u
 
 function checkAgentsIndex(
   file: string,
@@ -324,7 +342,7 @@ function checkAgentsIndex(
   let inFence = false
   let hasAgentsDocLink = false
 
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0, { length } = lines; i < length; i += 1) {
     const line = lines[i]!
     if (/^\s*(?:```|~~~)/u.test(line)) {
       inFence = !inFence
@@ -368,7 +386,7 @@ function checkLinks(
   const lines = content.split('\n')
   let inFence = false
 
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0, { length } = lines; i < length; i += 1) {
     const line = lines[i]!
     if (/^\s*(?:```|~~~)/u.test(line)) {
       inFence = !inFence
@@ -409,7 +427,7 @@ function checkStyleAndReadability(
   const lines = content.split('\n')
   let inFence = false
 
-  for (let i = 0; i < lines.length; i += 1) {
+  for (let i = 0, { length } = lines; i < length; i += 1) {
     const line = lines[i]!
     const trimmed = line.trim()
     if (/^(?:```|~~~)/u.test(trimmed)) {
@@ -443,6 +461,15 @@ function checkStyleAndReadability(
         })
       }
     }
+  }
+
+  for (const violation of checkTimelessDocsText(file, content)) {
+    target.push({
+      kind: 'style',
+      file,
+      line: violation.line,
+      message: violation.message,
+    })
   }
 
   const metrics = measureReadability(content)

@@ -7,7 +7,9 @@
       "coverage/accumulate",
       "coverage/badge",
       "repository/commands",
-      "settings/quality"
+      "settings/quality",
+      "workflow/publish-npm",
+      "workflow/release-github"
     ],
     "contexts": []
   },
@@ -37,6 +39,20 @@
       "id": "settings/quality",
       "status": "active",
       "readiness": "consumer contract review required",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "workflow/publish-npm",
+      "status": "active",
+      "readiness": "ready",
+      "tests": [],
+      "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
+    },
+    {
+      "id": "workflow/release-github",
+      "status": "active",
+      "readiness": "ready",
       "tests": [],
       "context": "Review the receiving runtime, module format, path roots, side effects and dependency closure. Active means retained, not universally compatible. Original source and notices are preserved."
     }

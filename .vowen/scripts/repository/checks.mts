@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync, realpathSync } from 'node:fs'
 import { resolve, relative, isAbsolute } from 'node:path'
+import { validateUpdateStages, type UpdateStage } from './update.mts'
 
 export interface ReleaseConfig {
   tag: string
@@ -114,4 +115,35 @@ export function releaseChecks(
     ]
   }
   return checkNpmPackage(root, config.manifest ?? 'package.json')
+}
+
+export function checkUpdateStagesConfig(
+  root: string,
+  file = '.config/repository-commands.json',
+): string[] {
+  let absolute: string
+  try {
+    absolute = insideFile(root, file)
+  } catch (error) {
+    return [(error as Error).message]
+  }
+  if (!existsSync(absolute)) {
+    return [
+      `Missing ${file}: configure updateStages with gate, apply, and verify commands.`,
+    ]
+  }
+  let parsed: { updateStages?: unknown }
+  try {
+    parsed = JSON.parse(readFileSync(absolute, 'utf8')) as {
+      updateStages?: unknown
+    }
+  } catch (error) {
+    return [`Invalid JSON in ${file}: ${(error as Error).message}`]
+  }
+  try {
+    validateUpdateStages(parsed.updateStages as UpdateStage[])
+    return []
+  } catch (error) {
+    return [(error as Error).message]
+  }
 }

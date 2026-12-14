@@ -53,6 +53,7 @@
     "lint:fix": "node .vowen/scripts/repository/commands.mts lint:fix",
     "perf:footprint": "node scripts/perf/footprint.mts",
     "prepublishOnly": "pnpm run check && pnpm run check:package",
+    "publish:npm": "node .vowen/scripts/publish/npm.mts",
     "setup:actions": "node scripts/setup-actions.mts",
     "setup:e2e": "node test/scripts/setup-e2e.mts",
     "test": "node .vowen/scripts/repository/commands.mts test",

@@ -5,7 +5,9 @@
     "coverage/accumulate",
     "coverage/badge",
     "repository/commands",
-    "settings/quality"
+    "settings/quality",
+    "workflow/publish-npm",
+    "workflow/release-github"
   ],
   "contexts": []
 }

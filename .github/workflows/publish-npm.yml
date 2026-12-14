@@ -5,13 +5,8 @@ on:
     inputs:
       package:
         description: Package(s) to publish in dependency order
-        type: choice
+        type: string
         default: all
-        options:
-          - all
-          - '@aiah/core'
-          - '@aiah/node'
-          - '@aiah/browser'
       dry_run:
         description: Stage and validate without publishing to npm
         type: boolean
@@ -35,7 +30,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-project
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df2991f7f222e4898b00d66ddda # v4.1.0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Run Vowen checks
         run: pnpm run check
@@ -46,10 +51,9 @@ jobs:
       - name: Check publish configuration
         run: pnpm run check:publish
 
-  publish-core:
-    name: Publish @aiah/core
+  publish:
+    name: Publish npm packages
     needs: stage
-    if: inputs.package == 'all' || inputs.package == '@aiah/core'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: publish-npm
@@ -62,63 +66,38 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ./.github/actions/setup-project
+      - name: Set up pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df2991f7f222e4898b00d66ddda # v4.1.0
 
-      - name: Build packages
-        run: pnpm run build
-
-      - name: Publish @aiah/core
-        env:
-          DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          version=$(node -p "require('./package.json').version")
-          version=${version%%+*}
-          if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
-          flags=(--access public --provenance --no-git-checks --tag "$tag")
-          if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
-          pnpm stage publish "${flags[@]}"
-
-  publish-variants:
-    name: Publish ${{ matrix.pkg }}
-    needs: [stage, publish-core]
-    if: always() && needs.stage.result == 'success' && (needs.publish-core.result == 'success' || needs.publish-core.result == 'skipped') && (inputs.package == 'all' || inputs.package == '@aiah/node' || inputs.package == '@aiah/browser')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: publish-npm
-    permissions:
-      contents: read
-      id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - pkg: '@aiah/node'
-            dir: packages/node
-          - pkg: '@aiah/browser'
-            dir: packages/browser
-    steps:
-      - name: Check out repository
-        if: inputs.package == 'all' || inputs.package == matrix.pkg
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
         with:
-          persist-credentials: false
+          node-version: '22'
+          cache: 'pnpm'
 
-      - uses: ./.github/actions/setup-project
-        if: inputs.package == 'all' || inputs.package == matrix.pkg
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
       - name: Build packages
-        if: inputs.package == 'all' || inputs.package == matrix.pkg
         run: pnpm run build
 
-      - name: Publish ${{ matrix.pkg }}
-        if: inputs.package == 'all' || inputs.package == matrix.pkg
-        working-directory: ${{ matrix.dir }}
+      - name: Publish packages
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+          TARGET_PKG: ${{ inputs.package }}
         run: |
           version=$(node -p "require('./package.json').version")
           version=${version%%+*}
           if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
           flags=(--access public --provenance --no-git-checks --tag "$tag")
           if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
-          pnpm stage publish "${flags[@]}"
+          for pkg_dir in . packages/*; do
+            [ -f "$pkg_dir/package.json" ] || continue
+            is_private=$(node -p "Boolean(require('./' + process.argv[1] + '/package.json').private)" "$pkg_dir")
+            [ "$is_private" = "false" ] || continue
+            pkg_name=$(node -p "require('./' + process.argv[1] + '/package.json').name || ''" "$pkg_dir")
+            [ -n "$pkg_name" ] || continue
+            if [[ $TARGET_PKG == all || $TARGET_PKG == "$pkg_name" ]]; then
+              (cd "$pkg_dir" && pnpm stage publish "${flags[@]}")
+            fi
+          done

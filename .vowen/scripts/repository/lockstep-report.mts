@@ -861,11 +861,11 @@ const REPORT_CSS = `
 
 const THEME_INIT_SCRIPT = `(function(){
   try {
-    var stored = localStorage.getItem('vowen-lockstep-theme');
+    const stored = localStorage.getItem('vowen-lockstep-theme');
     if (stored === 'light' || stored === 'dark') {
       document.documentElement.dataset.theme = stored;
     }
-  } catch (e) {}
+  } catch { /* ignore storage errors */ }
 })();`
 
 const SUN_MOON_SVG = `<svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg><svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>`
@@ -1018,11 +1018,11 @@ document.getElementById('themeBtn').addEventListener('click', () => {
   const target = currentTheme() === 'dark' ? 'light' : 'dark';
   const stored = target === systemTheme() ? null : target;
   if (stored === null) {
-    delete document.documentElement.dataset.theme;
-    try { localStorage.removeItem(THEME_KEY); } catch {}
+    document.documentElement.removeAttribute('data-theme');
+    try { localStorage.removeItem(THEME_KEY); } catch { /* ignore storage errors */ }
   } else {
     document.documentElement.dataset.theme = stored;
-    try { localStorage.setItem(THEME_KEY, stored); } catch {}
+    try { localStorage.setItem(THEME_KEY, stored); } catch { /* ignore storage errors */ }
   }
   syncThemeButton();
 });
@@ -1031,10 +1031,10 @@ if (typeof mq.addEventListener === 'function') {
   mq.addEventListener('change', () => {
     try {
       if (!localStorage.getItem(THEME_KEY)) {
-        delete document.documentElement.dataset.theme;
+        document.documentElement.removeAttribute('data-theme');
         syncThemeButton();
       }
-    } catch {}
+    } catch { /* ignore storage errors */ }
   });
 }
 
@@ -1047,8 +1047,8 @@ function esc(str) {
 }
 
 const decisions = {};
-DATA.portItems.forEach(i => { decisions[i.id] = i.defaultDecision; });
-DATA.skipItems.forEach(i => { if (!i.locked) decisions[i.id] = i.defaultDecision; });
+for (let idx = 0, { length } = DATA.portItems; idx < length; idx += 1) { const i = DATA.portItems[idx]; decisions[i.id] = i.defaultDecision; }
+for (let idx = 0, { length } = DATA.skipItems; idx < length; idx += 1) { const i = DATA.skipItems[idx]; if (!i.locked) decisions[i.id] = i.defaultDecision; }
 
 function renderPortCards() {
   const el = document.getElementById('portCards');
@@ -1115,14 +1115,15 @@ function renderSkipCards() {
 function renderMatrixGrid() {
   const grid = document.getElementById('matrixGrid');
   const sel = document.getElementById('matrixSelect');
-  DATA.matrices.forEach(m => {
+  for (let idx = 0, { length } = DATA.matrices; idx < length; idx += 1) {
+    const m = DATA.matrices[idx];
     const opt = document.createElement('option');
     opt.value = m.file;
     opt.textContent = m.file + ' (' + m.count + ' rows)';
     sel.appendChild(opt);
-  });
+  }
   const portByMatrix = {};
-  DATA.rows.forEach(r => { if (r.bucket === 'port') portByMatrix[r.matrix] = (portByMatrix[r.matrix] || 0) + 1; });
+  for (let idx = 0, { length } = DATA.rows; idx < length; idx += 1) { const r = DATA.rows[idx]; if (r.bucket === 'port') portByMatrix[r.matrix] = (portByMatrix[r.matrix] || 0) + 1; }
   grid.innerHTML = DATA.matrices.map(m => {
     const p = portByMatrix[m.file] || 0;
     const s = Math.max(0, m.optOutCount - p);
@@ -1202,7 +1203,8 @@ document.addEventListener('click', e => {
   }
   const tab = e.target.closest('.tab');
   if (tab) {
-    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    const tabs = document.querySelectorAll('.tab');
+    for (let idx = 0, { length } = tabs; idx < length; idx += 1) { tabs[idx].classList.remove('active'); }
     tab.classList.add('active');
     activeBucket = tab.dataset.bucket;
     renderTable();
@@ -1238,7 +1240,7 @@ document.getElementById('copyBtn').addEventListener('click', async () => {
       await navigator.clipboard.writeText(text);
       copied = true;
     }
-  } catch {}
+  } catch { /* fallback to textarea copy */ }
   if (!copied) {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -1246,7 +1248,7 @@ document.getElementById('copyBtn').addEventListener('click', async () => {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); } catch {}
+    try { document.execCommand('copy'); } catch { /* clipboard unavailable */ }
     document.body.removeChild(ta);
   }
   const t = document.getElementById('toast');
@@ -1360,20 +1362,22 @@ function parseReportArgs(args: string[]): LockstepReportOptions & {
   serveDirect?: boolean
 } {
   const opts: LockstepReportOptions & { serveDirect?: boolean } = {}
-  for (let i = 0; i < args.length; i += 1) {
+  for (let i = 0, { length } = args; i < length; i += 1) {
     const arg = args[i]!
     if (arg === '--serve') {
       opts.serve = true
     } else if (arg === '--serve-direct') {
       opts.serveDirect = true
     } else if (arg === '--out') {
-      const next = args[++i]
+      i += 1
+      const next = args[i]
       if (!next) {
         throw new Error('report:lockstep --out requires a file path')
       }
       opts.outFile = next
     } else if (arg === '--name') {
-      const next = args[++i]
+      i += 1
+      const next = args[i]
       if (!next) {
         throw new Error('report:lockstep --name requires a portless subdomain')
       }
@@ -1390,7 +1394,7 @@ function resolvePortlessCommand(root: string): string[] {
   if (existsSync(localBin)) {
     return [localBin]
   }
-  return ['npx', '-y', 'portless']
+  return ['portless']
 }
 
 export function runLockstepReport(root: string, args: string[] = []): number {

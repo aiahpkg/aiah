@@ -24,3 +24,8 @@ pnpm run check
 
 - **Never run `oxfmt` on C/C++/asm/patch files** (especially `.inc` files, which `oxfmt` misparses as markup). Always prefer `pnpm run format` / `pnpm run format:check` (scoped by `.config/repository-commands.json` to JS/TS/JSON/MD/YAML/CSS/HTML) over bare `oxfmt .`.
 - Keep `ignorePatterns` intact in `.oxfmtrc.json` (`*.c`, `*.h`, `*.cc`, `*.cpp`, `*.cxx`, `*.hh`, `*.hpp`, `*.inc`, `*.s`, `*.S`, `patches/**`, `.config/**`, `.vowen/**`) and `.oxlintrc.json` (`.config/**`, `.vowen/**`, `patches/**`) after any Vowen sync.
+
+## Ecosystem-Gated Publish & Release Workflows
+
+- Vowen provides `workflow/publish-npm`, `workflow/publish-cargo`, `workflow/publish-brew`, and `workflow/release-github`.
+- `workflow/publish-npm` is gated to repositories with at least one publishable `package.json` (`private !== true`), and `workflow/publish-cargo` is gated to Cargo repositories (`Cargo.toml` with `[package]` and without `publish = false`). Non-Cargo repos like `aiah` cannot adopt `workflow/publish-cargo`.

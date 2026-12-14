@@ -18,7 +18,15 @@ export interface CoverageReceipt {
   root: string
   sources: Record<string, string>
   reportHash: string
-  report: Record<string, any>
+  report: Record<string, CoverageFileEntry>
+}
+
+export interface CoverageFileEntry {
+  path: string
+  s?: Record<string, number>
+  f?: Record<string, number>
+  b?: Record<string, number[]>
+  [key: string]: unknown
 }
 
 export function hash(bytes: string | Buffer): string {
@@ -26,7 +34,7 @@ export function hash(bytes: string | Buffer): string {
 }
 
 export function relativeSource(root: string, file: string): string {
-  const name = relative(root, resolve(root, file)).split(sep).join('/')
+  const name = relative(root, resolve(root, file)).replaceAll(sep, '/')
   if (!name || name === '..' || name.startsWith('../') || isAbsolute(name))
     throw new Error(`Coverage source outside repository: ${file}`)
   return name
@@ -43,7 +51,7 @@ export function sourceSnapshot(
         relativeSource(realpathSync(root), realpathSync(resolve(root, name)))
         return [name, hash(readFileSync(resolve(root, name)))]
       })
-      .sort(([a], [b]) => a!.localeCompare(b!)),
+      .toSorted(([a], [b]) => a!.localeCompare(b!)),
   )
 }
 
@@ -107,7 +115,7 @@ export function mergeReceipts(
     if (seen.has(identity))
       throw new Error(`Duplicate coverage receipt: ${identity}`)
     seen.add(identity)
-    const report: Record<string, any> = {}
+    const report: Record<string, CoverageFileEntry> = {}
     for (const [file, entry] of Object.entries(receipt.report)) {
       const name = relativeSource(receipt.root, file)
       if (
