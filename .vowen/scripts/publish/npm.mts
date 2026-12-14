@@ -17,6 +17,7 @@ export interface PublishNpmArgs {
   distTag: string
   dryRun: boolean
   skipBump: boolean
+  finish: boolean
   repo: string
   ref: string
 }
@@ -114,6 +115,7 @@ export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
       'dist-tag': { type: 'string', default: 'latest' },
       'dry-run': { type: 'boolean', default: false },
       'skip-bump': { type: 'boolean', default: false },
+      finish: { type: 'boolean', default: false },
       repo: { type: 'string', default: resolveDefaultRepo() },
       ref: { type: 'string', default: 'main' },
     },
@@ -127,6 +129,7 @@ export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
     distTag: values['dist-tag'],
     dryRun: values['dry-run'],
     skipBump: values['skip-bump'],
+    finish: values.finish,
     repo: values.repo,
     ref: values.ref,
   }
@@ -249,85 +252,106 @@ export async function runPublishNpm(
   const rootPkg = JSON.parse(deps.readText('package.json')) as {
     version: string
   }
-  let targetVersion = rootPkg.version
-  if (!args.skipBump) {
-    targetVersion = resolveNextVersion(rootPkg.version, args.releaseAs)
-    const updatedPaths = updatePackageJsonVersions(deps, packages, targetVersion)
-    deps.run('./node_modules/.bin/oxfmt', ['--check', '.'])
-    deps.run('./node_modules/.bin/oxlint', ['--deny-warnings', '.'])
-    deps.run('./node_modules/.bin/tsc', [
-      '--project',
-      'tsconfig.json',
-      '--noEmit',
+  const targetVersion =
+    !args.finish && !args.skipBump
+      ? resolveNextVersion(rootPkg.version, args.releaseAs)
+      : rootPkg.version
+  let staged: StagedPackage[] = []
+  let releaseSha = ''
+
+  if (!args.finish) {
+    if (!args.skipBump) {
+      const updatedPaths = updatePackageJsonVersions(
+        deps,
+        packages,
+        targetVersion,
+      )
+      deps.run('./node_modules/.bin/oxfmt', ['--check', '.'])
+      deps.run('./node_modules/.bin/oxlint', ['--deny-warnings', '.'])
+      deps.run('./node_modules/.bin/tsc', [
+        '--project',
+        'tsconfig.json',
+        '--noEmit',
+      ])
+      deps.run('node', ['scripts/build.mts'])
+      deps.run('node', ['scripts/check/packed-package-is-valid.mts'])
+      deps.run('node', [
+        '.vowen/scripts/repository/commands.mts',
+        'check:publish',
+      ])
+      deps.run('node', [
+        '.vowen/scripts/repository/commands.mts',
+        'check:release',
+      ])
+      deps.run('git', ['add', ...updatedPaths])
+      deps.run('git', ['commit', '-m', `chore(release): v${targetVersion}`])
+      deps.run('git', ['push', 'origin', args.ref])
+    }
+
+    releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
+    deps.log(`Waiting for ci.yml on ${releaseSha}...`)
+    await waitForWorkflowRun(
+      deps,
+      args.repo,
+      'ci.yml',
+      releaseSha,
+      false,
+      args.ref,
+    )
+
+    deps.log(
+      `Dispatching publish-npm.yml (dry_run=${String(args.dryRun)}) for v${targetVersion}...`,
+    )
+    deps.run('gh', [
+      'workflow',
+      'run',
+      'publish-npm.yml',
+      '--repo',
+      args.repo,
+      '--ref',
+      args.ref,
+      '-f',
+      'package=all',
+      '-f',
+      `dry_run=${String(args.dryRun)}`,
     ])
-    deps.run('node', ['scripts/build.mts'])
-    deps.run('node', ['scripts/check/packed-package-is-valid.mts'])
-    deps.run('node', [
-      '.vowen/scripts/repository/commands.mts',
-      'check:publish',
+    const publishRunId = await waitForWorkflowRun(
+      deps,
+      args.repo,
+      'publish-npm.yml',
+      releaseSha,
+      false,
+      args.ref,
+    )
+    if (args.dryRun) {
+      deps.log(`Dry-run publish-npm.yml (${publishRunId}) succeeded.`)
+      return { version: targetVersion, staged: [] }
+    }
+
+    const publishLog = deps.run('gh', [
+      'run',
+      'view',
+      String(publishRunId),
+      '--repo',
+      args.repo,
+      '--log',
     ])
-    deps.run('node', [
-      '.vowen/scripts/repository/commands.mts',
-      'check:release',
-    ])
-    deps.run('git', ['add', ...updatedPaths])
-    deps.run('git', ['commit', '-m', `chore(release): v${targetVersion}`])
-    deps.run('git', ['push', 'origin', args.ref])
+    staged = extractStageIds(publishLog)
+    assert(
+      staged.length >= packages.length && staged.length > 0,
+      `Expected at least ${packages.length} staged package(s), found ${staged.length}`,
+    )
+    for (const item of staged) {
+      deps.log(`Staged ${item.pkg}@${item.version} -> ${item.stageId}`)
+    }
+    for (const item of staged) {
+      deps.log(`Approving ${item.pkg}@${item.version} (${item.stageId})...`)
+      deps.run('pnpm', ['stage', 'approve', item.stageId])
+    }
+  } else {
+    releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
   }
 
-  const releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
-  deps.log(`Waiting for ci.yml on ${releaseSha}...`)
-  await waitForWorkflowRun(deps, args.repo, 'ci.yml', releaseSha, false, args.ref)
-
-  deps.log(
-    `Dispatching publish-npm.yml (dry_run=${String(args.dryRun)}) for v${targetVersion}...`,
-  )
-  deps.run('gh', [
-    'workflow',
-    'run',
-    'publish-npm.yml',
-    '--repo',
-    args.repo,
-    '--ref',
-    args.ref,
-    '-f',
-    'package=all',
-    '-f',
-    `dry_run=${String(args.dryRun)}`,
-  ])
-  const publishRunId = await waitForWorkflowRun(
-    deps,
-    args.repo,
-    'publish-npm.yml',
-    releaseSha,
-    false,
-    args.ref,
-  )
-  if (args.dryRun) {
-    deps.log(`Dry-run publish-npm.yml (${publishRunId}) succeeded.`)
-    return { version: targetVersion, staged: [] }
-  }
-
-  const publishLog = deps.run('gh', [
-    'run',
-    'view',
-    String(publishRunId),
-    '--repo',
-    args.repo,
-    '--log',
-  ])
-  const staged = extractStageIds(publishLog)
-  assert(
-    staged.length >= packages.length && staged.length > 0,
-    `Expected at least ${packages.length} staged package(s), found ${staged.length}`,
-  )
-  for (const item of staged) {
-    deps.log(`Staged ${item.pkg}@${item.version} -> ${item.stageId}`)
-  }
-  for (const item of staged) {
-    deps.log(`Approving ${item.pkg}@${item.version} (${item.stageId})...`)
-    deps.run('pnpm', ['stage', 'approve', item.stageId])
-  }
   const toVerify = new Set([
     ...packages.map(p => p.name),
     ...staged.map(s => s.pkg),
@@ -338,10 +362,40 @@ export async function runPublishNpm(
   }
 
   const tag = `v${targetVersion}`
-  deps.log(`Tagging and releasing ${tag} at ${releaseSha}...`)
-  deps.run('git', ['tag', '-a', tag, releaseSha, '-m', tag])
-  deps.run('git', ['push', 'origin', tag])
-  await waitForWorkflowRun(deps, args.repo, 'release-github.yml', tag, true)
+  const remoteTag = deps
+    .run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`])
+    .trim()
+  if (remoteTag.length > 0) {
+    deps.log(
+      `Tag ${tag} already exists on origin; dispatching release-github.yml...`,
+    )
+    deps.run('gh', [
+      'workflow',
+      'run',
+      'release-github.yml',
+      '--repo',
+      args.repo,
+      '--ref',
+      args.ref,
+      '-f',
+      `tag=${tag}`,
+      '-f',
+      'release=true',
+    ])
+    await waitForWorkflowRun(
+      deps,
+      args.repo,
+      'release-github.yml',
+      releaseSha,
+      false,
+      args.ref,
+    )
+  } else {
+    deps.log(`Tagging and releasing ${tag} at ${releaseSha}...`)
+    deps.run('git', ['tag', '-a', tag, releaseSha, '-m', tag])
+    deps.run('git', ['push', 'origin', tag])
+    await waitForWorkflowRun(deps, args.repo, 'release-github.yml', tag, true)
+  }
   deps.log(`Release ${tag} published on npm and GitHub.`)
   return { version: targetVersion, staged }
 }

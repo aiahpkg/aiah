@@ -15,6 +15,7 @@ describe('publish-npm orchestrator', () => {
         distTag: 'latest',
         dryRun: true,
         skipBump: false,
+        finish: false,
         repo: 'aiahpkg/aiah',
         ref: 'main',
       },
@@ -197,5 +198,102 @@ describe('publish-npm orchestrator', () => {
       runPublishNpm(parsePublishNpmArgs(['--skip-bump']), deps),
     ).rejects.toThrow('@aiah/node@0.2.0 is not live on npm after approval')
     expect(commands.some(c => c.startsWith('git tag'))).toBe(false)
+  })
+
+  it('dispatches release-github.yml when tag already exists from publish-npm.yml', async () => {
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.0' }),
+      ],
+    ])
+    const commands: string[] = []
+    const deps: PublishNpmDeps = {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => files.set(p, c),
+      run: (cmd, args) => {
+        commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'c'.repeat(40)
+        }
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          return `${'c'.repeat(40)}\trefs/tags/v0.2.1\n`
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([
+            {
+              databaseId: 77,
+              headSha: 'c'.repeat(40),
+              headBranch: 'main',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ])
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          return '+ @aiah/core@0.2.1 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+        }
+        return ''
+      },
+      verifyRegistry: async () => true,
+      sleep: async () => {},
+      log: () => {},
+    }
+
+    const res = await runPublishNpm(parsePublishNpmArgs([]), deps)
+    expect(res.version).toBe('0.2.1')
+    expect(commands.some(c => c.startsWith('git tag'))).toBe(false)
+    expect(commands).not.toContain('git push origin v0.2.1')
+    expect(commands).toContain(
+      'gh workflow run release-github.yml --repo aiahpkg/aiah --ref main -f tag=v0.2.1 -f release=true',
+    )
+  })
+
+  it('skips bump, CI, publish-npm, and approval when --finish is set', async () => {
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.1' }),
+      ],
+    ])
+    const commands: string[] = []
+    const deps: PublishNpmDeps = {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => files.set(p, c),
+      run: (cmd, args) => {
+        commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'd'.repeat(40)
+        }
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          return `${'d'.repeat(40)}\trefs/tags/v0.2.1\n`
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([
+            {
+              databaseId: 88,
+              headSha: 'd'.repeat(40),
+              headBranch: 'main',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ])
+        }
+        return ''
+      },
+      verifyRegistry: async () => true,
+      sleep: async () => {},
+      log: () => {},
+    }
+
+    const res = await runPublishNpm(parsePublishNpmArgs(['--finish']), deps)
+    expect(res.version).toBe('0.2.1')
+    expect(res.staged).toEqual([])
+    expect(commands.some(c => c.includes('ci.yml'))).toBe(false)
+    expect(commands.some(c => c.includes('publish-npm.yml'))).toBe(false)
+    expect(commands.some(c => c.startsWith('pnpm stage approve'))).toBe(false)
+    expect(commands).toContain(
+      'gh workflow run release-github.yml --repo aiahpkg/aiah --ref main -f tag=v0.2.1 -f release=true',
+    )
   })
 })

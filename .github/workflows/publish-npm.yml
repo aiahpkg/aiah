@@ -47,6 +47,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: publish-npm
+    outputs:
+      version: ${{ steps.pkg-version.outputs.version }}
     permissions:
       contents: read
       id-token: write
@@ -60,6 +62,10 @@ jobs:
 
       - name: Build packages
         run: pnpm run build
+
+      - name: Record release version
+        id: pkg-version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
 
       - name: Publish packages
         env:
@@ -81,3 +87,51 @@ jobs:
               (cd "$pkg_dir" && pnpm stage publish "${flags[@]}")
             fi
           done
+
+  tag-release:
+    name: Tag release commit
+    needs: [publish]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create or verify release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          TAG="v$VERSION"
+          STATUS=$(curl -s -o /tmp/tag-ref.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
+          if [ "$STATUS" = "200" ]; then
+            OBJ_TYPE=$(node -p "require('/tmp/tag-ref.json').object.type")
+            EXISTING=$(node -p "require('/tmp/tag-ref.json').object.sha")
+            if [ "$OBJ_TYPE" = "tag" ]; then
+              curl -sfS \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github+json" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/git/tags/$EXISTING" \
+                -o /tmp/tag-obj.json
+              EXISTING=$(node -p "require('/tmp/tag-obj.json').object.sha")
+            fi
+            if [ "$EXISTING" = "$GITHUB_SHA" ]; then
+              echo "Tag $TAG already points to $GITHUB_SHA."
+              exit 0
+            fi
+            echo "::error::Tag $TAG points to $EXISTING, expected $GITHUB_SHA." >&2
+            exit 1
+          fi
+          if [ "$STATUS" != "404" ]; then
+            echo "::error::Unexpected GitHub API status $STATUS checking tag $TAG." >&2
+            exit 1
+          fi
+          curl -sfS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs" \
+            -d "{\"ref\":\"refs/tags/$TAG\",\"sha\":\"$GITHUB_SHA\"}" > /dev/null
+          echo "Created tag $TAG -> $GITHUB_SHA"
+        shell: bash
