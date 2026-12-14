@@ -3016,6 +3016,8 @@ void aiah_main(unsigned magic, const unsigned *info) {
           unsigned draft_k = 0;
           int from_grammar_draft = 0;
           uint64_t grammar_forced_mask = 0ull;
+          int has_grammar_bonus = 0;
+          unsigned grammar_bonus_tok = 0u;
           int from_neural_draft = 0;
           unsigned mtp_ext_prefix = 0u;
           int fused_r_rem1 = 0;
@@ -3129,9 +3131,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
               // post-</think> hint draft (at forced r_rem == 0 or right after
               // emitting end_think_token).
               if (sampler_enabled && !last_grammar_miss) {
-                unsigned gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
-                                              __ATOMIC_ACQUIRE);
-                if (gk >= 1u) {
+                unsigned orig_gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
+                                                   __ATOMIC_ACQUIRE);
+                if (orig_gk >= 1u) {
+                  unsigned gk = orig_gk;
                   unsigned g_cap = max_k_cap;
                   if (gk > g_cap)
                     gk = g_cap;
@@ -3139,6 +3142,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     gk = SAMPLER_GRAMMAR_DRAFT_MAX;
                   for (unsigned di = 0; di < gk; di++)
                     draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
+                  if (orig_gk > gk && gk < SAMPLER_GRAMMAR_DRAFT_MAX) {
+                    grammar_bonus_tok = SAMPLER_GRAMMAR_DRAFT[gk];
+                    has_grammar_bonus = 1;
+                  }
                   draft_k = gk;
                   from_grammar_draft = 1;
                   if (!in_thinking) {
@@ -3150,6 +3157,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
                         (uint64_t)flo | ((uint64_t)fhi << 32);
                   }
                 }
+                __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                                 __ATOMIC_RELEASE);
+                __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
+                                 __ATOMIC_RELEASE);
+              } else if (sampler_enabled) {
                 __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
                                  __ATOMIC_RELEASE);
                 __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
@@ -3380,14 +3394,31 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 spec_prune_end = r_rem;
               }
             }
+            int applied_grammar_bonus = 0;
             if (!in_thinking && sampler_enabled) {
               uint64_t batch_mask =
                   (batch_n >= 64u) ? ~0ull : ((1ull << batch_n) - 1ull);
+              uint64_t draft_mask =
+                  (draft_k >= 64u) ? ~0ull : ((1ull << draft_k) - 1ull);
               uint64_t forced_mask = 0ull;
               if (from_grammar_draft) {
-                forced_mask = grammar_forced_mask & batch_mask;
-                if (mtp_ext_prefix > 0u && mtp_ext_prefix < 64u)
+                forced_mask = grammar_forced_mask & draft_mask;
+                if (mtp_ext_prefix > 0u && mtp_ext_prefix < 64u) {
                   forced_mask &= ((1ull << mtp_ext_prefix) - 1ull);
+                } else if (has_grammar_bonus && draft_k < 64u &&
+                           ((grammar_forced_mask >> draft_k) & 1ull) != 0ull) {
+                  forced_mask |= (1ull << draft_k);
+                  applied_grammar_bonus = 1;
+                }
+              }
+              if (!applied_grammar_bonus && !ignore_eos && draft_k >= 1u &&
+                  draft_k < 64u &&
+                  model_end_of_generation(draft[draft_k - 1u])) {
+                // sample_spec_once stops at or before draft[draft_k-1] when
+                // it is EOG (either an earlier slot mismatches or slot
+                // draft_k-1 matches EOG and breaks), so bonus slot draft_k is
+                // mathematically unreachable (strict 0-ULP parity).
+                forced_mask |= (1ull << draft_k);
               }
               if ((forced_mask & 1ull) != 0ull) {
                 skip_slot0_lm = 1;
@@ -3422,6 +3453,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                        &spec_best_val0);
               phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
             }
+            if (applied_grammar_bonus) {
+              argmax_out[draft_k] = grammar_bonus_tok;
+              nan_out[draft_k] = 0;
+            }
             mv_lm_forced_skip_mask = 0ull;
             mv_lm_subset_ids = (const uint32_t *)0;
             mv_lm_subset_count = 0u;
@@ -3435,8 +3470,9 @@ void aiah_main(unsigned magic, const unsigned *info) {
               guest_spec_events++;
               guest_spec_accepted += k - 1u;
             } else {
-              if (!spec_logits_dst && !nan_out[0] && !skip_slot0_lm) {
-                SAMPLER_LOGITS[argmax_out[0]] = spec_best_val0;
+              if (!spec_logits_dst && !nan_out[0] && argmax_out[0] < n_vocab) {
+                SAMPLER_LOGITS[argmax_out[0]] =
+                    skip_slot0_lm ? 0.0f : spec_best_val0;
               }
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
@@ -3464,7 +3500,10 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 spec_cooldown = 0u;
               else if (spec_cooldown > 0u)
                 spec_cooldown--;
-              last_grammar_miss = (from_grammar_draft && k == 1u) ? 1 : 0;
+              last_grammar_miss =
+                  (from_grammar_draft && k == 1u && accepted[0] != draft[0])
+                      ? 1
+                      : 0;
               if (k >= 6u)
                 spec_max_k = QWEN_SPEC_ROLLBACK_SLOTS;
               else if (k < 4u)
@@ -3618,6 +3657,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
         persist_hist_push(cur_token);
         unsigned spec_cooldown = 0u;
         unsigned spec_max_k = 7u;
+        int last_grammar_miss = 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
         unsigned last_spec_unique = 0u;
         unsigned self_spec_k = 3u;
@@ -3640,11 +3680,18 @@ void aiah_main(unsigned magic, const unsigned *info) {
           };
           unsigned draft[NGRAM_SPEC_MAX_DRAFT];
           unsigned draft_k = 0u;
+          int from_grammar_draft = 0;
+          uint64_t grammar_forced_mask = 0ull;
+          int has_grammar_bonus = 0;
+          unsigned grammar_bonus_tok = 0u;
           unsigned match_len = 0u;
           int from_persist = 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
           int from_self_spec = 0;
 #endif
+          int at_r_rem1 =
+              (in_thinking && end_think_token > 0u && end_think_token < n_vocab &&
+               reasoning_tokens + 1u == reasoning_budget);
           int can_spec =
               remain >= 2u && pos + 2u <= active_context &&
               (!sampler_enabled ||
@@ -3665,7 +3712,47 @@ void aiah_main(unsigned magic, const unsigned *info) {
             }
 #endif
             unsigned max_k = spec_max_k < max_k_cap ? spec_max_k : max_k_cap;
-            if (max_k >= 1u) {
+            if (sampler_enabled && !at_r_rem1 && !last_grammar_miss &&
+                max_k_cap >= 1u) {
+              unsigned orig_gk = __atomic_load_n(SAMPLER_GRAMMAR_DRAFT_COUNT,
+                                                 __ATOMIC_ACQUIRE);
+              if (orig_gk >= 1u) {
+                unsigned gk = orig_gk;
+                if (gk > max_k_cap)
+                  gk = max_k_cap;
+                if (gk > SAMPLER_GRAMMAR_DRAFT_MAX)
+                  gk = SAMPLER_GRAMMAR_DRAFT_MAX;
+                for (unsigned di = 0u; di < gk; di++)
+                  draft[di] = SAMPLER_GRAMMAR_DRAFT[di];
+                if (orig_gk > gk && gk < SAMPLER_GRAMMAR_DRAFT_MAX) {
+                  grammar_bonus_tok = SAMPLER_GRAMMAR_DRAFT[gk];
+                  has_grammar_bonus = 1;
+                }
+                draft_k = gk;
+                from_grammar_draft = 1;
+                if (!in_thinking) {
+                  uint32_t flo = __atomic_load_n(SAMPLER_GRAMMAR_FORCED_MASK_LO,
+                                                 __ATOMIC_ACQUIRE);
+                  uint32_t fhi = __atomic_load_n(SAMPLER_GRAMMAR_FORCED_MASK_HI,
+                                                 __ATOMIC_ACQUIRE);
+                  grammar_forced_mask = (uint64_t)flo | ((uint64_t)fhi << 32);
+                }
+              }
+              __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+              __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                               __ATOMIC_RELEASE);
+              __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
+                               __ATOMIC_RELEASE);
+            } else if (sampler_enabled) {
+              __atomic_store_n(SAMPLER_GRAMMAR_DRAFT_COUNT, 0u,
+                               __ATOMIC_RELEASE);
+              __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_LO, 0u,
+                               __ATOMIC_RELEASE);
+              __atomic_store_n(SAMPLER_GRAMMAR_FORCED_MASK_HI, 0u,
+                               __ATOMIC_RELEASE);
+            }
+            if (draft_k == 0u && max_k >= 1u) {
               unsigned cap_weak = spec_cooldown > 0u ? 2u : 3u;
               draft_k = lookup_ngram_draft(token_hist, hist_len, prompt_count,
                                            0, 0, max_k, max_k_cap, cap_weak,
@@ -3725,6 +3812,33 @@ void aiah_main(unsigned magic, const unsigned *info) {
                 (sampler_enabled && (sampler_write_logits || !in_thinking))
                     ? SAMPLER_LOGITS
                     : (float *)0;
+            int skip_slot0_lm = 0;
+            int applied_grammar_bonus = 0;
+            if (!in_thinking && sampler_enabled) {
+              uint64_t draft_mask =
+                  (draft_k >= 64u) ? ~0ull : ((1ull << draft_k) - 1ull);
+              uint64_t forced_mask = 0ull;
+              if (from_grammar_draft) {
+                forced_mask = grammar_forced_mask & draft_mask;
+                if (has_grammar_bonus && draft_k < 64u &&
+                    ((grammar_forced_mask >> draft_k) & 1ull) != 0ull) {
+                  forced_mask |= (1ull << draft_k);
+                  applied_grammar_bonus = 1;
+                }
+              }
+              if (!applied_grammar_bonus && !ignore_eos && draft_k >= 1u &&
+                  draft_k < 64u &&
+                  model_end_of_generation(draft[draft_k - 1u])) {
+                forced_mask |= (1ull << draft_k);
+              }
+              if ((forced_mask & 1ull) != 0ull) {
+                skip_slot0_lm = 1;
+                spec_logits_dst = (float *)0;
+              }
+              mv_lm_forced_skip_mask = forced_mask;
+            } else {
+              mv_lm_forced_skip_mask = 0ull;
+            }
             {
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_GEMMA4
               if (in_thinking && end_think_token > 0u &&
@@ -3749,6 +3863,11 @@ void aiah_main(unsigned magic, const unsigned *info) {
                                        (int)ignore_eos, &spec_best_val0);
               phase_cycles_add(PHASE_IDX_SPEC_VERIFY, aiah_rdtsc() - t_sv0);
             }
+            if (applied_grammar_bonus) {
+              argmax_out[draft_k] = grammar_bonus_tok;
+              nan_out[draft_k] = 0;
+            }
+            mv_lm_forced_skip_mask = 0ull;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             last_spec_unique = moe_last_batch_max_unique;
 #endif
@@ -3762,12 +3881,16 @@ void aiah_main(unsigned magic, const unsigned *info) {
               guest_spec_events++;
               guest_spec_accepted += k - 1u;
             } else {
-              if (!spec_logits_dst && !nan_out[0]) {
-                SAMPLER_LOGITS[argmax_out[0]] = spec_best_val0;
+              if (!spec_logits_dst && !nan_out[0] && argmax_out[0] < n_vocab) {
+                SAMPLER_LOGITS[argmax_out[0]] =
+                    skip_slot0_lm ? 0.0f : spec_best_val0;
               }
               k = verify_spec_sampler(batch_n, argmax_out, draft, nan_out,
                                       ignore_eos, accepted);
             }
+            last_grammar_miss =
+                (from_grammar_draft && k == 1u && accepted[0] != draft[0]) ? 1
+                                                                           : 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             if (from_self_spec) {
               self_spec_events++;
@@ -3834,6 +3957,7 @@ void aiah_main(unsigned magic, const unsigned *info) {
           } else {
             if (spec_cooldown > 0u)
               spec_cooldown--;
+            last_grammar_miss = 0;
 #if AIAH_MODEL_FAMILY == AIAH_MODEL_MOE
             last_spec_unique = 0u;
 #endif
@@ -3842,11 +3966,13 @@ void aiah_main(unsigned magic, const unsigned *info) {
                     ? SAMPLER_LOGITS
                     : (float *)0;
             model_argmax_valid = 0;
+            mv_lm_forced_skip_mask = 0ull;
             {
               uint64_t t_lm0 = aiah_rdtsc();
               model_forward(cur_token, pos++, 1);
               phase_cycles_add(PHASE_IDX_LM_HEAD, aiah_rdtsc() - t_lm0);
             }
+            mv_lm_forced_skip_mask = 0ull;
             cur_token = select_token(ignore_eos, sampler_enabled);
             if (sampler_enabled && in_thinking && end_think_token > 0u) {
               if (cur_token == end_think_token)

@@ -240,6 +240,7 @@ static pthread_cond_t g_idle_cond = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_idle_parked_cond = PTHREAD_COND_INITIALIZER;
 static int g_idle_active = 0;
 static int g_idle_parked = 0;
+static uint64_t g_idle_parked_mask = 0ULL;
 static int g_persistent = 0;
 static int g_high_ram_fd = -1;
 static uint8_t *g_low_ram = NULL;
@@ -277,9 +278,17 @@ struct kvm_pre_fault_memory {
 #define COW_PREFAULT_CHUNK_BYTES (4ULL * 1024ULL * 1024ULL)
 
 typedef struct {
-  int enabled;
-  int use_kvm_prefault;
+  int worker_id;
   int vcpu_fd;
+  int started;
+  pthread_t thread;
+} CowPrefaultWorker;
+
+typedef struct {
+  int enabled;
+  atomic_int use_kvm_prefault;
+  int num_workers;
+  int started_workers;
   uint64_t model_gpa;
   uint8_t *model_hva;
   uint64_t model_bytes;
@@ -288,7 +297,9 @@ typedef struct {
   uint64_t draft_bytes;
   int started;
   atomic_int stop;
-  pthread_t thread;
+  atomic_uint_fast64_t model_next_off;
+  atomic_uint_fast64_t draft_next_off;
+  CowPrefaultWorker workers[MAX_VCPUS];
 } CowPrefaultState;
 
 static CowPrefaultState g_cow_prefault;
@@ -3735,106 +3746,148 @@ static int wait_aps_parked_for_snapshot(void) {
 }
 
 #ifdef __linux__
-static int cow_prefault_range_kvm(int vcpu_fd, uint64_t gpa, uint64_t len,
+static int cow_prefault_chunk_kvm(int vcpu_fd, uint64_t gpa, uint64_t len,
                                   atomic_int *stop) {
-  uint64_t off = 0ULL;
-  while (off < len) {
-    if (atomic_load_explicit(stop, memory_order_acquire) != 0)
-      return 0;
-    uint64_t rem = len - off;
-    uint64_t chunk =
-        rem > COW_PREFAULT_CHUNK_BYTES ? COW_PREFAULT_CHUNK_BYTES : rem;
-    struct kvm_pre_fault_memory pf;
-    memset(&pf, 0, sizeof(pf));
-    pf.gpa = gpa + off;
-    pf.size = chunk;
-    int eagain_no_progress = 0;
-    while (pf.size > 0ULL &&
-           atomic_load_explicit(stop, memory_order_acquire) == 0) {
-      uint64_t before = pf.size;
-      int rc = ioctl(vcpu_fd, KVM_PRE_FAULT_MEMORY, &pf);
-      if (rc < 0) {
-        if (errno == EINTR)
-          continue;
-        if (errno == EAGAIN) {
-          if (pf.size < before) {
-            eagain_no_progress = 0;
-          } else if (++eagain_no_progress > 16) {
-            return -1;
-          }
-          continue;
+  if (vcpu_fd < 0 || len == 0ULL)
+    return 0;
+  struct kvm_pre_fault_memory pf;
+  memset(&pf, 0, sizeof(pf));
+  pf.gpa = gpa;
+  pf.size = len;
+  int eagain_no_progress = 0;
+  while (pf.size > 0ULL &&
+         atomic_load_explicit(stop, memory_order_acquire) == 0) {
+    uint64_t before = pf.size;
+    int rc = ioctl(vcpu_fd, KVM_PRE_FAULT_MEMORY, &pf);
+    if (rc < 0) {
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN) {
+        if (pf.size < before) {
+          eagain_no_progress = 0;
+        } else if (++eagain_no_progress > 16) {
+          return -1;
         }
-        return -1;
+        continue;
       }
-      eagain_no_progress = 0;
-      if (pf.size >= before)
-        break;
+      return -1;
     }
-    off += chunk;
+    eagain_no_progress = 0;
+    if (pf.size >= before)
+      break;
   }
   return 0;
 }
 
-static int cow_prefault_range_madv(uint8_t *hva, uint64_t len,
+static int cow_prefault_chunk_madv(uint8_t *hva, uint64_t len,
                                    atomic_int *stop) {
   if (hva == NULL || len == 0ULL)
     return 0;
-  uint64_t off = 0ULL;
-  while (off < len) {
-    if (atomic_load_explicit(stop, memory_order_acquire) != 0)
+  while (atomic_load_explicit(stop, memory_order_acquire) == 0) {
+    if (madvise(hva, (size_t)len, MADV_POPULATE_READ) == 0)
       return 0;
-    uint64_t rem = len - off;
-    size_t chunk = (size_t)(rem > COW_PREFAULT_CHUNK_BYTES
-                                ? COW_PREFAULT_CHUNK_BYTES
-                                : rem);
-    if (madvise(hva + off, chunk, MADV_POPULATE_READ) < 0) {
-      if (errno == EINTR)
-        continue;
-      return -1;
-    }
-    off += (uint64_t)chunk;
+    if (errno == EINTR)
+      continue;
+    return -1;
   }
   return 0;
 }
 
+static int cow_prefault_wait_ap_ready(int worker_id, atomic_int *stop) {
+  if (worker_id <= 0)
+    return 1;
+  if (worker_id >= 64)
+    return 0;
+  uint64_t bit = 1ULL << (unsigned)worker_id;
+  struct timespec deadline;
+  if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+    return 0;
+  deadline.tv_nsec += 20000000L;
+  if (deadline.tv_nsec >= 1000000000L) {
+    deadline.tv_sec += 1;
+    deadline.tv_nsec -= 1000000000L;
+  }
+  pthread_mutex_lock(&g_idle_lock);
+  while (g_idle_active && (g_idle_parked_mask & bit) == 0ULL &&
+         atomic_load_explicit(stop, memory_order_acquire) == 0 &&
+         !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
+    int rc = pthread_cond_timedwait(&g_idle_parked_cond, &g_idle_lock,
+                                    &deadline);
+    if (rc == ETIMEDOUT)
+      break;
+  }
+  int ready =
+      (g_idle_active && (g_idle_parked_mask & bit) != 0ULL &&
+       atomic_load_explicit(stop, memory_order_acquire) == 0 &&
+       !atomic_load_explicit(&g_stop_flag, memory_order_acquire));
+  pthread_mutex_unlock(&g_idle_lock);
+  return ready;
+}
+
+static void cow_prefault_region_worker(CowPrefaultState *st, int vcpu_fd,
+                                       int *allow_kvm_io, uint64_t gpa,
+                                       uint8_t *hva, uint64_t total_bytes,
+                                       atomic_uint_fast64_t *next_off) {
+  if (total_bytes == 0ULL)
+    return;
+  while (atomic_load_explicit(&st->stop, memory_order_acquire) == 0) {
+    uint64_t off = atomic_fetch_add_explicit(
+        next_off, COW_PREFAULT_CHUNK_BYTES, memory_order_relaxed);
+    if (off >= total_bytes)
+      break;
+    uint64_t rem = total_bytes - off;
+    uint64_t chunk =
+        rem > COW_PREFAULT_CHUNK_BYTES ? COW_PREFAULT_CHUNK_BYTES : rem;
+    int use_kvm =
+        (*allow_kvm_io != 0) &&
+        (atomic_load_explicit(&st->use_kvm_prefault, memory_order_relaxed) !=
+         0);
+    if (use_kvm) {
+      if (cow_prefault_chunk_kvm(vcpu_fd, gpa + off, chunk, &st->stop) < 0) {
+        int err = errno;
+        if (err != EBUSY && err != EAGAIN) {
+          atomic_store_explicit(&st->use_kvm_prefault, 0, memory_order_relaxed);
+        }
+        *allow_kvm_io = 0;
+        if (hva != NULL) {
+          (void)cow_prefault_chunk_madv(hva + off, chunk, &st->stop);
+        }
+      }
+    } else if (hva != NULL) {
+      (void)cow_prefault_chunk_madv(hva + off, chunk, &st->stop);
+    }
+  }
+}
+
 static void *cow_prefault_worker(void *arg) {
-  CowPrefaultState *st = (CowPrefaultState *)arg;
+  CowPrefaultWorker *w = (CowPrefaultWorker *)arg;
+  CowPrefaultState *st = &g_cow_prefault;
   sigset_t usr1_set;
   sigemptyset(&usr1_set);
   sigaddset(&usr1_set, SIGUSR1);
   (void)pthread_sigmask(SIG_UNBLOCK, &usr1_set, NULL);
-  if (g_avail_cpus > 1u) {
+  if (g_avail_cpus > 0u) {
     cpu_set_t set;
     CPU_ZERO(&set);
-    for (size_t c = 1u; c < g_avail_cpus; c++) {
-      CPU_SET(g_cpu_ids[c], &set);
-    }
+    CPU_SET(g_cpu_ids[(size_t)w->worker_id % g_avail_cpus], &set);
     (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
   }
-  int use_kvm = st->use_kvm_prefault;
-  if (st->model_bytes > 0ULL) {
-    if (use_kvm) {
-      if (cow_prefault_range_kvm(st->vcpu_fd, st->model_gpa, st->model_bytes,
-                                 &st->stop) < 0) {
-        use_kvm = 0;
-        (void)cow_prefault_range_madv(st->model_hva, st->model_bytes,
-                                      &st->stop);
-      }
-    } else {
-      (void)cow_prefault_range_madv(st->model_hva, st->model_bytes, &st->stop);
-    }
+  int allow_kvm =
+      (atomic_load_explicit(&st->use_kvm_prefault, memory_order_relaxed) != 0 &&
+       w->vcpu_fd >= 0);
+  if (allow_kvm && w->worker_id > 0) {
+    if (!cow_prefault_wait_ap_ready(w->worker_id, &st->stop))
+      allow_kvm = 0;
   }
-  if (st->draft_bytes > 0ULL &&
-      atomic_load_explicit(&st->stop, memory_order_acquire) == 0) {
-    if (use_kvm) {
-      if (cow_prefault_range_kvm(st->vcpu_fd, st->draft_gpa, st->draft_bytes,
-                                 &st->stop) < 0) {
-        (void)cow_prefault_range_madv(st->draft_hva, st->draft_bytes,
-                                      &st->stop);
-      }
-    } else {
-      (void)cow_prefault_range_madv(st->draft_hva, st->draft_bytes, &st->stop);
-    }
+  if (atomic_load_explicit(&st->stop, memory_order_acquire) != 0)
+    return NULL;
+  cow_prefault_region_worker(st, w->vcpu_fd, &allow_kvm, st->model_gpa,
+                             st->model_hva, st->model_bytes,
+                             &st->model_next_off);
+  if (atomic_load_explicit(&st->stop, memory_order_acquire) == 0) {
+    cow_prefault_region_worker(st, w->vcpu_fd, &allow_kvm, st->draft_gpa,
+                               st->draft_hva, st->draft_bytes,
+                               &st->draft_next_off);
   }
   return NULL;
 }
@@ -3842,9 +3895,26 @@ static void *cow_prefault_worker(void *arg) {
 static void start_cow_prefault_if_needed(void) {
   if (!g_cow_prefault.enabled || g_cow_prefault.started)
     return;
+  int n = g_cow_prefault.num_workers;
+  if (n < 1)
+    n = 1;
+  if (n > MAX_VCPUS)
+    n = MAX_VCPUS;
   atomic_store_explicit(&g_cow_prefault.stop, 0, memory_order_release);
-  if (pthread_create(&g_cow_prefault.thread, NULL, cow_prefault_worker,
-                     &g_cow_prefault) == 0) {
+  atomic_store_explicit(&g_cow_prefault.model_next_off, 0ULL,
+                        memory_order_release);
+  atomic_store_explicit(&g_cow_prefault.draft_next_off, 0ULL,
+                        memory_order_release);
+  g_cow_prefault.started_workers = 0;
+  for (int i = 0; i < n; i++) {
+    g_cow_prefault.workers[i].started = 0;
+    if (pthread_create(&g_cow_prefault.workers[i].thread, NULL,
+                       cow_prefault_worker, &g_cow_prefault.workers[i]) == 0) {
+      g_cow_prefault.workers[i].started = 1;
+      g_cow_prefault.started_workers++;
+    }
+  }
+  if (g_cow_prefault.started_workers > 0) {
     g_cow_prefault.started = 1;
   } else {
     g_cow_prefault.enabled = 0;
@@ -3855,8 +3925,24 @@ static void stop_cow_prefault(void) {
   if (!g_cow_prefault.started)
     return;
   atomic_store_explicit(&g_cow_prefault.stop, 1, memory_order_release);
-  (void)pthread_kill(g_cow_prefault.thread, SIGUSR1);
-  (void)pthread_join(g_cow_prefault.thread, NULL);
+  pthread_mutex_lock(&g_idle_lock);
+  pthread_cond_broadcast(&g_idle_parked_cond);
+  pthread_mutex_unlock(&g_idle_lock);
+  int n = g_cow_prefault.num_workers;
+  if (n > MAX_VCPUS)
+    n = MAX_VCPUS;
+  for (int i = 0; i < n; i++) {
+    if (g_cow_prefault.workers[i].started) {
+      (void)pthread_kill(g_cow_prefault.workers[i].thread, SIGUSR1);
+    }
+  }
+  for (int i = 0; i < n; i++) {
+    if (g_cow_prefault.workers[i].started) {
+      (void)pthread_join(g_cow_prefault.workers[i].thread, NULL);
+      g_cow_prefault.workers[i].started = 0;
+    }
+  }
+  g_cow_prefault.started_workers = 0;
   g_cow_prefault.started = 0;
   g_cow_prefault.enabled = 0;
 }
@@ -4015,11 +4101,15 @@ static void *vcpu_loop(void *arg) {
         } else if (op == 1u) {
           pthread_mutex_lock(&g_idle_lock);
           g_idle_parked++;
-          if (g_idle_parked >= g_num_vcpus - 1) {
-            pthread_cond_broadcast(&g_idle_parked_cond);
+          if (ctx->id >= 0 && ctx->id < 64) {
+            g_idle_parked_mask |= (1ULL << (unsigned)ctx->id);
           }
+          pthread_cond_broadcast(&g_idle_parked_cond);
           while (g_idle_active && !atomic_load_explicit(&g_stop_flag, memory_order_acquire)) {
             pthread_cond_wait(&g_idle_cond, &g_idle_lock);
+          }
+          if (ctx->id >= 0 && ctx->id < 64) {
+            g_idle_parked_mask &= ~(1ULL << (unsigned)ctx->id);
           }
           g_idle_parked--;
           pthread_mutex_unlock(&g_idle_lock);
@@ -5235,10 +5325,23 @@ int main(int argc, char **argv) {
     const char *disable_pf = getenv("AIAH_KVM_DISABLE_COW_PREFAULT");
     if (disable_pf == NULL || strcmp(disable_pf, "1") != 0) {
       g_cow_prefault.enabled = 1;
-      g_cow_prefault.use_kvm_prefault =
+      int has_kvm_pf =
           (ioctl(vm_fd, KVM_CHECK_EXTENSION, KVM_CAP_PRE_FAULT_MEMORY) > 0) ? 1
                                                                             : 0;
-      g_cow_prefault.vcpu_fd = g_vcpus[0].vcpu_fd;
+      atomic_init(&g_cow_prefault.use_kvm_prefault, has_kvm_pf);
+      int pf_workers = vcpus;
+      if (pf_workers < 1)
+        pf_workers = 1;
+      if (pf_workers > MAX_VCPUS)
+        pf_workers = MAX_VCPUS;
+      if (g_avail_cpus > 0u && (size_t)pf_workers > g_avail_cpus)
+        pf_workers = (int)g_avail_cpus;
+      g_cow_prefault.num_workers = pf_workers;
+      for (int i = 0; i < pf_workers; i++) {
+        g_cow_prefault.workers[i].worker_id = i;
+        g_cow_prefault.workers[i].vcpu_fd = g_vcpus[i].vcpu_fd;
+        g_cow_prefault.workers[i].started = 0;
+      }
       g_cow_prefault.model_gpa = model_base;
       g_cow_prefault.model_hva = (uint8_t *)model_ptr;
       g_cow_prefault.model_bytes = mapped_bytes;
@@ -5248,6 +5351,8 @@ int main(int argc, char **argv) {
         g_cow_prefault.draft_bytes = draft_map_bytes;
       }
       atomic_init(&g_cow_prefault.stop, 0);
+      atomic_init(&g_cow_prefault.model_next_off, 0ULL);
+      atomic_init(&g_cow_prefault.draft_next_off, 0ULL);
     }
 #endif
     // Saved BSP RIP points at outl(0u, 0xf5) (Linux KVM advances RIP in

@@ -320,11 +320,21 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
 
     // Guard against stale non-zero bytes in non-anonymous buffers, dangling read tasks
     // on partial allocation failure, cumulative preload budget overflow, and unbounded
-    // EAGAIN spinning in KVM_PRE_FAULT_MEMORY.
+    // EAGAIN spinning in parallel multi-vCPU KVM_PRE_FAULT_MEMORY.
     expect(kvmSource).toContain('zero_backed_limit')
     expect(kvmSource).toContain('saved_num_tasks')
     expect(kvmSource).toContain('eagain_no_progress')
-    expect(kvmSource).toContain('pthread_kill(g_cow_prefault.thread, SIGUSR1)')
+    expect(kvmSource).toContain(
+      'pthread_kill(g_cow_prefault.workers[i].thread, SIGUSR1)',
+    )
+    expect(kvmSource).toContain('g_vcpus[i].vcpu_fd')
+    expect(kvmSource).toContain('cow_prefault_wait_ap_ready')
+    expect(kvmSource).toContain('g_idle_parked_mask')
+    expect(kvmSource).not.toContain('worker_id == 0 || (err != EBUSY')
+    expect(kvmSource).toContain('model_next_off')
+    expect(kvmSource).toContain('draft_next_off')
+    expect(kvmSource).toContain('cow_prefault_chunk_kvm')
+    expect(kvmSource).toContain('cow_prefault_chunk_madv')
 
     // Idle-window background EPT prefaulting starts ONLY inside
     // persistent_wait_for_go() (after guest-ready) and joins before returning to KVM_RUN.
@@ -435,5 +445,62 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
       env: { AIAH_METAL_REPACK_CACHE: cacheFile },
     })
     expect(argsOf(envCacheAdapter)).toContain('--repack-cache')
+  })
+
+  it('extends single-request grammar-forced lm_skip_mask and single-slot/full-skip fast paths across qwen35, gemma4, moe, and main.c', () => {
+    const readKernel = (name: string) =>
+      readFileSync(
+        fileURLToPath(
+          new URL(
+            `../../../../scripts/boot/metal/kernel/${name}`,
+            import.meta.url,
+          ),
+        ),
+        'utf8',
+      )
+    const qwenSource = readKernel('qwen35.c')
+    const gemmaSource = readKernel('gemma4.c')
+    const moeSource = readKernel('moe_model.c')
+    const mainSource = readKernel('main.c')
+
+    // Qwen3.5 generalizes single-unforced-slot fast path + skips prepare_q8 on forced slots.
+    expect(qwenSource).toContain('mfb_single_lm_slot')
+    expect(qwenSource).toContain(
+      '(unforced_mask & (unforced_mask - 1ull)) == 0ull',
+    )
+    expect(qwenSource).toContain(
+      'uint64_t forced_skip = mv_lm_forced_skip_mask;',
+    )
+
+    // Gemma 4 and MoE single-request model_forward_batch_spec honor mv_lm_forced_skip_mask
+    // with full LM-head skip (mode = 0), single-unforced-slot (mode = 1), and partial slot_prune.
+    for (const src of [gemmaSource, moeSource]) {
+      expect(src).toContain(
+        'uint64_t lm_skip = mv_lm_forced_skip_mask & batch_mask;',
+      )
+      expect(src).toContain('single_lm_slot')
+      expect(src).toContain('(unforced_mask & (unforced_mask - 1ull)) == 0ull')
+      expect(src).toContain('& ~lm_skip')
+    }
+
+    // main.c wires grammar_forced_mask, truncated grammar_bonus_tok, and EOG bonus-slot skip
+    // across both Qwen3.5 and Gemma4/MoE single-request spec_verify loops.
+    expect(
+      mainSource.match(/grammar_bonus_tok/g)?.length ?? 0,
+    ).toBeGreaterThanOrEqual(4)
+    expect(
+      mainSource.match(/applied_grammar_bonus/g)?.length ?? 0,
+    ).toBeGreaterThanOrEqual(6)
+    expect(
+      mainSource.match(/!applied_grammar_bonus && !ignore_eos/g)?.length ?? 0,
+    ).toBe(2)
+    expect(
+      mainSource.match(
+        /from_grammar_draft && k == 1u && accepted\[0\] != draft\[0\]/g,
+      )?.length ?? 0,
+    ).toBe(2)
+    expect(
+      mainSource.match(/mv_lm_forced_skip_mask = forced_mask;/g)?.length ?? 0,
+    ).toBe(2)
   })
 })

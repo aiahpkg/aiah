@@ -3281,6 +3281,7 @@ typedef struct {
   unsigned batch_n;
   unsigned start_pos;
   int mode; // 0 = layers only, 1 = 1-tok LM, 2 = spec LM, 3 = top-2 draft LM
+  unsigned single_lm_slot;
   unsigned draft_top_k;
   int draft_ignore_eos;
   const MultiReqSpecPlan *multireq_plan;
@@ -3907,8 +3908,11 @@ static void moe_forward_batch_worker(unsigned tid) {
   // 11. Inline LM head inside the SAME epoch (0 extra epoch dispatches).
   if (mode == 1) {
     Tensor lm = moe_lm_head_tensor();
+    unsigned single_slot = moe_batch_ctx.single_lm_slot;
+    if (single_slot >= batch_n)
+      single_slot = batch_n - 1u;
     if (tid == 0u) {
-      rms_norm(moe_normed[0], moe_x[batch_n - 1u], tensor_f32(moe_output_norm),
+      rms_norm(moe_normed[0], moe_x[single_slot], tensor_f32(moe_output_norm),
                hidden, moe_rms_eps);
       moe_prepare_slot_for_type(lm.type, moe_normed[0], 0u, lm.width, 1u);
       model_argmax_valid = 0;
@@ -3933,10 +3937,14 @@ static void moe_forward_batch_worker(unsigned tid) {
   } else if (mode == 2) {
     Tensor lm = moe_spec_lm_t;
     const float *on_w = tensor_f32(moe_output_norm);
+    uint64_t pre_skip =
+        moe_spec_lm_multireq_prune_mode ? moe_spec_lm_slot_prune : 0ull;
     for (;;) {
       unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
       if (b >= batch_n)
         break;
+      if ((pre_skip >> b) & 1ull)
+        continue;
       rms_norm(moe_normed[b], moe_x[b], on_w, hidden, moe_rms_eps);
       moe_prepare_batch_slot_for_type(lm.type, moe_normed[b], b, lm.width);
     }
@@ -3963,6 +3971,7 @@ static void model_forward(unsigned token, unsigned pos, int compute_logits) {
   moe_batch_ctx.batch_n = 1u;
   moe_batch_ctx.start_pos = pos;
   moe_batch_ctx.mode = compute_logits ? 1 : 0;
+  moe_batch_ctx.single_lm_slot = 0u;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
   moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
@@ -3982,6 +3991,7 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned batch_n,
   moe_batch_ctx.batch_n = batch_n;
   moe_batch_ctx.start_pos = start_pos;
   moe_batch_ctx.mode = compute_last_logits ? 1 : 0;
+  moe_batch_ctx.single_lm_slot = batch_n - 1u;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
   moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
@@ -4010,11 +4020,83 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   if (batch_n == 0u || batch_n > MOE_MAX_BATCH_MODEL ||
       start_pos + batch_n > moe_active_context)
     fail();
+  uint64_t batch_mask = (batch_n >= 64u) ? ~0ull : ((1ull << batch_n) - 1ull);
+  uint64_t lm_skip = mv_lm_forced_skip_mask & batch_mask;
+  mv_lm_forced_skip_mask = 0ull;
+  if ((lm_skip & 1ull) != 0ull)
+    slot0_logits = (float *)0;
+  uint64_t unforced_mask = batch_mask & ~lm_skip;
+  if (unforced_mask == 0ull) {
+    moe_spec_prune_cap = 0xffffffffu;
+    moe_batch_ctx.tokens = tokens;
+    moe_batch_ctx.batch_n = batch_n;
+    moe_batch_ctx.start_pos = start_pos;
+    moe_batch_ctx.mode = 0;
+    moe_batch_ctx.single_lm_slot = batch_n - 1u;
+    moe_batch_ctx.draft_top_k = 0u;
+    moe_batch_ctx.draft_ignore_eos = 0;
+    moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+    model_argmax_valid = 0;
+    mv_argmax_lock = 0u;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(moe_forward_batch_worker);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    }
+    if (slot0_best_val_out)
+      *slot0_best_val_out = 0.0f;
+    return;
+  }
+  if ((unforced_mask & (unforced_mask - 1ull)) == 0ull) {
+    unsigned only_slot = (unsigned)__builtin_ctzll(unforced_mask);
+    float *saved_logits_dst = model_logits_dst;
+    int saved_ignore_eos = model_argmax_ignore_eos;
+    moe_spec_prune_cap = 0xffffffffu;
+    model_logits_dst = (only_slot == 0u) ? slot0_logits : (float *)0;
+    model_argmax_ignore_eos = ignore_eos;
+    moe_batch_ctx.tokens = tokens;
+    moe_batch_ctx.batch_n = batch_n;
+    moe_batch_ctx.start_pos = start_pos;
+    moe_batch_ctx.mode = 1;
+    moe_batch_ctx.single_lm_slot = only_slot;
+    moe_batch_ctx.draft_top_k = 0u;
+    moe_batch_ctx.draft_ignore_eos = 0;
+    moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+    model_argmax_valid = 0;
+    mv_argmax_lock = 0u;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(moe_forward_batch_worker);
+    model_logits_dst = saved_logits_dst;
+    model_argmax_ignore_eos = saved_ignore_eos;
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (b == only_slot)
+        continue;
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    }
+    if (argmax_out)
+      argmax_out[only_slot] = model_argmax_valid ? model_argmax_id : 0u;
+    if (nan_out)
+      nan_out[only_slot] = model_argmax_has_nan;
+    if (slot0_best_val_out) {
+      *slot0_best_val_out =
+          (only_slot == 0u && model_argmax_valid) ? model_argmax_val : 0.0f;
+    }
+    return;
+  }
   Tensor lm = moe_lm_head_tensor();
   moe_batch_ctx.tokens = tokens;
   moe_batch_ctx.batch_n = batch_n;
   moe_batch_ctx.start_pos = start_pos;
   moe_batch_ctx.mode = 2;
+  moe_batch_ctx.single_lm_slot = batch_n - 1u;
   moe_batch_ctx.draft_top_k = 0u;
   moe_batch_ctx.draft_ignore_eos = 0;
   moe_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
@@ -4029,9 +4111,9 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   moe_spec_prune_cap = 0xffffffffu;
   moe_spec_lm_prune_start = p_start;
   moe_spec_lm_prune_end = p_end;
-  moe_spec_lm_multireq_prune_mode = 0;
+  moe_spec_lm_multireq_prune_mode = (lm_skip != 0ull) ? 1 : 0;
   moe_spec_lm_active_limit = batch_n;
-  moe_spec_lm_slot_prune = 0ull;
+  moe_spec_lm_slot_prune = lm_skip;
   for (unsigned b = 0u; b < batch_n; b++) {
     moe_spec_prune_suffix_mask[b] = 0ull;
     moe_spec_draft_tok[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
@@ -4042,6 +4124,15 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     moe_spec_found[b] = 0;
     moe_spec_has_nan[b] = 0;
   }
+  if (lm_skip != 0ull && p_start < p_end) {
+    for (unsigned b = p_start; b < p_end; b++) {
+      if ((lm_skip >> b) & 1ull)
+        continue;
+      uint64_t smask =
+          (((1ull << (batch_n - 1u - b)) - 1ull) << (b + 1u)) & ~lm_skip;
+      moe_spec_prune_suffix_mask[b] = smask;
+    }
+  }
   model_argmax_valid = 0;
   mv_argmax_lock = 0u;
   ap_bar_count = 0u;
@@ -4049,13 +4140,22 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   run_parallel_tid(moe_forward_batch_worker);
 
   for (unsigned b = 0u; b < batch_n; b++) {
-    if (argmax_out)
-      argmax_out[b] = moe_spec_best_id[b];
-    if (nan_out)
-      nan_out[b] = moe_spec_has_nan[b];
+    if ((lm_skip >> b) & 1ull) {
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    } else {
+      if (argmax_out)
+        argmax_out[b] = moe_spec_best_id[b];
+      if (nan_out)
+        nan_out[b] = moe_spec_has_nan[b];
+    }
   }
-  if (slot0_best_val_out)
-    *slot0_best_val_out = moe_spec_found[0] ? moe_spec_best_v[0] : 0.0f;
+  if (slot0_best_val_out) {
+    *slot0_best_val_out =
+        (!(lm_skip & 1ull) && moe_spec_found[0]) ? moe_spec_best_v[0] : 0.0f;
+  }
 }
 
 static __attribute__((unused)) unsigned model_multireq_max_slot_tokens(void) {

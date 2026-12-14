@@ -6253,6 +6253,7 @@ static unsigned mfb_batch_n;
 static unsigned mfb_start_pos;
 static int mfb_compute_lm_head;
 static int mfb_skip_slot0_lm;
+static unsigned mfb_single_lm_slot;
 
 // Persistent single-epoch batched forward worker: executes parallel embedding
 // dequant + RoPE sincos precompute + all 32 layers + optional speculative LM
@@ -6399,10 +6400,15 @@ static void model_forward_batch_worker(unsigned tid) {
     // A6 fused trailing prompt token LM head: identical to model_forward(..., 1).
     // Uses i8 act_q8_k via track=1 (dot_q6_k_4rows_strided_avx512_vnni / avx2:
     // -16% Ice Lake / -30% Zen 3 vs slot0_u8 with 0-ULP identical arithmetic).
+    unsigned target_slot = mfb_single_lm_slot;
+    if (target_slot >= batch_n)
+      target_slot = batch_n - 1u;
     if (qwen_capture_h_f16) {
       const float *on = tensor_f32(qwen_output_norm);
       float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
-      for (unsigned b = tid; b + 1u < batch_n; b += nw) {
+      for (unsigned b = tid; b < batch_n; b += nw) {
+        if (b == target_slot)
+          continue;
         unsigned pb = start_pos + b;
         if (pb < qwen_capture_h_max) {
           rms_norm(norm_tmp, x_batch[b], on, QWEN_HIDDEN, QWEN_RMS_EPS);
@@ -6412,12 +6418,11 @@ static void model_forward_batch_worker(unsigned tid) {
       }
     }
     if (tid == 0u) {
-      unsigned last = batch_n - 1u;
-      rms_norm(normed_buf, x_batch[last], tensor_f32(qwen_output_norm),
+      rms_norm(normed_buf, x_batch[target_slot], tensor_f32(qwen_output_norm),
                QWEN_HIDDEN, QWEN_RMS_EPS);
-      if (qwen_capture_h_f16 && start_pos + last < qwen_capture_h_max) {
+      if (qwen_capture_h_f16 && start_pos + target_slot < qwen_capture_h_max) {
         store_kv_f16(
-            qwen_capture_h_f16 + (size_t)(start_pos + last) * QWEN_HIDDEN,
+            qwen_capture_h_f16 + (size_t)(start_pos + target_slot) * QWEN_HIDDEN,
             normed_buf, QWEN_HIDDEN);
       }
       prepare_input_for_type(qwen_embeddings.type, normed_buf,
@@ -6444,41 +6449,35 @@ static void model_forward_batch_worker(unsigned tid) {
       quant_batch_u8_act = 1;
     const float *on = tensor_f32(qwen_output_norm);
     int skip0 = mfb_skip_slot0_lm;
+    uint64_t forced_skip = mv_lm_forced_skip_mask;
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
     for (unsigned b = tid; b < batch_n; b += nw) {
+      int need_cap =
+          (qwen_capture_h_f16 != (uint16_t *)0 && start_pos + b < qwen_capture_h_max);
+      int need_lm = (!skip0 || b > 0u) &&
+                    (((forced_skip >> (skip0 ? (b - 1u) : b)) & 1ull) == 0ull);
+      if (!need_lm && !need_cap)
+        continue;
       rms_norm(norm_tmp, x_batch[b], on, QWEN_HIDDEN, QWEN_RMS_EPS);
-      if (qwen_capture_h_f16 && start_pos + b < qwen_capture_h_max) {
+      if (need_cap) {
         store_kv_f16(
             qwen_capture_h_f16 + (size_t)(start_pos + b) * QWEN_HIDDEN,
             norm_tmp, QWEN_HIDDEN);
       }
-      if (!skip0) {
-        if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
-          prepare_q8_0_batch_slot(norm_tmp, b, QWEN_HIDDEN);
-          if (b == 0u) {
-            prepare_q8_0(norm_tmp, QWEN_HIDDEN);
-            mv_lm_slot0_has_i8 = 0;
-          }
-        } else {
-          prepare_q8_k_batch_slot_mode(norm_tmp, b, QWEN_HIDDEN, lm_u8);
-          if (b == 0u) {
-            prepare_q8_k(norm_tmp, QWEN_HIDDEN);
-            mv_lm_slot0_has_i8 = 1;
-          }
+      if (!need_lm)
+        continue;
+      unsigned lm_b = skip0 ? (b - 1u) : b;
+      if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
+        prepare_q8_0_batch_slot(norm_tmp, lm_b, QWEN_HIDDEN);
+        if (lm_b == 0u) {
+          prepare_q8_0(norm_tmp, QWEN_HIDDEN);
+          mv_lm_slot0_has_i8 = 0;
         }
-      } else if (b > 0u) {
-        if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
-          prepare_q8_0_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
-          if (b == 1u) {
-            prepare_q8_0(norm_tmp, QWEN_HIDDEN);
-            mv_lm_slot0_has_i8 = 0;
-          }
-        } else {
-          prepare_q8_k_batch_slot_mode(norm_tmp, b - 1u, QWEN_HIDDEN, lm_u8);
-          if (b == 1u) {
-            prepare_q8_k(norm_tmp, QWEN_HIDDEN);
-            mv_lm_slot0_has_i8 = 1;
-          }
+      } else {
+        prepare_q8_k_batch_slot_mode(norm_tmp, lm_b, QWEN_HIDDEN, lm_u8);
+        if (lm_b == 0u) {
+          prepare_q8_k(norm_tmp, QWEN_HIDDEN);
+          mv_lm_slot0_has_i8 = 1;
         }
       }
     }
@@ -6532,6 +6531,7 @@ AIAH_API void model_forward_batch_last_logits_cp(const unsigned *tokens,
   mfb_tokens = tokens;
   mfb_batch_n = batch_n;
   mfb_start_pos = start_pos;
+  mfb_single_lm_slot = batch_n - 1u;
   mfb_compute_lm_head = 2;
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
@@ -6872,15 +6872,18 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
       *slot0_best_val_out = 0.0f;
     return;
   }
-  if (skip0 && unforced_mask == (1ull << (batch_n - 1u))) {
+  if ((unforced_mask & (unforced_mask - 1ull)) == 0ull &&
+      mv_lm_subset_count == 0u) {
+    unsigned only_slot = (unsigned)__builtin_ctzll(unforced_mask);
     float *saved_logits_dst = model_logits_dst;
     int saved_ignore_eos = model_argmax_ignore_eos;
-    model_logits_dst = (float *)0;
+    model_logits_dst = (only_slot == 0u) ? slot0_logits : (float *)0;
     model_argmax_ignore_eos = ignore_eos;
     mv_lm_forced_skip_mask = 0ull;
     mv_lm_subset_ids = (const uint32_t *)0;
     mv_lm_subset_count = 0u;
     mfb_skip_slot0_lm = 0;
+    mfb_single_lm_slot = only_slot;
     mfb_compute_lm_head = 2;
     ap_bar_count = 0u;
     ap_bar_sense = 0u;
@@ -6891,20 +6894,25 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     dn_restore_state_src = (const float *)0;
     dn_restore_conv_src = (const float *)0;
     qwen_spec_record = 0;
-    for (unsigned b = 0u; b + 1u < batch_n; b++) {
-      argmax_out[b] = draft_tokens[b];
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (b == only_slot)
+        continue;
+      argmax_out[b] =
+          (draft_tokens && b + 1u < batch_n) ? draft_tokens[b] : 0u;
       nan_out[b] = 0;
       mv_lm_slot_margin[b] = 0.0f;
     }
-    argmax_out[batch_n - 1u] = model_argmax_valid ? model_argmax_id : 0u;
-    nan_out[batch_n - 1u] = model_argmax_has_nan;
-    mv_lm_slot_margin[batch_n - 1u] =
+    argmax_out[only_slot] = model_argmax_valid ? model_argmax_id : 0u;
+    nan_out[only_slot] = model_argmax_has_nan;
+    mv_lm_slot_margin[only_slot] =
         (model_argmax_valid && !model_argmax_has_nan) ? model_argmax_margin
                                                       : 0.0f;
     if (model_argmax_valid)
       mv_lm_record_recent(model_argmax_id);
-    if (slot0_best_val_out)
-      *slot0_best_val_out = 0.0f;
+    if (slot0_best_val_out) {
+      *slot0_best_val_out =
+          (only_slot == 0u && model_argmax_valid) ? model_argmax_val : 0.0f;
+    }
     return;
   }
   unsigned lm_n = skip0 ? (batch_n - 1u) : batch_n;

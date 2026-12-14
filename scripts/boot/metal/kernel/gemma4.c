@@ -1962,6 +1962,8 @@ typedef struct {
   unsigned batch_n;
   unsigned pos0;
   int mode;
+  unsigned single_lm_slot;
+  uint64_t lm_skip_mask;
   const MultiReqSpecPlan *multireq_plan;
 } GemmaBatchCtx;
 
@@ -2043,8 +2045,11 @@ static void gemma_forward_batch_worker(unsigned tid) {
     unsigned source = il < GEMMA_KV_LAYERS ? il : (full ? 14u : 13u);
     int cache_only = (mode == 0) && (il + 1u == depth);
     int tail_single = (mode == 1) && (il + 1u >= GEMMA_KV_LAYERS);
+    unsigned single_slot = g_batch_ctx.single_lm_slot;
+    if (single_slot >= batch_n)
+      single_slot = batch_n - 1u;
     unsigned kv_n = (il == source) ? batch_n : 0u;
-    unsigned b_off = tail_single ? (batch_n - 1u) : 0u;
+    unsigned b_off = tail_single ? single_slot : 0u;
     unsigned active_n = tail_single ? 1u : batch_n;
     const float *an = tensor_f32(l->attn_norm);
 
@@ -2394,8 +2399,11 @@ static void gemma_forward_batch_worker(unsigned tid) {
   }
 
   if (mode == 1) {
+    unsigned single_slot = g_batch_ctx.single_lm_slot;
+    if (single_slot >= batch_n)
+      single_slot = batch_n - 1u;
     if (tid == 0u) {
-      gemma_rms(g_normed_batch[0], g_x_batch[batch_n - 1u], GEMMA_HIDDEN,
+      gemma_rms(g_normed_batch[0], g_x_batch[single_slot], GEMMA_HIDDEN,
                 tensor_f32(g_output_norm));
       prepare_input_for_type(g_embeddings.type, g_normed_batch[0],
                              g_embeddings.width);
@@ -2409,6 +2417,7 @@ static void gemma_forward_batch_worker(unsigned tid) {
     gemma_lm_head_1tok_direct(tid, model_logits_dst);
   } else if (mode == 2) {
     const float *on = tensor_f32(g_output_norm);
+    uint64_t pre_skip = g_batch_ctx.lm_skip_mask;
     if (tid == 0u) {
       gemma_set_bf16_batch_ptr(&g_embeddings, 1u, g_normed_batch[0],
                                GEMMA_HIDDEN);
@@ -2418,6 +2427,8 @@ static void gemma_forward_batch_worker(unsigned tid) {
       unsigned b = __atomic_fetch_add(&ap_next, 1u, __ATOMIC_RELAXED);
       if (b >= batch_n)
         break;
+      if ((pre_skip >> b) & 1ull)
+        continue;
       gemma_rms(g_normed_batch[b], g_x_batch[b], GEMMA_HIDDEN, on);
       gemma_prepare_batch_slot(g_embeddings.type, g_normed_batch[b], b,
                                g_embeddings.width);
@@ -3073,6 +3084,8 @@ static void model_forward_batch_ex(const unsigned *tokens, unsigned n,
   g_batch_ctx.batch_n = n;
   g_batch_ctx.pos0 = pos0;
   g_batch_ctx.mode = compute_last_logits ? 1 : 0;
+  g_batch_ctx.single_lm_slot = n - 1u;
+  g_batch_ctx.lm_skip_mask = 0ull;
   g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   model_argmax_valid = 0;
   ap_bar_count = 0u;
@@ -3102,10 +3115,85 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   if (batch_n == 0u || batch_n > AIAH_PREFILL_BATCH ||
       start_pos + batch_n > g_active_context)
     fail();
+  uint64_t batch_mask = (batch_n >= 64u) ? ~0ull : ((1ull << batch_n) - 1ull);
+  uint64_t lm_skip = mv_lm_forced_skip_mask & batch_mask;
+  mv_lm_forced_skip_mask = 0ull;
+  if ((lm_skip & 1ull) != 0ull)
+    slot0_logits = (float *)0;
+  uint64_t unforced_mask = batch_mask & ~lm_skip;
+  if (unforced_mask == 0ull) {
+    g_spec_prune_cap = 0xffffffffu;
+    g_batch_ctx.tokens = tokens;
+    g_batch_ctx.batch_n = batch_n;
+    g_batch_ctx.pos0 = start_pos;
+    g_batch_ctx.mode = 0;
+    g_batch_ctx.single_lm_slot = batch_n - 1u;
+    g_batch_ctx.lm_skip_mask = lm_skip;
+    g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+    model_argmax_valid = 0;
+    mv_argmax_lock = 0u;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(gemma_forward_batch_worker);
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    }
+    if (slot0_best_val_out)
+      *slot0_best_val_out = 0.0f;
+    return;
+  }
+  if ((unforced_mask & (unforced_mask - 1ull)) == 0ull) {
+    unsigned only_slot = (unsigned)__builtin_ctzll(unforced_mask);
+    float *saved_logits_dst = model_logits_dst;
+    int saved_ignore_eos = model_argmax_ignore_eos;
+    g_spec_prune_cap = 0xffffffffu;
+    model_logits_dst = (only_slot == 0u) ? slot0_logits : (float *)0;
+    model_argmax_ignore_eos = ignore_eos;
+    g_batch_ctx.tokens = tokens;
+    g_batch_ctx.batch_n = batch_n;
+    g_batch_ctx.pos0 = start_pos;
+    g_batch_ctx.mode = 1;
+    g_batch_ctx.single_lm_slot = only_slot;
+    g_batch_ctx.lm_skip_mask = lm_skip;
+    g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
+    model_argmax_valid = 0;
+    mv_argmax_lock = 0u;
+    ap_bar_count = 0u;
+    ap_bar_sense = 0u;
+    run_parallel_tid(gemma_forward_batch_worker);
+    model_logits_dst = saved_logits_dst;
+    model_argmax_ignore_eos = saved_ignore_eos;
+    for (unsigned b = 0u; b < batch_n; b++) {
+      if (b == only_slot)
+        continue;
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    }
+    if (argmax_out)
+      argmax_out[only_slot] = model_argmax_valid ? model_argmax_id : 0u;
+    if (nan_out)
+      nan_out[only_slot] = model_argmax_has_nan;
+    if (slot0_best_val_out) {
+      *slot0_best_val_out =
+          (only_slot == 0u && model_argmax_valid)
+              ? ((slot0_logits == (float *)0)
+                     ? gemma_apply_softcap(model_argmax_val)
+                     : model_argmax_val)
+              : 0.0f;
+    }
+    return;
+  }
   g_batch_ctx.tokens = tokens;
   g_batch_ctx.batch_n = batch_n;
   g_batch_ctx.pos0 = start_pos;
   g_batch_ctx.mode = 2;
+  g_batch_ctx.single_lm_slot = batch_n - 1u;
+  g_batch_ctx.lm_skip_mask = lm_skip;
   g_batch_ctx.multireq_plan = (const MultiReqSpecPlan *)0;
   g_spec_lm_ctx.batch_n = batch_n;
   g_spec_lm_ctx.ignore_eos = ignore_eos;
@@ -3122,9 +3210,9 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   g_spec_prune_cap = 0xffffffffu;
   g_spec_lm_ctx.prune_start = p_start;
   g_spec_lm_ctx.prune_end = p_end;
-  g_spec_lm_ctx.multireq_prune_mode = 0;
+  g_spec_lm_ctx.multireq_prune_mode = (lm_skip != 0ull) ? 1 : 0;
   g_spec_lm_ctx.active_limit = batch_n;
-  g_spec_lm_ctx.slot_prune = 0ull;
+  g_spec_lm_ctx.slot_prune = lm_skip;
   for (unsigned b = 0u; b < batch_n; b++) {
     g_spec_lm_ctx.prune_suffix_mask[b] = 0ull;
     g_spec_lm_ctx.draft_tok[b] = 0u;
@@ -3135,6 +3223,18 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     g_spec_lm_ctx.found[b] = 0;
     g_spec_lm_ctx.has_nan[b] = 0;
   }
+  if (lm_skip != 0ull && p_start < p_end) {
+    for (unsigned b = p_start; b < p_end; b++) {
+      if ((lm_skip >> b) & 1ull)
+        continue;
+      uint64_t smask =
+          (((1ull << (batch_n - 1u - b)) - 1ull) << (b + 1u)) & ~lm_skip;
+      if (smask == 0ull)
+        continue;
+      g_spec_lm_ctx.draft_tok[b] = tokens[b + 1u];
+      g_spec_lm_ctx.prune_suffix_mask[b] = smask;
+    }
+  }
   model_argmax_valid = 0;
   mv_argmax_lock = 0u;
   ap_bar_count = 0u;
@@ -3142,15 +3242,23 @@ model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   run_parallel_tid(gemma_forward_batch_worker);
 
   for (unsigned b = 0u; b < batch_n; b++) {
-    if (argmax_out)
-      argmax_out[b] = g_spec_lm_ctx.best_id[b];
-    if (nan_out)
-      nan_out[b] = g_spec_lm_ctx.has_nan[b];
+    if ((lm_skip >> b) & 1ull) {
+      if (argmax_out)
+        argmax_out[b] = (b + 1u < batch_n) ? tokens[b + 1u] : 0u;
+      if (nan_out)
+        nan_out[b] = 0;
+    } else {
+      if (argmax_out)
+        argmax_out[b] = g_spec_lm_ctx.best_id[b];
+      if (nan_out)
+        nan_out[b] = g_spec_lm_ctx.has_nan[b];
+    }
   }
   if (slot0_best_val_out) {
     *slot0_best_val_out =
-        g_spec_lm_ctx.found[0] ? gemma_apply_softcap(g_spec_lm_ctx.best_val[0])
-                               : 0.0f;
+        (!(lm_skip & 1ull) && g_spec_lm_ctx.found[0])
+            ? gemma_apply_softcap(g_spec_lm_ctx.best_val[0])
+            : 0.0f;
   }
 }
 
@@ -3322,6 +3430,8 @@ static void model_forward_batch_multi_req_spec_impl(
   g_batch_ctx.batch_n = total;
   g_batch_ctx.pos0 = 0u;
   g_batch_ctx.mode = skip_all_lm ? 0 : 2;
+  g_batch_ctx.single_lm_slot = total - 1u;
+  g_batch_ctx.lm_skip_mask = skip_all_lm ? 0ull : lm_skip;
   g_batch_ctx.multireq_plan = &g_mrs_last_plan;
   g_spec_lm_ctx.batch_n = total;
   g_spec_lm_ctx.ignore_eos = model_argmax_ignore_eos;
