@@ -1,4 +1,19 @@
 {
+  "ignorePatterns": [
+    "*.c",
+    "*.h",
+    "*.cc",
+    "*.cpp",
+    "*.cxx",
+    "*.hh",
+    "*.hpp",
+    "*.inc",
+    "*.s",
+    "*.S",
+    "patches/**",
+    ".config/**",
+    ".vowen/**"
+  ],
   "useTabs": false,
   "tabWidth": 2,
   "printWidth": 80,

@@ -1,4 +1,5 @@
 {
+  "ignorePatterns": [".config/**", ".vowen/**", "patches/**"],
   "plugins": ["typescript", "unicorn", "import"],
   "jsPlugins": ["oxlint-plugin-slimdeer"],
   "categories": {
