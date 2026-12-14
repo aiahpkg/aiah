@@ -92,6 +92,16 @@ describe('metal review runtime wiring', () => {
       'fetch-quant "$metal_dir" --quant "$_quant_profile"',
     )
     expect(script).toContain(
+      'fetch-quant "$metal_dir" --quant "$_quant_profile" --model "$cached"',
+    )
+    expect(script).toContain('model.${_pin_quant}.pin')
+    expect(script).toContain('_quant_has_pin=false')
+    expect(script).toContain('if [[ $_quant_has_pin != true ||')
+    expect(script).toContain('download-model.mts" "$tmp" --pin "$pin"')
+    expect(script).toContain(
+      'AIAH_WEIGHTS_MODEL_BYTES="$model_size" bash scripts/boot/weights-dir.sh',
+    )
+    expect(script).toContain(
       'prefix_abi="qwen35-4b-${_quant_profile}-prefix-v5"',
     )
     expect(script).toContain(
@@ -341,6 +351,28 @@ describe('metal review runtime wiring', () => {
     })
     expect(missingCreds.status).not.toBe(0)
     expect(missingCreds.stderr).toContain('cache runtime credentials')
+
+    const prepareSyntax = spawnSync('bash', ['-n', preparePath], {
+      encoding: 'utf8',
+    })
+    expect(prepareSyntax.status).toBe(0)
+
+    const unpinnedQuantFallback = spawnSync('bash', [preparePath], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        AIAH_ROOT: repoRoot,
+        AIAH_NODE: process.execPath,
+        INPUT_CACHE: 'false',
+        INPUT_RUNTIME: 'metal',
+        INPUT_SERVE: 'false',
+        AIAH_METAL_QUANT_PROFILE: 'q5_k_m',
+      },
+    })
+    expect(unpinnedQuantFallback.status).not.toBe(0)
+    expect(unpinnedQuantFallback.stderr).toContain(
+      'requires scripts/smolmaxxing/model.q5_k_m.pin',
+    )
 
     const workflowsDir = new URL(
       '../../../../.github/workflows/',

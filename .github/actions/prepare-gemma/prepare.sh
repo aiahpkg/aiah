@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 pin="$AIAH_ROOT/scripts/smolmaxxing/model.pin"
+_pin_quant=$(printf '%s' "${AIAH_METAL_QUANT_PROFILE:-q6_k}" | tr '[:upper:]-' '[:lower:]_')
+_quant_has_pin=true
+if [[ $_pin_quant == q5_k_m || $_pin_quant == q4_k_m ]]; then
+  if [[ -f "$AIAH_ROOT/scripts/smolmaxxing/model.${_pin_quant}.pin" ]]; then
+    pin="$AIAH_ROOT/scripts/smolmaxxing/model.${_pin_quant}.pin"
+  else
+    _quant_has_pin=false
+  fi
+fi
 if [[ -n ${GITHUB_PATH:-} && -n ${AIAH_NODE:-} ]]; then
   if [[ $AIAH_NODE == */* ]]; then
     printf '%s\n' "${AIAH_NODE%/*}" >> "$GITHUB_PATH"
@@ -396,7 +405,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
       ;;
   esac
   export AIAH_METAL_MTP_QUANT="$_mtp_quant"
-  if [[ ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
+  if [[ $_quant_has_pin != true || ( ${INPUT_CACHE:-false} != true && ! -f $cached && -z ${AIAH_MODEL_CACHE_DIR:-} ) ]]; then
     draft_reserve_mib=0
     if [[ ${AIAH_METAL_DISABLE_DRAFT:-false} != true && -f $AIAH_ROOT/scripts/smolmaxxing/mtp.pin ]]; then
       guest_pin_fields=0
@@ -436,7 +445,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     if [[ $weights_base == /dev/shm ]]; then
       (
         cd "$AIAH_ROOT"
-        bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal "$metal_weights" >/dev/null
+        AIAH_WEIGHTS_MODEL_BYTES="$model_size" bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal "$metal_weights" >/dev/null
         : > "$weights_ready"
       ) &
       weights_mount_pid=$!
@@ -451,7 +460,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     fi
     fetch_pid=$!
   else
-    metal_weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
+    metal_weights=$(cd "$AIAH_ROOT" && AIAH_WEIGHTS_MODEL_BYTES="$model_size" bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
     metal_dir="$metal_weights/guest"
     metal_docker_config="$RUNNER_TEMP/aiah-docker-config.$$"
     mkdir -p "$metal_docker_config"
@@ -757,6 +766,10 @@ if [[ -n $fetch_pid ]]; then
   if (( fetch_rc != 0 )); then exit "$fetch_rc"; fi
   cached="$metal_dir/model.gguf"
 else
+  if [[ $_quant_has_pin != true ]]; then
+    echo "AIAH_METAL_QUANT_PROFILE=${_pin_quant} requires scripts/smolmaxxing/model.${_pin_quant}.pin when not using metal fetch-quant." >&2
+    exit 1
+  fi
   mkdir -p "${cached%/*}"
   if ! valid; then
     restored=false
@@ -768,12 +781,12 @@ else
       if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${RUNNER_OS:-} == Linux &&
             ${INPUT_CACHE:-false} != true &&
             -z ${AIAH_MODEL_CACHE_DIR:-} ]]; then
-        weights=$(cd "$AIAH_ROOT" && bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096)
+        weights=$(cd "$AIAH_ROOT" && AIAH_WEIGHTS_MODEL_BYTES="$model_size" bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 4096)
         cached="$weights/$digest.gguf"
         echo "job_model=$cached" >> "$GITHUB_STATE"
       fi
       tmp=$(mktemp "${cached%/*}/.download.XXXXXXXX")
-      "$AIAH_NODE" "$AIAH_ROOT/scripts/smolmaxxing/download-model.mts" "$tmp" --group-ranges 4
+      "$AIAH_NODE" "$AIAH_ROOT/scripts/smolmaxxing/download-model.mts" "$tmp" --pin "$pin" --group-ranges 4
       chmod 444 "$tmp"
       mv -f "$tmp" "$cached"
       tmp=''
@@ -803,7 +816,11 @@ if [[ -n $metal_dir ]]; then
   read -r kvm_hit < "$kvm_hit_file" 2>/dev/null || kvm_hit=false
   rm -f "$bin_hit_file" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$guest_cache_ready" "$tok_ready_file" "$kvm_ready_file" "$udev_ready" "$weights_ready" "$range0_ready" "$fetch_done_file" ${serve_bundle_hit_file:+"$serve_bundle_hit_file"} ${serve_bundle_ready:+"$serve_bundle_ready"}
   if [[ ! -f $metal_dir/aiah-metal.elf ]]; then
-    AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+    if [[ ${_quant_profile:-q6_k} == q6_k ]]; then
+      AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" prepare "$metal_dir" "$cached"
+    else
+      AIAH_METAL_SKIP_TAIL=true AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_QUANT_PROFILE="$_quant_profile" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch-quant "$metal_dir" --quant "$_quant_profile" --model "$cached"
+    fi
   fi
   if [[ "${bin_hit:-false}" != "true" ]]; then
     {

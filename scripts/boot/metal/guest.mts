@@ -30,6 +30,7 @@ import { availableParallelism, tmpdir } from 'node:os'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
+import { download } from '../../smolmaxxing/download-model.mts'
 import {
   activeMtpQuant,
   cacheMapBytes,
@@ -45,6 +46,8 @@ import {
   modelDigest,
   type ParsedGuestPin,
   ramSize,
+  readQuantPinMetadata,
+  resolveQwen35QuantPinPath,
   stageFamilyGuest,
   stageGuest,
   stageMtp,
@@ -3271,6 +3274,46 @@ export async function downloadQwen35QuantGguf(
   }
 }
 
+export async function downloadOrFetchQuantGguf(
+  quantProfile: Qwen35QuantProfile,
+  outPath: string,
+  options: {
+    readonly workers?: number | undefined
+    readonly range0ReadyFile?: string | undefined
+    readonly beforeAllocate?: (() => Promise<void>) | undefined
+    readonly fetchImpl?: typeof fetch | undefined
+    readonly smolmaxxingDir?: string | undefined
+    readonly downloadPinImpl?: typeof download | undefined
+  } = {},
+): Promise<{ readonly source: 'pin' | 'hf'; readonly pinPath: string | null }> {
+  const pinPath = resolveQwen35QuantPinPath(
+    quantProfile.id,
+    options.smolmaxxingDir,
+  )
+  if (pinPath !== null) {
+    const pinMeta = readQuantPinMetadata(pinPath)
+    if (!quantProfile.ggufFilenamePattern.test(pinMeta.filename)) {
+      throw new Error(
+        `Quant pin ${pinPath} targets "${pinMeta.filename}", which does not match quant profile ${quantProfile.id} (${quantProfile.ggufFilename}).`,
+      )
+    }
+    const runDownload = options.downloadPinImpl ?? download
+    await runDownload(pinPath, outPath, {
+      groupRanges: 2,
+      ...(options.beforeAllocate !== undefined
+        ? { beforeAllocate: options.beforeAllocate }
+        : {}),
+      ...(options.workers !== undefined ? { workers: options.workers } : {}),
+      ...(options.range0ReadyFile !== undefined
+        ? { range0Ready: options.range0ReadyFile }
+        : {}),
+    })
+    return { source: 'pin', pinPath }
+  }
+  await downloadQwen35QuantGguf(quantProfile, outPath, options)
+  return { source: 'hf', pinPath: null }
+}
+
 async function runGuestFetchQuant(
   dir: string,
   quantId: string,
@@ -3299,7 +3342,7 @@ async function runGuestFetchQuant(
     const workers =
       Number.isInteger(rawWorkers) && rawWorkers > 0 ? rawWorkers : 16
     tasks.push(
-      downloadQwen35QuantGguf(quantProfile, modelOutPath, {
+      downloadOrFetchQuantGguf(quantProfile, modelOutPath, {
         workers,
         range0ReadyFile: process.env['AIAH_METAL_RANGE0_READY_FILE'],
         beforeAllocate: waitForDir,

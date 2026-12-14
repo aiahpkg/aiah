@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 import { isMainModule } from '../../src/is-main-module.mts'
+import { resolveQwen35QuantProfile } from '../boot/metal/serve/model-profile.mts'
 import {
   KeepAlivePool,
   Model,
@@ -279,14 +280,16 @@ export async function updateModel(
   }
 }
 
-const USAGE = `Usage: update-model.mts [options] <repo> <revision> <filename>
+const USAGE = `Usage: update-model.mts [options] [<repo> <revision> <filename>]
 
 Generate a model pin from an immutable GGUF revision.
 
 Options:
-  --source <path>  Use an existing GGUF after verifying it
-  --pin <path>     Output pin file path (default: ./model.pin)
-  -h, --help       Show this help message
+  --quant <profile>  Resolve Qwen3.5 quant profile (q6_k|q5_k_m|q4_k_m) and
+                     default output pin (model.pin|model.q5_k_m.pin|model.q4_k_m.pin)
+  --source <path>    Use an existing GGUF after verifying it
+  --pin <path>       Output pin file path (default: ./model.pin or quant profile pin)
+  -h, --help         Show this help message
 `
 
 export async function main(
@@ -300,6 +303,7 @@ export async function main(
     args: argv,
     allowPositionals: true,
     options: {
+      quant: { type: 'string' },
       source: { type: 'string' },
       pin: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
@@ -311,21 +315,46 @@ export async function main(
     return
   }
 
-  if (positionals.length !== 3) {
-    process.stderr.write(USAGE)
-    process.exitCode = 2
-    return
+  let repo: string
+  let revision: string
+  let filename: string
+  let defaultPin: string | undefined
+
+  if (values.quant !== undefined) {
+    const profile = resolveQwen35QuantProfile(values.quant)
+    defaultPin = fileURLToPath(
+      new URL(`./${profile.pinFilename}`, import.meta.url),
+    )
+    if (positionals.length === 0) {
+      repo = profile.hfRepo
+      revision = profile.hfRevision
+      filename = profile.ggufFilename
+    } else if (positionals.length === 3) {
+      ;[repo, revision, filename] = positionals as [string, string, string]
+    } else {
+      process.stderr.write(USAGE)
+      process.exitCode = 2
+      return
+    }
+  } else {
+    if (positionals.length !== 3) {
+      process.stderr.write(USAGE)
+      process.exitCode = 2
+      return
+    }
+    ;[repo, revision, filename] = positionals as [string, string, string]
   }
 
-  const [repo, revision, filename] = positionals
   const opts: UpdateModelOptions = { ...overrides }
   if (values.source !== undefined) {
     opts.source = values.source
   }
   if (values.pin !== undefined) {
     opts.pin = values.pin
+  } else if (defaultPin !== undefined) {
+    opts.pin = defaultPin
   }
-  await updateModel(repo!, revision!, filename!, opts)
+  await updateModel(repo, revision, filename, opts)
 }
 
 if (isMainModule(import.meta.url)) {

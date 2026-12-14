@@ -6435,11 +6435,13 @@ static void model_forward_batch_worker(unsigned tid) {
     float *logits_out = model_logits_dst;
     qwen_lm_head_argmax_margin_worker(tid, qwen_embeddings, logits_out);
   } else if (compute_lm == 1) {
-    if (qwen_lm_head_u8_toggle) {
-      if (tid == 0u)
-        quant_batch_u8_act = 1;
-      smp_barrier_reset(&sense);
-    }
+    // Piggyback quant_batch_u8_act = 1 on the existing post-norm barrier below:
+    // workers quantize directly with lm_u8 (read-only) while tid == 0 sets
+    // quant_batch_u8_act = 1 before the barrier; BSP restores qwen_default_u8_act
+    // after run_parallel_tid() joins (removes 2 full-SMP barriers per step).
+    int lm_u8 = qwen_default_u8_act || qwen_lm_head_u8_toggle;
+    if (qwen_lm_head_u8_toggle && tid == 0u)
+      quant_batch_u8_act = 1;
     const float *on = tensor_f32(qwen_output_norm);
     int skip0 = mfb_skip_slot0_lm;
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
@@ -6458,7 +6460,7 @@ static void model_forward_batch_worker(unsigned tid) {
             mv_lm_slot0_has_i8 = 0;
           }
         } else {
-          prepare_q8_k_batch_slot(norm_tmp, b, QWEN_HIDDEN);
+          prepare_q8_k_batch_slot_mode(norm_tmp, b, QWEN_HIDDEN, lm_u8);
           if (b == 0u) {
             prepare_q8_k(norm_tmp, QWEN_HIDDEN);
             mv_lm_slot0_has_i8 = 1;
@@ -6472,7 +6474,7 @@ static void model_forward_batch_worker(unsigned tid) {
             mv_lm_slot0_has_i8 = 0;
           }
         } else {
-          prepare_q8_k_batch_slot(norm_tmp, b - 1u, QWEN_HIDDEN);
+          prepare_q8_k_batch_slot_mode(norm_tmp, b - 1u, QWEN_HIDDEN, lm_u8);
           if (b == 1u) {
             prepare_q8_k(norm_tmp, QWEN_HIDDEN);
             mv_lm_slot0_has_i8 = 1;
@@ -6484,11 +6486,6 @@ static void model_forward_batch_worker(unsigned tid) {
     matvec_batch_lm_head_prep_draft(tid);
     smp_barrier_reset(&sense);
     matvec_batch_lm_head_worker(tid);
-    if (qwen_lm_head_u8_toggle) {
-      smp_barrier_reset(&sense);
-      if (tid == 0u)
-        quant_batch_u8_act = qwen_default_u8_act;
-    }
   } else if (qwen_capture_h_f16) {
     const float *on = tensor_f32(qwen_output_norm);
     float norm_tmp[QWEN_HIDDEN] __attribute__((aligned(64)));
@@ -6967,6 +6964,8 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_batch_worker);
+  if (qwen_lm_head_u8_toggle)
+    quant_batch_u8_act = qwen_default_u8_act;
   mv_lm_forced_skip_mask = 0ull;
   mv_lm_subset_ids = (const uint32_t *)0;
   mv_lm_subset_count = 0u;
@@ -7800,11 +7799,10 @@ static void model_forward_multi_req_worker(unsigned tid) {
   }
 
   // Final residual + output RMSNorm + batched LM head (1 shared weight read).
-  if (qwen_lm_head_u8_toggle) {
-    if (tid == 0u)
-      quant_batch_u8_act = 1;
-    smp_barrier_reset(&sense);
-  }
+  // Piggyback quant_batch_u8_act = 1 on the existing post-norm barrier below.
+  int lm_u8 = qwen_default_u8_act || qwen_lm_head_u8_toggle;
+  if (qwen_lm_head_u8_toggle && tid == 0u)
+    quant_batch_u8_act = 1;
   const float *on = tensor_f32(qwen_output_norm);
   for (unsigned b = tid; b < n; b += nw) {
     add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], on, QWEN_HIDDEN,
@@ -7823,7 +7821,8 @@ static void model_forward_multi_req_worker(unsigned tid) {
     if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
       prepare_q8_0_batch_slot(normed_batch[b], b, qwen_embeddings.width);
     } else {
-      prepare_q8_k_batch_slot(normed_batch[b], b, qwen_embeddings.width);
+      prepare_q8_k_batch_slot_mode(normed_batch[b], b, qwen_embeddings.width,
+                                   lm_u8);
     }
   }
 
@@ -8723,11 +8722,10 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
       (total >= 64u) ? ~0ull : ((1ull << total) - 1ull);
   int skip_all_lm = (logits_out == (float *)0) &&
                     ((lm_active_mask & ~lm_skip) == 0ull);
-  if (qwen_lm_head_u8_toggle && !skip_all_lm) {
-    if (tid == 0u)
-      quant_batch_u8_act = 1;
-    smp_barrier_reset(&sense);
-  }
+  // Piggyback quant_batch_u8_act = 1 on the existing post-norm barrier below.
+  int lm_u8 = qwen_default_u8_act || qwen_lm_head_u8_toggle;
+  if (qwen_lm_head_u8_toggle && !skip_all_lm && tid == 0u)
+    quant_batch_u8_act = 1;
   const float *on = tensor_f32(qwen_output_norm);
   for (unsigned b = tid; b < total; b += nw) {
     add_rms_norm(x_batch[b], tmp_batch[b], normed_batch[b], on, QWEN_HIDDEN,
@@ -8748,7 +8746,8 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
       if (qwen_embeddings.type == GGML_TYPE_Q8_0) {
         prepare_q8_0_batch_slot(normed_batch[b], b, qwen_embeddings.width);
       } else {
-        prepare_q8_k_batch_slot(normed_batch[b], b, qwen_embeddings.width);
+        prepare_q8_k_batch_slot_mode(normed_batch[b], b, qwen_embeddings.width,
+                                     lm_u8);
       }
     }
   }

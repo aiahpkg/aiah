@@ -19,12 +19,13 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
 
-import { download } from '../../smolmaxxing/download-model.mts'
+import { download, readPin } from '../../smolmaxxing/download-model.mts'
 import {
   applyQwen35MtpQuantProfile,
   applyQwen35QuantProfile,
   resolveModelFamilyProfile,
   resolveQwen35MtpQuantProfile,
+  resolveQwen35QuantPinFilename,
   resolveQwen35QuantProfile,
   type ModelFamilyId,
   type Qwen35MtpQuantProfile,
@@ -32,6 +33,60 @@ import {
 
 export function guestPinFileForFamily(family: ModelFamilyId): string {
   return family === 'qwen35' ? 'guest.pin' : `guest-${family}.pin`
+}
+
+export interface QuantPinMetadata {
+  readonly repo: string
+  readonly revision: string
+  readonly filename: string
+  readonly digest: string
+  readonly size: number
+  readonly rangeSize: number
+  readonly workers: number
+  readonly rangeCount: number
+}
+
+/**
+ * Resolves the verified range-pin path for a Qwen3.5 quant profile
+ * (`model.pin`, `model.q5_k_m.pin`, or `model.q4_k_m.pin`) if that pin file
+ * exists on disk; returns `null` when an opt-in profile has not yet been
+ * pinned locally (allowing `guest.mts fetch-quant` to fall back to HF API
+ * resolution).
+ */
+export function resolveQwen35QuantPinPath(
+  quant?: string | null,
+  smolmaxxingDir?: string,
+): string | null {
+  const pinFilename = resolveQwen35QuantPinFilename(quant)
+  const pinPath =
+    smolmaxxingDir !== undefined
+      ? join(smolmaxxingDir, pinFilename)
+      : fileURLToPath(
+          new URL(`../../smolmaxxing/${pinFilename}`, METAL_DIR_URL),
+        )
+  return existsSync(pinPath) ? pinPath : null
+}
+
+/**
+ * Reads and validates a range-verified model pin file (`model.pin`,
+ * `model.q5_k_m.pin`, or `model.q4_k_m.pin`) via `download-model.mts`.
+ */
+export function readQuantPinMetadata(pinPath: string): QuantPinMetadata {
+  const parsed = readPin(pinPath)
+  const firstRange = parsed.bounds[0]
+  return {
+    repo: parsed.model.repo,
+    revision: parsed.model.revision,
+    filename: parsed.model.filename,
+    digest: parsed.model.digest,
+    size: parsed.model.size,
+    rangeSize:
+      firstRange !== undefined
+        ? firstRange[1] - firstRange[0]
+        : parsed.model.size,
+    workers: parsed.workers,
+    rangeCount: parsed.digests.length,
+  }
 }
 
 const execute = promisify(execFile)

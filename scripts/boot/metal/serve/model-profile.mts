@@ -19,6 +19,7 @@ export interface Qwen35QuantProfile {
   readonly hfRevision: string
   readonly ggufFilename: string
   readonly ggufFilenamePattern: RegExp
+  readonly pinFilename: string
   readonly approxModelBytes: number
   readonly pinnedModelDigest: string | null
   readonly isProductionDefault: boolean
@@ -369,6 +370,7 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     hfRevision: QWEN35_HF_REVISION,
     ggufFilename: 'Qwen3.5-4B-Q6_K.gguf',
     ggufFilenamePattern: /q6_k\.gguf$/i,
+    pinFilename: 'model.pin',
     approxModelBytes: 3_565_200_000,
     pinnedModelDigest: QWEN35_PROFILE.pinnedModelDigest,
     isProductionDefault: true,
@@ -381,6 +383,7 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     hfRevision: QWEN35_HF_REVISION,
     ggufFilename: 'Qwen3.5-4B-Q5_K_M.gguf',
     ggufFilenamePattern: /q5_k_m\.gguf$/i,
+    pinFilename: 'model.q5_k_m.pin',
     approxModelBytes: 3_080_000_000,
     pinnedModelDigest: null,
     isProductionDefault: false,
@@ -393,6 +396,7 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     hfRevision: QWEN35_HF_REVISION,
     ggufFilename: 'Qwen3.5-4B-Q4_K_M.gguf',
     ggufFilenamePattern: /q4_k_m\.gguf$/i,
+    pinFilename: 'model.q4_k_m.pin',
     approxModelBytes: 2_690_000_000,
     pinnedModelDigest: null,
     isProductionDefault: false,
@@ -543,6 +547,10 @@ export function resolveQwen35QuantProfile(
   throw new Error(
     `Unsupported Qwen3.5 quant profile: "${quant}" (supported: ${supported})`,
   )
+}
+
+export function resolveQwen35QuantPinFilename(quant?: string | null): string {
+  return resolveQwen35QuantProfile(quant).pinFilename
 }
 
 export function applyQwen35QuantProfile(

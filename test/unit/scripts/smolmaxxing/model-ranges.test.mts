@@ -1285,4 +1285,68 @@ esac
       expect(stalledClosed).toBe(true)
     }
   })
+
+  it('supports --quant q5_k_m|q4_k_m in update-model.mts without touching model.pin', async () => {
+    const source = join(root, 'Qwen3.5-4B-Q5_K_M.gguf')
+    const outPin = join(root, 'model.q5_k_m.pin')
+    await writeFile(source, DATA)
+
+    const seenPaths: string[] = []
+    local.setHandler((req, res) => {
+      if (
+        req.method === 'POST' &&
+        req.url ===
+          '/api/models/unsloth/Qwen3.5-4B-GGUF/paths-info/e87f176479d0855a907a41277aca2f8ee7a09523'
+      ) {
+        let body = ''
+        req.on('data', chunk => {
+          body += String(chunk)
+        })
+        req.on('end', () => {
+          seenPaths.push(body)
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify([
+              {
+                path: 'Qwen3.5-4B-Q5_K_M.gguf',
+                size: DATA.length,
+                lfs: { oid: SHA },
+              },
+            ]),
+          )
+        })
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    await updateMain(
+      ['--quant', 'q5_k_m', '--source', source, '--pin', outPin],
+      {
+        baseUrl: local.baseUrl,
+        rangeSize: SPAN,
+        workers: 2,
+      },
+    )
+
+    expect(seenPaths).toHaveLength(1)
+    expect(seenPaths[0]).toContain('Qwen3.5-4B-Q5_K_M.gguf')
+    const parsed = readPin(outPin)
+    expect(parsed.model.repo).toBe('unsloth/Qwen3.5-4B-GGUF')
+    expect(parsed.model.filename).toBe('Qwen3.5-4B-Q5_K_M.gguf')
+    expect(parsed.model.digest).toBe(SHA)
+    expect(parsed.model.size).toBe(DATA.length)
+
+    // Invalid positional count alongside --quant exits with usage code 2.
+    const prevCode = process.exitCode
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockReturnValue(true)
+    try {
+      await updateMain(['--quant', 'q4_k_m', 'only-one-positional'])
+      expect(process.exitCode).toBe(2)
+    } finally {
+      process.exitCode = prevCode
+      stderrSpy.mockRestore()
+    }
+  })
 })

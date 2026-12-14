@@ -763,9 +763,9 @@ prepare_q8_k_block_u8_avx2(const float *x, int8_t *qs_dst, float *d_dst) {
 }
 #endif // !AIAH_HOST_TEST
 
-static inline void prepare_q8_k_batch_block(const float *x, unsigned bi,
-                                            unsigned b) {
-  if (quant_batch_u8_act) {
+static inline void prepare_q8_k_batch_block_mode(const float *x, unsigned bi,
+                                                 unsigned b, int u8_act) {
+  if (u8_act) {
 #ifndef AIAH_HOST_TEST
     if (use_avx512_vnni)
       prepare_q8_k_block_u8_avx512(x, act_q8_k_qs[bi][b],
@@ -785,6 +785,11 @@ static inline void prepare_q8_k_batch_block(const float *x, unsigned bi,
   }
   prepare_q8_k_block_raw(x, act_q8_k_qs[bi][b], act_q8_k_bsums[bi][b],
                          &act_q8_k_batch_d[bi][b]);
+}
+
+static inline void prepare_q8_k_batch_block(const float *x, unsigned bi,
+                                            unsigned b) {
+  prepare_q8_k_batch_block_mode(x, bi, b, quant_batch_u8_act);
 }
 
 static inline void prepare_q8_k_batch_block_alt(const float *x, unsigned bi,
@@ -813,11 +818,16 @@ static inline void prepare_q8_k_batch_block_alt(const float *x, unsigned bi,
                          &act_q8_k_batch_d_alt[bi][b]);
 }
 
-static void prepare_q8_k_batch_slot(const float *in, unsigned b,
-                                    unsigned width) {
+static inline void prepare_q8_k_batch_slot_mode(const float *in, unsigned b,
+                                                unsigned width, int u8_act) {
   unsigned nb = width / 256u;
   for (unsigned bi = 0; bi < nb; bi++)
-    prepare_q8_k_batch_block(in + bi * 256u, bi, b);
+    prepare_q8_k_batch_block_mode(in + bi * 256u, bi, b, u8_act);
+}
+
+static void prepare_q8_k_batch_slot(const float *in, unsigned b,
+                                    unsigned width) {
+  prepare_q8_k_batch_slot_mode(in, b, width, quant_batch_u8_act);
 }
 
 static void prepare_q8_k_batch_worker(void) {
@@ -3189,7 +3199,7 @@ dot_q6_k_tile4_spec_strided_avx2(const Q6kTile4Blk *__restrict__ blk,
 }
 
 // Always-inline 1-row u8-activation AVX2 Q6_K strip kernel (b_end - b_start <=
-// 80): compile-time first_bi eliminates vmaskmovps and runtime blending; 1-uop
+// 96): compile-time first_bi eliminates vmaskmovps and runtime blending; 1-uop
 // unpack+add eliminates vphaddd; 10-insn vpsadbw bias eliminates vpextrq;
 // peak <= 13 YMMs -> 0 vector spills, 0 calls.
 __attribute__((always_inline, target("avx2,fma,f16c"))) static inline void
@@ -3198,7 +3208,7 @@ q6k_avx2_1row_u8_impl(const uint8_t *__restrict__ p,
                       const float *__restrict__ d_row, unsigned b_start,
                       unsigned b_end, int first_bi, float *__restrict__ out) {
   unsigned n = b_end - b_start;
-  int32_t acc_i[80] __attribute__((aligned(32)));
+  int32_t acc_i[96] __attribute__((aligned(32)));
   int32_t B_sum;
   // Half 0
   {
@@ -3328,7 +3338,7 @@ q6k_avx2_1row_i8_fallback(const uint8_t *p, const int8_t (*qs_row)[256],
   const __m256i m4 = _mm256_set1_epi8(0x0f);
   const __m256i m30 = _mm256_set1_epi8(0x30);
   unsigned n = b_end - b_start;
-  int32_t acc_i[32] __attribute__((aligned(32)));
+  int32_t acc_i[96] __attribute__((aligned(32)));
   {
     __m256i u1, u2, u3, u4, sc01, sc23, sc45, sc67;
     __m128i scm;
@@ -3407,7 +3417,7 @@ q6k_avx2_1row_u8_tail(const uint8_t *__restrict__ p,
 }
 
 // Always-inline register-resident acc[2][4] 2-row u8-activation AVX2 Q6_K strip
-// kernel (b_end - b_start <= 80): 0-ULP bit-exact with q6k_avx2_1row_u8_impl.
+// kernel (b_end - b_start <= 96): 0-ULP bit-exact with q6k_avx2_1row_u8_impl.
 __attribute__((always_inline, target("avx2,fma,f16c"))) static inline void
 q6k_avx2_2rows_u8_impl(const uint8_t *__restrict__ p0,
                        const uint8_t *__restrict__ p1,
@@ -3444,7 +3454,7 @@ dot_q6_k_tile_batch_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
                          float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
   if (__builtin_expect(quant_batch_u8_act, 1)) {
-    unsigned b_step = (batch_n <= 80u) ? batch_n : 64u;
+    unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
     const size_t rb2 = row_bytes * 2u;
     if (nb > 0u) {
       const int8_t (*qs_row)[256] = act_q8_k_qs[0];
@@ -3512,14 +3522,15 @@ dot_q6_k_tile_batch_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
     }
     return;
   }
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     size_t boff = (size_t)bi * 210u;
     int first_bi = (bi == 0u);
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 32u) {
-      unsigned b_end = b0 + 32u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
+      unsigned b_end = b0 + b_step;
       if (b_end > batch_n)
         b_end = batch_n;
 #pragma clang loop unroll(disable)
@@ -3547,7 +3558,7 @@ dot_q6_k_swiglu_tile_batch_avx2(
     float (*__restrict__ u_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
   if (__builtin_expect(quant_batch_u8_act, 1)) {
-    unsigned b_step = (batch_n <= 80u) ? batch_n : 64u;
+    unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
     if (nb > 0u) {
       const int8_t (*qs_row)[256] = act_q8_k_qs[0];
       const float *d_row = act_q8_k_batch_d[0];
@@ -3640,14 +3651,15 @@ dot_q6_k_swiglu_tile_batch_avx2(
     }
     return;
   }
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     size_t boff = (size_t)bi * 210u;
     int first_bi = (bi == 0u);
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 32u) {
-      unsigned b_end = b0 + 32u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
+      unsigned b_end = b0 + b_step;
       if (b_end > batch_n)
         b_end = batch_n;
 #pragma clang loop unroll(disable)
@@ -3680,7 +3692,7 @@ dot_q6_k_batch_avx2(const uint8_t *__restrict__ p, unsigned width,
                     unsigned batch_n, float *__restrict__ out_vals) {
   unsigned nb = width / 256u;
   if (__builtin_expect(quant_batch_u8_act, 1)) {
-    unsigned b_step = (batch_n <= 80u) ? batch_n : 64u;
+    unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
     if (nb > 0u) {
       prefetch_q6k_block_l2(p + 210 * 3);
       for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
@@ -3705,14 +3717,15 @@ dot_q6_k_batch_avx2(const uint8_t *__restrict__ p, unsigned width,
     }
     return;
   }
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0; bi < nb; bi++) {
     prefetch_q6k_block_l2(p + 210 * 3);
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     int first_bi = (bi == 0u);
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 32u) {
-      unsigned b_end = b0 + 32u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
+      unsigned b_end = b0 + b_step;
       if (b_end > batch_n)
         b_end = batch_n;
       q6k_avx2_1row_i8_fallback(p, qs_row, bs_row, d_row, b0, b_end, first_bi,
@@ -6618,14 +6631,15 @@ dot_q6_k_tile_batch_avx512_vnni(const uint8_t *__restrict__ base,
     }
     return;
   }
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     size_t boff = (size_t)bi * 210u;
     int first_bi = (bi == 0u);
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 64u) {
-      unsigned b_end = b0 + 64u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
+      unsigned b_end = b0 + b_step;
       if (b_end > batch_n)
         b_end = batch_n;
 #pragma clang loop unroll(disable)
@@ -6756,14 +6770,15 @@ dot_q6_k_swiglu_tile_batch_avx512_vnni(const uint8_t *__restrict__ bg,
     }
     return;
   }
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     size_t boff = (size_t)bi * 210u;
     int first_bi = (bi == 0u);
-    for (unsigned b0 = 0; b0 < batch_n; b0 += 64u) {
-      unsigned b_end = b0 + 64u;
+    for (unsigned b0 = 0; b0 < batch_n; b0 += b_step) {
+      unsigned b_end = b0 + b_step;
       if (b_end > batch_n)
         b_end = batch_n;
 #pragma clang loop unroll(disable)
@@ -7478,7 +7493,7 @@ dot_q4_k_batch_avx2(const uint8_t *p, unsigned width, unsigned batch_n,
   }
 }
 
-// 2-row-shared AVX2+FMA+F16C Q4_K strip helper (b_end - b_start <= 64,
+// 2-row-shared AVX2+FMA+F16C Q4_K strip helper (b_end - b_start <= 96,
 // 0 YMM spills, -50% L1d loads, 0-ULP bit-exact vs dot_q4_k_batch_scalar).
 __attribute__((noinline, target("avx2,fma,f16c"))) static void
 q4k_avx2_2rows_strip(const uint8_t *__restrict__ p0,
@@ -7491,8 +7506,8 @@ q4k_avx2_2rows_strip(const uint8_t *__restrict__ p0,
   unsigned n = b_end - b_start;
   uint64_t sc0_64 = q4k_avx2_unpack_sc64(p0 + 4);
   uint64_t sc1_64 = q4k_avx2_unpack_sc64(p1 + 4);
-  int32_t sq0[64] __attribute__((aligned(32)));
-  int32_t sq1[64] __attribute__((aligned(32)));
+  int32_t sq0[96] __attribute__((aligned(32)));
+  int32_t sq1[96] __attribute__((aligned(32)));
   const __m256i m4 = _mm256_set1_epi8(0x0f);
   const uint8_t *qs0 = p0 + 16;
   const uint8_t *qs1 = p1 + 16;
@@ -7628,7 +7643,7 @@ q4k_avx2_2rows_strip(const uint8_t *__restrict__ p0,
 }
 
 // 4-row x (1..N)-token AVX2+FMA+F16C Q4_K batch microkernel (2-row-shared,
-// 32-token strips, 0 YMM spills, 0-ULP bit-exact vs dot_q4_k_batch_scalar).
+// <= 96-token strips, 0 YMM spills, 0-ULP bit-exact vs dot_q4_k_batch_scalar).
 __attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q4_k_4rows_spec_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
                          unsigned width, unsigned batch_n,
@@ -7657,8 +7672,9 @@ dot_q4_k_4rows_spec_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     int first = (bi == 0u);
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       q4k_avx2_2rows_strip(p0, p1, qs_row, bs_row, d_row, b0, b1, first, tot[0],
@@ -7680,20 +7696,21 @@ dot_q4_k_4rows_spec_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
   }
 }
 
-// n_rows (8) x batch_n (17..64) bi-outer L1d-tiled AVX2+FMA+F16C Q4_K prefill
+// n_rows (8) x batch_n (17..96) bi-outer L1d-tiled AVX2+FMA+F16C Q4_K prefill
 // kernel (reads & unpacks every weight block ONCE across all batch_n tokens).
 __attribute__((noinline, target("avx2,fma,f16c"))) AIAH_API void
 dot_q4_k_tile_batch_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
                          unsigned n_rows, unsigned width, unsigned batch_n,
                          float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     int first = (bi == 0u);
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       for (unsigned r = 0u; r + 1u < n_rows; r += 2u) {
@@ -8428,7 +8445,7 @@ q4k_vnni_2rows_acc(const uint8_t *__restrict__ p0,
                              out1);
 }
 
-// n_rows (8 or 16) x batch_n (17..64) bi-outer L1d-tiled AVX-512 VNNI Q4_K
+// n_rows (8 or 16) x batch_n (17..96) bi-outer L1d-tiled AVX-512 VNNI Q4_K
 // prefill kernel (reads & unpacks weights ONCE for all batch_n tokens, 0 spills).
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
@@ -8437,12 +8454,13 @@ dot_q4_k_tile_batch_avx512_vnni(
     unsigned width, unsigned batch_n,
     float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       for (unsigned r = 0u; r + 1u < n_rows; r += 2u) {
@@ -9096,7 +9114,7 @@ dot_q5_k_batch_avx2(const uint8_t *p, unsigned width, unsigned batch_n,
   }
 }
 
-// 2-row-shared AVX2+FMA+F16C Q5_K strip helper (b_end - b_start <= 64,
+// 2-row-shared AVX2+FMA+F16C Q5_K strip helper (b_end - b_start <= 96,
 // 0 YMM spills, -50% L1d loads, 0-ULP bit-exact vs dot_q5_k_batch_scalar).
 __attribute__((noinline, target("avx2,fma,f16c"))) static void
 q5k_avx2_2rows_strip(const uint8_t *__restrict__ p0,
@@ -9109,8 +9127,8 @@ q5k_avx2_2rows_strip(const uint8_t *__restrict__ p0,
   unsigned n = b_end - b_start;
   uint64_t sc0_64 = q4k_avx2_unpack_sc64(p0 + 4);
   uint64_t sc1_64 = q4k_avx2_unpack_sc64(p1 + 4);
-  int32_t sq0[64] __attribute__((aligned(32)));
-  int32_t sq1[64] __attribute__((aligned(32)));
+  int32_t sq0[96] __attribute__((aligned(32)));
+  int32_t sq1[96] __attribute__((aligned(32)));
   const __m256i m4 = _mm256_set1_epi8(0x0f);
   const __m256i v16 = _mm256_set1_epi8(16);
   const uint8_t *qs0 = p0 + 48;
@@ -9278,8 +9296,9 @@ dot_q5_k_4rows_spec_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     int first = (bi == 0u);
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       q5k_avx2_2rows_strip(p0, p1, qs_row, bs_row, d_row, b0, b1, first, tot[0],
@@ -9306,13 +9325,14 @@ dot_q5_k_tile_batch_avx2(const uint8_t *__restrict__ base, size_t row_bytes,
                          unsigned n_rows, unsigned width, unsigned batch_n,
                          float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
     int first = (bi == 0u);
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       for (unsigned r = 0u; r + 1u < n_rows; r += 2u) {
@@ -9631,7 +9651,7 @@ q5k_vnni_2rows_acc(const uint8_t *__restrict__ p0,
                              out1);
 }
 
-// n_rows (8 or 16) x batch_n (17..64) bi-outer L1d-tiled AVX-512 VNNI Q5_K
+// n_rows (8 or 16) x batch_n (17..96) bi-outer L1d-tiled AVX-512 VNNI Q5_K
 // prefill kernel (reads & unpacks weights ONCE for all batch_n tokens, 0 spills).
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
@@ -9640,12 +9660,13 @@ dot_q5_k_tile_batch_avx512_vnni(
     unsigned width, unsigned batch_n,
     float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
   unsigned nb = width / 256u;
+  const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
     const int8_t (*qs_row)[256] = act_q8_k_qs[bi];
     const int16_t (*bs_row)[16] = act_q8_k_bsums[bi];
     const float *d_row = act_q8_k_batch_d[bi];
-    for (unsigned b0 = 0u; b0 < batch_n; b0 += 64u) {
-      unsigned b1 = b0 + 64u;
+    for (unsigned b0 = 0u; b0 < batch_n; b0 += b_step) {
+      unsigned b1 = b0 + b_step;
       if (b1 > batch_n)
         b1 = batch_n;
       for (unsigned r = 0u; r + 1u < n_rows; r += 2u) {

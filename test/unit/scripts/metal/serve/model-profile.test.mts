@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
+  downloadOrFetchQuantGguf,
   downloadQwen35QuantGguf,
   resolveQwen35QuantGguf,
 } from '../../../../../scripts/boot/metal/guest.mts'
@@ -28,12 +29,15 @@ import {
   DEFAULT_QWEN35_MTP_QUANT_ID,
   QWEN35_MTP_QUANT_PROFILES,
   resolveQwen35MtpQuantProfile,
+  resolveQwen35QuantPinFilename,
   tryResolveQwen35MtpQuantProfile,
 } from '../../../../../scripts/boot/metal/serve/model-profile.mts'
 import {
   hasValidMtpBin,
   mtpMagic,
   mtpVersion,
+  readQuantPinMetadata,
+  resolveQwen35QuantPinPath,
 } from '../../../../../scripts/boot/metal/stage.mts'
 import {
   applyQwen35QuantProfile,
@@ -1201,5 +1205,124 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     } finally {
       await adapter.close()
     }
+  })
+
+  it('resolves quant pin paths, validates pin metadata, and prefers verified pin downloads when present', async () => {
+    expect(resolveQwen35QuantPinFilename()).toBe('model.pin')
+    expect(resolveQwen35QuantPinFilename('q6_k')).toBe('model.pin')
+    expect(resolveQwen35QuantPinFilename('Q5_K_M')).toBe('model.q5_k_m.pin')
+    expect(resolveQwen35QuantPinFilename('q4-k-m')).toBe('model.q4_k_m.pin')
+
+    // Production Q6_K pin exists on disk; opt-in Q5_K_M / Q4_K_M pins do not exist by default.
+    const defaultQ6Pin = resolveQwen35QuantPinPath('q6_k')
+    expect(defaultQ6Pin).toMatch(/scripts\/smolmaxxing\/model\.pin$/)
+    const defaultQ6Meta = readQuantPinMetadata(defaultQ6Pin!)
+    expect(defaultQ6Meta.filename).toBe('Qwen3.5-4B-Q6_K.gguf')
+    expect(defaultQ6Meta.rangeCount).toBeGreaterThan(0)
+    expect(resolveQwen35QuantPinPath('q5_k_m')).toBeNull()
+    expect(resolveQwen35QuantPinPath('q4_k_m')).toBeNull()
+
+    // When a quant pin exists in smolmaxxingDir, downloadOrFetchQuantGguf uses verified pin download.
+    const dir = makeTempDir('aiah-quant-pin-')
+    const fakePinPath = join(dir, 'model.q5_k_m.pin')
+    const fakeDigest = 'a'.repeat(64)
+    const fakeChunkDigest = 'b'.repeat(64)
+    writeFileSync(
+      fakePinPath,
+      `${[
+        'unsloth/Qwen3.5-4B-GGUF',
+        'e87f176479d0855a907a41277aca2f8ee7a09523',
+        'Qwen3.5-4B-Q5_K_M.gguf',
+        fakeDigest,
+        '64',
+        'ranges 64 4',
+        fakeChunkDigest,
+      ].join('\n')}\n`,
+    )
+    expect(resolveQwen35QuantPinPath('q5_k_m', dir)).toBe(fakePinPath)
+    expect(resolveQwen35QuantPinPath('q4_k_m', dir)).toBeNull()
+    const parsedMeta = readQuantPinMetadata(fakePinPath)
+    expect(parsedMeta).toEqual({
+      repo: 'unsloth/Qwen3.5-4B-GGUF',
+      revision: 'e87f176479d0855a907a41277aca2f8ee7a09523',
+      filename: 'Qwen3.5-4B-Q5_K_M.gguf',
+      digest: fakeDigest,
+      size: 64,
+      rangeSize: 64,
+      workers: 4,
+      rangeCount: 1,
+    })
+
+    const outPath = join(dir, 'q5.gguf')
+    const downloadSpy = vi.fn(async () => {})
+    const pinResult = await downloadOrFetchQuantGguf(
+      QWEN35_QUANT_PROFILES.q5_k_m,
+      outPath,
+      {
+        smolmaxxingDir: dir,
+        workers: 8,
+        downloadPinImpl: downloadSpy as never,
+      },
+    )
+    expect(pinResult).toEqual({ source: 'pin', pinPath: fakePinPath })
+    expect(downloadSpy).toHaveBeenCalledWith(fakePinPath, outPath, {
+      groupRanges: 2,
+      workers: 8,
+    })
+
+    // Without a Q4_K_M pin file, downloadOrFetchQuantGguf falls back to HF API resolution.
+    const payload = Buffer.from('GGUF-Q4KM-FALLBACK')
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.includes('/tree/')) {
+        return new Response(
+          JSON.stringify([
+            {
+              type: 'file',
+              path: 'Qwen3.5-4B-Q4_K_M.gguf',
+              size: payload.byteLength,
+            },
+          ]),
+          { status: 200 },
+        )
+      }
+      if (init?.method === 'HEAD') {
+        return new Response(null, { status: 200 })
+      }
+      return new Response(payload, { status: 206 })
+    }
+    const q4Out = join(dir, 'q4.gguf')
+    const hfResult = await downloadOrFetchQuantGguf(
+      QWEN35_QUANT_PROFILES.q4_k_m,
+      q4Out,
+      {
+        smolmaxxingDir: dir,
+        workers: 2,
+        fetchImpl: fakeFetch,
+      },
+    )
+    expect(hfResult).toEqual({ source: 'hf', pinPath: null })
+    expect(readFileSync(q4Out).equals(payload)).toBe(true)
+
+    // Mismatched filename inside a quant pin file is rejected before downloading.
+    const badPinPath = join(dir, 'model.q4_k_m.pin')
+    writeFileSync(
+      badPinPath,
+      `${[
+        'unsloth/Qwen3.5-4B-GGUF',
+        'e87f176479d0855a907a41277aca2f8ee7a09523',
+        'Qwen3.5-4B-Q6_K.gguf',
+        fakeDigest,
+        '64',
+        'ranges 64 4',
+        fakeChunkDigest,
+      ].join('\n')}\n`,
+    )
+    await expect(
+      downloadOrFetchQuantGguf(QWEN35_QUANT_PROFILES.q4_k_m, q4Out, {
+        smolmaxxingDir: dir,
+        downloadPinImpl: downloadSpy as never,
+      }),
+    ).rejects.toThrow(/does not match quant profile q4_k_m/)
   })
 })
