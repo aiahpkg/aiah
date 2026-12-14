@@ -951,14 +951,18 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     expect(q5.id).toBe('qwen35')
     expect(q5.displayName).toBe('Qwen3.5-4B (Q5_K_M)')
     expect(q5.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
-    expect(q5.pinnedModelDigest).toBeNull()
+    expect(q5.pinnedModelDigest).toBe(
+      '8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39',
+    )
     expect(q5.cache).toBe(QWEN35_PROFILE.cache)
     expect(q5.mtp).toBe(QWEN35_PROFILE.mtp)
 
     const q4 = applyQwen35QuantProfile(QWEN35_PROFILE, 'q4_k_m')
     expect(q4.displayName).toBe('Qwen3.5-4B (Q4_K_M)')
     expect(q4.prefixCacheAbi).toBe('qwen35-4b-q4_k_m-prefix-v5')
-    expect(q4.pinnedModelDigest).toBeNull()
+    expect(q4.pinnedModelDigest).toBe(
+      '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4',
+    )
 
     // Non-Qwen families ignore Qwen3.5 quant overrides cleanly.
     expect(applyQwen35QuantProfile(GEMMA4_PROFILE, 'q4_k_m')).toBe(
@@ -973,7 +977,9 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     })
     cleanupAdapters.push(adapterQ5)
     expect(adapterQ5.profile.prefixCacheAbi).toBe('qwen35-4b-q5_k_m-prefix-v5')
-    expect(adapterQ5.profile.pinnedModelDigest).toBeNull()
+    expect(adapterQ5.profile.pinnedModelDigest).toBe(
+      '8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39',
+    )
   })
 
   it('forwards --vocab-cache to TokenizerProcess and falls back cleanly for legacy tokenizer binaries', async () => {
@@ -1219,8 +1225,12 @@ describe('ModelFamilyProfile registry, dynamic tokenizer info, and ABI stability
     const defaultQ6Meta = readQuantPinMetadata(defaultQ6Pin!)
     expect(defaultQ6Meta.filename).toBe('Qwen3.5-4B-Q6_K.gguf')
     expect(defaultQ6Meta.rangeCount).toBeGreaterThan(0)
-    expect(resolveQwen35QuantPinPath('q5_k_m')).toBeNull()
-    expect(resolveQwen35QuantPinPath('q4_k_m')).toBeNull()
+    expect(resolveQwen35QuantPinPath('q5_k_m')).toMatch(
+      /scripts\/smolmaxxing\/model\.q5_k_m\.pin$/,
+    )
+    expect(resolveQwen35QuantPinPath('q4_k_m')).toMatch(
+      /scripts\/smolmaxxing\/model\.q4_k_m\.pin$/,
+    )
 
     // When a quant pin exists in smolmaxxingDir, downloadOrFetchQuantGguf uses verified pin download.
     const dir = makeTempDir('aiah-quant-pin-')

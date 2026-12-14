@@ -47,6 +47,22 @@ if [[ ${1:-} == save ]]; then
     # Include timings and token counts for diagnosing client deadlines.
     grep -E '^metal-generation |^Error: (Aiah metal|Gemma) guest failed: (SIG[A-Z]+|[0-9]+)$|^aiah-kvm:|^KVM_|^(open|mmap|fstat|read|ioctl) ' "$RUNNER_TEMP/aiah-metal.log" | tail -20 || true
   fi
+  if [[ -n ${STATE_metal_fetch_pid:-} ]] && kill -0 "$STATE_metal_fetch_pid" 2>/dev/null; then
+    for ((w=0; w<600; w++)); do
+      if ! kill -0 "$STATE_metal_fetch_pid" 2>/dev/null; then break; fi
+      sleep 0.05
+    done
+    if kill -0 "$STATE_metal_fetch_pid" 2>/dev/null; then
+      kill -- -"$STATE_metal_fetch_pid" >/dev/null 2>&1 || kill "$STATE_metal_fetch_pid" >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -n ${STATE_metal_fetch_log:-} ]]; then
+    cat "$STATE_metal_fetch_log" 2>/dev/null || true
+    rm -f -- "$STATE_metal_fetch_log"
+  fi
+  if [[ -n ${STATE_metal_stream_progress_file:-} ]]; then
+    rm -f -- "$STATE_metal_stream_progress_file"
+  fi
   if [[ -n ${STATE_metal_prefix_restore_pid:-} ]] && kill -0 "$STATE_metal_prefix_restore_pid" 2>/dev/null; then
     for ((w=0; w<100; w++)); do
       if ! kill -0 "$STATE_metal_prefix_restore_pid" 2>/dev/null; then break; fi
@@ -277,8 +293,18 @@ prefix_restore_pid=''
 prefix_slots_restore_pid=''
 prefix_restore_log=''
 prefix_slots_restore_log=''
+streaming_fetch_pid=''
+fetch_log=''
+guest_ready_file=''
+stream_progress_file=''
 cleanup_prepare() {
   if [[ -n $tmp ]]; then rm -f -- "$tmp"; fi
+  if [[ -n $streaming_fetch_pid ]] && kill -0 "$streaming_fetch_pid" 2>/dev/null; then
+    kill -- -"$streaming_fetch_pid" >/dev/null 2>&1 || kill "$streaming_fetch_pid" >/dev/null 2>&1 || true
+  fi
+  if [[ -n $guest_ready_file ]]; then rm -f -- "$guest_ready_file"; fi
+  if [[ -n $fetch_log ]]; then rm -f -- "$fetch_log"; fi
+  if [[ -n $stream_progress_file ]]; then rm -f -- "$stream_progress_file"; fi
   if [[ -n $prefix_restore_pid ]] && kill -0 "$prefix_restore_pid" 2>/dev/null; then
     kill "$prefix_restore_pid" >/dev/null 2>&1 || true
   fi
@@ -453,12 +479,29 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
       : > "$weights_ready"
     fi
     # Start model download immediately while mount, key hashing & cache restores run in parallel.
-    if [[ $_quant_profile == q6_k ]]; then
-      AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" &
+    stream_progress_file=''
+    guest_ready_file=''
+    fetch_log=''
+    if [[ ${AIAH_METAL_STREAM_WEIGHTS:-0} == 1 ]]; then
+      stream_progress_file="$RUNNER_TEMP/aiah-stream-progress.bin"
+      guest_ready_file="$RUNNER_TEMP/aiah-guest.ready"
+      fetch_log="$RUNNER_TEMP/aiah-metal-fetch.log"
+      rm -f "$stream_progress_file" "$guest_ready_file" "$fetch_log"
+      if [[ $_quant_profile == q6_k ]]; then
+        setsid env AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_READY_FILE="$guest_ready_file" AIAH_METAL_STREAM_PROGRESS_FILE="$stream_progress_file" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" </dev/null >"$fetch_log" 2>&1 &
+      else
+        setsid env AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_READY_FILE="$guest_ready_file" AIAH_METAL_STREAM_PROGRESS_FILE="$stream_progress_file" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_QUANT_PROFILE="$_quant_profile" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch-quant "$metal_dir" --quant "$_quant_profile" </dev/null >"$fetch_log" 2>&1 &
+      fi
+      fetch_pid=$!
+      streaming_fetch_pid=$fetch_pid
     else
-      AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_QUANT_PROFILE="$_quant_profile" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch-quant "$metal_dir" --quant "$_quant_profile" &
+      if [[ $_quant_profile == q6_k ]]; then
+        AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_STREAM_PROGRESS_FILE="$stream_progress_file" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch "$metal_dir" &
+      else
+        AIAH_METAL_SKIP_TAIL=true AIAH_METAL_WEIGHTS_READY_FILE="$weights_ready" AIAH_METAL_RANGE0_READY_FILE="$range0_ready" AIAH_METAL_STREAM_PROGRESS_FILE="$stream_progress_file" AIAH_METAL_GUEST_CACHE_DIR="$metal_bin_dir" AIAH_METAL_GUEST_CACHE_READY_FILE="$guest_cache_ready" AIAH_METAL_TOK_READY_FILE="$tok_ready_file" AIAH_METAL_MTP_PACK_BIN="$metal_mtp_pack" AIAH_METAL_MTP_PACK_READY_FILE="$kvm_ready_file" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_QUANT_PROFILE="$_quant_profile" AIAH_METAL_CACHE_TOKENIZER_ONLY=true AIAH_GHCR_TOKEN="${INPUT_TOKEN:-}" DOCKER_CONFIG="$metal_docker_config" "$AIAH_NODE" "$AIAH_ROOT/scripts/boot/metal/guest.mts" fetch-quant "$metal_dir" --quant "$_quant_profile" &
+      fi
+      fetch_pid=$!
     fi
-    fetch_pid=$!
   else
     metal_weights=$(cd "$AIAH_ROOT" && AIAH_WEIGHTS_MODEL_BYTES="$model_size" bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)
     metal_dir="$metal_weights/guest"
@@ -749,7 +792,11 @@ if [[ -n $fetch_pid ]]; then
             serve_entry="$AIAH_ROOT/dist/metal-serve.mjs"
           fi
           repack_in_place_env="${AIAH_METAL_REPACK_IN_PLACE:-}"
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+          stream_args=()
+          if [[ -n ${stream_progress_file:-} ]]; then
+            stream_args+=(--stream-progress-file "$stream_progress_file")
+          fi
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" ${stream_args[@]+"${stream_args[@]}"} </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
           echo "$!" > "$early_serve_flag"
           exit 0
         fi
@@ -759,7 +806,29 @@ if [[ -n $fetch_pid ]]; then
   ) &
   early_watch_pid=$!
   fetch_rc=0
-  wait "$fetch_pid" || fetch_rc=$?
+  if [[ -n $streaming_fetch_pid ]]; then
+    # Streaming weights mode: wait only for Range 0 (GGUF header), ELF+MTP guest
+    # staging, and the 4 KiB progress header so KVM + Call 1 overlap the remaining
+    # GGUF range downloads.
+    while kill -0 "$streaming_fetch_pid" 2>/dev/null; do
+      if [[ -f $range0_ready && -f $guest_ready_file && -f $stream_progress_file ]]; then
+        prog_bytes=$(stat -c %s "$stream_progress_file" 2>/dev/null || stat -f %z "$stream_progress_file" 2>/dev/null || echo 0)
+        if (( prog_bytes >= 4096 )); then
+          break
+        fi
+      fi
+      sleep 0.01
+    done
+    if ! kill -0 "$streaming_fetch_pid" 2>/dev/null; then
+      wait "$streaming_fetch_pid" || fetch_rc=$?
+      streaming_fetch_pid=''
+      if [[ -n $fetch_log && -f $fetch_log ]]; then
+        cat "$fetch_log" 2>/dev/null || true
+      fi
+    fi
+  else
+    wait "$fetch_pid" || fetch_rc=$?
+  fi
   if [[ -n $weights_mount_pid ]]; then wait "$weights_mount_pid" || true; fi
   : > "$fetch_done_file"
   wait "$early_watch_pid" || true
@@ -876,7 +945,11 @@ if [[ -n $metal_dir ]]; then
       serve_entry="$AIAH_ROOT/dist/metal-serve.mjs"
     fi
     repack_in_place_env="${AIAH_METAL_REPACK_IN_PLACE:-}"
-    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --pidfile "$metal_pidfile" </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+    stream_args=()
+    if [[ -n ${stream_progress_file:-} ]]; then
+      stream_args+=(--stream-progress-file "$stream_progress_file")
+    fi
+    setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$cached" --tokenizer-bin "$metal_bin" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --pidfile "$metal_pidfile" ${stream_args[@]+"${stream_args[@]}"} </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
     metal_pid=$!
   fi
   echo "metal_pid=$metal_pid" >> "$GITHUB_STATE"
@@ -972,6 +1045,33 @@ if [[ -n $metal_dir ]]; then
         prefix_slots_sig_file=''
         prefix_slots_restore_log=''
         slots_shm_tmp=''
+      fi
+      if [[ -n $streaming_fetch_pid ]] && kill -0 "$streaming_fetch_pid" 2>/dev/null; then
+        {
+          echo "metal_fetch_pid=$streaming_fetch_pid"
+          echo "metal_fetch_log=$fetch_log"
+          echo "metal_stream_progress_file=$stream_progress_file"
+        } >> "$GITHUB_STATE"
+        disown "$streaming_fetch_pid" 2>/dev/null || true
+        streaming_fetch_pid=''
+        fetch_log=''
+        stream_progress_file=''
+      elif [[ -n $stream_progress_file ]]; then
+        fetch_late_rc=0
+        if [[ -n $streaming_fetch_pid ]]; then
+          wait "$streaming_fetch_pid" || fetch_late_rc=$?
+          streaming_fetch_pid=''
+        fi
+        if [[ -n $fetch_log && -f $fetch_log ]]; then
+          cat "$fetch_log" 2>/dev/null || true
+          rm -f -- "$fetch_log"
+          fetch_log=''
+        fi
+        if (( fetch_late_rc != 0 )); then
+          exit "$fetch_late_rc"
+        fi
+        echo "metal_stream_progress_file=$stream_progress_file" >> "$GITHUB_STATE"
+        stream_progress_file=''
       fi
       echo "endpoint=$metal_endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0

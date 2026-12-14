@@ -58,6 +58,8 @@ import {
   waitForReadyFile,
 } from './stage.mts'
 import {
+  applyQwen35QuantProfile,
+  resolveModelFamilyProfile,
   resolveQwen35QuantProfile,
   type Qwen35QuantProfile,
 } from './serve/model-profile.mts'
@@ -3307,11 +3309,72 @@ export async function downloadOrFetchQuantGguf(
       ...(options.range0ReadyFile !== undefined
         ? { range0Ready: options.range0ReadyFile }
         : {}),
+      ...(process.env['AIAH_METAL_STREAM_PROGRESS_FILE']
+        ? { progressFile: process.env['AIAH_METAL_STREAM_PROGRESS_FILE'] }
+        : {}),
     })
     return { source: 'pin', pinPath }
   }
   await downloadQwen35QuantGguf(quantProfile, outPath, options)
   return { source: 'hf', pinPath: null }
+}
+
+async function writeQuantGuestReadyFiles(
+  dir: string,
+  quantProfile: Qwen35QuantProfile,
+  guestReadyFile: string,
+): Promise<void> {
+  const pinPath = resolveQwen35QuantPinPath(quantProfile.id)
+  const pinMeta = pinPath !== null ? readQuantPinMetadata(pinPath) : null
+  if (pinMeta !== null) {
+    const profile = applyQwen35QuantProfile(
+      resolveModelFamilyProfile('qwen35'),
+      quantProfile.id,
+    )
+    const shaTmp = join(dir, `model.sha256.tmp.${process.pid}`)
+    await writeFile(shaTmp, `${pinMeta.digest}\n`, { mode: 0o644 })
+    await rename(shaTmp, join(dir, 'model.sha256'))
+    const famTmp = join(dir, `model-family.json.tmp.${process.pid}`)
+    await writeFile(
+      famTmp,
+      JSON.stringify({
+        family: profile.id,
+        displayName: profile.displayName,
+        prefixCacheAbi: profile.prefixCacheAbi,
+        modelSha256: pinMeta.digest,
+        modelBytes: pinMeta.size,
+        quantProfile: quantProfile.id,
+      }),
+      { mode: 0o644 },
+    )
+    await rename(famTmp, join(dir, 'model-family.json'))
+  }
+  await mkdir(dirname(guestReadyFile), { recursive: true })
+  const readyTmp = `${guestReadyFile}.tmp.${process.pid}`
+  await writeFile(readyTmp, '1\n', { mode: 0o600 })
+  await rename(readyTmp, guestReadyFile)
+}
+
+function buildQuantStageOptions(
+  quantId: string,
+  downloadResult: {
+    readonly source: 'pin' | 'hf'
+    readonly pinPath: string | null
+  } | null,
+): {
+  readonly quantProfile: string
+  readonly verifiedSha256?: string
+  readonly verifiedBytes?: number
+} {
+  if (downloadResult?.source === 'pin' && downloadResult.pinPath !== null) {
+    const pinMeta = readQuantPinMetadata(downloadResult.pinPath)
+    return {
+      quantProfile: quantId,
+      verifiedSha256: pinMeta.digest,
+      verifiedBytes: pinMeta.size,
+    }
+  }
+  return { quantProfile: quantId }
 }
 
 async function runGuestFetchQuant(
@@ -3334,35 +3397,54 @@ async function runGuestFetchQuant(
   const modelOutPath = localModelPath
     ? resolve(localModelPath)
     : join(dir, 'model.gguf')
-  const tasks: Array<Promise<unknown>> = [
-    pullGuest(dir, verifiedPin, waitForDir),
-  ]
+  const pullTask = pullGuest(dir, verifiedPin, waitForDir)
+  const tasks: Array<Promise<unknown>> = [pullTask]
+  let downloadTask: Promise<{
+    readonly source: 'pin' | 'hf'
+    readonly pinPath: string | null
+  }> | null = null
   if (!localModelPath) {
     const rawWorkers = Number(process.env['AIAH_DOWNLOAD_WORKERS'] ?? 16)
     const workers =
       Number.isInteger(rawWorkers) && rawWorkers > 0 ? rawWorkers : 16
-    tasks.push(
-      downloadOrFetchQuantGguf(quantProfile, modelOutPath, {
-        workers,
-        range0ReadyFile: process.env['AIAH_METAL_RANGE0_READY_FILE'],
-        beforeAllocate: waitForDir,
-      }),
-    )
+    downloadTask = downloadOrFetchQuantGguf(quantProfile, modelOutPath, {
+      workers,
+      range0ReadyFile: process.env['AIAH_METAL_RANGE0_READY_FILE'],
+      beforeAllocate: waitForDir,
+    })
+    tasks.push(downloadTask)
   }
-  if (
+  const mtpTask =
     process.env.AIAH_METAL_DISABLE_DRAFT !== 'true' &&
     !shouldPullMtpFromOci(verifiedPin)
-  ) {
-    tasks.push(stageMtp(dir, undefined, waitForDir))
+      ? stageMtp(dir, undefined, waitForDir)
+      : null
+  if (mtpTask !== null) {
+    tasks.push(mtpTask)
+  }
+  const guestReadyFile = process.env['AIAH_METAL_GUEST_READY_FILE']
+  if (guestReadyFile) {
+    const readyDeps =
+      mtpTask !== null ? [dirReady, pullTask, mtpTask] : [dirReady, pullTask]
+    tasks.push(
+      Promise.all(readyDeps).then(() =>
+        writeQuantGuestReadyFiles(dir, quantProfile, guestReadyFile),
+      ),
+    )
   }
   for (const result of await Promise.allSettled(tasks)) {
     if (result.status === 'rejected') {
       throw result.reason
     }
   }
-  await stageFamilyGuest(dir, modelOutPath, 'qwen35', undefined, {
-    quantProfile: quantProfile.id,
-  })
+  const downloadResult = downloadTask !== null ? await downloadTask : null
+  await stageFamilyGuest(
+    dir,
+    modelOutPath,
+    'qwen35',
+    undefined,
+    buildQuantStageOptions(quantProfile.id, downloadResult),
+  )
 }
 
 async function resolveSavedModelDescriptor(

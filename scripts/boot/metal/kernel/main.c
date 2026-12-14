@@ -92,6 +92,9 @@ enum {
 _Static_assert(SAMPLER_PHASE_CYCLES_OFFSET == 128u &&
                    SAMPLER_PHASE_CYCLES_OFFSET + 64u <= 508u,
                "SAMPLER_PHASE_CYCLES must sit at +128..+191 B between PERSISTENT_REQ and SAMPLER_HINT_COUNT");
+_Static_assert(SAMPLER_STREAM_PROGRESS_OFFSET == 192u &&
+                   SAMPLER_STREAM_PROGRESS_OFFSET + sizeof(StreamProgressState) <= 508u,
+               "StreamProgressState must sit at +192..+223 B before SAMPLER_HINT_COUNT");
 
 static inline void phase_cycles_reset(void) {
 #ifndef AIAH_HOST_TEST

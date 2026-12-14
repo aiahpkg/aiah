@@ -71,6 +71,7 @@ export interface ServeCliArgs {
   readonly port: number
   readonly context: number
   readonly waitForStageFile: string | null
+  readonly streamProgressFile: string | null
   readonly pidfile: string | null
   readonly snapshotCow: string | null
   readonly snapshotSave: string | null
@@ -183,6 +184,7 @@ function parseRawCliValues(argv: readonly string[]): {
         port: { type: 'string' },
         context: { type: 'string' },
         'wait-for-stage-file': { type: 'string' },
+        'stream-progress-file': { type: 'string' },
         pidfile: { type: 'string' },
         'snapshot-cow': { type: 'string' },
         'snapshot-save': { type: 'string' },
@@ -272,6 +274,10 @@ function parseRepackStorageOptions(
   return { repackInPlace, repackCache }
 }
 
+function normalizeOptionalFlag(value: string | undefined): string | null {
+  return value !== undefined && value.trim().length > 0 ? value.trim() : null
+}
+
 export function parseCliArgs(
   argv: readonly string[],
   env: NodeJS.ProcessEnv = process.env,
@@ -326,6 +332,7 @@ export function parseCliArgs(
     port,
     context,
     waitForStageFile: values['wait-for-stage-file'] ?? null,
+    streamProgressFile: values['stream-progress-file'] ?? null,
     pidfile: values.pidfile ?? null,
     snapshotCow: values['snapshot-cow'] ?? null,
     snapshotSave: values['snapshot-save'] ?? null,
@@ -337,10 +344,7 @@ export function parseCliArgs(
       values['vocab-cache'] && values['vocab-cache'].trim().length > 0
         ? values['vocab-cache'].trim()
         : null,
-    tokenizerSock:
-      values['tokenizer-sock'] && values['tokenizer-sock'].trim().length > 0
-        ? values['tokenizer-sock'].trim()
-        : null,
+    tokenizerSock: normalizeOptionalFlag(values['tokenizer-sock']),
   }
 }
 
@@ -388,6 +392,7 @@ function buildAdapterOptions(args: ServeCliArgs) {
       args.snapshotCow === null &&
       !process.env['AIAH_METAL_SNAPSHOT_COW']?.trim(),
     waitForStageFile: args.waitForStageFile,
+    streamProgressFile: args.streamProgressFile,
     snapshotCowPath: args.snapshotCow ?? undefined,
     snapshotSavePath: args.snapshotSave ?? undefined,
     modelFamily: args.modelFamily ?? undefined,

@@ -7,6 +7,7 @@ import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   closeSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -1399,10 +1400,74 @@ function touchAtomicallySync(readyPath: string): void {
   }
 }
 
+export const STREAM_PROGRESS_MAGIC = 0x53_54_52_4d
+export const STREAM_PROGRESS_BYTES = 32
+export const STREAM_PROGRESS_PAGE_BYTES = 4096
+export const STREAM_PROGRESS_STATE = Object.freeze({
+  DISABLED: 0,
+  STREAMING: 1,
+  COMPLETE: 2,
+  ERROR: 3,
+})
+
+export function encodeStreamProgress(
+  state: number,
+  verifiedEnd: number,
+  totalBytes: number,
+  waitCycles = 0,
+): Uint8Array {
+  const buf = new Uint8Array(STREAM_PROGRESS_BYTES)
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  view.setUint32(0, STREAM_PROGRESS_MAGIC, true)
+  view.setUint32(4, state >>> 0, true)
+  view.setBigUint64(8, BigInt(Math.max(0, Math.trunc(verifiedEnd))), true)
+  view.setBigUint64(16, BigInt(Math.max(0, Math.trunc(totalBytes))), true)
+  view.setBigUint64(24, BigInt(Math.max(0, Math.trunc(waitCycles))), true)
+  return buf
+}
+
+export class ContiguousRangeWatermark {
+  private readonly _bounds: readonly Range[]
+  private readonly _done: Uint8Array
+  private _nextIndex = 0
+  private _verifiedBytes = 0
+
+  constructor(bounds: readonly Range[]) {
+    this._bounds = bounds
+    this._done = new Uint8Array(bounds.length)
+  }
+
+  get verifiedBytes(): number {
+    return this._verifiedBytes
+  }
+
+  get isComplete(): boolean {
+    return this._nextIndex >= this._bounds.length
+  }
+
+  markRangeDone(index: number): number {
+    if (index < 0 || index >= this._bounds.length) {
+      return this._verifiedBytes
+    }
+    if (this._done[index] === 0) {
+      this._done[index] = 1
+      while (
+        this._nextIndex < this._bounds.length &&
+        this._done[this._nextIndex] === 1
+      ) {
+        this._verifiedBytes = this._bounds[this._nextIndex]![1]
+        this._nextIndex += 1
+      }
+    }
+    return this._verifiedBytes
+  }
+}
+
 export interface DownloadOptions {
   groupRanges?: number
   also?: ReadonlyArray<readonly [string, string]>
   range0Ready?: string
+  progressFile?: string
   workers?: number
   workerThreads?: number
   baseUrl?: string
@@ -1462,6 +1527,7 @@ interface DownloadWorkerData {
   totalWorkers: number
   hedgeDelayMs: number
   range0Ready: string | undefined
+  trackProgress: boolean
   copyBufferSize: number | undefined
   timeoutMs: number | undefined
   maxAttempts: number | undefined
@@ -1482,6 +1548,7 @@ type MainToWorkerMessage =
 type WorkerToMainMessage =
   | { type: 'error'; error: SerializedWorkerError }
   | { type: 'job-done'; jobIdx: number }
+  | { type: 'job-verified'; jobIdx: number }
   | { type: 'worker-done' }
 
 function isDownloadWorkerData(value: unknown): value is DownloadWorkerData {
@@ -1511,6 +1578,17 @@ function isJobDoneMessage(
     typeof value === 'object' &&
     value !== null &&
     (value as { type?: unknown }).type === 'job-done' &&
+    typeof (value as { jobIdx?: unknown }).jobIdx === 'number'
+  )
+}
+
+function isJobVerifiedMessage(
+  value: unknown,
+): value is { type: 'job-verified'; jobIdx: number } {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    (value as { type?: unknown }).type === 'job-verified' &&
     typeof (value as { jobIdx?: unknown }).jobIdx === 'number'
   )
 }
@@ -1840,6 +1918,7 @@ interface PullerRuntime {
   maxAttempts: number | undefined
   sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined
   notifyJobDone: (jobIdx: number) => void
+  notifyJobVerified: (jobIdx: number) => void
   reportFatalError: (error: unknown) => void
 }
 
@@ -1954,6 +2033,7 @@ async function executeOriginalAttempt(
       if (prev === JOB_HEDGED) {
         rt.notifyJobDone(idx)
       }
+      rt.notifyJobVerified(idx)
     }
     if (retries > 0) {
       Atomics.add(rt.shared, SHARED_RETRIES, retries)
@@ -2046,6 +2126,7 @@ async function executeHedgedAttempt(
         return
       }
       writeFullSync(rt.fds[job.targetIdx]!, memorySink.buf, start)
+      rt.notifyJobVerified(idx)
       if (isRange0Job) {
         maybeNotifyRange0(rt, rt.globalSignal)
       }
@@ -2286,6 +2367,14 @@ async function runDownloadWorker(data: DownloadWorkerData): Promise<void> {
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads parentPort has no targetOrigin
         parentPort?.postMessage(msg)
       },
+      notifyJobVerified: jobIdx => {
+        if (!data.trackProgress) {
+          return
+        }
+        const msg: WorkerToMainMessage = { type: 'job-verified', jobIdx }
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- node:worker_threads parentPort has no targetOrigin
+        parentPort?.postMessage(msg)
+      },
       reportFatalError,
     })
   } catch (error) {
@@ -2364,41 +2453,58 @@ async function runSingleThreadDownload(
     const shared = new Int32Array(createSharedStateBuffer(jobs.length))
     const abortController = new AbortController()
     const aborts = new JobAbortRegistry()
+    const progressTracker = createStreamProgressTracker(
+      options.progressFile,
+      serializedSpecs[0]?.size ?? 0,
+      serializedSpecs[0]?.bounds,
+      jobs,
+    )
     let firstError: unknown
     let hasError = false
+    let completed = false
 
-    await runPullerGroup({
-      shared,
-      epochMs: Date.now(),
-      specs: serializedSpecs,
-      jobs,
-      jobSizes: computeJobSizes(serializedSpecs, jobs),
-      directUrls,
-      models: specs.map(([, specPin]) => specPin.model),
-      fds,
-      connPool,
-      globalSignal: abortController.signal,
-      aborts,
-      concurrency: workers,
-      totalWorkers: workers,
-      hedgeDelayMs: options.hedgeDelayMs ?? DEFAULT_HEDGE_DELAY_MS,
-      range0Ready: options.range0Ready,
-      copyBufferSize: options.copyBufferSize,
-      timeoutMs: options.timeoutMs,
-      maxAttempts: options.maxAttempts,
-      sleep: options.sleep,
-      notifyJobDone: jobIdx => {
-        aborts.abortJob(jobIdx)
-      },
-      reportFatalError: error => {
-        if (!hasError) {
-          hasError = true
-          firstError = error
-          Atomics.store(shared, SHARED_ABORT, 1)
-          abortController.abort()
-        }
-      },
-    })
+    try {
+      await runPullerGroup({
+        shared,
+        epochMs: Date.now(),
+        specs: serializedSpecs,
+        jobs,
+        jobSizes: computeJobSizes(serializedSpecs, jobs),
+        directUrls,
+        models: specs.map(([, specPin]) => specPin.model),
+        fds,
+        connPool,
+        globalSignal: abortController.signal,
+        aborts,
+        concurrency: workers,
+        totalWorkers: workers,
+        hedgeDelayMs: options.hedgeDelayMs ?? DEFAULT_HEDGE_DELAY_MS,
+        range0Ready: options.range0Ready,
+        copyBufferSize: options.copyBufferSize,
+        timeoutMs: options.timeoutMs,
+        maxAttempts: options.maxAttempts,
+        sleep: options.sleep,
+        notifyJobDone: jobIdx => {
+          aborts.abortJob(jobIdx)
+        },
+        notifyJobVerified: jobIdx => {
+          progressTracker.onJobCompleted(jobIdx)
+        },
+        reportFatalError: error => {
+          if (!hasError) {
+            hasError = true
+            firstError = error
+            Atomics.store(shared, SHARED_ABORT, 1)
+            abortController.abort()
+          }
+        },
+      })
+      if (!hasError) {
+        completed = true
+      }
+    } finally {
+      progressTracker.finalize(!completed)
+    }
     if (hasError) {
       throw firstError
     }
@@ -2407,6 +2513,88 @@ async function runSingleThreadDownload(
     connPool.closeAll()
     for (const fd of fds) {
       closeSync(fd)
+    }
+  }
+}
+
+interface StreamProgressTracker {
+  onJobCompleted: (jobIdx: number) => void
+  finalize: (failed: boolean) => void
+}
+
+function createStreamProgressTracker(
+  progressFilePath: string | undefined,
+  primarySize: number,
+  primaryBounds: readonly Range[] | undefined,
+  jobs: readonly RangeJob[],
+): StreamProgressTracker {
+  if (!progressFilePath || !primaryBounds) {
+    return { onJobCompleted: () => {}, finalize: () => {} }
+  }
+  mkdirSync(dirname(progressFilePath), { recursive: true })
+  const tmpPath = `${progressFilePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`
+  const fd = openSync(tmpPath, 'w+')
+  const initialPage = Buffer.alloc(STREAM_PROGRESS_PAGE_BYTES)
+  initialPage.set(
+    encodeStreamProgress(STREAM_PROGRESS_STATE.STREAMING, 0, primarySize),
+    0,
+  )
+  try {
+    writeSync(fd, initialPage, 0, initialPage.byteLength, 0)
+    renameSync(tmpPath, progressFilePath)
+  } catch (error) {
+    closeSync(fd)
+    throw error
+  }
+  const writeHeader = (state: number, verifiedEnd: number) => {
+    const header = encodeStreamProgress(state, verifiedEnd, primarySize)
+    writeSync(fd, header, 0, header.byteLength, 0)
+  }
+  const watermark = new ContiguousRangeWatermark(primaryBounds)
+  let lastBytes = 0
+  return {
+    onJobCompleted: jobIdx => {
+      const job = jobs[jobIdx]
+      if (job === undefined || job.targetIdx !== 0) {
+        return
+      }
+      for (let r = job.first; r < job.first + job.count; r++) {
+        watermark.markRangeDone(r)
+      }
+      if (watermark.verifiedBytes > lastBytes) {
+        lastBytes = watermark.verifiedBytes
+        writeHeader(STREAM_PROGRESS_STATE.STREAMING, lastBytes)
+      }
+    },
+    finalize: failed => {
+      try {
+        writeHeader(
+          failed ? STREAM_PROGRESS_STATE.ERROR : STREAM_PROGRESS_STATE.COMPLETE,
+          failed ? lastBytes : primarySize,
+        )
+      } finally {
+        closeSync(fd)
+      }
+    },
+  }
+}
+
+async function awaitAndFinalizeThreadedDownload(
+  donePromises: ReadonlyArray<Promise<void>>,
+  spawned: readonly Worker[],
+  progressTracker: StreamProgressTracker,
+  hasError: () => boolean,
+): Promise<void> {
+  let finalized = false
+  try {
+    await Promise.all(donePromises)
+    detachAndTerminateWorkers(spawned)
+    finalized = true
+    progressTracker.finalize(hasError())
+  } finally {
+    if (!finalized) {
+      detachAndTerminateWorkers(spawned)
+      progressTracker.finalize(true)
     }
   }
 }
@@ -2453,6 +2641,13 @@ async function runThreadedDownload(
   const workerUrl = new URL(import.meta.url)
   const spawned: Worker[] = []
   let firstError: Error | undefined
+  const progressTracker = createStreamProgressTracker(
+    options.progressFile,
+    serializedSpecs[0]?.size ?? 0,
+    serializedSpecs[0]?.bounds,
+    jobs,
+  )
+
   let abortBroadcast = false
 
   const broadcastToWorkers = (
@@ -2502,6 +2697,7 @@ async function runThreadedDownload(
         totalWorkers: workers,
         hedgeDelayMs,
         range0Ready: options.range0Ready,
+        trackProgress: Boolean(options.progressFile),
         copyBufferSize: options.copyBufferSize,
         timeoutMs: options.timeoutMs,
         maxAttempts: options.maxAttempts,
@@ -2526,6 +2722,8 @@ async function runThreadedDownload(
                 { type: 'job-done', jobIdx: msg.jobIdx },
                 worker,
               )
+            } else if (isJobVerifiedMessage(msg)) {
+              progressTracker.onJobCompleted(msg.jobIdx)
             } else if (isWorkerDoneMessage(msg)) {
               settle()
             }
@@ -2576,6 +2774,9 @@ async function runThreadedDownload(
           mainAborts.abortJob(jobIdx)
           broadcastToWorkers({ type: 'job-done', jobIdx })
         },
+        notifyJobVerified: jobIdx => {
+          progressTracker.onJobCompleted(jobIdx)
+        },
         reportFatalError: error => {
           triggerAbort(
             error instanceof Error ? error : new Error(String(error)),
@@ -2592,8 +2793,12 @@ async function runThreadedDownload(
     }
   }
 
-  await Promise.all(donePromises)
-  detachAndTerminateWorkers(spawned)
+  await awaitAndFinalizeThreadedDownload(
+    donePromises,
+    spawned,
+    progressTracker,
+    () => Boolean(firstError),
+  )
   if (firstError) {
     throw firstError
   }
@@ -2671,6 +2876,7 @@ Options:
   --group-ranges <N>         Number of consecutive ranges per HTTP request (1-8, default: 1)
   --also <OUT_PATH:PIN_PATH> Additional OUT_PATH:PIN_PATH target to download in the shared worker pool
   --range0-ready <path>      Touch this file as soon as Range 0 of the primary model is written and verified
+  --progress-file <path>     Write 32-byte contiguous verified-prefix progress header for streaming KVMs
   --workers <N>              Override concurrent worker count (1-32, default: AIAH_DOWNLOAD_WORKERS or pin)
   -h, --help                 Show this help message
 `
@@ -2693,6 +2899,7 @@ export async function main(
       'group-ranges': { type: 'string' },
       also: { type: 'string', multiple: true },
       'range0-ready': { type: 'string' },
+      'progress-file': { type: 'string' },
       workers: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
@@ -2719,6 +2926,9 @@ export async function main(
   const downloadOpts: DownloadOptions = { groupRanges, also }
   if (values['range0-ready'] !== undefined) {
     downloadOpts.range0Ready = values['range0-ready']
+  }
+  if (values['progress-file'] !== undefined) {
+    downloadOpts.progressFile = values['progress-file']
   }
   if (values.workers !== undefined) {
     downloadOpts.workers = parseIntegerFlag('workers', values.workers)

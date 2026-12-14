@@ -1772,4 +1772,80 @@ extern void copy_checkpoint_bytes(void *dst, const void *src, size_t bytes);
 extern void zero_checkpoint_bytes(void *dst, size_t bytes);
 #endif
 
+#define SAMPLER_STREAM_PROGRESS_OFFSET 192u
+#define SAMPLER_STREAM_MAGIC 0x5354524du
+#define SAMPLER_STREAM_YIELD_PORT 0xf6u
+
+typedef struct {
+  uint32_t magic;
+  uint32_t state;
+  uint64_t verified_end;
+  uint64_t total_bytes;
+  uint64_t wait_cycles;
+} StreamProgressState;
+
+static inline int stream_weights_is_active(void) {
+#if !defined(AIAH_HOST_TEST) && defined(SAMPLER_SYNC_BASE)
+  const volatile StreamProgressState *s =
+      (const volatile StreamProgressState *)(uintptr_t)(SAMPLER_SYNC_BASE +
+                                                        SAMPLER_STREAM_PROGRESS_OFFSET);
+  if (__builtin_expect(
+          __atomic_load_n(&s->magic, __ATOMIC_RELAXED) != SAMPLER_STREAM_MAGIC,
+          1)) {
+    return 0;
+  }
+  uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+  return st == 1u || st == 3u;
+#else
+  return 0;
+#endif
+}
+
+static inline int stream_weights_wait(uint64_t required_end_off) {
+#if !defined(AIAH_HOST_TEST) && defined(SAMPLER_SYNC_BASE)
+  if (__builtin_expect(!stream_weights_is_active(), 1)) {
+    return 0;
+  }
+  volatile StreamProgressState *s =
+      (volatile StreamProgressState *)(uintptr_t)(SAMPLER_SYNC_BASE +
+                                                  SAMPLER_STREAM_PROGRESS_OFFSET);
+  uint64_t t0 = 0ull;
+  int waited = 0;
+  for (;;) {
+    uint32_t st = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+    if (st == 2u || st == 0u) {
+      if (waited) {
+        __atomic_fetch_add(&s->wait_cycles, aiah_rdtsc() - t0,
+                           __ATOMIC_RELAXED);
+      }
+      return 0;
+    }
+    if (st == 3u) {
+      if (waited) {
+        __atomic_fetch_add(&s->wait_cycles, aiah_rdtsc() - t0,
+                           __ATOMIC_RELAXED);
+      }
+      fail();
+    }
+    uint64_t vend = __atomic_load_n(&s->verified_end, __ATOMIC_ACQUIRE);
+    if (vend >= required_end_off) {
+      if (waited) {
+        __atomic_fetch_add(&s->wait_cycles, aiah_rdtsc() - t0,
+                           __ATOMIC_RELAXED);
+      }
+      return 0;
+    }
+    if (!waited) {
+      t0 = aiah_rdtsc();
+      waited = 1;
+    }
+    __asm__ volatile("outb %0,%w1" ::"a"((uint8_t)0),
+                     "d"((uint16_t)SAMPLER_STREAM_YIELD_PORT));
+  }
+#else
+  (void)required_end_off;
+  return 0;
+#endif
+}
+
 #endif

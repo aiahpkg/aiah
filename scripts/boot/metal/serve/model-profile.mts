@@ -384,8 +384,9 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     ggufFilename: 'Qwen3.5-4B-Q5_K_M.gguf',
     ggufFilenamePattern: /q5_k_m\.gguf$/i,
     pinFilename: 'model.q5_k_m.pin',
-    approxModelBytes: 3_080_000_000,
-    pinnedModelDigest: null,
+    approxModelBytes: 3_143_656_608,
+    pinnedModelDigest:
+      '8814232b85594dcd46c50e5b8b29324a7efe9e746edbe8a3d1df3d3fce7aad39',
     isProductionDefault: false,
   }),
   q4_k_m: Object.freeze({
@@ -397,8 +398,9 @@ export const QWEN35_QUANT_PROFILES: Readonly<
     ggufFilename: 'Qwen3.5-4B-Q4_K_M.gguf',
     ggufFilenamePattern: /q4_k_m\.gguf$/i,
     pinFilename: 'model.q4_k_m.pin',
-    approxModelBytes: 2_690_000_000,
-    pinnedModelDigest: null,
+    approxModelBytes: 2_740_937_888,
+    pinnedModelDigest:
+      '00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4',
     isProductionDefault: false,
   }),
 })

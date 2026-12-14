@@ -612,21 +612,117 @@ function compareCandidates(
 }
 
 /**
+ * Extracts high-value identifiers, JSON keys, file paths, and backtick spans
+ * from a completed assistant output for cross-call session trie seeding.
+ */
+export function extractSessionTrieCandidates(
+  generatedText: string,
+  maxCandidates = 48,
+): string[] {
+  const limit = Math.floor(maxCandidates)
+  if (!Number.isFinite(limit) || limit <= 0 || generatedText.length === 0) {
+    return []
+  }
+  const candidates = new Map<string, CandidateStats>()
+  const add: AddCandidate = (raw, weight) => {
+    addNormalizedCandidate(candidates, raw, weight)
+  }
+  extractBacktickSpans(generatedText, add)
+  extractFilePaths(generatedText, add)
+  extractIdentifierPaths(generatedText, add)
+  extractJsonKeys(generatedText, add)
+  return Array.from(candidates.entries())
+    .toSorted(compareCandidates)
+    .slice(0, limit)
+    .map(([text]) => text)
+}
+
+interface SessionTrieEntry {
+  count: number
+  lastSeq: number
+}
+
+/**
+ * Bounded LRU memory of accepted assistant output candidates for seeding
+ * subsequent `diff_trie` builds in the same review/coding session.
+ */
+export class SessionDiffTrieMemory {
+  private readonly _maxEntries: number
+  private readonly _entries = new Map<string, SessionTrieEntry>()
+  private _seq = 0
+
+  constructor(maxEntries = 64) {
+    this._maxEntries = Math.max(1, Math.floor(maxEntries))
+  }
+
+  get size(): number {
+    return this._entries.size
+  }
+
+  clear(): void {
+    this._entries.clear()
+    this._seq = 0
+  }
+
+  recordOutput(text: string): number {
+    const extracted = extractSessionTrieCandidates(text)
+    for (const candidate of extracted) {
+      this._seq += 1
+      const existing = this._entries.get(candidate)
+      if (existing !== undefined) {
+        this._entries.delete(candidate)
+        existing.count += 1
+        existing.lastSeq = this._seq
+        this._entries.set(candidate, existing)
+      } else {
+        if (this._entries.size >= this._maxEntries) {
+          const oldest = this._entries.keys().next().value
+          if (oldest !== undefined) {
+            this._entries.delete(oldest)
+          }
+        }
+        this._entries.set(candidate, { count: 1, lastSeq: this._seq })
+      }
+    }
+    return extracted.length
+  }
+
+  getSeedCandidates(limit = 48): string[] {
+    const cap = Math.floor(limit)
+    if (!Number.isFinite(cap) || cap <= 0 || this._entries.size === 0) {
+      return []
+    }
+    return Array.from(this._entries.entries())
+      .toSorted((a, b) => {
+        if (b[1].lastSeq !== a[1].lastSeq) {
+          return b[1].lastSeq - a[1].lastSeq
+        }
+        return b[1].count - a[1].count
+      })
+      .slice(0, cap)
+      .map(([text]) => text)
+  }
+}
+
+/**
  * Extracts high-value code, hunk, symbol, schema, and PR-review spans from a
- * prompt or unified diff (plus optional `response_format.json_schema`),
- * deduplicated and prioritized by frequency and specificity.
+ * prompt or unified diff (plus optional `response_format.json_schema` and
+ * cross-call session seeds), deduplicated and prioritized by frequency and
+ * specificity.
  */
 export function extractDiffTrieCandidates(
   promptText: string,
   maxCandidates = DEFAULT_MAX_CANDIDATES,
   responseFormat?: unknown,
+  extraCandidates?: readonly string[],
 ): string[] {
   const limit = Math.floor(maxCandidates)
   if (!Number.isFinite(limit) || limit <= 0) {
     return []
   }
   const schemaRoot = unwrapSchemaRoot(responseFormat)
-  if (promptText.length === 0 && schemaRoot === null) {
+  const hasExtra = extraCandidates !== undefined && extraCandidates.length > 0
+  if (promptText.length === 0 && schemaRoot === null && !hasExtra) {
     return []
   }
 
@@ -664,6 +760,12 @@ export function extractDiffTrieCandidates(
       { remaining: MAX_SCHEMA_WALK_NODES },
       add,
     )
+  }
+
+  if (extraCandidates !== undefined) {
+    for (const cand of extraCandidates) {
+      add(cand, 2)
+    }
   }
 
   return Array.from(candidates.entries())

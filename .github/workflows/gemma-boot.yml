@@ -11,6 +11,10 @@ on:
         description: Enable in-flight Q6K_TILE4 GGUF repacking (AIAH_METAL_REPACK_TILE4=1)
         type: boolean
         default: false
+      stream_weights:
+        description: Enable opt-in streaming weight download overlapped with Call 1 (AIAH_METAL_STREAM_WEIGHTS=1)
+        type: boolean
+        default: false
       quant_profile:
         description: Optional Qwen3.5-4B target quant profile for opt-in A/B runs (production default stays pinned q6_k)
         type: choice
@@ -36,6 +40,7 @@ jobs:
     timeout-minutes: 15
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_STREAM_WEIGHTS: ${{ inputs.stream_weights && '1' || '0' }}
       AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
       AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
@@ -102,6 +107,7 @@ jobs:
         env:
           AIAH_RESTORE_RUNTIME_DEPS: 'true'
           AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+          AIAH_METAL_STREAM_WEIGHTS: ${{ inputs.stream_weights && '1' || '0' }}
           AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
           AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
         with:
@@ -172,6 +178,7 @@ jobs:
                 const mq = (process.env.AIAH_METAL_MTP_QUANT || "q6k").toLowerCase();
                 if (mq !== "q6k") tags.push(`MTP:${mq}`);
                 if (process.env.AIAH_METAL_REPACK_TILE4 === "1") tags.push("TILE4");
+                if (process.env.AIAH_METAL_STREAM_WEIGHTS === "1") tags.push("STREAM");
                 const title = `Aiah Metal Roofline X-Ray (${tags.join(", ")})`;
                 appendFileSync(summary, renderRooflineStepSummary(calls, { title, isa }) + "\n");
               }
@@ -185,6 +192,7 @@ jobs:
     timeout-minutes: 10
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_STREAM_WEIGHTS: ${{ inputs.stream_weights && '1' || '0' }}
       AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
       AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
@@ -327,6 +335,7 @@ jobs:
     timeout-minutes: 30
     env:
       AIAH_METAL_REPACK_TILE4: ${{ inputs.repack_tile4 && '1' || '0' }}
+      AIAH_METAL_STREAM_WEIGHTS: ${{ inputs.stream_weights && '1' || '0' }}
       AIAH_METAL_QUANT_PROFILE: ${{ inputs.quant_profile || 'q6_k' }}
       AIAH_METAL_MTP_QUANT: ${{ inputs.mtp_quant || 'q6k' }}
     permissions:
@@ -1019,6 +1028,7 @@ jobs:
                 const mq = (process.env.AIAH_METAL_MTP_QUANT || "q6k").toLowerCase();
                 if (mq !== "q6k") tags.push(`MTP:${mq}`);
                 if (process.env.AIAH_METAL_REPACK_TILE4 === "1") tags.push("TILE4");
+                if (process.env.AIAH_METAL_STREAM_WEIGHTS === "1") tags.push("STREAM");
                 const title = `Aiah Metal Roofline X-Ray (${tags.join(", ")})`;
                 appendFileSync(summary, renderRooflineStepSummary(calls, { title, isa }) + "\n");
               }

@@ -856,8 +856,57 @@ export function resolveReviewConcurrency(
   return Math.min(parsed, 8)
 }
 
+export async function probeEndpointBatchConcurrency(
+  endpoint: URL,
+  signal: AbortSignal,
+): Promise<number> {
+  try {
+    const healthUrl = new URL('/health', endpoint.origin)
+    const response = await fetch(healthUrl, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
+    })
+    if (!response.ok) {
+      return 1
+    }
+    const body = (await response.json()) as {
+      batch_concurrency?: unknown
+      batching?: { maxBatchSize?: unknown } | null
+    }
+    const raw = body.batch_concurrency ?? body.batching?.maxBatchSize
+    if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 1) {
+      return Math.min(raw, 4)
+    }
+  } catch {
+    // Non-metal or unreachable /health falls back to sequential concurrency=1.
+  }
+  return 1
+}
+
 export interface ReportDiagnosticsOptions {
   readonly concurrency?: number | undefined
+  readonly probeBatchConcurrency?: boolean | undefined
+}
+
+async function resolveDiagnosticsConcurrency(
+  endpoint: URL,
+  signal: AbortSignal,
+  unitCount: number,
+  options?: ReportDiagnosticsOptions | undefined,
+): Promise<number> {
+  if (options?.concurrency !== undefined) {
+    return Math.max(1, Math.min(options.concurrency, 8))
+  }
+  const hasExplicitEnvConcurrency = Boolean(
+    process.env['AIAH_REVIEW_CONCURRENCY']?.trim() ||
+    process.env['AIAH_METAL_BATCH_CONCURRENCY']?.trim(),
+  )
+  const resolved =
+    options?.probeBatchConcurrency === true &&
+    !hasExplicitEnvConcurrency &&
+    unitCount > 1
+      ? await probeEndpointBatchConcurrency(endpoint, signal)
+      : resolveReviewConcurrency()
+  return Math.max(1, Math.min(resolved, 8))
 }
 
 export async function reportDiagnostics(
@@ -868,9 +917,11 @@ export async function reportDiagnostics(
   options?: ReportDiagnosticsOptions | undefined,
 ): Promise<readonly InferenceProof[]> {
   const counts = { candidate: 0, unknown: 0, 'no finding': 0 }
-  const concurrency = Math.max(
-    1,
-    Math.min(options?.concurrency ?? resolveReviewConcurrency(), 8),
+  const concurrency = await resolveDiagnosticsConcurrency(
+    endpoint,
+    signal,
+    units.length,
+    options,
   )
   const outcomes: Array<
     | {

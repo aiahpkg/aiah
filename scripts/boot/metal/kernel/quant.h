@@ -8447,12 +8447,27 @@ q4k_vnni_2rows_acc(const uint8_t *__restrict__ p0,
 
 // n_rows (8 or 16) x batch_n (17..96) bi-outer L1d-tiled AVX-512 VNNI Q4_K
 // prefill kernel (reads & unpacks weights ONCE for all batch_n tokens, 0 spills).
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+extern void dot_q4_k_tile_batch_amx_int8(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned n_rows,
+    unsigned width, unsigned batch_n,
+    float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]);
+#endif
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q4_k_tile_batch_avx512_vnni(
     const uint8_t *__restrict__ base, size_t row_bytes, unsigned n_rows,
     unsigned width, unsigned batch_n,
     float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+  if (__builtin_expect(use_amx_int8, 0) && !quant_batch_u8_act &&
+      batch_n >= 16u && (n_rows == 16u || n_rows == 8u) && width >= 256u &&
+      (width % 256u) == 0u) {
+    dot_q4_k_tile_batch_amx_int8(base, row_bytes, n_rows, width, batch_n,
+                                 out_tile);
+    return;
+  }
+#endif
   unsigned nb = width / 256u;
   const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
@@ -9653,12 +9668,27 @@ q5k_vnni_2rows_acc(const uint8_t *__restrict__ p0,
 
 // n_rows (8 or 16) x batch_n (17..96) bi-outer L1d-tiled AVX-512 VNNI Q5_K
 // prefill kernel (reads & unpacks weights ONCE for all batch_n tokens, 0 spills).
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+extern void dot_q5_k_tile_batch_amx_int8(
+    const uint8_t *__restrict__ base, size_t row_bytes, unsigned n_rows,
+    unsigned width, unsigned batch_n,
+    float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]);
+#endif
 __attribute__((noinline,
                target("avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma"))) AIAH_API void
 dot_q5_k_tile_batch_avx512_vnni(
     const uint8_t *__restrict__ base, size_t row_bytes, unsigned n_rows,
     unsigned width, unsigned batch_n,
     float (*__restrict__ out_tile)[AIAH_PREFILL_BATCH]) {
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+  if (__builtin_expect(use_amx_int8, 0) && !quant_batch_u8_act &&
+      batch_n >= 16u && (n_rows == 16u || n_rows == 8u) && width >= 256u &&
+      (width % 256u) == 0u) {
+    dot_q5_k_tile_batch_amx_int8(base, row_bytes, n_rows, width, batch_n,
+                                 out_tile);
+    return;
+  }
+#endif
   unsigned nb = width / 256u;
   const unsigned b_step = (batch_n <= 96u) ? batch_n : 64u;
   for (unsigned bi = 0u; bi < nb; bi++) {
@@ -13987,6 +14017,9 @@ extern void dot_q4_0_4x8_4rows_batch_avx512_vnni(const Q4_0_4x8Blk *blks,
                                                  unsigned width,
                                                  unsigned batch_n, float *out,
                                                  unsigned stride);
+extern void dot_q4_0_4x8_tile_batch_amx_int8(
+    const Q4_0_4x8Blk *__restrict__ base_blk, unsigned n_rows, unsigned width,
+    unsigned batch_n, float *__restrict__ out, unsigned stride);
 extern void dot_q4_0_4x8_4rows_batch_ptrs_avx512_vnni(
     const Q4_0_4x8Blk *blks, unsigned width, unsigned batch_n,
     const Q8_0_4x8Blk *const *x4x8_ptrs, const float *const *s_ptrs,
@@ -18491,6 +18524,29 @@ matvec_batch_range_direct_avx512(Tensor t, unsigned r_start, unsigned r_end,
       for (unsigned b = 0u; b < batch_n; b++)
         out[(size_t)b * stride + col] = vals0[b];
       r++;
+    }
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+extern void dot_q4_0_4x8_tile_batch_amx_int8(
+    const Q4_0_4x8Blk *__restrict__ base_blk, unsigned n_rows, unsigned width,
+    unsigned batch_n, float *__restrict__ out, unsigned stride);
+#endif
+    if (__builtin_expect(use_amx_int8, 0) && batch_n >= 16u &&
+        (t.width & 31u) == 0u && t.width >= 32u) {
+#if !defined(AIAH_HOST_TEST) && AIAH_ENABLE_BATCH_PREFILL && AIAH_MULTI_TU
+      for (; r + 15u < r_end; r += 16u) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_tile_batch_amx_int8(blks, 16u, t.width, batch_n,
+                                         out + (r - out_row_base), stride);
+      }
+      if (r + 7u < r_end) {
+        const Q4_0_4x8Blk *blks =
+            (const Q4_0_4x8Blk *)(base + (size_t)(r >> 2) * tile_bytes);
+        dot_q4_0_4x8_tile_batch_amx_int8(blks, 8u, t.width, batch_n,
+                                         out + (r - out_row_base), stride);
+        r += 8u;
+      }
+#endif
     }
     for (; r + 3u < r_end; r += 4u) {
       const Q4_0_4x8Blk *blks =

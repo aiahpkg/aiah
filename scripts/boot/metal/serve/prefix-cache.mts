@@ -207,6 +207,7 @@ export interface PrefixCacheManagerOptions {
   prefixModelIdentity?: ModelIdentity
   prefixCacheEnabled?: boolean
   asyncPersist?: boolean
+  streamingWeights?: boolean
   ramPrefixMaxTokens?: number
   canUseWarmGuest?: () => boolean
   isMtpActive?: () => boolean
@@ -1360,6 +1361,7 @@ export class PrefixCacheManager {
   persistentLastTokens: number[] | null = null
   allowPersistentPromotion = false
   asyncPersist: boolean
+  streamingWeights: boolean
   ramPrefixMaxTokens: number
 
   deferredPrefixBin: DeferredPrefixBin | null = null
@@ -1411,6 +1413,7 @@ export class PrefixCacheManager {
     this.prefixModelIdentity = options.prefixModelIdentity ?? null
     this.prefixCacheEnabled = options.prefixCacheEnabled ?? false
     this.asyncPersist = options.asyncPersist ?? false
+    this.streamingWeights = options.streamingWeights ?? false
     this._hasExplicitRamPrefixMaxTokens = resolved.hasExplicitRamMax
     this.ramPrefixMaxTokens = resolved.ramPrefixMaxTokens
     this._canUseWarmGuest = options.canUseWarmGuest ?? (() => false)
@@ -2309,10 +2312,19 @@ export class PrefixCacheManager {
       return false
     }
     try {
-      return modelIdentityEquals(
-        getModelIdentity(this.modelPath),
-        this.prefixModelIdentity,
-      )
+      const current = getModelIdentity(this.modelPath)
+      if (
+        this.streamingWeights &&
+        Array.isArray(this.prefixModelIdentity) &&
+        this.prefixModelIdentity.length >= 3
+      ) {
+        return (
+          current[0] === this.prefixModelIdentity[0] &&
+          current[1] === this.prefixModelIdentity[1] &&
+          current[2] === this.prefixModelIdentity[2]
+        )
+      }
+      return modelIdentityEquals(current, this.prefixModelIdentity)
     } catch {
       return false
     }

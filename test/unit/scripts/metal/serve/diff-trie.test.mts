@@ -8,8 +8,10 @@ import {
   DIFF_TRIE_MAX_ENTRIES,
   DIFF_TRIE_MAX_SPAN,
   DIFF_TRIE_VERSION,
+  SessionDiffTrieMemory,
   extractDiffTrieCandidates,
   extractSchemaTrieCandidates,
+  extractSessionTrieCandidates,
   lookupDiffTrie,
   packDiffTrieBuffer,
 } from '../../../../../scripts/boot/metal/serve/diff-trie.mts'
@@ -415,5 +417,34 @@ describe('schema- and symbol-enriched diff-trie for Pullfrog reviews', () => {
     const res = extractSchemaTrieCandidates(root, 32)
     expect(res.length).toBeGreaterThan(0)
     expect(res.length).toBeLessThanOrEqual(32)
+  })
+
+  it('extracts session candidates and seeds cross-call diff_trie with LRU eviction', () => {
+    const output =
+      'Updated `src/retry/policy.mts` and `computeRetryDelay` with {"verdict":"no finding"}.'
+    const extracted = extractSessionTrieCandidates(output)
+    expect(extracted).toContain('src/retry/policy.mts')
+    expect(extracted).toContain('computeRetryDelay')
+    expect(extracted).toContain('"verdict":')
+
+    const mem = new SessionDiffTrieMemory(2)
+    mem.recordOutput('`alpha_one` `beta_two`')
+    expect(mem.size).toBe(2)
+    mem.recordOutput('`gamma_three`')
+    expect(mem.size).toBe(2)
+    const seeds = mem.getSeedCandidates()
+    expect(seeds).toContain('gamma_three')
+
+    const merged = extractDiffTrieCandidates(
+      'diff --git a/src/main.mts b/src/main.mts',
+      16,
+      undefined,
+      seeds,
+    )
+    expect(merged[0]).toBe('src/main.mts')
+    expect(merged).toContain('gamma_three')
+
+    mem.clear()
+    expect(mem.size).toBe(0)
   })
 })

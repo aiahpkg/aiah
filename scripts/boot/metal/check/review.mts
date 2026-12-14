@@ -97,13 +97,48 @@ export async function runReviewCheck(
   )
 }
 
+export async function runBatchReviewCheck(base: string) {
+  const deadline = AbortSignal.timeout(4 * 60 * 1000)
+  const contract =
+    'For every finite, non-negative attempt value, retryDelay must return at most 1000 milliseconds.'
+  const units: ReviewUnit[] = [0, 1].map(idx => ({
+    path: `src/retry-${idx}.mts`,
+    line: 2,
+    side: 'head',
+    patch: [
+      `diff --git a/src/retry-${idx}.mts b/src/retry-${idx}.mts`,
+      `--- a/src/retry-${idx}.mts`,
+      `+++ b/src/retry-${idx}.mts`,
+      '@@ -1,4 +1,4 @@',
+      ' export function retryDelay(attempt: number): number {',
+      '-  // Delay is capped at one second.',
+      '+  // Delay is capped at 1000 milliseconds.',
+      '   return Math.min(Math.max(attempt, 0) * 100, 1000)',
+      ' }',
+    ].join('\n'),
+  }))
+  const endpoint = reviewEndpoint(base, '/v1/chat/completions')
+  const reviews = await Promise.all(
+    units.map(unit => askReviewer(unit, contract, endpoint, deadline)),
+  )
+  for (const review of reviews) {
+    assert.deepEqual(JSON.parse(review), { verdict: 'no finding' })
+  }
+  console.log(JSON.stringify({ batchReviewCount: reviews.length }))
+}
+
 if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2)
   const withTools = args.includes('--with-tools')
-  const positional = args.filter(arg => arg !== '--with-tools')
+  const batchReview = args.includes('--batch-review')
+  const positional = args.filter(
+    arg => arg !== '--with-tools' && arg !== '--batch-review',
+  )
   const [base] = positional
   if (!base || positional.length !== 1) {
-    throw new Error('check-review.mts http://127.0.0.1:PORT/v1 [--with-tools]')
+    throw new Error(
+      'check-review.mts http://127.0.0.1:PORT/v1 [--with-tools] [--batch-review]',
+    )
   }
   let toolsPromise: Promise<typeof ToolsModule> | null = null
   await runReviewCheck(
@@ -117,6 +152,9 @@ if (isMainModule(import.meta.url)) {
         }
       : undefined,
   )
+  if (batchReview) {
+    await runBatchReviewCheck(base)
+  }
   if (toolsPromise !== null) {
     const { runToolsCheck } = await toolsPromise
     await runToolsCheck(base)

@@ -763,6 +763,46 @@ function resolveStageDownloadWorkers(): number | undefined {
   return rawWorkers === 'pin' ? undefined : Number(rawWorkers)
 }
 
+async function writeFileAtomic(
+  targetPath: string,
+  content: string,
+  mode: number,
+): Promise<void> {
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`
+  await writeFile(tmpPath, content, { mode })
+  await rename(tmpPath, targetPath)
+}
+
+async function touchReadyFileAtomic(readyPath: string): Promise<void> {
+  await mkdir(dirname(readyPath), { recursive: true })
+  await writeFileAtomic(readyPath, '1\n', 0o600)
+}
+
+function scheduleGuestReadySignal(
+  deps: ReadonlyArray<Promise<unknown>>,
+  guestReadyFile: string | undefined,
+): Promise<unknown> | null {
+  if (!guestReadyFile) {
+    return null
+  }
+  return Promise.all(deps).then(() => touchReadyFileAtomic(guestReadyFile))
+}
+
+function scheduleStageMtpTask(
+  dir: string,
+  needMtp: boolean,
+  waitForDir: () => Promise<void>,
+): Promise<unknown> | null {
+  if (!needMtp || !mtpPin) {
+    return null
+  }
+  return tryUsePrepackedMtp(dir, waitForDir).then(reused => {
+    if (!reused) {
+      return stageMtp(dir, mtpPin, waitForDir)
+    }
+  })
+}
+
 export async function stageGuest(
   dir: string,
   input: string | undefined,
@@ -806,11 +846,14 @@ export async function stageGuest(
     const pinPath = fileURLToPath(
       new URL('../../smolmaxxing/model.pin', METAL_DIR_URL),
     )
-    const tasks: Array<Promise<unknown>> = [dirReadyPromise, runProvision()]
+    const provisionTask = runProvision()
+    const tasks: Array<Promise<unknown>> = [dirReadyPromise, provisionTask]
     const needPrimary = !input
     const needMtp = isMtpEnabled(options)
     const workers = resolveStageDownloadWorkers()
     const range0Ready = process.env.AIAH_METAL_RANGE0_READY_FILE
+    const progressFile = process.env.AIAH_METAL_STREAM_PROGRESS_FILE
+    const guestReadyFile = process.env.AIAH_METAL_GUEST_READY_FILE
     if (needPrimary) {
       tasks.push(
         download(pinPath, join(dir, 'model.gguf'), {
@@ -818,17 +861,21 @@ export async function stageGuest(
           beforeAllocate: waitForDir,
           ...(workers !== undefined ? { workers } : {}),
           ...(range0Ready ? { range0Ready } : {}),
+          ...(progressFile ? { progressFile } : {}),
         }),
       )
     }
-    if (needMtp && mtpPin) {
-      tasks.push(
-        tryUsePrepackedMtp(dir, waitForDir).then(reused => {
-          if (!reused) {
-            return stageMtp(dir, mtpPin, waitForDir)
-          }
-        }),
-      )
+    const mtpTask = scheduleStageMtpTask(dir, needMtp, waitForDir)
+    if (mtpTask !== null) {
+      tasks.push(mtpTask)
+    }
+    const readyDeps =
+      mtpTask !== null
+        ? [dirReadyPromise, provisionTask, mtpTask]
+        : [dirReadyPromise, provisionTask]
+    const guestReadyTask = scheduleGuestReadySignal(readyDeps, guestReadyFile)
+    if (guestReadyTask !== null) {
+      tasks.push(guestReadyTask)
     }
     const modelPath = await modelPathPromise
     for (const result of await Promise.allSettled(tasks)) {
@@ -923,6 +970,32 @@ export interface StagedFamilyGuest {
 
 export interface StageFamilyGuestOptions {
   readonly quantProfile?: string | null | undefined
+  readonly verifiedSha256?: string | undefined
+  readonly verifiedBytes?: number | undefined
+}
+
+async function resolveFamilyModelSha256(
+  file: Awaited<ReturnType<typeof open>>,
+  actualBytes: number,
+  options?: StageFamilyGuestOptions,
+): Promise<string> {
+  if (
+    options?.verifiedSha256 !== undefined &&
+    /^[a-f0-9]{64}$/.test(options.verifiedSha256) &&
+    (options.verifiedBytes === undefined ||
+      actualBytes === options.verifiedBytes)
+  ) {
+    return options.verifiedSha256
+  }
+  const hash = createHash('sha256')
+  for await (const chunk of file.createReadStream({
+    autoClose: false,
+    start: 0,
+    highWaterMark: 1024 ** 2,
+  })) {
+    hash.update(chunk)
+  }
+  return hash.digest('hex')
 }
 
 /**
@@ -955,15 +1028,11 @@ export async function stageFamilyGuest(
       profile.modelWindowBytes,
       profile.displayName,
     )
-    const hash = createHash('sha256')
-    for await (const chunk of file.createReadStream({
-      autoClose: false,
-      start: 0,
-      highWaterMark: 1024 ** 2,
-    })) {
-      hash.update(chunk)
-    }
-    const modelSha256 = hash.digest('hex')
+    const modelSha256 = await resolveFamilyModelSha256(
+      file,
+      actualBytes,
+      options,
+    )
     if (identity(await file.stat({ bigint: true })) !== identity(before)) {
       throw new Error('Model file changed during staging')
     }
@@ -972,8 +1041,8 @@ export async function stageFamilyGuest(
       await provision(dir, profile.id)
     }
     await Promise.all([
-      writeFile(join(dir, 'model.sha256'), `${modelSha256}\n`, { mode: 0o644 }),
-      writeFile(
+      writeFileAtomic(join(dir, 'model.sha256'), `${modelSha256}\n`, 0o644),
+      writeFileAtomic(
         join(dir, `${modelSha256}.json`),
         JSON.stringify({
           modelPath: resolvedModelPath,
@@ -982,9 +1051,9 @@ export async function stageFamilyGuest(
           modelBytes: actualBytes,
           ...(quantProfile !== undefined ? { quantProfile } : {}),
         }),
-        { mode: 0o600 },
+        0o600,
       ),
-      writeFile(
+      writeFileAtomic(
         join(dir, 'model-family.json'),
         JSON.stringify({
           family: profile.id,
@@ -994,7 +1063,7 @@ export async function stageFamilyGuest(
           modelBytes: actualBytes,
           ...(quantProfile !== undefined ? { quantProfile } : {}),
         }),
-        { mode: 0o644 },
+        0o644,
       ),
     ])
     return {

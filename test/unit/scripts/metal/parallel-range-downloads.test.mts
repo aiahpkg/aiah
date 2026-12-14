@@ -14,6 +14,7 @@ import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { gzipSync, zstdCompressSync } from 'node:zlib'
 
 import { afterEach, describe, expect, it } from 'vitest'
@@ -30,8 +31,18 @@ import {
   downloadArchiveWithParallelRanges,
   parseRestoreCacheJobs,
 } from '../../../../scripts/boot/metal/restore-caches.mts'
-import { assertModelSizeWithinWindow } from '../../../../scripts/boot/metal/stage.mts'
-import { download } from '../../../../scripts/smolmaxxing/download-model.mts'
+import {
+  assertModelSizeWithinWindow,
+  stageFamilyGuest,
+} from '../../../../scripts/boot/metal/stage.mts'
+import {
+  ContiguousRangeWatermark,
+  STREAM_PROGRESS_BYTES,
+  STREAM_PROGRESS_MAGIC,
+  STREAM_PROGRESS_STATE,
+  download,
+  encodeStreamProgress,
+} from '../../../../scripts/smolmaxxing/download-model.mts'
 
 function sha256Hex(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex')
@@ -1096,5 +1107,531 @@ describe('stage.mts early model window guard (B1) & download-model.mts tail-hedg
     expect(lastRangeHits).toBe(2)
     expect(Date.now() - started).toBeLessThan(2000)
     expect(await readFile(outPath)).toEqual(data)
+  })
+
+  it('tracks contiguous verified-prefix watermarks and encodes 32-byte stream progress headers', () => {
+    const wm = new ContiguousRangeWatermark([
+      [0, 100],
+      [100, 250],
+      [250, 400],
+    ])
+    expect(wm.verifiedBytes).toBe(0)
+    expect(wm.isComplete).toBe(false)
+    expect(wm.markRangeDone(1)).toBe(0)
+    expect(wm.markRangeDone(0)).toBe(250)
+    expect(wm.markRangeDone(2)).toBe(400)
+    expect(wm.isComplete).toBe(true)
+
+    const buf = encodeStreamProgress(STREAM_PROGRESS_STATE.STREAMING, 250, 400)
+    expect(buf.byteLength).toBe(STREAM_PROGRESS_BYTES)
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+    expect(view.getUint32(0, true)).toBe(STREAM_PROGRESS_MAGIC)
+    expect(view.getUint32(4, true)).toBe(STREAM_PROGRESS_STATE.STREAMING)
+    expect(Number(view.getBigUint64(8, true))).toBe(250)
+    expect(Number(view.getBigUint64(16, true))).toBe(400)
+  })
+
+  it('wires streaming-weight invariants across qwen35.c, aiah-kvm.c, prepare.sh, and gemma-boot.yml', async () => {
+    const repoRoot = fileURLToPath(new URL('../../../../', import.meta.url))
+    const qwenSrc = await readFile(
+      join(repoRoot, 'scripts/boot/metal/kernel/qwen35.c'),
+      'utf8',
+    )
+    const kvmSrc = await readFile(
+      join(repoRoot, 'scripts/boot/metal/aiah-kvm.c'),
+      'utf8',
+    )
+    const prepareSrc = await readFile(
+      join(repoRoot, '.github/actions/prepare-gemma/prepare.sh'),
+      'utf8',
+    )
+    const workflowSrc = await readFile(
+      join(repoRoot, '.github/workflows/gemma-boot.yml'),
+      'utf8',
+    )
+
+    // qwen35.c must compute relative offsets during tensor registration and shift by data_off after weights_base.
+    expect(qwenSrc).toContain('qwen_tensor_end_rel_off')
+    expect(qwenSrc).not.toContain('qwen_tensor_end_file_off')
+    expect(qwenSrc).toContain('qwen_embd_end_off += data_off;')
+    expect(qwenSrc).toContain('qwen_lm_head_end_off += data_off;')
+    expect(qwenSrc).toContain('qwen_layer_end_off[il] += data_off;')
+    // Batch and multi-req workers must snapshot mfb_stream_active on BSP before run_parallel_tid.
+    expect(qwenSrc).toContain('mfb_stream_active = stream_weights_is_active();')
+    expect(qwenSrc).toContain('int stream_active = mfb_stream_active;')
+    expect(qwenSrc).toContain(
+      'if (__builtin_expect(stream_active, 0) &&\n      (compute_lm != 0 || qwen_capture_h_f16 != (uint16_t *)0)) {',
+    )
+    const mrWorkerIdx = qwenSrc.indexOf(
+      'static void model_forward_multi_req_worker(',
+    )
+    const mrSpecWorkerIdx = qwenSrc.indexOf(
+      'static void model_forward_multi_req_spec_worker(',
+    )
+    expect(mrWorkerIdx).toBeGreaterThan(0)
+    expect(mrSpecWorkerIdx).toBeGreaterThan(mrWorkerIdx)
+    const mrBody = qwenSrc.slice(mrWorkerIdx, mrSpecWorkerIdx)
+    const mrSpecBody = qwenSrc.slice(mrSpecWorkerIdx)
+    expect(mrBody).toContain('stream_weights_wait(qwen_embd_end_off)')
+    expect(mrBody).toContain('stream_weights_wait(qwen_layer_end_off[il])')
+    expect(mrBody).toContain('stream_weights_wait(qwen_lm_head_end_off)')
+    expect(mrSpecBody).toContain('stream_weights_wait(qwen_embd_end_off)')
+    expect(mrSpecBody).toContain('stream_weights_wait(qwen_layer_end_off[il])')
+    expect(mrSpecBody).toContain('stream_weights_wait(qwen_lm_head_end_off)')
+
+    // aiah-kvm.c must synchronously seed the initial StreamProgressHeader before starting the watcher thread/vCPU 0.
+    const initMagicIdx = kvmSrc.indexOf('uint32_t init_magic =')
+    const watcherCreateIdx = kvmSrc.indexOf(
+      'pthread_create(&stream_prog_thread',
+    )
+    expect(initMagicIdx).toBeGreaterThan(0)
+    expect(watcherCreateIdx).toBeGreaterThan(initMagicIdx)
+
+    // prepare.sh must overlap download with Call 1 via setsid + AIAH_METAL_GUEST_READY_FILE + GITHUB_STATE handoff.
+    expect(prepareSrc).toContain(
+      'AIAH_METAL_GUEST_READY_FILE="$guest_ready_file"',
+    )
+    expect(prepareSrc).toContain('echo "metal_fetch_pid=$streaming_fetch_pid"')
+    expect(prepareSrc).toContain('STATE_metal_fetch_pid')
+    expect(prepareSrc).toContain('fetch_late_rc=0')
+
+    // gemma-boot.yml must expose opt-in stream_weights input (default false).
+    expect(workflowSrc).toContain('stream_weights:')
+    expect(workflowSrc).toContain(
+      "AIAH_METAL_STREAM_WEIGHTS: ${{ inputs.stream_weights && '1' || '0' }}",
+    )
+  })
+
+  it('writes and finalizes a 4096-byte progressFile end-to-end in download() (threaded and single-thread)', async () => {
+    const dir = await makeTempDir('aiah-dl-progress-')
+    const payload = randomBytes(256)
+    const rangeSize = 64
+    const digests: string[] = []
+    for (let off = 0; off < payload.byteLength; off += rangeSize) {
+      digests.push(
+        createHash('sha256')
+          .update(payload.subarray(off, off + rangeSize))
+          .digest('hex'),
+      )
+    }
+    const fullDigest = createHash('sha256').update(payload).digest('hex')
+    const pinPath = join(dir, 'model.pin')
+    await writeFile(
+      pinPath,
+      [
+        'test/repo',
+        'a'.repeat(40),
+        'model.gguf',
+        fullDigest,
+        String(payload.byteLength),
+        `ranges ${rangeSize} 2`,
+        ...digests,
+      ].join('\n') + '\n',
+    )
+
+    const server = http.createServer((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(200, {
+          'content-length': String(payload.byteLength),
+          'accept-ranges': 'bytes',
+        })
+        res.end()
+        return
+      }
+      const rangeHeader = req.headers.range ?? ''
+      const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader)
+      if (!m) {
+        res.writeHead(416)
+        res.end()
+        return
+      }
+      const start = Number(m[1])
+      const end = Number(m[2])
+      const slice = payload.subarray(start, end + 1)
+      res.writeHead(206, {
+        'content-length': String(slice.byteLength),
+        'content-range': `bytes ${start}-${end}/${payload.byteLength}`,
+      })
+      res.end(slice)
+    })
+    await new Promise<void>(resolveListen => {
+      server.listen(0, '127.0.0.1', resolveListen)
+    })
+    const { port } = server.address() as AddressInfo
+    const baseUrl = `http://127.0.0.1:${port}`
+
+    try {
+      for (const workerThreads of [1, 2]) {
+        const outPath = join(dir, `model-t${workerThreads}.gguf`)
+        const progressFile = join(
+          dir,
+          `nested-t${workerThreads}`,
+          'stream-progress.bin',
+        )
+        await download(pinPath, outPath, {
+          baseUrl,
+          workers: 2,
+          workerThreads,
+          progressFile,
+        })
+        const st = await stat(progressFile)
+        expect(st.size).toBe(4096)
+        const raw = await readFile(progressFile)
+        const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+        expect(view.getUint32(0, true)).toBe(STREAM_PROGRESS_MAGIC)
+        expect(view.getUint32(4, true)).toBe(STREAM_PROGRESS_STATE.COMPLETE)
+        expect(Number(view.getBigUint64(8, true))).toBe(payload.byteLength)
+        expect(Number(view.getBigUint64(16, true))).toBe(payload.byteLength)
+        expect(await readFile(outPath)).toEqual(payload)
+      }
+    } finally {
+      await new Promise<void>(resolveClose => {
+        server.close(() => resolveClose())
+      })
+    }
+  })
+
+  it('advances verified_end mid-stream for un-hedged ranges, after disk write on hedged wins, and writes ERROR on failure', async () => {
+    const dir = await makeTempDir('aiah-dl-stream-mid-')
+    const payload = randomBytes(256)
+    const rangeSize = 64
+    const digests: string[] = []
+    for (let off = 0; off < payload.byteLength; off += rangeSize) {
+      digests.push(sha256Hex(payload.subarray(off, off + rangeSize)))
+    }
+    const pinPath = join(dir, 'model.pin')
+    await writeFile(
+      pinPath,
+      [
+        'test/repo',
+        'a'.repeat(40),
+        'model.gguf',
+        sha256Hex(payload),
+        String(payload.byteLength),
+        `ranges ${rangeSize} 2`,
+        ...digests,
+      ].join('\n') + '\n',
+    )
+
+    const readProgress = async (filePath: string) => {
+      const raw = await readFile(filePath)
+      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+      return {
+        size: raw.byteLength,
+        magic: view.getUint32(0, true),
+        state: view.getUint32(4, true),
+        verifiedEnd: Number(view.getBigUint64(8, true)),
+        totalBytes: Number(view.getBigUint64(16, true)),
+      }
+    }
+
+    const waitForVerifiedEnd = async (
+      filePath: string,
+      targetBytes: number,
+      timeoutMs = 5000,
+    ) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        if (existsSync(filePath)) {
+          const p = await readProgress(filePath)
+          if (p.verifiedEnd >= targetBytes) {
+            return p
+          }
+        }
+        await new Promise(resolveWait => setTimeout(resolveWait, 10))
+      }
+      throw new Error(
+        `Timed out waiting for progressFile verifiedEnd >= ${targetBytes}`,
+      )
+    }
+
+    // 1. Un-hedged mid-stream advancement for both workerThreads=1 and workerThreads=2:
+    // Hold ranges 2..3 (>= 128) behind a gate while ranges 0..1 complete normally.
+    for (const workerThreads of [1, 2]) {
+      let releaseTail!: () => void
+      const tailGate = new Promise<void>(resolveGate => {
+        releaseTail = resolveGate
+      })
+      const server = http.createServer((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'content-length': String(payload.byteLength),
+            'accept-ranges': 'bytes',
+          })
+          res.end()
+          return
+        }
+        const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
+        if (!m) {
+          res.writeHead(416)
+          res.end()
+          return
+        }
+        const start = Number(m[1])
+        const end = Number(m[2])
+        const slice = payload.subarray(start, end + 1)
+        const send = () => {
+          res.writeHead(206, {
+            'content-length': String(slice.byteLength),
+            'content-range': `bytes ${start}-${end}/${payload.byteLength}`,
+          })
+          res.end(slice)
+        }
+        if (start >= 128) {
+          void tailGate.then(send)
+        } else {
+          send()
+        }
+      })
+      await new Promise<void>(resolveListen => {
+        server.listen(0, '127.0.0.1', resolveListen)
+      })
+      const { port } = server.address() as AddressInfo
+      const outPath = join(dir, `mid-t${workerThreads}.gguf`)
+      const progressFile = join(dir, `mid-t${workerThreads}.progress`)
+
+      try {
+        const dlPromise = download(pinPath, outPath, {
+          baseUrl: `http://127.0.0.1:${port}`,
+          workers: 2,
+          workerThreads,
+          hedgeDelayMs: 60_000,
+          progressFile,
+        })
+        const mid = await waitForVerifiedEnd(progressFile, 128)
+        expect(mid.size).toBe(4096)
+        expect(mid.magic).toBe(STREAM_PROGRESS_MAGIC)
+        expect(mid.state).toBe(STREAM_PROGRESS_STATE.STREAMING)
+        expect(mid.verifiedEnd).toBe(128)
+        expect(mid.totalBytes).toBe(256)
+        const onDiskMid = await readFile(outPath)
+        expect(onDiskMid.subarray(0, 128)).toEqual(payload.subarray(0, 128))
+        releaseTail()
+        await dlPromise
+        const done = await readProgress(progressFile)
+        expect(done.state).toBe(STREAM_PROGRESS_STATE.COMPLETE)
+        expect(done.verifiedEnd).toBe(256)
+      } finally {
+        releaseTail()
+        await new Promise<void>(resolveClose => {
+          server.close(() => resolveClose())
+        })
+      }
+    }
+
+    // 2. Hedged win ordering: 5 ranges (320 B), workers=3. Range 0 stalls on attempt 1,
+    // Ranges 1..3 finish immediately (60% progress -> triggers hedge on Range 0 while
+    // Range 4 stays gated), and we verify bytes [0..256) are ALREADY written to disk
+    // the instant verifiedEnd hits 256.
+    {
+      const hedgePayload = randomBytes(320)
+      const hedgeDigests: string[] = []
+      for (let off = 0; off < hedgePayload.byteLength; off += rangeSize) {
+        hedgeDigests.push(
+          sha256Hex(hedgePayload.subarray(off, off + rangeSize)),
+        )
+      }
+      const hedgePinPath = join(dir, 'hedge-model.pin')
+      await writeFile(
+        hedgePinPath,
+        [
+          'test/repo',
+          'a'.repeat(40),
+          'model.gguf',
+          sha256Hex(hedgePayload),
+          String(hedgePayload.byteLength),
+          `ranges ${rangeSize} 3`,
+          ...hedgeDigests,
+        ].join('\n') + '\n',
+      )
+      let range0Requests = 0
+      let releaseTail!: () => void
+      const tailGate = new Promise<void>(resolveGate => {
+        releaseTail = resolveGate
+      })
+      const stalledResponses: http.ServerResponse[] = []
+      const server = http.createServer((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'content-length': String(hedgePayload.byteLength),
+            'accept-ranges': 'bytes',
+          })
+          res.end()
+          return
+        }
+        const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
+        if (!m) {
+          res.writeHead(416)
+          res.end()
+          return
+        }
+        const start = Number(m[1])
+        const end = Number(m[2])
+        const slice = hedgePayload.subarray(start, end + 1)
+        const send = () => {
+          if (res.writableEnded || res.destroyed) {
+            return
+          }
+          res.writeHead(206, {
+            'content-length': String(slice.byteLength),
+            'content-range': `bytes ${start}-${end}/${hedgePayload.byteLength}`,
+          })
+          res.end(slice)
+        }
+        if (start === 0) {
+          range0Requests++
+          if (range0Requests === 1) {
+            // Stall original Range 0 request after headers until aborted by hedge.
+            res.writeHead(206, {
+              'content-length': String(slice.byteLength),
+              'content-range': `bytes ${start}-${end}/${hedgePayload.byteLength}`,
+            })
+            stalledResponses.push(res)
+            return
+          }
+          send()
+          return
+        }
+        if (start < 256) {
+          // Complete Ranges 1..3 quickly so hedge threshold (60% progress) triggers on Range 0.
+          send()
+          return
+        }
+        void tailGate.then(send)
+      })
+      await new Promise<void>(resolveListen => {
+        server.listen(0, '127.0.0.1', resolveListen)
+      })
+      const { port } = server.address() as AddressInfo
+      const outPath = join(dir, 'hedged.gguf')
+      const progressFile = join(dir, 'hedged.progress')
+
+      try {
+        const dlPromise = download(hedgePinPath, outPath, {
+          baseUrl: `http://127.0.0.1:${port}`,
+          workers: 3,
+          workerThreads: 2,
+          hedgeDelayMs: 25,
+          progressFile,
+        })
+        const mid = await waitForVerifiedEnd(progressFile, 256)
+        expect(range0Requests).toBeGreaterThanOrEqual(2)
+        expect(mid.state).toBe(STREAM_PROGRESS_STATE.STREAMING)
+        const onDisk = await readFile(outPath)
+        expect(onDisk.subarray(0, 256)).toEqual(hedgePayload.subarray(0, 256))
+        releaseTail()
+        await dlPromise
+        const done = await readProgress(progressFile)
+        expect(done.state).toBe(STREAM_PROGRESS_STATE.COMPLETE)
+        expect(done.verifiedEnd).toBe(320)
+      } finally {
+        releaseTail()
+        for (const r of stalledResponses) {
+          r.destroy()
+        }
+        await new Promise<void>(resolveClose => {
+          server.close(() => resolveClose())
+        })
+      }
+    }
+
+    // 3. Download failure finalizes progressFile with STREAM_PROGRESS_STATE.ERROR.
+    {
+      const server = http.createServer((req, res) => {
+        if (req.method === 'HEAD') {
+          res.writeHead(200, {
+            'content-length': String(payload.byteLength),
+            'accept-ranges': 'bytes',
+          })
+          res.end()
+          return
+        }
+        const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '')
+        if (!m) {
+          res.writeHead(416)
+          res.end()
+          return
+        }
+        const start = Number(m[1])
+        const end = Number(m[2])
+        const slice = Buffer.from(payload.subarray(start, end + 1))
+        if (start === 128) {
+          slice[0] = (slice[0]! ^ 0xff) & 0xff
+        }
+        res.writeHead(206, {
+          'content-length': String(slice.byteLength),
+          'content-range': `bytes ${start}-${end}/${payload.byteLength}`,
+        })
+        res.end(slice)
+      })
+      await new Promise<void>(resolveListen => {
+        server.listen(0, '127.0.0.1', resolveListen)
+      })
+      const { port } = server.address() as AddressInfo
+      const outPath = join(dir, 'corrupt.gguf')
+      const progressFile = join(dir, 'corrupt.progress')
+
+      try {
+        await expect(
+          download(pinPath, outPath, {
+            baseUrl: `http://127.0.0.1:${port}`,
+            workers: 2,
+            workerThreads: 1,
+            maxAttempts: 1,
+            progressFile,
+          }),
+        ).rejects.toThrow()
+        const failed = await readProgress(progressFile)
+        expect(failed.magic).toBe(STREAM_PROGRESS_MAGIC)
+        expect(failed.state).toBe(STREAM_PROGRESS_STATE.ERROR)
+      } finally {
+        await new Promise<void>(resolveClose => {
+          server.close(() => resolveClose())
+        })
+      }
+    }
+  })
+
+  it('stageFamilyGuest honors verifiedSha256 when size matches and rehashes on size mismatch', async () => {
+    const dir = await makeTempDir('aiah-stage-verified-')
+    const modelPath = join(dir, 'model.gguf')
+    const data = randomBytes(1024)
+    await writeFile(modelPath, data)
+    const realDigest = sha256Hex(data)
+    const preVerifiedDigest = 'b'.repeat(64)
+
+    const fastDir = join(dir, 'guest-fast')
+    const fast = await stageFamilyGuest(
+      fastDir,
+      modelPath,
+      'qwen35',
+      undefined,
+      {
+        quantProfile: 'q4_k_m',
+        verifiedSha256: preVerifiedDigest,
+        verifiedBytes: data.byteLength,
+      },
+    )
+    expect(fast.modelSha256).toBe(preVerifiedDigest)
+    expect((await readFile(join(fastDir, 'model.sha256'), 'utf8')).trim()).toBe(
+      preVerifiedDigest,
+    )
+
+    const mismatchDir = join(dir, 'guest-mismatch')
+    const fallback = await stageFamilyGuest(
+      mismatchDir,
+      modelPath,
+      'qwen35',
+      undefined,
+      {
+        quantProfile: 'q4_k_m',
+        verifiedSha256: preVerifiedDigest,
+        verifiedBytes: data.byteLength + 1,
+      },
+    )
+    expect(fallback.modelSha256).toBe(realDigest)
+    expect(
+      (await readFile(join(mismatchDir, 'model.sha256'), 'utf8')).trim(),
+    ).toBe(realDigest)
   })
 })

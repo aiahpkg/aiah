@@ -102,6 +102,22 @@ typedef union {
 static QwenLayer qwen_layers[QWEN_LAYERS];
 AIAH_API Tensor qwen_embeddings;
 static Tensor qwen_output_norm;
+static uint64_t qwen_embd_end_off;
+static uint64_t qwen_layer_end_off[QWEN_LAYERS];
+static uint64_t qwen_lm_head_end_off;
+
+static inline uint64_t qwen_tensor_end_rel_off(Tensor t) {
+  if (!t.width || !t.rows)
+    return 0ull;
+  uint64_t bytes = (uint64_t)t.rows * (uint64_t)tensor_row_bytes(t.width, t.type);
+  return t.offset + bytes;
+}
+
+static inline void qwen_update_max_off(uint64_t *dst, Tensor t) {
+  uint64_t e = qwen_tensor_end_rel_off(t);
+  if (e > *dst)
+    *dst = e;
+}
 
 // Compact BSS activation scratch (~6.8 MiB total — well under 56 MiB limit).
 // Single-token decode aliases batch slot [0] so zero duplicate memory is used.
@@ -320,6 +336,7 @@ static void qwen_register_tensor(const char *name, Tensor t) {
     if (*name++ != '.' || n >= QWEN_LAYERS)
       fail();
     QwenLayer *l = &qwen_layers[n];
+    qwen_update_max_off(&qwen_layer_end_off[n], t);
     BIND_W("attn_norm", l->attn_norm);
     BIND_W("post_attention_norm", l->post_attention_norm);
     BIND_W("ffn_gate", l->ffn_gate);
@@ -341,8 +358,17 @@ static void qwen_register_tensor(const char *name, Tensor t) {
     BIND_W("ssm_norm", l->ssm_norm);
     BIND_W("ssm_out", l->ssm_out);
   } else {
-    BIND_W("token_embd", qwen_embeddings);
-    BIND_W("output_norm", qwen_output_norm);
+    if (str_equals(name, "token_embd.weight")) {
+      qwen_embeddings = t;
+      qwen_embd_end_off = qwen_tensor_end_rel_off(t);
+      qwen_update_max_off(&qwen_lm_head_end_off, t);
+      return;
+    }
+    if (str_equals(name, "output_norm.weight")) {
+      qwen_output_norm = t;
+      qwen_update_max_off(&qwen_lm_head_end_off, t);
+      return;
+    }
   }
 #undef BIND_W
 #undef BIND_EXACT
@@ -351,6 +377,10 @@ static void qwen_register_tensor(const char *name, Tensor t) {
 
 AIAH_API void model_index(void) {
   gguf_cursor = 0;
+  qwen_embd_end_off = 0ull;
+  qwen_lm_head_end_off = 0ull;
+  for (unsigned il = 0u; il < QWEN_LAYERS; il++)
+    qwen_layer_end_off[il] = 0ull;
   if (gguf_u32() != 0x46554747u || gguf_u32() != 3u)
     fail();
   uint64_t nt = gguf_u64();
@@ -385,7 +415,16 @@ AIAH_API void model_index(void) {
       fail();
     qwen_register_tensor(name, t);
   }
-  weights_base = model_mem + ((gguf_cursor + 31ull) & ~31ull);
+  uint64_t data_off = (gguf_cursor + 31ull) & ~31ull;
+  weights_base = model_mem + data_off;
+  if (qwen_embd_end_off)
+    qwen_embd_end_off += data_off;
+  if (qwen_lm_head_end_off)
+    qwen_lm_head_end_off += data_off;
+  for (unsigned il = 0u; il < QWEN_LAYERS; il++) {
+    if (qwen_layer_end_off[il])
+      qwen_layer_end_off[il] += data_off;
+  }
 
   for (unsigned d = 0; d < QWEN_ROPE_HALF; d++) {
     rope_inv_freq[d] =
@@ -438,6 +477,8 @@ static void qwen_fault_worker(void) {
 }
 
 AIAH_API void model_fault_weights(void) {
+  if (__builtin_expect(stream_weights_is_active(), 0))
+    return;
   const size_t chunk_bytes = 16u * 1024u * 1024u;
   if (qwen_embeddings.width && qwen_embeddings.rows) {
     qwen_fault_embd_bytes =
@@ -4941,14 +4982,17 @@ static void model_forward_1tok_worker(unsigned tid) {
     int is_full = qwen_is_full_layer(il);
     if (tid == 0u) {
       if (il == 0u) {
+        stream_weights_wait(qwen_embd_end_off);
         for (unsigned d = 0u; d < QWEN_ROPE_HALF; d++) {
           sincos_f((double)pos * (double)rope_inv_freq[d],
                    &rope_sin_batch[0][d], &rope_cos_batch[0][d]);
         }
         dequant_qwen_embedding(token, x_buf);
+        stream_weights_wait(qwen_layer_end_off[0]);
         rms_norm(normed_buf, x_buf, tensor_f32(l->attn_norm), QWEN_HIDDEN,
                  QWEN_RMS_EPS);
       } else {
+        stream_weights_wait(qwen_layer_end_off[il]);
         add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(l->attn_norm),
                      QWEN_HIDDEN, QWEN_RMS_EPS);
       }
@@ -5064,6 +5108,7 @@ static void model_forward_1tok_worker(unsigned tid) {
 
   if (compute_logits) {
     if (tid == 0u) {
+      stream_weights_wait(qwen_lm_head_end_off);
       add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
                    QWEN_HIDDEN, QWEN_RMS_EPS);
       if (qwen_capture_h_f16 && pos < qwen_capture_h_max) {
@@ -5086,6 +5131,7 @@ static void model_forward_1tok_worker(unsigned tid) {
     qwen_lm_head_argmax_margin_worker(tid, qwen_embeddings, logits_out);
   } else if (qwen_capture_h_f16 && pos < qwen_capture_h_max) {
     if (tid == 0u) {
+      stream_weights_wait(qwen_lm_head_end_off);
       add_rms_norm(x_buf, tmp_buf, normed_buf, tensor_f32(qwen_output_norm),
                    QWEN_HIDDEN, QWEN_RMS_EPS);
       store_kv_f16(qwen_capture_h_f16 + (size_t)pos * QWEN_HIDDEN,
@@ -6260,16 +6306,24 @@ static unsigned mfb_single_lm_slot;
 // head inside ONE run_parallel_tid() call (kh/kvh-fused projections eliminate
 // 32 SMP barriers/verify; matvec_batch_add_worker_direct eliminates 64
 // tmp_batch residual roundtrips/verify).
+static int mfb_stream_active;
+
 static void model_forward_batch_worker(unsigned tid) {
   const unsigned *tokens = mfb_tokens;
   unsigned batch_n = mfb_batch_n;
   unsigned start_pos = mfb_start_pos;
   int compute_lm = mfb_compute_lm_head;
+  int stream_active = mfb_stream_active;
   unsigned nw = ap_workers + 1u;
   unsigned sense = 0u;
   unsigned lin_idx = 0u;
   unsigned full_idx = 0u;
 
+  if (__builtin_expect(stream_active, 0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_embd_end_off);
+    smp_barrier_reset(&sense);
+  }
   for (unsigned b = tid; b < batch_n; b += nw) {
     dequant_qwen_embedding(tokens[b], x_batch[b]);
     unsigned pos_b = start_pos + b;
@@ -6280,6 +6334,11 @@ static void model_forward_batch_worker(unsigned tid) {
   }
 
   for (unsigned il = 0u; il < QWEN_LAYERS; il++) {
+    if (__builtin_expect(stream_active, 0)) {
+      if (tid == 0u)
+        stream_weights_wait(qwen_layer_end_off[il]);
+      smp_barrier_reset(&sense);
+    }
     const QwenLayer *l = &qwen_layers[il];
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
@@ -6396,6 +6455,12 @@ static void model_forward_batch_worker(unsigned tid) {
     smp_barrier_reset(&sense);
   }
 
+  if (__builtin_expect(stream_active, 0) &&
+      (compute_lm != 0 || qwen_capture_h_f16 != (uint16_t *)0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_lm_head_end_off);
+    smp_barrier_reset(&sense);
+  }
   if (compute_lm == 2) {
     // A6 fused trailing prompt token LM head: identical to model_forward(..., 1).
     // Uses i8 act_q8_k via track=1 (dot_q6_k_4rows_strided_avx512_vnni / avx2:
@@ -6499,6 +6564,13 @@ static void model_forward_batch_worker(unsigned tid) {
   }
 }
 
+static inline void mfb_run_parallel(void) {
+  mfb_stream_active = stream_weights_is_active();
+  ap_bar_count = 0u;
+  ap_bar_sense = 0u;
+  run_parallel_tid(model_forward_batch_worker);
+}
+
 AIAH_API void model_forward_batch(const unsigned *tokens, unsigned batch_n,
                                   unsigned start_pos) {
   if (dn_pending_replay_steps)
@@ -6510,9 +6582,7 @@ AIAH_API void model_forward_batch(const unsigned *tokens, unsigned batch_n,
   mfb_batch_n = batch_n;
   mfb_start_pos = start_pos;
   mfb_compute_lm_head = 0;
-  ap_bar_count = 0u;
-  ap_bar_sense = 0u;
-  run_parallel_tid(model_forward_batch_worker);
+  mfb_run_parallel();
   dn_restore_state_src = (const float *)0;
   dn_restore_conv_src = (const float *)0;
 }
@@ -6533,9 +6603,7 @@ AIAH_API void model_forward_batch_last_logits_cp(const unsigned *tokens,
   mfb_start_pos = start_pos;
   mfb_single_lm_slot = batch_n - 1u;
   mfb_compute_lm_head = 2;
-  ap_bar_count = 0u;
-  ap_bar_sense = 0u;
-  run_parallel_tid(model_forward_batch_worker);
+  mfb_run_parallel();
   if (model_argmax_valid)
     mv_lm_record_recent(model_argmax_id);
   mfb_cp_rel = 0u;
@@ -6855,9 +6923,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     mv_lm_subset_count = 0u;
     mfb_skip_slot0_lm = 0;
     mfb_compute_lm_head = 0;
-    ap_bar_count = 0u;
-    ap_bar_sense = 0u;
-    run_parallel_tid(model_forward_batch_worker);
+    mfb_run_parallel();
     dn_pending_replay_steps = 0u;
     dn_restore_state_src = (const float *)0;
     dn_restore_conv_src = (const float *)0;
@@ -6885,9 +6951,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
     mfb_skip_slot0_lm = 0;
     mfb_single_lm_slot = only_slot;
     mfb_compute_lm_head = 2;
-    ap_bar_count = 0u;
-    ap_bar_sense = 0u;
-    run_parallel_tid(model_forward_batch_worker);
+    mfb_run_parallel();
     model_logits_dst = saved_logits_dst;
     model_argmax_ignore_eos = saved_ignore_eos;
     dn_pending_replay_steps = 0u;
@@ -6969,9 +7033,7 @@ AIAH_API void model_forward_batch_spec(const unsigned *tokens, unsigned batch_n,
   mv_argmax_lock = 0u;
   mfb_skip_slot0_lm = skip0;
   mfb_compute_lm_head = 1;
-  ap_bar_count = 0u;
-  ap_bar_sense = 0u;
-  run_parallel_tid(model_forward_batch_worker);
+  mfb_run_parallel();
   if (qwen_lm_head_u8_toggle)
     quant_batch_u8_act = qwen_default_u8_act;
   mv_lm_forced_skip_mask = 0ull;
@@ -7653,10 +7715,16 @@ static void model_forward_multi_req_worker(unsigned tid) {
   uint32_t *nan_mask = mr_cur_nan_mask;
   unsigned n = plan->n_active;
   unsigned nw = ap_workers + 1u;
+  int stream_active = mfb_stream_active;
   unsigned sense = 0u;
   unsigned lin_idx = 0u;
   unsigned full_idx = 0u;
 
+  if (__builtin_expect(stream_active, 0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_embd_end_off);
+    smp_barrier_reset(&sense);
+  }
   for (unsigned b = tid; b < n; b += nw) {
     dequant_qwen_embedding(plan->tokens[b], x_batch[b]);
     unsigned pos_b = plan->positions[b];
@@ -7667,6 +7735,11 @@ static void model_forward_multi_req_worker(unsigned tid) {
   }
 
   for (unsigned il = 0u; il < QWEN_LAYERS; il++) {
+    if (__builtin_expect(stream_active, 0)) {
+      if (tid == 0u)
+        stream_weights_wait(qwen_layer_end_off[il]);
+      smp_barrier_reset(&sense);
+    }
     const QwenLayer *l = &qwen_layers[il];
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
@@ -7807,6 +7880,11 @@ static void model_forward_multi_req_worker(unsigned tid) {
   }
 
   // Final residual + output RMSNorm + batched LM head (1 shared weight read).
+  if (__builtin_expect(stream_active, 0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_lm_head_end_off);
+    smp_barrier_reset(&sense);
+  }
   // Piggyback quant_batch_u8_act = 1 on the existing post-norm barrier below.
   int lm_u8 = qwen_default_u8_act || qwen_lm_head_u8_toggle;
   if (qwen_lm_head_u8_toggle && tid == 0u)
@@ -7999,6 +8077,7 @@ AIAH_API void model_forward_batch_multi_req(const MultiReqBatchPlan *plan,
   mr_cur_logits_out = logits_out;
   mr_cur_argmax_out = argmax_out;
   mr_cur_nan_mask = nan_mask;
+  mfb_stream_active = stream_weights_is_active();
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_multi_req_worker);
@@ -8570,10 +8649,16 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
   uint32_t *nan_mask = mrs_cur_nan_mask;
   unsigned total = plan->total_tokens;
   unsigned nw = ap_workers + 1u;
+  int stream_active = mfb_stream_active;
   unsigned sense = 0u;
   unsigned lin_idx = 0u;
   unsigned full_idx = 0u;
 
+  if (__builtin_expect(stream_active, 0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_embd_end_off);
+    smp_barrier_reset(&sense);
+  }
   for (unsigned b = tid; b < total; b += nw) {
     dequant_qwen_embedding(plan->tokens[b], x_batch[b]);
     unsigned pos_b = plan->positions[b];
@@ -8584,6 +8669,11 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
   }
 
   for (unsigned il = 0u; il < QWEN_LAYERS; il++) {
+    if (__builtin_expect(stream_active, 0)) {
+      if (tid == 0u)
+        stream_weights_wait(qwen_layer_end_off[il]);
+      smp_barrier_reset(&sense);
+    }
     const QwenLayer *l = &qwen_layers[il];
     int is_full = qwen_is_full_layer(il);
     const float *an = tensor_f32(l->attn_norm);
@@ -8724,6 +8814,11 @@ static void model_forward_multi_req_spec_worker(unsigned tid) {
   }
 
   // Final residual + output RMSNorm + ONE shared batched LM head read.
+  if (__builtin_expect(stream_active, 0)) {
+    if (tid == 0u)
+      stream_weights_wait(qwen_lm_head_end_off);
+    smp_barrier_reset(&sense);
+  }
   uint64_t lm_skip =
       (logits_out == (float *)0) ? batch_slots_spec_lm_skip_mask(plan) : 0ull;
   uint64_t lm_active_mask =
@@ -8977,6 +9072,7 @@ static void model_forward_batch_multi_req_spec_impl(
   mrs_cur_nan_mask = nan_mask;
   mrs_auto_commit_cfg = (logits_out == (float *)0) ? ac_cfg : (const MultiReqAutoCommitExt *)0;
   mrs_auto_did_commit = 0;
+  mfb_stream_active = stream_weights_is_active();
   ap_bar_count = 0u;
   ap_bar_sense = 0u;
   run_parallel_tid(model_forward_multi_req_spec_worker);

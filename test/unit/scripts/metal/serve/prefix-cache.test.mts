@@ -2795,4 +2795,37 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(promotedMeta.slots[0]?.checkpoint).toBe(272)
     expect(promotedMeta.slots[0]?.last_tokens).toEqual(toolsCall)
   })
+
+  it('tolerates mtime/ctime updates during streamingWeights while rejecting size changes', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-stream-identity-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+    const prompt = makeRange(320, 100)
+
+    const fStream = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      canUseWarmGuest: () => true,
+    })
+    fStream.manager.streamingWeights = true
+    fStream.manager.plan(prompt, 0)
+    await commitPlanned(fStream.manager)
+
+    // Simulate ongoing range pwrite updating mtime/ctime while file size stays fixed.
+    const future = new Date(Date.now() + 5000)
+    const { utimesSync, truncateSync } = await import('node:fs')
+    utimesSync(modelPath, future, future)
+
+    const pHit = fStream.manager.plan(prompt, 0)
+    expect(pHit.reuseCheckpoint).toBe(304)
+
+    // Changing the model file size must still invalidate prefix reuse.
+    truncateSync(modelPath, 8 * 1024 * 1024 + 4096)
+    const pMiss = fStream.manager.plan(prompt, 0)
+    expect(pMiss.reuseCheckpoint).toBe(0)
+
+    await fStream.manager.close()
+    fStream.closeFd()
+  })
 })

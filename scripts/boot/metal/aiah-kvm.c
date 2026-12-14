@@ -4088,6 +4088,8 @@ static void *vcpu_loop(void *arg) {
         int code = (int)(((status & 0x7fu) << 1) | 1u);
         request_stop(ctx, code);
         return NULL;
+      } else if (run->io.port == 0xf6 && run->io.direction == KVM_EXIT_IO_OUT) {
+        usleep(500);
       } else if (run->io.port == 0xf5 && run->io.direction == KVM_EXIT_IO_OUT) {
         uint32_t op = 0;
         size_t copy_bytes = run->io.size < sizeof(op) ? run->io.size : sizeof(op);
@@ -4248,6 +4250,42 @@ static void *vcpu_loop(void *arg) {
   return NULL;
 }
 
+typedef struct {
+  uint32_t magic;
+  uint32_t state;
+  uint64_t verified_end;
+  uint64_t total_bytes;
+  uint64_t wait_cycles;
+} StreamProgressHeader;
+
+typedef struct {
+  const volatile StreamProgressHeader *src;
+  volatile StreamProgressHeader *dst;
+  volatile int *stop_flag;
+} StreamProgressWatcherCtx;
+
+static void *stream_progress_watcher_thread(void *arg) {
+  StreamProgressWatcherCtx *w = (StreamProgressWatcherCtx *)arg;
+  struct timespec ts = {0, 1000000L}; // 1 ms
+  while (!__atomic_load_n(w->stop_flag, __ATOMIC_ACQUIRE)) {
+    uint32_t magic = __atomic_load_n(&w->src->magic, __ATOMIC_ACQUIRE);
+    if (magic == 0x5354524dU) {
+      uint32_t state = __atomic_load_n(&w->src->state, __ATOMIC_ACQUIRE);
+      uint64_t vend = __atomic_load_n(&w->src->verified_end, __ATOMIC_ACQUIRE);
+      uint64_t tbytes = __atomic_load_n(&w->src->total_bytes, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&w->dst->verified_end, vend, __ATOMIC_RELEASE);
+      __atomic_store_n(&w->dst->total_bytes, tbytes, __ATOMIC_RELEASE);
+      __atomic_store_n(&w->dst->state, state, __ATOMIC_RELEASE);
+      __atomic_store_n(&w->dst->magic, magic, __ATOMIC_RELEASE);
+      if (state >= 2U) {
+        break;
+      }
+    }
+    nanosleep(&ts, NULL);
+  }
+  return NULL;
+}
+
 int main(int argc, char **argv) {
   const char *kernel_path = NULL;
   const char *tokens_path = NULL;
@@ -4255,6 +4293,7 @@ int main(int argc, char **argv) {
   const char *sampler_file = NULL;
   const char *sampler_ipc_sock = NULL;
   const char *high_ram_file = NULL;
+  const char *stream_progress_file = NULL;
   const char *snapshot_load_path = NULL;
   const char *snapshot_save_path = NULL;
   const char *snapshot_cow_path = NULL;
@@ -4369,6 +4408,8 @@ int main(int argc, char **argv) {
       sampler_ipc_sock = val;
     } else if (strcmp(arg, "--high-ram-file") == 0) {
       high_ram_file = val;
+    } else if (strcmp(arg, "--stream-progress-file") == 0) {
+      stream_progress_file = val;
     } else if (strcmp(arg, "--snapshot-load") == 0) {
       if (val[0] == '\0') {
         fprintf(stderr, "aiah-kvm: --snapshot-load requires a non-empty path\n");
@@ -4764,6 +4805,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   int need_repack = repack_tile4 || repack_q4_0;
+  if (stream_progress_file != NULL && need_repack) {
+    fprintf(stderr,
+            "aiah-kvm: --stream-progress-file active; disabling in-RAM weight "
+            "repacking\n");
+    repack_tile4 = 0;
+    repack_q4_0 = 0;
+    need_repack = 0;
+  }
   g_snapshot_repack_flags =
       (repack_tile4 ? SNAPSHOT_V2_FLAG_REPACK_TILE4 : 0U) |
       (repack_q4_0 ? SNAPSHOT_V2_FLAG_REPACK_Q4_0 : 0U);
@@ -4808,6 +4857,52 @@ int main(int argc, char **argv) {
     free(cow_read_tasks);
     if (snap_cow_fd >= 0) close(snap_cow_fd);
     return 1;
+  }
+
+  int stream_prog_fd = -1;
+  void *stream_prog_map = NULL;
+  volatile int stream_prog_stop = 0;
+  pthread_t stream_prog_thread;
+  int stream_prog_started = 0;
+  StreamProgressWatcherCtx stream_prog_ctx;
+  if (stream_progress_file != NULL) {
+    stream_prog_fd = open(stream_progress_file, O_RDONLY);
+    if (stream_prog_fd < 0) {
+      perror("open --stream-progress-file");
+      return 1;
+    }
+    stream_prog_map = mmap(NULL, 4096, PROT_READ, MAP_SHARED, stream_prog_fd, 0);
+    if (stream_prog_map == MAP_FAILED) {
+      perror("mmap --stream-progress-file");
+      close(stream_prog_fd);
+      return 1;
+    }
+    stream_prog_ctx.src = (const volatile StreamProgressHeader *)stream_prog_map;
+    stream_prog_ctx.dst =
+        (volatile StreamProgressHeader *)(low_ram + (57ULL * 1024ULL * 1024ULL) + 192ULL);
+    stream_prog_ctx.stop_flag = &stream_prog_stop;
+    uint32_t init_magic =
+        __atomic_load_n(&stream_prog_ctx.src->magic, __ATOMIC_ACQUIRE);
+    if (init_magic == 0x5354524dU) {
+      uint32_t init_state =
+          __atomic_load_n(&stream_prog_ctx.src->state, __ATOMIC_ACQUIRE);
+      uint64_t init_vend =
+          __atomic_load_n(&stream_prog_ctx.src->verified_end, __ATOMIC_ACQUIRE);
+      uint64_t init_tbytes =
+          __atomic_load_n(&stream_prog_ctx.src->total_bytes, __ATOMIC_ACQUIRE);
+      __atomic_store_n(&stream_prog_ctx.dst->verified_end, init_vend,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&stream_prog_ctx.dst->total_bytes, init_tbytes,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&stream_prog_ctx.dst->state, init_state,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&stream_prog_ctx.dst->magic, init_magic,
+                       __ATOMIC_RELEASE);
+    }
+    if (pthread_create(&stream_prog_thread, NULL, stream_progress_watcher_thread,
+                       &stream_prog_ctx) == 0) {
+      stream_prog_started = 1;
+    }
   }
 
   uint8_t *tail_ptr = NULL;
@@ -5388,6 +5483,16 @@ int main(int argc, char **argv) {
 
   for (int i = 1; i < vcpus; i++) {
     pthread_join(g_vcpus[i].thread, NULL);
+  }
+  __atomic_store_n(&stream_prog_stop, 1, __ATOMIC_RELEASE);
+  if (stream_prog_started) {
+    pthread_join(stream_prog_thread, NULL);
+  }
+  if (stream_prog_map != NULL && stream_prog_map != MAP_FAILED) {
+    (void)munmap(stream_prog_map, 4096);
+  }
+  if (stream_prog_fd >= 0) {
+    (void)close(stream_prog_fd);
   }
   flush_deferred_stdout_partial();
   flush_stdout();

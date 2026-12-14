@@ -584,6 +584,7 @@ function buildHealthPayload(adapter: HttpAdapter): Record<string, unknown> {
     payload['model_family'] = adapter.modelFamily
   }
   if (telemetry !== null) {
+    payload['batch_concurrency'] = telemetry.maxBatchSize
     payload['batching'] = telemetry
   }
   return payload

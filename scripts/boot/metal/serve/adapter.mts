@@ -101,9 +101,12 @@ import {
   SAMPLER_HINT_COUNT_BYTES,
   SAMPLER_HINT_MAX_TOKENS,
   SAMPLER_HINT_TOKENS_BYTES,
+  SAMPLER_STREAM_PROGRESS_OFFSET,
   SAMPLER_SYNC_BYTES,
   samplerTempDir,
   stableStringify,
+  STREAM_PROGRESS_BYTES,
+  STREAM_PROGRESS_MAGIC,
   TOKEN_BASE_BYTES,
   tokenLcp,
   tryResolveModelFamilyProfile,
@@ -111,6 +114,7 @@ import {
 import type { ModelFamilyProfile } from './constants.mts'
 import {
   DIFF_TRIE_MAX_BYTES,
+  SessionDiffTrieMemory,
   extractDiffTrieCandidates,
   lookupDiffTrie,
   packDiffTrieBuffer,
@@ -317,6 +321,7 @@ export interface MetalAdapterOptions {
   quantProfile?: string | null | undefined
   mtpQuant?: string | null | undefined
   waitForStageFile?: string | null | undefined
+  streamProgressFile?: string | null | undefined
   prefixReadyFile?: string | null | undefined
   prefixSlotsReadyFile?: string | null | undefined
   prefixWaitMaxMs?: number | undefined
@@ -1073,6 +1078,37 @@ interface WarmShmPhaseCounters {
   readonly diffTrieDrafted: number
 }
 
+interface WarmStreamProgressReading {
+  readonly state: number
+  readonly verifiedEnd: number
+  readonly totalBytes: number
+  readonly waitCycles: number
+}
+
+function readWarmStreamProgress(
+  samplerFd: number,
+): WarmStreamProgressReading | null {
+  try {
+    const raw = preadExactSync(
+      samplerFd,
+      STREAM_PROGRESS_BYTES,
+      SAMPLER_SYNC_BYTES + SAMPLER_STREAM_PROGRESS_OFFSET,
+    )
+    const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength)
+    if (view.getUint32(0, true) !== STREAM_PROGRESS_MAGIC) {
+      return null
+    }
+    return {
+      state: view.getUint32(4, true),
+      verifiedEnd: Number(view.getBigUint64(8, true)),
+      totalBytes: Number(view.getBigUint64(16, true)),
+      waitCycles: Number(view.getBigUint64(24, true)),
+    }
+  } catch {
+    return null
+  }
+}
+
 function readWarmShmPhaseCounters(
   samplerFd: number,
 ): WarmShmPhaseCounters | null {
@@ -1162,6 +1198,7 @@ function buildWarmGuestArgs(params: {
   readonly samplerPath: string
   readonly samplerIpcSockPath: string | null
   readonly highRamPath: string | null
+  readonly streamProgressFilePath?: string | null | undefined
   readonly persistEnabled: boolean
   readonly vcpus: number
   readonly moeSelfSpec?: boolean | undefined
@@ -1209,6 +1246,13 @@ function buildWarmGuestArgs(params: {
   // writeback and zero 4 KiB EPT misses across DeltaNet & KV caches).
   if (params.persistEnabled && params.highRamPath !== null) {
     args.push('--high-ram-file', params.highRamPath)
+    if (
+      params.streamProgressFilePath !== undefined &&
+      params.streamProgressFilePath !== null &&
+      params.streamProgressFilePath.length > 0
+    ) {
+      args.push('--stream-progress-file', params.streamProgressFilePath)
+    }
   }
   if (
     params.extraFeatureArgs !== undefined &&
@@ -2304,6 +2348,8 @@ export class MetalAdapter {
   private readonly _tokenizerSockPath: string | null
   private readonly _vocabCachePath: string | null
   private readonly _waitForStageFilePath: string | null
+  private readonly _streamProgressFilePath: string | null
+  private _lastStreamWaitCycles = 0
   private readonly _prefixReadyFilePath: string | null
   private readonly _prefixSlotsReadyFilePath: string | null
   private readonly _prefixWaitMaxMs: number
@@ -2402,6 +2448,7 @@ export class MetalAdapter {
   private _pendingDiffTrie: Uint8Array | null = null
   private _diffTrieWritten = false
   private readonly _diffTrieCache = new Map<string, Uint8Array>()
+  private readonly _sessionDiffTrie = new SessionDiffTrieMemory()
   private _warmMtpReady = false
   private _warmFusedMultiReqFailed = false
   private _warmDirectPrefillFailed = false
@@ -2459,6 +2506,7 @@ export class MetalAdapter {
     this._tokenizer = options.tokenizer ?? null
     this._tokenizerFactory = options.tokenizerFactory
     this._waitForStageFilePath = options.waitForStageFile ?? null
+    this._streamProgressFilePath = options.streamProgressFile ?? null
     this._prefixReadyFilePath = resolvePrefixReadyFile(options, this._env)
     this._prefixSlotsReadyFilePath = resolvePrefixSlotsReadyFile(
       options,
@@ -2515,6 +2563,7 @@ export class MetalAdapter {
       prefixCacheDir: resolvePrefixCacheDir(options, this._env),
       prefixSlotsCacheDir: resolvePrefixSlotsCacheDir(options, this._env),
       asyncPersist: options.asyncPersist ?? false,
+      streamingWeights: this._streamProgressFilePath !== null,
       canUseWarmGuest: () => this.canUseWarmGuest(),
       isMtpActive: () => this.isMtpActive(),
       warmBridge: this._createWarmBridge(),
@@ -2584,6 +2633,10 @@ export class MetalAdapter {
     })
   }
 
+  get sessionDiffTrieSize(): number {
+    return this._sessionDiffTrie.size
+  }
+
   async buildDiffTrieForPrompt(
     promptText: string,
     responseFormat?: ResponseFormat | null,
@@ -2598,25 +2651,30 @@ export class MetalAdapter {
     ) {
       return null
     }
+    const cacheKey = createHash('sha256')
+      .update(promptText, 'utf8')
+      .update('\0')
+      .update(hasJsonSchema ? JSON.stringify(responseFormat) : '', 'utf8')
+      .digest('hex')
+    let packed = this._diffTrieCache.get(cacheKey) ?? null
+    if (packed !== null) {
+      return packed
+    }
+    const sessionSeeds = this._sessionDiffTrie.getSeedCandidates()
     const candidates = extractDiffTrieCandidates(
       promptText,
       DIFF_TRIE_MAX_CANDIDATES,
       responseFormat,
+      sessionSeeds,
     )
     if (candidates.length === 0) {
       return null
     }
-    const cacheKey = createHash('sha256')
-      .update(candidates.join('\0'), 'utf8')
-      .digest('hex')
-    let packed = this._diffTrieCache.get(cacheKey) ?? null
+    packed = await this._buildDiffTrieForCandidates(candidates)
     if (packed === null) {
-      packed = await this._buildDiffTrieForCandidates(candidates)
-      if (packed === null) {
-        return null
-      }
-      this._storeDiffTrieCache(cacheKey, packed)
+      return null
     }
+    this._storeDiffTrieCache(cacheKey, packed)
     return packed
   }
 
@@ -2864,12 +2922,14 @@ export class MetalAdapter {
 
   invalidatePrefixCache(): void {
     this.prefixCache.invalidate()
+    this._sessionDiffTrie.clear()
   }
 
   async close(): Promise<void> {
     this._closing = true
     this._batchScheduler?.close()
     this._batchFallbackBuffers.clear()
+    this._sessionDiffTrie.clear()
     this._notifyPrefixWaitCeilingWaiters()
     this._cancelScheduledBackgroundHydration()
     await this._awaitBackgroundHydration()
@@ -5610,6 +5670,7 @@ export class MetalAdapter {
     }
     safeCloseFd(this._warmSamplerFd)
     this._warmSamplerFd = null
+    this._lastStreamWaitCycles = 0
     safeUnlinkSync(this._warmSamplerPath)
     this._warmSamplerPath = null
     this._warmShortlistWritten = false
@@ -5768,6 +5829,7 @@ export class MetalAdapter {
         samplerPath: samplerFile.path,
         samplerIpcSockPath,
         highRamPath: this.prefixCache.highRamPath,
+        streamProgressFilePath: this._streamProgressFilePath,
         persistEnabled:
           this.prefixCache.prefixCacheDir !== null ||
           this.prefixCache.slotsCacheDir !== null,
@@ -7058,6 +7120,21 @@ export class MetalAdapter {
     if (this.prefixCache.lastPrefixMismatchAt !== null) {
       telemetry['prefix_mismatch_at'] = this.prefixCache.lastPrefixMismatchAt
     }
+    if (this._streamProgressFilePath !== null && this._warmSamplerFd !== null) {
+      const sp = readWarmStreamProgress(this._warmSamplerFd)
+      if (sp !== null) {
+        const deltaCycles = Math.max(
+          0,
+          sp.waitCycles - this._lastStreamWaitCycles,
+        )
+        this._lastStreamWaitCycles = sp.waitCycles
+        telemetry['stream_state'] = sp.state
+        telemetry['stream_verified_bytes'] = sp.verifiedEnd
+        if (deltaCycles > 0) {
+          telemetry['stream_wait_cycles'] = deltaCycles
+        }
+      }
+    }
     this._recordTelemetryRoofline(telemetry, ctx, totalMs)
     this._stdoutWrite(`metal-generation ${JSON.stringify(telemetry)}\n`)
   }
@@ -7621,6 +7698,9 @@ export class MetalAdapter {
     )
     if (proof !== undefined) {
       this._lastProof = proof
+    }
+    if (text.length > 0 && !this._isDiffTrieDisabled()) {
+      this._sessionDiffTrie.recordOutput(text)
     }
     this._recordCompletionRoofline(req, outputTokens.length, proof)
     return {

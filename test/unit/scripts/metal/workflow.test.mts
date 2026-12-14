@@ -1,5 +1,8 @@
 import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -357,22 +360,32 @@ describe('metal review runtime wiring', () => {
     })
     expect(prepareSyntax.status).toBe(0)
 
-    const unpinnedQuantFallback = spawnSync('bash', [preparePath], {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        AIAH_ROOT: repoRoot,
-        AIAH_NODE: process.execPath,
-        INPUT_CACHE: 'false',
-        INPUT_RUNTIME: 'metal',
-        INPUT_SERVE: 'false',
-        AIAH_METAL_QUANT_PROFILE: 'q5_k_m',
-      },
-    })
-    expect(unpinnedQuantFallback.status).not.toBe(0)
-    expect(unpinnedQuantFallback.stderr).toContain(
-      'requires scripts/smolmaxxing/model.q5_k_m.pin',
-    )
+    const fakeRoot = mkdtempSync(join(tmpdir(), 'aiah-unpinned-quant-'))
+    try {
+      mkdirSync(join(fakeRoot, 'scripts', 'smolmaxxing'), { recursive: true })
+      cpSync(
+        join(repoRoot, 'scripts', 'smolmaxxing', 'model.pin'),
+        join(fakeRoot, 'scripts', 'smolmaxxing', 'model.pin'),
+      )
+      const unpinnedQuantFallback = spawnSync('bash', [preparePath], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          AIAH_ROOT: fakeRoot,
+          AIAH_NODE: process.execPath,
+          INPUT_CACHE: 'false',
+          INPUT_RUNTIME: 'metal',
+          INPUT_SERVE: 'false',
+          AIAH_METAL_QUANT_PROFILE: 'q5_k_m',
+        },
+      })
+      expect(unpinnedQuantFallback.status).not.toBe(0)
+      expect(unpinnedQuantFallback.stderr).toContain(
+        'requires scripts/smolmaxxing/model.q5_k_m.pin',
+      )
+    } finally {
+      rmSync(fakeRoot, { recursive: true, force: true })
+    }
 
     const workflowsDir = new URL(
       '../../../../.github/workflows/',
