@@ -58,6 +58,7 @@ const options = (api: (path: string) => Promise<unknown>) => ({
   sha,
   version: '1.2.3',
   defaultBranch: 'main',
+  verifyRegistry: async () => true,
 })
 
 describe('GitHub release safeguards', () => {
@@ -146,5 +147,14 @@ describe('GitHub release safeguards', () => {
     await expect(
       verifyRelease({ ...options(apiFixture()), version: '1.2.4' }),
     ).rejects.toThrow('does not match package version')
+  })
+
+  it('rejects when any release package is not yet live on npm', async () => {
+    await expect(
+      verifyRelease({
+        ...options(apiFixture()),
+        verifyRegistry: async pkg => pkg !== '@aiah/browser',
+      }),
+    ).rejects.toThrow('Package @aiah/browser@1.2.3 is not live on npm yet')
   })
 })

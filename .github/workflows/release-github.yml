@@ -1,6 +1,16 @@
 name: GitHub release
 
 on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 'Cut the release for real (false = dry-run plan, the default).'
+        type: boolean
+        default: false
+      tag:
+        description: 'Tag to release. Required on dispatch (tag pushes use the pushed tag).'
+        type: string
+        default: ''
   push:
     tags: ['v*']
 
@@ -40,37 +50,69 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Resolve release target
+        id: target
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE: ${{ inputs.release }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          if [[ $EVENT_NAME == workflow_dispatch ]]; then
+            if [[ -z $INPUT_TAG ]]; then
+              echo "::error::tag input is required for workflow_dispatch" >&2
+              exit 1
+            fi
+            tag="$INPUT_TAG"
+            sha=$(git rev-parse "${tag}^{commit}")
+            cut_release=$([[ $INPUT_RELEASE == true ]] && echo true || echo false)
+          else
+            tag="$REF_NAME"
+            sha="$GITHUB_SHA"
+            cut_release=true
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "cut_release=$cut_release" >> "$GITHUB_OUTPUT"
       - name: Verify release provenance before minting the release token
         id: preflight
         env:
           RELEASE_CHECK_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_SHA: ${{ steps.target.outputs.sha }}
         run: node scripts/release-github.mts preflight
+      - name: Print dry-run release plan
+        if: steps.target.outputs.cut_release != 'true'
+        env:
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_SHA: ${{ steps.target.outputs.sha }}
+        run: |
+          echo "Dry-run only (release=false): would cut GitHub release ${RELEASE_TAG} at ${RELEASE_SHA}."
       - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
         id: app
-        if: steps.preflight.outputs.existing != 'true'
+        if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
         with:
           app-id: ${{ vars.AIAH_RELEASE_BOT_APP_ID }}
           private-key: ${{ secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
           permission-contents: write
       - name: Recheck the tag and CI immediately before release
         id: boundary
-        if: steps.preflight.outputs.existing != 'true'
+        if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
         env:
           RELEASE_CHECK_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_SHA: ${{ steps.target.outputs.sha }}
         run: node scripts/release-github.mts write-check
       - name: Create GitHub release
-        if: steps.boundary.outcome == 'success' && steps.boundary.outputs.existing == 'false'
+        if: steps.target.outputs.cut_release == 'true' && steps.boundary.outcome == 'success' && steps.boundary.outputs.existing == 'false'
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           RELEASE_CHECK_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-          RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ steps.target.outputs.tag }}
+          RELEASE_SHA: ${{ steps.target.outputs.sha }}
         run: |
           version=$(node -p "require('./package.json').version")
           version=${version%%+*}

@@ -1,6 +1,6 @@
 {
   "name": "@aiah/node",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": false,
   "description": "Node.js runtime, CLI, Kev decision client, and native backends on top of @aiah/core",
   "homepage": "https://github.com/aiahpkg/aiah",
@@ -34,7 +34,7 @@
     "provenance": true
   },
   "dependencies": {
-    "@aiah/core": "0.1.1",
+    "@aiah/core": "0.2.0",
     "@sinclair/typebox": "0.34.52"
   }
 }

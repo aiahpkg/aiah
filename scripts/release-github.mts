@@ -4,6 +4,12 @@ import { isMainModule } from '../src/is-main-module.mts'
 import { ciChecks } from './ship/control.mts'
 
 export type ReleaseApi = <T>(path: string) => Promise<T>
+export const releasePackages = [
+  '@aiah/core',
+  '@aiah/node',
+  '@aiah/browser',
+] as const
+
 interface Options {
   api: ReleaseApi
   repo: string
@@ -11,6 +17,7 @@ interface Options {
   sha: string
   version: string
   defaultBranch: string
+  verifyRegistry?: (pkg: string, version: string) => Promise<boolean>
 }
 interface GitObject {
   type: string
@@ -104,6 +111,20 @@ interface PublishedRelease {
   prerelease: boolean
 }
 
+export async function verifyNpmPublished(options: Options): Promise<void> {
+  if (!options.verifyRegistry) {
+    return
+  }
+  const baseVersion = options.version.split('+')[0]!
+  for (const pkg of releasePackages) {
+    const published = await options.verifyRegistry(pkg, baseVersion)
+    assert(
+      published,
+      `Package ${pkg}@${baseVersion} is not live on npm yet (Vowen order rule: approve staged publish before tagging)`,
+    )
+  }
+}
+
 export async function verifyRelease(
   options: Options,
 ): Promise<{ existing: boolean }> {
@@ -115,6 +136,7 @@ export async function verifyRelease(
   )
   await verifyTag(options)
   await verifyReleaseCi(options)
+  await verifyNpmPublished(options)
   const release = await api<PublishedRelease | undefined>(
     `/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`,
   )
@@ -173,6 +195,29 @@ export async function main(env = process.env): Promise<void> {
   const { default_branch: defaultBranch } = await api<{
     default_branch: string
   }>(`/repos/${repo}`)
+  const verifyRegistry = async (
+    pkg: string,
+    pkgVersion: string,
+  ): Promise<boolean> => {
+    const response = await fetch(
+      `https://registry.npmjs.org/${encodeURIComponent(pkg)}`,
+      {
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(30_000),
+      },
+    )
+    if (response.status === 404) {
+      return false
+    }
+    assert(
+      response.ok,
+      `npm registry lookup for ${pkg} failed with HTTP ${response.status}`,
+    )
+    const data = (await response.json()) as {
+      versions?: Record<string, unknown>
+    }
+    return Boolean(data.versions?.[pkgVersion])
+  }
   const result = await verifyRelease({
     api,
     repo,
@@ -180,6 +225,7 @@ export async function main(env = process.env): Promise<void> {
     sha,
     version,
     defaultBranch,
+    verifyRegistry,
   })
   await appendFile(GITHUB_OUTPUT, `existing=${result.existing}\n`)
   console.log(

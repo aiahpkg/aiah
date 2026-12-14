@@ -1,9 +1,13 @@
+import { existsSync } from 'node:fs'
 import process from 'node:process'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 import { REPO_ROOT } from './paths/root.mts'
-const VOWEN_CLI = path.resolve(REPO_ROOT, '../vowen/dist/bin/vowen.mts')
+const VOWEN_CJS = path.resolve(REPO_ROOT, '../vowen/dist/bin/vowen.cjs')
+const VOWEN_CLI = existsSync(VOWEN_CJS)
+  ? VOWEN_CJS
+  : path.resolve(REPO_ROOT, '../vowen/dist/bin/vowen.mts')
 const args = process.argv.slice(2)
 const result = spawnSync(process.execPath, [VOWEN_CLI, ...args], {
   cwd: REPO_ROOT,
