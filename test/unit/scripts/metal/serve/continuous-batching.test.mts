@@ -190,7 +190,12 @@ describe('ContinuousBatchScheduler', () => {
       { id: 'r4', tokens: [40, 41, 42, 43, 44, 45, 46, 47] },
     ]
 
-    const streamed: Record<string, number[]> = { r1: [], r2: [], r3: [], r4: [] }
+    const streamed: Record<string, number[]> = {
+      r1: [],
+      r2: [],
+      r3: [],
+      r4: [],
+    }
     const results = await Promise.all(
       requests.map(req =>
         scheduler.submit(req, {
@@ -260,10 +265,13 @@ describe('ContinuousBatchScheduler', () => {
     ]
 
     // Serial execution (maxBatchSize = 1, one at a time)
-    const serialScheduler = new ContinuousBatchScheduler(makeStatefulExecutor(), {
-      maxBatchSize: 1,
-      coalesceWindowMs: 0,
-    })
+    const serialScheduler = new ContinuousBatchScheduler(
+      makeStatefulExecutor(),
+      {
+        maxBatchSize: 1,
+        coalesceWindowMs: 0,
+      },
+    )
     const serialOutputs: Array<readonly number[]> = []
     for (const item of workload) {
       const res = await serialScheduler.submit(
@@ -274,10 +282,13 @@ describe('ContinuousBatchScheduler', () => {
     }
 
     // Batched lockstep execution (maxBatchSize = 4)
-    const batchScheduler = new ContinuousBatchScheduler(makeStatefulExecutor(), {
-      maxBatchSize: 4,
-      coalesceWindowMs: 2,
-    })
+    const batchScheduler = new ContinuousBatchScheduler(
+      makeStatefulExecutor(),
+      {
+        maxBatchSize: 4,
+        coalesceWindowMs: 2,
+      },
+    )
     const batchResults = await Promise.all(
       workload.map(item =>
         batchScheduler.submit(
@@ -295,9 +306,12 @@ describe('ContinuousBatchScheduler', () => {
 
   it('performs true iteration-level admission: short request finishes mid-batch and queued 5th request enters on the next wave', async () => {
     const released: Array<{ id: string; slotId: number; reason: string }> = []
-    const { executor, waves } = makeDeterministicExecutor(2, (handle, reason) => {
-      released.push({ id: handle.request.id, slotId: handle.slotId, reason })
-    })
+    const { executor, waves } = makeDeterministicExecutor(
+      2,
+      (handle, reason) => {
+        released.push({ id: handle.request.id, slotId: handle.slotId, reason })
+      },
+    )
     const scheduler = new ContinuousBatchScheduler(executor, {
       maxBatchSize: 4,
       maxQueueSize: 4,
@@ -347,9 +361,12 @@ describe('ContinuousBatchScheduler', () => {
 
   it('cancels an individual request via AbortSignal without disturbing sibling requests', async () => {
     const released: Array<{ id: string; reason: string }> = []
-    const { executor, waves } = makeDeterministicExecutor(4, (handle, reason) => {
-      released.push({ id: handle.request.id, reason })
-    })
+    const { executor, waves } = makeDeterministicExecutor(
+      4,
+      (handle, reason) => {
+        released.push({ id: handle.request.id, reason })
+      },
+    )
     const scheduler = new ContinuousBatchScheduler(executor, {
       maxBatchSize: 4,
       maxQueueSize: 4,
@@ -548,9 +565,7 @@ describe('ContinuousBatchScheduler', () => {
       { tok: 104, idx: 4 },
     ])
     // Wave 2 saw pos advanced by all 3 tokens emitted in wave 1 (10 -> 13).
-    expect(
-      observedHandles.filter(h => h.id === 'multi-full'),
-    ).toEqual([
+    expect(observedHandles.filter(h => h.id === 'multi-full')).toEqual([
       { id: 'multi-full', pos: 10, tokensGenerated: 0, stepIndex: 0 },
       { id: 'multi-full', pos: 13, tokensGenerated: 3, stepIndex: 3 },
     ])
@@ -591,9 +606,12 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     expect(adapter.batchScheduler).toBeNull()
     expect(adapter.getBatchTelemetry()).toBeNull()
 
-    const handler = createHttpRequestHandler(adapter as unknown as HttpAdapter, {
-      log: () => {},
-    })
+    const handler = createHttpRequestHandler(
+      adapter as unknown as HttpAdapter,
+      {
+        log: () => {},
+      },
+    )
     const health = await invokeHandler(handler, 'GET', '/health')
     expect(health.status).toBe(200)
     expect(JSON.parse(health.body)).toEqual({ status: 'ok' })
@@ -602,9 +620,14 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     adapter.lockTimeoutMs = 15
     await adapter.transactionLock.acquire()
     try {
-      const busy = await invokeHandler(handler, 'POST', '/v1/chat/completions', {
-        messages: [{ role: 'user', content: 'hi' }],
-      })
+      const busy = await invokeHandler(
+        handler,
+        'POST',
+        '/v1/chat/completions',
+        {
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+      )
       expect(busy.status).toBe(503)
       expect(JSON.parse(busy.body)).toEqual({
         error: { message: 'The metal guest is busy', type: 'server_busy' },
@@ -646,23 +669,25 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
       c4: [4000, 4001, 4002, 4003],
     }
 
-    const batchExecutor: ContinuousBatchExecutor<BatchCompletionRequest, number> =
-      {
-        async executeWave(batch) {
-          await new Promise<void>(resolve => setTimeout(resolve, 2))
-          return batch.map(handle => {
-            const firstMsg = handle.request.validated.messages[0]
-            const key =
-              typeof firstMsg?.['content'] === 'string'
-                ? firstMsg['content']
-                : 'c3'
-            const seq = outputsByPrompt[key] ?? [300, 301]
-            const tok = seq[handle.stepIndex] ?? 248_044
-            const done = handle.stepIndex + 1 >= seq.length
-            return { token: tok, done, finishReason: done ? 'stop' : undefined }
-          })
-        },
-      }
+    const batchExecutor: ContinuousBatchExecutor<
+      BatchCompletionRequest,
+      number
+    > = {
+      async executeWave(batch) {
+        await new Promise<void>(resolve => setTimeout(resolve, 2))
+        return batch.map(handle => {
+          const firstMsg = handle.request.validated.messages[0]
+          const key =
+            typeof firstMsg?.['content'] === 'string'
+              ? firstMsg['content']
+              : 'c3'
+          const seq = outputsByPrompt[key] ?? [300, 301]
+          const tok = seq[handle.stepIndex] ?? 248_044
+          const done = handle.stepIndex + 1 >= seq.length
+          return { token: tok, done, finishReason: done ? 'stop' : undefined }
+        })
+      },
+    }
 
     const adapter = registerAdapter(
       new MetalAdapter({
@@ -689,9 +714,12 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     expect(adapter.maxConcurrentRequests).toBe(4)
     expect(adapter.batchScheduler).not.toBeNull()
 
-    const handler = createHttpRequestHandler(adapter as unknown as HttpAdapter, {
-      log: () => {},
-    })
+    const handler = createHttpRequestHandler(
+      adapter as unknown as HttpAdapter,
+      {
+        log: () => {},
+      },
+    )
 
     // Fire 4 concurrent requests (2 buffered JSON + 2 SSE streaming) + 1 overflow (503)
     const p1 = invokeHandler(handler, 'POST', '/v1/chat/completions', {
@@ -787,7 +815,9 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     expect(healthJson.status).toBe('ok')
     expect(healthJson.batching.totalCompleted).toBe(4)
     expect(healthJson.batching.maxBatchSizeObserved).toBe(4)
-    expect(healthJson.batching.estimatedWeightReadSavingsPct).toBeGreaterThan(50)
+    expect(healthJson.batching.estimatedWeightReadSavingsPct).toBeGreaterThan(
+      50,
+    )
 
     const metrics = await invokeHandler(handler, 'GET', '/metrics')
     expect(metrics.status).toBe(200)

@@ -327,14 +327,12 @@ export function publishFile(source: string, destination: string): void {
   try {
     renameSync(source, destination)
   } catch (error) {
-    if (
-      !(
-        error &&
-        typeof error === 'object' &&
-        'code' in error &&
-        error.code === 'EXDEV'
-      )
-    ) {
+    if (!(
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === 'EXDEV'
+    )) {
       throw error
     }
     copyFileSync(source, destination)

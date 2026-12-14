@@ -41,7 +41,8 @@ export async function buildTokenizer(tree: string, output: string) {
         '--target',
         'aiah-metal-tokenizer',
         '--parallel',
-        process.env.CMAKE_BUILD_PARALLEL_LEVEL || String(availableParallelism()),
+        process.env.CMAKE_BUILD_PARALLEL_LEVEL ||
+          String(availableParallelism()),
       ],
       { stdio: 'inherit' },
     )

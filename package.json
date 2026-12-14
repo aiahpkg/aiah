@@ -104,6 +104,7 @@
     "npm-high-impact": "catalog:",
     "oxfmt": "catalog:",
     "oxlint": "catalog:",
+    "oxlint-plugin-slimdeer": "0.6.8",
     "oxlint-tsgolint": "catalog:",
     "parse5": "catalog:",
     "portless": "catalog:",
@@ -118,8 +119,7 @@
     "typescript": "catalog:",
     "vitest": "catalog:",
     "vitiate": "catalog:",
-    "yaml": "catalog:",
-    "oxlint-plugin-slimdeer": "0.6.8"
+    "yaml": "catalog:"
   },
   "devEngines": {
     "packageManager": [

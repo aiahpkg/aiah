@@ -2929,7 +2929,11 @@ function defineSuite(
           reasoning_budget: 0,
           response_format: {
             type: 'json_schema',
-            json_schema: { name: 'subset_fallback_check', strict: true, schema },
+            json_schema: {
+              name: 'subset_fallback_check',
+              strict: true,
+              schema,
+            },
           },
         })
         const prefixEnum = (
