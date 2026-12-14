@@ -2499,4 +2499,300 @@ describe('Metal serve PrefixCacheManager and layout math', () => {
     expect(promotedMeta.slots).toHaveLength(1)
     expect(promotedMeta.slots[0]?.checkpoint).toBe(272)
   })
+
+  it('promotes legacy slot-5 (240 -> 272) across 3 review+tools passes with merge:true, separate slotsCacheDir, and deferred syncFileOut', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-ram-3pass-work-')
+    const cacheDir = makeTempDir('aiah-ram-3pass-slot0-')
+    const slotsCacheDir = makeTempDir('aiah-ram-3pass-slots-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const reviewCall1 = makeRange(560, 100)
+    const okCall2 = makeRange(18, 9000)
+    const toolsStatic = makeRange(240, 20_000)
+    const toolsCall3 = [...toolsStatic, ...makeRange(35, 30_000)] // 275 -> full=272
+    const toolsCall4 = [...toolsCall3, ...makeRange(55, 40_000)] // 330 -> shares 275
+
+    const makeSyncBridge = (): {
+      bridge: WarmGuestSyncBridge
+      syncOutCount: () => number
+    } => {
+      let count = 0
+      const base = createWarmBridge()
+      return {
+        syncOutCount: () => count,
+        bridge: {
+          ...base,
+          async syncFileOut(filePath, slices) {
+            count += 1
+            writeFileSync(filePath, Buffer.alloc(sumRanges(slices), 0x4d))
+            return true
+          },
+        },
+      }
+    }
+
+    // Seed legacy Pass 0 state: Slot 0 (544) + legacy slot 5 (240, no last_tokens).
+    const seedBridge = makeSyncBridge()
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: seedBridge.bridge,
+      asyncPersist: true,
+    })
+    fSeed.manager.plan(reviewCall1, 496)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.joinPersist()
+    const pSeed3 = fSeed.manager.plan(toolsCall3, 240)
+    const seededSlot = pSeed3.staticRamSlot
+    expect(seededSlot).toBeGreaterThan(0)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    // Rewrite seeded slot to legacy slot 5 without last_tokens (matching legacy 48218983010).
+    const slotsJsonPath = join(slotsCacheDir, 'prefix-cache-slots.json')
+    const legacyMeta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(legacyMeta.slots).toHaveLength(1)
+    const seededBin = join(slotsCacheDir, `prefix-slot-${seededSlot}.bin`)
+    const slot5Bin = join(slotsCacheDir, 'prefix-slot-5.bin')
+    if (seededSlot !== 5) {
+      writeFileSync(slot5Bin, readFileSync(seededBin))
+      unlinkSync(seededBin)
+    }
+    legacyMeta.slots[0]!.slot = 5
+    delete legacyMeta.slots[0]!.last_tokens
+    writeFileSync(slotsJsonPath, JSON.stringify(legacyMeta), 'utf8')
+
+    // Pass 1 (matches review run 49178627519):
+    // Restores Slot 0, runs Call 1 & Call 2, then merges legacy slot 5 (240, no last_tokens).
+    // Call 3 hits 240 on slot 5 and backfills last_tokens without promoting yet.
+    const pass1Bridge = makeSyncBridge()
+    const f1 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: pass1Bridge.bridge,
+      asyncPersist: true,
+    })
+    f1.manager.loadPersistentPrefixCache({ loadRamSlots: false })
+    expect(f1.manager.plan(reviewCall1, 496).reuseCheckpoint).toBe(544)
+    await commitPlanned(f1.manager)
+    await f1.manager.joinPersist()
+    expect(f1.manager.plan(okCall2, 0).saveRamSlot).toBe(1)
+    await commitPlanned(f1.manager)
+    await f1.manager.joinPersist()
+    f1.manager.loadPersistentRamSlots({ merge: true })
+
+    const p1Call3 = f1.manager.plan(toolsCall3, 240)
+    expect(p1Call3.reuseCheckpoint).toBe(240)
+    expect(p1Call3.reuseSlot).toBe(5)
+    expect(toolsCall3.length - p1Call3.reuseCheckpoint).toBe(35)
+    expect(p1Call3.staticRamSlot).toBe(0)
+    await commitPlanned(f1.manager)
+    await f1.manager.joinPersist()
+
+    // Calls 4, 5, 6 in Pass 1 reuse Call 3's live 272 RAM slot.
+    expect(f1.manager.plan(toolsCall4, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f1.manager)
+    await f1.manager.joinPersist()
+    expect(f1.manager.plan(toolsCall3, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f1.manager)
+    await f1.manager.joinPersist()
+    expect(f1.manager.plan(toolsCall3, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f1.manager)
+    await f1.manager.close()
+    f1.closeFd()
+
+    const pass1Meta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(pass1Meta.slots).toHaveLength(1)
+    expect(pass1Meta.slots[0]?.slot).toBe(5)
+    expect(pass1Meta.slots[0]?.checkpoint).toBe(240)
+    expect(pass1Meta.slots[0]?.last_tokens).toEqual(toolsCall3)
+    expect(existsSync(slot5Bin)).toBe(true)
+
+    // Pass 2 (matches review run 49178933767):
+    // Call 3 still reuses 240 on slot 5 (because disk KV only has 240 tokens),
+    // AND promotes 240 -> 272 onto disk, evicting slot 5.
+    const pass2Bridge = makeSyncBridge()
+    const f2 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: pass2Bridge.bridge,
+      asyncPersist: true,
+    })
+    f2.manager.loadPersistentPrefixCache({ loadRamSlots: false })
+    expect(f2.manager.plan(reviewCall1, 496).reuseCheckpoint).toBe(544)
+    await commitPlanned(f2.manager)
+    await f2.manager.joinPersist()
+    expect(f2.manager.plan(okCall2, 0).saveRamSlot).toBe(1)
+    await commitPlanned(f2.manager)
+    await f2.manager.joinPersist()
+    f2.manager.loadPersistentRamSlots({ merge: true })
+
+    const p2Call3 = f2.manager.plan(toolsCall3, 240)
+    expect(p2Call3.reuseCheckpoint).toBe(240)
+    expect(p2Call3.reuseSlot).toBe(5)
+    expect(p2Call3.saveCheckpoint).toBe(272)
+    expect(p2Call3.staticRamSlot).toBeGreaterThan(0)
+    expect(p2Call3.staticRamSlot).toBe(p2Call3.saveRamSlot)
+    const promotedSlot = p2Call3.staticRamSlot
+    await commitPlanned(f2.manager)
+    await f2.manager.joinPersist()
+
+    // Calls 4, 5, 6 in Pass 2 reuse promoted slot and must not clobber disk.
+    expect(f2.manager.plan(toolsCall4, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f2.manager)
+    await f2.manager.joinPersist()
+    expect(f2.manager.plan(toolsCall3, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f2.manager)
+    await f2.manager.joinPersist()
+    expect(f2.manager.plan(toolsCall3, 240).reuseCheckpoint).toBe(272)
+    await commitPlanned(f2.manager)
+    await f2.manager.close()
+    f2.closeFd()
+
+    expect(pass2Bridge.syncOutCount()).toBe(1)
+    const pass2Meta = JSON.parse(
+      readFileSync(slotsJsonPath, 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(pass2Meta.slots).toHaveLength(1)
+    expect(pass2Meta.slots[0]?.slot).toBe(promotedSlot)
+    expect(pass2Meta.slots[0]?.checkpoint).toBe(272)
+    expect(pass2Meta.slots[0]?.tokens).toEqual(toolsCall3.slice(0, 272))
+    expect(pass2Meta.slots[0]?.last_tokens).toEqual(toolsCall3)
+    expect(
+      existsSync(join(slotsCacheDir, `prefix-slot-${promotedSlot}.bin`)),
+    ).toBe(true)
+    expect(existsSync(slot5Bin)).toBe(false)
+
+    // Pass 3 (next review run after 49178933767):
+    // Call 3 immediately reuses 272 tokens (prefill_suffix_tokens = 3) with 0 disk writes.
+    const pass3Bridge = makeSyncBridge()
+    const f3 = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: pass3Bridge.bridge,
+      asyncPersist: true,
+    })
+    f3.manager.loadPersistentPrefixCache({ loadRamSlots: false })
+    expect(f3.manager.plan(reviewCall1, 496).reuseCheckpoint).toBe(544)
+    await commitPlanned(f3.manager)
+    await f3.manager.joinPersist()
+    expect(f3.manager.plan(okCall2, 0).saveRamSlot).toBe(1)
+    await commitPlanned(f3.manager)
+    await f3.manager.joinPersist()
+    f3.manager.loadPersistentRamSlots({ merge: true })
+
+    const p3Call3 = f3.manager.plan(toolsCall3, 240)
+    expect(p3Call3.reuseCheckpoint).toBe(272)
+    expect(p3Call3.reuseSlot).toBe(promotedSlot)
+    expect(toolsCall3.length - p3Call3.reuseCheckpoint).toBe(3)
+    expect(p3Call3.staticRamSlot).toBe(0)
+    expect(p3Call3.skipSlot0Save).toBe(true)
+    await commitPlanned(f3.manager)
+    await f3.manager.close()
+    f3.closeFd()
+
+    expect(pass3Bridge.syncOutCount()).toBe(0)
+  })
+
+  it('preserves disk last_tokens promotion metadata when merge:true sees an existing live RAM slot match', async () => {
+    const ctx = DEFAULT_CONTEXT
+    const workDir = makeTempDir('aiah-ram-latemerge-work-')
+    const cacheDir = makeTempDir('aiah-ram-latemerge-slot0-')
+    const slotsCacheDir = makeTempDir('aiah-ram-latemerge-slots-')
+    const modelPath = makeModelFile(workDir, 8 * 1024 * 1024)
+
+    const reviewCall1 = makeRange(560, 100)
+    const toolsStatic = makeRange(240, 20_000)
+    const toolsCall = [...toolsStatic, ...makeRange(35, 30_000)] // 275 -> full=272
+
+    const makeSyncBridge = () => {
+      const base = createWarmBridge()
+      return {
+        ...base,
+        async syncFileOut(filePath: string, slices: readonly ByteRange[]) {
+          writeFileSync(filePath, Buffer.alloc(sumRanges(slices), 0x4d))
+          return true
+        },
+      }
+    }
+
+    // Seed Slot 0 with reviewCall1 and persisted RAM slot at checkpoint 240 with last_tokens = toolsCall.
+    const fSeed = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: makeSyncBridge(),
+      asyncPersist: true,
+    })
+    fSeed.manager.plan(reviewCall1, 496)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.joinPersist()
+    const pSeed = fSeed.manager.plan(toolsCall, 240)
+    expect(pSeed.staticRamSlot).toBeGreaterThan(0)
+    await commitPlanned(fSeed.manager)
+    await fSeed.manager.close()
+    fSeed.closeFd()
+
+    // New server instance where a live RAM slot at checkpoint 240 already exists
+    // BEFORE background loadPersistentRamSlots({ merge: true }) finishes.
+    const fLate = makeManagerFixture({
+      workDir,
+      modelPath,
+      context: ctx,
+      prefixCacheDir: cacheDir,
+      prefixSlotsCacheDir: slotsCacheDir,
+      canUseWarmGuest: () => true,
+      warmBridge: makeSyncBridge(),
+      asyncPersist: true,
+    })
+    fLate.manager.ramPrefixSlots.set(3, {
+      checkpoint: 240,
+      tokens: [...toolsStatic],
+      lastUsed: 1,
+    })
+
+    fLate.manager.loadPersistentRamSlots({ merge: true })
+    // Live slot 3 is untouched AND persisted metadata (last_tokens) is retained,
+    // so the next matching request still promotes 240 -> 272 onto disk.
+    const pPromo = fLate.manager.plan(toolsCall, 240)
+    expect(pPromo.reuseCheckpoint).toBe(240)
+    expect(pPromo.reuseSlot).toBe(3)
+    expect(pPromo.saveCheckpoint).toBe(272)
+    expect(pPromo.staticRamSlot).toBeGreaterThan(0)
+    await commitPlanned(fLate.manager)
+    await fLate.manager.close()
+    fLate.closeFd()
+
+    const promotedMeta = JSON.parse(
+      readFileSync(join(slotsCacheDir, 'prefix-cache-slots.json'), 'utf8'),
+    ) as PersistentRamSlotsMeta
+    expect(promotedMeta.slots).toHaveLength(1)
+    expect(promotedMeta.slots[0]?.checkpoint).toBe(272)
+    expect(promotedMeta.slots[0]?.last_tokens).toEqual(toolsCall)
+  })
 })

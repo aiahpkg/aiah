@@ -2771,12 +2771,45 @@ export class PrefixCacheManager {
     return null
   }
 
+  private recordMergedPersistedRamSlot(item: ParsedRamSlotItem): void {
+    if (
+      this.persistedRamSlots.has(item.slotId) ||
+      this.hasPersistedRamSlotMatch(item.checkpoint, item.tokens)
+    ) {
+      return
+    }
+    const mtpName = `mtp-slot-${item.slotId}.bin`
+    const mtpMeta =
+      item.mtpFile === mtpName &&
+      typeof item.mtpBytes === 'number' &&
+      Number.isInteger(item.mtpBytes) &&
+      item.mtpBytes > 0 &&
+      item.mtpTokens === item.checkpoint
+        ? {
+            mtpFile: mtpName,
+            mtpBytes: item.mtpBytes,
+            mtpTokens: item.checkpoint,
+          }
+        : {}
+    this.persistedRamSlotSeq += 1
+    this.persistedRamSlots.set(item.slotId, {
+      checkpoint: item.checkpoint,
+      tokens: [...item.tokens],
+      order: this.persistedRamSlotSeq,
+      lastTokens: item.lastTokens,
+      allowPromotion: true,
+      ...(item.encoding !== undefined ? { encoding: item.encoding } : {}),
+      ...mtpMeta,
+    })
+  }
+
   private loadSingleRamSlotFromDisk(
     cacheDir: string,
     item: ParsedRamSlotItem,
     merge = false,
   ): number | null {
     if (merge && this.hasLiveRamSlotMatch(item.checkpoint, item.tokens)) {
+      this.recordMergedPersistedRamSlot(item)
       return item.slotId
     }
     const targetSlotId = merge
