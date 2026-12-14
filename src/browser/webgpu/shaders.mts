@@ -22,15 +22,20 @@ function buildShaderHeader(features: ShaderFeatureFlags): string {
   return directives.length > 0 ? `${directives.join('\n')}\n\n` : ''
 }
 
-function buildWorkgroupReduce(features: ShaderFeatureFlags): string {
+const MATVEC_WORKGROUP_SIZE = 32
+
+function buildMatvecEntryParams(features: ShaderFeatureFlags): string {
   return features.useSubgroups
-    ? `  var sum = subgroupAdd(acc);
-  if (lid == 0u) {
-    output[row] = sum;
-  }`
-    : `  shared_acc[lid] = acc;
-  workgroupBarrier();
-  var stride = 128u;
+    ? `  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(subgroup_invocation_id) sg_lid: u32,
+  @builtin(subgroup_size) sg_size: u32,`
+    : `  @builtin(workgroup_id) wg_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,`
+}
+
+function buildWorkgroupReduce(features: ShaderFeatureFlags): string {
+  const treeReduce = `  var stride = ${MATVEC_WORKGROUP_SIZE / 2}u;
   loop {
     if (stride == 0u) { break; }
     if (lid < stride) {
@@ -42,35 +47,49 @@ function buildWorkgroupReduce(features: ShaderFeatureFlags): string {
   if (lid == 0u) {
     output[row] = shared_acc[0];
   }`
+  return features.useSubgroups
+    ? `  let sg_sum = subgroupAdd(acc);
+  if (sg_size >= ${MATVEC_WORKGROUP_SIZE}u) {
+    if (lid == 0u) {
+      output[row] = sg_sum;
+    }
+    return;
+  }
+  shared_acc[lid] = select(0.0, sg_sum, sg_lid == 0u);
+  workgroupBarrier();
+${treeReduce}`
+    : `  shared_acc[lid] = acc;
+  workgroupBarrier();
+${treeReduce}`
 }
 
-const BYTE_READ_HELPERS = `fn read_u8(byte_offset: u32) -> u32 {
-  let word = weights_u32[byte_offset >> 2u];
-  return (word >> ((byte_offset & 3u) * 8u)) & 0xffu;
-}
-
-fn read_i8(byte_offset: u32) -> i32 {
-  let v = i32(read_u8(byte_offset));
-  return select(v, v - 256, v >= 128);
+const WORD_READ_HELPERS = `fn read_u32_aligned2(byte_offset: u32) -> u32 {
+  let word_idx = byte_offset >> 2u;
+  let lo = weights_u32[word_idx];
+  if ((byte_offset & 2u) == 0u) {
+    return lo;
+  }
+  let hi = weights_u32[word_idx + 1u];
+  return (lo >> 16u) | (hi << 16u);
 }
 
 fn read_f16(byte_offset: u32) -> f32 {
-  let lo = read_u8(byte_offset);
-  let hi = read_u8(byte_offset + 1u);
-  let bits = lo | (hi << 8u);
-  return unpack2x16float(bits).x;
+  let pair = unpack2x16float(weights_u32[byte_offset >> 2u]);
+  return select(pair.x, pair.y, (byte_offset & 2u) != 0u);
 }`
 
 /**
  * Generates the fused `Q6_K` dequantize + matrix-vector multiply WGSL shader.
  * Each `Q6_K` super-block packs 256 6-bit weights into 210 bytes:
  * `ql[128]` (low 4 bits), `qh[64]` (high 2 bits), `scales[16]` (int8),
- * and `d` (IEEE 754 fp16 super-block scale).
+ * and `d` (IEEE 754 fp16 super-block scale). Uses 32-lane workgroups and
+ * 16 quads per super-block with coalesced 32-bit storage loads.
  */
 export function buildQ6_KMatvecShader(
   features: ShaderFeatureFlags = {},
 ): string {
   const header = buildShaderHeader(features)
+  const entryParams = buildMatvecEntryParams(features)
   const reduceBlock = buildWorkgroupReduce(features)
   return `${header}struct Uniforms {
   rows: u32,
@@ -84,56 +103,69 @@ export function buildQ6_KMatvecShader(
 @group(0) @binding(2) var<storage, read> input_vec: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
-var<workgroup> shared_acc: array<f32, 256>;
+var<workgroup> shared_acc: array<f32, ${MATVEC_WORKGROUP_SIZE}>;
 
-${BYTE_READ_HELPERS}
+${WORD_READ_HELPERS}
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(${MATVEC_WORKGROUP_SIZE})
 fn main(
-  @builtin(workgroup_id) wg_id: vec3<u32>,
-  @builtin(local_invocation_id) local_id: vec3<u32>,
+${entryParams}
 ) {
   let row = wg_id.x;
   if (row >= params.rows) { return; }
   let lid = local_id.x;
   let blocks_per_row = params.cols / 256u;
+  let total_quads = blocks_per_row * 16u;
   let row_base = row * blocks_per_row * 210u;
 
   var acc: f32 = 0.0;
-  var b = lid;
+  var q_idx = lid;
   loop {
-    if (b >= blocks_per_row) { break; }
+    if (q_idx >= total_quads) { break; }
+    let b = q_idx >> 4u;
+    let quad_in_block = q_idx & 15u;
+    let half = quad_in_block >> 3u;
+    let quad = quad_in_block & 7u;
+    let l_base = quad * 4u;
+    let is_idx = quad >> 2u;
+
     let block_off = row_base + b * 210u;
     let d = read_f16(block_off + 208u);
-    let col_base = b * 256u;
-    var block_sum: f32 = 0.0;
-    for (var half = 0u; half < 2u; half = half + 1u) {
-      let ql_base = block_off + half * 64u;
-      let qh_base = block_off + 128u + half * 32u;
-      let sc_base = block_off + 192u + half * 8u;
-      let x_base = col_base + half * 128u;
-      for (var l = 0u; l < 32u; l = l + 1u) {
-        let is_idx = l >> 4u;
-        let ql0 = read_u8(ql_base + l);
-        let ql1 = read_u8(ql_base + l + 32u);
-        let qh = read_u8(qh_base + l);
-        let q1 = f32(i32((ql0 & 0xfu) | (((qh >> 0u) & 3u) << 4u)) - 32);
-        let q2 = f32(i32((ql1 & 0xfu) | (((qh >> 2u) & 3u) << 4u)) - 32);
-        let q3 = f32(i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
-        let q4 = f32(i32((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
-        let sc0 = f32(read_i8(sc_base + is_idx + 0u));
-        let sc2 = f32(read_i8(sc_base + is_idx + 2u));
-        let sc4 = f32(read_i8(sc_base + is_idx + 4u));
-        let sc6 = f32(read_i8(sc_base + is_idx + 6u));
-        block_sum = block_sum
-          + sc0 * q1 * input_vec[x_base + l + 0u]
-          + sc2 * q2 * input_vec[x_base + l + 32u]
-          + sc4 * q3 * input_vec[x_base + l + 64u]
-          + sc6 * q4 * input_vec[x_base + l + 96u];
-      }
+    let ql_base = block_off + half * 64u;
+    let qh_base = block_off + 128u + half * 32u;
+    let sc_base = block_off + 192u + half * 8u;
+    let x_base = b * 256u + half * 128u + l_base;
+
+    let ql0_w = read_u32_aligned2(ql_base + l_base);
+    let ql1_w = read_u32_aligned2(ql_base + 32u + l_base);
+    let qh_w = read_u32_aligned2(qh_base + l_base);
+    let sc_w0 = i32(read_u32_aligned2(sc_base));
+    let sc_w1 = i32(read_u32_aligned2(sc_base + 4u));
+    let sc0 = f32(extractBits(sc_w0, is_idx * 8u, 8u));
+    let sc2 = f32(extractBits(sc_w0, (is_idx + 2u) * 8u, 8u));
+    let sc4 = f32(extractBits(sc_w1, is_idx * 8u, 8u));
+    let sc6 = f32(extractBits(sc_w1, (is_idx + 2u) * 8u, 8u));
+
+    var sum0: f32 = 0.0;
+    var sum2: f32 = 0.0;
+    var sum4: f32 = 0.0;
+    var sum6: f32 = 0.0;
+    for (var k = 0u; k < 4u; k = k + 1u) {
+      let shift = k * 8u;
+      let ql0 = (ql0_w >> shift) & 0xffu;
+      let ql1 = (ql1_w >> shift) & 0xffu;
+      let qh = (qh_w >> shift) & 0xffu;
+      let q1 = f32(i32((ql0 & 0xfu) | (((qh >> 0u) & 3u) << 4u)) - 32);
+      let q2 = f32(i32((ql1 & 0xfu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+      let q3 = f32(i32((ql0 >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+      let q4 = f32(i32((ql1 >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+      sum0 = sum0 + q1 * input_vec[x_base + k + 0u];
+      sum2 = sum2 + q2 * input_vec[x_base + k + 32u];
+      sum4 = sum4 + q3 * input_vec[x_base + k + 64u];
+      sum6 = sum6 + q4 * input_vec[x_base + k + 96u];
     }
-    acc = acc + d * block_sum;
-    b = b + 256u;
+    acc = acc + d * (sc0 * sum0 + sc2 * sum2 + sc4 * sum4 + sc6 * sum6);
+    q_idx = q_idx + ${MATVEC_WORKGROUP_SIZE}u;
   }
 
 ${reduceBlock}
@@ -144,12 +176,14 @@ ${reduceBlock}
 /**
  * Generates the fused `Q8_0` dequantize + matrix-vector multiply WGSL shader.
  * Each `Q8_0` block packs 32 signed int8 weights into 34 bytes: 2-byte fp16
- * scale followed by 32 int8 weights.
+ * scale followed by 32 int8 weights. Uses 32-lane workgroups and 8 quads per
+ * block with coalesced 32-bit storage loads.
  */
 export function buildQ8_0MatvecShader(
   features: ShaderFeatureFlags = {},
 ): string {
   const header = buildShaderHeader(features)
+  const entryParams = buildMatvecEntryParams(features)
   const reduceBlock = buildWorkgroupReduce(features)
   return `${header}struct Uniforms {
   rows: u32,
@@ -163,35 +197,38 @@ export function buildQ8_0MatvecShader(
 @group(0) @binding(2) var<storage, read> input_vec: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
-var<workgroup> shared_acc: array<f32, 256>;
+var<workgroup> shared_acc: array<f32, ${MATVEC_WORKGROUP_SIZE}>;
 
-${BYTE_READ_HELPERS}
+${WORD_READ_HELPERS}
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(${MATVEC_WORKGROUP_SIZE})
 fn main(
-  @builtin(workgroup_id) wg_id: vec3<u32>,
-  @builtin(local_invocation_id) local_id: vec3<u32>,
+${entryParams}
 ) {
   let row = wg_id.x;
   if (row >= params.rows) { return; }
   let lid = local_id.x;
   let blocks_per_row = params.cols / 32u;
+  let total_quads = blocks_per_row * 8u;
   let row_base = row * blocks_per_row * 34u;
 
   var acc: f32 = 0.0;
-  var b = lid;
+  var q_idx = lid;
   loop {
-    if (b >= blocks_per_row) { break; }
+    if (q_idx >= total_quads) { break; }
+    let b = q_idx >> 3u;
+    let quad = q_idx & 7u;
     let block_off = row_base + b * 34u;
     let scale = read_f16(block_off);
-    let col_base = b * 32u;
-    var block_sum: f32 = 0.0;
-    for (var i = 0u; i < 32u; i = i + 1u) {
-      let q = f32(read_i8(block_off + 2u + i));
-      block_sum = block_sum + q * input_vec[col_base + i];
-    }
+    let col_base = b * 32u + quad * 4u;
+    let qs_w = i32(read_u32_aligned2(block_off + 2u + quad * 4u));
+    let block_sum =
+      f32(extractBits(qs_w, 0u, 8u)) * input_vec[col_base + 0u]
+      + f32(extractBits(qs_w, 8u, 8u)) * input_vec[col_base + 1u]
+      + f32(extractBits(qs_w, 16u, 8u)) * input_vec[col_base + 2u]
+      + f32(extractBits(qs_w, 24u, 8u)) * input_vec[col_base + 3u];
     acc = acc + scale * block_sum;
-    b = b + 256u;
+    q_idx = q_idx + ${MATVEC_WORKGROUP_SIZE}u;
   }
 
 ${reduceBlock}
@@ -201,12 +238,14 @@ ${reduceBlock}
 
 /**
  * Generates the fused `Q4_0` dequantize + matrix-vector multiply WGSL shader
- * (preserved for optional Gemma 4 models; tree-shaken when unused).
+ * (preserved for optional Gemma 4 models; tree-shaken when unused). Uses
+ * 32-lane workgroups and 4 quads per block with coalesced 32-bit storage loads.
  */
 export function buildQ4_0MatvecShader(
   features: ShaderFeatureFlags = {},
 ): string {
   const header = buildShaderHeader(features)
+  const entryParams = buildMatvecEntryParams(features)
   const reduceBlock = buildWorkgroupReduce(features)
   return `${header}struct Uniforms {
   rows: u32,
@@ -220,37 +259,42 @@ export function buildQ4_0MatvecShader(
 @group(0) @binding(2) var<storage, read> input_vec: array<f32>;
 @group(0) @binding(3) var<storage, read_write> output: array<f32>;
 
-var<workgroup> shared_acc: array<f32, 256>;
+var<workgroup> shared_acc: array<f32, ${MATVEC_WORKGROUP_SIZE}>;
 
-${BYTE_READ_HELPERS}
+${WORD_READ_HELPERS}
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(${MATVEC_WORKGROUP_SIZE})
 fn main(
-  @builtin(workgroup_id) wg_id: vec3<u32>,
-  @builtin(local_invocation_id) local_id: vec3<u32>,
+${entryParams}
 ) {
   let row = wg_id.x;
   if (row >= params.rows) { return; }
   let lid = local_id.x;
   let blocks_per_row = params.cols / 32u;
+  let total_quads = blocks_per_row * 4u;
   let row_base = row * blocks_per_row * 18u;
 
   var acc: f32 = 0.0;
-  var b = lid;
+  var q_idx = lid;
   loop {
-    if (b >= blocks_per_row) { break; }
+    if (q_idx >= total_quads) { break; }
+    let b = q_idx >> 2u;
+    let quad = q_idx & 3u;
     let block_off = row_base + b * 18u;
     let scale = read_f16(block_off);
-    let col_base = b * 32u;
+    let col_base = b * 32u + quad * 4u;
+    let qs_w = read_u32_aligned2(block_off + 2u + quad * 4u);
     var block_sum: f32 = 0.0;
-    for (var i = 0u; i < 16u; i = i + 1u) {
-      let packed = read_u8(block_off + 2u + i);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+      let packed = (qs_w >> (k * 8u)) & 0xffu;
       let q0 = f32(i32(packed & 0xfu) - 8);
       let q1 = f32(i32(packed >> 4u) - 8);
-      block_sum = block_sum + q0 * input_vec[col_base + i] + q1 * input_vec[col_base + 16u + i];
+      block_sum = block_sum
+        + q0 * input_vec[col_base + k]
+        + q1 * input_vec[col_base + 16u + k];
     }
     acc = acc + scale * block_sum;
-    b = b + 256u;
+    q_idx = q_idx + ${MATVEC_WORKGROUP_SIZE}u;
   }
 
 ${reduceBlock}

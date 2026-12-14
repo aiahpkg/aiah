@@ -656,22 +656,390 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
     const baseline = buildQ6_KMatvecShader()
     expect(baseline).not.toContain('enable f16;')
     expect(baseline).not.toContain('enable subgroups;')
+    expect(baseline).toContain('@workgroup_size(32)')
+    expect(baseline).toContain('array<f32, 32>')
     expect(baseline).toContain('workgroupBarrier()')
+    expect(baseline).toContain('read_u32_aligned2')
+    expect(baseline).not.toContain('read_u8')
     expect(baseline).toContain('210u')
 
     const fast = buildQ6_KMatvecShader({ useF16: true, useSubgroups: true })
     expect(fast).toContain('enable f16;')
     expect(fast).toContain('enable subgroups;')
+    expect(fast).toContain('@builtin(subgroup_invocation_id) sg_lid: u32')
+    expect(fast).toContain('@builtin(subgroup_size) sg_size: u32')
     expect(fast).toContain('subgroupAdd(acc)')
+    expect(fast).toContain('if (sg_size >= 32u)')
+    expect(fast).toContain(
+      'shared_acc[lid] = select(0.0, sg_sum, sg_lid == 0u);',
+    )
+    expect(fast).toContain('workgroupBarrier()')
 
-    expect(buildQ8_0MatvecShader()).toContain('34u')
-    expect(buildQ4_0MatvecShader()).toContain('18u')
+    const q8 = buildQ8_0MatvecShader({ useSubgroups: true })
+    expect(q8).toContain('34u')
+    expect(q8).toContain('@workgroup_size(32)')
+    expect(q8).toContain('read_u32_aligned2')
+    expect(q8).not.toContain('read_u8')
+    expect(q8).toContain('subgroupAdd(acc)')
+    expect(q8).toContain('workgroupBarrier()')
+
+    const q4 = buildQ4_0MatvecShader({ useSubgroups: true })
+    expect(q4).toContain('18u')
+    expect(q4).toContain('@workgroup_size(32)')
+    expect(q4).toContain('read_u32_aligned2')
+    expect(q4).not.toContain('read_u8')
+    expect(q4).toContain('subgroupAdd(acc)')
+    expect(q4).toContain('workgroupBarrier()')
+
     expect(buildRmsNormShader()).toContain('inverseSqrt')
     expect(buildSwiGluShader()).toContain('exp(-x)')
     expect(buildConv1dSiluShader()).toContain('conv_state')
     expect(buildDeltaNetShader()).toContain('state_mat')
     expect(buildGeGluShader()).toContain('tanh(inner)')
     expect(buildRopeShader()).toContain('params.theta')
+  })
+
+  it('matches GGML Q6_K, Q8_0, and Q4_0 matvec math across alignments and all subgroup sizes', () => {
+    const f16ToF32 = (bits: number): number => {
+      const sign = (bits >>> 15) & 1
+      const exp = (bits >>> 10) & 0x1f
+      const frac = bits & 0x03_ff
+      if (exp === 0) {
+        return (sign ? -1 : 1) * (frac / 1024) * 2 ** -14
+      }
+      if (exp === 31) {
+        return frac === 0 ? (sign ? -Infinity : Infinity) : Number.NaN
+      }
+      return (sign ? -1 : 1) * (1 + frac / 1024) * 2 ** (exp - 15)
+    }
+
+    const extractI8 = (word: number, bitOffset: number): number =>
+      ((word << (24 - bitOffset)) >> 24) | 0
+
+    const makeWordReaders = (raw: Uint8Array) => {
+      const padded = new Uint8Array(Math.ceil(raw.byteLength / 4) * 4)
+      padded.set(raw)
+      const u32 = new Uint32Array(
+        padded.buffer,
+        padded.byteOffset,
+        padded.byteLength / 4,
+      )
+      const readU32Aligned2 = (byteOffset: number): number => {
+        const wordIdx = byteOffset >>> 2
+        if (wordIdx >= u32.length) {
+          throw new RangeError(
+            `OOB word read at ${wordIdx} (len ${u32.length})`,
+          )
+        }
+        const lo = u32[wordIdx]!
+        if ((byteOffset & 2) === 0) {
+          return lo >>> 0
+        }
+        if (wordIdx + 1 >= u32.length) {
+          throw new RangeError(
+            `OOB hi word read at ${wordIdx + 1} (len ${u32.length})`,
+          )
+        }
+        const hi = u32[wordIdx + 1]!
+        return ((lo >>> 16) | (hi << 16)) >>> 0
+      }
+      const readF16 = (byteOffset: number): number => {
+        const wordIdx = byteOffset >>> 2
+        if (wordIdx >= u32.length) {
+          throw new RangeError(
+            `OOB f16 word read at ${wordIdx} (len ${u32.length})`,
+          )
+        }
+        const word = u32[wordIdx]!
+        const bits = (byteOffset & 2) !== 0 ? word >>> 16 : word & 0xff_ff
+        return f16ToF32(bits)
+      }
+      return { readF16, readU32Aligned2 }
+    }
+
+    const reduceWorkgroup = (
+      laneAccs: readonly number[],
+      sgSize: number,
+      scrambled: boolean,
+    ): number => {
+      const wgSize = laneAccs.length
+      if (sgSize >= wgSize) {
+        return laneAccs.reduce((a, b) => a + b, 0)
+      }
+      const numGroups = wgSize / sgSize
+      const groups: number[][] = Array.from({ length: numGroups }, () => [])
+      for (let lid = 0; lid < wgSize; lid += 1) {
+        const gid = scrambled ? lid % numGroups : Math.floor(lid / sgSize)
+        groups[gid]!.push(lid)
+      }
+      const shared = new Float32Array(wgSize)
+      for (const members of groups) {
+        const sgSum = members.reduce((acc, lid) => acc + laneAccs[lid]!, 0)
+        for (let sgLid = 0; sgLid < members.length; sgLid += 1) {
+          shared[members[sgLid]!] = sgLid === 0 ? sgSum : 0
+        }
+      }
+      for (let stride = wgSize >>> 1; stride > 0; stride >>>= 1) {
+        for (let lid = 0; lid < stride; lid += 1) {
+          shared[lid] = shared[lid]! + shared[lid + stride]!
+        }
+      }
+      return shared[0]!
+    }
+
+    const assertAllSubgroupSizes = (
+      laneAccs: readonly number[],
+      ref: number,
+      precision: number,
+    ) => {
+      for (const sgSize of [4, 8, 16, 32, 64]) {
+        expect(reduceWorkgroup(laneAccs, sgSize, false)).toBeCloseTo(
+          ref,
+          precision,
+        )
+        expect(reduceWorkgroup(laneAccs, sgSize, true)).toBeCloseTo(
+          ref,
+          precision,
+        )
+      }
+    }
+
+    let seed = 0x12_34_56_78
+    const nextByte = () => {
+      seed = (Math.imul(seed, 1_664_525) + 1_013_904_223) >>> 0
+      return (seed >>> 24) & 0xff
+    }
+    const f16Scales = [0x3c_00, 0x38_00, 0xbc_00, 0x34_00, 0x40_00, 0xb8_00] // 1, 0.5, -1, 0.25, 2, -0.5
+
+    const verifyQ6K = (rows: number, cols: number) => {
+      const blocksPerRow = cols / 256
+      const weights = new Uint8Array(rows * blocksPerRow * 210)
+      for (let r = 0; r < rows; r += 1) {
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const off = (r * blocksPerRow + b) * 210
+          for (let i = 0; i < 208; i += 1) {
+            weights[off + i] = nextByte()
+          }
+          const dBits = f16Scales[(r * blocksPerRow + b) % f16Scales.length]!
+          weights[off + 208] = dBits & 0xff
+          weights[off + 209] = (dBits >>> 8) & 0xff
+        }
+      }
+      const input = Float32Array.from(
+        { length: cols },
+        (_, i) => ((i % 19) - 9) * 0.125,
+      )
+      const { readF16, readU32Aligned2 } = makeWordReaders(weights)
+      const scalarQ6KRow = (rowBase: number): number => {
+        let ref = 0
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const blockOff = rowBase + b * 210
+          const d = f16ToF32(
+            weights[blockOff + 208]! | (weights[blockOff + 209]! << 8),
+          )
+          let blockSum = 0
+          for (let half = 0; half < 2; half += 1) {
+            const qlBase = blockOff + half * 64
+            const qhBase = blockOff + 128 + half * 32
+            const scBase = blockOff + 192 + half * 8
+            const xBase = b * 256 + half * 128
+            for (let l = 0; l < 32; l += 1) {
+              const isIdx = l >>> 4
+              const ql0 = weights[qlBase + l]!
+              const ql1 = weights[qlBase + l + 32]!
+              const qh = weights[qhBase + l]!
+              const q1 = ((ql0 & 0xf) | (((qh >>> 0) & 3) << 4)) - 32
+              const q2 = ((ql1 & 0xf) | (((qh >>> 2) & 3) << 4)) - 32
+              const q3 = ((ql0 >>> 4) | (((qh >>> 4) & 3) << 4)) - 32
+              const q4 = ((ql1 >>> 4) | (((qh >>> 6) & 3) << 4)) - 32
+              const sc = (idx: number) => {
+                const v = weights[scBase + idx]!
+                return v >= 128 ? v - 256 : v
+              }
+              blockSum +=
+                sc(isIdx + 0) * q1 * input[xBase + l + 0]! +
+                sc(isIdx + 2) * q2 * input[xBase + l + 32]! +
+                sc(isIdx + 4) * q3 * input[xBase + l + 64]! +
+                sc(isIdx + 6) * q4 * input[xBase + l + 96]!
+            }
+          }
+          ref += d * blockSum
+        }
+        return ref
+      }
+      const totalQuads = blocksPerRow * 16
+      for (let row = 0; row < rows; row += 1) {
+        const rowBase = row * blocksPerRow * 210
+        const laneAccs = Array.from({ length: 32 }, (_, lid) => {
+          let acc = 0
+          for (let qIdx = lid; qIdx < totalQuads; qIdx += 32) {
+            const b = qIdx >>> 4
+            const quadInBlock = qIdx & 15
+            const half = quadInBlock >>> 3
+            const quad = quadInBlock & 7
+            const lBase = quad * 4
+            const isIdx = quad >>> 2
+            const blockOff = rowBase + b * 210
+            const d = readF16(blockOff + 208)
+            const qlBase = blockOff + half * 64
+            const qhBase = blockOff + 128 + half * 32
+            const scBase = blockOff + 192 + half * 8
+            const xBase = b * 256 + half * 128 + lBase
+            const ql0W = readU32Aligned2(qlBase + lBase)
+            const ql1W = readU32Aligned2(qlBase + 32 + lBase)
+            const qhW = readU32Aligned2(qhBase + lBase)
+            const scW0 = readU32Aligned2(scBase)
+            const scW1 = readU32Aligned2(scBase + 4)
+            const sc0 = extractI8(scW0, isIdx * 8)
+            const sc2 = extractI8(scW0, (isIdx + 2) * 8)
+            const sc4 = extractI8(scW1, isIdx * 8)
+            const sc6 = extractI8(scW1, (isIdx + 2) * 8)
+            let sum0 = 0
+            let sum2 = 0
+            let sum4 = 0
+            let sum6 = 0
+            for (let k = 0; k < 4; k += 1) {
+              const shift = k * 8
+              const ql0 = (ql0W >>> shift) & 0xff
+              const ql1 = (ql1W >>> shift) & 0xff
+              const qh = (qhW >>> shift) & 0xff
+              const q1 = ((ql0 & 0xf) | (((qh >>> 0) & 3) << 4)) - 32
+              const q2 = ((ql1 & 0xf) | (((qh >>> 2) & 3) << 4)) - 32
+              const q3 = ((ql0 >>> 4) | (((qh >>> 4) & 3) << 4)) - 32
+              const q4 = ((ql1 >>> 4) | (((qh >>> 6) & 3) << 4)) - 32
+              sum0 += q1 * input[xBase + k + 0]!
+              sum2 += q2 * input[xBase + k + 32]!
+              sum4 += q3 * input[xBase + k + 64]!
+              sum6 += q4 * input[xBase + k + 96]!
+            }
+            acc += d * (sc0 * sum0 + sc2 * sum2 + sc4 * sum4 + sc6 * sum6)
+          }
+          return acc
+        })
+        assertAllSubgroupSizes(laneAccs, scalarQ6KRow(rowBase), 2)
+      }
+    }
+
+    const verifyQ8_0 = (rows: number, cols: number) => {
+      const blocksPerRow = cols / 32
+      const weights = new Uint8Array(rows * blocksPerRow * 34)
+      for (let r = 0; r < rows; r += 1) {
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const off = (r * blocksPerRow + b) * 34
+          const sBits = f16Scales[(r * blocksPerRow + b) % f16Scales.length]!
+          weights[off] = sBits & 0xff
+          weights[off + 1] = (sBits >>> 8) & 0xff
+          for (let i = 0; i < 32; i += 1) {
+            weights[off + 2 + i] = nextByte()
+          }
+        }
+      }
+      const input = Float32Array.from(
+        { length: cols },
+        (_, i) => ((i % 13) - 6) * 0.25,
+      )
+      const { readF16, readU32Aligned2 } = makeWordReaders(weights)
+      const totalQuads = blocksPerRow * 8
+      for (let row = 0; row < rows; row += 1) {
+        const rowBase = row * blocksPerRow * 34
+        let ref = 0
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const off = rowBase + b * 34
+          const scale = f16ToF32(weights[off]! | (weights[off + 1]! << 8))
+          let blockSum = 0
+          for (let i = 0; i < 32; i += 1) {
+            const raw = weights[off + 2 + i]!
+            blockSum += (raw >= 128 ? raw - 256 : raw) * input[b * 32 + i]!
+          }
+          ref += scale * blockSum
+        }
+        const laneAccs = Array.from({ length: 32 }, (_, lid) => {
+          let acc = 0
+          for (let qIdx = lid; qIdx < totalQuads; qIdx += 32) {
+            const b = qIdx >>> 3
+            const quad = qIdx & 7
+            const blockOff = rowBase + b * 34
+            const scale = readF16(blockOff)
+            const colBase = b * 32 + quad * 4
+            const qsW = readU32Aligned2(blockOff + 2 + quad * 4)
+            acc +=
+              scale *
+              (extractI8(qsW, 0) * input[colBase + 0]! +
+                extractI8(qsW, 8) * input[colBase + 1]! +
+                extractI8(qsW, 16) * input[colBase + 2]! +
+                extractI8(qsW, 24) * input[colBase + 3]!)
+          }
+          return acc
+        })
+        assertAllSubgroupSizes(laneAccs, ref, 3)
+      }
+    }
+
+    const verifyQ4_0 = (rows: number, cols: number) => {
+      const blocksPerRow = cols / 32
+      const weights = new Uint8Array(rows * blocksPerRow * 18)
+      for (let r = 0; r < rows; r += 1) {
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const off = (r * blocksPerRow + b) * 18
+          const sBits = f16Scales[(r * blocksPerRow + b) % f16Scales.length]!
+          weights[off] = sBits & 0xff
+          weights[off + 1] = (sBits >>> 8) & 0xff
+          for (let i = 0; i < 16; i += 1) {
+            weights[off + 2 + i] = nextByte()
+          }
+        }
+      }
+      const input = Float32Array.from(
+        { length: cols },
+        (_, i) => ((i % 11) - 5) * 0.5,
+      )
+      const { readF16, readU32Aligned2 } = makeWordReaders(weights)
+      const totalQuads = blocksPerRow * 4
+      for (let row = 0; row < rows; row += 1) {
+        const rowBase = row * blocksPerRow * 18
+        let ref = 0
+        for (let b = 0; b < blocksPerRow; b += 1) {
+          const off = rowBase + b * 18
+          const scale = f16ToF32(weights[off]! | (weights[off + 1]! << 8))
+          let blockSum = 0
+          for (let i = 0; i < 16; i += 1) {
+            const packed = weights[off + 2 + i]!
+            blockSum +=
+              ((packed & 0xf) - 8) * input[b * 32 + i]! +
+              ((packed >>> 4) - 8) * input[b * 32 + 16 + i]!
+          }
+          ref += scale * blockSum
+        }
+        const laneAccs = Array.from({ length: 32 }, (_, lid) => {
+          let acc = 0
+          for (let qIdx = lid; qIdx < totalQuads; qIdx += 32) {
+            const b = qIdx >>> 2
+            const quad = qIdx & 3
+            const blockOff = rowBase + b * 18
+            const scale = readF16(blockOff)
+            const colBase = b * 32 + quad * 4
+            const qsW = readU32Aligned2(blockOff + 2 + quad * 4)
+            let blockSum = 0
+            for (let k = 0; k < 4; k += 1) {
+              const packed = (qsW >>> (k * 8)) & 0xff
+              blockSum +=
+                ((packed & 0xf) - 8) * input[colBase + k]! +
+                ((packed >>> 4) - 8) * input[colBase + 16 + k]!
+            }
+            acc += scale * blockSum
+          }
+          return acc
+        })
+        assertAllSubgroupSizes(laneAccs, ref, 3)
+      }
+    }
+
+    verifyQ6K(3, 2560)
+    verifyQ6K(1, 256)
+    verifyQ8_0(3, 96)
+    verifyQ8_0(1, 32)
+    verifyQ4_0(3, 96)
+    verifyQ4_0(1, 32)
   })
 
   it('probes WebGPU availability and reports missing adapter or low limits', async () => {
