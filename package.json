@@ -1,6 +1,6 @@
 {
   "name": "@aiah/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": false,
   "description": "Local on-device AI library for browser and Node, with the bench evaluation harness",
   "homepage": "https://github.com/aiahpkg/aiah",
