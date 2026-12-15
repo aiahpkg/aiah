@@ -694,7 +694,11 @@ describe('WebGPU shaders and createWebGpuBackend', () => {
     expect(buildRmsNormShader()).toContain('inverseSqrt')
     expect(buildSwiGluShader()).toContain('exp(-x)')
     expect(buildConv1dSiluShader()).toContain('conv_state')
-    expect(buildDeltaNetShader()).toContain('state_mat')
+    const deltaNet = buildDeltaNetShader()
+    expect(deltaNet).toContain('state_mat')
+    // WGSL uniformity rule: must not early-return on non-uniform `lid.x` before `workgroupBarrier()`.
+    expect(deltaNet).toContain('if (h >= params.n_v_heads) { return; }')
+    expect(deltaNet).not.toMatch(/j >= params\.state_dim[\s\S]*return;/)
     expect(buildGeGluShader()).toContain('tanh(inner)')
     expect(buildRopeShader()).toContain('params.theta')
   })

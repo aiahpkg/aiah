@@ -482,7 +482,8 @@ fn main(
 ) {
   let h = wg_id.x;
   let j = lid.x;
-  if (h >= params.n_v_heads || j >= params.state_dim) { return; }
+  if (h >= params.n_v_heads) { return; }
+  let in_bounds = j < params.state_dim;
   let kh = h % params.n_k_heads;
   let key_dim = params.n_k_heads * params.state_dim;
   let q_off = kh * params.state_dim;
@@ -490,22 +491,25 @@ fn main(
   let v_off = 2u * key_dim + h * params.state_dim;
   let beta = beta_gexp[h];
   let g_exp = beta_gexp[params.n_v_heads + h];
-  let row_base = (h * params.state_dim + j) * params.state_dim;
 
-  var pred: f32 = 0.0;
-  for (var i = 0u; i < params.state_dim; i = i + 1u) {
-    let s = state_mat[row_base + i] * g_exp;
-    state_mat[row_base + i] = s;
-    pred = pred + s * qkv[k_off + i];
+  var v_scaled: f32 = 0.0;
+  if (in_bounds) {
+    let row_base = (h * params.state_dim + j) * params.state_dim;
+    var pred: f32 = 0.0;
+    for (var i = 0u; i < params.state_dim; i = i + 1u) {
+      let s = state_mat[row_base + i] * g_exp;
+      state_mat[row_base + i] = s;
+      pred = pred + s * qkv[k_off + i];
+    }
+    let delta_j = (qkv[v_off + j] - pred) * beta;
+    var out_j: f32 = 0.0;
+    for (var i = 0u; i < params.state_dim; i = i + 1u) {
+      let s = state_mat[row_base + i] + delta_j * qkv[k_off + i];
+      state_mat[row_base + i] = s;
+      out_j = out_j + s * qkv[q_off + i];
+    }
+    v_scaled = out_j * params.scale;
   }
-  let delta_j = (qkv[v_off + j] - pred) * beta;
-  var out_j: f32 = 0.0;
-  for (var i = 0u; i < params.state_dim; i = i + 1u) {
-    let s = state_mat[row_base + i] + delta_j * qkv[k_off + i];
-    state_mat[row_base + i] = s;
-    out_j = out_j + s * qkv[q_off + i];
-  }
-  let v_scaled = out_j * params.scale;
   out_head[j] = v_scaled;
   sq_scratch[j] = v_scaled * v_scaled;
   workgroupBarrier();
@@ -518,10 +522,12 @@ fn main(
     workgroupBarrier();
     stride = stride >> 1u;
   }
-  let inv_rms = inverseSqrt(sq_scratch[0] / f32(params.state_dim) + params.eps);
-  let z = z_gate[h * params.state_dim + j];
-  let silu_z = z / (1.0 + exp(-z));
-  output[h * params.state_dim + j] = out_head[j] * inv_rms * norm_w[j] * silu_z;
+  if (in_bounds) {
+    let inv_rms = inverseSqrt(sq_scratch[0] / f32(params.state_dim) + params.eps);
+    let z = z_gate[h * params.state_dim + j];
+    let silu_z = z / (1.0 + exp(-z));
+    output[h * params.state_dim + j] = out_head[j] * inv_rms * norm_w[j] * silu_z;
+  }
 }
 `
 }
@@ -597,17 +603,16 @@ fn main(
   @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
   let head = wg_id.x;
-  let d = lid.x;
-  if (head >= params.num_heads || d >= params.head_dim) { return; }
+  if (head >= params.num_heads || lid.x >= params.head_dim) { return; }
   let kv_group = params.num_heads / params.num_kv_heads;
   let kv_head = head / kv_group;
+  let q_base = head * params.head_dim;
   let start_pos = select(0u, params.seq_len - params.window_size, params.window_size > 0u && params.seq_len > params.window_size);
 
   var max_score: f32 = -1e30;
   for (var t = start_pos; t < params.seq_len; t = t + 1u) {
     var dot: f32 = 0.0;
     let k_base = (t * params.num_kv_heads + kv_head) * params.head_dim;
-    let q_base = head * params.head_dim;
     for (var i = 0u; i < params.head_dim; i = i + 1u) {
       dot = dot + q_vec[q_base + i] * k_cache[k_base + i];
     }
@@ -615,25 +620,26 @@ fn main(
     if (score > max_score) { max_score = score; }
   }
 
-  var sum_exp: f32 = 0.0;
-  var acc: f32 = 0.0;
-  for (var t = start_pos; t < params.seq_len; t = t + 1u) {
-    var dot: f32 = 0.0;
-    let k_base = (t * params.num_kv_heads + kv_head) * params.head_dim;
-    let q_base = head * params.head_dim;
-    for (var i = 0u; i < params.head_dim; i = i + 1u) {
-      dot = dot + q_vec[q_base + i] * k_cache[k_base + i];
+  for (var d = lid.x; d < params.head_dim; d = d + 64u) {
+    var sum_exp: f32 = 0.0;
+    var acc: f32 = 0.0;
+    for (var t = start_pos; t < params.seq_len; t = t + 1u) {
+      var dot: f32 = 0.0;
+      let k_base = (t * params.num_kv_heads + kv_head) * params.head_dim;
+      for (var i = 0u; i < params.head_dim; i = i + 1u) {
+        dot = dot + q_vec[q_base + i] * k_cache[k_base + i];
+      }
+      let w = exp(dot * params.scale - max_score);
+      sum_exp = sum_exp + w;
+      acc = acc + w * v_cache[k_base + d];
     }
-    let w = exp(dot * params.scale - max_score);
-    sum_exp = sum_exp + w;
-    acc = acc + w * v_cache[k_base + d];
+    var val = acc / max(sum_exp, 1e-12);
+    if (params.use_gate != 0u) {
+      let g = gate_vec[q_base + d];
+      val = val / (1.0 + exp(-g));
+    }
+    output[q_base + d] = val;
   }
-  var val = acc / max(sum_exp, 1e-12);
-  if (params.use_gate != 0u) {
-    let g = gate_vec[head * params.head_dim + d];
-    val = val / (1.0 + exp(-g));
-  }
-  output[head * params.head_dim + d] = val;
 }
 `
 }

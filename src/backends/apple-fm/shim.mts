@@ -133,7 +133,7 @@ export interface ShimSessionSpec {
 export interface PendingReply {
   reject(error: Error): void
   resolve(reply: ShimReply): void
-  timer: NodeJS.Timeout
+  timer: ReturnType<typeof setTimeout>
 }
 
 const inFlightBuilds = new Map<string, Promise<string>>()

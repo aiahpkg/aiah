@@ -11,6 +11,7 @@ import {
   readFile,
   realpath,
   symlink,
+  writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
@@ -138,10 +139,17 @@ export async function preparePackageConsumer(
 }
 
 export async function checkPackageTypes(consumerRoot: string): Promise<void> {
+  const tscBin = path.join(
+    REPO_ROOT,
+    'node_modules',
+    'typescript',
+    'bin',
+    'tsc',
+  )
   await spawn(
     process.execPath,
     [
-      path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc'),
+      tscBin,
       '--module',
       'nodenext',
       '--moduleResolution',
@@ -162,6 +170,43 @@ export async function checkPackageTypes(consumerRoot: string): Promise<void> {
       path.join(consumerRoot, 'compiled'),
       path.join(consumerRoot, 'consumer.mts'),
       path.join(consumerRoot, 'browser.mts'),
+    ],
+    { cwd: consumerRoot, stdio: 'inherit' },
+  )
+  // Verify browser-safe declarations (@aiah/browser, @aiah/core, @aiah/core/bench)
+  // compile with zero Node ambient types (prevents leaks like NodeJS.Timeout).
+  const browserTypesPath = path.join(consumerRoot, 'browser-types.mts')
+  await writeFile(
+    browserTypesPath,
+    [
+      "import type * as browser from '@aiah/browser'",
+      "import type * as core from '@aiah/core'",
+      "import type * as bench from '@aiah/core/bench'",
+      'export type BrowserSafeModules = [typeof browser, typeof core, typeof bench]',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
+  await spawn(
+    process.execPath,
+    [
+      tscBin,
+      '--noEmit',
+      '--module',
+      'nodenext',
+      '--moduleResolution',
+      'nodenext',
+      '--target',
+      'esnext',
+      '--lib',
+      'esnext,dom,dom.iterable',
+      '--strict',
+      '--skipLibCheck',
+      'false',
+      '--typeRoots',
+      path.join(consumerRoot, '.empty-types'),
+      path.join(consumerRoot, 'browser.mts'),
+      browserTypesPath,
     ],
     { cwd: consumerRoot, stdio: 'inherit' },
   )

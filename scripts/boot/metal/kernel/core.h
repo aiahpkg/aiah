@@ -531,20 +531,32 @@ silu_avx2(__m256 x) {
 __attribute__((target("avx2,fma"))) static void
 rms_norm_avx2(float *out, const float *in, const float *w, unsigned dim,
               float eps) {
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with rms_norm_avx512).
+  __m256 acc0_lo = _mm256_setzero_ps();
+  __m256 acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps();
+  __m256 acc1_hi = _mm256_setzero_ps();
   unsigned i = 0;
+  for (; i + 32u <= dim; i += 32u) {
+    __m256 v0l = _mm256_loadu_ps(in + i + 0u);
+    __m256 v0h = _mm256_loadu_ps(in + i + 8u);
+    __m256 v1l = _mm256_loadu_ps(in + i + 16u);
+    __m256 v1h = _mm256_loadu_ps(in + i + 24u);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
+    acc1_lo = _mm256_fmadd_ps(v1l, v1l, acc1_lo);
+    acc1_hi = _mm256_fmadd_ps(v1h, v1h, acc1_hi);
+  }
   for (; i + 16u <= dim; i += 16u) {
-    __m256 v0 = _mm256_loadu_ps(in + i);
-    __m256 v1 = _mm256_loadu_ps(in + i + 8u);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    __m256 v0l = _mm256_loadu_ps(in + i + 0u);
+    __m256 v0h = _mm256_loadu_ps(in + i + 8u);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
   }
-  for (; i + 8u <= dim; i += 8u) {
-    __m256 v0 = _mm256_loadu_ps(in + i);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-  }
-  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  __m256 s_lo = _mm256_add_ps(acc0_lo, acc1_lo);
+  __m256 s_hi = _mm256_add_ps(acc0_hi, acc1_hi);
+  float sum = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; i < dim; i++)
     sum += in[i] * in[i];
   float inv = 1.0f / root(sum / (float)dim + eps);
@@ -561,24 +573,44 @@ rms_norm_avx2(float *out, const float *in, const float *w, unsigned dim,
 __attribute__((target("avx2,fma"))) static void
 add_rms_norm_avx2(float *x, const float *delta, float *out, const float *w,
                   unsigned dim, float eps) {
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with add_rms_norm_avx512).
+  __m256 acc0_lo = _mm256_setzero_ps();
+  __m256 acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps();
+  __m256 acc1_hi = _mm256_setzero_ps();
   unsigned i = 0;
+  for (; i + 32u <= dim; i += 32u) {
+    __m256 v0l =
+        _mm256_add_ps(_mm256_loadu_ps(x + i + 0u), _mm256_loadu_ps(delta + i + 0u));
+    __m256 v0h =
+        _mm256_add_ps(_mm256_loadu_ps(x + i + 8u), _mm256_loadu_ps(delta + i + 8u));
+    __m256 v1l = _mm256_add_ps(_mm256_loadu_ps(x + i + 16u),
+                               _mm256_loadu_ps(delta + i + 16u));
+    __m256 v1h = _mm256_add_ps(_mm256_loadu_ps(x + i + 24u),
+                               _mm256_loadu_ps(delta + i + 24u));
+    _mm256_storeu_ps(x + i + 0u, v0l);
+    _mm256_storeu_ps(x + i + 8u, v0h);
+    _mm256_storeu_ps(x + i + 16u, v1l);
+    _mm256_storeu_ps(x + i + 24u, v1h);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
+    acc1_lo = _mm256_fmadd_ps(v1l, v1l, acc1_lo);
+    acc1_hi = _mm256_fmadd_ps(v1h, v1h, acc1_hi);
+  }
   for (; i + 16u <= dim; i += 16u) {
-    __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(delta + i));
-    __m256 v1 = _mm256_add_ps(_mm256_loadu_ps(x + i + 8u),
-                              _mm256_loadu_ps(delta + i + 8u));
-    _mm256_storeu_ps(x + i, v0);
-    _mm256_storeu_ps(x + i + 8u, v1);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    __m256 v0l =
+        _mm256_add_ps(_mm256_loadu_ps(x + i + 0u), _mm256_loadu_ps(delta + i + 0u));
+    __m256 v0h =
+        _mm256_add_ps(_mm256_loadu_ps(x + i + 8u), _mm256_loadu_ps(delta + i + 8u));
+    _mm256_storeu_ps(x + i + 0u, v0l);
+    _mm256_storeu_ps(x + i + 8u, v0h);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
   }
-  for (; i + 8u <= dim; i += 8u) {
-    __m256 v0 = _mm256_add_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(delta + i));
-    _mm256_storeu_ps(x + i, v0);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-  }
-  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  __m256 s_lo = _mm256_add_ps(acc0_lo, acc1_lo);
+  __m256 s_hi = _mm256_add_ps(acc0_hi, acc1_hi);
+  float sum = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; i < dim; i++) {
     float v = x[i] + delta[i];
     x[i] = v;
@@ -597,16 +629,25 @@ add_rms_norm_avx2(float *x, const float *delta, float *out, const float *w,
 
 __attribute__((target("avx2,fma"))) static void
 l2_norm_inplace_avx2(float *v, unsigned dim, float eps) {
-  __m256d s0 = _mm256_setzero_pd();
-  __m256d s1 = _mm256_setzero_pd();
+  // 4x4-wide f64 accumulators emulate the exact 2x8-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with l2_norm_inplace_avx512).
+  __m256d s0_lo = _mm256_setzero_pd();
+  __m256d s0_hi = _mm256_setzero_pd();
+  __m256d s1_lo = _mm256_setzero_pd();
+  __m256d s1_hi = _mm256_setzero_pd();
   unsigned i = 0;
-  for (; i + 8u <= dim; i += 8u) {
-    __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(v + i));
-    __m256d d1 = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 4u));
-    s0 = _mm256_fmadd_pd(d0, d0, s0);
-    s1 = _mm256_fmadd_pd(d1, d1, s1);
+  for (; i + 16u <= dim; i += 16u) {
+    __m256d d0l = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 0u));
+    __m256d d0h = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 4u));
+    __m256d d1l = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 8u));
+    __m256d d1h = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 12u));
+    s0_lo = _mm256_fmadd_pd(d0l, d0l, s0_lo);
+    s0_hi = _mm256_fmadd_pd(d0h, d0h, s0_hi);
+    s1_lo = _mm256_fmadd_pd(d1l, d1l, s1_lo);
+    s1_hi = _mm256_fmadd_pd(d1h, d1h, s1_hi);
   }
-  __m256d st = _mm256_add_pd(s0, s1);
+  __m256d st =
+      _mm256_add_pd(_mm256_add_pd(s0_lo, s1_lo), _mm256_add_pd(s0_hi, s1_hi));
   __m128d sl = _mm_add_pd(_mm256_castpd256_pd128(st),
                           _mm256_extractf128_pd(st, 1));
   double sum = _mm_cvtsd_f64(_mm_add_sd(sl, _mm_unpackhi_pd(sl, sl)));
@@ -726,7 +767,7 @@ __attribute__((noinline)) AIAH_API void rms_norm(float *out, const float *in,
     rms_norm_avx512(out, in, w, dim, eps);
     return;
   }
-  if (use_avx2 && use_fma && dim >= 16u) {
+  if (use_avx2 && use_fma && dim >= 32u) {
     rms_norm_avx2(out, in, w, dim, eps);
     return;
   }
@@ -747,7 +788,7 @@ add_rms_norm(float *x, const float *delta, float *out, const float *w,
     add_rms_norm_avx512(x, delta, out, w, dim, eps);
     return;
   }
-  if (use_avx2 && use_fma && dim >= 16u) {
+  if (use_avx2 && use_fma && dim >= 32u) {
     add_rms_norm_avx2(x, delta, out, w, dim, eps);
     return;
   }
@@ -770,7 +811,7 @@ __attribute__((noinline)) AIAH_API void l2_norm_inplace(float *v, unsigned dim,
     l2_norm_inplace_avx512(v, dim, eps);
     return;
   }
-  if (use_avx2 && use_fma && dim >= 8u) {
+  if (use_avx2 && use_fma && dim >= 16u) {
     l2_norm_inplace_avx2(v, dim, eps);
     return;
   }

@@ -763,6 +763,207 @@ hsum8_ps(__m256 v) {
   return _mm_cvtss_f32(s);
 }
 
+// 0-ULP exact 2-row 128-float decay + K-dot matching AVX-512 ((p0+p1)+(p2+p3))
+// pairwise 16-lane reduction tree with <= 14 YMMs (0 spills).
+__attribute__((always_inline, target("avx2,fma"))) static inline void
+dn_decay_pred_2rows_avx2(float *__restrict__ rbuf0, float *__restrict__ rbuf1,
+                         const float *__restrict__ kh_p, __m256 vg,
+                         float *pred0_out, float *pred1_out) {
+  __m256 h0_lo = _mm256_setzero_ps(), h0_hi = _mm256_setzero_ps();
+  __m256 h1_lo = _mm256_setzero_ps(), h1_hi = _mm256_setzero_ps();
+  __m256 acc0_lo = _mm256_setzero_ps(), acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
+#pragma clang loop unroll(disable)
+  for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 64u) {
+    __m256 kv = _mm256_loadu_ps(kh_p + off + 0u);
+    __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 0u), vg);
+    __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 0u), vg);
+    _mm256_store_ps(rbuf0 + off + 0u, s0);
+    _mm256_store_ps(rbuf1 + off + 0u, s1);
+    __m256 p0_lo = _mm256_mul_ps(s0, kv);
+    __m256 q0_lo = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_loadu_ps(kh_p + off + 16u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 16u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 16u), vg);
+    _mm256_store_ps(rbuf0 + off + 16u, s0);
+    _mm256_store_ps(rbuf1 + off + 16u, s1);
+    p0_lo = _mm256_fmadd_ps(s0, kv, p0_lo);
+    q0_lo = _mm256_fmadd_ps(s1, kv, q0_lo);
+
+    kv = _mm256_loadu_ps(kh_p + off + 8u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 8u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 8u), vg);
+    _mm256_store_ps(rbuf0 + off + 8u, s0);
+    _mm256_store_ps(rbuf1 + off + 8u, s1);
+    __m256 p0_hi = _mm256_mul_ps(s0, kv);
+    __m256 q0_hi = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_loadu_ps(kh_p + off + 24u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 24u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 24u), vg);
+    _mm256_store_ps(rbuf0 + off + 24u, s0);
+    _mm256_store_ps(rbuf1 + off + 24u, s1);
+    p0_hi = _mm256_fmadd_ps(s0, kv, p0_hi);
+    q0_hi = _mm256_fmadd_ps(s1, kv, q0_hi);
+
+    kv = _mm256_loadu_ps(kh_p + off + 32u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 32u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 32u), vg);
+    _mm256_store_ps(rbuf0 + off + 32u, s0);
+    _mm256_store_ps(rbuf1 + off + 32u, s1);
+    __m256 p1_lo = _mm256_mul_ps(s0, kv);
+    __m256 q1_lo = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_loadu_ps(kh_p + off + 48u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 48u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 48u), vg);
+    _mm256_store_ps(rbuf0 + off + 48u, s0);
+    _mm256_store_ps(rbuf1 + off + 48u, s1);
+    p1_lo = _mm256_fmadd_ps(s0, kv, p1_lo);
+    q1_lo = _mm256_fmadd_ps(s1, kv, q1_lo);
+    p0_lo = _mm256_add_ps(p0_lo, p1_lo);
+    q0_lo = _mm256_add_ps(q0_lo, q1_lo);
+
+    kv = _mm256_loadu_ps(kh_p + off + 40u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 40u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 40u), vg);
+    _mm256_store_ps(rbuf0 + off + 40u, s0);
+    _mm256_store_ps(rbuf1 + off + 40u, s1);
+    __m256 p1_hi = _mm256_mul_ps(s0, kv);
+    __m256 q1_hi = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_loadu_ps(kh_p + off + 56u);
+    s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + off + 56u), vg);
+    s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + off + 56u), vg);
+    _mm256_store_ps(rbuf0 + off + 56u, s0);
+    _mm256_store_ps(rbuf1 + off + 56u, s1);
+    p1_hi = _mm256_fmadd_ps(s0, kv, p1_hi);
+    q1_hi = _mm256_fmadd_ps(s1, kv, q1_hi);
+    p0_hi = _mm256_add_ps(p0_hi, p1_hi);
+    q0_hi = _mm256_add_ps(q0_hi, q1_hi);
+
+    if (off == 0u) {
+      h0_lo = p0_lo;
+      h0_hi = p0_hi;
+      h1_lo = q0_lo;
+      h1_hi = q0_hi;
+    } else {
+      acc0_lo = _mm256_add_ps(h0_lo, p0_lo);
+      acc0_hi = _mm256_add_ps(h0_hi, p0_hi);
+      acc1_lo = _mm256_add_ps(h1_lo, q0_lo);
+      acc1_hi = _mm256_add_ps(h1_hi, q0_hi);
+    }
+  }
+  *pred0_out = hsum8_ps(_mm256_add_ps(acc0_lo, acc0_hi));
+  *pred1_out = hsum8_ps(_mm256_add_ps(acc1_lo, acc1_hi));
+}
+
+// 0-ULP exact 2-row 128-float state update + Q-dot matching AVX-512
+// ((or0+or1)+(or2+or3)) pairwise 16-lane reduction tree with <= 15 YMMs.
+__attribute__((always_inline, target("avx2,fma"))) static inline void
+dn_update_out_2rows_avx2(float *__restrict__ rbuf0, float *__restrict__ rbuf1,
+                         const float *__restrict__ kh_p,
+                         const float *__restrict__ qh, __m256 vd0, __m256 vd1,
+                         float *out0_p, float *out1_p) {
+  __m256 h0_lo = _mm256_setzero_ps(), h0_hi = _mm256_setzero_ps();
+  __m256 h1_lo = _mm256_setzero_ps(), h1_hi = _mm256_setzero_ps();
+  __m256 acc0_lo = _mm256_setzero_ps(), acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps(), acc1_hi = _mm256_setzero_ps();
+#pragma clang loop unroll(disable)
+  for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 64u) {
+    __m256 kv = _mm256_load_ps(kh_p + off + 0u);
+    __m256 s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 0u));
+    __m256 s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 0u));
+    _mm256_store_ps(rbuf0 + off + 0u, s0);
+    _mm256_store_ps(rbuf1 + off + 0u, s1);
+    kv = _mm256_load_ps(qh + off + 0u);
+    __m256 p0_lo = _mm256_mul_ps(s0, kv);
+    __m256 q0_lo = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_load_ps(kh_p + off + 16u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 16u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 16u));
+    _mm256_store_ps(rbuf0 + off + 16u, s0);
+    _mm256_store_ps(rbuf1 + off + 16u, s1);
+    kv = _mm256_load_ps(qh + off + 16u);
+    p0_lo = _mm256_fmadd_ps(s0, kv, p0_lo);
+    q0_lo = _mm256_fmadd_ps(s1, kv, q0_lo);
+
+    kv = _mm256_load_ps(kh_p + off + 8u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 8u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 8u));
+    _mm256_store_ps(rbuf0 + off + 8u, s0);
+    _mm256_store_ps(rbuf1 + off + 8u, s1);
+    kv = _mm256_load_ps(qh + off + 8u);
+    __m256 p0_hi = _mm256_mul_ps(s0, kv);
+    __m256 q0_hi = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_load_ps(kh_p + off + 24u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 24u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 24u));
+    _mm256_store_ps(rbuf0 + off + 24u, s0);
+    _mm256_store_ps(rbuf1 + off + 24u, s1);
+    kv = _mm256_load_ps(qh + off + 24u);
+    p0_hi = _mm256_fmadd_ps(s0, kv, p0_hi);
+    q0_hi = _mm256_fmadd_ps(s1, kv, q0_hi);
+
+    kv = _mm256_load_ps(kh_p + off + 32u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 32u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 32u));
+    _mm256_store_ps(rbuf0 + off + 32u, s0);
+    _mm256_store_ps(rbuf1 + off + 32u, s1);
+    kv = _mm256_load_ps(qh + off + 32u);
+    __m256 p1_lo = _mm256_mul_ps(s0, kv);
+    __m256 q1_lo = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_load_ps(kh_p + off + 48u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 48u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 48u));
+    _mm256_store_ps(rbuf0 + off + 48u, s0);
+    _mm256_store_ps(rbuf1 + off + 48u, s1);
+    kv = _mm256_load_ps(qh + off + 48u);
+    p1_lo = _mm256_fmadd_ps(s0, kv, p1_lo);
+    q1_lo = _mm256_fmadd_ps(s1, kv, q1_lo);
+    p0_lo = _mm256_add_ps(p0_lo, p1_lo);
+    q0_lo = _mm256_add_ps(q0_lo, q1_lo);
+
+    kv = _mm256_load_ps(kh_p + off + 40u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 40u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 40u));
+    _mm256_store_ps(rbuf0 + off + 40u, s0);
+    _mm256_store_ps(rbuf1 + off + 40u, s1);
+    kv = _mm256_load_ps(qh + off + 40u);
+    __m256 p1_hi = _mm256_mul_ps(s0, kv);
+    __m256 q1_hi = _mm256_mul_ps(s1, kv);
+
+    kv = _mm256_load_ps(kh_p + off + 56u);
+    s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + off + 56u));
+    s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + off + 56u));
+    _mm256_store_ps(rbuf0 + off + 56u, s0);
+    _mm256_store_ps(rbuf1 + off + 56u, s1);
+    kv = _mm256_load_ps(qh + off + 56u);
+    p1_hi = _mm256_fmadd_ps(s0, kv, p1_hi);
+    q1_hi = _mm256_fmadd_ps(s1, kv, q1_hi);
+    p0_hi = _mm256_add_ps(p0_hi, p1_hi);
+    q0_hi = _mm256_add_ps(q0_hi, q1_hi);
+
+    if (off == 0u) {
+      h0_lo = p0_lo;
+      h0_hi = p0_hi;
+      h1_lo = q0_lo;
+      h1_hi = q0_hi;
+    } else {
+      acc0_lo = _mm256_add_ps(h0_lo, p0_lo);
+      acc0_hi = _mm256_add_ps(h0_hi, p0_hi);
+      acc1_lo = _mm256_add_ps(h1_lo, q0_lo);
+      acc1_hi = _mm256_add_ps(h1_hi, q0_hi);
+    }
+  }
+  *out0_p = hsum8_ps(_mm256_add_ps(acc0_lo, acc0_hi));
+  *out1_p = hsum8_ps(_mm256_add_ps(acc1_lo, acc1_hi));
+}
+
 __attribute__((noinline, target("avx2,fma"))) static void
 deltanet_step_head_avx2(const float *M_src, float *M_dst, const float *qh,
                         const float *kh_p, const float *vh, float g_exp,
@@ -779,50 +980,95 @@ deltanet_step_head_avx2(const float *M_src, float *M_dst, const float *qh,
       __builtin_prefetch(pf + 96, 0, 2);
     }
     float rbuf[QWEN_SSM_STATE] __attribute__((aligned(32)));
-    __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-    __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
+    // Exact 0-ULP pairwise tree matching deltanet_step_head_avx512:
+    // p0=r0*k0+r1*k1, p1=r2*k2+r3*k3, p2=r4*k4+r5*k5, p3=r6*k6+r7*k7.
+    __m256 h_lo = _mm256_setzero_ps(), h_hi = _mm256_setzero_ps();
+    __m256 acc_lo = _mm256_setzero_ps(), acc_hi = _mm256_setzero_ps();
 #pragma clang loop unroll(disable)
-    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-      __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(srow + i + 0u), vg);
-      __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(srow + i + 8u), vg);
-      __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(srow + i + 16u), vg);
-      __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(srow + i + 24u), vg);
-      _mm256_store_ps(rbuf + i + 0u, s0);
-      _mm256_store_ps(rbuf + i + 8u, s1);
-      _mm256_store_ps(rbuf + i + 16u, s2);
-      _mm256_store_ps(rbuf + i + 24u, s3);
-      p0 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(kh_p + i + 0u), p0);
-      p1 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(kh_p + i + 8u), p1);
-      p2 = _mm256_fmadd_ps(s2, _mm256_loadu_ps(kh_p + i + 16u), p2);
-      p3 = _mm256_fmadd_ps(s3, _mm256_loadu_ps(kh_p + i + 24u), p3);
+    for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 64u) {
+      __m256 s0 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 0u), vg);
+      __m256 s1 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 8u), vg);
+      __m256 s2 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 16u), vg);
+      __m256 s3 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 24u), vg);
+      _mm256_store_ps(rbuf + off + 0u, s0);
+      _mm256_store_ps(rbuf + off + 8u, s1);
+      _mm256_store_ps(rbuf + off + 16u, s2);
+      _mm256_store_ps(rbuf + off + 24u, s3);
+      __m256 p0_lo = _mm256_fmadd_ps(s2, _mm256_loadu_ps(kh_p + off + 16u),
+                                     _mm256_mul_ps(s0, _mm256_loadu_ps(kh_p + off + 0u)));
+      __m256 p0_hi = _mm256_fmadd_ps(s3, _mm256_loadu_ps(kh_p + off + 24u),
+                                     _mm256_mul_ps(s1, _mm256_loadu_ps(kh_p + off + 8u)));
+
+      s0 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 32u), vg);
+      s1 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 40u), vg);
+      s2 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 48u), vg);
+      s3 = _mm256_mul_ps(_mm256_loadu_ps(srow + off + 56u), vg);
+      _mm256_store_ps(rbuf + off + 32u, s0);
+      _mm256_store_ps(rbuf + off + 40u, s1);
+      _mm256_store_ps(rbuf + off + 48u, s2);
+      _mm256_store_ps(rbuf + off + 56u, s3);
+      __m256 p1_lo = _mm256_fmadd_ps(s2, _mm256_loadu_ps(kh_p + off + 48u),
+                                     _mm256_mul_ps(s0, _mm256_loadu_ps(kh_p + off + 32u)));
+      __m256 p1_hi = _mm256_fmadd_ps(s3, _mm256_loadu_ps(kh_p + off + 56u),
+                                     _mm256_mul_ps(s1, _mm256_loadu_ps(kh_p + off + 40u)));
+      p0_lo = _mm256_add_ps(p0_lo, p1_lo);
+      p0_hi = _mm256_add_ps(p0_hi, p1_hi);
+      if (off == 0u) {
+        h_lo = p0_lo;
+        h_hi = p0_hi;
+      } else {
+        acc_lo = _mm256_add_ps(h_lo, p0_lo);
+        acc_hi = _mm256_add_ps(h_hi, p0_hi);
+      }
     }
-    float pred =
-        hsum8_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
+    float pred = hsum8_ps(_mm256_add_ps(acc_lo, acc_hi));
     __m256 vd = _mm256_set1_ps((vh[j] - pred) * beta);
-    __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
-    __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
 #pragma clang loop unroll(disable)
-    for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-      __m256 s0 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 0u),
-                                  _mm256_load_ps(rbuf + i + 0u));
-      __m256 s1 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 8u),
-                                  _mm256_load_ps(rbuf + i + 8u));
-      __m256 s2 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 16u),
-                                  _mm256_load_ps(rbuf + i + 16u));
-      __m256 s3 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + i + 24u),
-                                  _mm256_load_ps(rbuf + i + 24u));
-      _mm256_storeu_ps(drow + i + 0u, s0);
-      _mm256_storeu_ps(drow + i + 8u, s1);
-      _mm256_storeu_ps(drow + i + 16u, s2);
-      _mm256_storeu_ps(drow + i + 24u, s3);
-      o0 = _mm256_fmadd_ps(s0, _mm256_loadu_ps(qh + i + 0u), o0);
-      o1 = _mm256_fmadd_ps(s1, _mm256_loadu_ps(qh + i + 8u), o1);
-      o2 = _mm256_fmadd_ps(s2, _mm256_loadu_ps(qh + i + 16u), o2);
-      o3 = _mm256_fmadd_ps(s3, _mm256_loadu_ps(qh + i + 24u), o3);
+    for (unsigned off = 0u; off < QWEN_SSM_STATE; off += 64u) {
+      __m256 s0 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 0u),
+                                  _mm256_load_ps(rbuf + off + 0u));
+      __m256 s1 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 8u),
+                                  _mm256_load_ps(rbuf + off + 8u));
+      __m256 s2 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 16u),
+                                  _mm256_load_ps(rbuf + off + 16u));
+      __m256 s3 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 24u),
+                                  _mm256_load_ps(rbuf + off + 24u));
+      _mm256_storeu_ps(drow + off + 0u, s0);
+      _mm256_storeu_ps(drow + off + 8u, s1);
+      _mm256_storeu_ps(drow + off + 16u, s2);
+      _mm256_storeu_ps(drow + off + 24u, s3);
+      __m256 o0_lo = _mm256_fmadd_ps(s2, _mm256_loadu_ps(qh + off + 16u),
+                                     _mm256_mul_ps(s0, _mm256_loadu_ps(qh + off + 0u)));
+      __m256 o0_hi = _mm256_fmadd_ps(s3, _mm256_loadu_ps(qh + off + 24u),
+                                     _mm256_mul_ps(s1, _mm256_loadu_ps(qh + off + 8u)));
+
+      s0 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 32u),
+                           _mm256_load_ps(rbuf + off + 32u));
+      s1 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 40u),
+                           _mm256_load_ps(rbuf + off + 40u));
+      s2 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 48u),
+                           _mm256_load_ps(rbuf + off + 48u));
+      s3 = _mm256_fmadd_ps(vd, _mm256_loadu_ps(kh_p + off + 56u),
+                           _mm256_load_ps(rbuf + off + 56u));
+      _mm256_storeu_ps(drow + off + 32u, s0);
+      _mm256_storeu_ps(drow + off + 40u, s1);
+      _mm256_storeu_ps(drow + off + 48u, s2);
+      _mm256_storeu_ps(drow + off + 56u, s3);
+      __m256 o1_lo = _mm256_fmadd_ps(s2, _mm256_loadu_ps(qh + off + 48u),
+                                     _mm256_mul_ps(s0, _mm256_loadu_ps(qh + off + 32u)));
+      __m256 o1_hi = _mm256_fmadd_ps(s3, _mm256_loadu_ps(qh + off + 56u),
+                                     _mm256_mul_ps(s1, _mm256_loadu_ps(qh + off + 40u)));
+      o0_lo = _mm256_add_ps(o0_lo, o1_lo);
+      o0_hi = _mm256_add_ps(o0_hi, o1_hi);
+      if (off == 0u) {
+        h_lo = o0_lo;
+        h_hi = o0_hi;
+      } else {
+        acc_lo = _mm256_add_ps(h_lo, o0_lo);
+        acc_hi = _mm256_add_ps(h_hi, o0_hi);
+      }
     }
-    out_h[j] =
-        hsum8_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3))) *
-        QWEN_DN_SCALE;
+    out_h[j] = hsum8_ps(_mm256_add_ps(acc_lo, acc_hi)) * QWEN_DN_SCALE;
   }
 }
 
@@ -1297,15 +1543,24 @@ rms_norm_silu_mul_128_avx512(const float *in, const float *z, const float *w,
 __attribute__((noinline, target("avx2,fma"))) static void
 rms_norm_silu_mul_128_avx2(const float *in, const float *z, const float *w,
                            float eps, float *out) {
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
-  for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 16u) {
-    __m256 v0 = _mm256_loadu_ps(in + i);
-    __m256 v1 = _mm256_loadu_ps(in + i + 8u);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with rms_norm_silu_mul_128_avx512).
+  __m256 acc0_lo = _mm256_setzero_ps();
+  __m256 acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps();
+  __m256 acc1_hi = _mm256_setzero_ps();
+  for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 32u) {
+    __m256 v0l = _mm256_loadu_ps(in + i + 0u);
+    __m256 v0h = _mm256_loadu_ps(in + i + 8u);
+    __m256 v1l = _mm256_loadu_ps(in + i + 16u);
+    __m256 v1h = _mm256_loadu_ps(in + i + 24u);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
+    acc1_lo = _mm256_fmadd_ps(v1l, v1l, acc1_lo);
+    acc1_hi = _mm256_fmadd_ps(v1h, v1h, acc1_hi);
   }
-  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  float sum = hsum8_ps_core(_mm256_add_ps(_mm256_add_ps(acc0_lo, acc1_lo),
+                                          _mm256_add_ps(acc0_hi, acc1_hi)));
   float inv = 1.0f / root(sum / (float)QWEN_SSM_STATE + eps);
   const __m256 vinv = _mm256_set1_ps(inv);
   for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 8u) {
@@ -1438,97 +1693,13 @@ deltanet_step_head_batch_strip_core_avx2(const float *M_src, float *M_dst,
       const float *qh = q_pack[k];
       const float *kh_p = k_pack[k];
       __m256 vg = _mm256_set1_ps(dn_gexp_batch[b][h]);
-      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-      __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-      __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
-      __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 0u), vg);
-        __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 0u), vg);
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        p0 = _mm256_fmadd_ps(s0, kv, p0);
-        q0 = _mm256_fmadd_ps(s1, kv, q0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 8u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 8u), vg);
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        p1 = _mm256_fmadd_ps(s0, kv, p1);
-        q1 = _mm256_fmadd_ps(s1, kv, q1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 16u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 16u), vg);
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        p2 = _mm256_fmadd_ps(s0, kv, p2);
-        q2 = _mm256_fmadd_ps(s1, kv, q2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 24u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 24u), vg);
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        p3 = _mm256_fmadd_ps(s0, kv, p3);
-        q3 = _mm256_fmadd_ps(s1, kv, q3);
-      }
-      float pred0 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
-      float pred1 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3)));
+      float pred0, pred1;
+      dn_decay_pred_2rows_avx2(rbuf0, rbuf1, kh_p, vg, &pred0, &pred1);
       float beta = dn_beta_batch[b][h];
       __m256 vd0 = _mm256_set1_ps((v_pack[k][j + 0u] - pred0) * beta);
       __m256 vd1 = _mm256_set1_ps((v_pack[k][j + 1u] - pred1) * beta);
-      __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
-      __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
-      __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
-      __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 0u));
-        __m256 s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 0u));
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        __m256 qv = _mm256_load_ps(qh + i + 0u);
-        o0 = _mm256_fmadd_ps(s0, qv, o0);
-        u0 = _mm256_fmadd_ps(s1, qv, u0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 8u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 8u));
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        qv = _mm256_load_ps(qh + i + 8u);
-        o1 = _mm256_fmadd_ps(s0, qv, o1);
-        u1 = _mm256_fmadd_ps(s1, qv, u1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 16u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 16u));
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        qv = _mm256_load_ps(qh + i + 16u);
-        o2 = _mm256_fmadd_ps(s0, qv, o2);
-        u2 = _mm256_fmadd_ps(s1, qv, u2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 24u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 24u));
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        qv = _mm256_load_ps(qh + i + 24u);
-        o3 = _mm256_fmadd_ps(s0, qv, o3);
-        u3 = _mm256_fmadd_ps(s1, qv, u3);
-      }
-      out_pack[k][j + 0u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3)));
-      out_pack[k][j + 1u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3)));
+      dn_update_out_2rows_avx2(rbuf0, rbuf1, kh_p, qh, vd0, vd1,
+                               &out_pack[k][j + 0u], &out_pack[k][j + 1u]);
     }
     if (nt_store) {
 #pragma clang loop unroll(disable)
@@ -2101,48 +2272,8 @@ deltanet_step_head_batch_spec_fused_avx2(
       for (unsigned p = 0u; p < pend_k; p++) {
         const float *kh_p = prev_k_pack[p];
         __m256 vg = _mm256_set1_ps(prev_g[p]);
-        __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-        __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-        __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
-        __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-        for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-          __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-          __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 0u), vg);
-          __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 0u), vg);
-          _mm256_store_ps(rbuf0 + i + 0u, s0);
-          _mm256_store_ps(rbuf1 + i + 0u, s1);
-          p0 = _mm256_fmadd_ps(s0, kv, p0);
-          q0 = _mm256_fmadd_ps(s1, kv, q0);
-
-          kv = _mm256_load_ps(kh_p + i + 8u);
-          s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 8u), vg);
-          s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 8u), vg);
-          _mm256_store_ps(rbuf0 + i + 8u, s0);
-          _mm256_store_ps(rbuf1 + i + 8u, s1);
-          p1 = _mm256_fmadd_ps(s0, kv, p1);
-          q1 = _mm256_fmadd_ps(s1, kv, q1);
-
-          kv = _mm256_load_ps(kh_p + i + 16u);
-          s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 16u), vg);
-          s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 16u), vg);
-          _mm256_store_ps(rbuf0 + i + 16u, s0);
-          _mm256_store_ps(rbuf1 + i + 16u, s1);
-          p2 = _mm256_fmadd_ps(s0, kv, p2);
-          q2 = _mm256_fmadd_ps(s1, kv, q2);
-
-          kv = _mm256_load_ps(kh_p + i + 24u);
-          s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 24u), vg);
-          s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 24u), vg);
-          _mm256_store_ps(rbuf0 + i + 24u, s0);
-          _mm256_store_ps(rbuf1 + i + 24u, s1);
-          p3 = _mm256_fmadd_ps(s0, kv, p3);
-          q3 = _mm256_fmadd_ps(s1, kv, q3);
-        }
-        float pred0 = hsum8_ps(
-            _mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
-        float pred1 = hsum8_ps(
-            _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3)));
+        float pred0, pred1;
+        dn_decay_pred_2rows_avx2(rbuf0, rbuf1, kh_p, vg, &pred0, &pred1);
         float beta = prev_b[p];
         __m256 vd0 = _mm256_set1_ps((prev_v_pack[p][j + 0u] - pred0) * beta);
         __m256 vd1 = _mm256_set1_ps((prev_v_pack[p][j + 1u] - pred1) * beta);
@@ -2197,97 +2328,13 @@ deltanet_step_head_batch_spec_fused_avx2(
       const float *qh = q_pack[k];
       const float *kh_p = k_pack[k];
       __m256 vg = _mm256_set1_ps(dn_gexp_batch[k][h]);
-      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-      __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-      __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
-      __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 0u), vg);
-        __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 0u), vg);
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        p0 = _mm256_fmadd_ps(s0, kv, p0);
-        q0 = _mm256_fmadd_ps(s1, kv, q0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 8u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 8u), vg);
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        p1 = _mm256_fmadd_ps(s0, kv, p1);
-        q1 = _mm256_fmadd_ps(s1, kv, q1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 16u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 16u), vg);
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        p2 = _mm256_fmadd_ps(s0, kv, p2);
-        q2 = _mm256_fmadd_ps(s1, kv, q2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 24u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 24u), vg);
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        p3 = _mm256_fmadd_ps(s0, kv, p3);
-        q3 = _mm256_fmadd_ps(s1, kv, q3);
-      }
-      float pred0 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
-      float pred1 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3)));
+      float pred0, pred1;
+      dn_decay_pred_2rows_avx2(rbuf0, rbuf1, kh_p, vg, &pred0, &pred1);
       float beta = dn_beta_batch[k][h];
       __m256 vd0 = _mm256_set1_ps((v_pack[k][j + 0u] - pred0) * beta);
       __m256 vd1 = _mm256_set1_ps((v_pack[k][j + 1u] - pred1) * beta);
-      __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
-      __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
-      __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
-      __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 0u));
-        __m256 s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 0u));
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        __m256 qv = _mm256_load_ps(qh + i + 0u);
-        o0 = _mm256_fmadd_ps(s0, qv, o0);
-        u0 = _mm256_fmadd_ps(s1, qv, u0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 8u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 8u));
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        qv = _mm256_load_ps(qh + i + 8u);
-        o1 = _mm256_fmadd_ps(s0, qv, o1);
-        u1 = _mm256_fmadd_ps(s1, qv, u1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 16u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 16u));
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        qv = _mm256_load_ps(qh + i + 16u);
-        o2 = _mm256_fmadd_ps(s0, qv, o2);
-        u2 = _mm256_fmadd_ps(s1, qv, u2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 24u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 24u));
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        qv = _mm256_load_ps(qh + i + 24u);
-        o3 = _mm256_fmadd_ps(s0, qv, o3);
-        u3 = _mm256_fmadd_ps(s1, qv, u3);
-      }
-      out_pack[k][j + 0u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3)));
-      out_pack[k][j + 1u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3)));
+      dn_update_out_2rows_avx2(rbuf0, rbuf1, kh_p, qh, vd0, vd1,
+                               &out_pack[k][j + 0u], &out_pack[k][j + 1u]);
     }
   }
 }
@@ -2680,16 +2727,25 @@ dn_scale_rms_norm_silu_mul_128_avx2(const float *__restrict__ raw,
                                     const float *__restrict__ z,
                                     const float *__restrict__ w, float scale,
                                     float eps, float *__restrict__ out) {
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with dn_scale_rms_norm_silu_mul_128_avx512).
   const __m256 vscale = _mm256_set1_ps(scale);
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
-  for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 16u) {
-    __m256 v0 = _mm256_mul_ps(_mm256_load_ps(raw + i), vscale);
-    __m256 v1 = _mm256_mul_ps(_mm256_load_ps(raw + i + 8u), vscale);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+  __m256 acc0_lo = _mm256_setzero_ps();
+  __m256 acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps();
+  __m256 acc1_hi = _mm256_setzero_ps();
+  for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 32u) {
+    __m256 v0l = _mm256_mul_ps(_mm256_load_ps(raw + i + 0u), vscale);
+    __m256 v0h = _mm256_mul_ps(_mm256_load_ps(raw + i + 8u), vscale);
+    __m256 v1l = _mm256_mul_ps(_mm256_load_ps(raw + i + 16u), vscale);
+    __m256 v1h = _mm256_mul_ps(_mm256_load_ps(raw + i + 24u), vscale);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
+    acc1_lo = _mm256_fmadd_ps(v1l, v1l, acc1_lo);
+    acc1_hi = _mm256_fmadd_ps(v1h, v1h, acc1_hi);
   }
-  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  float sum = hsum8_ps_core(_mm256_add_ps(_mm256_add_ps(acc0_lo, acc1_lo),
+                                          _mm256_add_ps(acc0_hi, acc1_hi)));
   float inv = 1.0f / root(sum / (float)QWEN_SSM_STATE + eps);
   const __m256 vinv = _mm256_set1_ps(inv);
   for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 8u) {
@@ -2727,12 +2783,15 @@ static int fa_cur_fuse_qkv;
 #ifndef AIAH_HOST_TEST
 __attribute__((target("avx2,fma,f16c"))) AIAH_API float
 dot_f32_f16_avx2(const float *q, const uint16_t *k) {
-  __m256 acc = _mm256_setzero_ps();
-  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8) {
-    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
-    acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), kv, acc);
+  __m256 acc_lo = _mm256_setzero_ps();
+  __m256 acc_hi = _mm256_setzero_ps();
+  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 16u) {
+    __m256 kvl = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 0u)));
+    __m256 kvh = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    acc_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 0u), kvl, acc_lo);
+    acc_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), kvh, acc_hi);
   }
-  return hsum8_ps(acc);
+  return hsum8_ps(_mm256_add_ps(acc_lo, acc_hi));
 }
 
 __attribute__((target("avx2,fma,f16c"))) AIAH_API void
@@ -3129,36 +3188,80 @@ apply_rope_heads_avx512(float *vec, unsigned n_heads, const float *cos_t,
   }
 }
 
+// 0-ULP bit-exact AVX2 emulation of quant.h hsum4x16_512_ps:
+// Reduces 4 16-float accumulators (each split into lo=0..7, hi=8..15) with
+// the exact same IEEE-754 addition pairing as hsum4x16_512_ps.
+__attribute__((always_inline, target("avx2"))) static inline __m256
+hsum4x8_lanes_avx2(__m256 y0, __m256 y1, __m256 y2, __m256 y3) {
+  __m256 t0 = _mm256_unpacklo_ps(y0, y1);
+  __m256 t1 = _mm256_unpackhi_ps(y0, y1);
+  __m256 t2 = _mm256_unpacklo_ps(y2, y3);
+  __m256 t3 = _mm256_unpackhi_ps(y2, y3);
+  __m256 s01 = _mm256_add_ps(t0, t1);
+  __m256 s23 = _mm256_add_ps(t2, t3);
+  __m256 lo = _mm256_shuffle_ps(s01, s23, 0x44);
+  __m256 hi = _mm256_shuffle_ps(s01, s23, 0xee);
+  return _mm256_add_ps(lo, hi);
+}
+
+__attribute__((always_inline, target("avx2"))) static inline __m128
+hsum4x16_avx2(__m256 a0_lo, __m256 a0_hi, __m256 a1_lo, __m256 a1_hi,
+              __m256 a2_lo, __m256 a2_hi, __m256 a3_lo, __m256 a3_hi) {
+  __m256 m_lo = hsum4x8_lanes_avx2(a0_lo, a1_lo, a2_lo, a3_lo);
+  __m256 m_hi = hsum4x8_lanes_avx2(a0_hi, a1_hi, a2_hi, a3_hi);
+  __m256 y = _mm256_add_ps(m_lo, m_hi);
+  return _mm_add_ps(_mm256_castps256_ps128(y), _mm256_extractf128_ps(y, 1));
+}
+
 __attribute__((target("avx2,fma,f16c"))) AIAH_API void
 dot4_f32_f16_avx2(const float *q0, const float *q1, const float *q2,
                   const float *q3, const uint16_t *k, float *d0, float *d1,
                   float *d2, float *d3) {
-  __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-  __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
-    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
-    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), kv, a0);
-    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), kv, a1);
-    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), kv, a2);
-    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), kv, a3);
+  // 8 acc (4 x lo/hi) + 1 kv = 9/16 YMMs (0 spills), 0-ULP bit-exact with
+  // dot4_f32_f16_avx512.
+  __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+  __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+  __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+  __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
+#pragma clang loop unroll(disable)
+  for (unsigned d = 0u; d < QWEN_HEAD_DIM; d += 16u) {
+    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 0u)));
+    a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u), kv, a0_lo);
+    a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u), kv, a1_lo);
+    a2_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 0u), kv, a2_lo);
+    a3_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 0u), kv, a3_lo);
+    kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u), kv, a0_hi);
+    a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 8u), kv, a1_hi);
+    a2_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 8u), kv, a2_hi);
+    a3_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 8u), kv, a3_hi);
   }
-  *d0 = hsum8_ps_core(a0);
-  *d1 = hsum8_ps_core(a1);
-  *d2 = hsum8_ps_core(a2);
-  *d3 = hsum8_ps_core(a3);
+  float ds[4];
+  _mm_storeu_ps(ds, hsum4x16_avx2(a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi,
+                                  a3_lo, a3_hi));
+  *d0 = ds[0];
+  *d1 = ds[1];
+  *d2 = ds[2];
+  *d3 = ds[3];
 }
 
 __attribute__((target("avx2,fma"))) AIAH_API float
 exp_sub_sum_avx2(float *sc, unsigned len, float max_s) {
+  // 2x8-wide stride-16 loop emulates the exact 16-wide AVX-512 reduction tree
+  // and tail boundary (0-ULP bit-exact with exp_sub_sum_avx512).
   __m256 vmax = _mm256_set1_ps(max_s);
-  __m256 vsum = _mm256_setzero_ps();
+  __m256 vsum_lo = _mm256_setzero_ps();
+  __m256 vsum_hi = _mm256_setzero_ps();
   unsigned t = 0;
-  for (; t + 8u <= len; t += 8u) {
-    __m256 w = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(sc + t), vmax));
-    _mm256_storeu_ps(sc + t, w);
-    vsum = _mm256_add_ps(vsum, w);
+  for (; t + 16u <= len; t += 16u) {
+    __m256 wl = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(sc + t + 0u), vmax));
+    __m256 wh = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(sc + t + 8u), vmax));
+    _mm256_storeu_ps(sc + t + 0u, wl);
+    _mm256_storeu_ps(sc + t + 8u, wh);
+    vsum_lo = _mm256_add_ps(vsum_lo, wl);
+    vsum_hi = _mm256_add_ps(vsum_hi, wh);
   }
-  float sum = hsum8_ps_core(vsum);
+  float sum = hsum8_ps_core(_mm256_add_ps(vsum_lo, vsum_hi));
   for (; t < len; t++) {
     float w = exponential(sc[t] - max_s);
     sc[t] = w;
@@ -3297,34 +3400,54 @@ accum4_v_gated_f16_avx2(float *o0, float *o1, float *o2, float *o3,
 
 #if AIAH_ENABLE_BATCH_PREFILL
 // 2-token x 4-Q-head (8 Q vectors) fused AVX2 Q*K dot product:
-// 8 acc + 1 kv = 9/16 YMMs -> 0 spills, 2x less K bandwidth (4x when called
-// twice on L1d-hot k_head[t] in 4-token groups; 0-ULP bit-exact with dot4).
+// Converts k[0..255] ONCE into L1d-hot kf[256] while accumulating q0[0..3]
+// (8 acc + 1 kv = 9/16 YMMs -> 0 spills), then reuses kf for q1[0..3]
+// (0-ULP bit-exact with dot4_f32_f16_avx512 and dot8_f32_f16_avx512).
 __attribute__((noinline, target("avx2,fma,f16c"))) static void
 dot8_f32_f16_avx2(const float *q0, const float *q1, const uint16_t *k,
                   float out_d[8]) {
-  __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-  __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-  __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-  __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
-  for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
-    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
-    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u * QWEN_HEAD_DIM), kv, a0);
-    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 1u * QWEN_HEAD_DIM), kv, a1);
-    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 2u * QWEN_HEAD_DIM), kv, a2);
-    a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 3u * QWEN_HEAD_DIM), kv, a3);
-    a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u * QWEN_HEAD_DIM), kv, a4);
-    a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 1u * QWEN_HEAD_DIM), kv, a5);
-    a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 2u * QWEN_HEAD_DIM), kv, a6);
-    a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 3u * QWEN_HEAD_DIM), kv, a7);
+  float kf[QWEN_HEAD_DIM] __attribute__((aligned(32)));
+  __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+  __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+  __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+  __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
+#pragma clang loop unroll(disable)
+  for (unsigned d = 0u; d < QWEN_HEAD_DIM; d += 16u) {
+    __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 0u)));
+    _mm256_store_ps(kf + d + 0u, kv);
+    a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 0u * QWEN_HEAD_DIM), kv, a0_lo);
+    a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 1u * QWEN_HEAD_DIM), kv, a1_lo);
+    a2_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 2u * QWEN_HEAD_DIM), kv, a2_lo);
+    a3_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 3u * QWEN_HEAD_DIM), kv, a3_lo);
+    kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    _mm256_store_ps(kf + d + 8u, kv);
+    a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 0u * QWEN_HEAD_DIM), kv, a0_hi);
+    a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 1u * QWEN_HEAD_DIM), kv, a1_hi);
+    a2_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 2u * QWEN_HEAD_DIM), kv, a2_hi);
+    a3_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 3u * QWEN_HEAD_DIM), kv, a3_hi);
   }
-  out_d[0] = hsum8_ps_core(a0);
-  out_d[1] = hsum8_ps_core(a1);
-  out_d[2] = hsum8_ps_core(a2);
-  out_d[3] = hsum8_ps_core(a3);
-  out_d[4] = hsum8_ps_core(a4);
-  out_d[5] = hsum8_ps_core(a5);
-  out_d[6] = hsum8_ps_core(a6);
-  out_d[7] = hsum8_ps_core(a7);
+  _mm_storeu_ps(out_d + 0, hsum4x16_avx2(a0_lo, a0_hi, a1_lo, a1_hi, a2_lo,
+                                         a2_hi, a3_lo, a3_hi));
+
+  a0_lo = _mm256_setzero_ps(); a0_hi = _mm256_setzero_ps();
+  a1_lo = _mm256_setzero_ps(); a1_hi = _mm256_setzero_ps();
+  a2_lo = _mm256_setzero_ps(); a2_hi = _mm256_setzero_ps();
+  a3_lo = _mm256_setzero_ps(); a3_hi = _mm256_setzero_ps();
+#pragma clang loop unroll(disable)
+  for (unsigned d = 0u; d < QWEN_HEAD_DIM; d += 16u) {
+    __m256 kv = _mm256_load_ps(kf + d + 0u);
+    a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u + 0u * QWEN_HEAD_DIM), kv, a0_lo);
+    a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u + 1u * QWEN_HEAD_DIM), kv, a1_lo);
+    a2_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u + 2u * QWEN_HEAD_DIM), kv, a2_lo);
+    a3_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u + 3u * QWEN_HEAD_DIM), kv, a3_lo);
+    kv = _mm256_load_ps(kf + d + 8u);
+    a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 8u + 0u * QWEN_HEAD_DIM), kv, a0_hi);
+    a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 8u + 1u * QWEN_HEAD_DIM), kv, a1_hi);
+    a2_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 8u + 2u * QWEN_HEAD_DIM), kv, a2_hi);
+    a3_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 8u + 3u * QWEN_HEAD_DIM), kv, a3_hi);
+  }
+  _mm_storeu_ps(out_d + 4, hsum4x16_avx2(a0_lo, a0_hi, a1_lo, a1_hi, a2_lo,
+                                         a2_hi, a3_lo, a3_hi));
 }
 
 // 2-token x 4-Q-head (8 outputs) single-pass T_c=32 tiled AVX2 V-cache accum:
@@ -3603,9 +3726,9 @@ fa_qk_scores8_avx512(const float *q0, const float *q1, const uint16_t *k_head,
 }
 
 // Fused 16-query AVX2 Q*K score pass: loads & vcvtph2ps-converts k_head[t]
-// ONCE per t into L1d-hot kf[256] (1 KiB) while accumulating q0/q1 (9/16 YMMs
-// -> 0 spills), then reuses kf[256] for q2/q3 (9/16 YMMs -> 0 spills).
-// Halves vcvtph2ps (-176K/layer on Call 1) with 0-ULP identical FMA order.
+// ONCE per t into L1d-hot kf[256] (1 KiB) while accumulating q0[0..3] (9/16
+// YMMs -> 0 spills), then reuses kf[256] for q1/q2/q3 (each 9/16 YMMs -> 0
+// spills) with 0-ULP bit-exact hsum4x16_avx2 matching fa_qk_scores16_avx512.
 __attribute__((noinline, target("avx2,fma,f16c"))) static void
 fa_qk_scores16_avx2(const float *q0, const float *q1, const float *q2,
                     const float *q3, const uint16_t *k_head, unsigned len,
@@ -3616,86 +3739,76 @@ fa_qk_scores16_avx2(const float *q0, const float *q1, const float *q2,
   __m128 mv1 = _mm_loadu_ps(maxv[1]);
   __m128 mv2 = _mm_loadu_ps(maxv[2]);
   __m128 mv3 = _mm_loadu_ps(maxv[3]);
+  const float *qs[4] = {q0, q1, q2, q3};
   for (unsigned t = 0; t < len; t++) {
     if (t + 2u < len)
       __builtin_prefetch(k_head + (size_t)(t + 2u) * QWEN_HEAD_DIM, 0, 1);
     const uint16_t *kt = k_head + (size_t)t * QWEN_HEAD_DIM;
-    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
-    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
-    __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
-    __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+    __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+    __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+    __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+    __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
 #pragma clang loop unroll(disable)
-    for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
-      __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
-      _mm256_store_ps(kf + d, kv);
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u * QWEN_HEAD_DIM), kv, a0);
-      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 1u * QWEN_HEAD_DIM), kv, a1);
-      a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 2u * QWEN_HEAD_DIM), kv, a2);
-      a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 3u * QWEN_HEAD_DIM), kv, a3);
-      a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 0u * QWEN_HEAD_DIM), kv, a4);
-      a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 1u * QWEN_HEAD_DIM), kv, a5);
-      a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 2u * QWEN_HEAD_DIM), kv, a6);
-      a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d + 3u * QWEN_HEAD_DIM), kv, a7);
+    for (unsigned d = 0u; d < QWEN_HEAD_DIM; d += 16u) {
+      __m256 kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 0u)));
+      _mm256_store_ps(kf + d + 0u, kv);
+      a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 0u * QWEN_HEAD_DIM), kv, a0_lo);
+      a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 1u * QWEN_HEAD_DIM), kv, a1_lo);
+      a2_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 2u * QWEN_HEAD_DIM), kv, a2_lo);
+      a3_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 0u + 3u * QWEN_HEAD_DIM), kv, a3_lo);
+      kv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
+      _mm256_store_ps(kf + d + 8u, kv);
+      a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 0u * QWEN_HEAD_DIM), kv, a0_hi);
+      a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 1u * QWEN_HEAD_DIM), kv, a1_hi);
+      a2_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 2u * QWEN_HEAD_DIM), kv, a2_hi);
+      a3_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d + 8u + 3u * QWEN_HEAD_DIM), kv, a3_hi);
     }
-    __m128 d0 = _mm_setr_ps(hsum8_ps_core(a0), hsum8_ps_core(a1),
-                            hsum8_ps_core(a2), hsum8_ps_core(a3));
-    __m128 d1 = _mm_setr_ps(hsum8_ps_core(a4), hsum8_ps_core(a5),
-                            hsum8_ps_core(a6), hsum8_ps_core(a7));
-    __m128 s0 = _mm_mul_ps(d0, vscale);
-    __m128 s1 = _mm_mul_ps(d1, vscale);
+    __m128 s0 = _mm_mul_ps(
+        hsum4x16_avx2(a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi),
+        vscale);
     mv0 = _mm_max_ps(s0, mv0);
-    mv1 = _mm_max_ps(s1, mv1);
-    float f0[4], f1[4];
+    float f0[4];
     _mm_storeu_ps(f0, s0);
-    _mm_storeu_ps(f1, s1);
     scores[0][0][t] = f0[0];
     scores[0][1][t] = f0[1];
     scores[0][2][t] = f0[2];
     scores[0][3][t] = f0[3];
-    scores[1][0][t] = f1[0];
-    scores[1][1][t] = f1[1];
-    scores[1][2][t] = f1[2];
-    scores[1][3][t] = f1[3];
 
-    a0 = _mm256_setzero_ps();
-    a1 = _mm256_setzero_ps();
-    a2 = _mm256_setzero_ps();
-    a3 = _mm256_setzero_ps();
-    a4 = _mm256_setzero_ps();
-    a5 = _mm256_setzero_ps();
-    a6 = _mm256_setzero_ps();
-    a7 = _mm256_setzero_ps();
+    for (unsigned qi = 1u; qi < 4u; qi++) {
+      const float *qp = qs[qi];
+      a0_lo = _mm256_setzero_ps(); a0_hi = _mm256_setzero_ps();
+      a1_lo = _mm256_setzero_ps(); a1_hi = _mm256_setzero_ps();
+      a2_lo = _mm256_setzero_ps(); a2_hi = _mm256_setzero_ps();
+      a3_lo = _mm256_setzero_ps(); a3_hi = _mm256_setzero_ps();
 #pragma clang loop unroll(disable)
-    for (unsigned d = 0; d < QWEN_HEAD_DIM; d += 8u) {
-      __m256 kv = _mm256_load_ps(kf + d);
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 0u * QWEN_HEAD_DIM), kv, a0);
-      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 1u * QWEN_HEAD_DIM), kv, a1);
-      a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 2u * QWEN_HEAD_DIM), kv, a2);
-      a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d + 3u * QWEN_HEAD_DIM), kv, a3);
-      a4 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 0u * QWEN_HEAD_DIM), kv, a4);
-      a5 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 1u * QWEN_HEAD_DIM), kv, a5);
-      a6 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 2u * QWEN_HEAD_DIM), kv, a6);
-      a7 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d + 3u * QWEN_HEAD_DIM), kv, a7);
+      for (unsigned d = 0u; d < QWEN_HEAD_DIM; d += 16u) {
+        __m256 kv = _mm256_load_ps(kf + d + 0u);
+        a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 0u + 0u * QWEN_HEAD_DIM), kv, a0_lo);
+        a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 0u + 1u * QWEN_HEAD_DIM), kv, a1_lo);
+        a2_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 0u + 2u * QWEN_HEAD_DIM), kv, a2_lo);
+        a3_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 0u + 3u * QWEN_HEAD_DIM), kv, a3_lo);
+        kv = _mm256_load_ps(kf + d + 8u);
+        a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 8u + 0u * QWEN_HEAD_DIM), kv, a0_hi);
+        a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 8u + 1u * QWEN_HEAD_DIM), kv, a1_hi);
+        a2_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 8u + 2u * QWEN_HEAD_DIM), kv, a2_hi);
+        a3_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qp + d + 8u + 3u * QWEN_HEAD_DIM), kv, a3_hi);
+      }
+      __m128 sv = _mm_mul_ps(
+          hsum4x16_avx2(a0_lo, a0_hi, a1_lo, a1_hi, a2_lo, a2_hi, a3_lo, a3_hi),
+          vscale);
+      if (qi == 1u)
+        mv1 = _mm_max_ps(sv, mv1);
+      else if (qi == 2u)
+        mv2 = _mm_max_ps(sv, mv2);
+      else
+        mv3 = _mm_max_ps(sv, mv3);
+      float fv[4];
+      _mm_storeu_ps(fv, sv);
+      scores[qi][0][t] = fv[0];
+      scores[qi][1][t] = fv[1];
+      scores[qi][2][t] = fv[2];
+      scores[qi][3][t] = fv[3];
     }
-    __m128 d2 = _mm_setr_ps(hsum8_ps_core(a0), hsum8_ps_core(a1),
-                            hsum8_ps_core(a2), hsum8_ps_core(a3));
-    __m128 d3 = _mm_setr_ps(hsum8_ps_core(a4), hsum8_ps_core(a5),
-                            hsum8_ps_core(a6), hsum8_ps_core(a7));
-    __m128 s2 = _mm_mul_ps(d2, vscale);
-    __m128 s3 = _mm_mul_ps(d3, vscale);
-    mv2 = _mm_max_ps(s2, mv2);
-    mv3 = _mm_max_ps(s3, mv3);
-    float f2[4], f3[4];
-    _mm_storeu_ps(f2, s2);
-    _mm_storeu_ps(f3, s3);
-    scores[2][0][t] = f2[0];
-    scores[2][1][t] = f2[1];
-    scores[2][2][t] = f2[2];
-    scores[2][3][t] = f2[3];
-    scores[3][0][t] = f3[0];
-    scores[3][1][t] = f3[1];
-    scores[3][2][t] = f3[2];
-    scores[3][3][t] = f3[3];
   }
   _mm_storeu_ps(maxv[0], mv0);
   _mm_storeu_ps(maxv[1], mv1);
@@ -6684,48 +6797,8 @@ deltanet_replay_head_batch_avx2(float *M, const float *layer_conv,
       const float *kh_p = kv_all + kh * QWEN_SSM_STATE;
       const float *vh = kv_all + QWEN_SSM_KEY_DIM + h * QWEN_SSM_STATE;
       __m256 vg = _mm256_set1_ps(spec_gexp_save[bank][lin][b][h]);
-      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-      __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-      __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
-      __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_loadu_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 0u), vg);
-        __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 0u), vg);
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        p0 = _mm256_fmadd_ps(s0, kv, p0);
-        q0 = _mm256_fmadd_ps(s1, kv, q0);
-
-        kv = _mm256_loadu_ps(kh_p + i + 8u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 8u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 8u), vg);
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        p1 = _mm256_fmadd_ps(s0, kv, p1);
-        q1 = _mm256_fmadd_ps(s1, kv, q1);
-
-        kv = _mm256_loadu_ps(kh_p + i + 16u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 16u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 16u), vg);
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        p2 = _mm256_fmadd_ps(s0, kv, p2);
-        q2 = _mm256_fmadd_ps(s1, kv, q2);
-
-        kv = _mm256_loadu_ps(kh_p + i + 24u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 24u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 24u), vg);
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        p3 = _mm256_fmadd_ps(s0, kv, p3);
-        q3 = _mm256_fmadd_ps(s1, kv, q3);
-      }
-      float pred0 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
-      float pred1 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3)));
+      float pred0, pred1;
+      dn_decay_pred_2rows_avx2(rbuf0, rbuf1, kh_p, vg, &pred0, &pred1);
       float beta = spec_beta_save[bank][lin][b][h];
       __m256 vd0 = _mm256_set1_ps((vh[j + 0u] - pred0) * beta);
       __m256 vd1 = _mm256_set1_ps((vh[j + 1u] - pred1) * beta);
@@ -8292,99 +8365,15 @@ deltanet_step_head_batch_ro_avx2(
       const float *qh = q_pack[k];
       const float *kh_p = k_pack[k];
       __m256 vg = _mm256_set1_ps(dn_gexp_batch[b][h]);
-      __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
-      __m256 p2 = _mm256_setzero_ps(), p3 = _mm256_setzero_ps();
-      __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps();
-      __m256 q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 0u), vg);
-        __m256 s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 0u), vg);
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        p0 = _mm256_fmadd_ps(s0, kv, p0);
-        q0 = _mm256_fmadd_ps(s1, kv, q0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 8u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 8u), vg);
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        p1 = _mm256_fmadd_ps(s0, kv, p1);
-        q1 = _mm256_fmadd_ps(s1, kv, q1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 16u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 16u), vg);
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        p2 = _mm256_fmadd_ps(s0, kv, p2);
-        q2 = _mm256_fmadd_ps(s1, kv, q2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_mul_ps(_mm256_load_ps(rbuf0 + i + 24u), vg);
-        s1 = _mm256_mul_ps(_mm256_load_ps(rbuf1 + i + 24u), vg);
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        p3 = _mm256_fmadd_ps(s0, kv, p3);
-        q3 = _mm256_fmadd_ps(s1, kv, q3);
-      }
-      float pred0 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(p0, p1), _mm256_add_ps(p2, p3)));
-      float pred1 =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3)));
+      float pred0, pred1;
+      dn_decay_pred_2rows_avx2(rbuf0, rbuf1, kh_p, vg, &pred0, &pred1);
       float beta = dn_beta_batch[b][h];
       __m256 vd0 = _mm256_set1_ps((v_pack[k][j + 0u] - pred0) * beta);
       __m256 vd1 = _mm256_set1_ps((v_pack[k][j + 1u] - pred1) * beta);
-      __m256 o0 = _mm256_setzero_ps(), o1 = _mm256_setzero_ps();
-      __m256 o2 = _mm256_setzero_ps(), o3 = _mm256_setzero_ps();
-      __m256 u0 = _mm256_setzero_ps(), u1 = _mm256_setzero_ps();
-      __m256 u2 = _mm256_setzero_ps(), u3 = _mm256_setzero_ps();
-#pragma clang loop unroll(disable)
-      for (unsigned i = 0u; i < QWEN_SSM_STATE; i += 32u) {
-        __m256 kv = _mm256_load_ps(kh_p + i + 0u);
-        __m256 s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 0u));
-        __m256 s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 0u));
-        _mm256_store_ps(rbuf0 + i + 0u, s0);
-        _mm256_store_ps(rbuf1 + i + 0u, s1);
-        __m256 qv = _mm256_load_ps(qh + i + 0u);
-        o0 = _mm256_fmadd_ps(s0, qv, o0);
-        u0 = _mm256_fmadd_ps(s1, qv, u0);
-
-        kv = _mm256_load_ps(kh_p + i + 8u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 8u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 8u));
-        _mm256_store_ps(rbuf0 + i + 8u, s0);
-        _mm256_store_ps(rbuf1 + i + 8u, s1);
-        qv = _mm256_load_ps(qh + i + 8u);
-        o1 = _mm256_fmadd_ps(s0, qv, o1);
-        u1 = _mm256_fmadd_ps(s1, qv, u1);
-
-        kv = _mm256_load_ps(kh_p + i + 16u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 16u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 16u));
-        _mm256_store_ps(rbuf0 + i + 16u, s0);
-        _mm256_store_ps(rbuf1 + i + 16u, s1);
-        qv = _mm256_load_ps(qh + i + 16u);
-        o2 = _mm256_fmadd_ps(s0, qv, o2);
-        u2 = _mm256_fmadd_ps(s1, qv, u2);
-
-        kv = _mm256_load_ps(kh_p + i + 24u);
-        s0 = _mm256_fmadd_ps(vd0, kv, _mm256_load_ps(rbuf0 + i + 24u));
-        s1 = _mm256_fmadd_ps(vd1, kv, _mm256_load_ps(rbuf1 + i + 24u));
-        _mm256_store_ps(rbuf0 + i + 24u, s0);
-        _mm256_store_ps(rbuf1 + i + 24u, s1);
-        qv = _mm256_load_ps(qh + i + 24u);
-        o3 = _mm256_fmadd_ps(s0, qv, o3);
-        u3 = _mm256_fmadd_ps(s1, qv, u3);
-      }
-      out_pack[k][j + 0u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3))) *
-          QWEN_DN_SCALE;
-      out_pack[k][j + 1u] =
-          hsum8_ps(_mm256_add_ps(_mm256_add_ps(u0, u1), _mm256_add_ps(u2, u3))) *
-          QWEN_DN_SCALE;
+      float o0, o1;
+      dn_update_out_2rows_avx2(rbuf0, rbuf1, kh_p, qh, vd0, vd1, &o0, &o1);
+      out_pack[k][j + 0u] = o0 * QWEN_DN_SCALE;
+      out_pack[k][j + 1u] = o1 * QWEN_DN_SCALE;
     }
     if (M_dst) {
       float *drow0 = M_dst + (size_t)j * QWEN_SSM_STATE;

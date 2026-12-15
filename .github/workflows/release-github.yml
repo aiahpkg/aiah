@@ -79,7 +79,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "cut_release=$cut_release" >> "$GITHUB_OUTPUT"
 
-      - name: Verify release provenance before minting the release token
+      - name: Verify release provenance
         id: preflight
         env:
           RELEASE_CHECK_TOKEN: ${{ github.token }}
@@ -96,15 +96,6 @@ jobs:
         run: |
           echo "Dry-run only (release=false): would cut GitHub release ${RELEASE_TAG} at ${RELEASE_SHA}."
 
-      - uses: actions/create-github-app-token@29824e69f54612133e76f7eaac726eef6c875baf
-        id: app
-        continue-on-error: true
-        if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
-        with:
-          app-id: ${{ vars.AIAH_RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
-          permission-contents: write
-
       - name: Recheck the tag and CI immediately before release
         id: boundary
         if: steps.target.outputs.cut_release == 'true' && steps.preflight.outputs.existing != 'true'
@@ -118,7 +109,7 @@ jobs:
       - name: Create GitHub release
         if: steps.target.outputs.cut_release == 'true' && steps.boundary.outcome == 'success' && steps.boundary.outputs.existing == 'false'
         env:
-          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_CHECK_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}

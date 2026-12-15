@@ -312,7 +312,30 @@ describe('GGUF tokenizer (Qwen3.5 GPT-2 BPE and SentencePiece)', () => {
 
 describe('WebGPU Qwen3.5 shaders and autoregressive decode loop', () => {
   it('builds attention, DeltaNet, conv1d, SwiGLU, residual add, and argmax WGSL shaders', () => {
-    expect(buildAttentionShader()).toContain('use_gate')
+    const attention = buildAttentionShader()
+    expect(attention).toContain('use_gate')
+    // Must stride over head_dim in chunks of workgroup_size(64) so head_dim > 64 (e.g. 256/512) writes every output lane.
+    expect(attention).toContain('@workgroup_size(64)')
+    expect(attention).toContain(
+      'if (head >= params.num_heads || lid.x >= params.head_dim) { return; }',
+    )
+    expect(attention).toContain(
+      'for (var d = lid.x; d < params.head_dim; d = d + 64u)',
+    )
+    expect(attention).not.toContain('workgroupBarrier()')
+    // Verify the 64-lane stride loop visits every dimension 0..head_dim-1 exactly once across all head_dim values.
+    for (const headDim of [16, 64, 80, 256, 512]) {
+      const visits = Array.from({ length: headDim }, () => 0)
+      for (let lid = 0; lid < 64; lid++) {
+        if (lid >= headDim) {
+          continue
+        }
+        for (let d = lid; d < headDim; d += 64) {
+          visits[d] = (visits[d] ?? 0) + 1
+        }
+      }
+      expect(visits.every(count => count === 1)).toBe(true)
+    }
     expect(buildDeltaNetShader()).toContain('state_mat')
     expect(buildConv1dSiluShader()).toContain('conv_state')
     expect(buildSwiGluShader()).toContain('exp(-x)')
