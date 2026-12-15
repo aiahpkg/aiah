@@ -1,10 +1,18 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
+  archivePublishNpmJournal,
   extractStageIds,
+  npmPublishJournalPath,
   parsePublishNpmArgs,
   type PublishNpmDeps,
+  type PublishNpmJournal,
+  readPublishNpmJournal,
   resolveNextVersion,
   runPublishNpm,
+  writePublishNpmJournal,
 } from '../../../scripts/publish-npm.mts'
 
 describe('publish-npm orchestrator', () => {
@@ -15,7 +23,6 @@ describe('publish-npm orchestrator', () => {
         distTag: 'latest',
         dryRun: true,
         skipBump: false,
-        finish: false,
         repo: 'aiahpkg/aiah',
         ref: 'main',
       },
@@ -82,11 +89,15 @@ describe('publish-npm orchestrator', () => {
       ],
     ])
     const commands: string[] = []
+    let approved = false
     const deps: PublishNpmDeps = {
       readText: p => files.get(p)!,
       writeText: (p, c) => files.set(p, c),
       run: (cmd, args) => {
         commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          approved = true
+        }
         if (cmd === 'git' && args[0] === 'rev-parse') {
           return 'a'.repeat(40)
         }
@@ -111,7 +122,7 @@ describe('publish-npm orchestrator', () => {
         }
         return ''
       },
-      verifyRegistry: async () => true,
+      verifyRegistry: async () => approved,
       sleep: async () => {},
       log: () => {},
     }
@@ -161,11 +172,15 @@ describe('publish-npm orchestrator', () => {
       ],
     ])
     const commands: string[] = []
+    let approved = false
     const deps: PublishNpmDeps = {
       readText: p => files.get(p)!,
       writeText: (p, c) => files.set(p, c),
       run: (cmd, args) => {
         commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          approved = true
+        }
         if (cmd === 'git' && args[0] === 'rev-parse') {
           return 'b'.repeat(40)
         }
@@ -189,7 +204,7 @@ describe('publish-npm orchestrator', () => {
         }
         return ''
       },
-      verifyRegistry: async pkg => pkg !== '@aiah/node',
+      verifyRegistry: async pkg => approved && pkg !== '@aiah/node',
       sleep: async () => {},
       log: () => {},
     }
@@ -208,11 +223,15 @@ describe('publish-npm orchestrator', () => {
       ],
     ])
     const commands: string[] = []
+    let approved = false
     const deps: PublishNpmDeps = {
       readText: p => files.get(p)!,
       writeText: (p, c) => files.set(p, c),
       run: (cmd, args) => {
         commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          approved = true
+        }
         if (cmd === 'git' && args[0] === 'rev-parse') {
           return 'c'.repeat(40)
         }
@@ -235,7 +254,7 @@ describe('publish-npm orchestrator', () => {
         }
         return ''
       },
-      verifyRegistry: async () => true,
+      verifyRegistry: async () => approved,
       sleep: async () => {},
       log: () => {},
     }
@@ -249,14 +268,17 @@ describe('publish-npm orchestrator', () => {
     )
   })
 
-  it('skips bump, CI, publish-npm, and approval when --finish is set', async () => {
+  it('auto-resumes from persisted journal with zero extra flags after 2FA pause', async () => {
     const files = new Map<string, string>([
       [
         'package.json',
-        JSON.stringify({ name: '@aiah/core', version: '0.2.1' }),
+        JSON.stringify({ name: '@aiah/core', version: '0.2.0' }),
       ],
     ])
-    const commands: string[] = []
+    let savedJournal: PublishNpmJournal | undefined
+    let archivedJournal: PublishNpmJournal | undefined
+    let liveOnNpm = false
+    let commands: string[] = []
     const deps: PublishNpmDeps = {
       readText: p => files.get(p)!,
       writeText: (p, c) => files.set(p, c),
@@ -279,21 +301,108 @@ describe('publish-npm orchestrator', () => {
             },
           ])
         }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          return '+ @aiah/core@0.2.1 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+        }
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          throw new Error('401 Unauthorized')
+        }
         return ''
       },
-      verifyRegistry: async () => true,
+      verifyRegistry: async () => liveOnNpm,
       sleep: async () => {},
       log: () => {},
+      readJournal: () => savedJournal,
+      writeJournal: j => {
+        savedJournal = j
+      },
+      archiveJournal: j => {
+        archivedJournal = j
+        savedJournal = undefined
+      },
     }
 
-    const res = await runPublishNpm(parsePublishNpmArgs(['--finish']), deps)
+    await expect(runPublishNpm(parsePublishNpmArgs([]), deps)).rejects.toThrow(
+      '401 Unauthorized',
+    )
+    expect(savedJournal?.targetVersion).toBe('0.2.1')
+    expect(savedJournal?.staged).toHaveLength(1)
+
+    // User approves in terminal; re-run `publish:npm` with no extra flags.
+    liveOnNpm = true
+    commands = []
+    const res = await runPublishNpm(parsePublishNpmArgs([]), deps)
     expect(res.version).toBe('0.2.1')
-    expect(res.staged).toEqual([])
     expect(commands.some(c => c.includes('ci.yml'))).toBe(false)
     expect(commands.some(c => c.includes('publish-npm.yml'))).toBe(false)
     expect(commands.some(c => c.startsWith('pnpm stage approve'))).toBe(false)
     expect(commands).toContain(
       'gh workflow run release-github.yml --repo aiahpkg/aiah --ref main -f tag=v0.2.1 -f release=true',
     )
+    expect(archivedJournal?.published).toBe(true)
+    expect(savedJournal).toBeUndefined()
+  })
+
+  it('refuses journal resume if HEAD or --release-as mismatches', async () => {
+    const journal: PublishNpmJournal = {
+      schemaVersion: 1,
+      coordinatorId: '11111111-1111-1111-1111-111111111111',
+      repository: 'aiahpkg/aiah',
+      ref: 'main',
+      distTag: 'latest',
+      targetVersion: '0.2.1',
+      releaseSha: 'e'.repeat(40),
+    }
+    const deps = (headSha: string): PublishNpmDeps => ({
+      readText: () => JSON.stringify({ name: '@aiah/core', version: '0.2.1' }),
+      writeText: () => {},
+      run: () => headSha,
+      verifyRegistry: async () => approved,
+      sleep: async () => {},
+      log: () => {},
+      readJournal: () => journal,
+    })
+
+    await expect(
+      runPublishNpm(parsePublishNpmArgs([]), deps('f'.repeat(40))),
+    ).rejects.toThrow('Active npm publish journal is bound to')
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', '0.2.2']),
+        deps('e'.repeat(40)),
+      ),
+    ).rejects.toThrow('Active npm publish journal is for v0.2.1')
+  })
+
+  it('persists, archives, and validates journal files on disk', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-journal-'))
+    try {
+      expect(readPublishNpmJournal(dir)).toBeUndefined()
+      const journal: PublishNpmJournal = {
+        schemaVersion: 1,
+        coordinatorId: '22222222-2222-2222-2222-222222222222',
+        repository: 'aiahpkg/aiah',
+        ref: 'main',
+        distTag: 'latest',
+        targetVersion: '0.2.2',
+        releaseSha: 'a'.repeat(40),
+        publishRunId: 123,
+      }
+      writePublishNpmJournal(journal, dir)
+      expect(readPublishNpmJournal(dir)).toEqual(journal)
+
+      const completed: PublishNpmJournal = { ...journal, published: true }
+      writePublishNpmJournal(completed, dir)
+      const archivePath = archivePublishNpmJournal(completed, dir)
+      expect(existsSync(archivePath)).toBe(true)
+      expect(readPublishNpmJournal(dir)).toBeUndefined()
+
+      writeFileSync(npmPublishJournalPath(dir), '{"schemaVersion": 99}', 'utf8')
+      expect(() => readPublishNpmJournal(dir)).toThrow(
+        'Npm publish journal is malformed',
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })
