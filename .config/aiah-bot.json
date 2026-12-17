@@ -51,7 +51,7 @@
     "structuredTasks": ["summarize", "triage", "commit-msg"]
   },
   "autoReview": {
-    "enabled": false,
+    "enabled": true,
     "outputTokens": 1024,
     "timeoutMs": 180000,
     "maxFiles": 25,
