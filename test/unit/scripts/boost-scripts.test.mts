@@ -54,6 +54,7 @@ import {
 import { REPO_ROOT } from '../../../scripts/paths/root.mts'
 import {
   collectReleaseStatus,
+  parseRemoteSemverTagMap,
   parseRemoteSemverTags,
 } from '../../../scripts/release-status.mts'
 
@@ -296,6 +297,44 @@ describe('scripts/release-status.mts', () => {
     expect(remoteAhead.ok).toBe(false)
     expect(remoteAhead.verdict).toBe('version-drift')
     expect(remoteAhead.driftErrors[0]).toContain('v0.2.3')
+
+    // Annotated remote tag resolves peeled commit SHA (^{}) and avoids stale local tag false bump-needed.
+    const tagMap = parseRemoteSemverTagMap(
+      [
+        'aaaa111\trefs/tags/v0.2.2',
+        'bbbb222\trefs/tags/v0.2.2^{}',
+        'cccc333\trefs/tags/metal-latest',
+      ].join('\n'),
+    )
+    expect(tagMap.get('v0.2.2')).toBe('bbbb222')
+    expect(tagMap.has('metal-latest')).toBe(false)
+
+    const usedRanges: string[] = []
+    const staleLocal = await collectReleaseStatus(
+      { root: dir },
+      {
+        fetchRegistryVersion: async () => '0.2.2',
+        runGit: args => {
+          if (args[0] === 'describe') {
+            return 'v0.2.1'
+          }
+          if (args[0] === 'ls-remote') {
+            return 'aaaa111\trefs/tags/v0.2.2\nbbbb222\trefs/tags/v0.2.2^{}\n'
+          }
+          if (args[0] === 'cat-file') {
+            return ''
+          }
+          if (args[0] === 'rev-list') {
+            usedRanges.push(args[2] ?? '')
+            return '0'
+          }
+          return ''
+        },
+      },
+    )
+    expect(staleLocal.verdict).toBe('up-to-date')
+    expect(staleLocal.remoteTagAhead).toBe(true)
+    expect(usedRanges).toContain('bbbb222..HEAD')
   })
 })
 
@@ -368,7 +407,16 @@ describe('scripts/bot/e2e.mts', () => {
       [
         'run list',
         JSON.stringify([
-          { databaseId: 4242, createdAt: '2023-11-14T22:13:20.000Z' },
+          {
+            databaseId: 4111,
+            createdAt: '2023-11-14T22:13:20.000Z',
+            event: 'pull_request',
+          },
+          {
+            databaseId: 4242,
+            createdAt: '2023-11-14T22:13:20.000Z',
+            event: 'issue_comment',
+          },
         ]),
       ],
       [
@@ -398,6 +446,11 @@ describe('scripts/bot/e2e.mts', () => {
     expect(report.runId).toBe(4242)
     expect(report.proofBadgePresent).toBe(true)
     expect(report.cleanedUp).toBe(true)
+    expect(
+      calls.some(
+        c => c.startsWith('run list') && c.includes('--event issue_comment'),
+      ),
+    ).toBe(true)
     expect(calls.some(c => c.startsWith('pr close 999'))).toBe(true)
     expect(calls.some(c => c.includes('--method DELETE'))).toBe(true)
 

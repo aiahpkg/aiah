@@ -143,25 +143,32 @@ async function waitForBotWorkflowRun(
         repo,
         '--workflow',
         workflow,
+        '--event',
+        'issue_comment',
         '--limit',
         '10',
         '--json',
-        'databaseId,createdAt,status',
+        'databaseId,createdAt,status,event',
       ],
       cwd,
     )
     const runs = JSON.parse(raw || '[]') as Array<{
       databaseId: number
       createdAt: string
+      event?: string
     }>
-    const matched = runs.find(r => r.createdAt >= startedAtIso)
+    const matched = runs.find(
+      r =>
+        (!r.event || r.event === 'issue_comment') &&
+        r.createdAt >= startedAtIso,
+    )
     if (matched) {
       return matched.databaseId
     }
     await sleep(3000)
   }
   throw new Error(
-    `Timed out waiting for ${workflow} run triggered after ${startedAtIso}.`,
+    `Timed out waiting for ${workflow} issue_comment run triggered after ${startedAtIso}.`,
   )
 }
 
@@ -381,7 +388,7 @@ export async function runBotE2e(
         branchCreated = true
       },
     )
-    const triggerIso = new Date(now() - 5000).toISOString()
+    const triggerIso = new Date(now() - 2000).toISOString()
     runCmd(
       'gh',
       ['pr', 'comment', String(prNumber), '--repo', repo, '--body', command],

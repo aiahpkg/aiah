@@ -396,6 +396,7 @@ function resolveRunId(
       root,
     )
   }
+  const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
   const out = runCmd(
     'gh',
     [
@@ -403,7 +404,7 @@ function resolveRunId(
       'list',
       '--workflow',
       workflow,
-      '--commit',
+      refFlag,
       refOrId,
       '--limit',
       '1',

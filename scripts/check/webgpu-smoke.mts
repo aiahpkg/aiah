@@ -535,21 +535,31 @@ async function run() {
     });
   }
 
-  // 7. Cooperative shared-memory GQA attention float64 + sentinel parity (head_dim=256 gated & head_dim=16 sliding window)
+  // 7. Cooperative shared-memory GQA attention float64 + sentinel parity (head_dim=256 gated, head_dim=16 sliding window, head_dim=640 multi-tile, non-pow2, seq_len=0, extreme scores)
   const attnVariant = variants.find(v => v.id === 'attention');
   if (attnVariant) {
-    const runAttnParity = async (label, numHeads, numKvHeads, headDim, seqLen, windowSize, useGate) => {
+    const runAttnParity = async (
+      label,
+      numHeads,
+      numKvHeads,
+      headDim,
+      seqLen,
+      windowSize,
+      useGate,
+      scoreAmp = 1,
+    ) => {
       const scale = 1 / Math.sqrt(headDim);
       const q = new Float32Array(numHeads * headDim);
-      const k = new Float32Array(seqLen * numKvHeads * headDim);
-      const v = new Float32Array(seqLen * numKvHeads * headDim);
+      const kvLen = Math.max(1, seqLen * numKvHeads * headDim);
+      const k = new Float32Array(kvLen);
+      const v = new Float32Array(kvLen);
       const g = new Float32Array(numHeads * headDim);
       for (let i = 0; i < q.length; i++) {
-        q[i] = Math.sin(i * 0.19 + 0.3) * 0.75;
+        q[i] = Math.sin(i * 0.19 + 0.3) * 0.75 * scoreAmp;
         g[i] = Math.cos(i * 0.23 - 0.5) * 1.5;
       }
-      for (let i = 0; i < k.length; i++) {
-        k[i] = Math.cos(i * 0.13 + 0.7) * 0.65;
+      for (let i = 0; i < seqLen * numKvHeads * headDim; i++) {
+        k[i] = Math.cos(i * 0.13 + 0.7) * 0.65 * scoreAmp;
         v[i] = Math.sin(i * 0.29 - 0.2) * 1.25;
       }
       const exp = new Float64Array(numHeads * headDim);
@@ -607,6 +617,9 @@ async function run() {
     await runAttnParity('attention_hd256_gated_f64_parity', 4, 2, 256, 16, 0, true);
     await runAttnParity('attention_hd16_window_f64_parity', 4, 2, 16, 12, 5, false);
     await runAttnParity('attention_hd640_multitile_f64_parity', 2, 1, 640, 8, 0, true);
+    await runAttnParity('attention_hd80_nonpow2_f64_parity', 2, 1, 80, 6, 10, false);
+    await runAttnParity('attention_seq0_zero_f64_parity', 2, 1, 64, 0, 0, true);
+    await runAttnParity('attention_extreme_scores_f64_parity', 2, 1, 128, 8, 0, false, 16);
   }
 
   const failedCount = shaders.filter(s => s.status === 'failed').length;

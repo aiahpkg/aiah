@@ -146,20 +146,56 @@ function readReleaseConfigTag(root: string): string | null {
 
 const SRC_RELEASE_PATHS = ['src/', 'packages/'] as const
 
-export function parseRemoteSemverTags(lsRemoteOutput: string): string[] {
-  const tags = new Set<string>()
+export function parseRemoteSemverTagMap(
+  lsRemoteOutput: string,
+): Map<string, string> {
+  const tagMap = new Map<string, string>()
   for (const rawLine of lsRemoteOutput.split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (!line || line.endsWith('^{}')) {
+    if (!line) {
       continue
     }
-    const match = /\brefs\/tags\/(v?\d+\.\d+\.\d+(?:[-+][^\s^]+)?)$/.exec(line)
-    const tag = match?.[1]
-    if (tag && semver.valid(tag)) {
-      tags.add(tag)
+    const match =
+      /^([0-9a-f]{7,40})\s+refs\/tags\/(v?\d+\.\d+\.\d+(?:[-+][^\s^]+)?)(\^\{\})?$/i.exec(
+        line,
+      )
+    const sha = match?.[1]
+    const tag = match?.[2]
+    const peeled = Boolean(match?.[3])
+    if (sha && tag && semver.valid(tag) && (peeled || !tagMap.has(tag))) {
+      tagMap.set(tag, sha)
     }
   }
-  return [...tags].toSorted((a, b) => semver.rcompare(a, b))
+  return tagMap
+}
+
+export function parseRemoteSemverTags(lsRemoteOutput: string): string[] {
+  return [...parseRemoteSemverTagMap(lsRemoteOutput).keys()].toSorted((a, b) =>
+    semver.rcompare(a, b),
+  )
+}
+
+function readLatestLocalSemverTag(
+  root: string,
+  runGit: (args: readonly string[], cwd: string) => string,
+): string | null {
+  try {
+    const tag = runGit(
+      ['describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*'],
+      root,
+    )
+    if (tag) {
+      return tag
+    }
+  } catch {
+    // Fall back to unfiltered tag lookup when no v* tags match.
+  }
+  try {
+    const tag = runGit(['describe', '--tags', '--abbrev=0'], root)
+    return tag || null
+  } catch {
+    return null
+  }
 }
 
 function inspectRemoteTags(
@@ -170,43 +206,77 @@ function inspectRemoteTags(
   runGit: (args: readonly string[], cwd: string) => string,
 ): {
   latestRemoteTag: string | null
+  latestRemoteTagSha: string | null
   remoteTagExists: boolean
   remoteTagAhead: boolean
 } {
   if (offline) {
     return {
       latestRemoteTag: null,
+      latestRemoteTagSha: null,
       remoteTagExists: false,
       remoteTagAhead: false,
     }
   }
   try {
     const raw = runGit(['ls-remote', '--tags', 'origin'], root)
-    const remoteTags = parseRemoteSemverTags(raw)
+    const tagMap = parseRemoteSemverTagMap(raw)
+    const remoteTags = [...tagMap.keys()].toSorted((a, b) =>
+      semver.rcompare(a, b),
+    )
     const latestRemoteTag = remoteTags[0] ?? null
+    const latestRemoteTagSha = latestRemoteTag
+      ? (tagMap.get(latestRemoteTag) ?? null)
+      : null
     const expectedTag = `v${rootVersion}`
     const remoteTagExists = remoteTags.includes(expectedTag)
     const remoteTagAhead =
       latestRemoteTag !== null &&
       (latestGitTag === null ||
+        !semver.valid(latestGitTag) ||
         (Boolean(semver.valid(latestRemoteTag)) &&
-          Boolean(semver.valid(latestGitTag)) &&
           semver.gt(latestRemoteTag, latestGitTag)))
-    return { latestRemoteTag, remoteTagExists, remoteTagAhead }
+    return {
+      latestRemoteTag,
+      latestRemoteTagSha,
+      remoteTagExists,
+      remoteTagAhead,
+    }
   } catch {
     return {
       latestRemoteTag: null,
+      latestRemoteTagSha: null,
       remoteTagExists: false,
       remoteTagAhead: false,
     }
   }
 }
 
+function resolveHistoryBaseRef(
+  root: string,
+  latestGitTag: string | null,
+  remote: {
+    latestRemoteTagSha: string | null
+    remoteTagAhead: boolean
+  },
+  runGit: (args: readonly string[], cwd: string) => string,
+): string | null {
+  if (remote.remoteTagAhead && remote.latestRemoteTagSha) {
+    try {
+      runGit(['cat-file', '-e', `${remote.latestRemoteTagSha}^{commit}`], root)
+      return remote.latestRemoteTagSha
+    } catch {
+      // Remote tag commit is not fetched locally; fall back to local tag.
+    }
+  }
+  return latestGitTag
+}
+
 function inspectGitHistory(
   root: string,
+  baseRef: string | null,
   runGit: (args: readonly string[], cwd: string) => string,
 ): {
-  latestGitTag: string | null
   commitsSinceTag: number
   srcCommitsSinceTag: number
   nonSrcCommitsSinceTag: number
@@ -214,17 +284,8 @@ function inspectGitHistory(
   srcCommits: string[]
   nonSrcCommits: string[]
 } {
-  let latestGitTag: string | null = null
   try {
-    const tag = runGit(['describe', '--tags', '--abbrev=0'], root)
-    if (tag) {
-      latestGitTag = tag
-    }
-  } catch {
-    latestGitTag = null
-  }
-  try {
-    const range = latestGitTag ? `${latestGitTag}..HEAD` : 'HEAD'
+    const range = baseRef ? `${baseRef}..HEAD` : 'HEAD'
     const log = runGit(['log', '--oneline', '--max-count=20', range], root)
     const lines = log ? log.split('\n').filter(Boolean) : []
     const countRaw = runGit(['rev-list', '--count', range], root)
@@ -274,7 +335,6 @@ function inspectGitHistory(
       commitsSinceTag - srcCommitsSinceTag,
     )
     return {
-      latestGitTag,
       commitsSinceTag,
       srcCommitsSinceTag,
       nonSrcCommitsSinceTag,
@@ -284,7 +344,6 @@ function inspectGitHistory(
     }
   } catch {
     return {
-      latestGitTag,
       commitsSinceTag: 0,
       srcCommitsSinceTag: 0,
       nonSrcCommitsSinceTag: 0,
@@ -489,14 +548,21 @@ export async function collectReleaseStatus(
   ) as { version?: string }
   const rootVersion = rootPkg.version ?? '0.0.0'
   const releaseTag = readReleaseConfigTag(root)
-  const history = inspectGitHistory(root, runGit)
+  const latestGitTag = readLatestLocalSemverTag(root, runGit)
   const remote = inspectRemoteTags(
     root,
     offline,
     rootVersion,
-    history.latestGitTag,
+    latestGitTag,
     runGit,
   )
+  const historyBaseRef = resolveHistoryBaseRef(
+    root,
+    latestGitTag,
+    remote,
+    runGit,
+  )
+  const history = inspectGitHistory(root, historyBaseRef, runGit)
   const driftErrors = collectDriftErrors(
     manifests,
     rootVersion,
@@ -528,7 +594,7 @@ export async function collectReleaseStatus(
     summary,
     rootVersion,
     releaseTag,
-    latestGitTag: history.latestGitTag,
+    latestGitTag,
     latestRemoteTag: remote.latestRemoteTag,
     remoteTagExists: remote.remoteTagExists,
     remoteTagAhead: remote.remoteTagAhead,
