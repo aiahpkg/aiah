@@ -104,7 +104,6 @@ export async function safeDelete(
       maxRetries: options?.maxRetries ?? 3,
       recursive: options?.recursive ?? true,
       retryDelay: options?.retryDelay ?? 200,
-      signal: options?.signal,
     })
   }
 }

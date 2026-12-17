@@ -11,7 +11,16 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Execute ship repair workflow stages (prompt, prompt-change, materialize, validate, publish).',
+  help: 'Usage: node scripts/ship/repair/index.mts <prompt|prompt-change|materialize|validate|publish>',
+  category: 'ship',
+  tags: ['ship', 'repair', 'workflow', 'pr'],
+}
 import { resolveReviewRefs } from '../../pullfrog/review-workflow.mts'
 import {
   collectVerifiedFindings,
@@ -315,9 +324,10 @@ export function replacementPatch(
     'Replacement text exceeds the size limit',
   )
   const source = git(cwd, ['show', `${plan.head}:${plan.path}`])
-  const first = source.indexOf(change.before)
+  const beforeText = String(change.before)
+  const first = source.indexOf(beforeText)
   assert(
-    first >= 0 && source.indexOf(change.before, first + 1) < 0,
+    first >= 0 && source.indexOf(beforeText, first + 1) < 0,
     'Before text must occur exactly once in approved HEAD source',
   )
   const patch = withRepairTree(cwd, plan.head, checkout => {
@@ -325,7 +335,7 @@ export function replacementPatch(
       join(checkout, plan.path),
       source.slice(0, first) +
         change.after +
-        source.slice(first + change.before.length),
+        source.slice(first + beforeText.length),
     )
     return git(checkout, ['diff', '--', plan.path])
   })
@@ -636,5 +646,5 @@ export async function main(
 }
 
 if (isMainModule(import.meta.url)) {
-  await main()
+  await runMain(() => main(), SCRIPT_META)
 }

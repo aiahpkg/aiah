@@ -154,7 +154,7 @@ export function preflightDestinations(records: readonly MappedRecord[]): void {
 
 export function assertDestinationType(
   record: MappedRecord,
-  info: ReturnType<typeof lstatSync>,
+  info: NonNullable<ReturnType<typeof lstatSync>>,
 ): void {
   if (record.type === 'directory' && !info.isDirectory()) {
     throw new Error(

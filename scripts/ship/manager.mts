@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Inspect ship maintenance queue, weekly runner budget, and emit GitHub Actions outputs/summary.',
+  help: 'Usage: node scripts/ship/manager.mts',
+  category: 'ship',
+  tags: ['ship', 'manager', 'queue', 'budget', 'ci'],
+}
 import { ghJson, isManagedBranch } from './control.mts'
 import { budgetAllows, runnerMinutes } from './budget.mts'
 import { parseRepairIssue, type RepairIssue } from './dispatch.mts'
@@ -54,7 +63,7 @@ export function nextWork(
         parseRepairIssue({
           ...issue,
           labels: issue.labels ?? [],
-        } as RepairIssue) !== undefined
+        } as unknown as RepairIssue) !== undefined
       )
     }),
   )
@@ -104,66 +113,69 @@ export function inspectQueue(
 }
 
 if (isMainModule(import.meta.url)) {
-  const {
-    GH_TOKEN = '',
-    GITHUB_REPOSITORY = '',
-    GITHUB_STEP_SUMMARY,
-    GITHUB_OUTPUT,
-  } = process.env
-  assert(
-    GH_TOKEN && GITHUB_REPOSITORY && GITHUB_STEP_SUMMARY && GITHUB_OUTPUT,
-    'Expected repository credentials and Actions output files',
-  )
-  const work = inspectQueue(
-    GITHUB_REPOSITORY,
-    GH_TOKEN,
-    process.cwd(),
-    process.env.SHIP_DEFAULT_BRANCH,
-  )
-  let usage = 'unavailable'
-  let allowed = false
-  let cost = 'unavailable'
-  if (process.env.SHIP_WEEKLY_MINUTES) {
-    try {
-      const used = runnerMinutes(GITHUB_REPOSITORY, GH_TOKEN)
-      usage = String(used)
-      allowed = budgetAllows(
-        process.env.SHIP_WEEKLY_MINUTES,
-        used,
-        Number(process.env.SHIP_RESERVED_MINUTES ?? 40),
-      )
-    } catch {
-      // An unreadable budget never makes a scheduled write eligible.
-    }
-  }
-  if (usage !== 'unavailable') {
-    try {
-      const recent = ghJson<QueueItem[]>(
-        `repos/${GITHUB_REPOSITORY}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
-        GH_TOKEN,
-      )
-      if (recent.length < 100) {
-        const merged = mergedThisWeek(recent, Date.now())
-        cost = merged
-          ? (Number(usage) / merged).toFixed(1)
-          : 'no bot PRs merged this week'
+  // oxlint-disable-next-line complexity -- CLI entrypoint reporting weekly budget and queue state.
+  void runMain(() => {
+    const {
+      GH_TOKEN = '',
+      GITHUB_REPOSITORY = '',
+      GITHUB_STEP_SUMMARY,
+      GITHUB_OUTPUT,
+    } = process.env
+    assert(
+      GH_TOKEN && GITHUB_REPOSITORY && GITHUB_STEP_SUMMARY && GITHUB_OUTPUT,
+      'Expected repository credentials and Actions output files',
+    )
+    const work = inspectQueue(
+      GITHUB_REPOSITORY,
+      GH_TOKEN,
+      process.cwd(),
+      process.env.SHIP_DEFAULT_BRANCH,
+    )
+    let usage = 'unavailable'
+    let allowed = false
+    let cost = 'unavailable'
+    if (process.env.SHIP_WEEKLY_MINUTES) {
+      try {
+        const used = runnerMinutes(GITHUB_REPOSITORY, GH_TOKEN)
+        usage = String(used)
+        allowed = budgetAllows(
+          process.env.SHIP_WEEKLY_MINUTES,
+          used,
+          Number(process.env.SHIP_RESERVED_MINUTES ?? 40),
+        )
+      } catch {
+        // An unreadable budget never makes a scheduled write eligible.
       }
-    } catch {
-      // This read does not affect the runner-minute cap.
     }
-  }
-  appendFileSync(GITHUB_OUTPUT, `budget=${allowed}\n`)
-  appendFileSync(GITHUB_OUTPUT, `kind=${work.kind}\n`)
-  if ('number' in work) {
-    appendFileSync(GITHUB_OUTPUT, `issue=${work.number}\n`)
-  }
-  const target = 'number' in work ? ` #${work.number}` : ''
-  const draft =
-    work.kind === 'ci-intake'
-      ? `\n### Draft maintenance issue\n\n${work.draft.title}\n\n${work.draft.body}\n\nSearch key: \`${work.draft.key}\`.\n`
-      : ''
-  appendFileSync(
-    GITHUB_STEP_SUMMARY,
-    `## Aiah maintenance\n\nNext work is **${work.kind}**${target}.\n\nManaged runner minutes this week: ${usage}.\n\nRunner minutes per merged bot PR: ${cost}.\n${draft}`,
-  )
+    if (usage !== 'unavailable') {
+      try {
+        const recent = ghJson<QueueItem[]>(
+          `repos/${GITHUB_REPOSITORY}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
+          GH_TOKEN,
+        )
+        if (recent.length < 100) {
+          const merged = mergedThisWeek(recent, Date.now())
+          cost = merged
+            ? (Number(usage) / merged).toFixed(1)
+            : 'no bot PRs merged this week'
+        }
+      } catch {
+        // This read does not affect the runner-minute cap.
+      }
+    }
+    appendFileSync(GITHUB_OUTPUT, `budget=${allowed}\n`)
+    appendFileSync(GITHUB_OUTPUT, `kind=${work.kind}\n`)
+    if ('number' in work) {
+      appendFileSync(GITHUB_OUTPUT, `issue=${work.number}\n`)
+    }
+    const target = 'number' in work ? ` #${work.number}` : ''
+    const draft =
+      work.kind === 'ci-intake'
+        ? `\n### Draft maintenance issue\n\n${work.draft.title}\n\n${work.draft.body}\n\nSearch key: \`${work.draft.key}\`.\n`
+        : ''
+    appendFileSync(
+      GITHUB_STEP_SUMMARY,
+      `## Aiah maintenance\n\nNext work is **${work.kind}**${target}.\n\nManaged runner minutes this week: ${usage}.\n\nRunner minutes per merged bot PR: ${cost}.\n${draft}`,
+    )
+  }, SCRIPT_META)
 }

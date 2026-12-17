@@ -108,19 +108,7 @@ jobs:
         env:
           CACHE_HIT: ${{ steps.runtime.outputs.cache-hit }}
           CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}
-        run: |
-          if [[ $CACHE_HIT == true ]] && (cd prebake && test -x llama-server && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-            echo 'usable=true' >> "$GITHUB_OUTPUT"
-            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-          elif [[ $CACHE_HIT != true ]]; then
-            rm -rf -- prebake
-            echo 'usable=false' >> "$GITHUB_OUTPUT"
-            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-          else
-            rm -rf -- prebake
-            echo 'usable=false' >> "$GITHUB_OUTPUT"
-            echo "key=${CACHE_KEY}-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-          fi
+        run: node scripts/ci/prebake-workflow.mts verify-runtime
       - name: Build and verify the complete Aiah runtime
         if: steps.recovery-check.outputs.usable != 'true' && steps.runtime-check.outputs.usable != 'true'
         run: scripts/prebake/smolmaxxing.sh prebake
@@ -164,19 +152,7 @@ jobs:
           CACHE_HIT: ${{ steps.verified.outputs.cache-hit }}
           VERIFIED_KEY: ${{ steps.validation.outputs.key }}
           CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}
-        run: |
-          if [[ $CACHE_HIT == true ]] && [[ -f verified-prebake ]] && [[ $(cat verified-prebake) == "$VERIFIED_KEY" ]]; then
-            echo 'usable=true' >> "$GITHUB_OUTPUT"
-            echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-          else
-            rm -rf -- verified-prebake
-            echo 'usable=false' >> "$GITHUB_OUTPUT"
-            if [[ $CACHE_HIT == true ]]; then
-              echo "key=${CACHE_KEY}-recovery-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
-            else
-              echo "key=$CACHE_KEY" >> "$GITHUB_OUTPUT"
-            fi
-          fi
+        run: node scripts/ci/prebake-workflow.mts verify-validation
       - name: Validate cached runtime against the pinned model
         if: (steps.recovery-check.outputs.usable == 'true' || steps.runtime-check.outputs.usable == 'true') && steps.verified-recovery-check.outputs.usable != 'true' && steps.verified-check.outputs.usable != 'true'
         run: test/scripts/smolmaxxing-conformance.sh prebake/llama-server
@@ -224,21 +200,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUNTIME_KEY: ${{ needs.check-prebake-inputs.outputs.runtime-key }}
-        run: |
-          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
-          runtime="$REUSED_RUNTIME"
-          if [[ -z $runtime ]]; then
-            (cd prebake && sha256sum -c SHA256SUMS)
-            chmod +x prebake/llama-server
-            tag="$image:$GITHUB_SHA"
-            docker build --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --target runtime --label "io.aiah.runtime-inputs-sha256=$RUNTIME_KEY" -f scripts/prebake/runtime.Dockerfile -t "$tag" prebake
-            docker run --rm "$tag" --version
-            docker push "$tag"
-            runtime=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")
-          fi
-          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
-          echo "$runtime" >> "$GITHUB_STEP_SUMMARY"
+        run: node scripts/ci/prebake-workflow.mts publish
 
   smoke-image:
     needs: [check-prebake-inputs, publish-aiah-llama]

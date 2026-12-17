@@ -5,13 +5,13 @@
       "config.schema.json": "7259f5fc9c64265e3e58aafc2bfdc16865be2d40e8470db65312b388fc2dc21c"
     },
     "coverage/accumulate": {
-      "packages/check/coverage/accumulate.mts": "c46488a1097797aa6fede6875c2d761af8025872c793169a332653e6afa5368e",
+      "packages/check/coverage/accumulate.mts": "60d69a9ee6f29046a11b9ce729812b8c215a04823ee36a839fa9f51b3d5576f6",
       "packages/check/coverage/collect.mts": "9b8b1f3f3565b2b4f49d81179e281831b41404d7a2df471827a72bb8947ebe7d",
       "packages/check/coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
       "packages/check/coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
     },
     "coverage/badge": {
-      "packages/check/coverage/badge.mts": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
+      "packages/check/coverage/badge.mts": "5026303a3cb9f783bf7c4257558fc96069e321d0430e6967e8748f13527dbe82"
     },
     "repository/commands": {
       "packages/check/repo/commands.mts": "30c28109653c132f76ae6396f99fc75dd14e459bc517cea52d9a578426f4d0ee",
@@ -46,7 +46,7 @@
       "sha256": "7259f5fc9c64265e3e58aafc2bfdc16865be2d40e8470db65312b388fc2dc21c"
     },
     ".config/coverage/accumulate.mts": {
-      "sha256": "c46488a1097797aa6fede6875c2d761af8025872c793169a332653e6afa5368e"
+      "sha256": "60d69a9ee6f29046a11b9ce729812b8c215a04823ee36a839fa9f51b3d5576f6"
     },
     ".config/coverage/collect.mts": {
       "sha256": "9b8b1f3f3565b2b4f49d81179e281831b41404d7a2df471827a72bb8947ebe7d"
@@ -88,7 +88,7 @@
       "sha256": "93311efd491f1b484e62b47e9d9118ec29fb1a2ac02a746dc5b892ab590babfb"
     },
     ".vowen/scripts/coverage/badge.mts": {
-      "sha256": "880554685abce07b1d14ee91bc0d1c1be8d89f81c4e9cd70a07017b3058e3651"
+      "sha256": "5026303a3cb9f783bf7c4257558fc96069e321d0430e6967e8748f13527dbe82"
     },
     ".vowen/scripts/repository/deopt.mts": {
       "sha256": "6875cd14fd13f93bc7d0644c039a3f5899894f3ae96afa69c377b23f39be1113"

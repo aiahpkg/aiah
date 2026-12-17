@@ -117,7 +117,10 @@ export function avaEsmExpression(
 
 // oxlint-disable-next-line complexity -- reject side effects and recognize only one named arrow and its direct CommonJS export.
 export function readAvaFunction(source: string) {
-  const top = parse(source, 'index.js')?.body.filter(isNode) ?? []
+  const top =
+    (parse(source, 'index.js')?.body as unknown[] | undefined)?.filter(
+      isNode,
+    ) ?? []
   if (top.length === 1 && top[0]?.type === 'ExportDefaultDeclaration') {
     return readAvaEsm(source, top[0])
   }
@@ -395,7 +398,9 @@ export function avaWitnesses(
   test: string,
 ): ReturnType<typeof assertionWitnesses> {
   const implementation = readAvaFunction(source)
-  const top = parse(test, 'test.js')?.body.filter(isNode) ?? []
+  const top =
+    (parse(test, 'test.js')?.body as unknown[] | undefined)?.filter(isNode) ??
+    []
   if (!implementation || top.length < 3 || top.length > 10) {
     return []
   }

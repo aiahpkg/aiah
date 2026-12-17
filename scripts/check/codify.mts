@@ -18,35 +18,74 @@ import {
 import { releaseChecks } from '../../.vowen/scripts/repository/checks.mts'
 import { isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
+import {
+  BADGE_ASSET_PATH,
+  BADGE_PLACEHOLDER,
+  coverageBadgeRef,
+  coverageBadgeSvg,
+  findCoverageBadgeReferences,
+  hasUnrecognizedCoverageBadge,
+  isPublishedPackage,
+  parseBadgeSvgValue,
+  readmeBadgeForm,
+  repoGitHubSlug,
+} from '../_shared/coverage-badge.mts'
 import { parseMtpPin, verifyWeightPinCoupling } from '../boot/metal/stage.mts'
 import { verifyCatalogIntegrity } from '../catalog.mts'
 import { REPO_ROOT } from '../paths/root.mts'
+import {
+  checkBotConfigSync,
+  checkHooksIntegrity,
+  checkScriptMetaCoverage,
+  checkSiblingIsaParity,
+  checkThinWorkflows,
+  MAX_WORKFLOW_RUN_STEP_LINES,
+  SIBLING_ISA_ALLOWLIST,
+  SIBLING_ISA_KERNEL_FILES,
+} from './codify-extra.mts'
 
-export type LawId =
+export {
+  checkBotConfigSync,
+  checkHooksIntegrity,
+  checkScriptMetaCoverage,
+  checkSiblingIsaParity,
+  checkThinWorkflows,
+  MAX_WORKFLOW_RUN_STEP_LINES,
+  SIBLING_ISA_ALLOWLIST,
+  SIBLING_ISA_KERNEL_FILES,
+}
+
+export type CodifyCheckId =
   | 'pin-coupling'
   | 'release-sync'
   | 'formatter-guards'
   | 'lockfile-sync'
   | 'api-sync'
   | 'actions-sha-pin'
+  | 'coverage-badges'
   | 'catalog-sync'
+  | 'script-meta-coverage'
+  | 'bot-config-sync'
+  | 'thin-workflows'
+  | 'hooks-integrity'
+  | 'sibling-isa-parity'
 
-export interface LawResult {
-  readonly id: LawId
+export interface CodifyCheckResult {
+  readonly id: CodifyCheckId
   readonly ok: boolean
   readonly summary: string
   readonly errors: readonly string[]
 }
 
-export interface LawReport {
+export interface CodifyReport {
   readonly ok: boolean
   readonly durationMs: number
-  readonly checks: readonly LawResult[]
+  readonly checks: readonly CodifyCheckResult[]
 }
 
-export interface LawRunOptions {
+export interface CodifyRunOptions {
   readonly root?: string | undefined
-  readonly only?: readonly LawId[] | undefined
+  readonly only?: readonly CodifyCheckId[] | undefined
   readonly changedFiles?: readonly string[] | undefined
 }
 
@@ -54,6 +93,9 @@ const SHA256_RE = /^[0-9a-f]{64}$/
 const SHA40_RE = /^[0-9a-f]{40}$/
 const ACTION_PIN_RE =
   /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[^\s@]+)?@[0-9a-f]{40}$/
+const SVG_SCRIPT_RE = /<script\b/iu
+const SVG_JS_URI_RE = /\bjavascript\s*:/iu
+const SVG_EVENT_HANDLER_RE = /\son[a-z]+\s*=/iu
 
 export const REQUIRED_OXFMT_IGNORES = [
   '*.c',
@@ -122,7 +164,7 @@ function readMtpPinSha256(
   return { hasMtpPin: true, expectedMtpPinSha256 }
 }
 
-export function checkPinCoupling(root = REPO_ROOT): LawResult {
+export function checkPinCoupling(root = REPO_ROOT): CodifyCheckResult {
   const errors: string[] = []
   const guestPinPath = path.resolve(root, 'scripts/boot/metal/guest.pin')
   const modelPinPath = path.resolve(root, 'scripts/smolmaxxing/model.pin')
@@ -230,7 +272,7 @@ function checkWorkspacePackageVersions(
   return errors
 }
 
-export function checkReleaseSync(root = REPO_ROOT): LawResult {
+export function checkReleaseSync(root = REPO_ROOT): CodifyCheckResult {
   const errors: string[] = [...releaseChecks(root, 'release')]
   const pkgPath = path.resolve(root, 'package.json')
   const releasePath = path.resolve(root, '.config/release.json')
@@ -307,7 +349,7 @@ function checkRepoCommandsFormatExtensions(repoCmdPath: string): string[] {
   return errors
 }
 
-export function checkFormatterGuards(root = REPO_ROOT): LawResult {
+export function checkFormatterGuards(root = REPO_ROOT): CodifyCheckResult {
   const errors: string[] = [
     ...checkIgnorePatternsFile(
       path.resolve(root, '.oxfmtrc.json'),
@@ -536,7 +578,7 @@ function validateAllDepSections(
   )
 }
 
-export function checkLockfileSync(root = REPO_ROOT): LawResult {
+export function checkLockfileSync(root = REPO_ROOT): CodifyCheckResult {
   const pkgPath = path.resolve(root, 'package.json')
   const lockPath = path.resolve(root, 'pnpm-lock.yaml')
   const missing = [
@@ -771,7 +813,7 @@ function validateApiDocsLinksAndTables(
 export function checkApiSync(
   root = REPO_ROOT,
   changedFiles?: readonly string[],
-): LawResult {
+): CodifyCheckResult {
   const errors: string[] = []
   const allExports = new Set<string>()
   const existingEntrypoints: string[] = []
@@ -917,7 +959,7 @@ function inspectWorkflowFileActions(
   )
 }
 
-export function checkActionsShaPins(root = REPO_ROOT): LawResult {
+export function checkActionsShaPins(root = REPO_ROOT): CodifyCheckResult {
   const errors: string[] = []
   const workflowFiles = [
     ...globSync('.github/workflows/*.{yml,yaml}', { cwd: root }),
@@ -939,7 +981,199 @@ export function checkActionsShaPins(root = REPO_ROOT): LawResult {
   }
 }
 
-export function checkCatalogSync(root = REPO_ROOT): LawResult {
+interface CoverageBadgeTarget {
+  readonly badgeRelPath: string
+  readonly readmeRelPath: string
+}
+
+function readmeMentionsCoverageBadge(readmePath: string): boolean {
+  if (!existsSync(readmePath)) {
+    return false
+  }
+  const readme = readFileSync(readmePath, 'utf8')
+  return (
+    readmeBadgeForm(readme) !== undefined ||
+    hasUnrecognizedCoverageBadge(readme)
+  )
+}
+
+function discoverCoverageBadgeTargets(root: string): CoverageBadgeTarget[] {
+  const targets: CoverageBadgeTarget[] = []
+  if (
+    existsSync(path.resolve(root, BADGE_ASSET_PATH)) ||
+    readmeMentionsCoverageBadge(path.resolve(root, 'README.md'))
+  ) {
+    targets.push({ badgeRelPath: BADGE_ASSET_PATH, readmeRelPath: 'README.md' })
+  }
+  const packagesDir = path.resolve(root, 'packages')
+  if (existsSync(packagesDir)) {
+    for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        continue
+      }
+      const badgeRelPath = `packages/${entry.name}/assets/coverage.svg`
+      const readmeRelPath = `packages/${entry.name}/README.md`
+      if (
+        existsSync(path.resolve(root, badgeRelPath)) ||
+        readmeMentionsCoverageBadge(path.resolve(root, readmeRelPath))
+      ) {
+        targets.push({ badgeRelPath, readmeRelPath })
+      }
+    }
+  }
+  return targets.toSorted((a, b) =>
+    a.badgeRelPath.localeCompare(b.badgeRelPath),
+  )
+}
+
+function validateSvgSafety(relPath: string, svg: string): string[] {
+  const errors: string[] = []
+  if (SVG_SCRIPT_RE.test(svg)) {
+    errors.push(`${relPath} contains a disallowed <script> tag.`)
+  }
+  if (SVG_JS_URI_RE.test(svg)) {
+    errors.push(`${relPath} contains a disallowed javascript: URI.`)
+  }
+  if (SVG_EVENT_HANDLER_RE.test(svg)) {
+    errors.push(`${relPath} contains a disallowed inline event handler.`)
+  }
+  return errors
+}
+
+function validateReadmeCoverageReference(
+  readmePath: string,
+  target: CoverageBadgeTarget,
+  svg: string,
+  slug: string | undefined,
+  skipRefCheck: boolean,
+): string[] {
+  if (!existsSync(readmePath)) {
+    return []
+  }
+  const errors: string[] = []
+  const readme = readFileSync(readmePath, 'utf8')
+  if (hasUnrecognizedCoverageBadge(readme)) {
+    errors.push(
+      `${target.readmeRelPath} contains an unrecognized coverage badge reference.`,
+    )
+  }
+  if (skipRefCheck) {
+    return errors
+  }
+  const expectedRef = coverageBadgeRef(
+    slug,
+    svg,
+    target.badgeRelPath,
+    target.readmeRelPath,
+  )
+  const refs = findCoverageBadgeReferences(readme)
+  if (!readme.includes(expectedRef)) {
+    errors.push(
+      `${target.readmeRelPath} coverage badge markup is out of sync; expected ${expectedRef}`,
+    )
+  } else if (refs.length !== 1 || refs[0] !== expectedRef) {
+    errors.push(
+      `${target.readmeRelPath} contains duplicate or stale coverage badge references (expected only ${expectedRef}).`,
+    )
+  }
+  return errors
+}
+
+function validateSingleCoverageBadge(
+  root: string,
+  target: CoverageBadgeTarget,
+  slug: string | undefined,
+  skipRefCheck: boolean,
+): string[] {
+  const errors: string[] = []
+  const svgPath = path.resolve(root, target.badgeRelPath)
+  const readmePath = path.resolve(root, target.readmeRelPath)
+  if (!existsSync(svgPath)) {
+    if (
+      existsSync(readmePath) &&
+      hasUnrecognizedCoverageBadge(readFileSync(readmePath, 'utf8'))
+    ) {
+      errors.push(
+        `${target.readmeRelPath} contains an unrecognized coverage badge reference.`,
+      )
+    }
+    errors.push(
+      `${target.readmeRelPath} references a coverage badge but ${target.badgeRelPath} does not exist.`,
+    )
+    return errors
+  }
+  const svg = readFileSync(svgPath, 'utf8')
+  errors.push(...validateSvgSafety(target.badgeRelPath, svg))
+
+  const value = parseBadgeSvgValue(svg)
+  if (value === undefined) {
+    errors.push(
+      `${target.badgeRelPath} is not a Vowen-aligned coverage badge (expected aria-label="Coverage: <N>%").`,
+    )
+    return errors
+  }
+  let expectedSvg: string
+  if (value === BADGE_PLACEHOLDER) {
+    expectedSvg = coverageBadgeSvg(undefined)
+  } else {
+    const parsedPct = Number.parseInt(value, 10)
+    if (!Number.isInteger(parsedPct) || parsedPct < 0 || parsedPct > 100) {
+      errors.push(
+        `${target.badgeRelPath} has out-of-range coverage percentage "${value}" (expected 0%..100%).`,
+      )
+      return errors
+    }
+    expectedSvg = coverageBadgeSvg(parsedPct)
+  }
+  if (svg !== expectedSvg) {
+    errors.push(
+      `${target.badgeRelPath} does not match canonical Vowen coverage badge SVG formatting.`,
+    )
+  }
+
+  errors.push(
+    ...validateReadmeCoverageReference(
+      readmePath,
+      target,
+      svg,
+      slug,
+      skipRefCheck,
+    ),
+  )
+  return errors
+}
+
+export function checkCoverageBadges(root = REPO_ROOT): CodifyCheckResult {
+  const targets = discoverCoverageBadgeTargets(root)
+  const published = isPublishedPackage(root)
+  const slug = published ? repoGitHubSlug(root) : undefined
+  const missingPublishedSlug = published && slug === undefined
+  const errors: string[] = []
+
+  if (targets.length > 0 && missingPublishedSlug) {
+    errors.push(
+      'package.json is publishable but missing a GitHub repository slug for raw.githubusercontent.com coverage badge URLs.',
+    )
+  }
+
+  for (const target of targets) {
+    errors.push(
+      ...validateSingleCoverageBadge(root, target, slug, missingPublishedSlug),
+    )
+  }
+
+  return {
+    id: 'coverage-badges',
+    ok: errors.length === 0,
+    summary:
+      errors.length === 0
+        ? `${targets.length} Vowen-aligned coverage badge(s) and README reference(s) verified.`
+        : `${errors.length} coverage badge alignment violation(s).`,
+    errors,
+  }
+}
+
+export function checkCatalogSync(root = REPO_ROOT): CodifyCheckResult {
   const errors = verifyCatalogIntegrity(root)
   return {
     id: 'catalog-sync',
@@ -952,19 +1186,25 @@ export function checkCatalogSync(root = REPO_ROOT): LawResult {
   }
 }
 
-export const ALL_LAW_IDS: readonly LawId[] = [
+export const ALL_CODIFY_IDS: readonly CodifyCheckId[] = [
   'pin-coupling',
   'release-sync',
   'formatter-guards',
   'lockfile-sync',
   'api-sync',
   'actions-sha-pin',
+  'coverage-badges',
   'catalog-sync',
+  'script-meta-coverage',
+  'bot-config-sync',
+  'thin-workflows',
+  'hooks-integrity',
+  'sibling-isa-parity',
 ]
 
-const LAW_RUNNERS: Record<
-  LawId,
-  (root: string, changedFiles?: readonly string[]) => LawResult
+const CODIFY_RUNNERS: Record<
+  CodifyCheckId,
+  (root: string, changedFiles?: readonly string[]) => CodifyCheckResult
 > = {
   'pin-coupling': root => checkPinCoupling(root),
   'release-sync': root => checkReleaseSync(root),
@@ -972,15 +1212,21 @@ const LAW_RUNNERS: Record<
   'lockfile-sync': root => checkLockfileSync(root),
   'api-sync': (root, changedFiles) => checkApiSync(root, changedFiles),
   'actions-sha-pin': root => checkActionsShaPins(root),
+  'coverage-badges': root => checkCoverageBadges(root),
   'catalog-sync': root => checkCatalogSync(root),
+  'script-meta-coverage': root => checkScriptMetaCoverage(root),
+  'bot-config-sync': root => checkBotConfigSync(root),
+  'thin-workflows': root => checkThinWorkflows(root),
+  'hooks-integrity': root => checkHooksIntegrity(root),
+  'sibling-isa-parity': root => checkSiblingIsaParity(root),
 }
 
-export function runLawChecks(options: LawRunOptions = {}): LawReport {
+export function runCodifyChecks(options: CodifyRunOptions = {}): CodifyReport {
   const startedAt = performance.now()
   const root = options.root ?? REPO_ROOT
-  const selectedIds = options.only?.length ? options.only : ALL_LAW_IDS
+  const selectedIds = options.only?.length ? options.only : ALL_CODIFY_IDS
   const checks = selectedIds.map(id =>
-    LAW_RUNNERS[id](root, options.changedFiles),
+    CODIFY_RUNNERS[id](root, options.changedFiles),
   )
   return {
     ok: checks.every(c => c.ok),
@@ -1005,42 +1251,56 @@ function getStagedFiles(root: string): string[] {
   }
 }
 
-function parseOnlyIds(raw: string | undefined): LawId[] | undefined {
-  if (!raw) {
+function parseOnlyIds(raw: string | undefined): CodifyCheckId[] | undefined {
+  if (raw === undefined) {
     return undefined
   }
   const ids = raw
     .split(',')
     .map(part => part.trim())
     .filter(Boolean)
-  const valid = new Set<string>(ALL_LAW_IDS)
+  if (ids.length === 0) {
+    throw new Error(
+      `Flag --only requires at least one codify check id. Valid checks: ${ALL_CODIFY_IDS.join(', ')}`,
+    )
+  }
+  const valid = new Set<string>(ALL_CODIFY_IDS)
   for (const id of ids) {
     if (!valid.has(id)) {
       throw new Error(
-        `Unknown law check "${id}". Valid checks: ${ALL_LAW_IDS.join(', ')}`,
+        `Unknown codify check "${id}". Valid checks: ${ALL_CODIFY_IDS.join(', ')}`,
       )
     }
   }
-  return ids as LawId[]
+  return ids as CodifyCheckId[]
 }
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Enforce Aiah code-as-law guardrails (weight pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, and script catalog).',
+    'Enforce all 13 Aiah codify guardrails (weight pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows, hooks integrity, and sibling ISA parity).',
   help: [
-    'Usage: pnpm run check:law [--only <id[,id...]>] [--staged] [--list] [--json]',
+    'Usage: pnpm run check:codify [--only <id[,id...]>] [--staged] [--list|--list-checks] [--json]',
     '',
     'Checks:',
-    '  pin-coupling       Verify model.pin + mtp.pin + guest.pin coupling',
-    '  release-sync       Verify .config/release.json and workspace versions match package.json',
-    '  formatter-guards   Verify .oxfmtrc.json / .oxlintrc.json protect C/C++/asm/.inc/patches',
-    '  lockfile-sync      Verify package.json, pnpm-workspace.yaml catalog, and pnpm-lock.yaml match',
-    '  api-sync           Verify src/ public exports, Aiah env naming, docs/api.md links/tables, and staged src/docs/test coupling',
-    '  actions-sha-pin    Verify all external GitHub Actions are pinned to 40-char commit SHAs',
-    '  catalog-sync       Verify package.json scripts, SCRIPT_META, AGENTS.md, and .config/scripts-catalog.md',
+    '  pin-coupling          Verify model.pin + mtp.pin + guest.pin coupling',
+    '  release-sync          Verify .config/release.json and workspace versions match package.json',
+    '  formatter-guards      Verify .oxfmtrc.json / .oxlintrc.json protect C/C++/asm/.inc/patches',
+    '  lockfile-sync         Verify package.json, pnpm-workspace.yaml catalog, and pnpm-lock.yaml match',
+    '  api-sync              Verify src/ public exports, Aiah env naming, docs/api.md links/tables, and staged src/docs/test coupling',
+    '  actions-sha-pin       Verify all external GitHub Actions are pinned to 40-char commit SHAs',
+    '  coverage-badges       Verify Vowen-aligned coverage SVG badges and README raw-GitHub markup',
+    '  catalog-sync          Verify package.json scripts, SCRIPT_META, AGENTS.md, and .config/scripts-catalog.md',
+    '  script-meta-coverage  Verify all runnable CLI entrypoints under scripts/ use runMain and define static SCRIPT_META',
+    '  bot-config-sync       Validate .config/aiah-bot.json against schema and package.json scripts',
+    '  thin-workflows        Enforce <= 10-line inline run step budget across .github/workflows/*.yml',
+    '  hooks-integrity       Verify .git-hooks/{pre-commit,pre-push}, setup:hooks, and local git core.hooksPath',
+    '  sibling-isa-parity    Audit AVX2 <-> AVX-512 sibling kernel parity across core.h, qwen35.c, gemma4.c, and moe_model.c',
   ].join('\n'),
   category: 'check',
   tags: [
+    'codify',
+    'code-is-law',
+    'code-as-law',
     'law',
     'check',
     'pins',
@@ -1050,15 +1310,18 @@ export const SCRIPT_META: ScriptMeta = {
     'api',
     'actions',
     'sha',
+    'coverage',
+    'badge',
     'catalog',
   ],
   examples: [
-    'pnpm run check:law',
-    'pnpm run check:law --json',
-    'pnpm run check:law --only pin-coupling,release-sync',
-    'pnpm run check:law --staged',
+    'pnpm run check:codify',
+    'pnpm run check:codify --json',
+    'pnpm run check:codify --only pin-coupling,release-sync',
+    'pnpm run check:codify --staged',
+    'pnpm run check:codify --list-checks',
   ],
-  npmScript: 'check:law',
+  npmScript: 'check:codify',
   json: 'native',
 }
 
@@ -1068,26 +1331,27 @@ async function main(): Promise<number> {
       only: { type: 'string' },
       staged: { type: 'boolean', default: false },
       list: { type: 'boolean', default: false },
+      'list-checks': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
     strict: true,
     allowPositionals: false,
   })
 
-  if (values.list) {
+  if (values.list || values['list-checks']) {
     if (values.json) {
       process.stdout.write(
-        `${JSON.stringify({ laws: ALL_LAW_IDS }, null, 2)}\n`,
+        `${JSON.stringify({ checks: ALL_CODIFY_IDS }, null, 2)}\n`,
       )
     } else {
-      process.stdout.write(`${ALL_LAW_IDS.join('\n')}\n`)
+      process.stdout.write(`${ALL_CODIFY_IDS.join('\n')}\n`)
     }
     return 0
   }
 
   const only = parseOnlyIds(values.only)
   const changedFiles = values.staged ? getStagedFiles(REPO_ROOT) : undefined
-  const report = runLawChecks({ root: REPO_ROOT, only, changedFiles })
+  const report = runCodifyChecks({ root: REPO_ROOT, only, changedFiles })
 
   if (values.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
@@ -1102,7 +1366,7 @@ async function main(): Promise<number> {
     }
   }
   process.stdout.write(
-    `\nLaw check ${report.ok ? 'passed' : 'failed'} (${report.checks.filter(c => c.ok).length}/${report.checks.length} ok in ${report.durationMs}ms).\n`,
+    `\nCodify check ${report.ok ? 'passed' : 'failed'} (${report.checks.filter(c => c.ok).length}/${report.checks.length} ok in ${report.durationMs}ms).\n`,
   )
   return report.ok ? 0 : 1
 }

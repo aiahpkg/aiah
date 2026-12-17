@@ -3,7 +3,16 @@
 import assert from 'node:assert/strict'
 
 import { createLlamaServerBackend } from '../../../../src/backends/llama-server.mts'
-import { isMainModule } from '../../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Verify Pullfrog review client and native streaming against a loopback bare-metal adapter.',
+  help: 'Usage: node scripts/boot/metal/check/review.mts <http://127.0.0.1:PORT/v1> [--with-tools] [--batch-review]',
+  category: 'metal',
+  tags: ['metal', 'check', 'review', 'streaming', 'tools'],
+}
 import {
   askReviewer,
   reviewMessages,
@@ -84,7 +93,7 @@ export async function runReviewCheck(
       generated += chunk
     }
   } finally {
-    session.destroy()
+    session.destroy?.()
   }
   assert.equal(generated.trim(), 'OK')
 
@@ -128,35 +137,42 @@ export async function runBatchReviewCheck(base: string) {
 }
 
 if (isMainModule(import.meta.url)) {
-  const args = process.argv.slice(2)
-  const withTools = args.includes('--with-tools')
-  const batchReview = args.includes('--batch-review')
-  const positional = args.filter(
-    arg => arg !== '--with-tools' && arg !== '--batch-review',
-  )
-  const [base] = positional
-  if (!base || positional.length !== 1) {
-    throw new Error(
-      'check-review.mts http://127.0.0.1:PORT/v1 [--with-tools] [--batch-review]',
+  await runMain(async () => {
+    const args = process.argv.slice(2)
+    const withTools = args.includes('--with-tools')
+    const batchReview = args.includes('--batch-review')
+    const positional = args.filter(
+      arg => arg !== '--with-tools' && arg !== '--batch-review',
     )
-  }
-  let toolsPromise: Promise<typeof ToolsModule> | null = null
-  await runReviewCheck(
-    base,
-    withTools
-      ? {
-          onReviewStarted: () => {
-            toolsPromise = import('./tools.mts')
-            void toolsPromise.catch(() => {})
-          },
-        }
-      : undefined,
-  )
-  if (batchReview) {
-    await runBatchReviewCheck(base)
-  }
-  if (toolsPromise !== null) {
-    const { runToolsCheck } = await toolsPromise
-    await runToolsCheck(base)
-  }
+    const [base] = positional
+    if (!base || positional.length !== 1) {
+      throw new Error(
+        'check-review.mts http://127.0.0.1:PORT/v1 [--with-tools] [--batch-review]',
+      )
+    }
+    let toolsPromise: Promise<typeof ToolsModule> | null = null
+    const setToolsPromise = (p: Promise<typeof ToolsModule>) => {
+      toolsPromise = p
+    }
+    await runReviewCheck(
+      base,
+      withTools
+        ? {
+            onReviewStarted: () => {
+              const p = import('./tools.mts')
+              void p.catch(() => {})
+              setToolsPromise(p)
+            },
+          }
+        : undefined,
+    )
+    if (batchReview) {
+      await runBatchReviewCheck(base)
+    }
+    const pendingTools = toolsPromise as Promise<typeof ToolsModule> | null
+    if (pendingTools !== null) {
+      const { runToolsCheck } = await pendingTools
+      await runToolsCheck(base)
+    }
+  }, SCRIPT_META)
 }

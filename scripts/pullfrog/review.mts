@@ -4,7 +4,16 @@ import { execFileSync } from 'node:child_process'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { createRequire } from 'node:module'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run Pullfrog focused diff review with committed assertion verification and optional model diagnostics.',
+  help: 'Usage: node scripts/pullfrog/review.mts --base <sha> --head <sha> [--verify-only]',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'review', 'diff', 'assertions'],
+}
 import { readJsonResponse } from '../../src/json/response.mts'
 import { extractJsonFence } from '../../src/json/index.mts'
 import {
@@ -1138,5 +1147,5 @@ export async function main(args: string[], cwd = process.cwd()): Promise<void> {
 }
 
 if (isMainModule(import.meta.url)) {
-  await main(process.argv.slice(2))
+  await runMain(() => main(process.argv.slice(2)), SCRIPT_META)
 }

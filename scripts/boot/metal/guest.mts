@@ -1,3 +1,15 @@
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Stage, pull, or launch the freestanding bare-metal guest kernel VM for inference.',
+  help: 'Usage: node scripts/boot/metal/guest.mts <prepare|run> <guest-dir> [options]',
+  category: 'metal',
+  tags: ['metal', 'guest', 'kvm', 'qemu', 'vm', 'inference'],
+  passthroughArgs: true,
+}
+
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -3503,7 +3515,7 @@ async function runGuestVm(
   const saved = await resolveSavedModelDescriptor(dir)
   const file = await openModelFdForRun(
     saved.modelPath,
-    env.kvmFeatures.repackInPlace,
+    Boolean(env.kvmFeatures.repackInPlace),
     env.kvmFeatures.repackCachePath,
   )
   const tokenDir = await mkdtemp(join(tmpdir(), 'aiah-metal-'))
@@ -3653,10 +3665,6 @@ async function main(): Promise<void> {
   await runGuestVm(dir, input!, count, option, extra)
 }
 
-if (
-  process.argv[1] !== undefined &&
-  basename(SELF_FILE) === 'guest.mts' &&
-  resolve(process.argv[1]) === SELF_FILE
-) {
-  await main()
+if (basename(SELF_FILE) === 'guest.mts' && isMainModule(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
 }

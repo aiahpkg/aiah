@@ -18,7 +18,17 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Generate or update a pinned GGUF range manifest (model.pin / mtp.pin) from an immutable Hugging Face revision.',
+  help: 'Usage: node scripts/smolmaxxing/update-model.mts [--family <id>] [--pin FILE] [repo revision filename]',
+  category: 'metal',
+  tags: ['smolmaxxing', 'model', 'pin', 'gguf', 'update'],
+  passthroughArgs: true,
+}
 import { resolveQwen35QuantProfile } from '../boot/metal/serve/model-profile.mts'
 import {
   KeepAlivePool,
@@ -358,5 +368,5 @@ export async function main(
 }
 
 if (isMainModule(import.meta.url)) {
-  await main()
+  await runMain(() => main(), SCRIPT_META)
 }

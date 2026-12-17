@@ -2,7 +2,16 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Compute smolmaxxing prebake decision and runtime input digest for CI workflows.',
+  help: 'Usage: node scripts/prebake/check/inputs.mts',
+  category: 'check',
+  tags: ['prebake', 'inputs', 'smolmaxxing', 'docker', 'ci'],
+}
 
 // Keep the workflow path filter aligned with the exact tree comparison.
 export const prebakePaths = [
@@ -218,5 +227,5 @@ export function writePrebakeDecision(
 }
 
 if (isMainModule(import.meta.url)) {
-  writePrebakeDecision()
+  void runMain(() => writePrebakeDecision(), SCRIPT_META)
 }

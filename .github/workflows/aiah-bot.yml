@@ -92,14 +92,7 @@ jobs:
           PR_NUMBER: ${{ needs.gate.outputs.number }}
           BASE_SHA: ${{ needs.gate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
-        run: |
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
-          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
-          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
-          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
-          git cat-file -e "$HEAD_SHA^{commit}"
-          git cat-file -e "$BASE_SHA^{commit}"
+        run: node scripts/ci/bot-fetch-pr.mts
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
@@ -308,14 +301,7 @@ jobs:
           PR_NUMBER: ${{ needs.gate.outputs.number }}
           BASE_SHA: ${{ needs.gate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
-        run: |
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
-          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
-          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
-          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
-          git cat-file -e "$HEAD_SHA^{commit}"
-          git cat-file -e "$BASE_SHA^{commit}"
+        run: node scripts/ci/bot-fetch-pr.mts
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Download initial check result artifacts
         run: |

@@ -1,7 +1,16 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Create randomized canary index and fallback fixture files for Pullfrog smoke tests.',
+  help: 'Usage: node scripts/pullfrog/smoke/canary-fixture.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'smoke', 'canary', 'fixture'],
+}
 
 export const CANARY_INDEX_PATH = '.pullfrog-smoke/canary-index.json'
 export const CANARY_MISSING_PATH = '.pullfrog-smoke/missing-'
@@ -34,5 +43,5 @@ export function prepareCanaryFixture(
 }
 
 if (isMainModule(import.meta.url)) {
-  prepareCanaryFixture()
+  void runMain(() => prepareCanaryFixture(), SCRIPT_META)
 }

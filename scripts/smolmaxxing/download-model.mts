@@ -42,7 +42,17 @@ import {
   workerData,
 } from 'node:worker_threads'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Download and SHA-256 verify pinned GGUF weight ranges with HTTP keep-alive pooling.',
+  help: 'Usage: node scripts/smolmaxxing/download-model.mts [--pin FILE] [--workers N] <output-file>',
+  category: 'metal',
+  tags: ['smolmaxxing', 'download', 'model', 'gguf', 'pin'],
+  passthroughArgs: true,
+}
 
 const execFileAsync = promisify(execFile)
 
@@ -1425,6 +1435,8 @@ export function encodeStreamProgress(
   view.setBigUint64(24, BigInt(Math.max(0, Math.trunc(waitCycles))), true)
   return buf
 }
+
+type Range = readonly [number, number]
 
 export class ContiguousRangeWatermark {
   private readonly _bounds: readonly Range[]
@@ -2943,5 +2955,5 @@ if (!isMainThread && isDownloadWorkerData(workerData)) {
   basename(fileURLToPath(import.meta.url)) === 'download-model.mts' &&
   isMainModule(import.meta.url)
 ) {
-  await main()
+  await runMain(() => main(), SCRIPT_META)
 }

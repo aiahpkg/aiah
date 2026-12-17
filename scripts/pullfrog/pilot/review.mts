@@ -3,7 +3,16 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { Type } from '@sinclair/typebox'
 import { Value } from '@sinclair/typebox/value'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run the Pullfrog pilot review benchmark suite against a local OpenAI-compatible review endpoint.',
+  help: 'Usage: node scripts/pullfrog/pilot/review.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'pilot', 'review', 'benchmark'],
+}
 import { extractJsonFence } from '../../../src/json/index.mts'
 import { FOCUSED_REVIEW_TARGET_MS } from '../../smolmaxxing/context.mts'
 import { requestReviewCompletion } from '../review.mts'
@@ -179,11 +188,13 @@ export async function runPilot(
 }
 
 if (isMainModule(import.meta.url)) {
-  const report = await runPilot(
-    process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
-  )
-  console.log(JSON.stringify(report, null, 2))
-  if (report.results.some(result => result.status !== 'scored')) {
-    process.exitCode = 1
-  }
+  await runMain(async () => {
+    const report = await runPilot(
+      process.env.AIAH_REVIEW_BASE_URL ?? 'http://127.0.0.1:8402/v1',
+    )
+    console.log(JSON.stringify(report, null, 2))
+    if (report.results.some(result => result.status !== 'scored')) {
+      process.exitCode = 1
+    }
+  }, SCRIPT_META)
 }

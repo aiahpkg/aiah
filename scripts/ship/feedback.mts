@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Format a structured maintenance feedback issue JSON payload from stdin.',
+  help: 'Usage: node scripts/ship/feedback.mts < feedback.json',
+  category: 'ship',
+  tags: ['ship', 'feedback', 'issue', 'maintenance'],
+}
 
 const categories = [
   'false-positive',
@@ -72,10 +81,12 @@ export function feedbackIssue(input: unknown) {
 }
 
 if (isMainModule(import.meta.url)) {
-  const data = readFileSync(0, 'utf8')
-  assert(
-    Buffer.byteLength(data) <= 8192,
-    'Feedback exceeds the input size limit',
-  )
-  console.log(JSON.stringify(feedbackIssue(JSON.parse(data)), null, 2))
+  void runMain(() => {
+    const data = readFileSync(0, 'utf8')
+    assert(
+      Buffer.byteLength(data) <= 8192,
+      'Feedback exceeds the input size limit',
+    )
+    console.log(JSON.stringify(feedbackIssue(JSON.parse(data)), null, 2))
+  }, SCRIPT_META)
 }

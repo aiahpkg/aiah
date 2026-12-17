@@ -137,6 +137,33 @@ describe('metal review runtime wiring', () => {
       ),
     ])
 
+    const stepFiles = [
+      'metal-check.sh',
+      'prepare-metal.sh',
+      'compare-tokens.sh',
+      'verify-serve.sh',
+      'publish-guest.sh',
+      'prepare-moe.sh',
+      'prepare-gemma4.sh',
+      'amx-build.sh',
+      'amx-verify.sh',
+    ]
+    const stepContents = await Promise.all(
+      stepFiles.map(name =>
+        readFile(
+          new URL(
+            `../../../../scripts/boot/metal/ci/steps/${name}`,
+            import.meta.url,
+          ),
+          'utf8',
+        ),
+      ),
+    )
+    const stepByName = Object.fromEntries(
+      stepFiles.map((name, i) => [name, stepContents[i]!]),
+    )
+    const gemmaBootCombined = [gemmaBoot, ...stepContents].join('\n')
+
     expect(weightsDir).toContain(
       'if [[ $mode == metal ]] && sudo -n true 2>/dev/null; then',
     )
@@ -146,38 +173,50 @@ describe('metal review runtime wiring', () => {
     )
     expect(weightsDir).toContain('ln -s "$disk_dir" "$dir"')
 
-    expect(gemmaBoot).toContain('prefix_dir="/dev/shm/aiah-metal-prefix-cache"')
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain(
+      'prefix_dir="/dev/shm/aiah-metal-prefix-cache"',
+    )
+    expect(gemmaBootCombined).toContain(
       'prefix_slots_dir="/dev/shm/aiah-metal-prefix-slots-cache"',
     )
-    expect(gemmaBoot).toContain('metal-prefix-slot0-v6-')
-    expect(gemmaBoot).toContain('metal-prefix-slots-v6-')
-    expect(gemmaBoot).toContain('PREFIX_SLOTS_CACHE_DIR=$prefix_slots_dir')
-    expect(gemmaBoot).toContain('PREFIX_RUNNER_TEMP=$prefix_runner_temp')
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain('metal-prefix-slot0-v6-')
+    expect(gemmaBootCombined).toContain('metal-prefix-slots-v6-')
+    expect(gemmaBootCombined).toContain(
+      'PREFIX_SLOTS_CACHE_DIR=$prefix_slots_dir',
+    )
+    expect(gemmaBootCombined).toContain(
+      'PREFIX_RUNNER_TEMP=$prefix_runner_temp',
+    )
+    expect(gemmaBootCombined).toContain(
       '--path "$PREFIX_CACHE_DIR" --parallel-download',
     )
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain(
       '--path "$PREFIX_SLOTS_CACHE_DIR" --parallel-download',
     )
-    expect(gemmaBoot).toContain('prefix-cache-slots.json')
-    expect(gemmaBoot).toContain('aiah-metal-tok-v1-${tok_bin_sha}')
-    expect(gemmaBoot).toContain('aiah-llama-libs-v1-${llama_libs_sha}')
-    expect(gemmaBoot).toContain('scripts/boot/metal/serve/model-profile.mts')
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain('prefix-cache-slots.json')
+    expect(gemmaBootCombined).toContain('aiah-metal-tok-v1-${tok_bin_sha}')
+    expect(gemmaBootCombined).toContain('aiah-llama-libs-v1-${llama_libs_sha}')
+    expect(gemmaBootCombined).toContain(
+      'scripts/boot/metal/serve/model-profile.mts',
+    )
+    expect(gemmaBootCombined).toContain(
       'mem_avail_kb * 1024 >= model_size + 3221225472',
     )
-    expect(gemmaBoot).toContain('guest.mts fetch-mtp "$prepacked_mtp_dir"')
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain(
+      'guest.mts fetch-mtp "$prepacked_mtp_dir"',
+    )
+    expect(gemmaBootCombined).toContain(
       'AIAH_METAL_PREPACKED_MTP_BIN=$prepacked_mtp_dir/mtp.bin',
     )
-    expect(gemmaBoot).toContain('mtp-layer2.json')
-    expect(gemmaBoot).toContain('stop_direct_oracle')
-    expect(gemmaBoot).toContain('direct.pid')
-    expect(gemmaBoot).not.toContain('actions/download-artifact')
-    expect(gemmaBoot).toContain('/actions/runs/$GITHUB_RUN_ID/artifacts')
-    // Every sudo runuser invocation in gemma-boot.yml must forward AIAH_METAL_MODEL_FAMILY.
-    const workflowRunuserLines = gemmaBoot
+    expect(gemmaBootCombined).toContain('mtp-layer2.json')
+    expect(gemmaBootCombined).toContain('stop_direct_oracle')
+    expect(gemmaBootCombined).toContain('direct.pid')
+    expect(gemmaBootCombined).not.toContain('actions/download-artifact')
+    expect(gemmaBootCombined).toContain(
+      '/actions/runs/$GITHUB_RUN_ID/artifacts',
+    )
+    // Every sudo runuser invocation across gemma-boot.yml and extracted step scripts must forward AIAH_METAL_MODEL_FAMILY.
+    const workflowRunuserLines = gemmaBootCombined
       .split('\n')
       .filter(line => line.includes('sudo runuser'))
     expect(workflowRunuserLines.length).toBeGreaterThanOrEqual(4)
@@ -187,7 +226,7 @@ describe('metal review runtime wiring', () => {
       )
     }
     // llama_libs_sha key must exclude tokenizer/main.cpp so main.cpp edits reuse cached llama.cpp libs.
-    const llamaLibsLine = gemmaBoot
+    const llamaLibsLine = gemmaBootCombined
       .split('\n')
       .find(line => line.includes('llama_libs_sha='))
     expect(llamaLibsLine).toBeDefined()
@@ -205,10 +244,8 @@ describe('metal review runtime wiring', () => {
     expect(prepareIdx).toBeGreaterThan(-1)
     expect(compareIdx).toBeGreaterThan(prepareIdx)
     expect(verifyIdx).toBeGreaterThan(compareIdx)
-    expect(gemmaBoot.slice(prepareIdx, compareIdx)).not.toContain(
-      'fuzz-kvm-elf',
-    )
-    expect(gemmaBoot.slice(compareIdx, verifyIdx)).toContain('fuzz-kvm-elf')
+    expect(stepByName['prepare-metal.sh']).not.toContain('fuzz-kvm-elf')
+    expect(stepByName['compare-tokens.sh']).toContain('fuzz-kvm-elf')
     // Item #6 + 3A/3B: optional AMX-INT8 target, opt-in quant_profile choice, and opt-in mtp_quant choice.
     expect(gemmaBoot).toContain(
       'options: [metal, review, publish-metal, moe, gemma4, amx]',
@@ -216,14 +253,14 @@ describe('metal review runtime wiring', () => {
     expect(gemmaBoot).toContain('options: [q6_k, q5_k_m, q4_k_m]')
     expect(gemmaBoot).toContain('options: [q6k, q4k_ffn, q4km, q4k]')
     expect(gemmaBoot).toContain('AIAH_METAL_MTP_QUANT:')
-    expect(gemmaBoot).toContain('$_publish_mtp_quant == q6k')
-    expect(gemmaBoot).toContain(
+    expect(gemmaBootCombined).toContain('$_publish_mtp_quant == q6k')
+    expect(gemmaBootCombined).toContain(
       'prefix_digest="${digest}-mtp-${AIAH_METAL_MTP_QUANT}"',
     )
-    expect(gemmaBoot).toContain('guest.mts fetch-quant')
+    expect(gemmaBootCombined).toContain('guest.mts fetch-quant')
     expect(gemmaBoot).toContain('amx-check:')
-    // Every Qwen3.5 sudo runuser invocation in gemma-boot.yml must forward AIAH_METAL_MTP_QUANT.
-    const gemmaBootLines = gemmaBoot.split('\n')
+    // Every Qwen3.5 sudo runuser invocation across gemma-boot.yml and step scripts must forward AIAH_METAL_MTP_QUANT.
+    const gemmaBootLines = gemmaBootCombined.split('\n')
     const qwenRunuserLines = gemmaBootLines.filter((line, idx) => {
       if (!line.includes('sudo runuser')) {
         return false
@@ -238,20 +275,37 @@ describe('metal review runtime wiring', () => {
     for (const line of qwenRunuserLines) {
       expect(line).toContain('AIAH_METAL_MTP_QUANT=')
     }
-    expect(gemmaBoot).toContain("grep -q 'tdpbusd'")
-    expect(gemmaBoot).toContain("grep -q 'tileloadd'")
-    expect(gemmaBoot).toContain('--repack-tile4')
+    expect(gemmaBootCombined).toContain("grep -q 'tdpbusd'")
+    expect(gemmaBootCombined).toContain("grep -q 'tileloadd'")
+    expect(gemmaBootCombined).toContain('--repack-tile4')
   })
 
   it('pre-warms node24 at QD=8 via /proc and fetches public tarballs directly from codeload', async () => {
-    const gemmaBoot = await readFile(
-      new URL('../../../../.github/workflows/gemma-boot.yml', import.meta.url),
-      'utf8',
+    const [gemmaBoot, prewarmScript] = await Promise.all([
+      readFile(
+        new URL(
+          '../../../../.github/workflows/gemma-boot.yml',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+      readFile(
+        new URL(
+          '../../../../scripts/boot/metal/ci/steps/prewarm-node.sh',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ])
+    expect(gemmaBoot).toContain(
+      'bash scripts/boot/metal/ci/steps/prewarm-node.sh',
     )
-    expect(gemmaBoot).toContain('readlink -f "/proc/$p/exe"')
-    expect(gemmaBoot).toContain('Runner.Worker')
-    expect(gemmaBoot).toContain('dd if="$node24" of=/dev/null bs=4M')
-    expect(gemmaBoot).toContain('iflag=fullblock </dev/null >/dev/null 2>&1 &')
+    expect(prewarmScript).toContain('readlink -f "/proc/$p/exe"')
+    expect(prewarmScript).toContain('Runner.Worker')
+    expect(prewarmScript).toContain('dd if="$node24" of=/dev/null bs=4M')
+    expect(prewarmScript).toContain(
+      'iflag=fullblock </dev/null >/dev/null 2>&1 &',
+    )
     expect(gemmaBoot).toContain(
       'https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA',
     )

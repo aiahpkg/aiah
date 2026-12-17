@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Dispatch the ship observer workflow for a pull request at its current head SHA.',
+  help: 'Usage: node scripts/ship/run.mts <pr-number> [expected-decision]',
+  category: 'ship',
+  tags: ['ship', 'run', 'dispatch', 'observe'],
+}
 
 const prNumber = /^[1-9]\d*$/
 const commitSha = /^[0-9a-f]{40}$/
@@ -92,5 +101,5 @@ export function main(args = process.argv.slice(2), cwd = process.cwd()): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  main()
+  void runMain(() => main(), SCRIPT_META)
 }

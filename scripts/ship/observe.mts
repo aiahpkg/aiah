@@ -4,7 +4,16 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Observe PR CI, human approval, and verified findings to emit a ship readiness decision.',
+  help: 'Usage: node scripts/ship/observe.mts',
+  category: 'ship',
+  tags: ['ship', 'observe', 'ci', 'pr'],
+}
 import { resolveReviewRefs } from '../pullfrog/review-workflow.mts'
 import {
   collectVerifiedFindings,
@@ -194,5 +203,5 @@ export async function main(env = process.env): Promise<void> {
 }
 
 if (isMainModule(import.meta.url)) {
-  await main()
+  await runMain(() => main(), SCRIPT_META)
 }

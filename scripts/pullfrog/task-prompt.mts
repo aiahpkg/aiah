@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Validate and write the plain-text Pullfrog task prompt file inside RUNNER_TEMP.',
+  help: 'Usage: node scripts/pullfrog/task-prompt.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'task', 'prompt', 'ci'],
+}
 
 export function writeTaskPrompt(directory: string, text: string): void {
   assert(text.trim(), 'Enter a Pullfrog task prompt')
@@ -24,9 +33,14 @@ export function writeTaskPrompt(directory: string, text: string): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  assert(process.env.RUNNER_TEMP, 'Expected a GitHub Actions runner directory')
-  writeTaskPrompt(
-    process.env.RUNNER_TEMP,
-    process.env.PULLFROG_TASK_PROMPT ?? '',
-  )
+  void runMain(() => {
+    assert(
+      process.env.RUNNER_TEMP,
+      'Expected a GitHub Actions runner directory',
+    )
+    writeTaskPrompt(
+      process.env.RUNNER_TEMP,
+      process.env.PULLFROG_TASK_PROMPT ?? '',
+    )
+  }, SCRIPT_META)
 }

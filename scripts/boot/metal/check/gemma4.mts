@@ -5,6 +5,18 @@
 // prefill/decode tok/s, and verifies strict 0-ULP greedy token parity against
 // llama-server when --llama-server is provided.
 import assert from 'node:assert/strict'
+
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run real-GGUF Gemma 4 E2B bare-metal KVM throughput and 0-ULP parity verification.',
+  help: 'Usage: node scripts/boot/metal/check/gemma4.mts --guest-dir <dir> --model <gguf> [--llama-server URL]',
+  category: 'metal',
+  tags: ['metal', 'check', 'gemma4', 'parity', 'benchmark'],
+  passthroughArgs: true,
+}
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
@@ -777,4 +789,6 @@ async function main(): Promise<void> {
   await appendSummary(config, modelStat.size, promptTokens, metal, reference)
 }
 
-await main()
+if (isMainModule(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
+}

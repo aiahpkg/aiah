@@ -2,7 +2,16 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { createLlamaServerBackend } from '../../../../src/backends/llama-server.mts'
-import { isMainModule } from '../../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Exercise OpenAI and Anthropic tool-calling flows through the Aiah shim against a bare-metal server.',
+  help: 'Usage: node scripts/boot/metal/check/tools.mts <metal-base-url>',
+  category: 'metal',
+  tags: ['metal', 'check', 'tools', 'openai', 'anthropic', 'shim'],
+}
 import { startShimServer } from '../../../../src/shim/server.mts'
 import { reviewEndpoint } from '../../../pullfrog/review/tokenizer.mts'
 
@@ -26,7 +35,10 @@ export async function runToolsCheck(base: string) {
         'Look up my receipt. After the lookup, return only the receipt number.',
     },
   ]
-  async function post(path: string, body: object) {
+  async function post<T = Record<string, unknown>>(
+    path: string,
+    body: object,
+  ): Promise<T> {
     const response = await fetch(new URL(path, server.url), {
       method: 'POST',
       headers: {
@@ -38,7 +50,7 @@ export async function runToolsCheck(base: string) {
     })
     const result = await response.json()
     assert.equal(response.status, 200, JSON.stringify(result))
-    return result
+    return result as T
   }
   try {
     const tools = [
@@ -47,35 +59,52 @@ export async function runToolsCheck(base: string) {
         function: { name, description: 'Get the receipt number.', parameters },
       },
     ]
-    const first = await post('/v1/chat/completions', {
-      messages,
-      tools,
-      tool_choice: 'required',
-    })
-    const choice = first.choices[0]
+    type OpenAiChoice = {
+      finish_reason: string
+      message: {
+        content: string
+        tool_calls: Array<{
+          id: string
+          function: { name: string; arguments: string }
+        }>
+      }
+    }
+    const first = await post<{ choices: OpenAiChoice[] }>(
+      '/v1/chat/completions',
+      {
+        messages,
+        tools,
+        tool_choice: 'required',
+      },
+    )
+    const choice = first.choices[0]!
     assert.equal(choice.finish_reason, 'tool_calls')
     assert.equal(choice.message.tool_calls.length, 1)
     const [call] = choice.message.tool_calls
+    assert.ok(call, 'Expected a tool call entry')
     assert.equal(call.function.name, name)
     assert.deepEqual(JSON.parse(call.function.arguments), {})
     assert.ok(call.id)
     const receipt = randomUUID().slice(0, 8)
-    const second = await post('/v1/chat/completions', {
-      tools,
-      tool_choice: 'none',
-      messages: [
-        ...messages,
-        choice.message,
-        {
-          role: 'tool',
-          tool_call_id: call.id,
-          content: JSON.stringify({ receipt }),
-        },
-      ],
-    })
-    assert.equal(second.choices[0].finish_reason, 'stop')
+    const second = await post<{ choices: OpenAiChoice[] }>(
+      '/v1/chat/completions',
+      {
+        tools,
+        tool_choice: 'none',
+        messages: [
+          ...messages,
+          choice.message,
+          {
+            role: 'tool',
+            tool_call_id: call.id,
+            content: JSON.stringify({ receipt }),
+          },
+        ],
+      },
+    )
+    assert.equal(second.choices[0]!.finish_reason, 'stop')
     assert.ok(
-      second.choices[0].message.content.includes(receipt),
+      second.choices[0]!.message.content.includes(receipt),
       'Expected the receipt from the tool result',
     )
     const streamed = await fetch(new URL('/v1/chat/completions', server.url), {
@@ -113,7 +142,10 @@ export async function runToolsCheck(base: string) {
     assert.equal(streamedName, name)
     assert.deepEqual(JSON.parse(streamedArguments), {})
     assert.equal(finishReason, 'tool_calls')
-    const anthropic = await post('/v1/messages', {
+    const anthropic = await post<{
+      stop_reason: string
+      content: Array<{ type: string; name?: string; input?: unknown }>
+    }>('/v1/messages', {
       messages,
       tools: [
         {
@@ -125,9 +157,7 @@ export async function runToolsCheck(base: string) {
       tool_choice: { type: 'tool', name },
     })
     assert.equal(anthropic.stop_reason, 'tool_use')
-    const toolUse = anthropic.content.find(
-      (block: { type: string }) => block.type === 'tool_use',
-    )
+    const toolUse = anthropic.content.find(block => block.type === 'tool_use')
     assert.equal(toolUse?.name, name)
     assert.deepEqual(toolUse?.input, {})
     console.log('OpenAI tool call, tool result, and Anthropic tool use passed.')
@@ -137,9 +167,11 @@ export async function runToolsCheck(base: string) {
 }
 
 if (isMainModule(import.meta.url)) {
-  const [base] = process.argv.slice(2)
-  if (!base) {
-    throw new Error('check-tools.mts METAL_BASE_URL')
-  }
-  await runToolsCheck(base)
+  await runMain(async () => {
+    const [base] = process.argv.slice(2)
+    if (!base) {
+      throw new Error('check-tools.mts METAL_BASE_URL')
+    }
+    await runToolsCheck(base)
+  }, SCRIPT_META)
 }

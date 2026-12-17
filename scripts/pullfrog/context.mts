@@ -1,4 +1,13 @@
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Compute and print validated Pullfrog context token window settings.',
+  help: 'Usage: node scripts/pullfrog/context.mts [--focused]',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'context', 'tokens'],
+}
 import {
   DEFAULT_FOCUSED_REVIEW_CONTEXT,
   gemmaContextTokens,
@@ -36,5 +45,5 @@ export function main(
 }
 
 if (isMainModule(import.meta.url)) {
-  main()
+  void runMain(() => main(), SCRIPT_META)
 }

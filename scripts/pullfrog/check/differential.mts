@@ -4,6 +4,15 @@ import { execFileSync } from 'node:child_process'
 import process from 'node:process'
 import { isDeepStrictEqual } from 'node:util'
 import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Validate differential Pullfrog review evidence and verify findings align to changed lines.',
+  help: 'Usage: node scripts/pullfrog/check/differential.mts <report.json>',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'differential', 'check', 'review'],
+}
 
 export interface DifferentialCase {
   id: string
@@ -205,7 +214,7 @@ export function validateDifferentialReport(value: unknown): DifferentialReport {
   validateReportMetadata(report)
   validateReportRows(report)
   const ids = new Set<string>()
-  for (const row of [...report.cases, ...report.controls]) {
+  for (const row of [...(report.cases ?? []), ...(report.controls ?? [])]) {
     assert(!ids.has(row.id), 'Differential case IDs must be unique')
     ids.add(row.id)
   }
@@ -369,5 +378,5 @@ export async function main(args = process.argv.slice(2), cwd = process.cwd()) {
 }
 
 if (isMainModule(import.meta.url)) {
-  await runMain(() => main())
+  await runMain(() => main(), SCRIPT_META)
 }

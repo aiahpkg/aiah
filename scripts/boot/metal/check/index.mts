@@ -1,6 +1,17 @@
 // Compare native guest inference with a running pinned llama-server or a
 // cached deterministic temp=0 oracle.
 import assert from 'node:assert/strict'
+
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Compare bare-metal guest inference tokens against llama-server or a cached temp=0 oracle.',
+  help: 'Usage: node scripts/boot/metal/check/index.mts <guest-dir> [llama-url] [--oracle-file ORACLE_JSON]',
+  category: 'metal',
+  tags: ['metal', 'check', 'oracle', 'parity', 'qwen35'],
+}
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
 import {
@@ -59,33 +70,42 @@ interface OracleData {
   cases: OracleCase[]
 }
 
-const rawArgs = process.argv.slice(2)
 let oracleFile: string | undefined
-const positional: string[] = []
-for (let i = 0; i < rawArgs.length; i++) {
-  if (rawArgs[i] === '--oracle-file') {
-    oracleFile = rawArgs[++i]
-    if (!oracleFile) {
-      throw new Error('--oracle-file requires a path')
-    }
-  } else {
-    positional.push(rawArgs[i]!)
-  }
-}
+let dir: string | undefined
+let endpoint: string | undefined
 
-const [dir, endpointArg] = positional
-const endpoint = endpointArg || undefined
-if (!dir || (!endpoint && !oracleFile) || positional.length > 2) {
-  throw new Error(
-    'check.mts GUEST_DIRECTORY [LLAMA_URL] [--oracle-file ORACLE_JSON]',
-  )
+function parseCheckArgs(rawArgs: readonly string[]): void {
+  oracleFile = undefined
+  const positional: string[] = []
+  for (let i = 0; i < rawArgs.length; i++) {
+    if (rawArgs[i] === '--oracle-file') {
+      oracleFile = rawArgs[++i]
+      if (!oracleFile) {
+        throw new Error('--oracle-file requires a path')
+      }
+    } else {
+      positional.push(rawArgs[i]!)
+    }
+  }
+
+  const [dirArg, endpointArg] = positional
+  dir = dirArg
+  endpoint = endpointArg || undefined
+  if (!dir || (!endpoint && !oracleFile) || positional.length > 2) {
+    throw new Error(
+      'check.mts GUEST_DIRECTORY [LLAMA_URL] [--oracle-file ORACLE_JSON]',
+    )
+  }
 }
 
 const launcher = fileURLToPath(new URL('../guest.mts', import.meta.url))
 const persistentReqOffset = samplerSyncBase + 64
 const samplerHintCountOffset = samplerSyncBase + 508
 
-async function post(path: string, body: object) {
+async function post(
+  path: string,
+  body: object,
+): Promise<{ tokens: number[]; stop_type?: string }> {
   assert.ok(endpoint, 'Live llama-server endpoint is required')
   const response = await fetch(new URL(path, endpoint), {
     method: 'POST',
@@ -96,7 +116,7 @@ async function post(path: string, body: object) {
   if (!response.ok) {
     throw new Error(path + ' returned ' + response.status)
   }
-  return response.json()
+  return (await response.json()) as { tokens: number[]; stop_type?: string }
 }
 
 function longestCommonPrefix(a: readonly number[], b: readonly number[]) {
@@ -208,8 +228,11 @@ async function startWarmGuest(
       ],
       { cwd: dir, stdio: ['pipe', 'pipe', 'inherit', modelFile.fd] },
     )
-    vm.stdin.on('error', () => {})
-    const lines = createInterface({ input: vm.stdout })
+    const vmStdin = vm.stdin
+    const vmStdout = vm.stdout
+    assert.ok(vmStdin && vmStdout, 'Persistent metal guest stdio unavailable')
+    vmStdin.on('error', () => {})
+    const lines = createInterface({ input: vmStdout })
     const iter = lines[Symbol.asyncIterator]()
     let onlineCpus: number | undefined
     let isa: string | undefined
@@ -275,7 +298,7 @@ async function startWarmGuest(
         reqBuf.writeUInt32LE(reuse, 12)
         reqBuf.writeUInt32LE(save, 16)
         await writeExact(reqBuf, persistentReqOffset)
-        vm.stdin.write('go\n')
+        vmStdin.write('go\n')
         const result: number[] = []
         let firstTokenMs: number | undefined
         let restored = false
@@ -320,8 +343,8 @@ async function startWarmGuest(
         lines.close()
         if (vm.exitCode === null && vm.signalCode === null) {
           try {
-            vm.stdin.write('quit\n')
-            vm.stdin.end()
+            vmStdin.write('quit\n')
+            vmStdin.end()
           } catch {}
           await new Promise<void>(resolve => {
             const timer = setTimeout(() => {
@@ -421,390 +444,415 @@ const caseSpecs: CheckCaseSpec[] = [
   { prompt: 'The capital of France is', count: 3, ignoreEos: true },
 ]
 
-let oracle: OracleData
-if (!endpoint && oracleFile) {
-  const parsed = JSON.parse(await readFile(oracleFile, 'utf8')) as OracleData
-  assert.equal(parsed.version, 1, 'Unsupported oracle file version')
-  assert.equal(
-    parsed.cases.length,
-    caseSpecs.length,
-    'Oracle case count differs from check/index.mts',
-  )
-  oracle = parsed
-} else {
-  const prefixSource = await post('/tokenize', {
-    content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
-    add_special: true,
-  })
-  const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 129)
-  assert.equal(interruptedPrompt.length, 129)
-  let uninterruptedTokens: number[] | undefined
-  const cases: OracleCase[] = []
-  for (const spec of caseSpecs) {
-    // Fetch the 129-token fox reference while llama-server still holds the
-    // 900-token fox prefix in its KV cache (before the short prompts evict it).
-    if (!spec.long && !uninterruptedTokens) {
-      const uninterrupted = await post('/completion', {
-        prompt: interruptedPrompt,
-        temperature: 0,
-        n_predict: 1,
-        return_tokens: true,
-      })
-      uninterruptedTokens = uninterrupted.tokens
-    }
-    const tokenized = await post('/tokenize', {
-      content: spec.prompt,
+// oxlint-disable-next-line complexity -- top-level oracle comparison harness wrapped in main() for --describe support.
+async function main(): Promise<void> {
+  parseCheckArgs(process.argv.slice(2))
+  let oracle: OracleData
+  if (!endpoint && oracleFile) {
+    const parsed = JSON.parse(await readFile(oracleFile, 'utf8')) as OracleData
+    assert.equal(parsed.version, 1, 'Unsupported oracle file version')
+    assert.equal(
+      parsed.cases.length,
+      caseSpecs.length,
+      'Oracle case count differs from check/index.mts',
+    )
+    oracle = parsed
+  } else {
+    const prefixSource = await post('/tokenize', {
+      content: 'A quick brown fox jumps over the lazy dog. '.repeat(160),
       add_special: true,
     })
-    const tokens: number[] = spec.positions
-      ? tokenized.tokens.slice(0, spec.positions)
-      : tokenized.tokens
-    if (spec.positions) {
-      assert.equal(tokens.length, spec.positions)
+    const interruptedPrompt: number[] = prefixSource.tokens.slice(0, 129)
+    assert.equal(interruptedPrompt.length, 129)
+    let uninterruptedTokens: number[] | undefined
+    const cases: OracleCase[] = []
+    for (const spec of caseSpecs) {
+      // Fetch the 129-token fox reference while llama-server still holds the
+      // 900-token fox prefix in its KV cache (before the short prompts evict it).
+      if (!spec.long && !uninterruptedTokens) {
+        const uninterrupted = await post('/completion', {
+          prompt: interruptedPrompt,
+          temperature: 0,
+          n_predict: 1,
+          return_tokens: true,
+        })
+        uninterruptedTokens = uninterrupted.tokens
+      }
+      const tokenized = await post('/tokenize', {
+        content: spec.prompt,
+        add_special: true,
+      })
+      const tokens: number[] = spec.positions
+        ? tokenized.tokens.slice(0, spec.positions)
+        : tokenized.tokens
+      if (spec.positions) {
+        assert.equal(tokens.length, spec.positions)
+      }
+      const reference = await post('/completion', {
+        prompt: tokens,
+        temperature: 0,
+        n_predict: spec.count,
+        ignore_eos: Boolean(spec.ignoreEos),
+        return_tokens: true,
+      })
+      cases.push({
+        prompt: spec.prompt,
+        count: spec.count,
+        ignoreEos: Boolean(spec.ignoreEos),
+        long: Boolean(spec.long),
+        ...(spec.positions !== undefined ? { positions: spec.positions } : {}),
+        tokens,
+        referenceTokens: reference.tokens,
+        referenceStopType: reference.stop_type,
+      })
     }
-    const reference = await post('/completion', {
-      prompt: tokens,
+    assert.ok(uninterruptedTokens)
+    const prefix = prefixSource.tokens.slice(0, 129)
+    assert.equal(
+      prefix.length,
+      129,
+      'Prefix-cache prompt must contain 129 tokens',
+    )
+    const changed = [...prefix]
+    changed[10] = (changed[10]! + 1) % vocab
+    assert.notEqual(changed[10], prefix[10])
+    const changedReference = await post('/completion', {
+      prompt: changed,
       temperature: 0,
-      n_predict: spec.count,
-      ignore_eos: Boolean(spec.ignoreEos),
+      n_predict: 1,
       return_tokens: true,
     })
-    cases.push({
-      prompt: spec.prompt,
-      count: spec.count,
-      ignoreEos: Boolean(spec.ignoreEos),
-      long: Boolean(spec.long),
-      ...(spec.positions !== undefined ? { positions: spec.positions } : {}),
-      tokens,
-      referenceTokens: reference.tokens,
-      referenceStopType: reference.stop_type,
-    })
+    oracle = {
+      version: 1,
+      prefixSourceTokens: prefixSource.tokens,
+      uninterruptedTokens,
+      changedTokens: changed,
+      changedReferenceTokens: changedReference.tokens,
+      cases,
+    }
+    if (oracleFile) {
+      await mkdir(dirname(oracleFile), { recursive: true })
+      await writeFile(oracleFile, JSON.stringify(oracle), 'utf8')
+    }
   }
-  assert.ok(uninterruptedTokens)
-  const prefix = prefixSource.tokens.slice(0, 129)
+
+  const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 129)
+  assert.equal(interruptedPrompt.length, 129)
+  const prefix = oracle.prefixSourceTokens.slice(0, 129)
   assert.equal(
     prefix.length,
     129,
     'Prefix-cache prompt must contain 129 tokens',
   )
-  const changed = [...prefix]
-  changed[10] = (changed[10] + 1) % vocab
+  const checkpoint = 128
+  const changed = oracle.changedTokens
+  assert.equal(changed.length, 129)
   assert.notEqual(changed[10], prefix[10])
-  const changedReference = await post('/completion', {
-    prompt: changed,
-    temperature: 0,
-    n_predict: 1,
-    return_tokens: true,
-  })
-  oracle = {
-    version: 1,
-    prefixSourceTokens: prefixSource.tokens,
-    uninterruptedTokens,
-    changedTokens: changed,
-    changedReferenceTokens: changedReference.tokens,
-    cases,
-  }
-  if (oracleFile) {
-    await mkdir(dirname(oracleFile), { recursive: true })
-    await writeFile(oracleFile, JSON.stringify(oracle), 'utf8')
-  }
-}
 
-const interruptedPrompt = oracle.prefixSourceTokens.slice(0, 129)
-assert.equal(interruptedPrompt.length, 129)
-const prefix = oracle.prefixSourceTokens.slice(0, 129)
-assert.equal(prefix.length, 129, 'Prefix-cache prompt must contain 129 tokens')
-const checkpoint = 128
-const changed = oracle.changedTokens
-assert.equal(changed.length, 129)
-assert.notEqual(changed[10], prefix[10])
+  const configuredCpus = Number(process.env.AIAH_METAL_VCPUS ?? 4)
+  const expectedVcpus = Math.min(configuredCpus, availableParallelism(), 4)
+  const guestContext = Number(process.env.AIAH_CONTEXT ?? defaultContext)
+  const kvmBin = canUseWarmKvm()
+  const warm = kvmBin
+    ? await startWarmGuest(kvmBin, expectedVcpus, guestContext)
+    : undefined
 
-const configuredCpus = Number(process.env.AIAH_METAL_VCPUS ?? 4)
-const expectedVcpus = Math.min(configuredCpus, availableParallelism(), 4)
-const guestContext = Number(process.env.AIAH_CONTEXT ?? defaultContext)
-const kvmBin = canUseWarmKvm()
-const warm = kvmBin
-  ? await startWarmGuest(kvmBin, expectedVcpus, guestContext)
-  : undefined
+  const cacheParent = await createTempParent()
+  const cacheDir = await mkdtemp(join(cacheParent, 'aiah-metal-prefix-check-'))
+  const highRamPath = join(cacheDir, 'high-ram.sparse')
+  const highRam = await open(highRamPath, 'w', 0o600)
+  await highRam.truncate(cacheMapBytes)
+  await highRam.close()
+  const prefixVcpus = Math.min(availableParallelism(), 4)
 
-const cacheParent = await createTempParent()
-const cacheDir = await mkdtemp(join(cacheParent, 'aiah-metal-prefix-check-'))
-const highRamPath = join(cacheDir, 'high-ram.sparse')
-const highRam = await open(highRamPath, 'w', 0o600)
-await highRam.truncate(cacheMapBytes)
-await highRam.close()
-const prefixVcpus = Math.min(availableParallelism(), 4)
-
-async function runWithPrefixCache(
-  tokens: number[],
-  reuse: number,
-  save: number,
-  interruptAt?: number,
-  stride?: number,
-) {
-  const started = performance.now()
-  const guest = spawn(
-    process.execPath,
-    [launcher, 'run', dir!, '--tokens-stdin', '1'],
-    {
-      detached: interruptAt !== undefined,
-      stdio: ['pipe', 'pipe', 'inherit'],
-      env: {
-        ...process.env,
-        AIAH_METAL_VCPUS: String(prefixVcpus),
-        AIAH_REQUIRE_KVM: 'true',
-        AIAH_METAL_HIGH_RAM_FILE: highRamPath,
-        AIAH_METAL_REUSE_TOKENS: String(reuse),
-        AIAH_METAL_SAVE_TOKENS: String(save),
-        ...(stride !== undefined
-          ? { AIAH_METAL_CHECKPOINT_STRIDE: String(stride) }
-          : {}),
+  async function runWithPrefixCache(
+    tokens: number[],
+    reuse: number,
+    save: number,
+    interruptAt?: number,
+    stride?: number,
+  ) {
+    const started = performance.now()
+    const guest = spawn(
+      process.execPath,
+      [launcher, 'run', dir!, '--tokens-stdin', '1'],
+      {
+        detached: interruptAt !== undefined,
+        stdio: ['pipe', 'pipe', 'inherit'],
+        env: {
+          ...process.env,
+          AIAH_METAL_VCPUS: String(prefixVcpus),
+          AIAH_REQUIRE_KVM: 'true',
+          AIAH_METAL_HIGH_RAM_FILE: highRamPath,
+          AIAH_METAL_REUSE_TOKENS: String(reuse),
+          AIAH_METAL_SAVE_TOKENS: String(save),
+          ...(stride !== undefined
+            ? { AIAH_METAL_CHECKPOINT_STRIDE: String(stride) }
+            : {}),
+        },
       },
-    },
-  )
-  guest.stdin.end(tokens.join(',') + '\n')
-  const completed = new Promise(resolve => guest.once('close', resolve))
-  const output: number[] = []
-  let onlineCpus: number | undefined
-  let restored = false
-  let saved = false
-  let interrupted = false
-  for await (const line of createInterface({ input: guest.stdout })) {
-    const smp = /^SMP workers ready: (\d+)$/.exec(line)
-    if (smp) {
-      onlineCpus = Number(smp[1])
-    }
-    if (interruptAt && line === `cache saved: ${interruptAt}`) {
-      assert.ok(guest.pid)
-      process.kill(-guest.pid, 'SIGTERM')
-      interrupted = true
-    }
-    if (line === `cache restored: ${reuse}`) {
-      restored = true
-    }
-    if (line === `cache saved: ${save}`) {
-      saved = true
-    }
-    const token = /^token (\d+)$/.exec(line)
-    if (token) {
-      output.push(Number(token[1]))
-    }
-  }
-  const status = await completed
-  if (interruptAt) {
-    assert.ok(
-      interrupted,
-      'Guest did not acknowledge the intermediate checkpoint',
     )
-    assert.notEqual(status, 0)
+    guest.stdin.end(tokens.join(',') + '\n')
+    const completed = new Promise(resolve => guest.once('close', resolve))
+    const output: number[] = []
+    let onlineCpus: number | undefined
+    let restored = false
+    let saved = false
+    let interrupted = false
+    for await (const line of createInterface({ input: guest.stdout })) {
+      const smp = /^SMP workers ready: (\d+)$/.exec(line)
+      if (smp) {
+        onlineCpus = Number(smp[1])
+      }
+      if (interruptAt && line === `cache saved: ${interruptAt}`) {
+        assert.ok(guest.pid)
+        process.kill(-guest.pid, 'SIGTERM')
+        interrupted = true
+      }
+      if (line === `cache restored: ${reuse}`) {
+        restored = true
+      }
+      if (line === `cache saved: ${save}`) {
+        saved = true
+      }
+      const token = /^token (\d+)$/.exec(line)
+      if (token) {
+        output.push(Number(token[1]))
+      }
+    }
+    const status = await completed
+    if (interruptAt) {
+      assert.ok(
+        interrupted,
+        'Guest did not acknowledge the intermediate checkpoint',
+      )
+      assert.notEqual(status, 0)
+      return {
+        tokens: output,
+        elapsedMs: Math.round(performance.now() - started),
+      }
+    }
+    assert.equal(status, 0)
+    assert.equal(
+      onlineCpus,
+      prefixVcpus,
+      'The prefix-cache guest must use all configured vCPUs',
+    )
+    if (reuse) {
+      assert.ok(restored, 'Guest did not restore the requested checkpoint')
+    }
+    if (save) {
+      assert.ok(saved, 'Guest did not save the requested checkpoint')
+    }
+    assert.equal(output.length, 1)
     return {
       tokens: output,
       elapsedMs: Math.round(performance.now() - started),
     }
   }
-  assert.equal(status, 0)
-  assert.equal(
-    onlineCpus,
-    prefixVcpus,
-    'The prefix-cache guest must use all configured vCPUs',
-  )
-  if (reuse) {
-    assert.ok(restored, 'Guest did not restore the requested checkpoint')
-  }
-  if (save) {
-    assert.ok(saved, 'Guest did not save the requested checkpoint')
-  }
-  assert.equal(output.length, 1)
-  return { tokens: output, elapsedMs: Math.round(performance.now() - started) }
-}
 
-try {
-  let cold!: { tokens: number[]; elapsedMs: number }
-  let warmRes!: { tokens: number[]; elapsedMs: number }
-  let changedCold: { tokens: number[]; elapsedMs: number }
-  let warmSlot0Tokens: number[] = []
+  try {
+    let cold!: { tokens: number[]; elapsedMs: number }
+    let warmRes!: { tokens: number[]; elapsedMs: number }
+    let changedCold: { tokens: number[]; elapsedMs: number }
+    let warmSlot0Tokens: number[] = []
 
-  // Run the 129-token fox prefix check BEFORE Case 0 (517 tokens) when the
-  // warm guest is active so Case 0 reuses the 128-token checkpoint directly.
-  if (warm) {
-    const c = await warm.run({
-      tokens: prefix,
-      count: 1,
-      reuse: 0,
-      save: checkpoint,
-    })
-    assert.ok(c.saved, 'Warm guest did not save the 128-token checkpoint')
-    const w = await warm.run({
-      tokens: prefix,
-      count: 1,
-      reuse: checkpoint,
-      save: checkpoint,
-    })
-    assert.ok(w.restored, 'Warm guest did not restore the 128-token checkpoint')
-    assert.ok(w.saved, 'Warm guest did not save the 128-token checkpoint')
-    cold = { tokens: c.tokens, elapsedMs: c.elapsedMs }
-    warmRes = { tokens: w.tokens, elapsedMs: w.elapsedMs }
-    assert.deepEqual(
-      warmRes.tokens,
-      cold.tokens,
-      'Warm output differs from cold output',
-    )
-    assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
-    assert.ok(
-      warmRes.elapsedMs < cold.elapsedMs,
-      'Reusing the 128-token prefix did not reduce inference time',
-    )
-    warmSlot0Tokens = prefix.slice(0, checkpoint)
-  }
-
-  for (let i = 0; i < oracle.cases.length; i++) {
-    const entry = oracle.cases[i]!
-    const spec = caseSpecs[i]!
-    const { tokens, count, ignoreEos, long, referenceTokens } = entry
-    if (long) {
+    // Run the 129-token fox prefix check BEFORE Case 0 (517 tokens) when the
+    // warm guest is active so Case 0 reuses the 128-token checkpoint directly.
+    if (warm) {
+      const c = await warm.run({
+        tokens: prefix,
+        count: 1,
+        reuse: 0,
+        save: checkpoint,
+      })
+      assert.ok(c.saved, 'Warm guest did not save the 128-token checkpoint')
+      const w = await warm.run({
+        tokens: prefix,
+        count: 1,
+        reuse: checkpoint,
+        save: checkpoint,
+      })
       assert.ok(
-        tokens.length > 512,
-        `Long prompt had only ${tokens.length} tokens`,
+        w.restored,
+        'Warm guest did not restore the 128-token checkpoint',
       )
-    }
-    assert.ok(referenceTokens.length > 0 && referenceTokens.length <= count)
-    if (referenceTokens.length < count) {
-      assert.equal(entry.referenceStopType, 'eos')
-    }
-    if (ignoreEos) {
-      assert.equal(referenceTokens.length, count)
+      assert.ok(w.saved, 'Warm guest did not save the 128-token checkpoint')
+      cold = { tokens: c.tokens, elapsedMs: c.elapsedMs }
+      warmRes = { tokens: w.tokens, elapsedMs: w.elapsedMs }
+      assert.deepEqual(
+        warmRes.tokens,
+        cold.tokens,
+        'Warm output differs from cold output',
+      )
+      assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
+      assert.ok(
+        warmRes.elapsedMs < cold.elapsedMs,
+        'Reusing the 128-token prefix did not reduce inference time',
+      )
+      warmSlot0Tokens = prefix.slice(0, checkpoint)
     }
 
-    let result: number[]
-    let ready: number | undefined
-    let first: number | undefined
-    let onlineCpus: number | undefined
-    let isa: string | undefined
-
-    if (warm && !spec.cold) {
-      let reuse = 0
-      if (
-        warmSlot0Tokens.length > 0 &&
-        tokens.length > warmSlot0Tokens.length &&
-        longestCommonPrefix(tokens, warmSlot0Tokens) === warmSlot0Tokens.length
-      ) {
-        reuse = warmSlot0Tokens.length
+    for (let i = 0; i < oracle.cases.length; i++) {
+      const entry = oracle.cases[i]!
+      const spec = caseSpecs[i]!
+      const { tokens, count, ignoreEos, long, referenceTokens } = entry
+      if (long) {
+        assert.ok(
+          tokens.length > 512,
+          `Long prompt had only ${tokens.length} tokens`,
+        )
       }
-      const nextEntry = oracle.cases[i + 1]
-      let save = 0
-      if (long && nextEntry?.long) {
-        const nextLcp = longestCommonPrefix(tokens, nextEntry.tokens)
-        const alignedSave =
-          Math.floor(Math.min(nextLcp, tokens.length - 1) / 64) * 64
-        if (alignedSave > reuse) {
-          save = alignedSave
+      assert.ok(referenceTokens.length > 0 && referenceTokens.length <= count)
+      if (referenceTokens.length < count) {
+        assert.equal(entry.referenceStopType, 'eos')
+      }
+      if (ignoreEos) {
+        assert.equal(referenceTokens.length, count)
+      }
+
+      let result: number[]
+      let ready: number | undefined
+      let first: number | undefined
+      let onlineCpus: number | undefined
+      let isa: string | undefined
+
+      if (warm && !spec.cold) {
+        let reuse = 0
+        if (
+          warmSlot0Tokens.length > 0 &&
+          tokens.length > warmSlot0Tokens.length &&
+          longestCommonPrefix(tokens, warmSlot0Tokens) ===
+            warmSlot0Tokens.length
+        ) {
+          reuse = warmSlot0Tokens.length
         }
+        const nextEntry = oracle.cases[i + 1]
+        let save = 0
+        if (long && nextEntry?.long) {
+          const nextLcp = longestCommonPrefix(tokens, nextEntry.tokens)
+          const alignedSave =
+            Math.floor(Math.min(nextLcp, tokens.length - 1) / 64) * 64
+          if (alignedSave > reuse) {
+            save = alignedSave
+          }
+        }
+        const res = await warm.run({ tokens, count, ignoreEos, reuse, save })
+        if (reuse) {
+          assert.ok(
+            res.restored,
+            'Warm guest did not restore prefix checkpoint',
+          )
+        }
+        if (save) {
+          assert.ok(res.saved, 'Warm guest did not save prefix checkpoint')
+          warmSlot0Tokens = tokens.slice(0, save)
+        }
+        result = res.tokens
+        first = res.firstTokenMs
+        onlineCpus = warm.onlineCpus
+        isa = warm.isa
+      } else {
+        const res = await runColdGuest(tokens, count, ignoreEos)
+        result = res.tokens
+        ready = res.readyMs
+        first = res.firstTokenMs
+        onlineCpus = res.onlineCpus
+        isa = res.isa
       }
-      const res = await warm.run({ tokens, count, ignoreEos, reuse, save })
-      if (reuse) {
-        assert.ok(res.restored, 'Warm guest did not restore prefix checkpoint')
-      }
-      if (save) {
-        assert.ok(res.saved, 'Warm guest did not save prefix checkpoint')
-        warmSlot0Tokens = tokens.slice(0, save)
-      }
-      result = res.tokens
-      first = res.firstTokenMs
-      onlineCpus = warm.onlineCpus
-      isa = warm.isa
-    } else {
-      const res = await runColdGuest(tokens, count, ignoreEos)
-      result = res.tokens
-      ready = res.readyMs
-      first = res.firstTokenMs
-      onlineCpus = res.onlineCpus
-      isa = res.isa
-    }
 
-    if (process.env.AIAH_REQUIRE_SMP === 'true') {
-      assert.equal(
-        onlineCpus,
-        expectedVcpus,
-        'The guest did not start its requested vCPUs',
+      if (process.env.AIAH_REQUIRE_SMP === 'true') {
+        assert.equal(
+          onlineCpus,
+          expectedVcpus,
+          'The guest did not start its requested vCPUs',
+        )
+      }
+      assert.deepEqual(
+        result,
+        referenceTokens,
+        JSON.stringify({
+          prompt: entry.prompt,
+          isa,
+          guest: result,
+          reference: referenceTokens,
+        }),
+      )
+      console.log(
+        JSON.stringify({
+          prompt: long ? '[long prompt]' : entry.prompt,
+          promptTokens: tokens.length,
+          ignoreEos,
+          isa,
+          warm: Boolean(warm && !spec.cold),
+          tokens: result,
+          readyMs: ready,
+          firstTokenMs: first,
+        }),
       )
     }
-    assert.deepEqual(
-      result,
-      referenceTokens,
-      JSON.stringify({
-        prompt: entry.prompt,
-        isa,
-        guest: result,
-        reference: referenceTokens,
-      }),
+
+    if (warm) {
+      const ch = await warm.run({
+        tokens: changed,
+        count: 1,
+        reuse: 0,
+        save: checkpoint,
+      })
+      assert.ok(
+        ch.saved,
+        'Warm guest did not save the changed-prefix checkpoint',
+      )
+      changedCold = { tokens: ch.tokens, elapsedMs: ch.elapsedMs }
+      await warm.close()
+    } else {
+      cold = await runWithPrefixCache(prefix, 0, checkpoint)
+      warmRes = await runWithPrefixCache(prefix, checkpoint, checkpoint)
+      changedCold = await runWithPrefixCache(changed, 0, checkpoint)
+      assert.deepEqual(
+        warmRes.tokens,
+        cold.tokens,
+        'Warm output differs from cold output',
+      )
+      assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
+      assert.ok(
+        warmRes.elapsedMs < cold.elapsedMs,
+        'Reusing the 128-token prefix did not reduce inference time',
+      )
+    }
+
+    assert.deepEqual(changedCold.tokens, oracle.changedReferenceTokens)
+
+    // Always verify cold SIGTERM crash-recovery on the sparse high-RAM file.
+    await runWithPrefixCache(interruptedPrompt, 0, 128, 64, 64)
+    const resumed = await runWithPrefixCache(
+      interruptedPrompt,
+      64,
+      128,
+      undefined,
+      64,
     )
+    assert.deepEqual(resumed.tokens, oracle.uninterruptedTokens)
+
     console.log(
       JSON.stringify({
-        prompt: long ? '[long prompt]' : entry.prompt,
-        promptTokens: tokens.length,
-        ignoreEos,
-        isa,
-        warm: Boolean(warm && !spec.cold),
-        tokens: result,
-        readyMs: ready,
-        firstTokenMs: first,
+        prefixCache: {
+          checkpointTokens: checkpoint,
+          coldMs: cold.elapsedMs,
+          warmMs: warmRes.elapsedMs,
+          warmSuffixTokens: prefix.length - checkpoint,
+          changedPrefixColdMs: changedCold.elapsedMs,
+        },
       }),
     )
+  } finally {
+    if (warm) {
+      await warm.close().catch(() => {})
+    }
+    await rm(cacheDir, { recursive: true, force: true })
   }
+}
 
-  if (warm) {
-    const ch = await warm.run({
-      tokens: changed,
-      count: 1,
-      reuse: 0,
-      save: checkpoint,
-    })
-    assert.ok(ch.saved, 'Warm guest did not save the changed-prefix checkpoint')
-    changedCold = { tokens: ch.tokens, elapsedMs: ch.elapsedMs }
-    await warm.close()
-  } else {
-    cold = await runWithPrefixCache(prefix, 0, checkpoint)
-    warmRes = await runWithPrefixCache(prefix, checkpoint, checkpoint)
-    changedCold = await runWithPrefixCache(changed, 0, checkpoint)
-    assert.deepEqual(
-      warmRes.tokens,
-      cold.tokens,
-      'Warm output differs from cold output',
-    )
-    assert.deepEqual(cold.tokens, oracle.uninterruptedTokens)
-    assert.ok(
-      warmRes.elapsedMs < cold.elapsedMs,
-      'Reusing the 128-token prefix did not reduce inference time',
-    )
-  }
-
-  assert.deepEqual(changedCold.tokens, oracle.changedReferenceTokens)
-
-  // Always verify cold SIGTERM crash-recovery on the sparse high-RAM file.
-  await runWithPrefixCache(interruptedPrompt, 0, 128, 64, 64)
-  const resumed = await runWithPrefixCache(
-    interruptedPrompt,
-    64,
-    128,
-    undefined,
-    64,
-  )
-  assert.deepEqual(resumed.tokens, oracle.uninterruptedTokens)
-
-  console.log(
-    JSON.stringify({
-      prefixCache: {
-        checkpointTokens: checkpoint,
-        coldMs: cold.elapsedMs,
-        warmMs: warmRes.elapsedMs,
-        warmSuffixTokens: prefix.length - checkpoint,
-        changedPrefixColdMs: changedCold.elapsedMs,
-      },
-    }),
-  )
-} finally {
-  if (warm) {
-    await warm.close().catch(() => {})
-  }
-  await rm(cacheDir, { recursive: true, force: true })
+if (isMainModule(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
 }

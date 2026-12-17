@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import {
   existsSync,
   globSync,
@@ -7,13 +8,16 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 
 import { scriptAliasProblems } from '../.vowen/scripts/repository/aliases.mts'
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptCategory, ScriptMeta } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
 
+const execFileAsync = promisify(execFile)
+
+export const CATALOG_SCHEMA_VERSION = 2
 export const AGENTS_CATALOG_START = '<!-- scripts-catalog:start -->'
 export const AGENTS_CATALOG_END = '<!-- scripts-catalog:end -->'
 
@@ -27,6 +31,8 @@ export interface CatalogEntry {
   readonly action: string
   readonly description: string
   readonly usage?: string | undefined
+  readonly examples?: readonly string[] | undefined
+  readonly npmScript?: string | undefined
   readonly tags: readonly string[]
   readonly hasScriptMeta: boolean
   readonly supportsJson: boolean
@@ -39,6 +45,7 @@ export interface CatalogFindMatch {
 }
 
 export interface CatalogReport {
+  readonly schemaVersion: number
   readonly version: string
   readonly count: number
   readonly packageScriptCount: number
@@ -46,11 +53,28 @@ export interface CatalogReport {
   readonly entries: readonly CatalogEntry[]
 }
 
+export interface ScriptSmokeCheckItem {
+  readonly scriptFile: string
+  readonly ok: boolean
+  readonly durationMs: number
+  readonly name?: string | undefined
+  readonly error?: string | undefined
+}
+
+export interface ScriptSmokeCheckReport {
+  readonly ok: boolean
+  readonly checked: number
+  readonly failed: number
+  readonly durationMs: number
+  readonly results: readonly ScriptSmokeCheckItem[]
+}
+
 interface StaticScriptMeta {
   describe?: string | undefined
   help?: string | undefined
   category?: ScriptCategory | undefined
   tags?: string[] | undefined
+  examples?: string[] | undefined
   npmScript?: string | undefined
   json?: 'native' | 'result' | undefined
 }
@@ -98,7 +122,7 @@ const CATEGORY_ORDER: readonly ScriptCategory[] = [
 ]
 
 const CATEGORY_LABELS: Record<ScriptCategory, string> = {
-  check: 'Check & Law',
+  check: 'Check & Codify',
   test: 'Test & Fuzz',
   build: 'Build',
   bench: 'Benchmark',
@@ -123,6 +147,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['bench', 'benchmark', 'eval', 'scenarios', 'backend'],
     supportsJson: true,
   },
+  'bot:e2e': {
+    category: 'bot',
+    action: 'Run /aiah bot draft-PR E2E',
+    description:
+      'Open an ephemeral draft PR, trigger /aiah, watch the workflow run, verify reply + proof badge, and clean up.',
+    tags: ['bot', 'e2e', 'github', 'pr', 'proof'],
+    supportsJson: true,
+  },
   build: {
     category: 'build',
     action: 'Build bundles & types',
@@ -135,25 +167,40 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'check',
     action: 'Run full check suite',
     description:
-      'Run format:check, lint, typecheck, check:law, test, and build in sequence.',
+      'Run format:check, lint, typecheck, typecheck:scripts, check:codify, test, and build in sequence.',
     tags: ['check', 'ci', 'verify', 'all', 'quality'],
   },
-  'check:law': {
+  'check:codify': {
     category: 'check',
-    action: 'Enforce repository laws',
+    action: 'Enforce codify checks',
     description:
-      'Verify weight pin coupling, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, and script catalog.',
+      'Enforce all 13 Aiah codify guardrails (weight pins, release, formatter, lockfile, API, Actions SHA, badges, catalog, script-meta, bot config, thin workflows, hooks, and ISA parity).',
     tags: [
+      'codify',
+      'code-is-law',
+      'code-as-law',
       'law',
       'guardrails',
+      'weight',
       'pins',
+      'pin',
       'release',
       'lockfile',
       'sha',
       'api',
+      'coverage',
+      'badge',
       'catalog',
       'zero-drift',
     ],
+    supportsJson: true,
+  },
+  'check:npm-smoke': {
+    category: 'check',
+    action: 'Run isolated npm smoke',
+    description:
+      'Install @aiah/{core,node,browser} into an isolated temp consumer and check ESM imports, aiah --help, and zero-@types/node browser types.',
+    tags: ['check', 'npm', 'smoke', 'tarball', 'browser', 'types', 'cli'],
     supportsJson: true,
   },
   'check:package': {
@@ -177,6 +224,22 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Validate .config/release.json tag, assets, and version lockstep with package.json.',
     tags: ['release', 'github', 'tag', 'preflight', 'sync'],
+  },
+  'check:webgpu': {
+    category: 'check',
+    action: 'Run WebGPU WGSL smoke',
+    description:
+      'Compile all WebGPU WGSL shader variants in headless Chrome Metal-3 with float64 parity and GB/s benchmark (exit 69 if unavailable).',
+    tags: ['check', 'webgpu', 'wgsl', 'chrome', 'metal', 'shaders', 'parity'],
+    supportsJson: true,
+  },
+  'codify:new': {
+    category: 'check',
+    action: 'Scaffold new codify rule',
+    description:
+      'Scaffold a new check:codify guardrail rule and matching unit test stub.',
+    tags: ['codify', 'scaffold', 'new', 'generator', 'guardrails'],
+    supportsJson: true,
   },
   coverage: {
     category: 'test',
@@ -230,6 +293,30 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description: 'Apply supported oxlint auto-fixes across scoped JS/TS files.',
     tags: ['lint', 'oxlint', 'fix'],
   },
+  'metal:ab': {
+    category: 'metal',
+    action: 'Compare same-ISA metal A/B',
+    description:
+      'Dispatch/compare same-ISA bare-metal review runs enforcing the >3% regression ceiling.',
+    tags: ['metal', 'ab', 'benchmark', 'regression', 'isa'],
+    supportsJson: true,
+  },
+  'metal:audit': {
+    category: 'metal',
+    action: 'Audit bare-metal ELFs',
+    description:
+      'Cross-compile qwen35/gemma4/moe ELFs, check .bss < 56 MiB, 0 cross-family symbols, 0 YMM/ZMM spills, and IEEE-754 parity.',
+    tags: ['metal', 'audit', 'elf', 'bss', 'objdump', 'spills', 'parity'],
+    supportsJson: true,
+  },
+  'metal:publish': {
+    category: 'metal',
+    action: 'Publish metal guest & pin',
+    description:
+      'Dispatch publish-metal workflow, update 6-field guest.pin, and verify pin coupling.',
+    tags: ['metal', 'publish', 'ghcr', 'pin', 'oci'],
+    supportsJson: true,
+  },
   'npm:staged': {
     category: 'release',
     action: 'List staged npm releases',
@@ -265,6 +352,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Run GitHub release provenance preflight and npm registry verification.',
     tags: ['release', 'github', 'provenance', 'tag'],
   },
+  'release:status': {
+    category: 'release',
+    action: 'Check release/bump status',
+    description:
+      'Compare live npm vs package.json vs git log and active publish journal to emit a release verdict.',
+    tags: ['release', 'status', 'npm', 'version', 'bump', 'journal'],
+    supportsJson: true,
+  },
   scripts: {
     category: 'catalog',
     action: 'Discover & search scripts',
@@ -291,8 +386,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'setup',
     action: 'Enable repo Git hooks',
     description:
-      'Configure git core.hooksPath to .git-hooks (pre-commit and pre-push law guards).',
-    tags: ['hooks', 'git', 'pre-commit', 'pre-push', 'setup', 'law'],
+      'Configure git core.hooksPath to .git-hooks (pre-commit and pre-push codify guards).',
+    tags: ['hooks', 'git', 'pre-commit', 'pre-push', 'setup', 'codify', 'law'],
   },
   test: {
     category: 'test',
@@ -319,6 +414,12 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     action: 'Type-check TypeScript',
     description: 'Run tsc --noEmit against tsconfig.json.',
     tags: ['typecheck', 'tsc', 'typescript', 'types'],
+  },
+  'typecheck:scripts': {
+    category: 'check',
+    action: 'Type-check scripts',
+    description: 'Run tsc --noEmit against tsconfig.scripts.json.',
+    tags: ['typecheck', 'scripts', 'tsc', 'typescript', 'types'],
   },
   update: {
     category: 'vowen',
@@ -527,14 +628,31 @@ export function extractStaticScriptMeta(
       ? (categoryRaw as ScriptCategory)
       : undefined
   const tags = extractStringArrayField(block, 'tags')
+  const examples = extractStringArrayField(block, 'examples')
   const npmScript = extractStringField(block, 'npmScript')
   const jsonRaw = extractStringField(block, 'json')
   const json =
     jsonRaw === 'native' || jsonRaw === 'result' ? jsonRaw : undefined
-  if (!describe && !help && !category && !tags && !npmScript && !json) {
+  if (
+    !describe &&
+    !help &&
+    !category &&
+    !tags &&
+    !examples &&
+    !npmScript &&
+    !json
+  ) {
     return undefined
   }
-  return { describe, help, category, tags, npmScript, json }
+  return {
+    describe,
+    help,
+    category,
+    tags,
+    ...(examples ? { examples } : {}),
+    npmScript,
+    json,
+  }
 }
 
 export function extractNodeScriptTarget(command: string): string | undefined {
@@ -676,6 +794,8 @@ function buildPackageEntry(
     scriptFile,
     source: 'package.json',
     ...details,
+    ...(staticMeta?.examples ? { examples: staticMeta.examples } : {}),
+    npmScript: name,
     tags: mergeTags(
       name.split(/[:-]+/).filter(Boolean),
       builtin?.tags,
@@ -702,6 +822,41 @@ function collectPackageEntries(
   return { entries, coveredFiles }
 }
 
+function buildStandaloneEntry(
+  normalized: string,
+  staticMeta: StaticScriptMeta,
+): CatalogEntry {
+  const curated = CURATED_STANDALONE_SCRIPTS[normalized]
+  const category =
+    staticMeta.category ??
+    curated?.category ??
+    inferCategory(normalized, normalized)
+  const tagSet = new Set<string>([
+    ...normalized
+      .replace(/^scripts\//, '')
+      .replace(/\.mts$/, '')
+      .split(/[/_-]+/)
+      .filter(Boolean),
+    ...(curated?.tags ?? []),
+    ...(staticMeta.tags ?? []),
+  ])
+  return {
+    id: normalized,
+    command: `node ${normalized}`,
+    rawCommand: `node ${normalized}`,
+    scriptFile: normalized,
+    source: 'standalone',
+    category,
+    action: curated?.action ?? defaultActionFromId(normalized),
+    description: capitalizeSentence(staticMeta.describe!),
+    ...(staticMeta.help ? { usage: staticMeta.help } : {}),
+    ...(staticMeta.examples ? { examples: staticMeta.examples } : {}),
+    tags: [...tagSet].toSorted(),
+    hasScriptMeta: true,
+    supportsJson: staticMeta.json !== undefined,
+  }
+}
+
 function collectStandaloneEntries(
   root: string,
   coveredFiles: ReadonlySet<string>,
@@ -721,34 +876,7 @@ function collectStandaloneEntries(
     if (!staticMeta?.describe) {
       continue
     }
-    const curated = CURATED_STANDALONE_SCRIPTS[normalized]
-    const category =
-      staticMeta.category ??
-      curated?.category ??
-      inferCategory(normalized, normalized)
-    const tagSet = new Set<string>([
-      ...normalized
-        .replace(/^scripts\//, '')
-        .replace(/\.mts$/, '')
-        .split(/[/_-]+/)
-        .filter(Boolean),
-      ...(curated?.tags ?? []),
-      ...(staticMeta.tags ?? []),
-    ])
-    entries.push({
-      id: normalized,
-      command: `node ${normalized}`,
-      rawCommand: `node ${normalized}`,
-      scriptFile: normalized,
-      source: 'standalone',
-      category,
-      action: curated?.action ?? defaultActionFromId(normalized),
-      description: capitalizeSentence(staticMeta.describe),
-      ...(staticMeta.help ? { usage: staticMeta.help } : {}),
-      tags: [...tagSet].toSorted(),
-      hasScriptMeta: true,
-      supportsJson: staticMeta.json !== undefined,
-    })
+    entries.push(buildStandaloneEntry(normalized, staticMeta))
   }
   return entries
 }
@@ -765,6 +893,7 @@ export function buildScriptCatalog(root = REPO_ROOT): CatalogReport {
   const standaloneEntries = collectStandaloneEntries(root, coveredFiles)
   const allEntries = [...pkgEntries, ...standaloneEntries]
   return {
+    schemaVersion: CATALOG_SCHEMA_VERSION,
     version: manifest.version ?? '0.0.0',
     count: allEntries.length,
     packageScriptCount: pkgEntries.length,
@@ -908,7 +1037,7 @@ export function renderAgentsCatalogTable(
     '',
     '## Action → Exact Script',
     '',
-    'Auto-generated from `package.json` and `SCRIPT_META` via `pnpm run scripts --sync-docs` (verified by `pnpm run check:law`). Use `pnpm run scripts --find "<intent>"` to search all scripts.',
+    'Auto-generated from `package.json` and `SCRIPT_META` via `pnpm run scripts --sync-docs` (verified by `pnpm run check:codify`). Use `pnpm run scripts --find "<intent>"` to search all scripts.',
     '',
     formatMarkdownTable(['Action', 'Exact script', 'Purpose'], rows),
     '',
@@ -1095,25 +1224,108 @@ function formatTextCatalog(
   return `${lines.join('\n').trimEnd()}\n`
 }
 
+async function smokeCheckSingleScript(
+  root: string,
+  scriptFile: string,
+): Promise<ScriptSmokeCheckItem> {
+  const startedAt = performance.now()
+  try {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [path.resolve(root, scriptFile), '--describe', '--json'],
+      { cwd: root, encoding: 'utf8', timeout: 15_000 },
+    )
+    const parsed = JSON.parse(stdout.trim()) as {
+      name?: unknown
+      version?: unknown
+      description?: unknown
+    }
+    if (
+      typeof parsed.name !== 'string' ||
+      typeof parsed.version !== 'string' ||
+      typeof parsed.description !== 'string' ||
+      parsed.description.trim().length === 0
+    ) {
+      return {
+        scriptFile,
+        ok: false,
+        durationMs: Math.round(performance.now() - startedAt),
+        error:
+          '--describe --json payload missing name, version, or description.',
+      }
+    }
+    return {
+      scriptFile,
+      ok: true,
+      durationMs: Math.round(performance.now() - startedAt),
+      name: parsed.name,
+    }
+  } catch (error) {
+    return {
+      scriptFile,
+      ok: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+export async function smokeCheckCatalogScripts(
+  root = REPO_ROOT,
+  concurrency = 8,
+): Promise<ScriptSmokeCheckReport> {
+  const startedAt = performance.now()
+  const report = buildScriptCatalog(root)
+  const scriptFiles = [
+    ...new Set(
+      report.entries
+        .filter(e => e.hasScriptMeta && e.scriptFile)
+        .map(e => e.scriptFile!),
+    ),
+  ].toSorted()
+
+  const results: ScriptSmokeCheckItem[] = []
+  for (let i = 0; i < scriptFiles.length; i += concurrency) {
+    const batch = scriptFiles.slice(i, i + concurrency)
+    const batchResults = await Promise.all(
+      batch.map(file => smokeCheckSingleScript(root, file)),
+    )
+    results.push(...batchResults)
+  }
+
+  const failed = results.filter(r => !r.ok).length
+  return {
+    ok: failed === 0,
+    checked: results.length,
+    failed,
+    durationMs: Math.round(performance.now() - startedAt),
+    results,
+  }
+}
+
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Discover, search, validate, and sync the self-describing Aiah script catalog.',
+    'Discover, search, smoke-check, validate, and sync the self-describing Aiah script catalog.',
   help: [
-    'Usage: pnpm run scripts [--find "<intent>"] [--category <name>] [--json] [--sync-docs] [--check-docs]',
+    'Usage: pnpm run scripts [--all] [--find "<intent>"] [--category <name>] [--json] [--check] [--sync-docs] [--check-docs]',
     '',
     'Options:',
+    '  --all               Include all standalone runnable scripts under scripts/ in listing output',
     '  --find <query>      Rank scripts matching a natural-language intent or keyword',
-    '  --category <name>   Filter scripts by category (check, test, build, release, vowen, setup, bot, ...)',
-    '  --json              Emit machine-readable JSON catalog or search results',
+    '  --category <name>   Filter scripts by category (check, test, build, release, vowen, setup, bot, metal, ...)',
+    '  --json              Emit machine-readable JSON catalog (schemaVersion 2) or search/check results',
+    '  --check             Run subprocess --describe --json smoke tests across every self-describing script',
     '  --sync-docs         Regenerate AGENTS.md lookup table and .config/scripts-catalog.md',
     '  --check-docs        Verify AGENTS.md, .config/scripts-catalog.md, and package.json scripts are in sync',
   ].join('\n'),
   category: 'catalog',
-  tags: ['scripts', 'catalog', 'discover', 'find', 'docs', 'agents'],
+  tags: ['scripts', 'catalog', 'discover', 'find', 'docs', 'agents', 'check'],
   examples: [
     'pnpm run scripts',
+    'pnpm run scripts --all',
+    'pnpm run scripts --all --json',
     'pnpm run scripts --find "release tag"',
-    'pnpm run scripts --find "weight pin" --json',
+    'pnpm run scripts --check --json',
     'pnpm run scripts --sync-docs',
     'pnpm run scripts --check-docs',
   ],
@@ -1121,12 +1333,89 @@ export const SCRIPT_META: ScriptMeta = {
   json: 'native',
 }
 
+function renderFindOutput(
+  query: string,
+  entries: readonly CatalogEntry[],
+  schemaVersion: number,
+  json: boolean,
+): number {
+  const matches = findCatalogEntries(entries, query)
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          schemaVersion,
+          query,
+          count: matches.length,
+          matches: matches.map(m => ({
+            score: m.score,
+            matchedTerms: m.matchedTerms,
+            ...m.entry,
+          })),
+        },
+        null,
+        2,
+      )}\n`,
+    )
+    return 0
+  }
+  if (matches.length === 0) {
+    process.stdout.write(`No scripts matched "${query}".\n`)
+    return 0
+  }
+  const maxCmd = Math.max(...matches.map(m => m.entry.command.length))
+  for (const m of matches) {
+    process.stdout.write(
+      `${m.entry.command.padEnd(maxCmd + 2)}${m.entry.description}\n`,
+    )
+  }
+  return 0
+}
+
+async function runCatalogCheckMode(json: boolean): Promise<number> {
+  const smoke = await smokeCheckCatalogScripts(REPO_ROOT)
+  if (json) {
+    process.stdout.write(`${JSON.stringify(smoke, null, 2)}\n`)
+    return smoke.ok ? 0 : 1
+  }
+  for (const item of smoke.results) {
+    if (!item.ok) {
+      process.stderr.write(`✗ ${item.scriptFile}: ${item.error}\n`)
+    }
+  }
+  process.stdout.write(
+    `Script --describe --json smoke check ${smoke.ok ? 'passed' : 'failed'} (${smoke.checked - smoke.failed}/${smoke.checked} ok in ${smoke.durationMs}ms).\n`,
+  )
+  return smoke.ok ? 0 : 1
+}
+
+function runCatalogCheckDocsMode(json: boolean): number {
+  const errors = verifyCatalogIntegrity(REPO_ROOT)
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: errors.length === 0, errors }, null, 2)}\n`,
+    )
+  } else if (errors.length === 0) {
+    process.stdout.write('Script catalog and AGENTS.md are in sync.\n')
+  } else {
+    for (const err of errors) {
+      process.stderr.write(`✗ ${err}\n`)
+    }
+  }
+  return errors.length === 0 ? 0 : 1
+}
+
 async function main(): Promise<number> {
+  const rawArgs = process.argv.slice(2)
+  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
   const { values } = parseArgs({
+    args,
     options: {
+      all: { type: 'boolean', default: false },
       find: { type: 'string' },
       category: { type: 'string' },
       json: { type: 'boolean', default: false },
+      check: { type: 'boolean', default: false },
       'sync-docs': { type: 'boolean', default: false },
       'check-docs': { type: 'boolean', default: false },
     },
@@ -1136,87 +1425,46 @@ async function main(): Promise<number> {
 
   if (values['sync-docs']) {
     const { agentsPath, catalogPath } = syncCatalogDocs(REPO_ROOT)
-    if (values.json) {
-      process.stdout.write(
-        `${JSON.stringify({ ok: true, synced: [agentsPath, catalogPath] }, null, 2)}\n`,
-      )
-    } else {
-      process.stdout.write(
-        `Synced script catalog to AGENTS.md and .config/scripts-catalog.md.\n`,
-      )
-    }
+    const msg = values.json
+      ? `${JSON.stringify({ ok: true, synced: [agentsPath, catalogPath] }, null, 2)}\n`
+      : 'Synced script catalog to AGENTS.md and .config/scripts-catalog.md.\n'
+    process.stdout.write(msg)
     return 0
   }
-
   if (values['check-docs']) {
-    const errors = verifyCatalogIntegrity(REPO_ROOT)
-    if (values.json) {
-      process.stdout.write(
-        `${JSON.stringify({ ok: errors.length === 0, errors }, null, 2)}\n`,
-      )
-    } else if (errors.length === 0) {
-      process.stdout.write('Script catalog and AGENTS.md are in sync.\n')
-    } else {
-      for (const err of errors) {
-        process.stderr.write(`✗ ${err}\n`)
-      }
-    }
-    return errors.length === 0 ? 0 : 1
+    return runCatalogCheckDocsMode(values.json)
+  }
+  if (values.check) {
+    return runCatalogCheckMode(values.json)
   }
 
   const report = buildScriptCatalog(REPO_ROOT)
-  let entries = report.entries
+  let entries =
+    !values.all && values.find === undefined && !values.category
+      ? report.entries.filter(e => e.source === 'package.json')
+      : report.entries
   if (values.category) {
     const wanted = values.category.toLowerCase()
     entries = entries.filter(e => e.category === wanted)
   }
-
   if (values.find !== undefined) {
-    const matches = findCatalogEntries(entries, values.find)
-    if (values.json) {
-      process.stdout.write(
-        `${JSON.stringify(
-          {
-            query: values.find,
-            count: matches.length,
-            matches: matches.map(m => ({
-              score: m.score,
-              matchedTerms: m.matchedTerms,
-              ...m.entry,
-            })),
-          },
-          null,
-          2,
-        )}\n`,
-      )
-      return 0
-    }
-    if (matches.length === 0) {
-      process.stdout.write(`No scripts matched "${values.find}".\n`)
-      return 0
-    }
-    const maxCmd = Math.max(...matches.map(m => m.entry.command.length))
-    for (const m of matches) {
-      process.stdout.write(
-        `${m.entry.command.padEnd(maxCmd + 2)}${m.entry.description}\n`,
-      )
-    }
-    return 0
+    return renderFindOutput(
+      values.find,
+      entries,
+      report.schemaVersion,
+      values.json,
+    )
   }
-
   if (values.json) {
     process.stdout.write(
       `${JSON.stringify({ ...report, count: entries.length, entries }, null, 2)}\n`,
     )
     return 0
   }
-
-  process.stdout.write(
-    formatTextCatalog(
-      entries,
-      `Aiah Script Catalog (${entries.length} scripts: ${report.packageScriptCount} npm, ${report.standaloneScriptCount} standalone)`,
-    ),
-  )
+  const header = values.all
+    ? `Aiah Script Catalog (${entries.length} scripts: ${report.packageScriptCount} npm, ${report.standaloneScriptCount} standalone)`
+    : `Aiah npm Scripts (${entries.length} npm scripts; pass --all to include ${report.standaloneScriptCount} standalone runnable scripts)`
+  process.stdout.write(formatTextCatalog(entries, header))
   return 0
 }
 

@@ -2,7 +2,16 @@
 // consumes model output, a review summary, or a caller-supplied proof file.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Derive verified findings from committed assertions and publish a PR review comment.',
+  help: 'Usage: node scripts/pullfrog/publish.mts [--local <pr> <head>]',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'publish', 'review', 'pr'],
+}
 import { readJsonResponse } from '../../src/json/response.mts'
 import {
   formatProofCommentBadge,
@@ -263,25 +272,27 @@ export function readLocalPublishOptions(
 }
 
 if (isMainModule(import.meta.url)) {
-  const [mode, pull, head] = process.argv.slice(2)
-  assert(
-    mode === undefined || mode === '--local',
-    'Use --local PR HEAD to publish from a local checkout',
-  )
-  const proofHeader = process.env.AIAH_PROOF_HEADER?.trim() || undefined
-  const options =
-    mode === '--local'
-      ? readLocalPublishOptions(pull, head)
-      : {
-          repository: process.env.GITHUB_REPOSITORY ?? '',
-          pull: process.env.REVIEW_TARGET ?? '',
-          base: process.env.REVIEW_BASE_SHA ?? '',
-          head: process.env.REVIEW_HEAD_SHA ?? '',
-          expectedHead: process.env.EXPECTED_HEAD ?? '',
-          token: process.env.GH_TOKEN ?? '',
-          ...(proofHeader !== undefined ? { proofHeader } : {}),
-        }
-  delete process.env.GH_TOKEN
-  delete process.env.GITHUB_TOKEN
-  console.log('Aiah review: ' + (await publishVerifiedReview(options)))
+  await runMain(async () => {
+    const [mode, pull, head] = process.argv.slice(2)
+    assert(
+      mode === undefined || mode === '--local',
+      'Use --local PR HEAD to publish from a local checkout',
+    )
+    const proofHeader = process.env.AIAH_PROOF_HEADER?.trim() || undefined
+    const options =
+      mode === '--local'
+        ? readLocalPublishOptions(pull, head)
+        : {
+            repository: process.env.GITHUB_REPOSITORY ?? '',
+            pull: process.env.REVIEW_TARGET ?? '',
+            base: process.env.REVIEW_BASE_SHA ?? '',
+            head: process.env.REVIEW_HEAD_SHA ?? '',
+            expectedHead: process.env.EXPECTED_HEAD ?? '',
+            token: process.env.GH_TOKEN ?? '',
+            ...(proofHeader !== undefined ? { proofHeader } : {}),
+          }
+    delete process.env.GH_TOKEN
+    delete process.env.GITHUB_TOKEN
+    console.log('Aiah review: ' + (await publishVerifiedReview(options)))
+  }, SCRIPT_META)
 }

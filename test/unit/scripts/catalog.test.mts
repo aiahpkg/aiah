@@ -63,8 +63,8 @@ describe('scripts/_shared/cli.mts self-describing CLI runner', () => {
     expect(helpRequest(['-h'])).toBe('help')
     expect(helpRequest(['--help'])).toBe('help')
     expect(helpRequest(['--json'])).toBeUndefined()
-    expect(isJsonRequested(['--find', 'law', '--json'])).toBe(true)
-    expect(isJsonRequested(['--find', 'law'])).toBe(false)
+    expect(isJsonRequested(['--find', 'codify', '--json'])).toBe(true)
+    expect(isJsonRequested(['--find', 'codify'])).toBe(false)
     expect(hasBareDoubleDash(['--flag', '--', '--other'])).toBe(true)
     expect(hasBareDoubleDash(['--flag'])).toBe(false)
     expect(isMainModule(import.meta.url, '')).toBe(false)
@@ -72,29 +72,31 @@ describe('scripts/_shared/cli.mts self-describing CLI runner', () => {
 
   it('builds structured describe payload and formatted help text', () => {
     const meta = {
-      describe: 'Check repository laws.',
-      help: 'Usage: pnpm run check:law [--json]',
+      describe: 'Check repository codify rules.',
+      help: 'Usage: pnpm run check:codify [--json]',
       category: 'check' as const,
-      tags: ['law', 'check'],
-      examples: ['pnpm run check:law', 'pnpm run check:law --json'],
-      npmScript: 'check:law',
+      tags: ['codify', 'check'],
+      examples: ['pnpm run check:codify', 'pnpm run check:codify --json'],
+      npmScript: 'check:codify',
       json: 'native' as const,
     }
-    expect(buildDescribePayload(meta, '/repo/scripts/check/law.mts')).toEqual({
-      name: 'law.mts',
+    expect(
+      buildDescribePayload(meta, '/repo/scripts/check/codify.mts'),
+    ).toEqual({
+      name: 'codify.mts',
       version: packageJson.version,
-      description: 'Check repository laws.',
+      description: 'Check repository codify rules.',
       category: 'check',
-      tags: ['law', 'check'],
-      npmScript: 'check:law',
-      help: 'Usage: pnpm run check:law [--json]',
-      examples: ['pnpm run check:law', 'pnpm run check:law --json'],
+      tags: ['codify', 'check'],
+      npmScript: 'check:codify',
+      help: 'Usage: pnpm run check:codify [--json]',
+      examples: ['pnpm run check:codify', 'pnpm run check:codify --json'],
       json: 'native',
     })
     const help = formatHelpText(meta)
-    expect(help).toContain('Check repository laws.')
-    expect(help).toContain('Usage: pnpm run check:law [--json]')
-    expect(help).toContain('Examples:\n  pnpm run check:law')
+    expect(help).toContain('Check repository codify rules.')
+    expect(help).toContain('Usage: pnpm run check:codify [--json]')
+    expect(help).toContain('Examples:\n  pnpm run check:codify')
   })
 
   it('answers --describe, --help, passthroughArgs, and --json result/error modes without leaking exceptions', async () => {
@@ -202,7 +204,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
 
     // Verify all newly wired Wave A + Wave B scripts are present.
     for (const expected of [
-      'check:law',
+      'check:codify',
       'scripts',
       'vowen:plan',
       'vowen:sync',
@@ -219,7 +221,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     const agentsMd = readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8')
     expect(agentsMd).toContain(AGENTS_CATALOG_START)
     expect(agentsMd).toContain(AGENTS_CATALOG_END)
-    expect(agentsMd).toContain('`pnpm run check:law`')
+    expect(agentsMd).toContain('`pnpm run check:codify`')
     expect(agentsMd).toContain('`pnpm run scripts`')
   })
 
@@ -229,8 +231,11 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     expect(findCatalogEntries(entries, '   ')).toEqual([])
     expect(findCatalogEntries(entries, 'zzzz-nonexistent-intent')).toEqual([])
 
-    const lawMatches = findCatalogEntries(entries, 'weight pin law')
-    expect(lawMatches[0]?.entry.id).toBe('check:law')
+    const codifyMatches = findCatalogEntries(entries, 'weight pin codify')
+    expect(codifyMatches[0]?.entry.id).toBe('check:codify')
+
+    const lawAliasMatches = findCatalogEntries(entries, 'weight pin law')
+    expect(lawAliasMatches[0]?.entry.id).toBe('check:codify')
 
     const vowenMatches = findCatalogEntries(entries, 'vowen sync')
     expect(vowenMatches[0]?.entry.id).toBe('vowen:sync')
@@ -243,38 +248,38 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
   })
 
   it('extracts static SCRIPT_META and node script targets cleanly', () => {
-    expect(extractNodeScriptTarget('node scripts/check/law.mts --json')).toBe(
-      'scripts/check/law.mts',
-    )
+    expect(
+      extractNodeScriptTarget('node scripts/check/codify.mts --json'),
+    ).toBe('scripts/check/codify.mts')
     expect(extractNodeScriptTarget('pnpm exec tsc --noEmit')).toBeUndefined()
 
     const parsed = extractStaticScriptMeta(`
       export const SCRIPT_META: ScriptMeta = {
-        describe: 'Check all {laws} and } braces.',
+        describe: 'Check all {codify} and } braces.',
         // comment with } brace
         help: [
-          'Usage: pnpm run check:law',
+          'Usage: pnpm run check:codify',
           '  --json  Emit JSON',
         ].join('\\n'),
         category: 'check',
-        tags: ['law', 'pins'],
+        tags: ['codify', 'pins'],
         json: 'native',
       }
     `)
     expect(parsed).toEqual({
-      describe: 'Check all {laws} and } braces.',
-      help: 'Usage: pnpm run check:law\n  --json  Emit JSON',
+      describe: 'Check all {codify} and } braces.',
+      help: 'Usage: pnpm run check:codify\n  --json  Emit JSON',
       category: 'check',
-      tags: ['law', 'pins'],
+      tags: ['codify', 'pins'],
       npmScript: undefined,
       json: 'native',
     })
 
     // Live scripts using [...].join('\n') help blocks expose usage in the catalog.
     const live = buildScriptCatalog(REPO_ROOT)
-    const lawEntry = live.entries.find(e => e.id === 'check:law')
+    const codifyEntry = live.entries.find(e => e.id === 'check:codify')
     const catalogEntry = live.entries.find(e => e.id === 'scripts')
-    expect(lawEntry?.usage).toContain('Usage: pnpm run check:law')
+    expect(codifyEntry?.usage).toContain('Usage: pnpm run check:codify')
     expect(catalogEntry?.usage).toContain('Usage: pnpm run scripts')
   })
 
@@ -339,10 +344,10 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     ).toBe(true)
   })
 
-  it('spawns catalog.mts, law.mts, vowen.mts, and setup-actions.mts CLI entrypoints cleanly', () => {
+  it('spawns catalog.mts, codify.mts, vowen.mts, and setup-actions.mts CLI entrypoints cleanly', () => {
     for (const rel of [
       'scripts/catalog.mts',
-      'scripts/check/law.mts',
+      'scripts/check/codify.mts',
       'scripts/vowen.mts',
       'scripts/setup-actions.mts',
     ]) {
@@ -364,7 +369,12 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
 
     const findRes = spawnSync(
       process.execPath,
-      [path.join(REPO_ROOT, 'scripts/catalog.mts'), '--find', 'law', '--json'],
+      [
+        path.join(REPO_ROOT, 'scripts/catalog.mts'),
+        '--find',
+        'codify',
+        '--json',
+      ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
     expect(findRes.status).toBe(0)
@@ -373,7 +383,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       matches: Array<{ id: string }>
     }
     expect(found.count).toBeGreaterThan(0)
-    expect(found.matches[0]?.id).toBe('check:law')
+    expect(found.matches[0]?.id).toBe('check:codify')
 
     const checkDocsRes = spawnSync(
       process.execPath,
@@ -382,5 +392,36 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     )
     expect(checkDocsRes.status).toBe(0)
     expect(JSON.parse(checkDocsRes.stdout)).toEqual({ ok: true, errors: [] })
+
+    const jsonAllRes = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/catalog.mts'), '--all', '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(jsonAllRes.status).toBe(0)
+    const allPayload = JSON.parse(jsonAllRes.stdout) as {
+      schemaVersion: number
+      packageScriptCount: number
+      standaloneScriptCount: number
+      entries: Array<{ source: string }>
+    }
+    expect(allPayload.schemaVersion).toBe(2)
+    expect(allPayload.standaloneScriptCount).toBeGreaterThan(30)
+    expect(allPayload.entries.some(e => e.source === 'standalone')).toBe(true)
+
+    const jsonNpmRes = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/catalog.mts'), '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(jsonNpmRes.status).toBe(0)
+    const npmPayload = JSON.parse(jsonNpmRes.stdout) as {
+      schemaVersion: number
+      entries: Array<{ source: string }>
+    }
+    expect(npmPayload.schemaVersion).toBe(2)
+    expect(npmPayload.entries.every(e => e.source === 'package.json')).toBe(
+      true,
+    )
   })
 })

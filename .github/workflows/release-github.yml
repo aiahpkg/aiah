@@ -61,23 +61,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
           GITHUB_SHA: ${{ github.sha }}
-        run: |
-          if [[ $EVENT_NAME == workflow_dispatch ]]; then
-            if [[ -z $INPUT_TAG ]]; then
-              echo "::error::tag input is required for workflow_dispatch" >&2
-              exit 1
-            fi
-            tag="$INPUT_TAG"
-            sha=$(git rev-parse "${tag}^{commit}")
-            cut_release=$([[ $INPUT_RELEASE == true ]] && echo true || echo false)
-          else
-            tag="$REF_NAME"
-            sha="$GITHUB_SHA"
-            cut_release=true
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "cut_release=$cut_release" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci/release-github.mts resolve-target
 
       - name: Verify release provenance
         id: preflight
@@ -114,12 +98,4 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}
           RELEASE_SHA: ${{ steps.target.outputs.sha }}
-        run: |
-          version=$(node -p "require('./package.json').version")
-          version=${version%%+*}
-          if [[ $version == *-* ]]; then
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --prerelease --latest=false
-          else
-            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes --latest
-          fi
-          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+        run: node scripts/ci/release-github.mts create-release

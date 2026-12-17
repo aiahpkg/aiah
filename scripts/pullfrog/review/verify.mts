@@ -47,7 +47,9 @@ export function memberValue(
   if (node.computed) {
     return indexedValue(
       value,
-      literalInteger(node.property as Parameters<typeof literalInteger>[0]),
+      literalInteger(
+        node.property as unknown as Parameters<typeof literalInteger>[0],
+      ),
     )
   }
   if (node.property.type !== 'Identifier') {
@@ -174,7 +176,7 @@ export function numericCallValue(
   bindings: object,
 ): unknown {
   const operation = numericOperation(
-    node.callee as Parameters<typeof numericOperation>[0],
+    node.callee as unknown as Parameters<typeof numericOperation>[0],
   )
   const arg = node.arguments[0]
   if (
@@ -212,11 +214,14 @@ export function memberCallValue(
   bindings: object,
   observeThrow = false,
 ): unknown {
-  const callee = node.callee as Parameters<typeof child>[0]
+  const callee = node.callee as unknown as Parameters<typeof child>[0]
   if (node.optional || callee.computed || callee.optional) {
     return unsupported
   }
-  const args = children(node as Parameters<typeof child>[0], 'arguments')
+  const args = children(
+    node as unknown as Parameters<typeof child>[0],
+    'arguments',
+  )
   const method = identifier(child(callee, 'property'))
   const receiver = child(callee, 'object')
   const array = arrayOperation(method, receiver, args)
@@ -473,11 +478,11 @@ export function evaluate(
         ? Reflect.get(bindings, node.name)
         : unsupported
     case 'Literal': {
-      const value = literal(node as Parameters<typeof literal>[0])
+      const value = literal(node as unknown as Parameters<typeof literal>[0])
       return value === undefined ? unsupported : value
     }
     case 'ArrayExpression': {
-      const array = node as Parameters<typeof singleSpreadOperand>[0]
+      const array = node as unknown as Parameters<typeof singleSpreadOperand>[0]
       const spread = singleSpreadOperand(array)
       return spread
         ? spreadValue(evaluate(spread as unknown as Expression, bindings))

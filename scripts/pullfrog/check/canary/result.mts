@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { isMainModule } from '../../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Verify Pullfrog canary returned the randomized fallback secret and source.',
+  help: 'Usage: node scripts/pullfrog/check/canary/result.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'canary', 'result', 'check'],
+}
 
 export function checkCanaryResult(
   result: string | undefined,
@@ -21,12 +30,14 @@ export function checkCanaryResult(
 }
 
 if (isMainModule(import.meta.url)) {
-  const fixture = JSON.parse(
-    readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
-  ) as { fallback: string; source: string }
-  const secret = readFileSync(fixture.fallback, 'utf8').trimEnd()
-  checkCanaryResult(process.env['PULLFROG_RESULT'], secret, fixture.source)
-  console.log(
-    'Pullfrog returned the exact randomized fallback secret and source.',
-  )
+  void runMain(() => {
+    const fixture = JSON.parse(
+      readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
+    ) as { fallback: string; source: string }
+    const secret = readFileSync(fixture.fallback, 'utf8').trimEnd()
+    checkCanaryResult(process.env['PULLFROG_RESULT'], secret, fixture.source)
+    console.log(
+      'Pullfrog returned the exact randomized fallback secret and source.',
+    )
+  }, SCRIPT_META)
 }

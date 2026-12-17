@@ -3,7 +3,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe: 'Check aiah-serve.log completion finish reasons for Pullfrog runs.',
+  help: 'Usage: node scripts/pullfrog/check/finish-reason.mts [--expect-answer] [--expect-task-tools]',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'finish-reason', 'check', 'logs'],
+}
 
 export interface LoggedChatRequest {
   native: boolean
@@ -119,5 +127,5 @@ export function main(
 }
 
 if (isMainModule(import.meta.url)) {
-  main()
+  void runMain(() => main(), SCRIPT_META)
 }

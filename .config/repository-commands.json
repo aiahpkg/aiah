@@ -4,12 +4,13 @@
       ["pnpm", "run", "format:check"],
       ["pnpm", "run", "lint"],
       ["pnpm", "run", "typecheck"],
-      ["pnpm", "run", "check:law"],
+      ["pnpm", "run", "typecheck:scripts"],
+      ["pnpm", "run", "check:codify"],
       ["pnpm", "run", "test"],
       ["pnpm", "run", "build"]
     ],
     "check:release": [
-      ["node", "scripts/check/law.mts", "--only", "release-sync"]
+      ["node", "scripts/check/codify.mts", "--only", "release-sync"]
     ],
     "fix": [
       ["pnpm", "run", "format"],

@@ -204,23 +204,4 @@ jobs:
           SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
           SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
           SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: |
-          verify_write() {
-            node --input-type=module -e 'import {controlFromEnv,writeEnabled} from "./scripts/ship/control.mts"; if (!writeEnabled(controlFromEnv())) process.exit(1)'
-          }
-          gh auth setup-git
-          branch=$(git branch --show-current)
-          ref="refs/heads/$branch"
-          if ! git ls-remote --exit-code --heads origin "$ref"; then
-            verify_write
-            current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$SHIP_DEFAULT_BRANCH" --jq .commit.sha)
-            test "$current" = "$GITHUB_SHA"
-            git push --force-with-lease="$ref:" origin "HEAD:$ref"
-          fi
-          prior=$(gh pr list --head "$branch" --base "$SHIP_DEFAULT_BRANCH" --state all --json number --jq '.[0].number // empty')
-          if [[ -z $prior ]]; then
-            verify_write
-            current=$(gh api "repos/$GITHUB_REPOSITORY/branches/$SHIP_DEFAULT_BRANCH" --jq .commit.sha)
-            test "$current" = "$GITHUB_SHA"
-            gh pr create --draft --base "$SHIP_DEFAULT_BRANCH" --head "$branch" --title 'Weekly dependency updates' --body 'These patch updates passed the Aiah dependency review workflow and fuzz tests. To undo, close this draft and delete its branch.'
-          fi
+        run: node scripts/ci/automation-open-pr.mts

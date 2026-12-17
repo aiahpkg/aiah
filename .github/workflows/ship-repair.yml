@@ -119,37 +119,9 @@ jobs:
       - name: Submit one replacement
         if: env.REPAIR_RUNTIME == 'metal'
         env:
+          GH_TOKEN: ${{ github.token }}
           SHIP_FILE: ${{ runner.temp }}/repair.json
-        run: |
-          OPENCODE_CONFIG_CONTENT="$(cat "$RUNNER_TEMP/opencode-config.json")"
-          export OPENCODE_CONFIG_CONTENT
-          started=$(date +%s%3N)
-          setsid timeout 180s "$RUNNER_TEMP/agent-clients/node_modules/@opencode/cli-linux-x64/bin/opencode" run --standalone --title 'Aiah supervised repair' --agent build --model openai-compatible/llama-server --format json "$(cat "$RUNNER_TEMP/repair.prompt")" >"$RUNNER_TEMP/opencode.jsonl" &
-          client_pid=$!
-          trap 'kill -- "-$client_pid" 2>/dev/null || true' EXIT
-          while [[ ! -s "$SHIP_FILE.change" ]]; do
-            if ! kill -0 "$client_pid" 2>/dev/null; then
-              wait "$client_pid"
-              echo 'OpenCode finished without a replacement' >&2
-              exit 1
-            fi
-            now=$(date +%s%3N)
-            if (( now-started >= 180000 )); then
-              echo 'No replacement submitted within 180 seconds' >&2
-              exit 1
-            fi
-            sleep 0.2
-          done
-          submitted=$(date +%s%3N)
-          if (( submitted-started > 180000 )); then
-            echo 'Replacement arrived after the 180-second deadline' >&2
-            exit 1
-          fi
-          echo "repair_time_to_submission_ms=$((submitted-started))"
-          GH_TOKEN="${{ github.token }}" node scripts/ship/repair/index.mts materialize
-          kill -- "-$client_pid" 2>/dev/null || true
-          wait "$client_pid" 2>/dev/null || true
-          trap - EXIT
+        run: node scripts/ci/ship-repair-submit.mts
       - uses: ./.github/actions/vowen/upload-artifact
         with:
           name: aiah-repair-proposal-${{ github.run_attempt }}

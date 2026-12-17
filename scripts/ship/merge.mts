@@ -3,7 +3,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Preflight or enable guarded native GitHub auto-merge for a verified PR head SHA.',
+  help: 'Usage: node scripts/ship/merge.mts <preflight|enable>',
+  category: 'ship',
+  tags: ['ship', 'merge', 'auto-merge', 'pr'],
+}
 import { readApproval } from './approval.mts'
 import { shipCi } from './ci.mts'
 import { ghJson, writeEnabled } from './control.mts'
@@ -36,6 +45,7 @@ interface MergeSnapshot {
   pull: Pull
   repo: Repository
   node: {
+    number: number
     headRefOid: string
     autoMergeRequest?: { enabledAt: string; mergeMethod: string } | null
   }
@@ -268,21 +278,23 @@ function configFromEnv(env = process.env): MergeConfig {
 }
 
 if (isMainModule(import.meta.url)) {
-  const mode = process.argv[2]
-  const config = configFromEnv()
-  if (mode === 'preflight') {
-    const result = preflight(config, process.cwd())
-    if (process.env.GITHUB_OUTPUT) {
-      appendFileSync(
-        process.env.GITHUB_OUTPUT,
-        `already-enabled=${result.node.autoMergeRequest?.enabledAt ? 'true' : 'false'}\n`,
+  void runMain(() => {
+    const mode = process.argv[2]
+    const config = configFromEnv()
+    if (mode === 'preflight') {
+      const result = preflight(config, process.cwd())
+      if (process.env.GITHUB_OUTPUT) {
+        appendFileSync(
+          process.env.GITHUB_OUTPUT,
+          `already-enabled=${result.node.autoMergeRequest?.enabledAt ? 'true' : 'false'}\n`,
+        )
+      }
+      console.log(
+        `Preflight passed for PR #${result.pull.number} at ${config.head}`,
       )
+    } else {
+      assert(mode === 'enable', 'Expected preflight or enable mode')
+      console.log(JSON.stringify(requestAutoMerge(config)))
     }
-    console.log(
-      `Preflight passed for PR #${result.pull.number} at ${config.head}`,
-    )
-  } else {
-    assert(mode === 'enable', 'Expected preflight or enable mode')
-    console.log(JSON.stringify(requestAutoMerge(config)))
-  }
+  }, SCRIPT_META)
 }

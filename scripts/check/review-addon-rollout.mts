@@ -2,6 +2,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
 import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Score paired review add-on rollout evidence for regressions, false alarms, and latency.',
+  help: 'Usage: node scripts/check/review-addon-rollout.mts <paired-reviews.json>',
+  category: 'check',
+  tags: ['check', 'review', 'addon', 'rollout', 'precision'],
+}
 
 type Verdict = 'regression' | 'clean' | 'unknown'
 type Observation = { verdict: Verdict; verified: boolean }
@@ -110,18 +119,8 @@ export function checkReviewAddonRollout(reviews: Review[]) {
     totals.baselineMs += review.baselineMs
     totals.addonMs += review.addonMs
     totals.unmatchedClaims += review.unmatchedAddonClaims?.length ?? 0
-    for (const {
-      expected,
-      baseline,
-      addon,
-      firstFailureStage,
-    } of review.cases) {
-      addCaseTotals(totals, {
-        expected,
-        baseline,
-        addon,
-        firstFailureStage,
-      })
+    for (const row of review.cases) {
+      addCaseTotals(totals, row)
     }
   }
   return {
@@ -207,5 +206,5 @@ if (isMainModule(import.meta.url)) {
     if (!result.passed) {
       process.exitCode = 1
     }
-  })
+  }, SCRIPT_META)
 }

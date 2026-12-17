@@ -1,15 +1,16 @@
 export {
   archivePublishNpmJournal,
+  discoverPublishablePackages,
   extractStageIds,
   npmPublishJournalPath,
   parsePublishNpmArgs,
   readPublishNpmJournal,
   resolveNextVersion,
-  resolvePublicPackages,
   runPublishNpm,
   writePublishNpmJournal,
 } from '../.vowen/scripts/publish/npm.mts'
 export type {
+  PublishNpmArgs,
+  PublishNpmDeps,
   PublishNpmJournal,
-  PublishNpmOptions,
 } from '../.vowen/scripts/publish/npm.mts'

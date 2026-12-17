@@ -1,4 +1,13 @@
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Validate and print smolmaxxing Gemma/Qwen context token count bounds.',
+  help: 'Usage: node scripts/smolmaxxing/context.mts [tokens]',
+  category: 'util',
+  tags: ['smolmaxxing', 'context', 'tokens', 'gemma'],
+}
 
 // qwen35.context_length in the GGUF revision recorded in model.pin.
 export const MODEL_CONTEXT_LIMIT = 262_144
@@ -33,7 +42,9 @@ export function gemmaContextTokens(
 }
 
 if (isMainModule(import.meta.url)) {
-  console.log(
-    gemmaContextTokens(process.argv[2], DEFAULT_ACTION_CONTEXT, 'context'),
-  )
+  void runMain(() => {
+    console.log(
+      gemmaContextTokens(process.argv[2], DEFAULT_ACTION_CONTEXT, 'context'),
+    )
+  }, SCRIPT_META)
 }

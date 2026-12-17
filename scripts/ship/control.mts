@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Verify ship control switch and branch protection before authorizing automated writes.',
+  help: 'Usage: node scripts/ship/control.mts',
+  category: 'ship',
+  tags: ['ship', 'control', 'branch-protection', 'ci'],
+}
 
 export const ciChecks = [
   'Check',
@@ -118,12 +127,14 @@ export function controlFromEnv(env = process.env): ShipControl {
 }
 
 if (isMainModule(import.meta.url)) {
-  const enabled = writeEnabled(controlFromEnv())
-  assert(process.env.GITHUB_OUTPUT, 'Expected a GitHub Actions output file')
-  appendFileSync(process.env.GITHUB_OUTPUT, `enabled=${enabled}\n`)
-  if (!enabled) {
-    console.log(
-      'Writes are paused until the switch and branch protection can be verified.',
-    )
-  }
+  void runMain(() => {
+    const enabled = writeEnabled(controlFromEnv())
+    assert(process.env.GITHUB_OUTPUT, 'Expected a GitHub Actions output file')
+    appendFileSync(process.env.GITHUB_OUTPUT, `enabled=${enabled}\n`)
+    if (!enabled) {
+      console.log(
+        'Writes are paused until the switch and branch protection can be verified.',
+      )
+    }
+  }, SCRIPT_META)
 }

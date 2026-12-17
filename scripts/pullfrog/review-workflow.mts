@@ -6,7 +6,16 @@ import { randomUUID } from 'node:crypto'
 import { appendFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Pin PR refs, run focused Pullfrog review workflow, or execute native shadow review in CI.',
+  help: 'Usage: node scripts/pullfrog/review-workflow.mts [--resolve|--native-shadow]',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'review', 'workflow', 'ci'],
+}
 import {
   formatProofCommentBadge,
   parseInferenceProof,
@@ -292,11 +301,13 @@ export function runReviewWorkflow(
 }
 
 if (isMainModule(import.meta.url)) {
-  if (process.argv[2] === '--resolve') {
-    pinReviewRefs()
-  } else if (process.argv[2] === '--native-shadow') {
-    runNativeShadowReview()
-  } else {
-    runReviewWorkflow()
-  }
+  void runMain(() => {
+    if (process.argv[2] === '--resolve') {
+      pinReviewRefs()
+    } else if (process.argv[2] === '--native-shadow') {
+      runNativeShadowReview()
+    } else {
+      runReviewWorkflow()
+    }
+  }, SCRIPT_META)
 }

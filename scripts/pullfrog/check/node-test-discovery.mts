@@ -306,15 +306,16 @@ export function discoverNodeTestCandidates(
     if (!program) {
       continue
     }
+    const programNode = program as unknown as Node
     const matched = matchingChangedPath(
-      importedSpecifiers(program),
+      importedSpecifiers(programNode),
       path,
       changed,
     )
     if (!matched) {
       continue
     }
-    for (const candidate of callCandidates(program, source, path)) {
+    for (const candidate of callCandidates(programNode, source, path)) {
       candidates.push({ ...candidate, blobId, changedModule: matched })
       if (candidates.length >= MAX_NODE_TEST_CANDIDATES) {
         return { candidates, scannedPaths, truncated: true }

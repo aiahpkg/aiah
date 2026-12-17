@@ -1,13 +1,14 @@
-import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { coverageBadge } from '../../../.config/coverage/accumulate.mts'
-
-const badgePath = 'assets/coverage.svg'
-const existingBadge =
-  /<picture><img src="(?:https:\/\/raw\.githubusercontent\.com\/[^"\s]+\/)?(?:\.\/)?assets\/(?:repo\/)?coverage\.svg(?:\?v=[^"]+)?"[^>]*\/><\/picture>/
+import {
+  BADGE_ASSET_PATH,
+  coverageBadgeRef,
+  coverageBadgeSvg,
+  resolveCoverageBadgeSlug,
+  updateReadmeCoverageBadge,
+} from '../../../.config/coverage/accumulate.mts'
 
 interface LineCounts {
   covered: number
@@ -48,18 +49,13 @@ export function sourceLinePercent(
 
 export function updateCoverageBadge(root: string, reportPath: string): void {
   const report = JSON.parse(readFileSync(resolve(root, reportPath), 'utf8'))
-  const badge = coverageBadge('Source lines', sourceLinePercent(root, report))
-  const hash = createHash('sha256').update(badge).digest('hex').slice(0, 12)
-  const picture = `<picture><img src="${badgePath}?v=${hash}" height="20" alt="Source line coverage" /></picture>`
+  const badge = coverageBadgeSvg(sourceLinePercent(root, report))
+  const slug = resolveCoverageBadgeSlug(root)
+  const picture = coverageBadgeRef(slug, badge, BADGE_ASSET_PATH, 'README.md')
   const readmePath = resolve(root, 'README.md')
   const readme = readFileSync(readmePath, 'utf8')
-  const updated = existingBadge.test(readme)
-    ? readme.replace(existingBadge, picture)
-    : readme.replace(/^(# [^\r\n]+)/m, `$1\n\n${picture}`)
-  if (!updated.includes(picture)) {
-    throw new Error('Expected a README title or an existing coverage badge')
-  }
-  const output = resolve(root, badgePath)
+  const updated = updateReadmeCoverageBadge(readme, picture)
+  const output = resolve(root, BADGE_ASSET_PATH)
   mkdirSync(dirname(output), { recursive: true })
   writeFileSync(output, badge)
   writeFileSync(readmePath, updated)

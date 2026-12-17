@@ -1,6 +1,6 @@
 # 🐦‍🔥 @aiah/browser
 
-<picture><img src="assets/coverage.svg?v=fb3fc4a96186" height="20" alt="Source line coverage" /></picture>
+<picture><img src="https://raw.githubusercontent.com/aiahpkg/aiah/HEAD/packages/browser/assets/coverage.svg?v=4b7ce6d0e5bf" height="20" alt="Coverage" /></picture>
 
 Browser-safe [`@aiah/core`](../../README.md) bundle with zero Node built-ins and a chunked WebGPU + OPFS Qwen3.5-4B `Q6_K` streaming backend (`createWebGpuBackend`).
 

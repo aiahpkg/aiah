@@ -5,7 +5,16 @@ import { copyFile, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isMainModule } from '../../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Build the native host tokenizer executable for the bare-metal guest.',
+  help: 'Usage: node scripts/boot/metal/build/tokenizer.mts <patched-llama-source> <output-binary>',
+  category: 'metal',
+  tags: ['metal', 'build', 'tokenizer', 'cmake'],
+}
 
 export async function buildTokenizer(tree: string, output: string) {
   const build = await mkdtemp(join(tmpdir(), 'aiah-tokenizer-build-'))
@@ -53,9 +62,11 @@ export async function buildTokenizer(tree: string, output: string) {
   }
 }
 if (isMainModule(import.meta.url)) {
-  const [tree, output] = process.argv.slice(2)
-  if (!tree || !output || process.argv.length !== 4) {
-    throw new Error('build-tokenizer.mts PATCHED_LLAMA_SOURCE OUTPUT_BINARY')
-  }
-  await buildTokenizer(tree, output)
+  await runMain(async () => {
+    const [tree, output] = process.argv.slice(2)
+    if (!tree || !output || process.argv.length !== 4) {
+      throw new Error('build-tokenizer.mts PATCHED_LLAMA_SOURCE OUTPUT_BINARY')
+    }
+    await buildTokenizer(tree, output)
+  }, SCRIPT_META)
 }

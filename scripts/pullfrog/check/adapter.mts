@@ -263,17 +263,19 @@ export async function compareModels(
         ? [completed[0]!, { proposals: [], unlocatedClaims: [] }]
         : [{ proposals: [], unlocatedClaims: [] }, completed[0]!]
       : completed
+    const unmodifiedLane = lanes[0]!
+    const adapterLane = lanes[1]!
     reviewed.push({
       base,
       head,
       labels,
       proposals: {
-        unmodified: lanes[0].proposals,
-        adapter: lanes[1].proposals,
+        unmodified: unmodifiedLane.proposals,
+        adapter: adapterLane.proposals,
       },
       unlocatedClaims: {
-        unmodified: lanes[0].unlocatedClaims,
-        adapter: lanes[1].unlocatedClaims,
+        unmodified: unmodifiedLane.unlocatedClaims,
+        adapter: adapterLane.unlocatedClaims,
       },
     })
   }
@@ -421,12 +423,12 @@ export async function main(args: readonly string[]) {
     report = {
       ...(await measurePrecision(cwd, measuredRanges)),
       shadow: shadowRows,
-    }
-    report.timingEvidence = {
-      scope: 'local-whole-pr-shadow',
-      production: false,
-      protocol: 'serial-abba',
-      ranges,
+      timingEvidence: {
+        scope: 'local-whole-pr-shadow',
+        production: false,
+        protocol: 'serial-abba',
+        ranges,
+      },
     }
   } else {
     report = await compareModels(cwd, input, unmodified, adapter!)

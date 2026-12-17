@@ -250,7 +250,10 @@ async function runMultiReqWaveOnWarmVm(
         MULTIREQ_AUTOCOMMIT_EXT_BYTES,
         MULTIREQ_PACKET_OFFSET + MULTIREQ_AUTOCOMMIT_EXT_OFFSET,
       )
-      const acDecoded = decodeMultiReqAutoCommitExt(acRaw, input.nReqs)
+      const acDecoded = decodeMultiReqAutoCommitExt(
+        acRaw,
+        input.nReqs ?? input.slotIds.length,
+      )
       return {
         output: decodeMultiReqPacket(raw),
         autoCommitted: acDecoded.autoCommitted,

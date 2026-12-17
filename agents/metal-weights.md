@@ -19,7 +19,7 @@ default `mtp_quant` packing format is updated, you **must**:
    `ghcr.io/<repo>@sha256:<manifest> <elf> <model> <tokenizer> <mtp> <mtp_pin>`.
 3. Verify the runtime pull before merging.
 
-## Code-as-law enforcement
+## Codify enforcement
 
 Do not attempt to reuse a stale GHCR Layer 2 `mtp.bin` after changing either
 weight pin or the MTP quant profile:

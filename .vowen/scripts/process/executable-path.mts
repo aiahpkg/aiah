@@ -108,7 +108,10 @@ function replacePath(
   pathKey: string | undefined,
   searchPath: string,
 ): NodeJS.ProcessEnv {
-  const sanitizedEnv = { __proto__: null, ...env } as NodeJS.ProcessEnv
+  const sanitizedEnv = Object.assign(
+    Object.create(null),
+    env,
+  ) as NodeJS.ProcessEnv
   for (const key of Object.keys(sanitizedEnv)) {
     if (key.toLowerCase() === 'path') {
       delete sanitizedEnv[key]

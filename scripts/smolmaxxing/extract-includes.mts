@@ -3,10 +3,20 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import { dirname, extname, join, resolve } from 'node:path'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, extname, join } from 'node:path'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
+
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Extract upstream smolmaxxing source files into build-time include fragments.',
+  help: 'Usage: node scripts/smolmaxxing/extract-includes.mts <treeDir> <includesDir>',
+  category: 'build',
+  tags: ['smolmaxxing', 'includes', 'extract', 'build'],
+}
 
 const CPU_REL_DIR = join('ggml', 'src', 'ggml-cpu')
 
@@ -119,21 +129,6 @@ export function main(argv: readonly string[] = process.argv.slice(2)): void {
   extractIncludes(treeDir, includesDir)
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1]
-  if (!entry) {
-    return false
-  }
-  try {
-    return (
-      realpathSync(resolve(entry)) ===
-      realpathSync(fileURLToPath(import.meta.url))
-    )
-  } catch {
-    return false
-  }
-}
-
-if (isMainModule()) {
-  main()
+if (isMainModule(import.meta.url)) {
+  void runMain(() => main(), SCRIPT_META)
 }

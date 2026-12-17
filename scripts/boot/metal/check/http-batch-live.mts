@@ -9,6 +9,18 @@
 //    (serial, diff-trie, and 4-way concurrent) plus GET /metrics and
 //    GET /metrics/roofline (both Markdown X-Ray and ?format=json).
 import assert from 'node:assert/strict'
+
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run live HTTP batch concurrency, CoW snapshot, and roofline verification against metal serve.',
+  help: 'Usage: node scripts/boot/metal/check/http-batch-live.mts --guest-dir <dir> --model <gguf> --tokenizer-bin <bin>',
+  category: 'metal',
+  tags: ['metal', 'check', 'http', 'batch', 'live', 'cow'],
+  passthroughArgs: true,
+}
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { accessSync, constants, existsSync } from 'node:fs'
@@ -918,4 +930,6 @@ async function main(): Promise<void> {
   }
 }
 
-await main()
+if (isMainModule(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
+}

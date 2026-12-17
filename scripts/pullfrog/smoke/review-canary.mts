@@ -4,7 +4,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run the Pullfrog review canary suite covering clean, broken, abstention, and Python cases.',
+  help: 'Usage: node scripts/pullfrog/smoke/review-canary.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'smoke', 'canary', 'review'],
+}
 
 const cli = fileURLToPath(new URL('../review.mts', import.meta.url))
 
@@ -53,7 +62,7 @@ export function runReviewCanary(): void {
         maxBuffer: 1024 * 1024,
       },
     )
-    assert.equal(result.status, 0, result.stderr || result.error?.message)
+    assert.equal(result.status, 0, result.stderr || result.error?.message || '')
     return { stderr: result.stderr, stdout: result.stdout }
   }
   try {
@@ -168,5 +177,5 @@ export function runReviewCanary(): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  runReviewCanary()
+  void runMain(() => runReviewCanary(), SCRIPT_META)
 }

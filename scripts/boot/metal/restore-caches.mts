@@ -1,3 +1,15 @@
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Restore multiple GitHub Actions / Vowen bare-metal build and model caches in parallel.',
+  help: 'Usage: node scripts/boot/metal/restore-caches.mts --job <key=path> [...]',
+  category: 'metal',
+  tags: ['metal', 'cache', 'restore', 'ci'],
+  passthroughArgs: true,
+}
+
 import { execFile } from 'node:child_process'
 import {
   chmodSync,
@@ -19,8 +31,7 @@ import { open, rm } from 'node:fs/promises'
 import http from 'node:http'
 import type { IncomingMessage } from 'node:http'
 import https from 'node:https'
-import path, { join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import path, { join } from 'node:path'
 import { promisify } from 'node:util'
 import zlib from 'node:zlib'
 
@@ -1301,7 +1312,7 @@ function isArchiveRootEntry(
 
 class FastTarReader {
   private readonly iterator: AsyncIterator<unknown>
-  private current = Buffer.alloc(0)
+  private current: Buffer = Buffer.alloc(0)
   private offset = 0
   private ended = false
 
@@ -2342,10 +2353,9 @@ export function runRestoreCacheJobs(
   return Promise.all(jobs.map(job => runRestoreCacheJob(job, restoreFn, log)))
 }
 
-if (
-  process.argv[1] !== undefined &&
-  resolve(process.argv[1]) === fileURLToPath(import.meta.url)
-) {
-  const jobs = parseRestoreCacheJobs(process.argv.slice(2))
-  await runRestoreCacheJobs(jobs)
+if (isMainModule(import.meta.url)) {
+  await runMain(async () => {
+    const jobs = parseRestoreCacheJobs(process.argv.slice(2))
+    await runRestoreCacheJobs(jobs)
+  }, SCRIPT_META)
 }

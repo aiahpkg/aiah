@@ -2,7 +2,16 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Create a randomized JSON smoke fixture for Pullfrog structured-output checks.',
+  help: 'Usage: node scripts/pullfrog/smoke/fixture.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'smoke', 'fixture'],
+}
 
 export const FIXTURE_PATH = '.pullfrog-smoke/fixture.json'
 
@@ -14,5 +23,5 @@ export function prepareFixture(cwd = process.cwd()): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  prepareFixture()
+  void runMain(() => prepareFixture(), SCRIPT_META)
 }

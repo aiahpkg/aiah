@@ -1,6 +1,6 @@
 # 🐦‍🔥 aiah
 
-<picture><img src="assets/coverage.svg?v=e24245d53143" height="20" alt="Source line coverage" /></picture>
+<picture><img src="https://raw.githubusercontent.com/aiahpkg/aiah/HEAD/assets/coverage.svg?v=66258ab9f3b4" height="20" alt="Coverage" /></picture>
 
 Aiah runs local AI tasks with Qwen3.5-4B (`Q6_K`, bounded thinking ≤256 tokens) across Node, browsers, and bare-metal Linux
 KVM. It validates structured output, exposes OpenAI/Anthropic loopback HTTP

@@ -8,9 +8,18 @@
 import { createHash } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import { appendFile, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { gzipSync } from 'node:zlib'
+
+export const SCRIPT_META = {
+  describe:
+    'Publish deterministic bare-metal guest OCI layers to GHCR and emit a 6-field guest.pin.',
+  help: 'Usage: node scripts/boot/metal/publish-oci.mts --guest-dir <dir> --repo <owner/repo> --tag <tag>',
+  category: 'metal' as const,
+  tags: ['metal', 'oci', 'ghcr', 'publish', 'pin'] as const,
+  passthroughArgs: true,
+}
 
 export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
 
@@ -521,14 +530,15 @@ export async function buildOciImageFromGuestDir(
   const elfSha256 = sha256Hex(elf)
   const tokenizerSha256 = sha256Hex(tokenizer)
 
+  const toNullable = (b: Buffer | undefined): Buffer | null => b ?? null
   // Layer 0: kernel ELF + licenses + model.sha256 (+ model-family.txt for non-qwen35, + mtp digests when MTP included).
   const layer0Entries = buildLayer0Entries({
     elf,
     license,
-    licenseLlama,
-    licenseSmol,
-    licenseGemma4,
-    licenseOlmoe,
+    licenseLlama: toNullable(licenseLlama),
+    licenseSmol: toNullable(licenseSmol),
+    licenseGemma4: toNullable(licenseGemma4),
+    licenseOlmoe: toNullable(licenseOlmoe),
     modelShaRaw,
     familyId: profile?.id,
     mtp,
@@ -996,7 +1006,7 @@ async function main() {
   }
 }
 
-function isDirectCliExecution(entryArg: string | undefined): boolean {
+function isMainModule(entryArg: string | undefined): boolean {
   if (!entryArg) {
     return false
   }
@@ -1011,6 +1021,31 @@ function isDirectCliExecution(entryArg: string | undefined): boolean {
   }
 }
 
-if (isDirectCliExecution(process.argv[1])) {
-  await main()
+async function runMain(
+  fn: () => Promise<void>,
+  meta: typeof SCRIPT_META,
+): Promise<void> {
+  const argv = process.argv.slice(2)
+  if (
+    argv.includes('--describe') &&
+    argv.every(arg => arg === '--describe' || arg === '--json')
+  ) {
+    const out = argv.includes('--json')
+      ? JSON.stringify({
+          name: basename(process.argv[1] ?? 'publish-oci.mts'),
+          version: 'standalone',
+          description: meta.describe,
+          category: meta.category,
+          tags: [...meta.tags],
+          help: meta.help,
+        })
+      : meta.describe
+    process.stdout.write(`${out}\n`)
+    return
+  }
+  await fn()
+}
+
+if (isMainModule(process.argv[1])) {
+  await runMain(() => main(), SCRIPT_META)
 }

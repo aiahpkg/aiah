@@ -1,0 +1,603 @@
+import { execFileSync } from 'node:child_process'
+import { writeFileSync } from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
+import { parseArgs } from 'node:util'
+
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+import { checkPinCoupling } from '../../check/codify.mts'
+import { REPO_ROOT } from '../../paths/root.mts'
+
+/**
+ * Ceiling from agents/benchmarking.md: fail any > 3% regression.
+ */
+export const DEFAULT_MAX_REGRESSION_PCT = 3
+
+const GUEST_PIN_6_FIELD_RE =
+  /ghcr\.io\/[a-z0-9._/-]+@sha256:[0-9a-f]{64}(?:\s+[0-9a-f]{64}){5}/
+
+export interface MetalCiDeps {
+  readonly runCmd?: (
+    cmd: string,
+    args: readonly string[],
+    cwd: string,
+  ) => string
+}
+
+export interface MetalPublishResult {
+  readonly ok: boolean
+  readonly dryRun: boolean
+  readonly workflow: string
+  readonly ref: string
+  readonly runId?: number | undefined
+  readonly guestPin?: string | undefined
+  readonly pinCouplingOk?: boolean | undefined
+  readonly errors: readonly string[]
+}
+
+export interface MetalBenchMetrics {
+  readonly runId: string
+  readonly isa: string
+  readonly prefillTokS?: number | undefined
+  readonly decodeTokS?: number | undefined
+  readonly overallTokS?: number | undefined
+  readonly ttftMs?: number | undefined
+  readonly bootMs?: number | undefined
+  readonly totalMs?: number | undefined
+}
+
+export interface MetalAbDelta {
+  readonly metric: string
+  readonly base: number
+  readonly head: number
+  readonly deltaPct: number
+  readonly regressed: boolean
+}
+
+export interface MetalAbResult {
+  readonly ok: boolean
+  readonly dryRun: boolean
+  readonly maxRegressionPct: number
+  readonly base: MetalBenchMetrics
+  readonly head: MetalBenchMetrics
+  readonly deltas: readonly MetalAbDelta[]
+  readonly errors: readonly string[]
+}
+
+const WATCH_CMD_TIMEOUT_MS = 35 * 60 * 1000
+const SHORT_CMD_TIMEOUT_MS = 180_000
+
+function defaultRunCmd(
+  cmd: string,
+  args: readonly string[],
+  cwd: string,
+): string {
+  const isWatch = cmd === 'gh' && args[0] === 'run' && args[1] === 'watch'
+  return execFileSync(cmd, [...args], {
+    cwd,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: isWatch ? WATCH_CMD_TIMEOUT_MS : SHORT_CMD_TIMEOUT_MS,
+  }).trim()
+}
+
+export function extractGuestPinFromLogs(logText: string): string | undefined {
+  const matches = logText.match(new RegExp(GUEST_PIN_6_FIELD_RE.source, 'g'))
+  return matches && matches.length > 0
+    ? matches[matches.length - 1]!.trim()
+    : undefined
+}
+
+interface RawMetalGenLine {
+  isa?: unknown
+  decode_tok_s?: unknown
+  first_token_ms?: unknown
+  total_ms?: unknown
+  output_tokens?: unknown
+  input_tokens?: unknown
+}
+
+function positiveNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : undefined
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function parseSingleMetalGenLine(rawLine: string): RawMetalGenLine | undefined {
+  const markerIdx = rawLine.indexOf('metal-generation ')
+  if (markerIdx < 0) {
+    return undefined
+  }
+  try {
+    return JSON.parse(
+      rawLine.slice(markerIdx + 'metal-generation '.length).trim(),
+    ) as RawMetalGenLine
+  } catch {
+    return undefined
+  }
+}
+
+function parseMetalGenerationRecords(logText: string): {
+  isa?: string
+  decodeTokS?: number
+  overallTokS?: number
+  ttftMs?: number
+  totalMs?: number
+} {
+  let isa: string | undefined
+  let decodeSum = 0
+  let decodeCount = 0
+  let totalOutputTokens = 0
+  let totalMsSum = 0
+  let ttftSum = 0
+  let ttftCount = 0
+
+  for (const rawLine of logText.split(/\r?\n/)) {
+    const rec = parseSingleMetalGenLine(rawLine)
+    if (!rec) {
+      continue
+    }
+    if (typeof rec.isa === 'string' && rec.isa.trim()) {
+      isa = rec.isa.trim()
+    }
+    const dec = positiveNumber(rec.decode_tok_s)
+    if (dec !== undefined) {
+      decodeSum += dec
+      decodeCount += 1
+    }
+    const ms = positiveNumber(rec.total_ms)
+    if (ms !== undefined) {
+      totalMsSum += ms
+      totalOutputTokens += positiveNumber(rec.output_tokens) ?? 0
+    }
+    const ttft = positiveNumber(rec.first_token_ms)
+    if (ttft !== undefined) {
+      ttftSum += ttft
+      ttftCount += 1
+    }
+  }
+
+  return {
+    ...(isa ? { isa } : {}),
+    ...(decodeCount > 0 ? { decodeTokS: round2(decodeSum / decodeCount) } : {}),
+    ...(totalMsSum > 0 && totalOutputTokens > 0
+      ? { overallTokS: round2((totalOutputTokens * 1000) / totalMsSum) }
+      : {}),
+    ...(ttftCount > 0 ? { ttftMs: round2(ttftSum / ttftCount) } : {}),
+    ...(totalMsSum > 0 ? { totalMs: round2(totalMsSum) } : {}),
+  }
+}
+
+export function parseMetalRunMetrics(
+  runId: string,
+  logText: string,
+): MetalBenchMetrics {
+  const gen = parseMetalGenerationRecords(logText)
+  const isaMatch =
+    /\bISA:\s*([A-Za-z0-9_+-]+)/i.exec(logText) ??
+    /"isa"\s*:\s*"([^"]+)"/.exec(logText)
+  const numField = (re: RegExp): number | undefined => {
+    const m = re.exec(logText)
+    if (!m?.[1]) {
+      return undefined
+    }
+    const v = Number.parseFloat(m[1])
+    return Number.isFinite(v) ? v : undefined
+  }
+  return {
+    runId,
+    isa: (gen.isa ?? isaMatch?.[1] ?? 'unknown').toLowerCase(),
+    prefillTokS: numField(/"prefillTokS"\s*:\s*([0-9.]+)/),
+    decodeTokS: gen.decodeTokS ?? numField(/"decodeTokS"\s*:\s*([0-9.]+)/),
+    overallTokS: gen.overallTokS ?? numField(/"overallTokS"\s*:\s*([0-9.]+)/),
+    ttftMs: gen.ttftMs ?? numField(/"ttftMs"\s*:\s*([0-9.]+)/),
+    bootMs: numField(/"bootMs"\s*:\s*([0-9.]+)/),
+    totalMs: gen.totalMs ?? numField(/"totalMs"\s*:\s*([0-9.]+)/),
+  }
+}
+
+function compareDirectionalMetrics(
+  pairs: ReadonlyArray<
+    readonly [string, number | undefined, number | undefined]
+  >,
+  higherIsBetter: boolean,
+  maxRegressionPct: number,
+  deltas: MetalAbDelta[],
+  errors: string[],
+): void {
+  for (const [metric, bVal, hVal] of pairs) {
+    if (bVal === undefined || hVal === undefined || bVal <= 0) {
+      continue
+    }
+    const deltaPct = ((hVal - bVal) / bVal) * 100
+    const regressed = higherIsBetter
+      ? deltaPct < -maxRegressionPct
+      : deltaPct > maxRegressionPct
+    deltas.push({
+      metric,
+      base: bVal,
+      head: hVal,
+      deltaPct: Math.round(deltaPct * 100) / 100,
+      regressed,
+    })
+    if (regressed) {
+      const verb = higherIsBetter ? 'regressed by' : 'regressed (increased) by'
+      errors.push(
+        `${metric} ${verb} ${Math.abs(deltaPct).toFixed(2)}% (exceeds >${maxRegressionPct}% ceiling): base=${bVal}, head=${hVal}.`,
+      )
+    }
+  }
+}
+
+export function compareSameIsaMetrics(
+  base: MetalBenchMetrics,
+  head: MetalBenchMetrics,
+  maxRegressionPct = DEFAULT_MAX_REGRESSION_PCT,
+): { ok: boolean; deltas: MetalAbDelta[]; errors: string[] } {
+  const errors: string[] = []
+  const deltas: MetalAbDelta[] = []
+
+  if (base.isa === 'unknown' || head.isa === 'unknown') {
+    errors.push(
+      `Unable to verify same-ISA parity: base.isa="${base.isa}", head.isa="${head.isa}".`,
+    )
+  } else if (base.isa !== head.isa) {
+    errors.push(
+      `Refusing cross-ISA comparison: base ran on "${base.isa}" while head ran on "${head.isa}" (agents/benchmarking.md).`,
+    )
+  }
+
+  compareDirectionalMetrics(
+    [
+      ['prefillTokS', base.prefillTokS, head.prefillTokS],
+      ['decodeTokS', base.decodeTokS, head.decodeTokS],
+      ['overallTokS', base.overallTokS, head.overallTokS],
+    ],
+    true,
+    maxRegressionPct,
+    deltas,
+    errors,
+  )
+  compareDirectionalMetrics(
+    [
+      ['ttftMs', base.ttftMs, head.ttftMs],
+      ['bootMs', base.bootMs, head.bootMs],
+      ['totalMs', base.totalMs, head.totalMs],
+    ],
+    false,
+    maxRegressionPct,
+    deltas,
+    errors,
+  )
+
+  if (deltas.length === 0) {
+    errors.push(
+      'No comparable throughput or latency metrics were found in both base and head runs.',
+    )
+  }
+
+  return { ok: errors.length === 0, deltas, errors }
+}
+
+function dispatchAndFetchPin(
+  workflow: string,
+  ref: string,
+  watch: boolean,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): { runId: number; guestPin: string } {
+  runCmd(
+    'gh',
+    ['workflow', 'run', workflow, '--ref', ref, '-f', 'sweep=publish-metal'],
+    root,
+  )
+  const listOut = runCmd(
+    'gh',
+    [
+      'run',
+      'list',
+      '--workflow',
+      workflow,
+      '--limit',
+      '1',
+      '--json',
+      'databaseId',
+    ],
+    root,
+  )
+  const runs = JSON.parse(listOut || '[]') as Array<{ databaseId: number }>
+  const runId = runs[0]?.databaseId
+  if (!runId) {
+    throw new Error(`Could not locate dispatched ${workflow} run.`)
+  }
+  if (watch) {
+    runCmd('gh', ['run', 'watch', String(runId), '--exit-status'], root)
+  }
+  const logs = runCmd('gh', ['run', 'view', String(runId), '--log'], root)
+  const guestPin = extractGuestPinFromLogs(logs)
+  if (!guestPin) {
+    throw new Error(`No 6-field guest.pin line found in run ${runId} logs.`)
+  }
+  return { runId, guestPin }
+}
+
+export function runMetalPublish(
+  options: {
+    readonly root?: string | undefined
+    readonly ref?: string | undefined
+    readonly workflow?: string | undefined
+    readonly dryRun?: boolean | undefined
+    readonly watch?: boolean | undefined
+  } = {},
+  deps: MetalCiDeps = {},
+): MetalPublishResult {
+  const root = options.root ?? REPO_ROOT
+  const workflow = options.workflow ?? 'gemma-boot.yml'
+  const ref = options.ref ?? 'main'
+  const runCmd = deps.runCmd ?? defaultRunCmd
+
+  if (options.dryRun) {
+    return { ok: true, dryRun: true, workflow, ref, errors: [] }
+  }
+
+  const errors: string[] = []
+  try {
+    const { runId, guestPin } = dispatchAndFetchPin(
+      workflow,
+      ref,
+      options.watch !== false,
+      runCmd,
+      root,
+    )
+    writeFileSync(
+      path.join(root, 'scripts/boot/metal/guest.pin'),
+      `${guestPin}\n`,
+      'utf8',
+    )
+    const coupling = checkPinCoupling(root)
+    if (!coupling.ok) {
+      errors.push(...coupling.errors)
+    }
+    return {
+      ok: errors.length === 0,
+      dryRun: false,
+      workflow,
+      ref,
+      runId,
+      guestPin,
+      pinCouplingOk: coupling.ok,
+      errors,
+    }
+  } catch (error) {
+    errors.push(error instanceof Error ? error.message : String(error))
+    return { ok: false, dryRun: false, workflow, ref, errors }
+  }
+}
+
+function resolveRunId(
+  refOrId: string,
+  workflow: string,
+  dispatch: boolean,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): string {
+  if (/^\d+$/.test(refOrId)) {
+    return refOrId
+  }
+  if (dispatch) {
+    runCmd(
+      'gh',
+      ['workflow', 'run', workflow, '--ref', refOrId, '-f', 'sweep=review'],
+      root,
+    )
+  }
+  const out = runCmd(
+    'gh',
+    [
+      'run',
+      'list',
+      '--workflow',
+      workflow,
+      '--commit',
+      refOrId,
+      '--limit',
+      '1',
+      '--json',
+      'databaseId',
+    ],
+    root,
+  )
+  const runs = JSON.parse(out || '[]') as Array<{ databaseId: number }>
+  const id = runs[0]?.databaseId
+  if (!id) {
+    throw new Error(
+      `No ${workflow} run found for commit/ref "${refOrId}" (pass --dispatch to trigger one).`,
+    )
+  }
+  return String(id)
+}
+
+export function runMetalAb(
+  options: {
+    readonly base: string
+    readonly head: string
+    readonly root?: string | undefined
+    readonly workflow?: string | undefined
+    readonly dispatch?: boolean | undefined
+    readonly maxRegressionPct?: number | undefined
+    readonly dryRun?: boolean | undefined
+  },
+  deps: MetalCiDeps = {},
+): MetalAbResult {
+  const root = options.root ?? REPO_ROOT
+  const workflow = options.workflow ?? 'gemma-boot.yml'
+  const maxRegressionPct =
+    options.maxRegressionPct ?? DEFAULT_MAX_REGRESSION_PCT
+  const runCmd = deps.runCmd ?? defaultRunCmd
+
+  if (options.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      maxRegressionPct,
+      base: { runId: options.base, isa: 'dry-run' },
+      head: { runId: options.head, isa: 'dry-run' },
+      deltas: [],
+      errors: [],
+    }
+  }
+
+  const baseId = resolveRunId(
+    options.base,
+    workflow,
+    Boolean(options.dispatch),
+    runCmd,
+    root,
+  )
+  const headId = resolveRunId(
+    options.head,
+    workflow,
+    Boolean(options.dispatch),
+    runCmd,
+    root,
+  )
+  if (options.dispatch) {
+    runCmd('gh', ['run', 'watch', baseId, '--exit-status'], root)
+    runCmd('gh', ['run', 'watch', headId, '--exit-status'], root)
+  }
+  const baseLog = runCmd('gh', ['run', 'view', baseId, '--log'], root)
+  const headLog = runCmd('gh', ['run', 'view', headId, '--log'], root)
+  const baseMetrics = parseMetalRunMetrics(baseId, baseLog)
+  const headMetrics = parseMetalRunMetrics(headId, headLog)
+  const comparison = compareSameIsaMetrics(
+    baseMetrics,
+    headMetrics,
+    maxRegressionPct,
+  )
+  return {
+    ok: comparison.ok,
+    dryRun: false,
+    maxRegressionPct,
+    base: baseMetrics,
+    head: headMetrics,
+    deltas: comparison.deltas,
+    errors: comparison.errors,
+  }
+}
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Dispatch bare-metal publish-metal workflow + update 6-field guest.pin (`publish`), or compare same-ISA review runs enforcing the >3% regression ceiling (`ab`).',
+  help: [
+    'Usage:',
+    '  pnpm run metal:publish [--ref <ref>] [--no-watch] [--dry-run] [--json]',
+    '  pnpm run metal:ab -- --base <sha|runId> --head <sha|runId> [--dispatch] [--max-regression <pct>] [--dry-run] [--json]',
+  ].join('\n'),
+  category: 'metal',
+  tags: ['metal', 'publish', 'ab', 'benchmark', 'regression', 'pin', 'ci'],
+  examples: [
+    'pnpm run metal:publish --dry-run --json',
+    'pnpm run metal:ab -- --base 123456 --head 123457 --json',
+  ],
+  npmScript: 'metal:publish',
+  json: 'native',
+}
+
+function printPublishResult(result: MetalPublishResult, json: boolean): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return result.ok ? 0 : 1
+  }
+  process.stdout.write(
+    `metal:publish ${result.ok ? 'passed' : 'failed'} (workflow=${result.workflow}, ref=${result.ref}, dryRun=${result.dryRun})\n`,
+  )
+  for (const err of result.errors) {
+    process.stderr.write(`  - ${err}\n`)
+  }
+  return result.ok ? 0 : 1
+}
+
+function printAbResult(result: MetalAbResult, json: boolean): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return result.ok ? 0 : 1
+  }
+  process.stdout.write(
+    `metal:ab ${result.ok ? 'passed' : 'failed'} (base=${result.base.runId} [${result.base.isa}] vs head=${result.head.runId} [${result.head.isa}], ceiling=${result.maxRegressionPct}%)\n`,
+  )
+  for (const d of result.deltas) {
+    process.stdout.write(
+      `  ${d.regressed ? '✗' : '✓'} ${d.metric}: base=${d.base} head=${d.head} (${d.deltaPct >= 0 ? '+' : ''}${d.deltaPct}%)\n`,
+    )
+  }
+  for (const err of result.errors) {
+    process.stderr.write(`  - ${err}\n`)
+  }
+  return result.ok ? 0 : 1
+}
+
+async function main(): Promise<number> {
+  const rawArgs = process.argv.slice(2)
+  const args = rawArgs.filter(
+    (arg, index) => !(arg === '--' && (index === 0 || index === 1)),
+  )
+  const { positionals, values } = parseArgs({
+    args,
+    options: {
+      base: { type: 'string' },
+      head: { type: 'string' },
+      ref: { type: 'string', default: 'main' },
+      workflow: { type: 'string', default: 'gemma-boot.yml' },
+      dispatch: { type: 'boolean', default: false },
+      'no-watch': { type: 'boolean', default: false },
+      'max-regression': { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+    strict: true,
+    allowPositionals: true,
+  })
+  const subcommand = positionals[0]
+  if (subcommand === 'publish') {
+    const result = runMetalPublish({
+      ref: values.ref,
+      workflow: values.workflow,
+      watch: !values['no-watch'],
+      dryRun: values['dry-run'],
+    })
+    return printPublishResult(result, values.json)
+  }
+  if (subcommand === 'ab') {
+    if (!values.base || !values.head) {
+      throw new Error(
+        'metal:ab requires both --base <sha|runId> and --head <sha|runId>.',
+      )
+    }
+    const maxReg = values['max-regression']
+      ? Number.parseFloat(values['max-regression'])
+      : DEFAULT_MAX_REGRESSION_PCT
+    const result = runMetalAb({
+      base: values.base,
+      head: values.head,
+      workflow: values.workflow,
+      dispatch: values.dispatch,
+      maxRegressionPct: Number.isFinite(maxReg)
+        ? maxReg
+        : DEFAULT_MAX_REGRESSION_PCT,
+      dryRun: values['dry-run'],
+    })
+    return printAbResult(result, values.json)
+  }
+  throw new Error(
+    `Unknown subcommand "${subcommand ?? ''}". Expected "publish" or "ab".`,
+  )
+}
+
+if (isMainModule(import.meta.url)) {
+  void runMain(main, SCRIPT_META)
+}

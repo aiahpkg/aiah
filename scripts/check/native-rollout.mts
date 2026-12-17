@@ -242,7 +242,7 @@ export function scoreNativeAddonSelections(value: unknown) {
     const unresolvedBaseline = [...baseline].filter(id => !ids.has(id))
     const unresolvedAddon = [...addon].filter(id => !ids.has(id))
     const cases = review.replays.map(({ id, report }) => {
-      const expected =
+      const expected: 'regression' | 'clean' =
         report.after.outcome === 'regression' ? 'regression' : 'clean'
       const selectedObservation = (selected: boolean) =>
         selected

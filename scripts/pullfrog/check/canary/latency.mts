@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { isMainModule } from '../../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Verify Pullfrog canary ordered file reads met request-scoped latency budgets.',
+  help: 'Usage: node scripts/pullfrog/check/canary/latency.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'canary', 'latency', 'check'],
+}
 import { checkToolTrace } from '../tool-trace.mts'
 
 const DEFAULT_FIRST_OUTPUT_BUDGET_MS = 120_000
@@ -105,20 +114,22 @@ export function checkCanaryLatency(
 }
 
 if (isMainModule(import.meta.url)) {
-  const index = JSON.parse(
-    readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
-  ) as {
-    fallback: string
-    missing: string
-  }
-  checkCanaryLatency(
-    readFileSync(`${process.env['RUNNER_TEMP']}/aiah-serve.log`, 'utf8'),
-    {
-      ...index,
-      index: '.pullfrog-smoke/canary-index.json',
-    },
-  )
-  console.log(
-    'Aiah verified the ordered reads and met their request-scoped latency budgets.',
-  )
+  void runMain(() => {
+    const index = JSON.parse(
+      readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
+    ) as {
+      fallback: string
+      missing: string
+    }
+    checkCanaryLatency(
+      readFileSync(`${process.env['RUNNER_TEMP']}/aiah-serve.log`, 'utf8'),
+      {
+        ...index,
+        index: '.pullfrog-smoke/canary-index.json',
+      },
+    )
+    console.log(
+      'Aiah verified the ordered reads and met their request-scoped latency budgets.',
+    )
+  }, SCRIPT_META)
 }

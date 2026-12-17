@@ -4,7 +4,6 @@
  *   `@aiah/node`, and `@aiah/browser`.
  */
 
-import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -12,8 +11,13 @@ import path from 'node:path'
 import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
 import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
 
-import { coverageBadge } from '../../.config/coverage/accumulate.mts'
 import { isMainModule, runMain } from '../_shared/cli.mts'
+import {
+  coverageBadgeRef,
+  coverageBadgeSvg,
+  resolveCoverageBadgeSlug,
+  updateReadmeCoverageBadge,
+} from '../_shared/coverage-badge.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
 export const COVERAGE_THRESHOLD = 99
@@ -161,23 +165,25 @@ async function writeBadgeAndReadmeHash(
   spec: PackageCoverageSpec,
   pct: number,
 ): Promise<void> {
-  const svg = coverageBadge('Source lines', pct)
+  const svg = coverageBadgeSvg(pct)
+  const slug = resolveCoverageBadgeSlug(REPO_ROOT)
   const badgeAbs = path.join(REPO_ROOT, spec.badgePath)
   await mkdir(path.dirname(badgeAbs), { recursive: true })
   await writeFile(badgeAbs, svg, 'utf8')
-  const hash = createHash('sha256').update(svg).digest('hex').slice(0, 12)
+  const badgeHtml = coverageBadgeRef(slug, svg, spec.badgePath, spec.readmePath)
   const readmeAbs = path.join(REPO_ROOT, spec.readmePath)
+  let readme: string
   try {
-    const readme = await readFile(readmeAbs, 'utf8')
-    const updated = readme.replace(
-      /assets\/coverage\.svg(?:\?v=[0-9a-f]+)?/,
-      `assets/coverage.svg?v=${hash}`,
-    )
-    if (updated !== readme) {
-      await writeFile(readmeAbs, updated, 'utf8')
+    readme = await readFile(readmeAbs, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return
     }
-  } catch {
-    // README may not exist yet.
+    throw error
+  }
+  const updated = updateReadmeCoverageBadge(readme, badgeHtml)
+  if (updated !== readme) {
+    await writeFile(readmeAbs, updated, 'utf8')
   }
 }
 

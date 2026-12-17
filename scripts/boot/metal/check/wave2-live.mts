@@ -7,6 +7,18 @@
 //    (OP_PREFILL_SHARED + OP_SNAPSHOT_DN_SLOT + OP_RUN_LOCKSTEP_SPEC +
 //    OP_COMMIT_SPEC with mixed accept/reject rollback) vs 4x serial parity.
 import assert from 'node:assert/strict'
+
+import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import type { ScriptMeta } from '../../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run live KVM Wave 2 verification for CoW snapshots, 4-way lockstep batching, and radix KV speculation.',
+  help: 'Usage: node scripts/boot/metal/check/wave2-live.mts --guest-dir <dir> --model <gguf>',
+  category: 'metal',
+  tags: ['metal', 'check', 'wave2', 'cow', 'lockstep', 'radix', 'kvm'],
+  passthroughArgs: true,
+}
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'
@@ -1235,4 +1247,6 @@ async function main(): Promise<void> {
   )
 }
 
-await main()
+if (isMainModule(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
+}

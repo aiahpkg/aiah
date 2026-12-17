@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Confirm ordered index, missing-read, and fallback-read tool trace in aiah-serve.log.',
+  help: 'Usage: node scripts/pullfrog/check/tool-trace.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'tool-trace', 'canary', 'check'],
+}
 
 export function hash(value: string): string {
   return createHash('sha256').update(value).digest('hex').slice(0, 16)
@@ -72,18 +81,20 @@ export function checkToolTrace(
 }
 
 if (isMainModule(import.meta.url)) {
-  const index = JSON.parse(
-    readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
-  ) as { fallback: string; missing: string }
-  checkToolTrace(
-    readFileSync(`${process.env['RUNNER_TEMP']}/aiah-serve.log`, 'utf8'),
-    {
-      fallback: index.fallback,
-      index: '.pullfrog-smoke/canary-index.json',
-      missing: index.missing,
-    },
-  )
-  console.log(
-    'Aiah confirmed the ordered index, missing-read, and fallback-read trace.',
-  )
+  void runMain(() => {
+    const index = JSON.parse(
+      readFileSync('.pullfrog-smoke/canary-index.json', 'utf8'),
+    ) as { fallback: string; missing: string }
+    checkToolTrace(
+      readFileSync(`${process.env['RUNNER_TEMP']}/aiah-serve.log`, 'utf8'),
+      {
+        fallback: index.fallback,
+        index: '.pullfrog-smoke/canary-index.json',
+        missing: index.missing,
+      },
+    )
+    console.log(
+      'Aiah confirmed the ordered index, missing-read, and fallback-read trace.',
+    )
+  }, SCRIPT_META)
 }

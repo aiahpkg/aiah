@@ -123,7 +123,7 @@ export function symbolAtLine(
   const start = lines.slice(0, line - 1).join('\n').length + Number(line > 1)
   const end = start + (lines[line - 1]?.length ?? 0) + 1
   const program = parse(source, path)
-  return program?.body
+  return ((program?.body as unknown[] | undefined) ?? [])
     .filter(isNode)
     .map(item =>
       declarationName(child(item, 'declaration') ?? item, start, end),
@@ -260,7 +260,9 @@ export function javascriptRelatedLine(
   target: string,
   symbol: string,
 ): number {
-  const top = parse(source, path)?.body.filter(isNode) ?? []
+  const top = (
+    (parse(source, path)?.body as unknown[] | undefined) ?? []
+  ).filter(isNode)
   const { names, namespaces } = relatedBindings(top, path, target, symbol)
   if (!names.size && !namespaces.size) {
     return -1

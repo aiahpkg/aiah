@@ -1,6 +1,15 @@
 // Read-only report of the repository controls required before Aiah ship can run.
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Rehearse ship branch protection, controlled write switches, and auto-merge readiness.',
+  help: 'Usage: node scripts/ship/rehearse.mts',
+  category: 'ship',
+  tags: ['ship', 'rehearse', 'branch-protection', 'dry-run'],
+}
 import { confirmedProtection, controlFromEnv, ghJson } from './control.mts'
 import type { BranchProtection, ShipControl } from './control.mts'
 import { budgetAllows } from './budget.mts'
@@ -167,15 +176,17 @@ export function formatReport(report: RehearsalReport): string {
 }
 
 if (isMainModule(import.meta.url)) {
-  const control = controlFromEnv()
-  const summary = formatReport(
-    rehearse(control, path => ghJson(path, control.token!)),
-  )
-  console.log(summary)
-  if (process.env.GITHUB_STEP_SUMMARY) {
-    appendFileSync(
-      process.env.GITHUB_STEP_SUMMARY,
-      `## Ship rehearsal\n\n${summary}\n`,
+  void runMain(() => {
+    const control = controlFromEnv()
+    const summary = formatReport(
+      rehearse(control, path => ghJson(path, control.token!)),
     )
-  }
+    console.log(summary)
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      appendFileSync(
+        process.env.GITHUB_STEP_SUMMARY,
+        `## Ship rehearsal\n\n${summary}\n`,
+      )
+    }
+  }, SCRIPT_META)
 }

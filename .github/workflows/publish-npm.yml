@@ -71,22 +71,7 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           TARGET_PKG: ${{ inputs.package }}
-        run: |
-          version=$(node -p "require('./package.json').version")
-          version=${version%%+*}
-          if [[ $version == *-* ]]; then tag=next; else tag=latest; fi
-          flags=(--access public --provenance --no-git-checks --tag "$tag")
-          if [[ $DRY_RUN == true ]]; then flags+=(--dry-run); fi
-          for pkg_dir in . packages/*; do
-            [ -f "$pkg_dir/package.json" ] || continue
-            is_private=$(node -p "Boolean(require('./' + process.argv[1] + '/package.json').private)" "$pkg_dir")
-            [ "$is_private" = "false" ] || continue
-            pkg_name=$(node -p "require('./' + process.argv[1] + '/package.json').name || ''" "$pkg_dir")
-            [ -n "$pkg_name" ] || continue
-            if [[ $TARGET_PKG == all || $TARGET_PKG == "$pkg_name" ]]; then
-              (cd "$pkg_dir" && pnpm stage publish "${flags[@]}")
-            fi
-          done
+        run: node scripts/ci/publish-npm.mts publish
 
   tag-release:
     name: Tag release commit
@@ -96,42 +81,22 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Check out release tag helper
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .node-version
+            package.json
+            scripts/_shared
+            scripts/ci
+            scripts/paths
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
       - name: Create or verify release tag
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.publish.outputs.version }}
-        run: |
-          TAG="v$VERSION"
-          STATUS=$(curl -s -o /tmp/tag-ref.json -w '%{http_code}' \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG")
-          if [ "$STATUS" = "200" ]; then
-            OBJ_TYPE=$(node -p "require('/tmp/tag-ref.json').object.type")
-            EXISTING=$(node -p "require('/tmp/tag-ref.json').object.sha")
-            if [ "$OBJ_TYPE" = "tag" ]; then
-              curl -sfS \
-                -H "Authorization: Bearer $GH_TOKEN" \
-                -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/git/tags/$EXISTING" \
-                -o /tmp/tag-obj.json
-              EXISTING=$(node -p "require('/tmp/tag-obj.json').object.sha")
-            fi
-            if [ "$EXISTING" = "$GITHUB_SHA" ]; then
-              echo "Tag $TAG already points to $GITHUB_SHA."
-              exit 0
-            fi
-            echo "::error::Tag $TAG points to $EXISTING, expected $GITHUB_SHA." >&2
-            exit 1
-          fi
-          if [ "$STATUS" != "404" ]; then
-            echo "::error::Unexpected GitHub API status $STATUS checking tag $TAG." >&2
-            exit 1
-          fi
-          curl -sfS -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/git/refs" \
-            -d "{\"ref\":\"refs/tags/$TAG\",\"sha\":\"$GITHUB_SHA\"}" > /dev/null
-          echo "Created tag $TAG -> $GITHUB_SHA"
-        shell: bash
+        run: node scripts/ci/publish-npm.mts tag-release

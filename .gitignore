@@ -21,6 +21,7 @@
 !/pnpm-workspace.yaml
 !/tsconfig.dts.json
 !/tsconfig.json
+!/tsconfig.scripts.json
 !/vitest.config.mts
 
 # Traverse only maintained trees. Allow their source and fixture formats.

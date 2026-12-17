@@ -4,15 +4,19 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import {
-  appendFileSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from 'node:fs'
-import { extname, resolve } from 'node:path'
+import { isMainModule as isCliMain, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Discover dependency or prose review work and execute reviews against a local Gemma server.',
+  help: 'Usage: node scripts/automation/review.mts <discover|review> <dependencies|prose> <items.json> [args...]',
+  category: 'util',
+  tags: ['automation', 'review', 'gemma', 'dependencies', 'prose'],
+}
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { extname } from 'node:path'
 import process from 'node:process'
-import { fileURLToPath } from 'node:url'
 
 const PROSE_EXTENSIONS = new Set(['.md', '.mdx', '.rst', '.txt'])
 const MS_PER_DAY = 86_400_000
@@ -471,21 +475,6 @@ export async function main(
   throw new Error(`Unsupported operation: ${operation}`)
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1]
-  if (!entry) {
-    return false
-  }
-  try {
-    return (
-      realpathSync(resolve(entry)) ===
-      realpathSync(fileURLToPath(import.meta.url))
-    )
-  } catch {
-    return false
-  }
-}
-
-if (isMainModule()) {
-  await main()
+if (isCliMain(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
 }

@@ -2,7 +2,16 @@ import { spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Verify whether the pinned prebake runtime Docker image can be reused.',
+  help: 'Usage: node scripts/prebake/check/runtime-image.mts',
+  category: 'check',
+  tags: ['prebake', 'runtime', 'docker', 'image', 'ci'],
+}
 import { isPinnedRuntimeImage, matchingRuntimeImage } from './inputs.mts'
 
 export function pinnedRuntimeImage(
@@ -80,12 +89,14 @@ export function findReusableRuntime(
 }
 
 if (isMainModule(import.meta.url)) {
-  assert(process.env.GITHUB_OUTPUT, 'Expected a GitHub Actions output file')
-  const runtime = findReusableRuntime()
-  appendFileSync(process.env.GITHUB_OUTPUT, `runtime=${runtime ?? ''}\n`)
-  console.log(
-    runtime
-      ? 'Verified the pinned runtime image can be reused.'
-      : 'Pinned runtime provenance could not be confirmed. A full prebake is required.',
-  )
+  void runMain(() => {
+    assert(process.env.GITHUB_OUTPUT, 'Expected a GitHub Actions output file')
+    const runtime = findReusableRuntime()
+    appendFileSync(process.env.GITHUB_OUTPUT, `runtime=${runtime ?? ''}\n`)
+    console.log(
+      runtime
+        ? 'Verified the pinned runtime image can be reused.'
+        : 'Pinned runtime provenance could not be confirmed. A full prebake is required.',
+    )
+  }, SCRIPT_META)
 }

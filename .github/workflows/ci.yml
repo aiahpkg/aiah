@@ -48,28 +48,8 @@ jobs:
         if: steps.setup.outputs.extra-cache-hit != 'true'
         env:
           UV_LINK_MODE: copy
-        run: |
-          mkdir -p "$RUNNER_TEMP/uv-bin"
-          cp -L "$(command -v uv)" "$RUNNER_TEMP/uv-bin/uv"
-          chmod 0755 "$RUNNER_TEMP/uv-bin/uv"
-          pnpm run setup:e2e --conformance
-          rm -rf .cache/python/uv/environments-v2
-          python3 - <<'PY'
-          import os, pathlib
-          root = pathlib.Path('.cache/python').resolve()
-          for dirpath, dirnames, filenames in os.walk(root):
-              for name in [*dirnames, *filenames]:
-                  p = pathlib.Path(dirpath, name)
-                  if p.is_symlink():
-                      target = pathlib.Path(os.readlink(p))
-                      resolved = (p.parent / target).resolve() if not target.is_absolute() else target.resolve()
-                      if not resolved.is_relative_to(root):
-                          p.unlink()
-                      elif target.is_absolute():
-                          p.unlink()
-                          p.symlink_to(os.path.relpath(resolved, p.parent))
-          PY
-          node .vowen/scripts/cache/save.mts --key "${{ steps.llama-pin.outputs.key }}" --path .cache/python --path upstream/llama.cpp --path "$RUNNER_TEMP/uv-bin" || true
+          CACHE_KEY: ${{ steps.llama-pin.outputs.key }}
+        run: node scripts/ci/conformance-setup.mts
       - name: Run llama.cpp server conformance
         env:
           UV_LINK_MODE: copy
@@ -97,7 +77,8 @@ jobs:
           pnpm run format:check
           pnpm run lint
           pnpm run typecheck
-          pnpm run check:law
+          pnpm run typecheck:scripts
+          pnpm run check:codify
           pnpm exec vitest run --shard=1/4
           pnpm run build
       - name: Check packed package

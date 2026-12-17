@@ -2227,7 +2227,7 @@ export class PrefixCacheManager {
 
   private async persistStaticRamSlotOrBackfill(
     staticRamSlot: number,
-    staticEntry: RamPrefixSlotEntry | undefined,
+    staticEntry: RamSlotEntry | undefined,
     promotedPersistedSlotId: number,
     ramSlotBackfill: {
       readonly slotId: number
@@ -2307,7 +2307,7 @@ export class PrefixCacheManager {
     )
   }
 
-  private currentModelIdentityMatches(): boolean {
+  currentModelIdentityMatches(): boolean {
     if (this.modelPath === null) {
       return false
     }

@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Dispatch an approved ship repair workflow when budget and control gates pass.',
+  help: 'Usage: node scripts/ship/dispatch.mts',
+  category: 'ship',
+  tags: ['ship', 'dispatch', 'repair', 'ci'],
+}
 import { budgetAllows, runnerMinutes } from './budget.mts'
 import { ghJson, isManagedBranch, writeEnabled } from './control.mts'
 
@@ -292,9 +301,11 @@ export function runDispatch(
 }
 
 if (isMainModule(import.meta.url)) {
-  const target = runDispatch()
-  appendFileSync(
-    process.env.GITHUB_OUTPUT ?? '',
-    `dispatched=${target ? 'true' : 'false'}\n`,
-  )
+  void runMain(() => {
+    const target = runDispatch()
+    appendFileSync(
+      process.env.GITHUB_OUTPUT ?? '',
+      `dispatched=${target ? 'true' : 'false'}\n`,
+    )
+  }, SCRIPT_META)
 }

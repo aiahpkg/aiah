@@ -3,7 +3,16 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import { join } from 'node:path'
 
-import { isMainModule } from '../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../_shared/cli.mts'
+import type { ScriptMeta } from '../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Configure OpenCode adapter permissions and environment variables for Pullfrog CI runs.',
+  help: 'Usage: node scripts/pullfrog/adapter.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'adapter', 'opencode', 'ci'],
+}
 
 export function configureAdapter(env = process.env, cwd = process.cwd()): void {
   const { GITHUB_ENV, AIAH_CONTEXT } = env
@@ -40,5 +49,5 @@ export function configureAdapter(env = process.env, cwd = process.cwd()): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  configureAdapter()
+  void runMain(() => configureAdapter(), SCRIPT_META)
 }

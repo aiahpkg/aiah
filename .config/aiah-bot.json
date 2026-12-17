@@ -83,6 +83,18 @@
         "allowFlags": [],
         "description": "Type-check src/ with tsc --noEmit."
       },
+      "typecheck:scripts": {
+        "command": ["pnpm", "run", "typecheck:scripts"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "description": "Type-check scripts/ with tsc --project tsconfig.scripts.json --noEmit."
+      },
+      "check:codify": {
+        "command": ["pnpm", "run", "check:codify"],
+        "allowSingleFile": false,
+        "allowFlags": ["--json"],
+        "description": "Enforce Aiah codify guardrails across pins, releases, configs, workflows, and scripts."
+      },
       "build": {
         "command": ["pnpm", "run", "build"],
         "allowSingleFile": false,

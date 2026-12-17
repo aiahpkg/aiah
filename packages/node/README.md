@@ -1,6 +1,6 @@
 # 🐦‍🔥 @aiah/node
 
-<picture><img src="assets/coverage.svg?v=7831682268f9" height="20" alt="Source line coverage" /></picture>
+<picture><img src="https://raw.githubusercontent.com/aiahpkg/aiah/HEAD/packages/node/assets/coverage.svg?v=4b7ce6d0e5bf" height="20" alt="Coverage" /></picture>
 
 Node.js runtime, `aiah` CLI, Kev decision client, and native macOS Apple Foundation Models shim for [`@aiah/core`](../../README.md).
 

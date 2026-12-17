@@ -3,7 +3,16 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-import { isMainModule } from '../../../src/is-main-module.mts'
+import { isMainModule, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Validate Pullfrog structured task output against the smoke fixture.',
+  help: 'Usage: node scripts/pullfrog/check/task-result.mts',
+  category: 'pullfrog',
+  tags: ['pullfrog', 'task', 'result', 'smoke', 'check'],
+}
 import { FIXTURE_PATH } from '../smoke/fixture.mts'
 
 export function checkTaskResult(
@@ -17,7 +26,7 @@ export function checkTaskResult(
   let output: unknown
   let fixture: unknown
   try {
-    output = JSON.parse(result)
+    output = JSON.parse(result!)
     fixture = JSON.parse(fixtureText)
   } catch {
     throw new Error('Pullfrog output or smoke fixture was not valid JSON.')
@@ -69,5 +78,5 @@ export function main(env = process.env, cwd = process.cwd()): void {
 }
 
 if (isMainModule(import.meta.url)) {
-  main()
+  void runMain(() => main(), SCRIPT_META)
 }

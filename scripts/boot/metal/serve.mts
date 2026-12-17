@@ -1,17 +1,27 @@
 #!/usr/bin/env node
+import { isMainModule as isCliMain, runMain } from '../../_shared/cli.mts'
+import type { ScriptMeta } from '../../_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Run the loopback HTTP OpenAI/Anthropic bare-metal inference server backed by aiah-kvm.',
+  help: 'Usage: node scripts/boot/metal/serve.mts --guest-dir <dir> --model <gguf> --tokenizer-bin <bin> [options]',
+  category: 'metal',
+  tags: ['metal', 'serve', 'http', 'openai', 'anthropic', 'kvm'],
+  passthroughArgs: true,
+}
+
 import { randomBytes } from 'node:crypto'
 import {
   closeSync,
   mkdirSync,
   openSync,
-  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
 import type { Server } from 'node:http'
-import { basename, dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { basename, dirname, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { isMainThread } from 'node:worker_threads'
 
@@ -158,6 +168,7 @@ function parseRawCliValues(argv: readonly string[]): {
   port?: string | undefined
   context?: string | undefined
   'wait-for-stage-file'?: string | undefined
+  'stream-progress-file'?: string | undefined
   pidfile?: string | undefined
   'snapshot-cow'?: string | undefined
   'snapshot-save'?: string | undefined
@@ -440,27 +451,6 @@ export async function main(argv?: readonly string[]): Promise<void> {
   }
 }
 
-function isMainModule(): boolean {
-  if (!isMainThread) {
-    return false
-  }
-  const entry = process.argv[1]
-  if (!entry) {
-    return false
-  }
-  const selfPath = fileURLToPath(import.meta.url)
-  try {
-    return realpathSync(entry) === realpathSync(selfPath)
-  } catch {
-    return resolve(entry) === selfPath
-  }
-}
-
-if (isMainModule()) {
-  main().catch((error: unknown) => {
-    const message =
-      error instanceof Error ? (error.stack ?? error.message) : String(error)
-    process.stderr.write(`${message}\n`)
-    process.exit(1)
-  })
+if (isMainThread && isCliMain(import.meta.url)) {
+  await runMain(() => main(), SCRIPT_META)
 }

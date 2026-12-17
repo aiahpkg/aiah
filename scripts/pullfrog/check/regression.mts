@@ -394,7 +394,12 @@ export function runProbe(
       elapsedMs: Math.round(performance.now() - startedAt),
       ...(result.error ? { error: result.error.message } : {}),
       ...(outcome === 'inconclusive'
-        ? { reason: describeProbeFailure(result.status, result.error?.code) }
+        ? {
+            reason: describeProbeFailure(
+              result.status,
+              (result.error as NodeJS.ErrnoException | undefined)?.code,
+            ),
+          }
         : {}),
       stdout: result.stdout?.slice(-4096),
       stderr: result.stderr?.slice(-4096),
@@ -480,7 +485,10 @@ export function checkRegression(options: {
   const { trustedProbe, provenance, hasNodeTest } = prepareTrustedProbe(options)
   const before = runProbe(cwd, base, image, trustedProbe)
   const after = runProbe(cwd, head, image, trustedProbe)
-  const transition = probeTransition(before.outcome, after.outcome)
+  const transition = probeTransition(
+    before.outcome as Parameters<typeof probeTransition>[0],
+    after.outcome as Parameters<typeof probeTransition>[1],
+  )
   return {
     advisory: true,
     reproduced: transition === 'regression',
@@ -544,9 +552,9 @@ export function main(args: readonly string[]): number {
   const unchangedTest = values['unchanged-test']
   const result = checkRegression({
     cwd: repo ?? process.cwd(),
-    base,
-    head,
-    image,
+    base: base!,
+    head: head!,
+    image: image!,
     ...(probe !== undefined ? { probe: readFileSync(probe) } : {}),
     ...(nodeTest !== undefined ? { nodeTest } : {}),
     ...(unchangedTest !== undefined ? { unchangedTest } : {}),
@@ -554,8 +562,8 @@ export function main(args: readonly string[]): number {
   console.log(JSON.stringify(result))
   return matchesProbeExpectation(
     expectation,
-    result.before.outcome,
-    result.after.outcome,
+    result.before.outcome as Parameters<typeof matchesProbeExpectation>[1],
+    result.after.outcome as Parameters<typeof matchesProbeExpectation>[2],
   )
     ? 0
     : 1
