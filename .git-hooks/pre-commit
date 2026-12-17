@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export pnpm_config_verify_deps_before_run=false
+
+echo "[pre-commit] Running Aiah code-as-law guardrails..."
+node scripts/check/law.mts --staged
+
+echo "[pre-commit] Checking staged formatting and lint..."
+node .vowen/scripts/repository/commands.mts format:check --staged
+node .vowen/scripts/repository/commands.mts lint --staged

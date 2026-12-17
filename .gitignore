@@ -40,6 +40,10 @@
 !/.github/**/*.mts
 !/.github/**/*.sh
 
+!/.git-hooks/
+!/.git-hooks/pre-commit
+!/.git-hooks/pre-push
+
 !/.vowen/
 !/.vowen/**/
 !/.vowen/**/*.json

@@ -1,0 +1,1225 @@
+import {
+  existsSync,
+  globSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
+import { parseArgs } from 'node:util'
+
+import { scriptAliasProblems } from '../.vowen/scripts/repository/aliases.mts'
+import { isMainModule, runMain } from './_shared/cli.mts'
+import type { ScriptCategory, ScriptMeta } from './_shared/cli.mts'
+import { REPO_ROOT } from './paths/root.mts'
+
+export const AGENTS_CATALOG_START = '<!-- scripts-catalog:start -->'
+export const AGENTS_CATALOG_END = '<!-- scripts-catalog:end -->'
+
+export interface CatalogEntry {
+  readonly id: string
+  readonly command: string
+  readonly rawCommand: string
+  readonly scriptFile?: string | undefined
+  readonly source: 'package.json' | 'standalone'
+  readonly category: ScriptCategory
+  readonly action: string
+  readonly description: string
+  readonly usage?: string | undefined
+  readonly tags: readonly string[]
+  readonly hasScriptMeta: boolean
+  readonly supportsJson: boolean
+}
+
+export interface CatalogFindMatch {
+  readonly entry: CatalogEntry
+  readonly score: number
+  readonly matchedTerms: readonly string[]
+}
+
+export interface CatalogReport {
+  readonly version: string
+  readonly count: number
+  readonly packageScriptCount: number
+  readonly standaloneScriptCount: number
+  readonly entries: readonly CatalogEntry[]
+}
+
+interface StaticScriptMeta {
+  describe?: string | undefined
+  help?: string | undefined
+  category?: ScriptCategory | undefined
+  tags?: string[] | undefined
+  npmScript?: string | undefined
+  json?: 'native' | 'result' | undefined
+}
+
+interface BuiltinScriptInfo {
+  readonly category: ScriptCategory
+  readonly action: string
+  readonly description: string
+  readonly tags: readonly string[]
+  readonly supportsJson?: boolean | undefined
+}
+
+const VALID_CATEGORIES = new Set<ScriptCategory>([
+  'bench',
+  'bot',
+  'build',
+  'catalog',
+  'check',
+  'metal',
+  'perf',
+  'pullfrog',
+  'release',
+  'setup',
+  'ship',
+  'test',
+  'util',
+  'vowen',
+])
+
+const CATEGORY_ORDER: readonly ScriptCategory[] = [
+  'check',
+  'test',
+  'build',
+  'bench',
+  'perf',
+  'release',
+  'vowen',
+  'setup',
+  'catalog',
+  'bot',
+  'metal',
+  'pullfrog',
+  'ship',
+  'util',
+]
+
+const CATEGORY_LABELS: Record<ScriptCategory, string> = {
+  check: 'Check & Law',
+  test: 'Test & Fuzz',
+  build: 'Build',
+  bench: 'Benchmark',
+  perf: 'Performance',
+  release: 'Release & Publish',
+  vowen: 'Vowen',
+  setup: 'Setup & Hooks',
+  catalog: 'Script Catalog',
+  bot: 'Bot Automation',
+  metal: 'Bare-Metal Guest',
+  pullfrog: 'Pullfrog Review',
+  ship: 'Ship Automation',
+  util: 'Utilities',
+}
+
+const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
+  bench: {
+    category: 'bench',
+    action: 'Run benchmark scenarios',
+    description:
+      'Run Aiah benchmark scenarios against one selected backend or simulator.',
+    tags: ['bench', 'benchmark', 'eval', 'scenarios', 'backend'],
+    supportsJson: true,
+  },
+  build: {
+    category: 'build',
+    action: 'Build bundles & types',
+    description:
+      'Bundle browser/Node/CLI outputs with rolldown and emit .d.mts declarations.',
+    tags: ['build', 'rolldown', 'tsc', 'dist', 'bundle', 'declarations'],
+    supportsJson: true,
+  },
+  check: {
+    category: 'check',
+    action: 'Run full check suite',
+    description:
+      'Run format:check, lint, typecheck, check:law, test, and build in sequence.',
+    tags: ['check', 'ci', 'verify', 'all', 'quality'],
+  },
+  'check:law': {
+    category: 'check',
+    action: 'Enforce repository laws',
+    description:
+      'Verify weight pin coupling, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, and script catalog.',
+    tags: [
+      'law',
+      'guardrails',
+      'pins',
+      'release',
+      'lockfile',
+      'sha',
+      'api',
+      'catalog',
+      'zero-drift',
+    ],
+    supportsJson: true,
+  },
+  'check:package': {
+    category: 'check',
+    action: 'Validate packed tarballs',
+    description:
+      'Pack @aiah/core, @aiah/node, and @aiah/browser tarballs and verify exports, runtime, and types.',
+    tags: ['package', 'tarball', 'pack', 'exports', 'publish', 'verify'],
+    supportsJson: true,
+  },
+  'check:publish': {
+    category: 'release',
+    action: 'Preflight npm publish',
+    description:
+      'Run Vowen local npm publish preflight against .config/publish.json and package.json.',
+    tags: ['publish', 'npm', 'preflight', 'check'],
+  },
+  'check:release': {
+    category: 'release',
+    action: 'Preflight GitHub release',
+    description:
+      'Validate .config/release.json tag, assets, and version lockstep with package.json.',
+    tags: ['release', 'github', 'tag', 'preflight', 'sync'],
+  },
+  coverage: {
+    category: 'test',
+    action: 'Run coverage gate',
+    description:
+      'Collect cumulative V8 coverage and enforce configured thresholds.',
+    tags: ['coverage', 'v8', 'istanbul', 'threshold'],
+  },
+  'coverage:badge': {
+    category: 'test',
+    action: 'Update coverage badge',
+    description: 'Generate or update the repository coverage SVG badge.',
+    tags: ['coverage', 'badge', 'svg'],
+  },
+  fix: {
+    category: 'check',
+    action: 'Auto-format & lint fix',
+    description:
+      'Format scoped files, apply oxlint fixes, and verify format:check and lint.',
+    tags: ['fix', 'format', 'lint', 'autofix'],
+  },
+  format: {
+    category: 'check',
+    action: 'Format source & docs',
+    description:
+      'Format scoped JS/TS/JSON/MD/YAML files with oxfmt (never touches C/C++/asm/.inc/patches).',
+    tags: ['format', 'oxfmt', 'prettier', 'style'],
+  },
+  'format:check': {
+    category: 'check',
+    action: 'Check formatting',
+    description:
+      'Verify formatting of scoped JS/TS/JSON/MD/YAML files without writing.',
+    tags: ['format', 'oxfmt', 'check', 'style'],
+  },
+  fuzz: {
+    category: 'test',
+    action: 'Run Vowen fuzz lane',
+    description: 'Run the configured coverage-guided fuzz suite via Vowen.',
+    tags: ['fuzz', 'vitiate', 'property'],
+  },
+  lint: {
+    category: 'check',
+    action: 'Lint code (zero warnings)',
+    description: 'Run oxlint --deny-warnings across scoped JS/TS files.',
+    tags: ['lint', 'oxlint', 'warnings', 'static-analysis'],
+  },
+  'lint:fix': {
+    category: 'check',
+    action: 'Apply lint fixes',
+    description: 'Apply supported oxlint auto-fixes across scoped JS/TS files.',
+    tags: ['lint', 'oxlint', 'fix'],
+  },
+  'npm:staged': {
+    category: 'release',
+    action: 'List staged npm releases',
+    description: 'List pending staged npm package releases awaiting approval.',
+    tags: ['npm', 'stage', 'staged', 'publish', 'approve'],
+  },
+  'perf:footprint': {
+    category: 'perf',
+    action: 'Measure bundle footprint',
+    description:
+      'Measure generated JS bytes and entry import closures without writing dist.',
+    tags: ['perf', 'footprint', 'size', 'bundle', 'bytes'],
+    supportsJson: true,
+  },
+  prepublishOnly: {
+    category: 'release',
+    action: 'Prepublish gate',
+    description:
+      'Lifecycle hook running full check and packed-package verification before publish.',
+    tags: ['prepublish', 'lifecycle', 'release', 'gate'],
+  },
+  'publish:npm': {
+    category: 'release',
+    action: 'Orchestrate npm publish',
+    description:
+      'Run OIDC staged npm publish orchestrator with auto-resume journal support.',
+    tags: ['publish', 'npm', 'release', 'oidc', 'journal'],
+  },
+  'release:github': {
+    category: 'release',
+    action: 'Verify GitHub release',
+    description:
+      'Run GitHub release provenance preflight and npm registry verification.',
+    tags: ['release', 'github', 'provenance', 'tag'],
+  },
+  scripts: {
+    category: 'catalog',
+    action: 'Discover & search scripts',
+    description:
+      'List all repository scripts, search by intent (--find), emit JSON (--json), or sync AGENTS.md (--sync-docs).',
+    tags: ['scripts', 'catalog', 'discover', 'find', 'help', 'docs'],
+    supportsJson: true,
+  },
+  'setup:actions': {
+    category: 'setup',
+    action: 'Set up GitHub App bots',
+    description:
+      'Interactive walkthrough to create least-privilege PR and release GitHub Apps.',
+    tags: ['setup', 'actions', 'github', 'apps', 'bots'],
+  },
+  'setup:e2e': {
+    category: 'setup',
+    action: 'Set up E2E fixtures',
+    description:
+      'Prepare llama.cpp submodule and Python uv environment for E2E/conformance tests.',
+    tags: ['setup', 'e2e', 'conformance', 'llama', 'python'],
+  },
+  'setup:hooks': {
+    category: 'setup',
+    action: 'Enable repo Git hooks',
+    description:
+      'Configure git core.hooksPath to .git-hooks (pre-commit and pre-push law guards).',
+    tags: ['hooks', 'git', 'pre-commit', 'pre-push', 'setup', 'law'],
+  },
+  test: {
+    category: 'test',
+    action: 'Run Vitest test suite',
+    description: 'Run the full Vitest unit and integration test suite.',
+    tags: ['test', 'vitest', 'unit', 'integration'],
+  },
+  'test:conformance': {
+    category: 'test',
+    action: 'Run llama.cpp conformance',
+    description: 'Run the upstream llama.cpp server conformance test suite.',
+    tags: ['test', 'conformance', 'llama', 'server', 'shim'],
+  },
+  'test:fuzz': {
+    category: 'test',
+    action: 'Run coverage-guided fuzz',
+    description:
+      'Run Vitiate coverage-guided fuzz targets in an isolated Vitest process.',
+    tags: ['fuzz', 'vitiate', 'vitest', 'security'],
+    supportsJson: true,
+  },
+  typecheck: {
+    category: 'check',
+    action: 'Type-check TypeScript',
+    description: 'Run tsc --noEmit against tsconfig.json.',
+    tags: ['typecheck', 'tsc', 'typescript', 'types'],
+  },
+  update: {
+    category: 'vowen',
+    action: 'Run gated update stages',
+    description:
+      'Run gated dependency and Vowen update stages (supports --dry-run).',
+    tags: ['update', 'vowen', 'dependencies', 'upgrade'],
+  },
+  'vowen:plan': {
+    category: 'vowen',
+    action: 'Preview Vowen sync plan',
+    description:
+      'Preview pending Vowen repository command updates without modifying files.',
+    tags: ['vowen', 'plan', 'sync', 'preview'],
+  },
+  'vowen:sync': {
+    category: 'vowen',
+    action: 'Apply Vowen command sync',
+    description:
+      'Apply reviewed Vowen repository/commands updates into the repository.',
+    tags: ['vowen', 'sync', 'inline', 'apply'],
+  },
+}
+
+const CURATED_STANDALONE_SCRIPTS: Record<
+  string,
+  { action: string; category: ScriptCategory; tags: readonly string[] }
+> = {
+  'scripts/bot/gate.mts': {
+    action: 'Evaluate /aiah bot gate',
+    category: 'bot',
+    tags: ['bot', 'gate', 'permissions', 'rate-limit', 'github'],
+  },
+  'scripts/bot/planner.mts': {
+    action: 'Plan /aiah auto checks',
+    category: 'bot',
+    tags: ['bot', 'planner', 'auto', 'checks'],
+  },
+  'scripts/bot/reply.mts': {
+    action: 'Generate /aiah bot reply',
+    category: 'bot',
+    tags: ['bot', 'reply', 'inference', 'github'],
+  },
+  'scripts/bot/run-check.mts': {
+    action: 'Run isolated /aiah check',
+    category: 'bot',
+    tags: ['bot', 'check', 'isolated', 'sandbox'],
+  },
+  'scripts/check/package-coverage.mts': {
+    action: 'Check package coverage',
+    category: 'check',
+    tags: ['check', 'coverage', 'package'],
+  },
+  'scripts/submodule.mts': {
+    action: 'Clone sparse llama.cpp',
+    category: 'setup',
+    tags: ['submodule', 'llama', 'sparse', 'git'],
+  },
+}
+
+function unescapeStringLiteral(raw: string): string {
+  return raw
+    .replaceAll('\\n', '\n')
+    .replaceAll('\\t', '\t')
+    .replaceAll("\\'", "'")
+    .replaceAll('\\"', '"')
+    .replaceAll('\\\\', '\\')
+}
+
+function extractStringField(block: string, key: string): string | undefined {
+  const literalPattern = new RegExp(
+    `\\b${key}\\s*:\\s*(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)"|\`((?:[^\`\\\\]|\\\\.)*)\`)`,
+  )
+  const literalMatch = literalPattern.exec(block)
+  if (literalMatch) {
+    const value = literalMatch[1] ?? literalMatch[2] ?? literalMatch[3]
+    return value === undefined ? undefined : unescapeStringLiteral(value).trim()
+  }
+  const joinPattern = new RegExp(
+    `\\b${key}\\s*:\\s*\\[([\\s\\S]*?)\\]\\s*\\.join\\(\\s*(?:'((?:[^'\\\\]|\\\\.)*)'|"((?:[^"\\\\]|\\\\.)*)")\\s*\\)`,
+  )
+  const joinMatch = joinPattern.exec(block)
+  if (!joinMatch?.[1]) {
+    return undefined
+  }
+  const separator = unescapeStringLiteral(joinMatch[2] ?? joinMatch[3] ?? '')
+  const parts: string[] = []
+  for (const itemMatch of joinMatch[1].matchAll(
+    /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g,
+  )) {
+    const raw = itemMatch[1] ?? itemMatch[2]
+    if (raw !== undefined) {
+      parts.push(unescapeStringLiteral(raw))
+    }
+  }
+  return parts.length > 0 ? parts.join(separator).trim() : undefined
+}
+
+function extractStringArrayField(
+  block: string,
+  key: string,
+): string[] | undefined {
+  const pattern = new RegExp(`\\b${key}\\s*:\\s*\\[([\\s\\S]*?)\\]`)
+  const match = pattern.exec(block)
+  if (!match?.[1]) {
+    return undefined
+  }
+  const items: string[] = []
+  for (const itemMatch of match[1].matchAll(
+    /'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)"/g,
+  )) {
+    const raw = itemMatch[1] ?? itemMatch[2]
+    if (raw) {
+      items.push(unescapeStringLiteral(raw))
+    }
+  }
+  return items.length > 0 ? items : undefined
+}
+
+function skipQuotedLiteral(
+  source: string,
+  start: number,
+  quote: string,
+): number {
+  let i = start + 1
+  while (i < source.length) {
+    const ch = source[i]
+    if (ch === '\\') {
+      i += 2
+      continue
+    }
+    if (ch === quote) {
+      return i
+    }
+    i += 1
+  }
+  return source.length - 1
+}
+
+function skipCommentIfPresent(
+  source: string,
+  start: number,
+): number | undefined {
+  const next = source[start + 1]
+  if (source[start] === '/' && next === '/') {
+    const nl = source.indexOf('\n', start + 2)
+    return nl < 0 ? source.length - 1 : nl
+  }
+  if (source[start] === '/' && next === '*') {
+    const end = source.indexOf('*/', start + 2)
+    return end < 0 ? source.length - 1 : end + 1
+  }
+  return undefined
+}
+
+function locateMetaObjectBlock(source: string): string | undefined {
+  const constMatch =
+    /(?:export\s+)?const\s+SCRIPT_META(?:\s*:\s*[^=]+)?\s*=\s*\{/.exec(source)
+  const inlineMatch = constMatch
+    ? undefined
+    : /runMain(?:Async)?\s*\([^,]+,\s*\{/.exec(source)
+  const match = constMatch ?? inlineMatch
+  if (!match) {
+    return undefined
+  }
+  const openBrace = source.indexOf('{', match.index)
+  if (openBrace < 0) {
+    return undefined
+  }
+  let depth = 0
+  for (let i = openBrace; i < source.length; i += 1) {
+    const ch = source[i]!
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuotedLiteral(source, i, ch)
+      continue
+    }
+    const commentEnd = skipCommentIfPresent(source, i)
+    if (commentEnd !== undefined) {
+      i = commentEnd
+      continue
+    }
+    if (ch === '{') {
+      depth += 1
+    } else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        return source.slice(openBrace, i + 1)
+      }
+    }
+  }
+  return undefined
+}
+
+export function extractStaticScriptMeta(
+  source: string,
+): StaticScriptMeta | undefined {
+  const block = locateMetaObjectBlock(source)
+  if (!block) {
+    return undefined
+  }
+  const describe = extractStringField(block, 'describe')
+  const help = extractStringField(block, 'help')
+  const categoryRaw = extractStringField(block, 'category')
+  const category =
+    categoryRaw && VALID_CATEGORIES.has(categoryRaw as ScriptCategory)
+      ? (categoryRaw as ScriptCategory)
+      : undefined
+  const tags = extractStringArrayField(block, 'tags')
+  const npmScript = extractStringField(block, 'npmScript')
+  const jsonRaw = extractStringField(block, 'json')
+  const json =
+    jsonRaw === 'native' || jsonRaw === 'result' ? jsonRaw : undefined
+  if (!describe && !help && !category && !tags && !npmScript && !json) {
+    return undefined
+  }
+  return { describe, help, category, tags, npmScript, json }
+}
+
+export function extractNodeScriptTarget(command: string): string | undefined {
+  const match = /^\s*node\s+(?:--[^\s]+\s+)*([^\s'"]+\.[cm]?[jt]s)\b/.exec(
+    command,
+  )
+  return match?.[1]
+}
+
+const NAME_CATEGORY_PREFIXES: ReadonlyArray<readonly [string, ScriptCategory]> =
+  [
+    ['check', 'check'],
+    ['fix', 'check'],
+    ['format', 'check'],
+    ['lint', 'check'],
+    ['typecheck', 'check'],
+    ['test', 'test'],
+    ['fuzz', 'test'],
+    ['coverage', 'test'],
+    ['vowen', 'vowen'],
+    ['update', 'vowen'],
+    ['publish', 'release'],
+    ['release', 'release'],
+    ['npm:', 'release'],
+    ['setup', 'setup'],
+  ]
+
+const PATH_CATEGORY_PREFIXES: ReadonlyArray<readonly [string, ScriptCategory]> =
+  [
+    ['scripts/bot/', 'bot'],
+    ['scripts/boot/metal/', 'metal'],
+    ['scripts/pullfrog/', 'pullfrog'],
+    ['scripts/ship/', 'ship'],
+    ['scripts/perf/', 'perf'],
+  ]
+
+function inferCategory(name: string, scriptFile?: string): ScriptCategory {
+  for (const [prefix, category] of NAME_CATEGORY_PREFIXES) {
+    if (name === prefix || name.startsWith(prefix)) {
+      return category
+    }
+  }
+  if (scriptFile) {
+    for (const [prefix, category] of PATH_CATEGORY_PREFIXES) {
+      if (scriptFile.startsWith(prefix)) {
+        return category
+      }
+    }
+  }
+  return 'util'
+}
+
+function capitalizeSentence(text: string): string {
+  if (!text) {
+    return text
+  }
+  const trimmed = text.trim()
+  const first = trimmed[0]!.toUpperCase() + trimmed.slice(1)
+  return first.endsWith('.') ? first : `${first}.`
+}
+
+function defaultActionFromId(id: string): string {
+  return id
+    .replace(/^scripts\//, '')
+    .replace(/\.mts$/, '')
+    .replaceAll(/[/:_-]+/g, ' ')
+    .replace(/^\w/, ch => ch.toUpperCase())
+}
+
+function readStaticMetaIfPresent(
+  root: string,
+  scriptFile?: string,
+): StaticScriptMeta | undefined {
+  if (!scriptFile) {
+    return undefined
+  }
+  const absoluteTarget = path.resolve(root, scriptFile)
+  return existsSync(absoluteTarget)
+    ? extractStaticScriptMeta(readFileSync(absoluteTarget, 'utf8'))
+    : undefined
+}
+
+function mergeTags(
+  baseTags: readonly string[],
+  builtinTags: readonly string[] | undefined,
+  metaTags: readonly string[] | undefined,
+): string[] {
+  return [
+    ...new Set([...baseTags, ...(builtinTags ?? []), ...(metaTags ?? [])]),
+  ].toSorted()
+}
+
+function resolveEntryDetails(
+  name: string,
+  rawCommand: string,
+  scriptFile: string | undefined,
+  staticMeta: StaticScriptMeta | undefined,
+  builtin: BuiltinScriptInfo | undefined,
+): {
+  category: ScriptCategory
+  action: string
+  description: string
+  usage: string | undefined
+  supportsJson: boolean
+} {
+  return {
+    category:
+      staticMeta?.category ??
+      builtin?.category ??
+      inferCategory(name, scriptFile),
+    action: builtin?.action ?? defaultActionFromId(name),
+    description: capitalizeSentence(
+      staticMeta?.describe ?? builtin?.description ?? `Run ${rawCommand}`,
+    ),
+    usage: staticMeta?.help,
+    supportsJson: Boolean(staticMeta?.json ?? builtin?.supportsJson),
+  }
+}
+
+function buildPackageEntry(
+  root: string,
+  name: string,
+  rawCommand: string,
+): { entry: CatalogEntry; scriptFile?: string | undefined } {
+  const scriptFile = extractNodeScriptTarget(rawCommand)
+  const staticMeta = readStaticMetaIfPresent(root, scriptFile)
+  const builtin = BUILTIN_PACKAGE_SCRIPTS[name]
+  const details = resolveEntryDetails(
+    name,
+    rawCommand,
+    scriptFile,
+    staticMeta,
+    builtin,
+  )
+  const entry: CatalogEntry = {
+    id: name,
+    command: `pnpm run ${name}`,
+    rawCommand,
+    scriptFile,
+    source: 'package.json',
+    ...details,
+    tags: mergeTags(
+      name.split(/[:-]+/).filter(Boolean),
+      builtin?.tags,
+      staticMeta?.tags,
+    ),
+    hasScriptMeta: staticMeta !== undefined,
+  }
+  return { scriptFile, entry }
+}
+
+function collectPackageEntries(
+  root: string,
+  scripts: Record<string, string>,
+): { entries: CatalogEntry[]; coveredFiles: Set<string> } {
+  const entries: CatalogEntry[] = []
+  const coveredFiles = new Set<string>()
+  for (const name of Object.keys(scripts).toSorted()) {
+    const built = buildPackageEntry(root, name, scripts[name]!)
+    if (built.scriptFile) {
+      coveredFiles.add(built.scriptFile)
+    }
+    entries.push(built.entry)
+  }
+  return { entries, coveredFiles }
+}
+
+function collectStandaloneEntries(
+  root: string,
+  coveredFiles: ReadonlySet<string>,
+): CatalogEntry[] {
+  const candidates = globSync('scripts/**/*.mts', { cwd: root }).toSorted()
+  const entries: CatalogEntry[] = []
+  for (const relPath of candidates) {
+    const normalized = relPath.replaceAll('\\', '/')
+    if (
+      normalized === 'scripts/_shared/cli.mts' ||
+      coveredFiles.has(normalized)
+    ) {
+      continue
+    }
+    const source = readFileSync(path.resolve(root, normalized), 'utf8')
+    const staticMeta = extractStaticScriptMeta(source)
+    if (!staticMeta?.describe) {
+      continue
+    }
+    const curated = CURATED_STANDALONE_SCRIPTS[normalized]
+    const category =
+      staticMeta.category ??
+      curated?.category ??
+      inferCategory(normalized, normalized)
+    const tagSet = new Set<string>([
+      ...normalized
+        .replace(/^scripts\//, '')
+        .replace(/\.mts$/, '')
+        .split(/[/_-]+/)
+        .filter(Boolean),
+      ...(curated?.tags ?? []),
+      ...(staticMeta.tags ?? []),
+    ])
+    entries.push({
+      id: normalized,
+      command: `node ${normalized}`,
+      rawCommand: `node ${normalized}`,
+      scriptFile: normalized,
+      source: 'standalone',
+      category,
+      action: curated?.action ?? defaultActionFromId(normalized),
+      description: capitalizeSentence(staticMeta.describe),
+      ...(staticMeta.help ? { usage: staticMeta.help } : {}),
+      tags: [...tagSet].toSorted(),
+      hasScriptMeta: true,
+      supportsJson: staticMeta.json !== undefined,
+    })
+  }
+  return entries
+}
+
+export function buildScriptCatalog(root = REPO_ROOT): CatalogReport {
+  const manifest = JSON.parse(
+    readFileSync(path.resolve(root, 'package.json'), 'utf8'),
+  ) as { version?: string; scripts?: Record<string, string> }
+  const scripts = manifest.scripts ?? {}
+  const { entries: pkgEntries, coveredFiles } = collectPackageEntries(
+    root,
+    scripts,
+  )
+  const standaloneEntries = collectStandaloneEntries(root, coveredFiles)
+  const allEntries = [...pkgEntries, ...standaloneEntries]
+  return {
+    version: manifest.version ?? '0.0.0',
+    count: allEntries.length,
+    packageScriptCount: pkgEntries.length,
+    standaloneScriptCount: standaloneEntries.length,
+    entries: allEntries,
+  }
+}
+
+function tokenizeIntent(query: string): string[] {
+  return query
+    .toLowerCase()
+    .split(/[^a-z0-9:._-]+/)
+    .map(t => t.trim())
+    .filter(Boolean)
+}
+
+function scoreSingleTerm(
+  term: string,
+  fields: {
+    idLower: string
+    cmdLower: string
+    actionLower: string
+    descLower: string
+    catLower: string
+    tagsLower: readonly string[]
+  },
+): number {
+  let termScore = 0
+  if (fields.idLower === term) {
+    termScore += 30
+  } else if (fields.idLower.includes(term)) {
+    termScore += 18
+  }
+  if (fields.tagsLower.includes(term)) {
+    termScore += 16
+  } else if (fields.tagsLower.some(t => t.includes(term))) {
+    termScore += 9
+  }
+  if (fields.catLower === term) {
+    termScore += 12
+  }
+  if (fields.actionLower.includes(term)) {
+    termScore += 10
+  }
+  if (fields.descLower.includes(term) || fields.cmdLower.includes(term)) {
+    termScore += 6
+  }
+  return termScore
+}
+
+function scoreEntry(
+  entry: CatalogEntry,
+  rawQuery: string,
+  terms: readonly string[],
+): CatalogFindMatch | undefined {
+  const fields = {
+    idLower: entry.id.toLowerCase(),
+    cmdLower: entry.command.toLowerCase(),
+    actionLower: entry.action.toLowerCase(),
+    descLower: entry.description.toLowerCase(),
+    catLower: entry.category.toLowerCase(),
+    tagsLower: entry.tags.map(t => t.toLowerCase()),
+  }
+
+  let score = 0
+  const matched = new Set<string>()
+  const normalizedQuery = rawQuery.trim().toLowerCase()
+  if (normalizedQuery && fields.idLower === normalizedQuery) {
+    score += 100
+    matched.add(normalizedQuery)
+  } else if (normalizedQuery && fields.idLower.includes(normalizedQuery)) {
+    score += 40
+    matched.add(normalizedQuery)
+  }
+  for (const term of terms) {
+    const termScore = scoreSingleTerm(term, fields)
+    if (termScore > 0) {
+      score += termScore
+      matched.add(term)
+    }
+  }
+  if (score === 0) {
+    return undefined
+  }
+  if (entry.source === 'package.json') {
+    score += 2
+  }
+  return { entry, score, matchedTerms: [...matched] }
+}
+
+export function findCatalogEntries(
+  entries: readonly CatalogEntry[],
+  query: string,
+): CatalogFindMatch[] {
+  const terms = tokenizeIntent(query)
+  if (terms.length === 0) {
+    return []
+  }
+  const matches: CatalogFindMatch[] = []
+  for (const entry of entries) {
+    const scored = scoreEntry(entry, query, terms)
+    if (scored) {
+      matches.push(scored)
+    }
+  }
+  return matches.toSorted(
+    (a, b) => b.score - a.score || a.entry.id.localeCompare(b.entry.id),
+  )
+}
+
+function formatMarkdownTable(
+  headers: readonly string[],
+  rows: ReadonlyArray<readonly string[]>,
+): string {
+  const widths = headers.map((h, i) =>
+    Math.max(h.length, ...rows.map(r => (r[i] ?? '').length)),
+  )
+  const padRow = (cells: readonly string[]) =>
+    `| ${cells.map((c, i) => c.padEnd(widths[i]!)).join(' | ')} |`
+  const divider = `| ${widths.map(w => '-'.repeat(Math.max(3, w))).join(' | ')} |`
+  return [padRow(headers), divider, ...rows.map(padRow)].join('\n')
+}
+
+export function renderAgentsCatalogTable(
+  entries: readonly CatalogEntry[],
+): string {
+  const pkgEntries = entries
+    .filter(e => e.source === 'package.json' && e.id !== 'prepublishOnly')
+    .toSorted(
+      (a, b) =>
+        CATEGORY_ORDER.indexOf(a.category) -
+          CATEGORY_ORDER.indexOf(b.category) || a.id.localeCompare(b.id),
+    )
+  const rows = pkgEntries.map(e => [
+    e.action,
+    `\`${e.command}\``,
+    e.description.replaceAll('|', '\\|'),
+  ])
+  return [
+    AGENTS_CATALOG_START,
+    '',
+    '## Action → Exact Script',
+    '',
+    'Auto-generated from `package.json` and `SCRIPT_META` via `pnpm run scripts --sync-docs` (verified by `pnpm run check:law`). Use `pnpm run scripts --find "<intent>"` to search all scripts.',
+    '',
+    formatMarkdownTable(['Action', 'Exact script', 'Purpose'], rows),
+    '',
+    AGENTS_CATALOG_END,
+  ].join('\n')
+}
+
+export function renderCatalogMarkdown(
+  entries: readonly CatalogEntry[],
+): string {
+  const lines: string[] = [
+    '# Aiah Script Catalog',
+    '',
+    '> Auto-generated by `node scripts/catalog.mts --sync-docs`. Do not hand-edit.',
+    '',
+  ]
+  for (const category of CATEGORY_ORDER) {
+    const group = entries.filter(e => e.category === category)
+    if (group.length === 0) {
+      continue
+    }
+    lines.push(`## ${CATEGORY_LABELS[category]}`, '')
+    const rows = group.map(e => [
+      e.action,
+      `\`${e.command}\``,
+      e.supportsJson ? '`--json`' : '—',
+      e.description.replaceAll('|', '\\|'),
+    ])
+    lines.push(
+      formatMarkdownTable(['Action', 'Command', 'JSON', 'Description'], rows),
+      '',
+    )
+  }
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+export function spliceAgentsCatalog(
+  agentsMd: string,
+  renderedBlock: string,
+): string {
+  const startIndex = agentsMd.indexOf(AGENTS_CATALOG_START)
+  const endIndex = agentsMd.indexOf(AGENTS_CATALOG_END)
+  if (startIndex >= 0 && endIndex > startIndex) {
+    const before = agentsMd.slice(0, startIndex).trimEnd()
+    const after = agentsMd
+      .slice(endIndex + AGENTS_CATALOG_END.length)
+      .trimStart()
+    return after
+      ? `${before}\n\n${renderedBlock}\n\n${after}`
+      : `${before}\n\n${renderedBlock}\n`
+  }
+  return `${agentsMd.trimEnd()}\n\n${renderedBlock}\n`
+}
+
+export function syncCatalogDocs(root = REPO_ROOT): {
+  agentsPath: string
+  catalogPath: string
+} {
+  const report = buildScriptCatalog(root)
+  const agentsPath = path.resolve(root, 'AGENTS.md')
+  const catalogPath = path.resolve(root, '.config/scripts-catalog.md')
+  const currentAgents = readFileSync(agentsPath, 'utf8')
+  const nextAgents = spliceAgentsCatalog(
+    currentAgents,
+    renderAgentsCatalogTable(report.entries),
+  )
+  writeFileSync(agentsPath, nextAgents, 'utf8')
+  mkdirSync(path.dirname(catalogPath), { recursive: true })
+  writeFileSync(catalogPath, renderCatalogMarkdown(report.entries), 'utf8')
+  return { agentsPath, catalogPath }
+}
+
+function verifyPackageScriptTargets(
+  root: string,
+  scripts: Record<string, string>,
+): string[] {
+  const errors: string[] = []
+  for (const [name, cmd] of Object.entries(scripts)) {
+    const target = extractNodeScriptTarget(cmd)
+    if (!target) {
+      continue
+    }
+    const fullTarget = path.resolve(root, target)
+    if (!existsSync(fullTarget)) {
+      errors.push(
+        `package.json script "${name}" references missing file: ${target}`,
+      )
+      continue
+    }
+    if (target.startsWith('scripts/') || target.startsWith('test/scripts/')) {
+      const meta = extractStaticScriptMeta(readFileSync(fullTarget, 'utf8'))
+      if (!meta?.describe) {
+        errors.push(
+          `package.json script "${name}" target ${target} is missing SCRIPT_META.describe`,
+        )
+      }
+    }
+  }
+  return errors
+}
+
+function verifyGeneratedCatalogFiles(
+  root: string,
+  entries: readonly CatalogEntry[],
+): string[] {
+  const errors: string[] = []
+  const agentsPath = path.resolve(root, 'AGENTS.md')
+  if (!existsSync(agentsPath)) {
+    errors.push('Missing AGENTS.md')
+  } else {
+    const currentAgents = readFileSync(agentsPath, 'utf8')
+    const hasMarkers =
+      currentAgents.includes(AGENTS_CATALOG_START) &&
+      currentAgents.includes(AGENTS_CATALOG_END)
+    const expectedAgents = spliceAgentsCatalog(
+      currentAgents,
+      renderAgentsCatalogTable(entries),
+    )
+    if (!hasMarkers) {
+      errors.push(
+        'AGENTS.md is missing generated scripts catalog block; run `pnpm run scripts --sync-docs`.',
+      )
+    } else if (currentAgents !== expectedAgents) {
+      errors.push(
+        'AGENTS.md scripts lookup table is out of sync; run `pnpm run scripts --sync-docs`.',
+      )
+    }
+  }
+
+  const catalogDocPath = path.resolve(root, '.config/scripts-catalog.md')
+  if (!existsSync(catalogDocPath)) {
+    errors.push(
+      'Missing .config/scripts-catalog.md; run `pnpm run scripts --sync-docs`.',
+    )
+  } else if (
+    readFileSync(catalogDocPath, 'utf8') !== renderCatalogMarkdown(entries)
+  ) {
+    errors.push(
+      '.config/scripts-catalog.md is out of sync; run `pnpm run scripts --sync-docs`.',
+    )
+  }
+  return errors
+}
+
+export function verifyCatalogIntegrity(root = REPO_ROOT): string[] {
+  const manifestPath = path.resolve(root, 'package.json')
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+    scripts?: Record<string, string>
+  }
+  const scripts = manifest.scripts ?? {}
+  const report = buildScriptCatalog(root)
+  return [
+    ...scriptAliasProblems(scripts).map(
+      aliasError => `package.json script alias violation: ${aliasError}`,
+    ),
+    ...verifyPackageScriptTargets(root, scripts),
+    ...verifyGeneratedCatalogFiles(root, report.entries),
+  ]
+}
+
+function formatTextCatalog(
+  entries: readonly CatalogEntry[],
+  header?: string,
+): string {
+  const lines: string[] = []
+  if (header) {
+    lines.push(header, '')
+  }
+  for (const category of CATEGORY_ORDER) {
+    const group = entries.filter(e => e.category === category)
+    if (group.length === 0) {
+      continue
+    }
+    lines.push(`[${CATEGORY_LABELS[category]}]`)
+    const maxCmd = Math.max(...group.map(e => e.command.length))
+    for (const entry of group) {
+      const jsonBadge = entry.supportsJson ? ' [json]' : ''
+      lines.push(
+        `  ${entry.command.padEnd(maxCmd + 2)}${entry.description}${jsonBadge}`,
+      )
+    }
+    lines.push('')
+  }
+  return `${lines.join('\n').trimEnd()}\n`
+}
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Discover, search, validate, and sync the self-describing Aiah script catalog.',
+  help: [
+    'Usage: pnpm run scripts [--find "<intent>"] [--category <name>] [--json] [--sync-docs] [--check-docs]',
+    '',
+    'Options:',
+    '  --find <query>      Rank scripts matching a natural-language intent or keyword',
+    '  --category <name>   Filter scripts by category (check, test, build, release, vowen, setup, bot, ...)',
+    '  --json              Emit machine-readable JSON catalog or search results',
+    '  --sync-docs         Regenerate AGENTS.md lookup table and .config/scripts-catalog.md',
+    '  --check-docs        Verify AGENTS.md, .config/scripts-catalog.md, and package.json scripts are in sync',
+  ].join('\n'),
+  category: 'catalog',
+  tags: ['scripts', 'catalog', 'discover', 'find', 'docs', 'agents'],
+  examples: [
+    'pnpm run scripts',
+    'pnpm run scripts --find "release tag"',
+    'pnpm run scripts --find "weight pin" --json',
+    'pnpm run scripts --sync-docs',
+    'pnpm run scripts --check-docs',
+  ],
+  npmScript: 'scripts',
+  json: 'native',
+}
+
+async function main(): Promise<number> {
+  const { values } = parseArgs({
+    options: {
+      find: { type: 'string' },
+      category: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      'sync-docs': { type: 'boolean', default: false },
+      'check-docs': { type: 'boolean', default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  })
+
+  if (values['sync-docs']) {
+    const { agentsPath, catalogPath } = syncCatalogDocs(REPO_ROOT)
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, synced: [agentsPath, catalogPath] }, null, 2)}\n`,
+      )
+    } else {
+      process.stdout.write(
+        `Synced script catalog to AGENTS.md and .config/scripts-catalog.md.\n`,
+      )
+    }
+    return 0
+  }
+
+  if (values['check-docs']) {
+    const errors = verifyCatalogIntegrity(REPO_ROOT)
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: errors.length === 0, errors }, null, 2)}\n`,
+      )
+    } else if (errors.length === 0) {
+      process.stdout.write('Script catalog and AGENTS.md are in sync.\n')
+    } else {
+      for (const err of errors) {
+        process.stderr.write(`✗ ${err}\n`)
+      }
+    }
+    return errors.length === 0 ? 0 : 1
+  }
+
+  const report = buildScriptCatalog(REPO_ROOT)
+  let entries = report.entries
+  if (values.category) {
+    const wanted = values.category.toLowerCase()
+    entries = entries.filter(e => e.category === wanted)
+  }
+
+  if (values.find !== undefined) {
+    const matches = findCatalogEntries(entries, values.find)
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            query: values.find,
+            count: matches.length,
+            matches: matches.map(m => ({
+              score: m.score,
+              matchedTerms: m.matchedTerms,
+              ...m.entry,
+            })),
+          },
+          null,
+          2,
+        )}\n`,
+      )
+      return 0
+    }
+    if (matches.length === 0) {
+      process.stdout.write(`No scripts matched "${values.find}".\n`)
+      return 0
+    }
+    const maxCmd = Math.max(...matches.map(m => m.entry.command.length))
+    for (const m of matches) {
+      process.stdout.write(
+        `${m.entry.command.padEnd(maxCmd + 2)}${m.entry.description}\n`,
+      )
+    }
+    return 0
+  }
+
+  if (values.json) {
+    process.stdout.write(
+      `${JSON.stringify({ ...report, count: entries.length, entries }, null, 2)}\n`,
+    )
+    return 0
+  }
+
+  process.stdout.write(
+    formatTextCatalog(
+      entries,
+      `Aiah Script Catalog (${entries.length} scripts: ${report.packageScriptCount} npm, ${report.standaloneScriptCount} standalone)`,
+    ),
+  )
+  return 0
+}
+
+if (isMainModule(import.meta.url)) {
+  void runMain(main, SCRIPT_META)
+}

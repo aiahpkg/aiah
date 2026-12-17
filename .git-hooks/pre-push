@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export pnpm_config_verify_deps_before_run=false
+
+echo "[pre-push] Running full Aiah code-as-law checks..."
+node scripts/check/law.mts
+
+echo "[pre-push] Running format:check, lint, and typecheck..."
+node .vowen/scripts/repository/commands.mts format:check --all
+node .vowen/scripts/repository/commands.mts lint --all
+pnpm run typecheck

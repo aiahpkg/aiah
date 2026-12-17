@@ -40,6 +40,7 @@
     "bench": "node scripts/bench.mts",
     "build": "node scripts/build.mts",
     "check": "node .vowen/scripts/repository/commands.mts check",
+    "check:law": "node scripts/check/law.mts",
     "check:package": "node scripts/check/packed-package-is-valid.mts",
     "check:publish": "node .vowen/scripts/repository/commands.mts check:publish",
     "check:release": "node .vowen/scripts/repository/commands.mts check:release",
@@ -51,16 +52,22 @@
     "fuzz": "node .vowen/scripts/repository/commands.mts fuzz",
     "lint": "node .vowen/scripts/repository/commands.mts lint",
     "lint:fix": "node .vowen/scripts/repository/commands.mts lint:fix",
+    "npm:staged": "pnpm stage list",
     "perf:footprint": "node scripts/perf/footprint.mts",
     "prepublishOnly": "pnpm run check && pnpm run check:package",
     "publish:npm": "node .vowen/scripts/publish/npm.mts",
+    "release:github": "node .vowen/scripts/release/github.mts",
+    "scripts": "node scripts/catalog.mts",
     "setup:actions": "node scripts/setup-actions.mts",
     "setup:e2e": "node test/scripts/setup-e2e.mts",
+    "setup:hooks": "git config core.hooksPath .git-hooks",
     "test": "node .vowen/scripts/repository/commands.mts test",
     "test:conformance": "node test/scripts/llama-cpp-server-conformance-runner.mts",
     "test:fuzz": "node scripts/fuzz.mts",
     "typecheck": "pnpm exec tsc --project tsconfig.json --noEmit",
-    "update": "node .vowen/scripts/repository/commands.mts update"
+    "update": "node .vowen/scripts/repository/commands.mts update",
+    "vowen:plan": "node scripts/vowen.mts plan",
+    "vowen:sync": "node scripts/vowen.mts inline repository/commands --apply"
   },
   "dependencies": {
     "@sinclair/typebox": "catalog:"

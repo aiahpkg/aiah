@@ -220,6 +220,26 @@ function updatePackageJsonVersions(
     deps.writeText(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
     updatedPaths.push(pkgPath)
   }
+  try {
+    const rawRelease = deps.readText('.config/release.json')
+    if (typeof rawRelease === 'string' && rawRelease.trim().length > 0) {
+      const releaseCfg = JSON.parse(rawRelease) as {
+        tag?: string
+        [key: string]: unknown
+      }
+      const nextTag = `v${nextVersion}`
+      if (releaseCfg.tag !== nextTag) {
+        releaseCfg.tag = nextTag
+        deps.writeText(
+          '.config/release.json',
+          `${JSON.stringify(releaseCfg, null, 2)}\n`,
+        )
+        updatedPaths.push('.config/release.json')
+      }
+    }
+  } catch {
+    // Ignore when .config/release.json is absent in a repository or fixture.
+  }
   return updatedPaths
 }
 

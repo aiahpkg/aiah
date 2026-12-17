@@ -1,0 +1,386 @@
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import packageJson from '../../../package.json' with { type: 'json' }
+import {
+  buildDescribePayload,
+  formatHelpText,
+  hasBareDoubleDash,
+  helpRequest,
+  isJsonRequested,
+  isMainModule,
+  runMainAsync,
+} from '../../../scripts/_shared/cli.mts'
+import {
+  AGENTS_CATALOG_END,
+  AGENTS_CATALOG_START,
+  buildScriptCatalog,
+  extractNodeScriptTarget,
+  extractStaticScriptMeta,
+  findCatalogEntries,
+  renderAgentsCatalogTable,
+  spliceAgentsCatalog,
+  syncCatalogDocs,
+  verifyCatalogIntegrity,
+} from '../../../scripts/catalog.mts'
+import { REPO_ROOT } from '../../../scripts/paths/root.mts'
+
+const tempDirs: string[] = []
+
+function makeTempRepo(): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'aiah-catalog-test-'))
+  tempDirs.push(dir)
+  return dir
+}
+
+function writeFixtureFile(root: string, rel: string, content: string): void {
+  const full = path.join(root, rel)
+  mkdirSync(path.dirname(full), { recursive: true })
+  writeFileSync(full, content, 'utf8')
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  process.exitCode = undefined
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('scripts/_shared/cli.mts self-describing CLI runner', () => {
+  it('parses help, describe, json, and bare double-dash predicates', () => {
+    expect(helpRequest(['--describe', '--help'])).toBe('describe')
+    expect(helpRequest(['-h'])).toBe('help')
+    expect(helpRequest(['--help'])).toBe('help')
+    expect(helpRequest(['--json'])).toBeUndefined()
+    expect(isJsonRequested(['--find', 'law', '--json'])).toBe(true)
+    expect(isJsonRequested(['--find', 'law'])).toBe(false)
+    expect(hasBareDoubleDash(['--flag', '--', '--other'])).toBe(true)
+    expect(hasBareDoubleDash(['--flag'])).toBe(false)
+    expect(isMainModule(import.meta.url, '')).toBe(false)
+  })
+
+  it('builds structured describe payload and formatted help text', () => {
+    const meta = {
+      describe: 'Check repository laws.',
+      help: 'Usage: pnpm run check:law [--json]',
+      category: 'check' as const,
+      tags: ['law', 'check'],
+      examples: ['pnpm run check:law', 'pnpm run check:law --json'],
+      npmScript: 'check:law',
+      json: 'native' as const,
+    }
+    expect(buildDescribePayload(meta, '/repo/scripts/check/law.mts')).toEqual({
+      name: 'law.mts',
+      version: packageJson.version,
+      description: 'Check repository laws.',
+      category: 'check',
+      tags: ['law', 'check'],
+      npmScript: 'check:law',
+      help: 'Usage: pnpm run check:law [--json]',
+      examples: ['pnpm run check:law', 'pnpm run check:law --json'],
+      json: 'native',
+    })
+    const help = formatHelpText(meta)
+    expect(help).toContain('Check repository laws.')
+    expect(help).toContain('Usage: pnpm run check:law [--json]')
+    expect(help).toContain('Examples:\n  pnpm run check:law')
+  })
+
+  it('answers --describe, --help, passthroughArgs, and --json result/error modes without leaking exceptions', async () => {
+    const writes: string[] = []
+    const errWrites: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+      writes.push(String(chunk))
+      return true
+    })
+    vi.spyOn(process.stderr, 'write').mockImplementation(chunk => {
+      errWrites.push(String(chunk))
+      return true
+    })
+
+    const invoked = vi.fn(() => ({ ok: true, count: 3 }))
+    const meta = {
+      describe: 'Sample script.',
+      help: 'Usage: node sample.mts [--json]',
+      json: 'result' as const,
+    }
+
+    await runMainAsync(
+      invoked,
+      meta,
+      ['--describe', '--json'],
+      '/tmp/sample.mts',
+    )
+    expect(invoked).not.toHaveBeenCalled()
+    expect(JSON.parse(writes.pop()!)).toMatchObject({
+      name: 'sample.mts',
+      version: packageJson.version,
+      description: 'Sample script.',
+    })
+
+    await runMainAsync(invoked, meta, ['--help'], '/tmp/sample.mts')
+    expect(invoked).not.toHaveBeenCalled()
+    expect(writes.pop()).toContain('Usage: node sample.mts [--json]')
+
+    await runMainAsync(invoked, meta, ['--json'], '/tmp/sample.mts')
+    expect(invoked).toHaveBeenCalledOnce()
+    expect(JSON.parse(writes.pop()!)).toEqual({ ok: true, count: 3 })
+
+    // Passthrough scripts forward --help to main, answering only standalone --describe.
+    const passMain = vi.fn(() => 0)
+    await runMainAsync(
+      passMain,
+      { describe: 'Passthrough.', passthroughArgs: true },
+      ['plan', '--help'],
+      '/tmp/pass.mts',
+    )
+    expect(passMain).toHaveBeenCalledOnce()
+
+    // POSIX -- boundary stops control-flag parsing for --help, --describe, and --json.
+    const afterDashMain = vi.fn(() => ({ forwarded: true }))
+    const writesBeforeDash = writes.length
+    await runMainAsync(
+      afterDashMain,
+      meta,
+      ['--', '--help', '--describe', '--json'],
+      '/tmp/sample.mts',
+    )
+    expect(afterDashMain).toHaveBeenCalledOnce()
+    expect(writes.length).toBe(writesBeforeDash)
+
+    // Failing result-json script writes structured JSON error and sets exitCode = 1.
+    await runMainAsync(
+      () => {
+        throw new Error('boom')
+      },
+      meta,
+      ['--json'],
+      '/tmp/sample.mts',
+    )
+    expect(JSON.parse(writes.pop()!)).toEqual({ ok: false, error: 'boom' })
+    expect(process.exitCode).toBe(1)
+
+    // Failing plain script writes to stderr.
+    process.exitCode = undefined
+    await runMainAsync(
+      () => {
+        throw new Error('plain boom')
+      },
+      { describe: 'Plain' },
+      [],
+      '/tmp/plain.mts',
+    )
+    expect(errWrites.pop()).toBe('plain boom\n')
+    expect(process.exitCode).toBe(1)
+  })
+})
+
+describe('scripts/catalog.mts repository script catalog and completeness', () => {
+  it('catalogs every package.json script and standalone self-describing script cleanly', () => {
+    const report = buildScriptCatalog(REPO_ROOT)
+    const pkgScriptNames = Object.keys(packageJson.scripts).toSorted()
+    const catalogPkgNames = report.entries
+      .filter(e => e.source === 'package.json')
+      .map(e => e.id)
+      .toSorted()
+
+    expect(catalogPkgNames).toEqual(pkgScriptNames)
+    expect(report.packageScriptCount).toBe(pkgScriptNames.length)
+    expect(report.standaloneScriptCount).toBeGreaterThan(0)
+    expect(report.entries.some(e => e.id === 'scripts/bot/gate.mts')).toBe(true)
+
+    // Verify all newly wired Wave A + Wave B scripts are present.
+    for (const expected of [
+      'check:law',
+      'scripts',
+      'vowen:plan',
+      'vowen:sync',
+      'npm:staged',
+      'release:github',
+      'setup:hooks',
+    ]) {
+      expect(catalogPkgNames).toContain(expected)
+    }
+  })
+
+  it('passes full catalog integrity verification on the live repository', () => {
+    expect(verifyCatalogIntegrity(REPO_ROOT)).toEqual([])
+    const agentsMd = readFileSync(path.join(REPO_ROOT, 'AGENTS.md'), 'utf8')
+    expect(agentsMd).toContain(AGENTS_CATALOG_START)
+    expect(agentsMd).toContain(AGENTS_CATALOG_END)
+    expect(agentsMd).toContain('`pnpm run check:law`')
+    expect(agentsMd).toContain('`pnpm run scripts`')
+  })
+
+  it('ranks intent queries accurately and handles empty/unmatched queries', () => {
+    const { entries } = buildScriptCatalog(REPO_ROOT)
+    expect(findCatalogEntries(entries, '')).toEqual([])
+    expect(findCatalogEntries(entries, '   ')).toEqual([])
+    expect(findCatalogEntries(entries, 'zzzz-nonexistent-intent')).toEqual([])
+
+    const lawMatches = findCatalogEntries(entries, 'weight pin law')
+    expect(lawMatches[0]?.entry.id).toBe('check:law')
+
+    const vowenMatches = findCatalogEntries(entries, 'vowen sync')
+    expect(vowenMatches[0]?.entry.id).toBe('vowen:sync')
+
+    const stagedMatches = findCatalogEntries(entries, 'staged npm')
+    expect(stagedMatches[0]?.entry.id).toBe('npm:staged')
+
+    const botMatches = findCatalogEntries(entries, 'bot gate rate limit')
+    expect(botMatches[0]?.entry.id).toBe('scripts/bot/gate.mts')
+  })
+
+  it('extracts static SCRIPT_META and node script targets cleanly', () => {
+    expect(extractNodeScriptTarget('node scripts/check/law.mts --json')).toBe(
+      'scripts/check/law.mts',
+    )
+    expect(extractNodeScriptTarget('pnpm exec tsc --noEmit')).toBeUndefined()
+
+    const parsed = extractStaticScriptMeta(`
+      export const SCRIPT_META: ScriptMeta = {
+        describe: 'Check all {laws} and } braces.',
+        // comment with } brace
+        help: [
+          'Usage: pnpm run check:law',
+          '  --json  Emit JSON',
+        ].join('\\n'),
+        category: 'check',
+        tags: ['law', 'pins'],
+        json: 'native',
+      }
+    `)
+    expect(parsed).toEqual({
+      describe: 'Check all {laws} and } braces.',
+      help: 'Usage: pnpm run check:law\n  --json  Emit JSON',
+      category: 'check',
+      tags: ['law', 'pins'],
+      npmScript: undefined,
+      json: 'native',
+    })
+
+    // Live scripts using [...].join('\n') help blocks expose usage in the catalog.
+    const live = buildScriptCatalog(REPO_ROOT)
+    const lawEntry = live.entries.find(e => e.id === 'check:law')
+    const catalogEntry = live.entries.find(e => e.id === 'scripts')
+    expect(lawEntry?.usage).toContain('Usage: pnpm run check:law')
+    expect(catalogEntry?.usage).toContain('Usage: pnpm run scripts')
+  })
+
+  it('detects missing targets, forwarding aliases, missing SCRIPT_META, and stale AGENTS.md on fixture repos', () => {
+    const dir = makeTempRepo()
+    writeFixtureFile(
+      dir,
+      'package.json',
+      JSON.stringify({
+        name: 'fixture',
+        version: '1.0.0',
+        scripts: {
+          ok: 'node scripts/ok.mts',
+          missing: 'node scripts/does-not-exist.mts',
+          undocumented: 'node scripts/undocumented.mts',
+          aliasBad: 'pnpm run ok',
+        },
+      }),
+    )
+    writeFixtureFile(
+      dir,
+      'scripts/ok.mts',
+      "export const SCRIPT_META = { describe: 'Works fine.', help: 'Usage: ok' }\n",
+    )
+    writeFixtureFile(dir, 'scripts/undocumented.mts', 'console.log(1)\n')
+    writeFixtureFile(dir, 'AGENTS.md', '# Fixture\n')
+
+    const initialErrors = verifyCatalogIntegrity(dir)
+    expect(initialErrors.some(e => e.includes('aliasBad'))).toBe(true)
+    expect(initialErrors.some(e => e.includes('does-not-exist.mts'))).toBe(true)
+    expect(
+      initialErrors.some(e => e.includes('missing SCRIPT_META.describe')),
+    ).toBe(true)
+    expect(
+      initialErrors.some(e => e.includes('missing generated scripts catalog')),
+    ).toBe(true)
+    expect(
+      initialErrors.some(e => e.includes('.config/scripts-catalog.md')),
+    ).toBe(true)
+
+    // Fix package.json and sync docs -> zero errors.
+    writeFixtureFile(
+      dir,
+      'package.json',
+      JSON.stringify({
+        name: 'fixture',
+        version: '1.0.0',
+        scripts: { ok: 'node scripts/ok.mts' },
+      }),
+    )
+    syncCatalogDocs(dir)
+    expect(verifyCatalogIntegrity(dir)).toEqual([])
+
+    // Corrupt AGENTS.md lookup block -> drift detected.
+    const agents = readFileSync(path.join(dir, 'AGENTS.md'), 'utf8')
+    const stale = spliceAgentsCatalog(agents, renderAgentsCatalogTable([]))
+    writeFileSync(path.join(dir, 'AGENTS.md'), stale, 'utf8')
+    expect(
+      verifyCatalogIntegrity(dir).some(e =>
+        e.includes('AGENTS.md scripts lookup table is out of sync'),
+      ),
+    ).toBe(true)
+  })
+
+  it('spawns catalog.mts, law.mts, vowen.mts, and setup-actions.mts CLI entrypoints cleanly', () => {
+    for (const rel of [
+      'scripts/catalog.mts',
+      'scripts/check/law.mts',
+      'scripts/vowen.mts',
+      'scripts/setup-actions.mts',
+    ]) {
+      const res = spawnSync(
+        process.execPath,
+        [path.join(REPO_ROOT, rel), '--describe', '--json'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      )
+      expect(res.status, `${rel} stderr: ${res.stderr}`).toBe(0)
+      const parsed = JSON.parse(res.stdout) as {
+        name: string
+        version: string
+        description: string
+      }
+      expect(parsed.name).toBe(path.basename(rel))
+      expect(parsed.version).toBe(packageJson.version)
+      expect(parsed.description.length).toBeGreaterThan(10)
+    }
+
+    const findRes = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/catalog.mts'), '--find', 'law', '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(findRes.status).toBe(0)
+    const found = JSON.parse(findRes.stdout) as {
+      count: number
+      matches: Array<{ id: string }>
+    }
+    expect(found.count).toBeGreaterThan(0)
+    expect(found.matches[0]?.id).toBe('check:law')
+
+    const checkDocsRes = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts/catalog.mts'), '--check-docs', '--json'],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(checkDocsRes.status).toBe(0)
+    expect(JSON.parse(checkDocsRes.stdout)).toEqual({ ok: true, errors: [] })
+  })
+})

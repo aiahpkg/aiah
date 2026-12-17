@@ -97,6 +97,7 @@ jobs:
           pnpm run format:check
           pnpm run lint
           pnpm run typecheck
+          pnpm run check:law
           pnpm exec vitest run --shard=1/4
           pnpm run build
       - name: Check packed package

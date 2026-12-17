@@ -42,11 +42,11 @@ The Node subpath exports task and prompt helpers, backend interfaces, CLI execut
 | `runCli`, `runBatchEntries`, `parseBatchManifest`                                                                         | [CLI runtime](../src/cli/run.mts) and [batch parser](../src/cli/batch.mts)                  |
 | `withAiahModel`                                                                                                           | [Model lifecycle](../src/lifecycle.mts)                                                     |
 | `createMockModel`, `createMockSession`, `LanguageModelSimulator`                                                          | [Explicit simulators](../src/mock.mts) and [simulator implementation](../src/simulator.mts) |
-| `createKevClient`, `assertKevLoopbackUrl`                                                                                 | [KEV client](../src/kev/client.mts)                                                         |
+| `createKevClient`, `assertKevLoopbackUrl`                                                                                 | [KEV client](../src/kev.mts)                                                                |
 | `analyzeLockstep`, `parseLockstepInput`, `validateLockstepAnalysis`                                                       | [Lockstep operations](../src/tasks/lockstep.mts)                                            |
 | `computeInferenceReceipt`, `verifyInferenceReceipt`, `verifyProofHeader`, `verifyProofPayload`, `verifyReceiptTranscript` | [Offline proof verification](../src/proof-verify.mts)                                       |
 
-The same `src/node.mts` declaration lists Node-only option and result types. The package's [`types/`](../types/) directory provides the published API contract and helpers for consumers that need standalone type imports.
+The same `src/node.mts` declaration lists Node-only option and result types. The package's [`src/types.mts`](../src/types.mts) module provides the shared public API contract and helpers for consumers that need standalone type imports.
 
 ## Benchmark API
 

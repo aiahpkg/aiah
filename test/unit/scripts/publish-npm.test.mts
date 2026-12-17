@@ -87,14 +87,21 @@ describe('publish-npm orchestrator', () => {
           dependencies: { '@aiah/core': '0.2.0' },
         }),
       ],
+      ['.config/release.json', JSON.stringify({ tag: 'v0.2.0', assets: [] })],
     ])
     const commands: string[] = []
+    let releaseTagAtCheckRelease: string | undefined
     let approved = false
     const deps: PublishNpmDeps = {
       readText: p => files.get(p)!,
       writeText: (p, c) => files.set(p, c),
       run: (cmd, args) => {
         commands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'node' && args.includes('check:release')) {
+          releaseTagAtCheckRelease = (
+            JSON.parse(files.get('.config/release.json')!) as { tag?: string }
+          ).tag
+        }
         if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
           approved = true
         }
@@ -131,6 +138,13 @@ describe('publish-npm orchestrator', () => {
     expect(res.version).toBe('0.2.1')
     expect(res.staged).toHaveLength(3)
     expect(JSON.parse(files.get('package.json')!).version).toBe('0.2.1')
+    expect(JSON.parse(files.get('.config/release.json')!).tag).toBe('v0.2.1')
+    expect(releaseTagAtCheckRelease).toBe('v0.2.1')
+    expect(
+      commands.some(
+        c => c.startsWith('git add ') && c.includes('.config/release.json'),
+      ),
+    ).toBe(true)
     expect(
       JSON.parse(files.get('packages/node/package.json')!).dependencies[
         '@aiah/core'

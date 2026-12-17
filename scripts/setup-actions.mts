@@ -2,17 +2,38 @@ import { execFileSync } from 'node:child_process'
 import { createInterface } from 'node:readline/promises'
 import { parseArgs } from 'node:util'
 
+import { buildDescribePayload } from './_shared/cli.mts'
+import type { ScriptMeta } from './_shared/cli.mts'
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'Walk through least-privilege GitHub App bot setup for an Actions repository.',
+  help: 'Usage: pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]',
+  category: 'setup',
+  tags: ['setup', 'actions', 'github', 'apps', 'bots'],
+  npmScript: 'setup:actions',
+}
+
 const { values } = parseArgs({
   options: {
     workflow: { type: 'string' },
     bots: { type: 'boolean' },
     browser: { type: 'string', default: 'system' },
     preview: { type: 'boolean' },
+    describe: { type: 'boolean' },
+    json: { type: 'boolean' },
     help: { type: 'boolean' },
   },
 })
 const usage =
   'pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]'
+if (values.describe) {
+  const output = values.json
+    ? JSON.stringify(buildDescribePayload(SCRIPT_META))
+    : SCRIPT_META.describe!
+  console.log(output)
+  process.exit(0)
+}
 if (values.help) {
   console.log(usage)
   process.exit(0)
