@@ -137,3 +137,4 @@ The schema is defined in [`.config/aiah-bot.schema.json`](../.config/aiah-bot.sc
    - Re-checks the PR head before posting. If a new push arrived mid-run, the reply notes both the checked commit SHA and the new head SHA.
    - Patches the single progress comment into the final reply, adding warning banners if upstream jobs failed or a failure notice if the reply step fails or cancels.
    - When `autoReview.enabled` is `true`, `gate` deduplicates automatic reviews per pinned `head_sha` using the `:mode=auto-review` marker so interactive `/aiah` replies or failed runs do not block a real review.
+
