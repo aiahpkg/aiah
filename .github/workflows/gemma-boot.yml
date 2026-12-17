@@ -1,4 +1,5 @@
 name: Boot Gemma on metal
+run-name: "Boot Gemma on metal (${{ inputs.sweep || 'metal' }} / ${{ inputs.quant_profile || 'q6_k' }})"
 on:
   workflow_dispatch:
     inputs:

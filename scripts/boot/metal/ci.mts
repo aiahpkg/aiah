@@ -39,6 +39,8 @@ export interface MetalPublishResult {
 export interface MetalBenchMetrics {
   readonly runId: string
   readonly isa: string
+  readonly cloud?: string | undefined
+  readonly quantProfile?: string | undefined
   readonly prefillTokS?: number | undefined
   readonly decodeTokS?: number | undefined
   readonly overallTokS?: number | undefined
@@ -181,6 +183,10 @@ export function parseMetalRunMetrics(
   const isaMatch =
     /\bISA:\s*([A-Za-z0-9_+-]+)/i.exec(logText) ??
     /"isa"\s*:\s*"([^"]+)"/.exec(logText)
+  const cloudMatch = /\bCloud:\s*([A-Za-z0-9_-]+)/i.exec(logText)
+  const quantMatch = /\bAIAH_METAL_QUANT_PROFILE:\s*([A-Za-z0-9_-]+)/i.exec(
+    logText,
+  )
   const numField = (re: RegExp): number | undefined => {
     const m = re.exec(logText)
     if (!m?.[1]) {
@@ -192,6 +198,8 @@ export function parseMetalRunMetrics(
   return {
     runId,
     isa: (gen.isa ?? isaMatch?.[1] ?? 'unknown').toLowerCase(),
+    ...(cloudMatch?.[1] ? { cloud: cloudMatch[1].toLowerCase() } : {}),
+    ...(quantMatch?.[1] ? { quantProfile: quantMatch[1].toLowerCase() } : {}),
     prefillTokS: numField(/"prefillTokS"\s*:\s*([0-9.]+)/),
     decodeTokS: gen.decodeTokS ?? numField(/"decodeTokS"\s*:\s*([0-9.]+)/),
     overallTokS: gen.overallTokS ?? numField(/"overallTokS"\s*:\s*([0-9.]+)/),
@@ -251,6 +259,20 @@ export function compareSameIsaMetrics(
       `Refusing cross-ISA comparison: base ran on "${base.isa}" while head ran on "${head.isa}" (agents/benchmarking.md).`,
     )
   }
+  if (base.cloud && head.cloud && base.cloud !== head.cloud) {
+    errors.push(
+      `Refusing cross-cloud comparison: base ran on "${base.cloud}" while head ran on "${head.cloud}" (GitHub Actions Azure vs AWS runners differ in host DRAM bandwidth even on identical ISA).`,
+    )
+  }
+  if (
+    base.quantProfile &&
+    head.quantProfile &&
+    base.quantProfile !== head.quantProfile
+  ) {
+    errors.push(
+      `Refusing cross-quant comparison: base ran "${base.quantProfile}" while head ran "${head.quantProfile}".`,
+    )
+  }
 
   compareDirectionalMetrics(
     [
@@ -284,6 +306,39 @@ export function compareSameIsaMetrics(
   return { ok: errors.length === 0, deltas, errors }
 }
 
+function snapshotExistingRunIds(
+  workflow: string,
+  extraArgs: readonly string[],
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): Set<number> {
+  try {
+    const out = runCmd(
+      'gh',
+      [
+        'run',
+        'list',
+        '--workflow',
+        workflow,
+        ...extraArgs,
+        '--limit',
+        '10',
+        '--json',
+        'databaseId',
+      ],
+      root,
+    )
+    const runs = JSON.parse(out || '[]') as Array<{ databaseId?: number }>
+    return new Set(
+      runs
+        .map(r => r.databaseId)
+        .filter((id): id is number => typeof id === 'number'),
+    )
+  } catch {
+    return new Set()
+  }
+}
+
 function dispatchAndFetchPin(
   workflow: string,
   ref: string,
@@ -291,27 +346,40 @@ function dispatchAndFetchPin(
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
 ): { runId: number; guestPin: string } {
+  const priorIds = snapshotExistingRunIds(workflow, [], runCmd, root)
   runCmd(
     'gh',
     ['workflow', 'run', workflow, '--ref', ref, '-f', 'sweep=publish-metal'],
     root,
   )
-  const listOut = runCmd(
-    'gh',
-    [
-      'run',
-      'list',
-      '--workflow',
-      workflow,
-      '--limit',
-      '1',
-      '--json',
-      'databaseId',
-    ],
-    root,
-  )
-  const runs = JSON.parse(listOut || '[]') as Array<{ databaseId: number }>
-  const runId = runs[0]?.databaseId
+  let runId: number | undefined
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const listOut = runCmd(
+      'gh',
+      [
+        'run',
+        'list',
+        '--workflow',
+        workflow,
+        '--limit',
+        '5',
+        '--json',
+        'databaseId',
+      ],
+      root,
+    )
+    const runs = JSON.parse(listOut || '[]') as Array<{ databaseId?: number }>
+    const fresh = runs.find(
+      r => typeof r.databaseId === 'number' && !priorIds.has(r.databaseId),
+    )
+    if (fresh?.databaseId) {
+      runId = fresh.databaseId
+      break
+    }
+    if (attempt < 7) {
+      sleepMs(2000)
+    }
+  }
   if (!runId) {
     throw new Error(`Could not locate dispatched ${workflow} run.`)
   }
@@ -379,6 +447,136 @@ export function runMetalPublish(
   }
 }
 
+function sleepMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function runExecutedReviewJob(
+  runId: number,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): boolean | undefined {
+  try {
+    const raw = runCmd(
+      'gh',
+      ['run', 'view', String(runId), '--json', 'jobs'],
+      root,
+    )
+    const parsed = JSON.parse(raw) as {
+      jobs?: Array<{ name?: string; conclusion?: string }>
+    }
+    if (!Array.isArray(parsed.jobs)) {
+      return undefined
+    }
+    return parsed.jobs.some(
+      job =>
+        job.name?.toLowerCase() === 'review' && job.conclusion === 'success',
+    )
+  } catch {
+    return undefined
+  }
+}
+
+const DEFAULT_QUANT_PROFILE = 'q6_k'
+
+function extractTitleQuantProfile(title: string): string | undefined {
+  const match = /\breview\s*\/\s*([A-Za-z0-9_-]+)/i.exec(title)
+  return match?.[1]?.toLowerCase()
+}
+
+function titleMatchesReviewQuant(
+  title: string,
+  expectedQuant: string,
+): boolean {
+  if (!/review/i.test(title)) {
+    return false
+  }
+  const titleQuant = extractTitleQuantProfile(title)
+  return !titleQuant || titleQuant === expectedQuant
+}
+
+function runLogMatchesQuantProfile(
+  runId: number,
+  expectedQuant: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): boolean {
+  try {
+    const log = runCmd('gh', ['run', 'view', String(runId), '--log'], root)
+    const match = /\bAIAH_METAL_QUANT_PROFILE:\s*([A-Za-z0-9_-]+)/i.exec(log)
+    return !match?.[1] || match[1].toLowerCase() === expectedQuant
+  } catch {
+    return true
+  }
+}
+
+function evaluateReviewCandidate(
+  run: { databaseId?: number; displayTitle?: string },
+  expectedQuant: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): 'match' | 'rejected' | 'unknown' {
+  if (typeof run.databaseId !== 'number') {
+    return 'unknown'
+  }
+  const titleQuant = extractTitleQuantProfile(run.displayTitle ?? '')
+  if (titleQuant && titleQuant !== expectedQuant) {
+    return 'rejected'
+  }
+  const hasReview = runExecutedReviewJob(run.databaseId, runCmd, root)
+  if (hasReview === undefined) {
+    return 'unknown'
+  }
+  if (!hasReview) {
+    return 'rejected'
+  }
+  return runLogMatchesQuantProfile(run.databaseId, expectedQuant, runCmd, root)
+    ? 'match'
+    : 'rejected'
+}
+
+function pickReviewRunId(
+  successful: ReadonlyArray<{
+    databaseId?: number
+    displayTitle?: string
+  }>,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+  options: {
+    readonly expectedQuant?: string | undefined
+    readonly excludeRunId?: string | undefined
+  } = {},
+): string | undefined {
+  const expectedQuant = (
+    options.expectedQuant ?? DEFAULT_QUANT_PROFILE
+  ).toLowerCase()
+  const candidates = options.excludeRunId
+    ? successful.filter(r => String(r.databaseId) !== options.excludeRunId)
+    : successful
+  const byTitle = candidates.find(r =>
+    titleMatchesReviewQuant(r.displayTitle ?? '', expectedQuant),
+  )
+  if (byTitle?.databaseId) {
+    return String(byTitle.databaseId)
+  }
+  let sawFilteredMetadata = false
+  for (const run of candidates) {
+    const verdict = evaluateReviewCandidate(run, expectedQuant, runCmd, root)
+    if (verdict === 'match' && run.databaseId !== undefined) {
+      return String(run.databaseId)
+    }
+    if (verdict === 'rejected') {
+      sawFilteredMetadata = true
+    }
+  }
+  if (sawFilteredMetadata) {
+    return undefined
+  }
+  return candidates[0]?.databaseId
+    ? String(candidates[0].databaseId)
+    : undefined
+}
+
 function resolveDefaultAbBase(
   workflow: string,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
@@ -411,10 +609,9 @@ function resolveDefaultAbBase(
     const successful = runs.filter(
       r => r.conclusion === 'success' && typeof r.databaseId === 'number',
     )
-    const reviewRun = successful.find(r => /review/i.test(r.displayTitle ?? ''))
-    const chosen = reviewRun ?? successful[0]
-    if (chosen?.databaseId) {
-      return String(chosen.databaseId)
+    const chosenId = pickReviewRunId(successful, runCmd, root)
+    if (chosenId) {
+      return chosenId
     }
   } catch {
     // Fall back to guest.pin commit or origin/main SHA below.
@@ -481,6 +678,7 @@ function findCompletedReviewRunId(
   workflow: string,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
+  excludeRunId?: string,
 ): string | undefined {
   const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
   const out = runCmd(
@@ -509,9 +707,46 @@ function findCompletedReviewRunId(
   const successful = runs.filter(
     r => r.conclusion === 'success' && typeof r.databaseId === 'number',
   )
-  const chosen =
-    successful.find(r => /review/i.test(r.displayTitle ?? '')) ?? successful[0]
-  return chosen?.databaseId ? String(chosen.databaseId) : undefined
+  return pickReviewRunId(successful, runCmd, root, { excludeRunId })
+}
+
+function pollDispatchedRunId(
+  refOrId: string,
+  workflow: string,
+  priorIds: ReadonlySet<number>,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): number | undefined {
+  const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const out = runCmd(
+      'gh',
+      [
+        'run',
+        'list',
+        '--workflow',
+        workflow,
+        refFlag,
+        refOrId,
+        '--limit',
+        '5',
+        '--json',
+        'databaseId',
+      ],
+      root,
+    )
+    const runs = JSON.parse(out || '[]') as Array<{ databaseId?: number }>
+    const fresh = runs.find(
+      r => typeof r.databaseId === 'number' && !priorIds.has(r.databaseId),
+    )
+    if (fresh?.databaseId) {
+      return fresh.databaseId
+    }
+    if (attempt < 7) {
+      sleepMs(2000)
+    }
+  }
+  return undefined
 }
 
 function resolveRunId(
@@ -520,11 +755,18 @@ function resolveRunId(
   dispatch: boolean,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
+  excludeRunId?: string,
 ): { runId: string; dispatched: boolean } {
   if (/^\d+$/.test(refOrId)) {
     return { runId: refOrId, dispatched: false }
   }
-  const existing = findCompletedReviewRunId(refOrId, workflow, runCmd, root)
+  const existing = findCompletedReviewRunId(
+    refOrId,
+    workflow,
+    runCmd,
+    root,
+    dispatch ? excludeRunId : undefined,
+  )
   if (existing) {
     return { runId: existing, dispatched: false }
   }
@@ -533,31 +775,20 @@ function resolveRunId(
       `No completed ${workflow} run found for commit/ref "${refOrId}" (pass --dispatch to trigger one).`,
     )
   }
+  const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
+  const priorIds = snapshotExistingRunIds(
+    workflow,
+    [refFlag, refOrId],
+    runCmd,
+    root,
+  )
   const dispatchRef = resolveWorkflowDispatchRef(refOrId, runCmd, root)
   runCmd(
     'gh',
     ['workflow', 'run', workflow, '--ref', dispatchRef, '-f', 'sweep=review'],
     root,
   )
-  const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
-  const out = runCmd(
-    'gh',
-    [
-      'run',
-      'list',
-      '--workflow',
-      workflow,
-      refFlag,
-      refOrId,
-      '--limit',
-      '1',
-      '--json',
-      'databaseId',
-    ],
-    root,
-  )
-  const runs = JSON.parse(out || '[]') as Array<{ databaseId: number }>
-  const id = runs[0]?.databaseId
+  const id = pollDispatchedRunId(refOrId, workflow, priorIds, runCmd, root)
   if (!id) {
     throw new Error(
       `No ${workflow} run found after dispatching "${dispatchRef}" for "${refOrId}".`,
@@ -614,6 +845,7 @@ export function runMetalAb(
     Boolean(options.dispatch),
     runCmd,
     root,
+    baseResolved.runId,
   )
   if (baseResolved.dispatched) {
     runCmd('gh', ['run', 'watch', baseResolved.runId, '--exit-status'], root)

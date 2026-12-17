@@ -567,6 +567,118 @@ describe('scripts/boot/metal/check/elf-audit.mts & scripts/boot/metal/ci.mts', (
     expect(crossResult.ok).toBe(false)
     expect(crossResult.errors[0]).toContain('cross-ISA')
 
+    // Cross-cloud comparison (Azure vs AWS) is also refused even on identical ISA!
+    const azureBase = parseMetalRunMetrics(
+      '104',
+      'Cloud: Azure\nISA: AVX512_VNNI\n{"decodeTokS": 48}',
+    )
+    const awsHead = parseMetalRunMetrics(
+      '105',
+      'Cloud: AWS\nISA: AVX512_VNNI\n{"decodeTokS": 30}',
+    )
+    const crossCloud = compareSameIsaMetrics(azureBase, awsHead, 3)
+    expect(crossCloud.ok).toBe(false)
+    expect(crossCloud.errors.some(e => e.includes('cross-cloud'))).toBe(true)
+
+    // Cross-quant comparison (q6_k vs q4_k_m) is refused even on identical ISA and cloud!
+    const q6kBase = parseMetalRunMetrics(
+      '106',
+      'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q6_k\nISA: AVX512_VNNI\n{"decodeTokS": 31}',
+    )
+    const q4kmHead = parseMetalRunMetrics(
+      '107',
+      'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q4_k_m\nISA: AVX512_VNNI\n{"decodeTokS": 22}',
+    )
+    expect(q6kBase.quantProfile).toBe('q6_k')
+    expect(q4kmHead.quantProfile).toBe('q4_k_m')
+    const crossQuant = compareSameIsaMetrics(q6kBase, q4kmHead, 3)
+    expect(crossQuant.ok).toBe(false)
+    expect(crossQuant.errors.some(e => e.includes('cross-quant'))).toBe(true)
+
+    // Default base selection skips q4_k_m quant-sweep runs (both by title and log) and
+    // dispatch polling ignores pre-existing run IDs until the newly dispatched run appears.
+    const headShaForQuant = 'c'.repeat(40)
+    let dispatchedFresh = false
+    const quantAb = runMetalAb(
+      { dispatch: true },
+      {
+        runCmd: (cmd, args) => {
+          const joined = `${cmd} ${args.join(' ')}`
+          if (joined.startsWith('git rev-parse HEAD')) {
+            return headShaForQuant
+          }
+          if (joined.startsWith('git rev-parse --abbrev-ref')) {
+            return 'main'
+          }
+          if (joined.startsWith('gh workflow run')) {
+            dispatchedFresh = true
+            return ''
+          }
+          if (joined.startsWith('gh run list') && args.includes('--branch')) {
+            return JSON.stringify([
+              {
+                databaseId: 902,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal (review / q4_k_m)',
+              },
+              {
+                databaseId: 901,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal',
+              },
+              {
+                databaseId: 900,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal',
+              },
+            ])
+          }
+          if (
+            joined.startsWith('gh run list') &&
+            args.includes(headShaForQuant)
+          ) {
+            if (args.includes('--status')) {
+              return JSON.stringify([
+                {
+                  databaseId: 902,
+                  conclusion: 'success',
+                  displayTitle: 'Boot Gemma on metal (review / q4_k_m)',
+                },
+              ])
+            }
+            return JSON.stringify(
+              dispatchedFresh
+                ? [{ databaseId: 903 }, { databaseId: 902 }]
+                : [{ databaseId: 902 }],
+            )
+          }
+          if (joined.includes('run view 901 --json jobs')) {
+            return JSON.stringify({
+              jobs: [{ name: 'review', conclusion: 'success' }],
+            })
+          }
+          if (joined.includes('run view 900 --json jobs')) {
+            return JSON.stringify({
+              jobs: [{ name: 'review', conclusion: 'success' }],
+            })
+          }
+          if (joined.includes('run view 901 --log')) {
+            return 'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q5_k_m\nISA: AVX512_VNNI\n{"decodeTokS": 19}'
+          }
+          if (joined.includes('run view 900 --log')) {
+            return 'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q6_k\nISA: AVX512_VNNI\n{"decodeTokS": 31}'
+          }
+          if (joined.includes('run view 903 --log')) {
+            return 'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q6_k\nISA: AVX512_VNNI\n{"decodeTokS": 31.2}'
+          }
+          return ''
+        },
+      },
+    )
+    expect(quantAb.ok).toBe(true)
+    expect(quantAb.base.runId).toBe('900')
+    expect(quantAb.head.runId).toBe('903')
+
     const pinLine = `ghcr.io/aiahpkg/aiah-llama@sha256:${'1'.repeat(64)} ${'2'.repeat(64)} ${'3'.repeat(64)} ${'4'.repeat(64)} ${'5'.repeat(64)} ${'6'.repeat(64)}`
     expect(extractGuestPinFromLogs(`log\n${pinLine}\ndone`)).toBe(pinLine)
 
