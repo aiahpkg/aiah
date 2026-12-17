@@ -1,0 +1,886 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import packageJson from '../../../package.json' with { type: 'json' }
+import { loadBotConfig } from '../../../scripts/bot/config.mts'
+import type { GateRequestPayload } from '../../../scripts/bot/gate.mts'
+import {
+  GitHubClient,
+  isBotReplyBody,
+  isBotReplyForSha,
+} from '../../../scripts/bot/github.mts'
+import {
+  collectUpstreamFailures,
+  filterExcludedPaths,
+  formatFinalReply,
+  formatStructuredTaskOutput,
+  generateBotReply,
+} from '../../../scripts/bot/reply.mts'
+import type { CheckRunResult } from '../../../scripts/bot/run-check.mts'
+import {
+  buildTemplatePayload,
+  parseAndValidateJsonOutput,
+  validateCompletionBody,
+} from '../../../scripts/boot/metal/serve/schema.mts'
+
+const repoRoot = fileURLToPath(new URL('../../..', import.meta.url))
+const config = loadBotConfig(repoRoot)
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  }).trim()
+}
+
+describe('aiah-bot reply orchestrator', () => {
+  let tmpDir = ''
+  let baseSha = ''
+  let headSha = ''
+
+  beforeAll(() => {
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-reply-'))
+    git(tmpDir, 'init', '-b', 'main')
+    writeFileSync(
+      path.join(tmpDir, 'handler.ts'),
+      'export const x = 1\n',
+      'utf8',
+    )
+    git(tmpDir, 'add', '.')
+    git(tmpDir, 'commit', '-m', 'init')
+    baseSha = git(tmpDir, 'rev-parse', 'HEAD')
+
+    git(tmpDir, 'checkout', '-b', 'feat')
+    writeFileSync(
+      path.join(tmpDir, 'handler.ts'),
+      'export function handleError(err: Error) { return err.message }\n',
+      'utf8',
+    )
+    git(tmpDir, 'add', '.')
+    git(tmpDir, 'commit', '-m', 'feat: add error handler')
+    headSha = git(tmpDir, 'rev-parse', 'HEAD')
+    git(tmpDir, 'checkout', 'main')
+  })
+
+  afterAll(() => {
+    if (tmpDir) {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('executes bounded read-only tools, surfaces X-Aiah-Proof badge, check table, and moved-head notice', async () => {
+    const movedSha = 'f'.repeat(40)
+    const proofHeader = `v=1; receipt=${'e'.repeat(64)}; model=${'b'.repeat(12)}; elf=${'a'.repeat(12)}; isa=avx512; ulp=0`
+
+    let turn = 0
+    const modelFetch: typeof fetch = async () => {
+      turn++
+      if (turn === 1) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: null,
+                  tool_calls: [
+                    {
+                      id: 'call_1',
+                      type: 'function',
+                      function: {
+                        name: 'git_grep',
+                        arguments: JSON.stringify({ query: 'handleError' }),
+                      },
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content:
+                  'Errors are handled in `handler.ts` by `handleError(err)` and the `lint` check passed.',
+              },
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            'x-aiah-proof': proofHeader,
+          },
+        },
+      )
+    }
+
+    const github = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            state: 'open',
+            draft: false,
+            title: 'Error handling',
+            body: '',
+            base: {
+              sha: baseSha,
+              ref: 'main',
+              repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+            },
+            head: {
+              sha: movedSha,
+              ref: 'feat',
+              repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+
+    const request: GateRequestPayload = {
+      mode: 'interactive',
+      command: {
+        kind: 'question',
+        prompt: 'Where is this error handled?',
+        rawRequest: 'Where is this error handled?',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 17,
+      title: 'Error handling',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 901,
+      baseSha,
+      headSha,
+    }
+
+    const checkResults: CheckRunResult[] = [
+      {
+        key: 'lint',
+        spec: { name: 'lint', flags: [] },
+        headSha,
+        ok: true,
+        exitCode: 0,
+        durationMs: 2400,
+        output: 'ok',
+        truncated: false,
+      },
+    ]
+
+    const result = await generateBotReply({
+      cwd: tmpDir,
+      request,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      checkResults,
+      github,
+      runId: '555',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/555',
+      fetchImpl: modelFetch,
+    })
+
+    expect(result.toolCallsExecuted).toBe(1)
+    expect(result.movedToHeadSha).toBe(movedSha)
+    expect(result.body).toContain(
+      `<!-- aiah-bot-reply:run=555:sha=${headSha} -->`,
+    )
+    expect(result.body).toContain(
+      `Checked pinned commit \`${headSha.slice(0, 12)}\``,
+    )
+    expect(result.body).toContain(`\`${movedSha.slice(0, 12)}\``)
+    expect(result.body).toContain('| `lint` | — | PASS | 2.4s |')
+    expect(result.body).toContain('0-ULP verified')
+    expect(result.body).toContain(
+      '[workflow run](https://github.com/aiahpkg/aiah/actions/runs/555)',
+    )
+  })
+
+  it('renders Aiah-native structured tasks (summarize, triage, commit-msg)', async () => {
+    const request: GateRequestPayload = {
+      mode: 'interactive',
+      command: {
+        kind: 'task',
+        task: 'commit-msg',
+        prompt: '',
+        rawRequest: 'commit-msg',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 18,
+      title: 'Error handling',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 902,
+      baseSha,
+      headSha,
+    }
+    const result = await generateBotReply({
+      cwd: tmpDir,
+      request,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '556',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/556',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    subject: 'feat(handler): add handleError helper',
+                    rationale: 'Adds an exported error message helper.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(result.body).toContain('### Suggested commit message')
+    expect(result.body).toContain('feat(handler): add handleError helper')
+
+    expect(
+      formatStructuredTaskOutput(
+        'triage',
+        JSON.stringify({
+          severity: 'high',
+          summary: 'Missing bounds check',
+          actions: ['Add length cap', 'Add unit test'],
+        }),
+      ),
+    ).toContain('### Triage (`high`)')
+
+    expect(
+      formatStructuredTaskOutput(
+        'summarize',
+        JSON.stringify({
+          summary: 'Adds the /aiah bot.',
+          keyPoints: ['Validates config', 'Isolates check runners'],
+        }),
+      ),
+    ).toContain('- Isolates check runners')
+  })
+
+  it('filters nested excluded globs, surfaces upstream job failure banners, and preserves footer/proof on truncation', async () => {
+    const filtered = filterExcludedPaths(
+      [
+        'pnpm-lock.yaml',
+        'dist/index.js',
+        'dist/bench/index.js',
+        'test/snapshots/vite/foo.snap',
+        'src/index.mts',
+      ],
+      config.autoReview.excludePaths,
+    )
+    expect(filtered).toEqual(['src/index.mts'])
+
+    const failures = collectUpstreamFailures({
+      AIAH_BOT_INSTALL_RESULT: 'failure',
+      AIAH_BOT_CHECKS_RESULT: 'skipped',
+      AIAH_BOT_PLAN_AUTO_RESULT: 'success',
+      AIAH_BOT_PLAN_FOLLOWUP_RESULT: 'failure',
+      AIAH_BOT_FOLLOWUP_RESULT: 'cancelled',
+    })
+    expect(failures).toHaveLength(3)
+    expect(failures[0]).toMatch(/Dependency installation failed/i)
+    expect(failures[1]).toMatch(/Follow-up check planning/i)
+    expect(failures[2]).toMatch(/follow-up check job/i)
+
+    const truncated = formatFinalReply({
+      runId: '557',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/557',
+      headSha,
+      upstreamFailures: failures,
+      answer: 'x'.repeat(2000),
+      showProofBadge: false,
+      maxReplyChars: 600,
+    })
+    expect(truncated.length).toBeLessThanOrEqual(600)
+    expect(truncated).toContain('Dependency installation failed')
+    expect(truncated).toContain('... [reply truncated')
+    expect(truncated).toContain(
+      '[workflow run](https://github.com/aiahpkg/aiah/actions/runs/557)',
+    )
+
+    // Verify sourceContext and upstreamFailures reach the model prompt.
+    let capturedUserPrompt = ''
+    const request: GateRequestPayload = {
+      mode: 'interactive',
+      command: {
+        kind: 'run',
+        check: { name: 'lint', flags: [] },
+        note: '',
+        rawRequest: 'run lint',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 19,
+      title: 'Broken lockfile',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 903,
+      baseSha,
+      headSha,
+      sourceContext: 'Please verify after lockfile bump.',
+    }
+    const out = await generateBotReply({
+      cwd: tmpDir,
+      request,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      upstreamFailures: [failures[0]!],
+      runId: '558',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/558',
+      fetchImpl: async (_url, init) => {
+        const parsed = JSON.parse(String(init?.body)) as {
+          messages: Array<{ content: string }>
+        }
+        capturedUserPrompt = parsed.messages[1]?.content ?? ''
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: 'Install failed due to lockfile.' } },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(capturedUserPrompt).toContain('Please verify after lockfile bump.')
+    expect(capturedUserPrompt).toContain('Dependency installation failed')
+    expect(out.body).toContain('> **Warning:** Dependency installation failed')
+  })
+
+  it('caps tool calls per turn and filters autoReview excludePaths before maxFiles slicing', async () => {
+    // Cap tool calls per turn (6 returned -> 4 executed, 2 gracefully skipped with tool messages).
+    let turn = 0
+    let secondTurnToolMessages = 0
+    const toolCapOut = await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        mode: 'interactive',
+        command: {
+          kind: 'question',
+          prompt: 'Check handler',
+          rawRequest: 'Check handler',
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 20,
+        title: 'Tool cap test',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 904,
+        baseSha,
+        headSha,
+      },
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '559',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/559',
+      fetchImpl: async (_url, init) => {
+        turn++
+        if (turn === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: Array.from({ length: 6 }, (_, i) => ({
+                      id: `call_${i + 1}`,
+                      type: 'function',
+                      function: {
+                        name: 'git_grep',
+                        arguments: JSON.stringify({ query: 'handleError' }),
+                      },
+                    })),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        const payload = JSON.parse(String(init?.body)) as {
+          messages: Array<{ role: string; content: string }>
+        }
+        secondTurnToolMessages = payload.messages.filter(
+          m => m.role === 'tool',
+        ).length
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: 'Done with bounded tool calls.' } },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(toolCapOut.toolCallsExecuted).toBe(4)
+    expect(secondTurnToolMessages).toBe(6)
+
+    // Malformed tool_calls (bad JSON, non-object args, empty id) are sanitized so Turn 2 passes real metal server validation.
+    let sanitizeTurn = 0
+    let turn2Validated = false
+    const sanitizedOut = await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        mode: 'interactive',
+        command: {
+          kind: 'question',
+          prompt: 'Inspect handler',
+          rawRequest: 'Inspect handler',
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 22,
+        title: 'Sanitize tool calls',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 906,
+        baseSha,
+        headSha,
+      },
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '561',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/561',
+      fetchImpl: async (_url, init) => {
+        sanitizeTurn++
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const validated = validateCompletionBody(body)
+        buildTemplatePayload(
+          validated.messages,
+          validated.responseFormat,
+          validated.tools,
+          validated.toolChoice,
+          validated.parallelToolCalls,
+        )
+        if (sanitizeTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: '',
+                        type: 'function',
+                        function: { name: 'git_grep', arguments: '{broken' },
+                      },
+                      {
+                        id: 'call_arr',
+                        type: 'function',
+                        function: { name: 'git_grep', arguments: '[1,2]' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        turn2Validated = true
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Recovered cleanly.' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(turn2Validated).toBe(true)
+    expect(sanitizedOut.toolCallsExecuted).toBe(0)
+    expect(sanitizedOut.body).toContain('Recovered cleanly.')
+
+    // Tool-output context budget respects contextTokens so replies stop gathering tool output before hitting context_length_exceeded.
+    let budgetTurn = 0
+    let exhaustedNoticeSeen = false
+    const tightConfig = {
+      ...config,
+      runtime: { ...config.runtime, contextTokens: 1024 },
+      interactive: { ...config.interactive, outputTokens: 256 },
+    }
+    const budgetOut = await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        mode: 'interactive',
+        command: {
+          kind: 'question',
+          prompt: 'Q'.repeat(3000),
+          rawRequest: 'Q'.repeat(3000),
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 24,
+        title: 'Tight context budget',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 908,
+        baseSha,
+        headSha,
+      },
+      config: tightConfig,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '563',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/563',
+      fetchImpl: async (_url, init) => {
+        budgetTurn++
+        if (budgetTurn === 1) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [
+                      {
+                        id: 'call_budget_1',
+                        type: 'function',
+                        function: {
+                          name: 'git_grep',
+                          arguments: JSON.stringify({ query: 'handleError' }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        const payload = JSON.parse(String(init?.body)) as {
+          messages: Array<{ role: string; content: string }>
+        }
+        exhaustedNoticeSeen = payload.messages.some(
+          m =>
+            m.role === 'tool' &&
+            m.content.includes('tool output context budget exhausted'),
+        )
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Answered within budget.' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(exhaustedNoticeSeen).toBe(true)
+    expect(budgetOut.toolCallsExecuted).toBe(0)
+
+    // All structured task schemas (summarize, triage, commit-msg) pass real metal server request + JSON output validation.
+    for (const [task, sample] of [
+      ['summarize', { summary: 'Adds bot.', keyPoints: ['Validated config'] }],
+      [
+        'triage',
+        { severity: 'low', summary: 'Minor issue', actions: ['Add test'] },
+      ],
+      [
+        'commit-msg',
+        { subject: 'feat: add bot', rationale: 'Adds keyless /aiah bot.' },
+      ],
+    ] as const) {
+      await generateBotReply({
+        cwd: tmpDir,
+        request: {
+          mode: 'interactive',
+          command: {
+            kind: 'task',
+            task,
+            prompt: '',
+            rawRequest: task,
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 23,
+          title: 'Structured task schema interop',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 907,
+          baseSha,
+          headSha,
+        },
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '562',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/562',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          const validated = validateCompletionBody(body)
+          buildTemplatePayload(
+            validated.messages,
+            validated.responseFormat,
+            validated.tools,
+            validated.toolChoice,
+            validated.parallelToolCalls,
+          )
+          const rawJson = JSON.stringify(sample)
+          expect(
+            parseAndValidateJsonOutput(rawJson, validated.responseFormat!)
+              .parsed,
+          ).toEqual(sample)
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: rawJson } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+    }
+
+    // autoReview filters excludePaths BEFORE applying maxFiles so excluded files do not crowd out real changes.
+    const repo2 = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-auto-'))
+    try {
+      git(repo2, 'init', '-b', 'main')
+      writeFileSync(path.join(repo2, 'README.md'), 'init\n', 'utf8')
+      git(repo2, 'add', '.')
+      git(repo2, 'commit', '-m', 'base')
+      const base2 = git(repo2, 'rev-parse', 'HEAD')
+
+      git(repo2, 'checkout', '-b', 'feat-auto')
+      writeFileSync(path.join(repo2, 'pnpm-lock.yaml'), 'lock\n', 'utf8')
+      writeFileSync(
+        path.join(repo2, 'z-real.ts'),
+        'export const z = 1\n',
+        'utf8',
+      )
+      git(repo2, 'add', '.')
+      git(repo2, 'commit', '-m', 'add lockfile and real file')
+      const head2 = git(repo2, 'rev-parse', 'HEAD')
+      git(repo2, 'checkout', 'main')
+
+      let promptSeen = ''
+      await generateBotReply({
+        cwd: repo2,
+        request: {
+          mode: 'auto-review',
+          command: {
+            kind: 'review',
+            prompt: 'Review',
+            rawRequest: 'review',
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 21,
+          title: 'Auto review',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 905,
+          baseSha: base2,
+          headSha: head2,
+        },
+        config: {
+          ...config,
+          autoReview: { ...config.autoReview, enabled: true, maxFiles: 1 },
+        },
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '560',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/560',
+        fetchImpl: async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body)) as {
+            messages: Array<{ content: string }>
+          }
+          promptSeen = parsed.messages[1]?.content ?? ''
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Looks good.' } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+      expect(promptSeen).toContain('z-real.ts')
+      expect(promptSeen).not.toContain('pnpm-lock.yaml')
+    } finally {
+      rmSync(repo2, { recursive: true, force: true })
+    }
+  })
+
+  it('spawns scripts/bot/reply.mts end-to-end as a CLI subprocess (--describe, normal, and --fail modes)', () => {
+    const replyScript = path.join(repoRoot, 'scripts/bot/reply.mts')
+    const descOut = execFileSync(
+      process.execPath,
+      [replyScript, '--describe', '--json'],
+      { cwd: repoRoot, encoding: 'utf8' },
+    )
+    expect(JSON.parse(descOut)).toMatchObject({
+      name: 'reply.mts',
+      version: packageJson.version,
+    })
+    const helpOut = execFileSync(process.execPath, [replyScript, '--help'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    })
+    expect(helpOut).toContain('Usage: node scripts/bot/reply.mts')
+
+    const cliTmp = mkdtempSync(path.join(os.tmpdir(), 'aiah-reply-cli-'))
+    try {
+      const requestPath = path.join(cliTmp, 'request.json')
+      const logPath = path.join(cliTmp, 'patches.json')
+      const preloadPath = path.join(cliTmp, 'mock-reply-fetch.mjs')
+      const request: GateRequestPayload = {
+        mode: 'interactive',
+        command: {
+          kind: 'question',
+          prompt: 'Where is handleError?',
+          rawRequest: 'Where is handleError?',
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 17,
+        title: 'Error handling',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 999,
+        baseSha,
+        headSha,
+      }
+      writeFileSync(requestPath, JSON.stringify(request), 'utf8')
+      writeFileSync(
+        preloadPath,
+        `import { writeFileSync } from 'node:fs';
+const patches = [];
+globalThis.fetch = async (input, init) => {
+  const url = new URL(String(input));
+  const method = init?.method ?? 'GET';
+  if (url.pathname.endsWith('/v1/chat/completions')) {
+    return new Response(JSON.stringify({
+      choices: [{ message: { content: 'Defined in handler.ts as handleError.' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (url.pathname.endsWith('/pulls/17')) {
+    return new Response(JSON.stringify({
+      state: 'open', draft: false, title: 'Error handling', body: '',
+      base: { sha: '${baseSha}', ref: 'main', repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false } },
+      head: { sha: '${headSha}', ref: 'feat', repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false } },
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/999')) {
+    patches.push(JSON.parse(String(init?.body ?? '{}')));
+    writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(patches), 'utf8');
+    return new Response(JSON.stringify({ id: 999 }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+  return new Response('{}', { status: 404 });
+};
+`,
+        'utf8',
+      )
+
+      const normalOut = execFileSync(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          replyScript,
+          '--config',
+          path.join(repoRoot, '.config/aiah-bot.json'),
+          '--request-file',
+          requestPath,
+          '--endpoint',
+          'http://127.0.0.1:8402/v1',
+        ],
+        {
+          cwd: tmpDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: 'aiahpkg/aiah',
+            GITHUB_RUN_ID: '888',
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_API_URL: 'https://api.github.test',
+            GH_TOKEN: 'test-token',
+          },
+        },
+      )
+      expect(normalOut).toContain('updated comment #999')
+      const patchedNormal = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
+        body: string
+      }>
+      expect(patchedNormal[0]?.body).toContain(
+        'Defined in handler.ts as handleError.',
+      )
+      expect(patchedNormal[0]?.body).toContain(
+        'https://github.com/aiahpkg/aiah/actions/runs/888',
+      )
+
+      const failOut = execFileSync(
+        process.execPath,
+        [
+          '--import',
+          pathToFileURL(preloadPath).href,
+          replyScript,
+          '--config',
+          path.join(repoRoot, '.config/aiah-bot.json'),
+          '--request-file',
+          requestPath,
+          '--fail',
+          '--reason',
+          'Model server crashed.',
+        ],
+        {
+          cwd: tmpDir,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: 'aiahpkg/aiah',
+            GITHUB_RUN_ID: '888',
+            GITHUB_SERVER_URL: 'https://github.com',
+            GITHUB_API_URL: 'https://api.github.test',
+            GH_TOKEN: 'test-token',
+          },
+        },
+      )
+      expect(failOut).toContain('failure status')
+      const patchedFail = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
+        body: string
+      }>
+      expect(patchedFail[0]?.body).toContain('Model server crashed.')
+      expect(patchedFail[0]?.body).toContain(
+        `<!-- aiah-bot-reply:run=888:sha=${headSha}:mode=failed -->`,
+      )
+      expect(isBotReplyBody(patchedFail[0]?.body)).toBe(true)
+      expect(
+        isBotReplyForSha(patchedFail[0]?.body, headSha, 'auto-review'),
+      ).toBe(false)
+    } finally {
+      rmSync(cliTmp, { recursive: true, force: true })
+    }
+  })
+})

@@ -37,7 +37,8 @@ benchmark does not guarantee the same backend is available on every CI runner.
 Use `./.github/actions/prepare-gemma` with `serve: 'true'`. Pass its `endpoint`
 output to the next step or set `AIAH_LLAMA_URL` to the same URL without the
 `/v1` suffix. The [Pullfrog workflow](../.github/workflows/pullfrog.yml) shows
-how to start `aiah serve` against that endpoint.
+how to start `aiah serve` against that endpoint. See the [`/aiah` bot guide](aiah-bot.md)
+for interactive PR/issue replies, exact command grammar, config schema, and isolated check execution.
 
 Select `runtime: metal` to use the prebuilt guest for inference. The same
 GHCR package supplies its host tokenizer. Focused Pullfrog reviews and

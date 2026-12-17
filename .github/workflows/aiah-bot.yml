@@ -1,0 +1,507 @@
+name: Aiah Bot
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [opened]
+  pull_request:
+    types: [opened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aiah-bot-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Gate and pin commits
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    outputs:
+      should_run: ${{ steps.gate.outputs.should_run }}
+      mode: ${{ steps.gate.outputs.mode }}
+      command_kind: ${{ steps.gate.outputs.command_kind }}
+      checks_mode: ${{ steps.gate.outputs.checks_mode }}
+      checks_json: ${{ steps.gate.outputs.checks_json }}
+      is_pr: ${{ steps.gate.outputs.is_pr }}
+      number: ${{ steps.gate.outputs.number }}
+      thread_kind: ${{ steps.gate.outputs.thread_kind }}
+      reply_comment_id: ${{ steps.gate.outputs.reply_comment_id }}
+      base_sha: ${{ steps.gate.outputs.base_sha }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
+      question: ${{ steps.gate.outputs.question }}
+      request_json: ${{ steps.gate.outputs.request_json }}
+      runtime: ${{ steps.gate.outputs.runtime }}
+      model_family: ${{ steps.gate.outputs.model_family }}
+      context_tokens: ${{ steps.gate.outputs.context_tokens }}
+      batch_concurrency: ${{ steps.gate.outputs.batch_concurrency }}
+      check_timeout_minutes: ${{ steps.gate.outputs.check_timeout_minutes }}
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Evaluate trigger, access, rate limit, and pin SHAs
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/bot/gate.mts
+
+  plan-auto:
+    name: Plan automatic checks
+    needs: gate
+    if: needs.gate.outputs.should_run == 'true' && needs.gate.outputs.checks_mode == 'auto'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      checks: ${{ steps.plan.outputs.checks }}
+      has_checks: ${{ steps.plan.outputs.has_checks }}
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Fetch pinned PR objects without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.gate.outputs.number }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
+          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
+          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
+          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git cat-file -e "$BASE_SHA^{commit}"
+      - id: gemma
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+          warmup: 'false'
+          context: ${{ needs.gate.outputs.context_tokens }}
+          batch-concurrency: ${{ needs.gate.outputs.batch_concurrency }}
+          model-family: ${{ needs.gate.outputs.model_family }}
+          runtime: ${{ vars.AIAH_RUNTIME_IMAGE && 'llama-server' || needs.gate.outputs.runtime }}
+      - name: Select up to 3 validated checks
+        id: plan
+        env:
+          AIAH_BOT_BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          AIAH_BOT_QUESTION: ${{ needs.gate.outputs.question }}
+          AIAH_BOT_ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: node scripts/bot/planner.mts initial
+
+  install:
+    name: Install dependencies (isolated)
+    needs: [gate, plan-auto]
+    if: >-
+      always() &&
+      needs.gate.result == 'success' &&
+      needs.gate.outputs.should_run == 'true' &&
+      needs.gate.outputs.checks_mode == 'named' ||
+      always() &&
+      needs.gate.result == 'success' &&
+      needs.gate.outputs.should_run == 'true' &&
+      needs.gate.outputs.checks_mode == 'auto' &&
+      needs.plan-auto.result == 'success' &&
+      needs.plan-auto.outputs.has_checks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out trusted actions and config
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check out pinned PR head into isolated worktree
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.gate.outputs.head_sha }}
+          path: _pr-worktree
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Install pinned pnpm outside untrusted worktree
+        working-directory: ${{ runner.temp }}
+        env:
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+          GITHUB_ENV: ''
+          GITHUB_PATH: ''
+          GITHUB_OUTPUT: ''
+          GITHUB_STATE: ''
+          GITHUB_STEP_SUMMARY: ''
+          ACTIONS_RUNTIME_TOKEN: ''
+          ACTIONS_RUNTIME_URL: ''
+          ACTIONS_RESULTS_URL: ''
+          ACTIONS_CACHE_MODE: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pnpm-tool" --ignore-scripts --no-audit --no-fund pnpm@12.12.0
+          tar -cf "$RUNNER_TEMP/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP" pnpm-tool
+      - name: Install frozen dependencies without GitHub token
+        working-directory: _pr-worktree
+        env:
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+          GITHUB_ENV: ''
+          GITHUB_PATH: ''
+          GITHUB_OUTPUT: ''
+          GITHUB_STATE: ''
+          GITHUB_STEP_SUMMARY: ''
+          ACTIONS_RUNTIME_TOKEN: ''
+          ACTIONS_RUNTIME_URL: ''
+          ACTIONS_RESULTS_URL: ''
+          ACTIONS_CACHE_MODE: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          pnpm_config_enable_global_virtual_store: 'false'
+          pnpm_config_verify_deps_before_run: 'false'
+        run: |
+          export PATH="$RUNNER_TEMP/pnpm-tool/node_modules/.bin:$PATH"
+          pnpm install --frozen-lockfile
+          tar -cf "$RUNNER_TEMP/aiah-bot-node-modules.tar" node_modules
+      - name: Upload shared install artifact
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: aiah-bot-deps-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/aiah-bot-node-modules.tar
+            ${{ runner.temp }}/aiah-bot-pnpm-tool.tar
+
+  checks:
+    name: Check (${{ matrix.check.name }})
+    needs: [gate, plan-auto, install]
+    if: >-
+      always() &&
+      needs.install.result == 'success' &&
+      needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON((needs.gate.outputs.checks_mode == 'auto' && needs.plan-auto.outputs.checks) || needs.gate.outputs.checks_json || '[]') }}
+    steps:
+      - name: Check out trusted bot config and runner
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check out pinned PR head into isolated worktree
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.gate.outputs.head_sha }}
+          path: _pr-worktree
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Download shared install artifact
+        uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: aiah-bot-deps-${{ github.run_id }}
+          path: ${{ runner.temp }}/deps
+      - name: Run validated check without GitHub token
+        working-directory: _pr-worktree
+        env:
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+          GITHUB_ENV: ''
+          GITHUB_PATH: ''
+          GITHUB_OUTPUT: ''
+          GITHUB_STATE: ''
+          GITHUB_STEP_SUMMARY: ''
+          ACTIONS_RUNTIME_TOKEN: ''
+          ACTIONS_RUNTIME_URL: ''
+          ACTIONS_RESULTS_URL: ''
+          ACTIONS_CACHE_MODE: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          pnpm_config_enable_global_virtual_store: 'false'
+          pnpm_config_verify_deps_before_run: 'false'
+          AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          CHECK_SPEC_JSON: ${{ toJSON(matrix.check) }}
+          CHECK_INDEX: ${{ strategy.job-index }}
+        run: |
+          tar -xf "$RUNNER_TEMP/deps/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP"
+          tar -xf "$RUNNER_TEMP/deps/aiah-bot-node-modules.tar" -C .
+          export PATH="$RUNNER_TEMP/pnpm-tool/node_modules/.bin:$PATH"
+          node "$GITHUB_WORKSPACE/scripts/bot/run-check.mts" \
+            --config "$GITHUB_WORKSPACE/.config/aiah-bot.json" \
+            --spec "$CHECK_SPEC_JSON" \
+            --head-sha "$AIAH_BOT_HEAD_SHA" \
+            --out "$RUNNER_TEMP/check-result-$CHECK_INDEX.json"
+      - name: Upload check result artifact
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: aiah-bot-check-${{ strategy.job-index }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/check-result-${{ strategy.job-index }}.json
+
+  plan-followup:
+    name: Plan optional follow-up check
+    needs: [gate, plan-auto, checks]
+    if: >-
+      always() &&
+      needs.gate.result == 'success' &&
+      needs.gate.outputs.checks_mode == 'auto' &&
+      needs.checks.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      followup: ${{ steps.plan.outputs.followup }}
+      has_followup: ${{ steps.plan.outputs.has_followup }}
+    steps:
+      - name: Check out trusted default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Fetch pinned PR objects without checkout
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.gate.outputs.number }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
+          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
+          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
+          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git cat-file -e "$BASE_SHA^{commit}"
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - name: Download initial check result artifacts
+        run: |
+          mkdir -p "$RUNNER_TEMP/check-results"
+          for idx in 0 1 2 3 4; do
+            node .vowen/scripts/artifact/download.mts \
+              --name "aiah-bot-check-${idx}-${GITHUB_RUN_ID}" \
+              --path "$RUNNER_TEMP/check-results/${idx}" 2>/dev/null || true
+          done
+      - id: gemma
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+          warmup: 'false'
+          context: ${{ needs.gate.outputs.context_tokens }}
+          batch-concurrency: ${{ needs.gate.outputs.batch_concurrency }}
+          model-family: ${{ needs.gate.outputs.model_family }}
+          runtime: ${{ vars.AIAH_RUNTIME_IMAGE && 'llama-server' || needs.gate.outputs.runtime }}
+      - name: Choose at most one different follow-up check
+        id: plan
+        env:
+          AIAH_BOT_BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          AIAH_BOT_QUESTION: ${{ needs.gate.outputs.question }}
+          AIAH_BOT_ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+        run: node scripts/bot/planner.mts followup --results "$RUNNER_TEMP/check-results"
+
+  followup-check:
+    name: Follow-up check
+    needs: [gate, install, plan-followup]
+    if: >-
+      always() &&
+      needs.install.result == 'success' &&
+      needs.plan-followup.result == 'success' &&
+      needs.plan-followup.outputs.has_followup == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out trusted bot config and runner
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Check out pinned PR head into isolated worktree
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ needs.gate.outputs.head_sha }}
+          path: _pr-worktree
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Download shared install artifact
+        uses: ./.github/actions/vowen/download-artifact
+        with:
+          name: aiah-bot-deps-${{ github.run_id }}
+          path: ${{ runner.temp }}/deps
+      - name: Run validated follow-up check without GitHub token
+        working-directory: _pr-worktree
+        env:
+          GITHUB_TOKEN: ''
+          GH_TOKEN: ''
+          GITHUB_ENV: ''
+          GITHUB_PATH: ''
+          GITHUB_OUTPUT: ''
+          GITHUB_STATE: ''
+          GITHUB_STEP_SUMMARY: ''
+          ACTIONS_RUNTIME_TOKEN: ''
+          ACTIONS_RUNTIME_URL: ''
+          ACTIONS_RESULTS_URL: ''
+          ACTIONS_CACHE_MODE: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          pnpm_config_enable_global_virtual_store: 'false'
+          pnpm_config_verify_deps_before_run: 'false'
+          AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          CHECK_SPEC_JSON: ${{ needs.plan-followup.outputs.followup }}
+        run: |
+          tar -xf "$RUNNER_TEMP/deps/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP"
+          tar -xf "$RUNNER_TEMP/deps/aiah-bot-node-modules.tar" -C .
+          export PATH="$RUNNER_TEMP/pnpm-tool/node_modules/.bin:$PATH"
+          node "$GITHUB_WORKSPACE/scripts/bot/run-check.mts" \
+            --config "$GITHUB_WORKSPACE/.config/aiah-bot.json" \
+            --spec "$CHECK_SPEC_JSON" \
+            --head-sha "$AIAH_BOT_HEAD_SHA" \
+            --out "$RUNNER_TEMP/check-result-followup.json"
+      - name: Upload follow-up check result artifact
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: aiah-bot-check-followup-${{ github.run_id }}
+          path: ${{ runner.temp }}/check-result-followup.json
+
+  reply:
+    name: Generate and post reply
+    needs: [gate, plan-auto, install, checks, plan-followup, followup-check]
+    if: always() && needs.gate.result == 'success' && needs.gate.outputs.should_run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: read
+      actions: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Check out trusted default branch only
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Fetch pinned git objects without touching working tree
+        if: needs.gate.outputs.is_pr == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.gate.outputs.number }}
+          BASE_SHA: ${{ needs.gate.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
+          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
+          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
+          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
+          git cat-file -e "$HEAD_SHA^{commit}"
+          git cat-file -e "$BASE_SHA^{commit}"
+      - uses: ./.github/actions/vowen/expose-actions-runtime
+        if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'
+      - name: Download check result artifacts when checks ran
+        if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'
+        run: |
+          mkdir -p "$RUNNER_TEMP/check-results"
+          for idx in 0 1 2 3 4 followup; do
+            node .vowen/scripts/artifact/download.mts \
+              --name "aiah-bot-check-${idx}-${GITHUB_RUN_ID}" \
+              --path "$RUNNER_TEMP/check-results/${idx}" 2>/dev/null || true
+          done
+      - id: gemma
+        uses: ./.github/actions/prepare-gemma
+        with:
+          image: ${{ vars.AIAH_RUNTIME_IMAGE }}
+          token: ${{ github.token }}
+          serve: 'true'
+          warmup: 'false'
+          context: ${{ needs.gate.outputs.context_tokens }}
+          batch-concurrency: ${{ needs.gate.outputs.batch_concurrency }}
+          model-family: ${{ needs.gate.outputs.model_family }}
+          runtime: ${{ vars.AIAH_RUNTIME_IMAGE && 'llama-server' || needs.gate.outputs.runtime }}
+      - name: Run local model and update progress comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AIAH_BOT_REQUEST_JSON: ${{ needs.gate.outputs.request_json }}
+          AIAH_BOT_ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
+          AIAH_BOT_INSTALL_RESULT: ${{ needs.install.result }}
+          AIAH_BOT_PLAN_AUTO_RESULT: ${{ needs.plan-auto.result }}
+          AIAH_BOT_CHECKS_RESULT: ${{ needs.checks.result }}
+          AIAH_BOT_PLAN_FOLLOWUP_RESULT: ${{ needs.plan-followup.result }}
+          AIAH_BOT_FOLLOWUP_RESULT: ${{ needs.followup-check.result }}
+        run: |
+          RESULTS_ARGS=()
+          if [[ -d "$RUNNER_TEMP/check-results" ]]; then
+            RESULTS_ARGS=(--results "$RUNNER_TEMP/check-results")
+          fi
+          node scripts/bot/reply.mts "${RESULTS_ARGS[@]}"
+      - name: Update progress comment on failure
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AIAH_BOT_REQUEST_JSON: ${{ needs.gate.outputs.request_json }}
+          AIAH_BOT_INSTALL_RESULT: ${{ needs.install.result }}
+          AIAH_BOT_PLAN_AUTO_RESULT: ${{ needs.plan-auto.result }}
+          AIAH_BOT_CHECKS_RESULT: ${{ needs.checks.result }}
+          AIAH_BOT_PLAN_FOLLOWUP_RESULT: ${{ needs.plan-followup.result }}
+          AIAH_BOT_FOLLOWUP_RESULT: ${{ needs.followup-check.result }}
+        run: |
+          RESULTS_ARGS=()
+          if [[ -d "$RUNNER_TEMP/check-results" ]]; then
+            RESULTS_ARGS=(--results "$RUNNER_TEMP/check-results")
+          fi
+          node scripts/bot/reply.mts --fail "${RESULTS_ARGS[@]}"

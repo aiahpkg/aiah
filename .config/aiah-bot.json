@@ -1,0 +1,112 @@
+{
+  "$schema": "./aiah-bot.schema.json",
+  "version": 1,
+  "trigger": {
+    "command": "/aiah",
+    "allowAgentPrefix": true
+  },
+  "runtime": {
+    "default": "metal",
+    "model": "llama-server",
+    "modelFamily": "qwen35",
+    "contextTokens": 16384,
+    "temperature": 0,
+    "topK": 1,
+    "batchConcurrency": 2,
+    "showProofBadge": true
+  },
+  "access": {
+    "allowedPermissions": ["admin", "maintain", "write"],
+    "blockBots": true,
+    "blockForkPRs": true,
+    "rateLimit": {
+      "maxRepliesPerHourPerThread": 5,
+      "windowMinutes": 60
+    }
+  },
+  "budgets": {
+    "maxRequestChars": 4000,
+    "maxContextChars": 24000,
+    "maxReplyChars": 60000,
+    "maxToolSteps": 6,
+    "toolLimits": {
+      "maxGrepQueryChars": 256,
+      "maxToolOutputLines": 50,
+      "maxToolOutputChars": 16000,
+      "maxChangedFiles": 100,
+      "maxFileReadBytes": 65536,
+      "maxLogTailLines": 120
+    }
+  },
+  "interactive": {
+    "enabled": true,
+    "outputTokens": 1024,
+    "timeoutMs": 120000,
+    "events": [
+      "issue_comment",
+      "pull_request_review",
+      "pull_request_review_comment",
+      "issues"
+    ],
+    "structuredTasks": ["summarize", "triage", "commit-msg"]
+  },
+  "autoReview": {
+    "enabled": false,
+    "outputTokens": 1024,
+    "timeoutMs": 180000,
+    "maxFiles": 25,
+    "maxPatchChars": 16000,
+    "skipDrafts": true,
+    "excludePaths": ["pnpm-lock.yaml", "dist/**", "test/snapshots/**"]
+  },
+  "checks": {
+    "maxAutoChecks": 3,
+    "maxFollowUpChecks": 1,
+    "maxAutoChangedFiles": 100,
+    "timeoutMinutes": 15,
+    "allowed": {
+      "lint": {
+        "command": ["pnpm", "run", "lint"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "description": "Run oxlint with --deny-warnings across the repository."
+      },
+      "format": {
+        "command": ["pnpm", "run", "format:check"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "description": "Verify formatting with oxfmt --check."
+      },
+      "typecheck": {
+        "command": ["pnpm", "run", "typecheck"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "description": "Type-check src/ with tsc --noEmit."
+      },
+      "build": {
+        "command": ["pnpm", "run", "build"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "description": "Build package bundles and TypeScript declarations into dist/."
+      },
+      "test": {
+        "command": ["pnpm", "exec", "vitest", "run"],
+        "allowSingleFile": true,
+        "allowFlags": [
+          "--bail=1",
+          "--reporter=verbose",
+          "--maxWorkers=1",
+          "--maxWorkers=2"
+        ],
+        "description": "Run Vitest unit and integration tests (optionally targeting a single test file)."
+      },
+      "check:package": {
+        "command": ["pnpm", "run", "check:package"],
+        "allowSingleFile": false,
+        "allowFlags": [],
+        "requiresBuild": true,
+        "description": "Validate packed npm tarball exports, runtime, and type declarations."
+      }
+    }
+  }
+}

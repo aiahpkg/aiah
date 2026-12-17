@@ -1,0 +1,400 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/aiahpkg/aiah/blob/main/.config/aiah-bot.schema.json",
+  "title": "Aiah GitHub bot configuration",
+  "description": "Configuration for the interactive /aiah GitHub Actions bot and optional automatic PR reviews.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "trigger",
+    "runtime",
+    "access",
+    "budgets",
+    "interactive",
+    "autoReview",
+    "checks"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "allowAgentPrefix"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "pattern": "^/[a-z][a-z0-9_-]{0,31}$"
+        },
+        "allowAgentPrefix": {
+          "type": "boolean"
+        }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "default",
+        "model",
+        "modelFamily",
+        "contextTokens",
+        "temperature",
+        "topK",
+        "batchConcurrency",
+        "showProofBadge"
+      ],
+      "properties": {
+        "default": {
+          "type": "string",
+          "enum": ["metal", "llama-server"]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "modelFamily": {
+          "type": "string",
+          "enum": ["qwen35", "gemma4", "moe"]
+        },
+        "contextTokens": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 131072
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "topK": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "batchConcurrency": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "showProofBadge": {
+          "type": "boolean"
+        }
+      }
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "allowedPermissions",
+        "blockBots",
+        "blockForkPRs",
+        "rateLimit"
+      ],
+      "properties": {
+        "allowedPermissions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["admin", "maintain", "write"]
+          }
+        },
+        "blockBots": {
+          "type": "boolean"
+        },
+        "blockForkPRs": {
+          "type": "boolean"
+        },
+        "rateLimit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["maxRepliesPerHourPerThread", "windowMinutes"],
+          "properties": {
+            "maxRepliesPerHourPerThread": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 60
+            },
+            "windowMinutes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1440
+            }
+          }
+        }
+      }
+    },
+    "budgets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxRequestChars",
+        "maxContextChars",
+        "maxReplyChars",
+        "maxToolSteps",
+        "toolLimits"
+      ],
+      "properties": {
+        "maxRequestChars": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 32000
+        },
+        "maxContextChars": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 128000
+        },
+        "maxReplyChars": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 65000
+        },
+        "maxToolSteps": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "toolLimits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "maxGrepQueryChars",
+            "maxToolOutputLines",
+            "maxToolOutputChars",
+            "maxChangedFiles",
+            "maxFileReadBytes",
+            "maxLogTailLines"
+          ],
+          "properties": {
+            "maxGrepQueryChars": {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 512
+            },
+            "maxToolOutputLines": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 200
+            },
+            "maxToolOutputChars": {
+              "type": "integer",
+              "minimum": 512,
+              "maximum": 32000
+            },
+            "maxChangedFiles": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300
+            },
+            "maxFileReadBytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 262144
+            },
+            "maxLogTailLines": {
+              "type": "integer",
+              "minimum": 10,
+              "maximum": 500
+            }
+          }
+        }
+      }
+    },
+    "interactive": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "outputTokens",
+        "timeoutMs",
+        "events",
+        "structuredTasks"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 8192
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 5000,
+          "maximum": 600000
+        },
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "issue_comment",
+              "pull_request_review",
+              "pull_request_review_comment",
+              "issues"
+            ]
+          }
+        },
+        "structuredTasks": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["summarize", "triage", "commit-msg"]
+          }
+        }
+      }
+    },
+    "autoReview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "outputTokens",
+        "timeoutMs",
+        "maxFiles",
+        "maxPatchChars",
+        "skipDrafts",
+        "excludePaths"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 8192
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 5000,
+          "maximum": 600000
+        },
+        "maxFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "maxPatchChars": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 64000
+        },
+        "skipDrafts": {
+          "type": "boolean"
+        },
+        "excludePaths": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      }
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxAutoChecks",
+        "maxFollowUpChecks",
+        "maxAutoChangedFiles",
+        "timeoutMinutes",
+        "allowed"
+      ],
+      "properties": {
+        "maxAutoChecks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "maxFollowUpChecks": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "maxAutoChangedFiles": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200
+        },
+        "timeoutMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 45
+        },
+        "allowed": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9:_-]{0,63}$",
+            "not": {
+              "enum": ["auto", "pnpm", "run"]
+            }
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "command",
+              "allowSingleFile",
+              "allowFlags",
+              "description"
+            ],
+            "properties": {
+              "command": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "allowSingleFile": {
+                "type": "boolean"
+              },
+              "allowFlags": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 3,
+                  "maxLength": 64,
+                  "pattern": "^--[A-Za-z0-9][A-Za-z0-9_-]*(?:=[A-Za-z0-9._-]+)?$"
+                }
+              },
+              "requiresBuild": {
+                "type": "boolean"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
