@@ -59,10 +59,13 @@
     "metal:ab": "node scripts/boot/metal/ci.mts ab",
     "metal:audit": "node scripts/boot/metal/check/elf-audit.mts",
     "metal:publish": "node scripts/boot/metal/ci.mts publish",
-    "npm:staged": "pnpm stage list",
+    "npm:approve": "node scripts/npm-approve.mts",
+    "npm:staged": "node scripts/npm-staged.mts",
     "perf:footprint": "node scripts/perf/footprint.mts",
     "prepublishOnly": "pnpm run check && pnpm run check:package",
     "publish:npm": "node .vowen/scripts/publish/npm.mts",
+    "publish:npm:major": "node .vowen/scripts/publish/npm.mts --release-as major",
+    "publish:npm:minor": "node .vowen/scripts/publish/npm.mts --release-as minor",
     "release:github": "node .vowen/scripts/release/github.mts",
     "release:status": "node scripts/release-status.mts",
     "scripts": "node scripts/catalog.mts",
@@ -136,7 +139,7 @@
     "typescript": "catalog:",
     "vitest": "catalog:",
     "vitiate": "catalog:",
-    "yaml": "catalog:"
+    "yaml": "2.9.1"
   },
   "devEngines": {
     "packageManager": [

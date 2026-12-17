@@ -1,13 +1,9 @@
 import { execFileSync } from 'node:child_process'
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
-  realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -15,13 +11,17 @@ import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
 
-import { extractTarGz } from '@socketsecurity/lib-stable/archives/tar'
-
 import { isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
-export type NpmSmokeSource = 'tarball' | 'registry'
+/**
+ * EX_UNAVAILABLE (sysexits.h): freshly published package quarantined by
+ * VOWEN_PURL_GUARD_URL / registry soak guard (HTTP 403 Forbidden).
+ */
+export const NPM_SMOKE_QUARANTINED_EXIT_CODE = 69
+
+export type NpmSmokeVerdict = 'passed' | 'failed' | 'dry-run' | 'quarantined'
 
 export interface NpmSmokeStepResult {
   readonly name: string
@@ -31,7 +31,10 @@ export interface NpmSmokeStepResult {
 
 export interface NpmSmokeReport {
   readonly ok: boolean
-  readonly source: NpmSmokeSource
+  readonly verdict: NpmSmokeVerdict
+  readonly dryRun: boolean
+  readonly quarantined: boolean
+  readonly source: 'registry'
   readonly version: string
   readonly durationMs: number
   readonly steps: readonly NpmSmokeStepResult[]
@@ -39,76 +42,74 @@ export interface NpmSmokeReport {
 
 export interface NpmSmokeOptions {
   readonly root?: string | undefined
-  readonly source?: NpmSmokeSource | undefined
   readonly version?: string | undefined
-  readonly keepTemp?: boolean | undefined
+  readonly dryRun?: boolean | undefined
 }
 
-const SMOKE_PACKAGES = [
-  { name: '@aiah/core', relDir: '.' },
-  { name: '@aiah/node', relDir: 'packages/node' },
-  { name: '@aiah/browser', relDir: 'packages/browser' },
-] as const
+export interface NpmSmokeDeps {
+  readonly runCmd?:
+    | ((command: string, args: readonly string[], cwd: string) => string)
+    | undefined
+  readonly env?: NodeJS.ProcessEnv | undefined
+}
 
-function runCmd(command: string, args: readonly string[], cwd: string): string {
+const SMOKE_PACKAGES = ['@aiah/core', '@aiah/node', '@aiah/browser'] as const
+
+const QUARANTINE_ERROR_RE =
+  /\be403\b|\b403\b.*forbidden|forbidden.*\b403\b|quarantin|purl[_-]?guard|minimumreleaseage|soak/i
+
+function extractErrorOutput(error: unknown): string {
+  const parts: string[] = [
+    error instanceof Error ? error.message : String(error),
+  ]
+  if (error && typeof error === 'object') {
+    const rec = error as { stderr?: unknown; stdout?: unknown }
+    for (const field of [rec.stderr, rec.stdout]) {
+      if (typeof field === 'string' && field.trim()) {
+        parts.push(field.trim())
+      } else if (Buffer.isBuffer(field) && field.length > 0) {
+        parts.push(field.toString('utf8').trim())
+      }
+    }
+  }
+  return parts.join('\n')
+}
+
+export function isRegistryQuarantineError(
+  error: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const text = extractErrorOutput(error)
+  if (QUARANTINE_ERROR_RE.test(text)) {
+    return true
+  }
+  return Boolean(env.VOWEN_PURL_GUARD_URL) && /\b403\b/i.test(text)
+}
+
+function defaultRunCmd(
+  command: string,
+  args: readonly string[],
+  cwd: string,
+): string {
   return execFileSync(command, [...args], {
     cwd,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, pnpm_config_verify_deps_before_run: 'false' },
     timeout: 120_000,
   })
 }
 
-async function installFromTarballs(
-  root: string,
+function installFromRegistry(
   consumerDir: string,
-): Promise<void> {
-  const packDir = path.join(consumerDir, '.packs')
-  mkdirSync(packDir, { recursive: true })
-  const coreManifest = JSON.parse(
-    readFileSync(path.join(root, 'package.json'), 'utf8'),
-  ) as { dependencies?: Record<string, string> }
-
-  for (const pkg of SMOKE_PACKAGES) {
-    const pkgDir = path.resolve(root, pkg.relDir)
-    const before = new Set(readdirSync(packDir))
-    runCmd(
-      'npm',
-      ['pack', '--force', '--ignore-scripts', '--pack-destination', packDir],
-      pkgDir,
-    )
-    const created = readdirSync(packDir).find(
-      name => name.endsWith('.tgz') && !before.has(name),
-    )
-    if (!created) {
-      throw new Error(`npm pack did not produce a tarball for ${pkg.name}.`)
-    }
-    const dest = path.join(consumerDir, 'node_modules', pkg.name)
-    mkdirSync(dest, { recursive: true })
-    await extractTarGz(path.join(packDir, created), dest, { strip: 1 })
-  }
-
-  // Link runtime dependencies (not @types/node!) so ESM imports resolve cleanly
-  // while keeping zero @types/node in the isolated consumer.
-  for (const dep of Object.keys(coreManifest.dependencies ?? {})) {
-    const srcDep = path.join(root, 'node_modules', dep)
-    if (!existsSync(srcDep)) {
-      continue
-    }
-    const destDep = path.join(consumerDir, 'node_modules', dep)
-    mkdirSync(path.dirname(destDep), { recursive: true })
-    symlinkSync(realpathSync(srcDep), destDep, 'dir')
-  }
-}
-
-function installFromRegistry(consumerDir: string, version: string): void {
+  version: string,
+  runCmd: (command: string, args: readonly string[], cwd: string) => string,
+): void {
   writeFileSync(
     path.join(consumerDir, 'package.json'),
     JSON.stringify({ name: 'aiah-npm-smoke', private: true, type: 'module' }),
     'utf8',
   )
-  const specs = SMOKE_PACKAGES.map(pkg => `${pkg.name}@${version}`)
+  const specs = SMOKE_PACKAGES.map(pkg => `${pkg}@${version}`)
   runCmd(
     'npm',
     ['install', '--ignore-scripts', '--no-audit', ...specs],
@@ -116,7 +117,10 @@ function installFromRegistry(consumerDir: string, version: string): void {
   )
 }
 
-function verifyEsmImports(consumerDir: string): NpmSmokeStepResult {
+function verifyEsmImports(
+  consumerDir: string,
+  runCmd: (command: string, args: readonly string[], cwd: string) => string,
+): NpmSmokeStepResult {
   const script = [
     "import * as core from '@aiah/core'",
     "import * as nodePkg from '@aiah/node'",
@@ -136,7 +140,10 @@ function verifyEsmImports(consumerDir: string): NpmSmokeStepResult {
   }
 }
 
-function verifyCliHelp(consumerDir: string): NpmSmokeStepResult {
+function verifyCliHelp(
+  consumerDir: string,
+  runCmd: (command: string, args: readonly string[], cwd: string) => string,
+): NpmSmokeStepResult {
   const coreCli = path.join(
     consumerDir,
     'node_modules',
@@ -146,7 +153,9 @@ function verifyCliHelp(consumerDir: string): NpmSmokeStepResult {
     'cli.js',
   )
   if (!existsSync(coreCli)) {
-    throw new Error(`Missing CLI entrypoint in packed @aiah/core: ${coreCli}`)
+    throw new Error(
+      `Missing CLI entrypoint in installed @aiah/core: ${coreCli}`,
+    )
   }
   const output = runCmd(process.execPath, [coreCli, '--help'], consumerDir)
   if (!output.trim()) {
@@ -162,8 +171,8 @@ function verifyCliHelp(consumerDir: string): NpmSmokeStepResult {
 function verifyBrowserZeroNodeTypes(
   root: string,
   consumerDir: string,
+  runCmd: (command: string, args: readonly string[], cwd: string) => string,
 ): NpmSmokeStepResult {
-  // Explicitly verify @types/node is NOT installed in the browser check consumer.
   const typesNodePath = path.join(consumerDir, 'node_modules', '@types', 'node')
   if (existsSync(typesNodePath)) {
     rmSync(typesNodePath, { recursive: true, force: true })
@@ -219,66 +228,113 @@ function verifyBrowserZeroNodeTypes(
   }
 }
 
+function executeSmokeChecks(
+  root: string,
+  tempDir: string,
+  runCmd: (command: string, args: readonly string[], cwd: string) => string,
+  steps: NpmSmokeStepResult[],
+): void {
+  const checks = [
+    () => verifyEsmImports(tempDir, runCmd),
+    () => verifyCliHelp(tempDir, runCmd),
+    () => verifyBrowserZeroNodeTypes(root, tempDir, runCmd),
+  ]
+  for (const check of checks) {
+    try {
+      steps.push(check())
+    } catch (error) {
+      steps.push({
+        name: 'smoke-step',
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+}
+
+function formatInstallFailureDetail(
+  error: unknown,
+  quarantined: boolean,
+  version: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  if (quarantined) {
+    const guard = env.VOWEN_PURL_GUARD_URL
+      ? ` (${env.VOWEN_PURL_GUARD_URL})`
+      : ''
+    return `Registry install blocked by quarantine/403 guard${guard} for v${version} (exit ${NPM_SMOKE_QUARANTINED_EXIT_CODE}).`
+  }
+  return error instanceof Error ? error.message : String(error)
+}
+
 export async function runNpmSmoke(
   options: NpmSmokeOptions = {},
+  deps: NpmSmokeDeps = {},
 ): Promise<NpmSmokeReport> {
   const startedAt = performance.now()
   const root = options.root ?? REPO_ROOT
-  const source: NpmSmokeSource = options.source ?? 'tarball'
+  const runCmd = deps.runCmd ?? defaultRunCmd
+  const env = deps.env ?? process.env
   const rootPkg = JSON.parse(
     readFileSync(path.join(root, 'package.json'), 'utf8'),
   ) as { version?: string }
   const version = options.version ?? rootPkg.version ?? '0.0.0'
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'aiah-npm-smoke-'))
-  const steps: NpmSmokeStepResult[] = []
 
-  try {
-    if (source === 'tarball') {
-      await installFromTarballs(root, tempDir)
-      steps.push({
-        name: 'install',
-        ok: true,
-        detail: `Packed and extracted @aiah/{core,node,browser} tarballs into ${tempDir}.`,
-      })
-    } else {
-      installFromRegistry(tempDir, version)
-      steps.push({
-        name: 'install',
-        ok: true,
-        detail: `Installed @aiah/{core,node,browser}@${version} from npm registry.`,
-      })
-    }
-
-    for (const check of [
-      () => verifyEsmImports(tempDir),
-      () => verifyCliHelp(tempDir),
-      () => verifyBrowserZeroNodeTypes(root, tempDir),
-    ]) {
-      try {
-        steps.push(check())
-      } catch (error) {
-        steps.push({
-          name: 'smoke-step',
-          ok: false,
-          detail: error instanceof Error ? error.message : String(error),
-        })
-      }
-    }
-  } catch (error) {
-    steps.push({
-      name: 'install',
-      ok: false,
-      detail: error instanceof Error ? error.message : String(error),
-    })
-  } finally {
-    if (!options.keepTemp) {
-      rmSync(tempDir, { recursive: true, force: true })
+  if (options.dryRun) {
+    return {
+      ok: true,
+      verdict: 'dry-run',
+      dryRun: true,
+      quarantined: false,
+      source: 'registry',
+      version,
+      durationMs: Math.round(performance.now() - startedAt),
+      steps: [
+        {
+          name: 'dry-run',
+          ok: true,
+          detail: `Would install @aiah/{core,node,browser}@${version} from live npm registry into a temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser types.`,
+        },
+      ],
     }
   }
 
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'aiah-npm-smoke-'))
+  const steps: NpmSmokeStepResult[] = []
+  let quarantined = false
+
+  try {
+    installFromRegistry(tempDir, version, runCmd)
+    steps.push({
+      name: 'install',
+      ok: true,
+      detail: `Installed @aiah/{core,node,browser}@${version} from npm registry.`,
+    })
+    executeSmokeChecks(root, tempDir, runCmd, steps)
+  } catch (error) {
+    quarantined = isRegistryQuarantineError(error, env)
+    steps.push({
+      name: 'install',
+      ok: false,
+      detail: formatInstallFailureDetail(error, quarantined, version, env),
+    })
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true })
+  }
+
+  const ok = !quarantined && steps.length > 0 && steps.every(step => step.ok)
+  const verdict: NpmSmokeVerdict = quarantined
+    ? 'quarantined'
+    : ok
+      ? 'passed'
+      : 'failed'
+
   return {
-    ok: steps.length > 0 && steps.every(step => step.ok),
-    source,
+    ok,
+    verdict,
+    dryRun: false,
+    quarantined,
+    source: 'registry',
     version,
     durationMs: Math.round(performance.now() - startedAt),
     steps,
@@ -287,22 +343,21 @@ export async function runNpmSmoke(
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Install @aiah/{core,node,browser} into an isolated temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser .d.mts compilation.',
+    'Install published @aiah/{core,node,browser} from live npm registry into an isolated temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser .d.mts compilation (exit 69 if quarantined).',
   help: [
-    'Usage: pnpm run check:npm-smoke [--source tarball|registry] [--version <ver>] [--keep-temp] [--json]',
+    'Usage: pnpm run check:npm-smoke [--version <ver>] [--dry-run] [--json]',
     '',
     'Options:',
-    '  --source <mode>  Install from local tarballs (default) or live npm registry',
-    '  --version <ver>  Package version when using --source registry (defaults to package.json)',
-    '  --keep-temp      Preserve temporary consumer directory after run',
+    '  --version <ver>  Published package version to verify (defaults to package.json)',
+    '  --dry-run        Print planned registry smoke check without installing packages',
     '  --json           Emit machine-readable JSON report',
   ].join('\n'),
   category: 'check',
-  tags: ['check', 'npm', 'smoke', 'tarball', 'browser', 'types', 'cli'],
+  tags: ['check', 'npm', 'smoke', 'registry', 'browser', 'types', 'cli'],
   examples: [
     'pnpm run check:npm-smoke',
-    'pnpm run check:npm-smoke --json',
-    'pnpm run check:npm-smoke --source registry --version 0.2.2',
+    'pnpm run check:npm-smoke --dry-run --json',
+    'pnpm run check:npm-smoke --version 0.2.3 --json',
   ],
   npmScript: 'check:npm-smoke',
   json: 'native',
@@ -314,40 +369,36 @@ async function main(): Promise<number> {
   const { values } = parseArgs({
     args,
     options: {
-      source: { type: 'string', default: 'tarball' },
       version: { type: 'string' },
-      'keep-temp': { type: 'boolean', default: false },
+      'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
     strict: true,
     allowPositionals: false,
   })
-  if (values.source !== 'tarball' && values.source !== 'registry') {
-    throw new Error(
-      `Invalid --source "${values.source}" (expected "tarball" or "registry").`,
-    )
-  }
 
   const report = await runNpmSmoke({
     root: REPO_ROOT,
-    source: values.source,
     version: values.version,
-    keepTemp: values['keep-temp'],
+    dryRun: values['dry-run'],
   })
 
   if (values.json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
-    return report.ok ? 0 : 1
-  }
-
-  for (const step of report.steps) {
+  } else {
+    for (const step of report.steps) {
+      process.stdout.write(
+        `${step.ok ? '✓' : '✗'} [${step.name}] ${step.detail}\n`,
+      )
+    }
     process.stdout.write(
-      `${step.ok ? '✓' : '✗'} [${step.name}] ${step.detail}\n`,
+      `\nnpm smoke check ${report.verdict} (${report.source}, v${report.version}, ${report.durationMs}ms).\n`,
     )
   }
-  process.stdout.write(
-    `\nnpm smoke check ${report.ok ? 'passed' : 'failed'} (${report.source}, v${report.version}, ${report.durationMs}ms).\n`,
-  )
+
+  if (report.quarantined) {
+    return NPM_SMOKE_QUARANTINED_EXIT_CODE
+  }
   return report.ok ? 0 : 1
 }
 

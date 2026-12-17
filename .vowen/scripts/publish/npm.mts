@@ -18,16 +18,15 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 export interface PublishNpmArgs {
-  releaseAs?: string
-  distTag: string
+  releaseAs?: string | undefined
   dryRun: boolean
-  skipBump: boolean
+  json: boolean
   repo: string
   ref: string
 }
@@ -46,10 +45,31 @@ export interface PublishNpmJournal {
   distTag: string
   targetVersion: string
   releaseSha: string
-  publishRunId?: number
-  staged?: StagedPackage[]
-  approved?: boolean
-  published?: boolean
+  publishRunId?: number | undefined
+  staged?: StagedPackage[] | undefined
+  approved?: boolean | undefined
+  published?: boolean | undefined
+}
+
+export type PublishNpmVerdict = 'published' | 'dry-run' | 'awaiting-approval'
+
+export interface PublishNpmResult {
+  ok: boolean
+  verdict: PublishNpmVerdict
+  dryRun: boolean
+  version: string
+  currentVersion?: string | undefined
+  releaseSha?: string | undefined
+  repository: string
+  ref: string
+  distTag: 'latest' | 'next'
+  packages: Array<{ path: string; name: string }>
+  staged: StagedPackage[]
+  plannedSteps?: string[] | undefined
+  approveCommand?: string | undefined
+  resumeCommand?: string | undefined
+  journalPath?: string | undefined
+  journalActive: boolean
 }
 
 export interface PublishNpmDeps {
@@ -59,14 +79,118 @@ export interface PublishNpmDeps {
   verifyRegistry: (pkg: string, version: string) => Promise<boolean>
   sleep: (ms: number) => Promise<void>
   log: (msg: string) => void
-  readJournal?: () => PublishNpmJournal | undefined
-  writeJournal?: (journal: PublishNpmJournal) => void
-  archiveJournal?: (journal: PublishNpmJournal) => void
+  readJournal?: (() => PublishNpmJournal | undefined) | undefined
+  writeJournal?: ((journal: PublishNpmJournal) => void) | undefined
+  archiveJournal?: ((journal: PublishNpmJournal) => void) | undefined
 }
+
+export const SCRIPT_META = {
+  describe:
+    'Run OIDC staged npm publish orchestrator with auto-resume journal support.',
+  help: [
+    'Usage: pnpm run publish:npm [--release-as <patch|minor|major|X.Y.Z>] [--dry-run] [--json]',
+    '',
+    'Options:',
+    '  --release-as <target>  Version bump target: patch (default), minor, major, or explicit X.Y.Z',
+    '  --dry-run              Compute target version and print non-mutating publish plan',
+    '  --json                 Emit machine-readable JSON result',
+    '  --describe             Print script description (combine with --json for metadata)',
+    '  -h, --help             Show usage and options',
+  ].join('\n'),
+  category: 'release',
+  tags: ['publish', 'npm', 'release', 'oidc', 'journal'],
+  examples: [
+    'pnpm run publish:npm',
+    'pnpm run publish:npm --dry-run --json',
+    'pnpm run publish:npm --release-as minor',
+  ],
+  npmScript: 'publish:npm',
+  json: 'native',
+} as const
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/
 const STAGE_LINE_RE =
   /\+\s+(@?[a-z0-9._-]+(?:\/[a-z0-9._-]+)?)@([0-9A-Za-z._-]+)\s+\(staged with id ([a-f0-9-]{36})\)/gi
+const SHA_40_RE = /^[a-f0-9]{40}$/i
+const STAGE_AUTH_ERROR_RE =
+  /\b401\b|unauthorized|err_pnpm_stage_registry_error|\be401\b|\beotp\b|\beneedauth\b|one-time password|two-factor|\b2fa\b|not logged in|must be logged in|authentication required/i
+
+function readLocalPackageVersion(root = process.cwd()): string {
+  try {
+    const pkg = JSON.parse(
+      readFileSync(join(root, 'package.json'), 'utf8'),
+    ) as {
+      version?: unknown
+    }
+    return typeof pkg.version === 'string' && pkg.version
+      ? pkg.version
+      : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function buildDescribePayload(entryPath = process.argv[1]) {
+  return {
+    name: entryPath ? basename(entryPath) : 'publish-npm.mts',
+    version: readLocalPackageVersion(),
+    description: SCRIPT_META.describe,
+    category: SCRIPT_META.category,
+    tags: [...SCRIPT_META.tags],
+    npmScript: SCRIPT_META.npmScript,
+    help: SCRIPT_META.help,
+    examples: [...SCRIPT_META.examples],
+    json: SCRIPT_META.json,
+  }
+}
+
+function handleMetaArgs(
+  argv: readonly string[],
+  entryPath = process.argv[1],
+): boolean {
+  const args = argv.filter(arg => arg !== '--')
+  const json = args.includes('--json')
+  if (args.includes('--describe')) {
+    const out = json
+      ? JSON.stringify(buildDescribePayload(entryPath))
+      : SCRIPT_META.describe
+    process.stdout.write(`${out}\n`)
+    return true
+  }
+  if (args.includes('-h') || args.includes('--help')) {
+    const out = json
+      ? JSON.stringify(buildDescribePayload(entryPath))
+      : `${SCRIPT_META.describe}\n\n${SCRIPT_META.help}`
+    process.stdout.write(`${out}\n`)
+    return true
+  }
+  return false
+}
+
+export function resolveDistTag(version: string): 'latest' | 'next' {
+  const base = version.split('+')[0] ?? version
+  return base.includes('-') ? 'next' : 'latest'
+}
+
+export function isStageApprovalAuthError(error: unknown): boolean {
+  const parts: string[] = []
+  if (error instanceof Error) {
+    parts.push(error.message)
+  } else {
+    parts.push(String(error))
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as { stderr?: unknown; stdout?: unknown; code?: unknown }
+    for (const field of [rec.stderr, rec.stdout, rec.code]) {
+      if (typeof field === 'string') {
+        parts.push(field)
+      } else if (Buffer.isBuffer(field)) {
+        parts.push(field.toString('utf8'))
+      }
+    }
+  }
+  return STAGE_AUTH_ERROR_RE.test(parts.join('\n'))
+}
 
 export function resolveDefaultRepo(root = process.cwd()): string {
   try {
@@ -111,7 +235,9 @@ export function discoverPublishablePackages(
   const candidates = ['package.json']
   const packagesDir = join(root, 'packages')
   if (existsSync(packagesDir)) {
-    for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+    for (const entry of readdirSync(packagesDir, {
+      withFileTypes: true,
+    }).toSorted((a, b) => a.name.localeCompare(b.name))) {
       if (entry.isDirectory()) {
         candidates.push(`packages/${entry.name}/package.json`)
       }
@@ -135,15 +261,13 @@ export function discoverPublishablePackages(
 }
 
 export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
+  const args = argv.filter(arg => arg !== '--')
   const { values } = parseArgs({
-    args: [...argv],
+    args,
     options: {
       'release-as': { type: 'string' },
-      'dist-tag': { type: 'string', default: 'latest' },
       'dry-run': { type: 'boolean', default: false },
-      'skip-bump': { type: 'boolean', default: false },
-      repo: { type: 'string', default: resolveDefaultRepo() },
-      ref: { type: 'string', default: 'main' },
+      json: { type: 'boolean', default: false },
     },
     allowPositionals: false,
     strict: true,
@@ -152,11 +276,10 @@ export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
     ...(values['release-as'] !== undefined
       ? { releaseAs: values['release-as'] }
       : {}),
-    distTag: values['dist-tag'],
     dryRun: values['dry-run'],
-    skipBump: values['skip-bump'],
-    repo: values.repo,
-    ref: values.ref,
+    json: values.json,
+    repo: resolveDefaultRepo(),
+    ref: 'main',
   }
 }
 
@@ -288,8 +411,6 @@ async function waitForWorkflowRun(
   throw new Error(`Timed out waiting for ${workflow} (${target})`)
 }
 
-const SHA_40_RE = /^[a-f0-9]{40}$/i
-
 export function npmPublishJournalPath(cwd = process.cwd()): string {
   return join(cwd, '.cache', 'vowen', 'npm-publish', 'journal.json')
 }
@@ -405,6 +526,56 @@ export function archivePublishNpmJournal(
   return archivePath
 }
 
+function buildDryRunResult(
+  args: PublishNpmArgs,
+  packages: Array<{ path: string; name: string }>,
+  currentVersion: string,
+  existing: PublishNpmJournal | undefined,
+): PublishNpmResult {
+  const targetVersion = existing
+    ? existing.targetVersion
+    : resolveNextVersion(currentVersion, args.releaseAs)
+  const distTag = resolveDistTag(targetVersion)
+  const pkgNames = packages.map(p => p.name).join(', ')
+  const plannedSteps = existing
+    ? [
+        `Resume active publish journal for v${targetVersion} (${existing.releaseSha})`,
+        ...(existing.staged
+          ? [
+              `Approve/verify ${existing.staged.length} staged package(s) on npm`,
+            ]
+          : [
+              `Wait for ci.yml and dispatch publish-npm.yml on ${args.repo}@${args.ref}`,
+            ]),
+        `Verify ${pkgNames} @ ${targetVersion} on npm`,
+        `Tag v${targetVersion} and run release-github.yml`,
+      ]
+    : [
+        `Bump ${packages.length} package manifest(s) + .config/release.json from ${currentVersion} -> ${targetVersion} (dist-tag=${distTag})`,
+        'Run local oxfmt, oxlint, tsc, build, check:package, check:publish, check:release',
+        `Commit chore(release): v${targetVersion} and push origin ${args.ref}`,
+        `Wait for ci.yml and dispatch publish-npm.yml on ${args.repo}@${args.ref}`,
+        `Approve staged packages (${pkgNames}) and verify on npm`,
+        `Tag v${targetVersion} and run release-github.yml`,
+      ]
+  return {
+    ok: true,
+    verdict: 'dry-run',
+    dryRun: true,
+    version: targetVersion,
+    currentVersion,
+    ...(existing ? { releaseSha: existing.releaseSha } : {}),
+    repository: args.repo,
+    ref: args.ref,
+    distTag,
+    packages,
+    staged: existing?.staged ?? [],
+    plannedSteps,
+    journalPath: npmPublishJournalPath(),
+    journalActive: Boolean(existing),
+  }
+}
+
 function resumeExistingJournal(
   args: PublishNpmArgs,
   deps: PublishNpmDeps,
@@ -451,15 +622,14 @@ function startNewRelease(
   packages: Array<{ path: string; name: string }>,
   currentVersion: string,
 ): {
-  journal: PublishNpmJournal | undefined
+  journal: PublishNpmJournal
   targetVersion: string
   releaseSha: string
   staged: StagedPackage[]
 } {
-  const targetVersion = args.skipBump
-    ? currentVersion
-    : resolveNextVersion(currentVersion, args.releaseAs)
-  if (!args.skipBump) {
+  const targetVersion = resolveNextVersion(currentVersion, args.releaseAs)
+  const distTag = resolveDistTag(targetVersion)
+  if (targetVersion !== currentVersion) {
     const updatedPaths = updatePackageJsonVersions(
       deps,
       packages,
@@ -487,19 +657,16 @@ function startNewRelease(
     deps.run('git', ['push', 'origin', args.ref])
   }
   const releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
-  let journal: PublishNpmJournal | undefined
-  if (!args.dryRun) {
-    journal = {
-      schemaVersion: 1,
-      coordinatorId: randomUUID(),
-      repository: args.repo,
-      ref: args.ref,
-      distTag: args.distTag,
-      targetVersion,
-      releaseSha,
-    }
-    deps.writeJournal?.(journal)
+  const journal: PublishNpmJournal = {
+    schemaVersion: 1,
+    coordinatorId: randomUUID(),
+    repository: args.repo,
+    ref: args.ref,
+    distTag,
+    targetVersion,
+    releaseSha,
   }
+  deps.writeJournal?.(journal)
   return { journal, targetVersion, releaseSha, staged: [] }
 }
 
@@ -507,13 +674,12 @@ async function stagePackagesInCi(
   args: PublishNpmArgs,
   deps: PublishNpmDeps,
   packages: Array<{ path: string; name: string }>,
-  journal: PublishNpmJournal | undefined,
+  journal: PublishNpmJournal,
   targetVersion: string,
   releaseSha: string,
 ): Promise<{
-  journal: PublishNpmJournal | undefined
+  journal: PublishNpmJournal
   staged: StagedPackage[]
-  dryRunDone: boolean
 }> {
   deps.log(`Waiting for ci.yml on ${releaseSha}...`)
   await waitForWorkflowRun(
@@ -525,11 +691,9 @@ async function stagePackagesInCi(
     args.ref,
   )
 
-  let publishRunId = journal?.publishRunId
+  let publishRunId = journal.publishRunId
   if (!publishRunId) {
-    deps.log(
-      `Dispatching publish-npm.yml (dry_run=${String(args.dryRun)}) for v${targetVersion}...`,
-    )
+    deps.log(`Dispatching publish-npm.yml for v${targetVersion}...`)
     deps.run('gh', [
       'workflow',
       'run',
@@ -541,7 +705,7 @@ async function stagePackagesInCi(
       '-f',
       'package=all',
       '-f',
-      `dry_run=${String(args.dryRun)}`,
+      'dry_run=false',
     ])
     publishRunId = await waitForWorkflowRun(
       deps,
@@ -551,14 +715,8 @@ async function stagePackagesInCi(
       false,
       args.ref,
     )
-    if (args.dryRun) {
-      deps.log(`Dry-run publish-npm.yml (${publishRunId}) succeeded.`)
-      return { journal, staged: [], dryRunDone: true }
-    }
-    if (journal) {
-      journal = { ...journal, publishRunId }
-      deps.writeJournal?.(journal)
-    }
+    journal = { ...journal, publishRunId }
+    deps.writeJournal?.(journal)
   }
 
   const publishLog = deps.run('gh', [
@@ -577,11 +735,9 @@ async function stagePackagesInCi(
   for (const item of staged) {
     deps.log(`Staged ${item.pkg}@${item.version} -> ${item.stageId}`)
   }
-  if (journal) {
-    journal = { ...journal, staged }
-    deps.writeJournal?.(journal)
-  }
-  return { journal, staged, dryRunDone: false }
+  journal = { ...journal, staged }
+  deps.writeJournal?.(journal)
+  return { journal, staged }
 }
 
 async function approveAndVerifyPackages(
@@ -589,7 +745,7 @@ async function approveAndVerifyPackages(
   packages: Array<{ path: string; name: string }>,
   staged: StagedPackage[],
   targetVersion: string,
-): Promise<void> {
+): Promise<{ awaitingApproval: boolean }> {
   const toVerify = [
     ...new Set([...packages.map(p => p.name), ...staged.map(s => s.pkg)]),
   ]
@@ -603,13 +759,21 @@ async function approveAndVerifyPackages(
     deps.log(
       `All packages for v${targetVersion} are already live on npm; skipping stage approval.`,
     )
-    return
+    return { awaitingApproval: false }
   }
   const missingSet = new Set(missing)
   for (const item of staged) {
-    if (missingSet.has(item.pkg)) {
-      deps.log(`Approving ${item.pkg}@${item.version} (${item.stageId})...`)
+    if (!missingSet.has(item.pkg)) {
+      continue
+    }
+    deps.log(`Approving ${item.pkg}@${item.version} (${item.stageId})...`)
+    try {
       deps.run('pnpm', ['stage', 'approve', item.stageId])
+    } catch (error) {
+      if (isStageApprovalAuthError(error)) {
+        return { awaitingApproval: true }
+      }
+      throw error
     }
   }
   for (const pkgName of missing) {
@@ -619,6 +783,7 @@ async function approveAndVerifyPackages(
       `${pkgName}@${targetVersion} is not live on npm after approval`,
     )
   }
+  return { awaitingApproval: false }
 }
 
 async function tagAndReleaseGitHub(
@@ -668,21 +833,26 @@ async function tagAndReleaseGitHub(
 export async function runPublishNpm(
   args: PublishNpmArgs,
   deps: PublishNpmDeps,
-): Promise<{ version: string; staged: StagedPackage[] }> {
+): Promise<PublishNpmResult> {
   const packages = discoverPublishablePackages(deps.readText)
   assert(packages.length > 0, 'No publishable npm packages found')
   const rootPkg = JSON.parse(deps.readText('package.json')) as {
     version: string
   }
-  const existing = args.dryRun ? undefined : deps.readJournal?.()
+  const existing = deps.readJournal?.()
+  if (args.dryRun) {
+    return buildDryRunResult(args, packages, rootPkg.version, existing)
+  }
+
   const state = existing
     ? resumeExistingJournal(args, deps, existing)
     : startNewRelease(args, deps, packages, rootPkg.version)
 
   let { journal, staged } = state
   const { targetVersion, releaseSha } = state
+  const distTag = resolveDistTag(targetVersion)
 
-  if (!journal?.staged) {
+  if (!journal.staged) {
     const stageRes = await stagePackagesInCi(
       args,
       deps,
@@ -691,30 +861,86 @@ export async function runPublishNpm(
       targetVersion,
       releaseSha,
     )
-    if (stageRes.dryRunDone) {
-      return { version: targetVersion, staged: [] }
-    }
     journal = stageRes.journal
     staged = stageRes.staged
   }
 
-  await approveAndVerifyPackages(deps, packages, staged, targetVersion)
-  if (journal) {
-    journal = { ...journal, approved: true }
-    deps.writeJournal?.(journal)
+  const approval = await approveAndVerifyPackages(
+    deps,
+    packages,
+    staged,
+    targetVersion,
+  )
+  if (approval.awaitingApproval) {
+    return {
+      ok: true,
+      verdict: 'awaiting-approval',
+      dryRun: false,
+      version: targetVersion,
+      releaseSha,
+      repository: args.repo,
+      ref: args.ref,
+      distTag,
+      packages,
+      staged,
+      approveCommand: 'pnpm run npm:approve',
+      resumeCommand: 'pnpm run publish:npm',
+      journalPath: npmPublishJournalPath(),
+      journalActive: true,
+    }
   }
 
+  journal = { ...journal, approved: true }
+  deps.writeJournal?.(journal)
+
   const tag = await tagAndReleaseGitHub(args, deps, targetVersion, releaseSha)
-  if (journal) {
-    journal = { ...journal, published: true }
-    deps.writeJournal?.(journal)
-    deps.archiveJournal?.(journal)
-  }
+  journal = { ...journal, published: true }
+  deps.writeJournal?.(journal)
+  deps.archiveJournal?.(journal)
   deps.log(`Release ${tag} published on npm and GitHub.`)
-  return { version: targetVersion, staged }
+  return {
+    ok: true,
+    verdict: 'published',
+    dryRun: false,
+    version: targetVersion,
+    releaseSha,
+    repository: args.repo,
+    ref: args.ref,
+    distTag,
+    packages,
+    staged,
+    journalActive: false,
+  }
+}
+
+function formatHumanPublishResult(result: PublishNpmResult): void {
+  if (result.verdict === 'dry-run') {
+    console.log(
+      `Dry-run publish plan for v${result.version} (${result.repository}@${result.ref}, dist-tag=${result.distTag}):`,
+    )
+    for (const step of result.plannedSteps ?? []) {
+      console.log(`  - ${step}`)
+    }
+    return
+  }
+  if (result.verdict === 'awaiting-approval') {
+    console.log(
+      `Packages for v${result.version} are staged and awaiting interactive 2FA approval.`,
+    )
+    for (const item of result.staged) {
+      console.log(`  - ${item.pkg}@${item.version} (${item.stageId})`)
+    }
+    console.log(`Journal preserved at: ${result.journalPath}`)
+    console.log(`Next steps:`)
+    console.log(`  1. Run: ${result.approveCommand}`)
+    console.log(`  2. Resume: ${result.resumeCommand}`)
+  }
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
+  if (handleMetaArgs(argv)) {
+    return
+  }
   const args = parsePublishNpmArgs(argv)
   const deps: PublishNpmDeps = {
     readText: p => readFileSync(p, 'utf8'),
@@ -737,17 +963,38 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       return Boolean(data.versions?.[version])
     },
     sleep: ms => new Promise(r => setTimeout(r, ms)),
-    log: msg => console.log(msg),
+    log: msg => {
+      if (!args.json) {
+        console.log(msg)
+      }
+    },
     readJournal: () => readPublishNpmJournal(),
     writeJournal: j => writePublishNpmJournal(j),
     archiveJournal: j => archivePublishNpmJournal(j),
   }
-  await runPublishNpm(args, deps)
+  const result = await runPublishNpm(args, deps)
+  if (args.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
+    return
+  }
+  formatHumanPublishResult(result)
 }
 
 if (
   process.argv[1] &&
   pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url
 ) {
-  await main()
+  try {
+    await main()
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (process.argv.slice(2).includes('--json')) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, error: message }, null, 2)}\n`,
+      )
+    } else {
+      console.error(message)
+    }
+    process.exitCode = 1
+  }
 }

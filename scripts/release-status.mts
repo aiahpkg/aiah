@@ -4,16 +4,9 @@ import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
 
-import semver from 'semver'
-
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptMeta } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
-import {
-  npmPublishJournalPath,
-  readPublishNpmJournal,
-  type PublishNpmJournal,
-} from './publish-npm.mts'
 
 export type ReleaseVerdict =
   | 'journal-in-progress'
@@ -59,8 +52,102 @@ export interface ReleaseStatusReport {
 }
 
 export interface ReleaseStatusDeps {
-  readonly fetchRegistryVersion?: (pkgName: string) => Promise<string | null>
-  readonly runGit?: (args: readonly string[], cwd: string) => string
+  readonly fetchRegistryVersion?:
+    | ((pkgName: string) => Promise<string | null>)
+    | undefined
+  readonly runGit?:
+    | ((args: readonly string[], cwd: string) => string)
+    | undefined
+}
+
+interface ParsedSemver {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly prerelease: readonly string[]
+}
+
+const SEMVER_PARSE_RE =
+  /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/
+const SRC_RELEASE_PATHS = ['src/', 'packages/'] as const
+
+function parseSemver(raw: string): ParsedSemver | undefined {
+  const match = SEMVER_PARSE_RE.exec(raw.trim())
+  if (!match) {
+    return undefined
+  }
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split('.') : [],
+  }
+}
+
+function isValidSemver(raw: string): boolean {
+  return parseSemver(raw) !== undefined
+}
+
+function compareIdentifiers(a: string, b: string): number {
+  const aNum = /^\d+$/.test(a)
+  const bNum = /^\d+$/.test(b)
+  if (aNum && bNum) {
+    return Number(a) - Number(b)
+  }
+  if (aNum !== bNum) {
+    return aNum ? -1 : 1
+  }
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function compareSemver(aRaw: string, bRaw: string): number {
+  const a = parseSemver(aRaw)
+  const b = parseSemver(bRaw)
+  if (!a || !b) {
+    return aRaw.localeCompare(bRaw)
+  }
+  if (a.major !== b.major) {
+    return a.major - b.major
+  }
+  if (a.minor !== b.minor) {
+    return a.minor - b.minor
+  }
+  if (a.patch !== b.patch) {
+    return a.patch - b.patch
+  }
+  if (a.prerelease.length === 0 && b.prerelease.length === 0) {
+    return 0
+  }
+  if (a.prerelease.length === 0) {
+    return 1
+  }
+  if (b.prerelease.length === 0) {
+    return -1
+  }
+  const len = Math.max(a.prerelease.length, b.prerelease.length)
+  for (let i = 0; i < len; i += 1) {
+    const ai = a.prerelease[i]
+    const bi = b.prerelease[i]
+    if (ai === undefined) {
+      return -1
+    }
+    if (bi === undefined) {
+      return 1
+    }
+    const diff = compareIdentifiers(ai, bi)
+    if (diff !== 0) {
+      return diff
+    }
+  }
+  return 0
+}
+
+function semverGt(a: string, b: string): boolean {
+  return compareSemver(a, b) > 0
+}
+
+function semverLt(a: string, b: string): boolean {
+  return compareSemver(a, b) < 0
 }
 
 function defaultRunGit(args: readonly string[], cwd: string): string {
@@ -144,8 +231,6 @@ function readReleaseConfigTag(root: string): string | null {
   return typeof parsed.tag === 'string' ? parsed.tag : null
 }
 
-const SRC_RELEASE_PATHS = ['src/', 'packages/'] as const
-
 export function parseRemoteSemverTagMap(
   lsRemoteOutput: string,
 ): Map<string, string> {
@@ -162,7 +247,7 @@ export function parseRemoteSemverTagMap(
     const sha = match?.[1]
     const tag = match?.[2]
     const peeled = Boolean(match?.[3])
-    if (sha && tag && semver.valid(tag) && (peeled || !tagMap.has(tag))) {
+    if (sha && tag && isValidSemver(tag) && (peeled || !tagMap.has(tag))) {
       tagMap.set(tag, sha)
     }
   }
@@ -171,7 +256,7 @@ export function parseRemoteSemverTagMap(
 
 export function parseRemoteSemverTags(lsRemoteOutput: string): string[] {
   return [...parseRemoteSemverTagMap(lsRemoteOutput).keys()].toSorted((a, b) =>
-    semver.rcompare(a, b),
+    compareSemver(b, a),
   )
 }
 
@@ -222,7 +307,7 @@ function inspectRemoteTags(
     const raw = runGit(['ls-remote', '--tags', 'origin'], root)
     const tagMap = parseRemoteSemverTagMap(raw)
     const remoteTags = [...tagMap.keys()].toSorted((a, b) =>
-      semver.rcompare(a, b),
+      compareSemver(b, a),
     )
     const latestRemoteTag = remoteTags[0] ?? null
     const latestRemoteTagSha = latestRemoteTag
@@ -233,9 +318,9 @@ function inspectRemoteTags(
     const remoteTagAhead =
       latestRemoteTag !== null &&
       (latestGitTag === null ||
-        !semver.valid(latestGitTag) ||
-        (Boolean(semver.valid(latestRemoteTag)) &&
-          semver.gt(latestRemoteTag, latestGitTag)))
+        !isValidSemver(latestGitTag) ||
+        (isValidSemver(latestRemoteTag) &&
+          semverGt(latestRemoteTag, latestGitTag)))
     return {
       latestRemoteTag,
       latestRemoteTagSha,
@@ -357,20 +442,35 @@ function inspectGitHistory(
 function inspectJournal(root: string): {
   exists: boolean
   path: string
-  journal?: PublishNpmJournal | undefined
+  targetVersion?: string | undefined
   pendingStages?: number | undefined
 } {
-  const journalPath = npmPublishJournalPath(root)
+  const journalPath = path.join(
+    root,
+    '.cache',
+    'vowen',
+    'npm-publish',
+    'journal.json',
+  )
   if (!existsSync(journalPath)) {
     return { exists: false, path: journalPath }
   }
   try {
-    const journal = readPublishNpmJournal(journalPath)
-    const pendingStages = journal?.staged?.length ?? 0
+    const parsed = JSON.parse(readFileSync(journalPath, 'utf8')) as {
+      targetVersion?: unknown
+      staged?: unknown
+    }
+    const targetVersion =
+      typeof parsed.targetVersion === 'string' && parsed.targetVersion
+        ? parsed.targetVersion
+        : undefined
+    const pendingStages = Array.isArray(parsed.staged)
+      ? parsed.staged.length
+      : 0
     return {
-      exists: journal !== undefined,
+      exists: true,
       path: journalPath,
-      journal,
+      ...(targetVersion ? { targetVersion } : {}),
       pendingStages,
     }
   } catch {
@@ -420,16 +520,16 @@ function classifyVerdict(params: {
   const anyAhead = params.packages.some(
     p =>
       p.registryVersion === null ||
-      (semver.valid(p.localVersion) &&
-        semver.valid(p.registryVersion) &&
-        semver.gt(p.localVersion, p.registryVersion)),
+      (isValidSemver(p.localVersion) &&
+        isValidSemver(p.registryVersion) &&
+        semverGt(p.localVersion, p.registryVersion)),
   )
   const anyBehind = params.packages.some(
     p =>
       p.registryVersion !== null &&
-      semver.valid(p.localVersion) &&
-      semver.valid(p.registryVersion) &&
-      semver.lt(p.localVersion, p.registryVersion),
+      isValidSemver(p.localVersion) &&
+      isValidSemver(p.registryVersion) &&
+      semverLt(p.localVersion, p.registryVersion),
   )
   if (anyBehind) {
     return {
@@ -519,9 +619,9 @@ function collectDriftErrors(
   }
   if (
     latestRemoteTag !== null &&
-    semver.valid(latestRemoteTag) &&
-    semver.valid(rootVersion) &&
-    semver.gt(latestRemoteTag, rootVersion)
+    isValidSemver(latestRemoteTag) &&
+    isValidSemver(rootVersion) &&
+    semverGt(latestRemoteTag, rootVersion)
   ) {
     driftErrors.push(
       `Remote git tag ${latestRemoteTag} on origin is ahead of local package.json (${rootVersion}).`,
@@ -608,8 +708,8 @@ export async function collectReleaseStatus(
     journal: {
       exists: journalInfo.exists,
       path: path.relative(root, journalInfo.path).replaceAll('\\', '/'),
-      ...(journalInfo.journal?.targetVersion
-        ? { targetVersion: journalInfo.journal.targetVersion }
+      ...(journalInfo.targetVersion
+        ? { targetVersion: journalInfo.targetVersion }
         : {}),
       ...(journalInfo.pendingStages !== undefined
         ? { pendingStages: journalInfo.pendingStages }

@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   archivePublishNpmJournal,
   extractStageIds,
+  isStageApprovalAuthError,
   npmPublishJournalPath,
   parsePublishNpmArgs,
   type PublishNpmDeps,
@@ -16,17 +17,74 @@ import {
 } from '../../../scripts/publish-npm.mts'
 
 describe('publish-npm orchestrator', () => {
-  it('parses CLI flags with defaults', () => {
-    expect(parsePublishNpmArgs(['--release-as', 'minor', '--dry-run'])).toEqual(
-      {
-        releaseAs: 'minor',
-        distTag: 'latest',
-        dryRun: true,
-        skipBump: false,
-        repo: 'aiahpkg/aiah',
-        ref: 'main',
+  it('parses CLI flags with defaults and rejects removed flags', () => {
+    expect(
+      parsePublishNpmArgs([
+        '--release-as',
+        'minor',
+        '--',
+        '--dry-run',
+        '--json',
+      ]),
+    ).toEqual({
+      releaseAs: 'minor',
+      dryRun: true,
+      json: true,
+      repo: 'aiahpkg/aiah',
+      ref: 'main',
+    })
+    for (const removed of [
+      ['--dist-tag', 'next'],
+      ['--skip-bump'],
+      ['--repo', 'a/b'],
+      ['--ref', 'dev'],
+    ]) {
+      expect(() => parsePublishNpmArgs(removed)).toThrow()
+    }
+  })
+
+  it('keeps --dry-run completely non-mutating without editing files, committing, or writing a journal', async () => {
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.3' }),
+      ],
+      ['.config/release.json', JSON.stringify({ tag: 'v0.2.3', assets: [] })],
+    ])
+    let writes = 0
+    let commands = 0
+    let journalWrites = 0
+    const deps: PublishNpmDeps = {
+      readText: p => files.get(p)!,
+      writeText: () => {
+        writes += 1
       },
+      run: () => {
+        commands += 1
+        return ''
+      },
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+      readJournal: () => undefined,
+      writeJournal: () => {
+        journalWrites += 1
+      },
+    }
+    const res = await runPublishNpm(
+      parsePublishNpmArgs(['--dry-run', '--json']),
+      deps,
     )
+    expect(res.ok).toBe(true)
+    expect(res.verdict).toBe('dry-run')
+    expect(res.dryRun).toBe(true)
+    expect(res.version).toBe('0.2.4')
+    expect(res.distTag).toBe('latest')
+    expect(writes).toBe(0)
+    expect(commands).toBe(0)
+    expect(journalWrites).toBe(0)
+    expect(JSON.parse(files.get('package.json')!).version).toBe('0.2.3')
+    expect(JSON.parse(files.get('.config/release.json')!).tag).toBe('v0.2.3')
   })
 
   it('resolves next semver versions', () => {
@@ -224,7 +282,7 @@ describe('publish-npm orchestrator', () => {
     }
 
     await expect(
-      runPublishNpm(parsePublishNpmArgs(['--skip-bump']), deps),
+      runPublishNpm(parsePublishNpmArgs(['--release-as', '0.2.0']), deps),
     ).rejects.toThrow('@aiah/node@0.2.0 is not live on npm after approval')
     expect(commands.some(c => c.startsWith('git tag'))).toBe(false)
   })
@@ -336,9 +394,23 @@ describe('publish-npm orchestrator', () => {
       },
     }
 
-    await expect(runPublishNpm(parsePublishNpmArgs([]), deps)).rejects.toThrow(
-      '401 Unauthorized',
-    )
+    expect(isStageApprovalAuthError(new Error('401 Unauthorized'))).toBe(true)
+    expect(
+      isStageApprovalAuthError(new Error('npm error code ENEEDAUTH')),
+    ).toBe(true)
+    expect(
+      isStageApprovalAuthError(
+        new Error('This operation requires a one-time password'),
+      ),
+    ).toBe(true)
+    expect(isStageApprovalAuthError(new Error('ENOENT'))).toBe(false)
+
+    const paused = await runPublishNpm(parsePublishNpmArgs([]), deps)
+    expect(paused.ok).toBe(true)
+    expect(paused.verdict).toBe('awaiting-approval')
+    expect(paused.version).toBe('0.2.1')
+    expect(paused.approveCommand).toBe('pnpm run npm:approve')
+    expect(paused.resumeCommand).toBe('pnpm run publish:npm')
     expect(savedJournal?.targetVersion).toBe('0.2.1')
     expect(savedJournal?.staged).toHaveLength(1)
 
@@ -346,6 +418,7 @@ describe('publish-npm orchestrator', () => {
     liveOnNpm = true
     commands = []
     const res = await runPublishNpm(parsePublishNpmArgs([]), deps)
+    expect(res.verdict).toBe('published')
     expect(res.version).toBe('0.2.1')
     expect(commands.some(c => c.includes('ci.yml'))).toBe(false)
     expect(commands.some(c => c.includes('publish-npm.yml'))).toBe(false)

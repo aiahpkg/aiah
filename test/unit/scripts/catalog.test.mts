@@ -208,12 +208,29 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       'scripts',
       'vowen:plan',
       'vowen:sync',
+      'npm:approve',
       'npm:staged',
+      'publish:npm:minor',
+      'publish:npm:major',
       'release:github',
       'setup:hooks',
     ]) {
       expect(catalogPkgNames).toContain(expected)
     }
+
+    // Shared multi-subcommand scripts retain per-script category, description, and JSON support.
+    const byId = new Map(report.entries.map(e => [e.id, e]))
+    expect(byId.get('lint')?.category).toBe('check')
+    expect(byId.get('lint')?.supportsJson).toBe(false)
+    expect(byId.get('lint')?.description).toContain('oxlint')
+    expect(byId.get('test')?.category).toBe('test')
+    expect(byId.get('check:publish')?.category).toBe('release')
+    expect(byId.get('check:release')?.category).toBe('release')
+    expect(byId.get('update')?.supportsJson).toBe(true)
+    expect(byId.get('publish:npm:minor')?.description).toContain('minor')
+    expect(byId.get('publish:npm:major')?.description).toContain('major')
+    expect(byId.get('metal:ab')?.description).toContain('review')
+    expect(byId.get('metal:publish')?.description).toContain('guest.pin')
   })
 
   it('passes full catalog integrity verification on the live repository', () => {

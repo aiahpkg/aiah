@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process'
 import {
   mkdirSync,
   mkdtempSync,
@@ -31,6 +32,11 @@ import {
 import { parseMetalGenerationLog } from '../../../scripts/boot/metal/ci/roofline-summary.mts'
 import { resolveMetalWorkflowStepScript } from '../../../scripts/boot/metal/ci/workflow-steps.mts'
 import { assertBotReplyComments, runBotE2e } from '../../../scripts/bot/e2e.mts'
+import {
+  isRegistryQuarantineError,
+  NPM_SMOKE_QUARANTINED_EXIT_CODE,
+  runNpmSmoke,
+} from '../../../scripts/check/npm-smoke.mts'
 import { findUnexpectedSnapshotFiles } from '../../../scripts/check/snapshot-files.mts'
 import {
   buildWebGpuHarnessHtml,
@@ -51,6 +57,11 @@ import {
   scaffoldCodifyCheck,
   validateCodifyCheckId,
 } from '../../../scripts/codify-new.mts'
+import { runNpmApprove } from '../../../scripts/npm-approve.mts'
+import {
+  collectNpmStaged,
+  parsePnpmStageList,
+} from '../../../scripts/npm-staged.mts'
 import { REPO_ROOT } from '../../../scripts/paths/root.mts'
 import {
   collectReleaseStatus,
@@ -755,5 +766,236 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
     expect(badgeCheck.replyMatched).toBe(true)
     expect(badgeCheck.proofBadgePresent).toBe(true)
     expect(badgeCheck.errors).toEqual([])
+  })
+
+  it('verifies npm:approve, npm:staged, check:npm-smoke quarantine exit 69, metal:ab zero-flag defaults, and CI --dry-run --json', async () => {
+    // 1. npm:approve handles empty journal, dry-run, and interactive approval.
+    const emptyApprove = runNpmApprove(
+      { root: '/tmp/no-journal' },
+      { fileExists: () => false },
+    )
+    expect(emptyApprove.verdict).toBe('nothing-to-approve')
+
+    const journalText = JSON.stringify({
+      targetVersion: '0.2.4',
+      staged: [
+        {
+          pkg: '@aiah/core',
+          version: '0.2.4',
+          stageId: '11111111-1111-1111-1111-111111111111',
+        },
+      ],
+    })
+    const interactiveCalls: string[] = []
+    const dryApprove = runNpmApprove(
+      { root: '/tmp/repo', dryRun: true },
+      {
+        fileExists: () => true,
+        readText: () => journalText,
+        runInteractive: (cmd, args) => {
+          interactiveCalls.push(`${cmd} ${args.join(' ')}`)
+          return 0
+        },
+      },
+    )
+    expect(dryApprove.verdict).toBe('dry-run')
+    expect(interactiveCalls).toHaveLength(0)
+
+    const liveApprove = runNpmApprove(
+      { root: '/tmp/repo', dryRun: false },
+      {
+        fileExists: () => true,
+        readText: () => journalText,
+        runInteractive: (cmd, args) => {
+          interactiveCalls.push(`${cmd} ${args.join(' ')}`)
+          return 0
+        },
+      },
+    )
+    expect(liveApprove.verdict).toBe('approved')
+    expect(interactiveCalls).toEqual([
+      'pnpm stage approve 11111111-1111-1111-1111-111111111111',
+    ])
+
+    // 2. npm:staged merges local journal + live pnpm stage list and handles 401 cleanly.
+    expect(
+      parsePnpmStageList(
+        '@aiah/core@0.2.4 11111111-1111-1111-1111-111111111111\n',
+      ),
+    ).toHaveLength(1)
+    const unauthStaged = collectNpmStaged(
+      { root: '/tmp/repo' },
+      {
+        fileExists: () => true,
+        readText: () => journalText,
+        run: () => {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: 'ERR_PNPM_STAGE_REGISTRY_ERROR 401 Unauthorized',
+          })
+        },
+      },
+    )
+    expect(unauthStaged.ok).toBe(true)
+    expect(unauthStaged.registryStatus).toBe('unauthenticated')
+    expect(unauthStaged.staged).toHaveLength(1)
+
+    // 3. check:npm-smoke defaults to registry, supports --dry-run, detects 403 quarantine (exit 69),
+    //    and rejects removed --source / --keep-temp flags.
+    const drySmoke = await runNpmSmoke({ dryRun: true })
+    expect(drySmoke.ok).toBe(true)
+    expect(drySmoke.verdict).toBe('dry-run')
+    expect(drySmoke.source).toBe('registry')
+
+    expect(NPM_SMOKE_QUARANTINED_EXIT_CODE).toBe(69)
+    expect(
+      isRegistryQuarantineError(
+        Object.assign(new Error('npm install failed'), {
+          stderr: 'npm error code E403\n403 Forbidden',
+        }),
+        { VOWEN_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
+      ),
+    ).toBe(true)
+
+    const quarantined = await runNpmSmoke(
+      { version: '0.2.4' },
+      {
+        env: { VOWEN_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
+        runCmd: () => {
+          throw Object.assign(new Error('npm install failed'), {
+            stderr: 'npm error 403 Forbidden - quarantined by purl-guard',
+          })
+        },
+      },
+    )
+    expect(quarantined.verdict).toBe('quarantined')
+    expect(quarantined.quarantined).toBe(true)
+
+    const smokeScript = path.join(REPO_ROOT, 'scripts/check/npm-smoke.mts')
+    expect(
+      spawnSync(process.execPath, [smokeScript, '--source', 'tarball'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      }).status,
+    ).not.toBe(0)
+    expect(
+      spawnSync(process.execPath, [smokeScript, '--keep-temp'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      }).status,
+    ).not.toBe(0)
+
+    // 4. metal:ab works with zero flags and rejects law-bypass --max-regression;
+    //    metal:publish rejects --ref and --no-watch.
+    const zeroFlagAb = runMetalAb({ dryRun: true })
+    expect(zeroFlagAb.ok).toBe(true)
+    expect(zeroFlagAb.base.runId).toBe('origin/main')
+    expect(zeroFlagAb.head.runId).toBe('HEAD')
+    expect(zeroFlagAb.maxRegressionPct).toBe(3)
+
+    // Live zero-flag metal:ab falls back to guest.pin commit for base and dispatches head by branch name (never a 40-char SHA).
+    const pinSha = 'a'.repeat(40)
+    const headSha = 'b'.repeat(40)
+    const abCmds: string[] = []
+    let dispatchedHead = false
+    const mockAbResponses: Record<string, string> = {
+      'git log': pinSha,
+      'git rev-parse HEAD': headSha,
+      'git rev-parse --abbrev-ref': 'feat/fast-kernel',
+      'gh run view': 'ISA: AVX512_VNNI\n{"decodeTokS": 50, "ttftMs": 100}',
+    }
+    const mockRunList = (args: readonly string[]): string => {
+      if (args.includes(pinSha)) {
+        return JSON.stringify([
+          {
+            databaseId: 700,
+            conclusion: 'success',
+            displayTitle: 'metal review',
+          },
+        ])
+      }
+      if (args.includes(headSha) && dispatchedHead) {
+        return JSON.stringify([{ databaseId: 701 }])
+      }
+      return '[]'
+    }
+    const liveAb = runMetalAb(
+      { dispatch: true },
+      {
+        runCmd: (cmd, args) => {
+          const joined = `${cmd} ${args.join(' ')}`
+          abCmds.push(joined)
+          if (joined.startsWith('gh workflow run')) {
+            dispatchedHead = true
+            return ''
+          }
+          if (joined.startsWith('gh run list')) {
+            return mockRunList(args)
+          }
+          const key = Object.keys(mockAbResponses).find(k =>
+            joined.startsWith(k),
+          )
+          return key ? mockAbResponses[key]! : ''
+        },
+      },
+    )
+    expect(liveAb.ok).toBe(true)
+    expect(liveAb.base.runId).toBe('700')
+    expect(liveAb.head.runId).toBe('701')
+    const dispatchCall = abCmds.find(c => c.startsWith('gh workflow run'))
+    expect(dispatchCall).toContain('--ref feat/fast-kernel')
+    expect(dispatchCall).not.toContain(headSha)
+
+    const metalScript = path.join(REPO_ROOT, 'scripts/boot/metal/ci.mts')
+    expect(
+      spawnSync(
+        process.execPath,
+        [metalScript, 'ab', '--max-regression', '99'],
+        { cwd: REPO_ROOT, encoding: 'utf8' },
+      ).status,
+    ).not.toBe(0)
+    expect(
+      spawnSync(process.execPath, [metalScript, 'publish', '--no-watch'], {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+      }).status,
+    ).not.toBe(0)
+
+    // 5. bot:e2e rejects removed --repo, --base, --timeout CLI flags.
+    const botE2eScript = path.join(REPO_ROOT, 'scripts/bot/e2e.mts')
+    for (const flag of ['--repo', '--base', '--timeout']) {
+      expect(
+        spawnSync(process.execPath, [botE2eScript, flag, 'x'], {
+          cwd: REPO_ROOT,
+          encoding: 'utf8',
+        }).status,
+      ).not.toBe(0)
+    }
+
+    // 6. CI scripts support --dry-run --json cleanly.
+    const ciPub = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'scripts/ci/publish-npm.mts'),
+        'publish',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(ciPub.status, ciPub.stderr).toBe(0)
+    expect(JSON.parse(ciPub.stdout).dryRun).toBe(true)
+
+    const ciRel = spawnSync(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, 'scripts/ci/release-github.mts'),
+        'create-release',
+        '--dry-run',
+        '--json',
+      ],
+      { cwd: REPO_ROOT, encoding: 'utf8' },
+    )
+    expect(ciRel.status, ciRel.stderr).toBe(0)
+    expect(JSON.parse(ciRel.stdout).dryRun).toBe(true)
   })
 })

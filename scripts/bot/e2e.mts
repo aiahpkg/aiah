@@ -92,9 +92,7 @@ export function resolveGitHubRepo(
     cwd,
   )
   if (!out || !/^[\w.-]+\/[\w.-]+$/.test(out)) {
-    throw new Error(
-      'Unable to resolve GitHub repository; pass --repo <owner/repo>.',
-    )
+    throw new Error('Unable to resolve GitHub repository from gh repo view.')
   }
   return out
 }
@@ -455,13 +453,10 @@ export const SCRIPT_META: ScriptMeta = {
   describe:
     'Run a deterministic draft-PR E2E test for /aiah bot: open draft PR, trigger comment, watch run, assert reply + proof badge, and clean up in finally.',
   help: [
-    'Usage: pnpm run bot:e2e [--command "<cmd>"] [--base <branch>] [--repo <owner/repo>] [--timeout <sec>] [--dry-run] [--json]',
+    'Usage: pnpm run bot:e2e [--command "<cmd>"] [--dry-run] [--json]',
     '',
     'Options:',
     '  --command <cmd>    Trigger comment body (default: "/aiah run check:codify")',
-    '  --base <branch>    Base branch for ephemeral draft PR (default: main)',
-    '  --repo <slug>      GitHub owner/repo (auto-detected via gh if omitted)',
-    '  --timeout <sec>    Max seconds to wait for workflow discovery (default: 600)',
     '  --dry-run          Print planned branch/command without calling GitHub',
     '  --json             Emit machine-readable JSON report',
   ].join('\n'),
@@ -482,25 +477,14 @@ async function main(): Promise<number> {
     args,
     options: {
       command: { type: 'string' },
-      base: { type: 'string' },
-      repo: { type: 'string' },
-      workflow: { type: 'string' },
-      timeout: { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
     strict: true,
     allowPositionals: false,
   })
-  const timeoutSec = values.timeout
-    ? Number.parseInt(values.timeout, 10)
-    : undefined
   const report = await runBotE2e({
     command: values.command,
-    base: values.base,
-    repo: values.repo,
-    workflow: values.workflow,
-    timeoutSec: Number.isFinite(timeoutSec) ? timeoutSec : undefined,
     dryRun: values['dry-run'],
   })
 

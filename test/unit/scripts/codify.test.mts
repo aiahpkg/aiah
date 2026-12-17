@@ -704,6 +704,31 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     expect(bad.ok).toBe(false)
     expect(bad.errors.some(e => e.includes('runMain'))).toBe(true)
     expect(bad.errors.some(e => e.includes('SCRIPT_META.describe'))).toBe(true)
+
+    // Verify package.json .vowen/scripts/** --describe --json and mutating --dry-run/--json contract checks.
+    const pkgDir = makeTempDir()
+    writeFixture(
+      pkgDir,
+      'package.json',
+      JSON.stringify({
+        name: 'fixture',
+        version: '1.0.0',
+        scripts: {
+          'publish:npm': 'node .vowen/scripts/publish/npm.mts',
+        },
+      }),
+    )
+    writeFixture(
+      pkgDir,
+      '.vowen/scripts/publish/npm.mts',
+      'console.log("not json")\n',
+    )
+    const missingContract = checkScriptMetaCoverage(pkgDir)
+    expect(missingContract.ok).toBe(false)
+    expect(
+      missingContract.errors.some(e => e.includes('--describe --json')),
+    ).toBe(true)
+    expect(missingContract.errors.some(e => e.includes('--dry-run'))).toBe(true)
   })
 
   it('enforces bot-config-sync against schema and package.json scripts', () => {

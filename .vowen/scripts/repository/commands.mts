@@ -13,8 +13,65 @@ import { runLockstepReport } from './lockstep-report.mts'
 import { runUpdateStages, type UpdateStage } from './update.mts'
 import { spawnSync } from 'node:child_process'
 import { globSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { basename, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+export const SCRIPT_META = {
+  describe:
+    'Run Vowen-managed repository commands (check, fix, format, lint, test, fuzz, coverage, update, check:publish, check:release).',
+  help: [
+    'Usage: node .vowen/scripts/repository/commands.mts <task> [options]',
+    '',
+    'Tasks: check, fix, format, format:check, lint, lint:fix, test, fuzz, coverage, update, check:publish, check:release',
+    'Options:',
+    '  --dry-run   Preview mutating update stages without executing',
+    '  --json      Emit JSON metadata with --describe or structured JSON output for update',
+    '  --describe  Print script description',
+    '  -h, --help  Show usage',
+  ].join('\n'),
+  category: 'vowen',
+  tags: ['vowen', 'commands', 'check', 'lint', 'format', 'test', 'update'],
+  json: 'native',
+} as const
+
+function readLocalVersion(root: string): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+      version?: unknown
+    }
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
+function handleCommandMetaArgs(args: readonly string[], root: string): boolean {
+  const doubleDash = args.indexOf('--')
+  const control = doubleDash >= 0 ? args.slice(0, doubleDash) : args
+  const wantsDescribe = control.includes('--describe')
+  const wantsHelp = control.includes('-h') || control.includes('--help')
+  if (!wantsDescribe && !wantsHelp) {
+    return false
+  }
+  const json = control.includes('--json')
+  const payload = {
+    name: basename(fileURLToPath(import.meta.url)),
+    version: readLocalVersion(root),
+    description: SCRIPT_META.describe,
+    category: SCRIPT_META.category,
+    tags: [...SCRIPT_META.tags],
+    help: SCRIPT_META.help,
+    json: SCRIPT_META.json,
+  }
+  if (wantsDescribe) {
+    process.stdout.write(`${json ? JSON.stringify(payload) : SCRIPT_META.describe}\n`)
+    return true
+  }
+  process.stdout.write(
+    `${json ? JSON.stringify(payload) : `${SCRIPT_META.describe}\n\n${SCRIPT_META.help}`}\n`,
+  )
+  return true
+}
 
 export type Recipe = string[][]
 export interface CommandConfig {
@@ -203,15 +260,27 @@ export function runCoreTask(
   runCommand = execute,
 ): number {
   if (name === 'update') {
-    if (args.some(arg => arg !== '--dry-run')) {
+    const updateArgs = args[0] === '--' ? args.slice(1) : args
+    if (updateArgs.some(arg => arg !== '--dry-run' && arg !== '--json')) {
       throw new Error(
-        'update accepts only --dry-run; gate bypasses must be configured through the existing policy tooling.',
+        'update accepts only --dry-run and --json; gate bypasses must be configured through the existing policy tooling.',
       )
     }
-    return runUpdateStages(
-      config.updateStages ?? [],
+    const dryRun = updateArgs.includes('--dry-run')
+    const json = updateArgs.includes('--json')
+    const stages = config.updateStages ?? []
+    if (json && dryRun) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, dryRun: true, stages: stages.map(s => s.name) }, null, 2)}\n`,
+      )
+      return 0
+    }
+    const code = runUpdateStages(
+      stages,
       (commands, label) => {
-        console.log(label)
+        if (!json) {
+          console.log(label)
+        }
         return runRecipe(
           label,
           [],
@@ -220,8 +289,14 @@ export function runCoreTask(
           runCommand,
         )
       },
-      args.includes('--dry-run'),
+      dryRun,
     )
+    if (json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: code === 0, dryRun, exitCode: code }, null, 2)}\n`,
+      )
+    }
+    return code
   }
   if (name === 'coverage:run') {
     return runCoverageSuites(root, runCommand)
@@ -255,6 +330,9 @@ export function main(
   args = process.argv.slice(2),
   root = process.cwd(),
 ): number {
+  if (handleCommandMetaArgs(args, root)) {
+    return 0
+  }
   const config: CommandConfig = JSON.parse(
     readFileSync(resolve(root, '.config/repository-commands.json'), 'utf8'),
   )

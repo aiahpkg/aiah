@@ -379,23 +379,166 @@ export function runMetalPublish(
   }
 }
 
+function resolveDefaultAbBase(
+  workflow: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): string {
+  try {
+    const out = runCmd(
+      'gh',
+      [
+        'run',
+        'list',
+        '--workflow',
+        workflow,
+        '--branch',
+        'main',
+        '--status',
+        'completed',
+        '--limit',
+        '20',
+        '--json',
+        'databaseId,conclusion,displayTitle,headSha',
+      ],
+      root,
+    )
+    const runs = JSON.parse(out || '[]') as Array<{
+      databaseId?: number
+      conclusion?: string
+      displayTitle?: string
+    }>
+    const successful = runs.filter(
+      r => r.conclusion === 'success' && typeof r.databaseId === 'number',
+    )
+    const reviewRun = successful.find(r => /review/i.test(r.displayTitle ?? ''))
+    const chosen = reviewRun ?? successful[0]
+    if (chosen?.databaseId) {
+      return String(chosen.databaseId)
+    }
+  } catch {
+    // Fall back to guest.pin commit or origin/main SHA below.
+  }
+  try {
+    const pinSha = runCmd(
+      'git',
+      ['log', '-n', '1', '--format=%H', '--', 'scripts/boot/metal/guest.pin'],
+      root,
+    )
+    if (/^[0-9a-f]{40}$/i.test(pinSha)) {
+      return pinSha
+    }
+  } catch {
+    // Ignore
+  }
+  try {
+    const mainSha = runCmd('git', ['rev-parse', 'origin/main'], root)
+    if (mainSha) {
+      return mainSha
+    }
+  } catch {
+    // Ignore
+  }
+  return 'main'
+}
+
+function resolveDefaultAbHead(
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): string {
+  try {
+    const headSha = runCmd('git', ['rev-parse', 'HEAD'], root)
+    if (headSha) {
+      return headSha
+    }
+  } catch {
+    // Ignore
+  }
+  return 'HEAD'
+}
+
+function resolveWorkflowDispatchRef(
+  refOrId: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): string {
+  if (!/^[0-9a-f]{40}$/i.test(refOrId) && refOrId !== 'HEAD') {
+    return refOrId
+  }
+  try {
+    const branch = runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], root)
+    if (branch && branch !== 'HEAD') {
+      return branch
+    }
+  } catch {
+    // Ignore
+  }
+  return 'main'
+}
+
+function findCompletedReviewRunId(
+  refOrId: string,
+  workflow: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): string | undefined {
+  const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
+  const out = runCmd(
+    'gh',
+    [
+      'run',
+      'list',
+      '--workflow',
+      workflow,
+      refFlag,
+      refOrId,
+      '--status',
+      'completed',
+      '--limit',
+      '10',
+      '--json',
+      'databaseId,conclusion,displayTitle',
+    ],
+    root,
+  )
+  const runs = JSON.parse(out || '[]') as Array<{
+    databaseId?: number
+    conclusion?: string
+    displayTitle?: string
+  }>
+  const successful = runs.filter(
+    r => r.conclusion === 'success' && typeof r.databaseId === 'number',
+  )
+  const chosen =
+    successful.find(r => /review/i.test(r.displayTitle ?? '')) ?? successful[0]
+  return chosen?.databaseId ? String(chosen.databaseId) : undefined
+}
+
 function resolveRunId(
   refOrId: string,
   workflow: string,
   dispatch: boolean,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
-): string {
+): { runId: string; dispatched: boolean } {
   if (/^\d+$/.test(refOrId)) {
-    return refOrId
+    return { runId: refOrId, dispatched: false }
   }
-  if (dispatch) {
-    runCmd(
-      'gh',
-      ['workflow', 'run', workflow, '--ref', refOrId, '-f', 'sweep=review'],
-      root,
+  const existing = findCompletedReviewRunId(refOrId, workflow, runCmd, root)
+  if (existing) {
+    return { runId: existing, dispatched: false }
+  }
+  if (!dispatch) {
+    throw new Error(
+      `No completed ${workflow} run found for commit/ref "${refOrId}" (pass --dispatch to trigger one).`,
     )
   }
+  const dispatchRef = resolveWorkflowDispatchRef(refOrId, runCmd, root)
+  runCmd(
+    'gh',
+    ['workflow', 'run', workflow, '--ref', dispatchRef, '-f', 'sweep=review'],
+    root,
+  )
   const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
   const out = runCmd(
     'gh',
@@ -417,22 +560,22 @@ function resolveRunId(
   const id = runs[0]?.databaseId
   if (!id) {
     throw new Error(
-      `No ${workflow} run found for commit/ref "${refOrId}" (pass --dispatch to trigger one).`,
+      `No ${workflow} run found after dispatching "${dispatchRef}" for "${refOrId}".`,
     )
   }
-  return String(id)
+  return { runId: String(id), dispatched: true }
 }
 
 export function runMetalAb(
   options: {
-    readonly base: string
-    readonly head: string
+    readonly base?: string | undefined
+    readonly head?: string | undefined
     readonly root?: string | undefined
     readonly workflow?: string | undefined
     readonly dispatch?: boolean | undefined
     readonly maxRegressionPct?: number | undefined
     readonly dryRun?: boolean | undefined
-  },
+  } = {},
   deps: MetalCiDeps = {},
 ): MetalAbResult {
   const root = options.root ?? REPO_ROOT
@@ -442,39 +585,54 @@ export function runMetalAb(
   const runCmd = deps.runCmd ?? defaultRunCmd
 
   if (options.dryRun) {
+    const baseRef = options.base ?? 'origin/main'
+    const headRef = options.head ?? 'HEAD'
     return {
       ok: true,
       dryRun: true,
       maxRegressionPct,
-      base: { runId: options.base, isa: 'dry-run' },
-      head: { runId: options.head, isa: 'dry-run' },
+      base: { runId: baseRef, isa: 'dry-run' },
+      head: { runId: headRef, isa: 'dry-run' },
       deltas: [],
       errors: [],
     }
   }
 
-  const baseId = resolveRunId(
-    options.base,
+  const baseTarget =
+    options.base ?? resolveDefaultAbBase(workflow, runCmd, root)
+  const headTarget = options.head ?? resolveDefaultAbHead(runCmd, root)
+  const baseResolved = resolveRunId(
+    baseTarget,
+    workflow,
+    Boolean(options.dispatch && options.base),
+    runCmd,
+    root,
+  )
+  const headResolved = resolveRunId(
+    headTarget,
     workflow,
     Boolean(options.dispatch),
     runCmd,
     root,
   )
-  const headId = resolveRunId(
-    options.head,
-    workflow,
-    Boolean(options.dispatch),
-    runCmd,
-    root,
-  )
-  if (options.dispatch) {
-    runCmd('gh', ['run', 'watch', baseId, '--exit-status'], root)
-    runCmd('gh', ['run', 'watch', headId, '--exit-status'], root)
+  if (baseResolved.dispatched) {
+    runCmd('gh', ['run', 'watch', baseResolved.runId, '--exit-status'], root)
   }
-  const baseLog = runCmd('gh', ['run', 'view', baseId, '--log'], root)
-  const headLog = runCmd('gh', ['run', 'view', headId, '--log'], root)
-  const baseMetrics = parseMetalRunMetrics(baseId, baseLog)
-  const headMetrics = parseMetalRunMetrics(headId, headLog)
+  if (headResolved.dispatched) {
+    runCmd('gh', ['run', 'watch', headResolved.runId, '--exit-status'], root)
+  }
+  const baseLog = runCmd(
+    'gh',
+    ['run', 'view', baseResolved.runId, '--log'],
+    root,
+  )
+  const headLog = runCmd(
+    'gh',
+    ['run', 'view', headResolved.runId, '--log'],
+    root,
+  )
+  const baseMetrics = parseMetalRunMetrics(baseResolved.runId, baseLog)
+  const headMetrics = parseMetalRunMetrics(headResolved.runId, headLog)
   const comparison = compareSameIsaMetrics(
     baseMetrics,
     headMetrics,
@@ -496,13 +654,18 @@ export const SCRIPT_META: ScriptMeta = {
     'Dispatch bare-metal publish-metal workflow + update 6-field guest.pin (`publish`), or compare same-ISA review runs enforcing the >3% regression ceiling (`ab`).',
   help: [
     'Usage:',
-    '  pnpm run metal:publish [--ref <ref>] [--no-watch] [--dry-run] [--json]',
-    '  pnpm run metal:ab -- --base <sha|runId> --head <sha|runId> [--dispatch] [--max-regression <pct>] [--dry-run] [--json]',
+    '  pnpm run metal:publish [--dry-run] [--json]',
+    '  pnpm run metal:ab [--base <sha|runId>] [--head <sha|runId>] [--dispatch] [--dry-run] [--json]',
+    '',
+    'Defaults:',
+    '  metal:publish  Dispatches gemma-boot.yml (sweep=publish-metal) on main and watches to completion.',
+    '  metal:ab       Defaults --base to latest successful review run on main, --head to HEAD, with hard 3% ceiling.',
   ].join('\n'),
   category: 'metal',
   tags: ['metal', 'publish', 'ab', 'benchmark', 'regression', 'pin', 'ci'],
   examples: [
     'pnpm run metal:publish --dry-run --json',
+    'pnpm run metal:ab --dry-run --json',
     'pnpm run metal:ab -- --base 123456 --head 123457 --json',
   ],
   npmScript: 'metal:publish',
@@ -552,11 +715,8 @@ async function main(): Promise<number> {
     options: {
       base: { type: 'string' },
       head: { type: 'string' },
-      ref: { type: 'string', default: 'main' },
       workflow: { type: 'string', default: 'gemma-boot.yml' },
       dispatch: { type: 'boolean', default: false },
-      'no-watch': { type: 'boolean', default: false },
-      'max-regression': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
@@ -566,30 +726,20 @@ async function main(): Promise<number> {
   const subcommand = positionals[0]
   if (subcommand === 'publish') {
     const result = runMetalPublish({
-      ref: values.ref,
+      ref: 'main',
       workflow: values.workflow,
-      watch: !values['no-watch'],
+      watch: true,
       dryRun: values['dry-run'],
     })
     return printPublishResult(result, values.json)
   }
   if (subcommand === 'ab') {
-    if (!values.base || !values.head) {
-      throw new Error(
-        'metal:ab requires both --base <sha|runId> and --head <sha|runId>.',
-      )
-    }
-    const maxReg = values['max-regression']
-      ? Number.parseFloat(values['max-regression'])
-      : DEFAULT_MAX_REGRESSION_PCT
     const result = runMetalAb({
       base: values.base,
       head: values.head,
       workflow: values.workflow,
       dispatch: values.dispatch,
-      maxRegressionPct: Number.isFinite(maxReg)
-        ? maxReg
-        : DEFAULT_MAX_REGRESSION_PCT,
+      maxRegressionPct: DEFAULT_MAX_REGRESSION_PCT,
       dryRun: values['dry-run'],
     })
     return printAbResult(result, values.json)

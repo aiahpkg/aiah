@@ -15,6 +15,8 @@ import {
 } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import process from 'node:process'
+import { parseArgs } from 'node:util'
 import { runInNewContext } from 'node:vm'
 
 import { extractTarGz } from '@socketsecurity/lib-stable/archives/tar'
@@ -138,7 +140,11 @@ export async function preparePackageConsumer(
   return temporaryRoot
 }
 
-export async function checkPackageTypes(consumerRoot: string): Promise<void> {
+export async function checkPackageTypes(
+  consumerRoot: string,
+  quiet = false,
+): Promise<void> {
+  const stdio = quiet ? 'pipe' : 'inherit'
   const tscBin = path.join(
     REPO_ROOT,
     'node_modules',
@@ -171,7 +177,7 @@ export async function checkPackageTypes(consumerRoot: string): Promise<void> {
       path.join(consumerRoot, 'consumer.mts'),
       path.join(consumerRoot, 'browser.mts'),
     ],
-    { cwd: consumerRoot, stdio: 'inherit' },
+    { cwd: consumerRoot, stdio },
   )
   // Verify browser-safe declarations (@aiah/browser, @aiah/core, @aiah/core/bench)
   // compile with zero Node ambient types (prevents leaks like NodeJS.Timeout).
@@ -208,7 +214,7 @@ export async function checkPackageTypes(consumerRoot: string): Promise<void> {
       path.join(consumerRoot, 'browser.mts'),
       browserTypesPath,
     ],
-    { cwd: consumerRoot, stdio: 'inherit' },
+    { cwd: consumerRoot, stdio },
   )
 }
 
@@ -261,16 +267,19 @@ export async function checkBrowserPackage(consumerRoot: string): Promise<void> {
   }
 }
 
-export async function checkPackedPackage(): Promise<PackageCheckResult> {
+export async function checkPackedPackage(
+  options: { readonly quiet?: boolean | undefined } = {},
+): Promise<PackageCheckResult> {
+  const quiet = Boolean(options.quiet)
   await spawn(process.execPath, [path.join(REPO_ROOT, 'scripts/build.mts')], {
     cwd: REPO_ROOT,
-    stdio: 'inherit',
+    stdio: quiet ? 'pipe' : 'inherit',
   })
   const temporaryRoot = await mkdtemp(path.join(os.tmpdir(), 'aiah-package-'))
   try {
     const consumerRoot = await preparePackageConsumer(temporaryRoot)
     await checkPackedSourceExports(consumerRoot)
-    await checkPackageTypes(consumerRoot)
+    await checkPackageTypes(consumerRoot, quiet)
     await spawn(
       process.execPath,
       [path.join(consumerRoot, 'compiled', 'consumer.mjs')],
@@ -286,15 +295,54 @@ export async function checkPackedPackage(): Promise<PackageCheckResult> {
   }
 }
 
-const SCRIPT_META = {
+export const SCRIPT_META = {
   describe:
     'Build and verify the packed package in isolated Node, browser, and TypeScript consumers.',
-  help: 'Usage: pnpm run check:package',
-  json: 'result',
+  help: 'Usage: pnpm run check:package [--json]',
+  category: 'check',
+  tags: ['check', 'package', 'tarball', 'pack', 'exports', 'types', 'browser'],
+  examples: ['pnpm run check:package', 'pnpm run check:package --json'],
+  npmScript: 'check:package',
+  json: 'native',
 } as const
 
+async function main(): Promise<number> {
+  const rawArgs = process.argv.slice(2)
+  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+  const { values } = parseArgs({
+    args,
+    options: {
+      json: { type: 'boolean', default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  })
+  const startedAt = performance.now()
+  try {
+    const result = await checkPackedPackage({ quiet: values.json })
+    const durationMs = Math.round(performance.now() - startedAt)
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: true, ...result, durationMs }, null, 2)}\n`,
+      )
+    } else {
+      process.stdout.write(
+        `Packed package check passed (source, types, runtime, browser in ${durationMs}ms).\n`,
+      )
+    }
+    return 0
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (values.json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, error: message }, null, 2)}\n`,
+      )
+      return 1
+    }
+    throw error
+  }
+}
+
 if (isMainModule(import.meta.url)) {
-  runMain(async () => {
-    await checkPackedPackage()
-  }, SCRIPT_META)
+  void runMain(main, SCRIPT_META)
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  dispatchGitHubRelease,
   type ReleaseApi,
   verifyRelease,
 } from '../../../scripts/release-github.mts'
@@ -156,5 +157,41 @@ describe('GitHub release safeguards', () => {
         verifyRegistry: async pkg => pkg !== '@aiah/browser',
       }),
     ).rejects.toThrow('Package @aiah/browser@1.2.3 is not live on npm yet')
+  })
+
+  it('dispatches release-github.yml locally defaulting to v<package.json.version> and honors --dry-run', () => {
+    const calls: Array<{ cmd: string; args: readonly string[] }> = []
+    const readText = () =>
+      JSON.stringify({ name: '@aiah/core', version: '0.2.3' })
+    const dry = dispatchGitHubRelease(
+      { repo: 'aiahpkg/aiah', dryRun: true },
+      {
+        readText,
+        run: (cmd, args) => {
+          calls.push({ cmd, args })
+          return ''
+        },
+      },
+    )
+    expect(dry.ok).toBe(true)
+    expect(dry.verdict).toBe('dry-run')
+    expect(dry.tag).toBe('v0.2.3')
+    expect(dry.release).toBe(false)
+    expect(calls).toHaveLength(0)
+
+    const live = dispatchGitHubRelease(
+      { repo: 'aiahpkg/aiah', dryRun: false },
+      {
+        readText,
+        run: (cmd, args) => {
+          calls.push({ cmd, args })
+          return ''
+        },
+      },
+    )
+    expect(live.verdict).toBe('dispatched')
+    expect(live.release).toBe(true)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.args).toContain('release=true')
   })
 })

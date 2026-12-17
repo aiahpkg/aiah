@@ -1,6 +1,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, resolve, sep } from 'node:path'
+import { basename, dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+
+export const SCRIPT_META = {
+  describe: 'Generate or update the repository coverage SVG badge.',
+  help: 'Usage: pnpm run coverage:badge [coverage-summary.json]',
+  category: 'test',
+  tags: ['coverage', 'badge', 'svg'],
+  npmScript: 'coverage:badge',
+} as const
 
 import {
   BADGE_ASSET_PATH,
@@ -61,13 +69,46 @@ export function updateCoverageBadge(root: string, reportPath: string): void {
   writeFileSync(readmePath, updated)
 }
 
+function readLocalVersion(root: string): string {
+  try {
+    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+      version?: unknown
+    }
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+}
+
 export function main(args: string[], root = process.cwd()): void {
-  if (args.length > 1 || args[0]?.startsWith('-')) {
+  const normalized = args[0] === '--' ? args.slice(1) : args
+  if (
+    normalized.includes('--describe') ||
+    normalized.includes('-h') ||
+    normalized.includes('--help')
+  ) {
+    const json = normalized.includes('--json')
+    const payload = {
+      name: basename(fileURLToPath(import.meta.url)),
+      version: readLocalVersion(root),
+      description: SCRIPT_META.describe,
+      category: SCRIPT_META.category,
+      tags: [...SCRIPT_META.tags],
+      npmScript: SCRIPT_META.npmScript,
+      help: SCRIPT_META.help,
+    }
+    const text = normalized.includes('--describe')
+      ? SCRIPT_META.describe
+      : `${SCRIPT_META.describe}\n\n${SCRIPT_META.help}`
+    process.stdout.write(`${json ? JSON.stringify(payload) : text}\n`)
+    return
+  }
+  if (normalized.length > 1 || normalized[0]?.startsWith('-')) {
     throw new Error(
       'Usage: node .vowen/scripts/coverage/badge.mts [coverage-summary.json]',
     )
   }
-  updateCoverageBadge(root, args[0] ?? 'coverage/coverage-summary.json')
+  updateCoverageBadge(root, normalized[0] ?? 'coverage/coverage-summary.json')
 }
 
 if (

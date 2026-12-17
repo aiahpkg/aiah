@@ -8,7 +8,7 @@
 | ---------------------------- | ----------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Run full check suite         | `pnpm run check`                                | —        | Run format:check, lint, typecheck, typecheck:scripts, check:codify, test, and build in sequence.                                                                                                                                            |
 | Enforce codify checks        | `pnpm run check:codify`                         | `--json` | Enforce all 13 Aiah codify guardrails (weight pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows, hooks integrity, and sibling ISA parity). |
-| Run isolated npm smoke       | `pnpm run check:npm-smoke`                      | `--json` | Install @aiah/{core,node,browser} into an isolated temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser .d.mts compilation.                                                                                      |
+| Run isolated npm smoke       | `pnpm run check:npm-smoke`                      | `--json` | Install published @aiah/{core,node,browser} from live npm registry into an isolated temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser .d.mts compilation (exit 69 if quarantined).                            |
 | Validate packed tarballs     | `pnpm run check:package`                        | `--json` | Build and verify the packed package in isolated Node, browser, and TypeScript consumers.                                                                                                                                                    |
 | Run WebGPU WGSL smoke        | `pnpm run check:webgpu`                         | `--json` | Compile all WebGPU WGSL shader variants in headless Chrome Metal-3, run float64 + sentinel parity and GB/s benchmark (exit 69 if WebGPU unavailable).                                                                                       |
 | Scaffold new codify rule     | `pnpm run codify:new`                           | `--json` | Scaffold a new check:codify guardrail rule and matching unit test stub in one command.                                                                                                                                                      |
@@ -58,26 +58,29 @@
 
 ## Release & Publish
 
-| Action                    | Command                                | JSON     | Description                                                                                                            |
-| ------------------------- | -------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Preflight npm publish     | `pnpm run check:publish`               | —        | Run Vowen local npm publish preflight against .config/publish.json and package.json.                                   |
-| Preflight GitHub release  | `pnpm run check:release`               | —        | Validate .config/release.json tag, assets, and version lockstep with package.json.                                     |
-| List staged npm releases  | `pnpm run npm:staged`                  | —        | List pending staged npm package releases awaiting approval.                                                            |
-| Prepublish gate           | `pnpm run prepublishOnly`              | —        | Lifecycle hook running full check and packed-package verification before publish.                                      |
-| Orchestrate npm publish   | `pnpm run publish:npm`                 | —        | Run OIDC staged npm publish orchestrator with auto-resume journal support.                                             |
-| Verify GitHub release     | `pnpm run release:github`              | —        | Run GitHub release provenance preflight and npm registry verification.                                                 |
-| Check release/bump status | `pnpm run release:status`              | `--json` | Compare live npm versions, package.json, git log since last tag, and active publish journal to emit a release verdict. |
-| Ci prebake workflow       | `node scripts/ci/prebake-workflow.mts` | —        | CI helper for smolmaxxing-prebake.yml: verify cached runtime/validation state and publish GHCR runtime images.         |
-| Ci publish npm            | `node scripts/ci/publish-npm.mts`      | —        | CI helper for publish-npm.yml: stage-publish workspace packages and create/verify the GitHub release tag.              |
-| Ci release github         | `node scripts/ci/release-github.mts`   | —        | CI helper for release-github.yml: resolve release tag/SHA target and publish GitHub releases.                          |
+| Action                         | Command                                | JSON     | Description                                                                                                                     |
+| ------------------------------ | -------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Preflight npm publish          | `pnpm run check:publish`               | —        | Run Vowen local npm publish preflight against .config/publish.json and package.json.                                            |
+| Preflight GitHub release       | `pnpm run check:release`               | —        | Validate .config/release.json tag, assets, and version lockstep with package.json.                                              |
+| Approve staged npm releases    | `pnpm run npm:approve`                 | `--json` | Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.                      |
+| List staged npm releases       | `pnpm run npm:staged`                  | `--json` | Merge local publish journal pending stages with live pnpm stage list (with graceful 401 handling).                              |
+| Prepublish gate                | `pnpm run prepublishOnly`              | —        | Lifecycle hook running full check and packed-package verification before publish.                                               |
+| Orchestrate npm publish        | `pnpm run publish:npm`                 | `--json` | Run OIDC staged npm publish orchestrator with auto-resume journal support.                                                      |
+| Publish major npm release      | `pnpm run publish:npm:major`           | `--json` | Run OIDC staged npm publish orchestrator targeting the next major version.                                                      |
+| Publish minor npm release      | `pnpm run publish:npm:minor`           | `--json` | Run OIDC staged npm publish orchestrator targeting the next minor version.                                                      |
+| Dispatch/verify GitHub release | `pnpm run release:github`              | `--json` | Dispatch release-github.yml locally (defaulting to v<package.json.version>) or run CI release provenance preflight/write-check. |
+| Check release/bump status      | `pnpm run release:status`              | `--json` | Compare live npm versions, package.json, git log since last tag, and active publish journal to emit a release verdict.          |
+| Ci prebake workflow            | `node scripts/ci/prebake-workflow.mts` | —        | CI helper for smolmaxxing-prebake.yml: verify cached runtime/validation state and publish GHCR runtime images.                  |
+| Ci publish npm                 | `node scripts/ci/publish-npm.mts`      | `--json` | CI helper for publish-npm.yml: stage-publish workspace packages and create/verify the GitHub release tag.                       |
+| Ci release github              | `node scripts/ci/release-github.mts`   | `--json` | CI helper for release-github.yml: resolve release tag/SHA target and publish GitHub releases.                                   |
 
 ## Vowen
 
-| Action                   | Command               | JSON | Description                                                                           |
-| ------------------------ | --------------------- | ---- | ------------------------------------------------------------------------------------- |
-| Run gated update stages  | `pnpm run update`     | —    | Run gated dependency and Vowen update stages (supports --dry-run).                    |
-| Preview Vowen sync plan  | `pnpm run vowen:plan` | —    | Run the adjacent Vowen CLI against Aiah (plan, inline, and sync repository commands). |
-| Apply Vowen command sync | `pnpm run vowen:sync` | —    | Run the adjacent Vowen CLI against Aiah (plan, inline, and sync repository commands). |
+| Action                   | Command               | JSON     | Description                                                                   |
+| ------------------------ | --------------------- | -------- | ----------------------------------------------------------------------------- |
+| Run gated update stages  | `pnpm run update`     | `--json` | Run gated dependency and Vowen update stages (supports --dry-run and --json). |
+| Preview Vowen sync plan  | `pnpm run vowen:plan` | —        | Preview pending Vowen repository command updates without modifying files.     |
+| Apply Vowen command sync | `pnpm run vowen:sync` | —        | Apply reviewed Vowen repository/commands updates into the repository.         |
 
 ## Setup & Hooks
 
@@ -110,9 +113,9 @@
 
 | Action                           | Command                                             | JSON     | Description                                                                                                                                                                     |
 | -------------------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compare same-ISA metal A/B       | `pnpm run metal:ab`                                 | `--json` | Dispatch bare-metal publish-metal workflow + update 6-field guest.pin (`publish`), or compare same-ISA review runs enforcing the >3% regression ceiling (`ab`).                 |
+| Compare same-ISA metal A/B       | `pnpm run metal:ab`                                 | `--json` | Dispatch/compare same-ISA bare-metal review runs enforcing the >3% regression ceiling.                                                                                          |
 | Audit bare-metal ELFs            | `pnpm run metal:audit`                              | `--json` | Cross-compile bare-metal qwen35/gemma4/moe ELFs, verify .bss < 56 MiB, 0 cross-family symbols, 0 hot-loop YMM/ZMM spills via llvm-objdump, and run IEEE-754 parity.             |
-| Publish metal guest & pin        | `pnpm run metal:publish`                            | `--json` | Dispatch bare-metal publish-metal workflow + update 6-field guest.pin (`publish`), or compare same-ISA review runs enforcing the >3% regression ceiling (`ab`).                 |
+| Publish metal guest & pin        | `pnpm run metal:publish`                            | `--json` | Dispatch publish-metal workflow, update 6-field guest.pin, and verify pin coupling.                                                                                             |
 | Boot metal build release         | `node scripts/boot/metal/build/release.mts`         | —        | Cross-compile and stage the freestanding bare-metal guest kernel ELF for qwen35, gemma4, or moe.                                                                                |
 | Boot metal build tokenizer       | `node scripts/boot/metal/build/tokenizer.mts`       | —        | Build the native host tokenizer executable for the bare-metal guest.                                                                                                            |
 | Boot metal check gemma4          | `node scripts/boot/metal/check/gemma4.mts`          | —        | Run real-GGUF Gemma 4 E2B bare-metal KVM throughput and 0-ULP parity verification.                                                                                              |

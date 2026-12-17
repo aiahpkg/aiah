@@ -199,8 +199,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'check',
     action: 'Run isolated npm smoke',
     description:
-      'Install @aiah/{core,node,browser} into an isolated temp consumer and check ESM imports, aiah --help, and zero-@types/node browser types.',
-    tags: ['check', 'npm', 'smoke', 'tarball', 'browser', 'types', 'cli'],
+      'Install published @aiah/{core,node,browser} from live npm registry into an isolated temp consumer and verify ESM imports, aiah --help, and zero-@types/node browser types (exit 69 if quarantined).',
+    tags: ['check', 'npm', 'smoke', 'registry', 'browser', 'types', 'cli'],
     supportsJson: true,
   },
   'check:package': {
@@ -317,11 +317,21 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['metal', 'publish', 'ghcr', 'pin', 'oci'],
     supportsJson: true,
   },
+  'npm:approve': {
+    category: 'release',
+    action: 'Approve staged npm releases',
+    description:
+      'Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.',
+    tags: ['npm', 'approve', 'stage', 'publish', '2fa', 'journal'],
+    supportsJson: true,
+  },
   'npm:staged': {
     category: 'release',
     action: 'List staged npm releases',
-    description: 'List pending staged npm package releases awaiting approval.',
-    tags: ['npm', 'stage', 'staged', 'publish', 'approve'],
+    description:
+      'Merge local publish journal pending stages with live pnpm stage list (with graceful 401 handling).',
+    tags: ['npm', 'stage', 'staged', 'publish', 'approve', 'journal'],
+    supportsJson: true,
   },
   'perf:footprint': {
     category: 'perf',
@@ -344,13 +354,31 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Run OIDC staged npm publish orchestrator with auto-resume journal support.',
     tags: ['publish', 'npm', 'release', 'oidc', 'journal'],
+    supportsJson: true,
+  },
+  'publish:npm:major': {
+    category: 'release',
+    action: 'Publish major npm release',
+    description:
+      'Run OIDC staged npm publish orchestrator targeting the next major version.',
+    tags: ['publish', 'npm', 'release', 'major', 'oidc', 'journal'],
+    supportsJson: true,
+  },
+  'publish:npm:minor': {
+    category: 'release',
+    action: 'Publish minor npm release',
+    description:
+      'Run OIDC staged npm publish orchestrator targeting the next minor version.',
+    tags: ['publish', 'npm', 'release', 'minor', 'oidc', 'journal'],
+    supportsJson: true,
   },
   'release:github': {
     category: 'release',
-    action: 'Verify GitHub release',
+    action: 'Dispatch/verify GitHub release',
     description:
-      'Run GitHub release provenance preflight and npm registry verification.',
-    tags: ['release', 'github', 'provenance', 'tag'],
+      'Dispatch release-github.yml locally (defaulting to v<package.json.version>) or run CI provenance preflight/write-check.',
+    tags: ['release', 'github', 'provenance', 'tag', 'dispatch'],
+    supportsJson: true,
   },
   'release:status': {
     category: 'release',
@@ -425,8 +453,9 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'vowen',
     action: 'Run gated update stages',
     description:
-      'Run gated dependency and Vowen update stages (supports --dry-run).',
+      'Run gated dependency and Vowen update stages (supports --dry-run and --json).',
     tags: ['update', 'vowen', 'dependencies', 'upgrade'],
+    supportsJson: true,
   },
   'vowen:plan': {
     category: 'vowen',
@@ -745,6 +774,41 @@ function mergeTags(
   ].toSorted()
 }
 
+function isSharedMultiCommandEntry(
+  name: string,
+  rawCommand: string,
+  scriptFile: string | undefined,
+  staticMeta: StaticScriptMeta | undefined,
+): boolean {
+  if (!scriptFile) {
+    return false
+  }
+  const tokens = rawCommand.trim().split(/\s+/).filter(Boolean)
+  if (tokens.length > 2) {
+    return true
+  }
+  return Boolean(staticMeta?.npmScript && staticMeta.npmScript !== name)
+}
+
+function buildSharedBuiltinDetails(
+  builtin: BuiltinScriptInfo,
+  usage: string | undefined,
+): {
+  category: ScriptCategory
+  action: string
+  description: string
+  usage: string | undefined
+  supportsJson: boolean
+} {
+  return {
+    category: builtin.category,
+    action: builtin.action,
+    description: capitalizeSentence(builtin.description),
+    usage,
+    supportsJson: Boolean(builtin.supportsJson),
+  }
+}
+
 function resolveEntryDetails(
   name: string,
   rawCommand: string,
@@ -780,13 +844,11 @@ function buildPackageEntry(
   const scriptFile = extractNodeScriptTarget(rawCommand)
   const staticMeta = readStaticMetaIfPresent(root, scriptFile)
   const builtin = BUILTIN_PACKAGE_SCRIPTS[name]
-  const details = resolveEntryDetails(
-    name,
-    rawCommand,
-    scriptFile,
-    staticMeta,
-    builtin,
-  )
+  const details =
+    builtin &&
+    isSharedMultiCommandEntry(name, rawCommand, scriptFile, staticMeta)
+      ? buildSharedBuiltinDetails(builtin, staticMeta?.help)
+      : resolveEntryDetails(name, rawCommand, scriptFile, staticMeta, builtin)
   const entry: CatalogEntry = {
     id: name,
     command: `pnpm run ${name}`,
@@ -1127,7 +1189,11 @@ function verifyPackageScriptTargets(
       )
       continue
     }
-    if (target.startsWith('scripts/') || target.startsWith('test/scripts/')) {
+    if (
+      target.startsWith('scripts/') ||
+      target.startsWith('test/scripts/') ||
+      target.startsWith('.vowen/scripts/')
+    ) {
       const meta = extractStaticScriptMeta(readFileSync(fullTarget, 'utf8'))
       if (!meta?.describe) {
         errors.push(
@@ -1270,6 +1336,81 @@ async function smokeCheckSingleScript(
   }
 }
 
+const MUTATING_CONTRACT_CATEGORIES = new Set<string>([
+  'release',
+  'publish',
+  'metal',
+  'bot',
+  'sync',
+])
+
+const READ_ONLY_CONTRACT_SCRIPT_RE =
+  /^(?:check:|prepublish)|:(?:status|staged|audit|plan)$/
+
+export function isMutatingContractEntry(entry: CatalogEntry): boolean {
+  return (
+    entry.source === 'package.json' &&
+    Boolean(entry.scriptFile) &&
+    MUTATING_CONTRACT_CATEGORIES.has(entry.category) &&
+    !READ_ONLY_CONTRACT_SCRIPT_RE.test(entry.id)
+  )
+}
+
+function splitNodeScriptCommand(rawCommand: string): string[] | undefined {
+  const tokens = rawCommand.trim().split(/\s+/).filter(Boolean)
+  if (tokens[0] !== 'node' || !tokens[1]) {
+    return undefined
+  }
+  return tokens.slice(1)
+}
+
+async function smokeCheckMutatingDryRun(
+  root: string,
+  entry: CatalogEntry,
+): Promise<ScriptSmokeCheckItem> {
+  const startedAt = performance.now()
+  const label = `${entry.id} (--dry-run --json)`
+  const nodeArgs = splitNodeScriptCommand(entry.rawCommand)
+  if (!nodeArgs) {
+    return {
+      scriptFile: label,
+      ok: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: `Unable to parse node command for ${entry.id}: ${entry.rawCommand}`,
+    }
+  }
+  try {
+    const [target, ...rest] = nodeArgs
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [path.resolve(root, target!), ...rest, '--dry-run', '--json'],
+      { cwd: root, encoding: 'utf8', timeout: 15_000 },
+    )
+    const parsed = JSON.parse(stdout.trim()) as { ok?: unknown }
+    if (parsed.ok !== true) {
+      return {
+        scriptFile: label,
+        ok: false,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: `--dry-run --json did not return ok=true.`,
+      }
+    }
+    return {
+      scriptFile: label,
+      ok: true,
+      durationMs: Math.round(performance.now() - startedAt),
+      name: entry.id,
+    }
+  } catch (error) {
+    return {
+      scriptFile: label,
+      ok: false,
+      durationMs: Math.round(performance.now() - startedAt),
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
 export async function smokeCheckCatalogScripts(
   root = REPO_ROOT,
   concurrency = 8,
@@ -1279,7 +1420,11 @@ export async function smokeCheckCatalogScripts(
   const scriptFiles = [
     ...new Set(
       report.entries
-        .filter(e => e.hasScriptMeta && e.scriptFile)
+        .filter(
+          e =>
+            Boolean(e.scriptFile) &&
+            (e.source === 'package.json' || e.hasScriptMeta),
+        )
         .map(e => e.scriptFile!),
     ),
   ].toSorted()
@@ -1289,6 +1434,15 @@ export async function smokeCheckCatalogScripts(
     const batch = scriptFiles.slice(i, i + concurrency)
     const batchResults = await Promise.all(
       batch.map(file => smokeCheckSingleScript(root, file)),
+    )
+    results.push(...batchResults)
+  }
+
+  const mutatingEntries = report.entries.filter(isMutatingContractEntry)
+  for (let i = 0; i < mutatingEntries.length; i += concurrency) {
+    const batch = mutatingEntries.slice(i, i + concurrency)
+    const batchResults = await Promise.all(
+      batch.map(entry => smokeCheckMutatingDryRun(root, entry)),
     )
     results.push(...batchResults)
   }

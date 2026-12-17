@@ -1,10 +1,15 @@
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, globSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 
 import { isMap, isScalar, isSeq, LineCounter, parseDocument } from 'yaml'
 
-import { extractStaticScriptMeta } from '../catalog.mts'
+import {
+  buildScriptCatalog,
+  extractNodeScriptTarget,
+  extractStaticScriptMeta,
+  isMutatingContractEntry,
+} from '../catalog.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 import type { CodifyCheckResult } from './codify.mts'
 
@@ -59,6 +64,143 @@ export function isRunnableScriptSource(source: string): boolean {
   )
 }
 
+function verifyNodeEntrypointDescribeJson(
+  root: string,
+  scriptFile: string,
+  errors: string[],
+): void {
+  const fullPath = path.resolve(root, scriptFile)
+  if (!existsSync(fullPath)) {
+    errors.push(
+      `package.json references missing node script entrypoint: ${scriptFile}`,
+    )
+    return
+  }
+  const res = spawnSync(process.execPath, [fullPath, '--describe', '--json'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 15_000,
+  })
+  if (res.status !== 0) {
+    errors.push(
+      `${scriptFile} failed \`--describe --json\` (exit ${res.status ?? 'null'}): ${(res.stderr || res.stdout || '').trim().slice(0, 160)}`,
+    )
+    return
+  }
+  try {
+    const parsed = JSON.parse((res.stdout || '').trim()) as {
+      name?: unknown
+      version?: unknown
+      description?: unknown
+    }
+    if (
+      typeof parsed.name !== 'string' ||
+      typeof parsed.version !== 'string' ||
+      typeof parsed.description !== 'string' ||
+      parsed.description.trim().length === 0
+    ) {
+      errors.push(
+        `${scriptFile} \`--describe --json\` output is missing non-empty name, version, or description.`,
+      )
+    }
+  } catch {
+    errors.push(
+      `${scriptFile} \`--describe --json\` did not emit valid JSON on stdout.`,
+    )
+  }
+}
+
+function verifyMutatingScriptContract(
+  root: string,
+  scriptId: string,
+  scriptFile: string,
+  rawCommand: string,
+  errors: string[],
+): void {
+  const fullPath = path.resolve(root, scriptFile)
+  if (!existsSync(fullPath)) {
+    return
+  }
+  const source = readFileSync(fullPath, 'utf8')
+  const meta = extractStaticScriptMeta(source)
+  if (!meta?.json) {
+    errors.push(
+      `Mutating package.json script "${scriptId}" (${scriptFile}) must declare SCRIPT_META.json ("native" or "result").`,
+    )
+  }
+  if (
+    !source.includes('dry-run') &&
+    !(meta?.help ?? '').includes('--dry-run')
+  ) {
+    errors.push(
+      `Mutating package.json script "${scriptId}" (${scriptFile}) must support --dry-run.`,
+    )
+  }
+  const tokens = rawCommand.trim().split(/\s+/).filter(Boolean)
+  const restArgs = tokens.slice(2)
+  const res = spawnSync(
+    process.execPath,
+    [fullPath, ...restArgs, '--dry-run', '--json'],
+    { cwd: root, encoding: 'utf8', timeout: 15_000 },
+  )
+  if (res.status !== 0) {
+    errors.push(
+      `Mutating package.json script "${scriptId}" failed \`--dry-run --json\` (exit ${res.status ?? 'null'}): ${(res.stderr || res.stdout || '').trim().slice(0, 160)}`,
+    )
+    return
+  }
+  try {
+    const parsed = JSON.parse((res.stdout || '').trim()) as { ok?: unknown }
+    if (parsed.ok !== true) {
+      errors.push(
+        `Mutating package.json script "${scriptId}" \`--dry-run --json\` did not return ok=true.`,
+      )
+    }
+  } catch {
+    errors.push(
+      `Mutating package.json script "${scriptId}" \`--dry-run --json\` did not emit valid JSON.`,
+    )
+  }
+}
+
+function checkPackageJsonScriptContracts(
+  root: string,
+  errors: string[],
+): { packageTargetsChecked: number; mutatingChecked: number } {
+  const pkgPath = path.resolve(root, 'package.json')
+  if (!existsSync(pkgPath)) {
+    return { packageTargetsChecked: 0, mutatingChecked: 0 }
+  }
+  const pkg = readJson<{ scripts?: Record<string, string> }>(pkgPath)
+  const scripts = pkg.scripts ?? {}
+  const uniqueTargets = new Set<string>()
+  for (const cmd of Object.values(scripts)) {
+    const target = extractNodeScriptTarget(cmd)
+    if (target) {
+      uniqueTargets.add(target)
+    }
+  }
+  for (const target of [...uniqueTargets].toSorted()) {
+    verifyNodeEntrypointDescribeJson(root, target, errors)
+  }
+
+  const catalog = buildScriptCatalog(root)
+  const mutatingEntries = catalog.entries.filter(isMutatingContractEntry)
+  for (const entry of mutatingEntries) {
+    verifyMutatingScriptContract(
+      root,
+      entry.id,
+      entry.scriptFile!,
+      entry.rawCommand,
+      errors,
+    )
+  }
+  return {
+    packageTargetsChecked: uniqueTargets.size,
+    mutatingChecked: mutatingEntries.length,
+  }
+}
+
 export function checkScriptMetaCoverage(root = REPO_ROOT): CodifyCheckResult {
   const errors: string[] = []
   const files = globSync('scripts/**/*.mts', { cwd: root }).toSorted()
@@ -87,12 +229,15 @@ export function checkScriptMetaCoverage(root = REPO_ROOT): CodifyCheckResult {
     }
   }
 
+  const { packageTargetsChecked, mutatingChecked } =
+    checkPackageJsonScriptContracts(root, errors)
+
   return {
     id: 'script-meta-coverage',
     ok: errors.length === 0,
     summary:
       errors.length === 0
-        ? `All ${runnableCount} runnable CLI script(s) use runMain and define static SCRIPT_META.`
+        ? `All ${runnableCount} runnable CLI script(s), ${packageTargetsChecked} package.json node entrypoint(s), and ${mutatingChecked} mutating CLI contract(s) verified.`
         : `${errors.length} script-meta coverage violation(s).`,
     errors,
   }
