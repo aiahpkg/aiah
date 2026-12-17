@@ -314,24 +314,26 @@ describe('WebGPU Qwen3.5 shaders and autoregressive decode loop', () => {
   it('builds attention, DeltaNet, conv1d, SwiGLU, residual add, and argmax WGSL shaders', () => {
     const attention = buildAttentionShader()
     expect(attention).toContain('use_gate')
-    // Must stride over head_dim in chunks of workgroup_size(64) so head_dim > 64 (e.g. 256/512) writes every output lane.
+    // Cooperative shared-memory GQA: uniform workgroup-level early return + 64-lane shared_dot reduction + online softmax across 512-dim tiles (0 redundant q·k recomputes for head_dim <= 512).
     expect(attention).toContain('@workgroup_size(64)')
+    expect(attention).toContain('var<workgroup> shared_dot: array<f32, 64>;')
+    expect(attention).toContain('if (head >= params.num_heads) { return; }')
+    expect(attention).not.toContain('lid.x >= params.head_dim')
+    expect(attention).toContain('workgroupBarrier()')
     expect(attention).toContain(
-      'if (head >= params.num_heads || lid.x >= params.head_dim) { return; }',
+      'let rescale = select(exp(min(max_score - new_max, 0.0)), 0.0, is_first);',
     )
-    expect(attention).toContain(
-      'for (var d = lid.x; d < params.head_dim; d = d + 64u)',
-    )
-    expect(attention).not.toContain('workgroupBarrier()')
-    // Verify the 64-lane stride loop visits every dimension 0..head_dim-1 exactly once across all head_dim values.
-    for (const headDim of [16, 64, 80, 256, 512]) {
+    // Verify the 512-dim tiled 64-lane x 8-slot traversal visits every dimension 0..head_dim-1 exactly once across all head_dim values (including <64 and >512).
+    for (const headDim of [16, 64, 80, 256, 512, 1024]) {
       const visits = Array.from({ length: headDim }, () => 0)
-      for (let lid = 0; lid < 64; lid++) {
-        if (lid >= headDim) {
-          continue
-        }
-        for (let d = lid; d < headDim; d += 64) {
-          visits[d] = (visits[d] ?? 0) + 1
+      for (let dBlock = 0; dBlock < headDim; dBlock += 512) {
+        for (let lid = 0; lid < 64; lid++) {
+          for (let s = 0; s < 8; s++) {
+            const d = dBlock + s * 64 + lid
+            if (d < headDim) {
+              visits[d] = (visits[d] ?? 0) + 1
+            }
+          }
         }
       }
       expect(visits.every(count => count === 1)).toBe(true)

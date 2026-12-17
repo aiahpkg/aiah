@@ -375,17 +375,32 @@ moe_dot_f32_avx512(const float *w, const float *x, unsigned width) {
 
 __attribute__((target("avx2,fma"))) static float
 moe_dot_f32_avx2(const float *w, const float *x, unsigned width) {
-  __m256 a0 = _mm256_setzero_ps();
-  __m256 a1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with moe_dot_f32_avx512).
+  __m256 a0_lo = _mm256_setzero_ps();
+  __m256 a0_hi = _mm256_setzero_ps();
+  __m256 a1_lo = _mm256_setzero_ps();
+  __m256 a1_hi = _mm256_setzero_ps();
   unsigned i = 0u;
-  for (; i + 16u <= width; i += 16u) {
-    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
-    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8u),
-                         _mm256_loadu_ps(x + i + 8u), a1);
+  for (; i + 32u <= width; i += 32u) {
+    a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 0u),
+                            _mm256_loadu_ps(x + i + 0u), a0_lo);
+    a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8u),
+                            _mm256_loadu_ps(x + i + 8u), a0_hi);
+    a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 16u),
+                            _mm256_loadu_ps(x + i + 16u), a1_lo);
+    a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 24u),
+                            _mm256_loadu_ps(x + i + 24u), a1_hi);
   }
-  for (; i + 8u <= width; i += 8u)
-    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(w + i), _mm256_loadu_ps(x + i), a0);
-  float sum = hsum8_ps_core(_mm256_add_ps(a0, a1));
+  for (; i + 16u <= width; i += 16u) {
+    a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 0u),
+                            _mm256_loadu_ps(x + i + 0u), a0_lo);
+    a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(w + i + 8u),
+                            _mm256_loadu_ps(x + i + 8u), a0_hi);
+  }
+  __m256 s_lo = _mm256_add_ps(a0_lo, a1_lo);
+  __m256 s_hi = _mm256_add_ps(a0_hi, a1_hi);
+  float sum = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; i < width; i++)
     sum += w[i] * x[i];
   return sum;
@@ -415,21 +430,34 @@ moe_dot_f16_avx512(const uint16_t *w, const float *x, unsigned width) {
 
 __attribute__((target("avx2,fma,f16c"))) static float
 moe_dot_f16_avx2(const uint16_t *w, const float *x, unsigned width) {
-  __m256 a0 = _mm256_setzero_ps();
-  __m256 a1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with moe_dot_f16_avx512).
+  __m256 a0_lo = _mm256_setzero_ps();
+  __m256 a0_hi = _mm256_setzero_ps();
+  __m256 a1_lo = _mm256_setzero_ps();
+  __m256 a1_hi = _mm256_setzero_ps();
   unsigned i = 0u;
+  for (; i + 32u <= width; i += 32u) {
+    __m256 w0l = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 0u)));
+    __m256 w0h = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8u)));
+    __m256 w1l =
+        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 16u)));
+    __m256 w1h =
+        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 24u)));
+    a0_lo = _mm256_fmadd_ps(w0l, _mm256_loadu_ps(x + i + 0u), a0_lo);
+    a0_hi = _mm256_fmadd_ps(w0h, _mm256_loadu_ps(x + i + 8u), a0_hi);
+    a1_lo = _mm256_fmadd_ps(w1l, _mm256_loadu_ps(x + i + 16u), a1_lo);
+    a1_hi = _mm256_fmadd_ps(w1h, _mm256_loadu_ps(x + i + 24u), a1_hi);
+  }
   for (; i + 16u <= width; i += 16u) {
-    __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i)));
-    __m256 w1 =
-        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8u)));
-    a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), a0);
-    a1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + i + 8u), a1);
+    __m256 w0l = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 0u)));
+    __m256 w0h = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i + 8u)));
+    a0_lo = _mm256_fmadd_ps(w0l, _mm256_loadu_ps(x + i + 0u), a0_lo);
+    a0_hi = _mm256_fmadd_ps(w0h, _mm256_loadu_ps(x + i + 8u), a0_hi);
   }
-  for (; i + 8u <= width; i += 8u) {
-    __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(w + i)));
-    a0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x + i), a0);
-  }
-  float sum = hsum8_ps_core(_mm256_add_ps(a0, a1));
+  __m256 s_lo = _mm256_add_ps(a0_lo, a1_lo);
+  __m256 s_hi = _mm256_add_ps(a0_hi, a1_hi);
+  float sum = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; i < width; i++)
     sum += half_value[w[i]] * x[i];
   return sum;
@@ -458,7 +486,7 @@ static void moe_matvec_fp_range(Tensor t, const float *in_base,
       }
       return;
     }
-    if (use_avx2 && use_fma && width >= 16u) {
+    if (use_avx2 && use_fma && width >= 32u) {
       for (unsigned r = start; r < end; r++) {
         const float *w = (const float *)(base + (size_t)r * row_bytes);
         unsigned col = r - out_row_base;
@@ -496,7 +524,7 @@ static void moe_matvec_fp_range(Tensor t, const float *in_base,
       }
       return;
     }
-    if (use_avx2 && use_fma && use_f16c && width >= 16u) {
+    if (use_avx2 && use_fma && use_f16c && width >= 32u) {
       for (unsigned r = start; r < end; r++) {
         const uint16_t *w = (const uint16_t *)(base + (size_t)r * row_bytes);
         unsigned col = r - out_row_base;
@@ -1392,15 +1420,21 @@ moe_attn_head_compute_avx512(const float *__restrict__ qh,
 
 __attribute__((noinline, target("avx2,fma"))) static float
 moe_exp_sub_sum_avx2(float *__restrict__ scores, unsigned len, float max_s) {
+  // 2x8-wide stride-16 loop emulates the exact 16-wide AVX-512 reduction tree
+  // and tail boundary (0-ULP bit-exact with AVX-512 softmax loop).
   __m256 vmax = _mm256_set1_ps(max_s);
-  __m256 vsum = _mm256_setzero_ps();
+  __m256 vsum_lo = _mm256_setzero_ps();
+  __m256 vsum_hi = _mm256_setzero_ps();
   unsigned t = 0u;
-  for (; t + 8u <= len; t += 8u) {
-    __m256 w = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + t), vmax));
-    _mm256_storeu_ps(scores + t, w);
-    vsum = _mm256_add_ps(vsum, w);
+  for (; t + 16u <= len; t += 16u) {
+    __m256 wl = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + t + 0u), vmax));
+    __m256 wh = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + t + 8u), vmax));
+    _mm256_storeu_ps(scores + t + 0u, wl);
+    _mm256_storeu_ps(scores + t + 8u, wh);
+    vsum_lo = _mm256_add_ps(vsum_lo, wl);
+    vsum_hi = _mm256_add_ps(vsum_hi, wh);
   }
-  float sum_exp = hsum8_ps_core(vsum);
+  float sum_exp = hsum8_ps_core(_mm256_add_ps(vsum_lo, vsum_hi));
   for (; t < len; t++) {
     float e = exponential(scores[t] - max_s);
     scores[t] = e;
@@ -1422,21 +1456,38 @@ moe_attn_head_compute_avx2(const float *__restrict__ qh,
     const uint16_t *kt = k_head_base + (size_t)t * head_dim;
     if (t + 2u < len)
       __builtin_prefetch(kt + (size_t)2u * head_dim, 0, 1);
-    __m256 a0 = _mm256_setzero_ps();
-    __m256 a1 = _mm256_setzero_ps();
+    // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+    // (0-ULP bit-exact with moe_attn_head_compute_avx512).
+    __m256 a0_lo = _mm256_setzero_ps();
+    __m256 a0_hi = _mm256_setzero_ps();
+    __m256 a1_lo = _mm256_setzero_ps();
+    __m256 a1_hi = _mm256_setzero_ps();
     unsigned d = 0u;
-    for (; d + 16u <= head_dim; d += 16u) {
-      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
-      __m256 k1 =
+    for (; d + 32u <= head_dim; d += 32u) {
+      __m256 k0l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 0u)));
+      __m256 k0h =
           _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
-      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k1, a1);
+      __m256 k1l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 16u)));
+      __m256 k1h =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 24u)));
+      a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 0u), k0l, a0_lo);
+      a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k0h, a0_hi);
+      a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 16u), k1l, a1_lo);
+      a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 24u), k1h, a1_hi);
     }
-    for (; d + 8u <= head_dim; d += 8u) {
-      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m256 k0l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 0u)));
+      __m256 k0h =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
+      a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 0u), k0l, a0_lo);
+      a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k0h, a0_hi);
     }
-    float dot = hsum8_ps_core(_mm256_add_ps(a0, a1));
+    __m256 s_lo = _mm256_add_ps(a0_lo, a1_lo);
+    __m256 s_hi = _mm256_add_ps(a0_hi, a1_hi);
+    float dot = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
     for (; d < head_dim; d++)
       dot += qh[d] * half_value[kt[d]];
     dot *= scale;
@@ -1691,21 +1742,38 @@ moe_attn_head_compute_split_avx2(const float *__restrict__ qh,
     const uint16_t *kt = (t < sp)
                              ? (k_shared + (size_t)t * head_dim)
                              : (k_priv + (size_t)(t - sp) * head_dim);
-    __m256 a0 = _mm256_setzero_ps();
-    __m256 a1 = _mm256_setzero_ps();
+    // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+    // (0-ULP bit-exact with moe_attn_head_compute_split_avx512).
+    __m256 a0_lo = _mm256_setzero_ps();
+    __m256 a0_hi = _mm256_setzero_ps();
+    __m256 a1_lo = _mm256_setzero_ps();
+    __m256 a1_hi = _mm256_setzero_ps();
     unsigned d = 0u;
-    for (; d + 16u <= head_dim; d += 16u) {
-      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
-      __m256 k1 =
+    for (; d + 32u <= head_dim; d += 32u) {
+      __m256 k0l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 0u)));
+      __m256 k0h =
           _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
-      a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k1, a1);
+      __m256 k1l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 16u)));
+      __m256 k1h =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 24u)));
+      a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 0u), k0l, a0_lo);
+      a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k0h, a0_hi);
+      a1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 16u), k1l, a1_lo);
+      a1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 24u), k1h, a1_hi);
     }
-    for (; d + 8u <= head_dim; d += 8u) {
-      __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d)));
-      a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d), k0, a0);
+    for (; d + 16u <= head_dim; d += 16u) {
+      __m256 k0l =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 0u)));
+      __m256 k0h =
+          _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(kt + d + 8u)));
+      a0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 0u), k0l, a0_lo);
+      a0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(qh + d + 8u), k0h, a0_hi);
     }
-    float dot = hsum8_ps_core(_mm256_add_ps(a0, a1));
+    __m256 s_lo = _mm256_add_ps(a0_lo, a1_lo);
+    __m256 s_hi = _mm256_add_ps(a0_hi, a1_hi);
+    float dot = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
     for (; d < head_dim; d++)
       dot += qh[d] * half_value[kt[d]];
     dot *= scale;
@@ -1813,7 +1881,7 @@ static void moe_attn_head_compute_split(const float *qh,
                                        oh);
     return;
   }
-  if (use_avx2 && use_fma && use_f16c && head_dim >= 8u) {
+  if (use_avx2 && use_fma && use_f16c && head_dim >= 16u) {
     moe_attn_head_compute_split_avx2(qh, k_shared, v_shared, k_priv, v_priv,
                                      shared_len, pos, head_dim, scale, scores,
                                      oh);
@@ -1864,7 +1932,7 @@ static void moe_attn_head_compute(const float *qh, const uint16_t *k_head_base,
                                  scale, scores, oh);
     return;
   }
-  if (use_avx2 && use_fma && use_f16c && head_dim >= 8u) {
+  if (use_avx2 && use_fma && use_f16c && head_dim >= 16u) {
     moe_attn_head_compute_avx2(qh, k_head_base, v_head_base, pos, head_dim,
                                scale, scores, oh);
     return;

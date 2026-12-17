@@ -52,7 +52,10 @@ import {
   validateCodifyCheckId,
 } from '../../../scripts/codify-new.mts'
 import { REPO_ROOT } from '../../../scripts/paths/root.mts'
-import { collectReleaseStatus } from '../../../scripts/release-status.mts'
+import {
+  collectReleaseStatus,
+  parseRemoteSemverTags,
+} from '../../../scripts/release-status.mts'
 
 const tempDirs: string[] = []
 
@@ -181,6 +184,118 @@ describe('scripts/release-status.mts', () => {
     )
     expect(drift.verdict).toBe('version-drift')
     expect(drift.ok).toBe(false)
+  })
+
+  it('distinguishes src/ commits vs docs/tooling commits and inspects remote tags', async () => {
+    expect(
+      parseRemoteSemverTags(
+        [
+          'aaaa111\trefs/tags/v0.2.0',
+          'bbbb222\trefs/tags/v0.2.2',
+          'cccc333\trefs/tags/v0.2.2^{}',
+          'dddd444\trefs/tags/v0.2.1',
+          'eeee555\trefs/tags/metal-latest',
+        ].join('\n'),
+      ),
+    ).toEqual(['v0.2.2', 'v0.2.1', 'v0.2.0'])
+
+    const dir = makeTempDir()
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: '@aiah/core', version: '0.2.2', private: false }),
+    )
+    writeFixture(dir, '.config/release.json', JSON.stringify({ tag: 'v0.2.2' }))
+
+    // Docs/tooling-only commits (0 src/package changes) -> bump-optional.
+    const docsOnly = await collectReleaseStatus(
+      { root: dir },
+      {
+        fetchRegistryVersion: async () => '0.2.2',
+        runGit: args => {
+          if (args[0] === 'describe') {
+            return 'v0.2.2'
+          }
+          if (args[0] === 'ls-remote') {
+            return 'aaaa111\trefs/tags/v0.2.2\n'
+          }
+          if (args[0] === 'rev-list') {
+            return args.includes('src/') ? '0' : '2'
+          }
+          if (args[0] === 'log') {
+            return args.includes('src/')
+              ? ''
+              : 'aaa1111 docs: update readme\nbbb2222 chore: tweak script'
+          }
+          return ''
+        },
+      },
+    )
+    expect(docsOnly.ok).toBe(true)
+    expect(docsOnly.verdict).toBe('bump-optional')
+    expect(docsOnly.commitsSinceTag).toBe(2)
+    expect(docsOnly.srcCommitsSinceTag).toBe(0)
+    expect(docsOnly.nonSrcCommitsSinceTag).toBe(2)
+    expect(docsOnly.latestRemoteTag).toBe('v0.2.2')
+    expect(docsOnly.remoteTagExists).toBe(true)
+    expect(docsOnly.remoteTagAhead).toBe(false)
+
+    // Mixed commits with 1 src/ change -> bump-needed.
+    const srcChanged = await collectReleaseStatus(
+      { root: dir },
+      {
+        fetchRegistryVersion: async () => '0.2.2',
+        runGit: args => {
+          if (args[0] === 'describe') {
+            return 'v0.2.1'
+          }
+          if (args[0] === 'ls-remote') {
+            return 'aaaa111\trefs/tags/v0.2.2\n'
+          }
+          if (args[0] === 'rev-list') {
+            return args.includes('src/') ? '1' : '3'
+          }
+          if (args[0] === 'log') {
+            return args.includes('src/')
+              ? 'ccc3333 feat(webgpu): cooperative attention'
+              : 'ccc3333 feat(webgpu): cooperative attention\naaa1111 docs: update readme\nbbb2222 chore: tweak script'
+          }
+          return ''
+        },
+      },
+    )
+    expect(srcChanged.ok).toBe(true)
+    expect(srcChanged.verdict).toBe('bump-needed')
+    expect(srcChanged.srcCommitsSinceTag).toBe(1)
+    expect(srcChanged.nonSrcCommitsSinceTag).toBe(2)
+    expect(srcChanged.srcCommits).toEqual([
+      'ccc3333 feat(webgpu): cooperative attention',
+    ])
+    expect(srcChanged.nonSrcCommits).toHaveLength(2)
+    expect(srcChanged.remoteTagAhead).toBe(true)
+
+    // Remote tag ahead of local package.json version -> version-drift.
+    const remoteAhead = await collectReleaseStatus(
+      { root: dir },
+      {
+        fetchRegistryVersion: async () => '0.2.2',
+        runGit: args => {
+          if (args[0] === 'describe') {
+            return 'v0.2.2'
+          }
+          if (args[0] === 'ls-remote') {
+            return 'ffff999\trefs/tags/v0.2.3\n'
+          }
+          if (args[0] === 'rev-list') {
+            return '0'
+          }
+          return ''
+        },
+      },
+    )
+    expect(remoteAhead.ok).toBe(false)
+    expect(remoteAhead.verdict).toBe('version-drift')
+    expect(remoteAhead.driftErrors[0]).toContain('v0.2.3')
   })
 })
 

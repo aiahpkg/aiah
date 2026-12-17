@@ -575,8 +575,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 /**
- * Generates the causal Grouped-Query Attention (GQA) WGSL shader supporting
- * optional output sigmoid gating (Qwen3.5) and sliding-window masking.
+ * Generates the cooperative shared-memory causal Grouped-Query Attention (GQA)
+ * WGSL shader supporting optional output sigmoid gating (Qwen3.5) and
+ * sliding-window masking. All 64 lanes collaborate on a single `q · k`
+ * reduction per token via workgroup memory + online softmax rescaling,
+ * eliminating redundant `q · k` recomputes at `head_dim = 256` / `512`.
  */
 export function buildAttentionShader(): string {
   return `struct AttnUniforms {
@@ -597,48 +600,92 @@ export function buildAttentionShader(): string {
 @group(0) @binding(4) var<storage, read> gate_vec: array<f32>;
 @group(0) @binding(5) var<storage, read_write> output: array<f32>;
 
+var<workgroup> shared_dot: array<f32, 64>;
+
 @compute @workgroup_size(64)
 fn main(
   @builtin(workgroup_id) wg_id: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
 ) {
   let head = wg_id.x;
-  if (head >= params.num_heads || lid.x >= params.head_dim) { return; }
+  if (head >= params.num_heads) { return; }
+  let lid = local_id.x;
   let kv_group = params.num_heads / params.num_kv_heads;
   let kv_head = head / kv_group;
   let q_base = head * params.head_dim;
   let start_pos = select(0u, params.seq_len - params.window_size, params.window_size > 0u && params.seq_len > params.window_size);
 
-  var max_score: f32 = -1e30;
-  for (var t = start_pos; t < params.seq_len; t = t + 1u) {
-    var dot: f32 = 0.0;
-    let k_base = (t * params.num_kv_heads + kv_head) * params.head_dim;
-    for (var i = 0u; i < params.head_dim; i = i + 1u) {
-      dot = dot + q_vec[q_base + i] * k_cache[k_base + i];
+  var q_tile: array<f32, 8>;
+  for (var s = 0u; s < 8u; s = s + 1u) {
+    let d = s * 64u + lid;
+    if (d < params.head_dim) {
+      q_tile[s] = q_vec[q_base + d];
+    } else {
+      q_tile[s] = 0.0;
     }
-    let score = dot * params.scale;
-    if (score > max_score) { max_score = score; }
   }
 
-  for (var d = lid.x; d < params.head_dim; d = d + 64u) {
+  for (var d_block = 0u; d_block < params.head_dim; d_block = d_block + 512u) {
+    var acc_tile: array<f32, 8>;
+    for (var s = 0u; s < 8u; s = s + 1u) {
+      acc_tile[s] = 0.0;
+    }
+    var max_score: f32 = 0.0;
     var sum_exp: f32 = 0.0;
-    var acc: f32 = 0.0;
+
     for (var t = start_pos; t < params.seq_len; t = t + 1u) {
-      var dot: f32 = 0.0;
       let k_base = (t * params.num_kv_heads + kv_head) * params.head_dim;
-      for (var i = 0u; i < params.head_dim; i = i + 1u) {
-        dot = dot + q_vec[q_base + i] * k_cache[k_base + i];
+      var partial: f32 = 0.0;
+      for (var s = 0u; s < 8u; s = s + 1u) {
+        let d = s * 64u + lid;
+        if (d < params.head_dim) {
+          partial = partial + q_tile[s] * k_cache[k_base + d];
+        }
       }
-      let w = exp(dot * params.scale - max_score);
-      sum_exp = sum_exp + w;
-      acc = acc + w * v_cache[k_base + d];
+      for (var d = 512u + lid; d < params.head_dim; d = d + 64u) {
+        partial = partial + q_vec[q_base + d] * k_cache[k_base + d];
+      }
+      shared_dot[lid] = partial;
+      workgroupBarrier();
+      var stride = 32u;
+      loop {
+        if (stride == 0u) { break; }
+        if (lid < stride) {
+          shared_dot[lid] = shared_dot[lid] + shared_dot[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+      }
+      let score = shared_dot[0] * params.scale;
+      workgroupBarrier();
+
+      let is_first = (t == start_pos);
+      let new_max = select(max(max_score, score), score, is_first);
+      let rescale = select(exp(min(max_score - new_max, 0.0)), 0.0, is_first);
+      let w = exp(score - new_max);
+      sum_exp = sum_exp * rescale + w;
+      max_score = new_max;
+
+      for (var s = 0u; s < 8u; s = s + 1u) {
+        let d = d_block + s * 64u + lid;
+        if (d < params.head_dim) {
+          acc_tile[s] = acc_tile[s] * rescale + w * v_cache[k_base + d];
+        }
+      }
     }
-    var val = acc / max(sum_exp, 1e-12);
-    if (params.use_gate != 0u) {
-      let g = gate_vec[q_base + d];
-      val = val / (1.0 + exp(-g));
+
+    let inv_sum = 1.0 / max(sum_exp, 1e-12);
+    for (var s = 0u; s < 8u; s = s + 1u) {
+      let d = d_block + s * 64u + lid;
+      if (d < params.head_dim) {
+        var val = acc_tile[s] * inv_sum;
+        if (params.use_gate != 0u) {
+          let g = gate_vec[q_base + d];
+          val = val / (1.0 + exp(-g));
+        }
+        output[q_base + d] = val;
+      }
     }
-    output[q_base + d] = val;
   }
 }
 `

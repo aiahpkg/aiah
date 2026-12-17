@@ -535,6 +535,80 @@ async function run() {
     });
   }
 
+  // 7. Cooperative shared-memory GQA attention float64 + sentinel parity (head_dim=256 gated & head_dim=16 sliding window)
+  const attnVariant = variants.find(v => v.id === 'attention');
+  if (attnVariant) {
+    const runAttnParity = async (label, numHeads, numKvHeads, headDim, seqLen, windowSize, useGate) => {
+      const scale = 1 / Math.sqrt(headDim);
+      const q = new Float32Array(numHeads * headDim);
+      const k = new Float32Array(seqLen * numKvHeads * headDim);
+      const v = new Float32Array(seqLen * numKvHeads * headDim);
+      const g = new Float32Array(numHeads * headDim);
+      for (let i = 0; i < q.length; i++) {
+        q[i] = Math.sin(i * 0.19 + 0.3) * 0.75;
+        g[i] = Math.cos(i * 0.23 - 0.5) * 1.5;
+      }
+      for (let i = 0; i < k.length; i++) {
+        k[i] = Math.cos(i * 0.13 + 0.7) * 0.65;
+        v[i] = Math.sin(i * 0.29 - 0.2) * 1.25;
+      }
+      const exp = new Float64Array(numHeads * headDim);
+      const kvGroup = Math.floor(numHeads / numKvHeads);
+      const startPos = windowSize > 0 && seqLen > windowSize ? seqLen - windowSize : 0;
+      for (let h = 0; h < numHeads; h++) {
+        const kvH = Math.floor(h / kvGroup);
+        const qBase = h * headDim;
+        const scores = new Float64Array(seqLen - startPos);
+        let maxS = -Infinity;
+        for (let t = startPos; t < seqLen; t++) {
+          const kBase = (t * numKvHeads + kvH) * headDim;
+          let dot = 0;
+          for (let d = 0; d < headDim; d++) dot += Number(q[qBase + d]) * Number(k[kBase + d]);
+          const s = dot * scale;
+          scores[t - startPos] = s;
+          if (s > maxS) maxS = s;
+        }
+        let sumExp = 0;
+        for (let i = 0; i < scores.length; i++) {
+          scores[i] = Math.exp(scores[i] - maxS);
+          sumExp += scores[i];
+        }
+        for (let d = 0; d < headDim; d++) {
+          let acc = 0;
+          for (let t = startPos; t < seqLen; t++) {
+            const kBase = (t * numKvHeads + kvH) * headDim;
+            acc += scores[t - startPos] * Number(v[kBase + d]);
+          }
+          let val = acc / Math.max(sumExp, 1e-12);
+          if (useGate) val = val / (1 + Math.exp(-Number(g[qBase + d])));
+          exp[qBase + d] = val;
+        }
+      }
+      const uArr = new ArrayBuffer(32);
+      const uDv = new DataView(uArr);
+      uDv.setUint32(0, numHeads, true);
+      uDv.setUint32(4, numKvHeads, true);
+      uDv.setUint32(8, headDim, true);
+      uDv.setUint32(12, seqLen, true);
+      uDv.setUint32(16, windowSize, true);
+      uDv.setFloat32(20, scale, true);
+      uDv.setUint32(24, useGate ? 1 : 0, true);
+      uDv.setUint32(28, 0, true);
+      const { copy } = await runBufferCompute(
+        attnVariant.code,
+        new Uint8Array(uArr),
+        [q, k, v, g],
+        numHeads,
+        numHeads * headDim * 4,
+        new Float32Array(numHeads * headDim).fill(-999999),
+      );
+      checkFloatParity(label, new Float32Array(copy), exp, 1e-4);
+    };
+    await runAttnParity('attention_hd256_gated_f64_parity', 4, 2, 256, 16, 0, true);
+    await runAttnParity('attention_hd16_window_f64_parity', 4, 2, 16, 12, 5, false);
+    await runAttnParity('attention_hd640_multitile_f64_parity', 2, 1, 640, 8, 0, true);
+  }
+
   const failedCount = shaders.filter(s => s.status === 'failed').length;
   const parityFailed = parity.some(p => !p.ok);
   await postResult({

@@ -181,20 +181,32 @@ gemma_rms_unit_avx512(float *out, const float *in, unsigned n) {
 
 __attribute__((target("avx2,fma"))) static void
 gemma_rms_unit_avx2(float *out, const float *in, unsigned n) {
-  __m256 acc0 = _mm256_setzero_ps();
-  __m256 acc1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with gemma_rms_unit_avx512).
+  __m256 acc0_lo = _mm256_setzero_ps();
+  __m256 acc0_hi = _mm256_setzero_ps();
+  __m256 acc1_lo = _mm256_setzero_ps();
+  __m256 acc1_hi = _mm256_setzero_ps();
   unsigned i = 0u;
+  for (; i + 32u <= n; i += 32u) {
+    __m256 v0l = _mm256_loadu_ps(in + i + 0u);
+    __m256 v0h = _mm256_loadu_ps(in + i + 8u);
+    __m256 v1l = _mm256_loadu_ps(in + i + 16u);
+    __m256 v1h = _mm256_loadu_ps(in + i + 24u);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
+    acc1_lo = _mm256_fmadd_ps(v1l, v1l, acc1_lo);
+    acc1_hi = _mm256_fmadd_ps(v1h, v1h, acc1_hi);
+  }
   for (; i + 16u <= n; i += 16u) {
-    __m256 v0 = _mm256_loadu_ps(in + i);
-    __m256 v1 = _mm256_loadu_ps(in + i + 8u);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-    acc1 = _mm256_fmadd_ps(v1, v1, acc1);
+    __m256 v0l = _mm256_loadu_ps(in + i + 0u);
+    __m256 v0h = _mm256_loadu_ps(in + i + 8u);
+    acc0_lo = _mm256_fmadd_ps(v0l, v0l, acc0_lo);
+    acc0_hi = _mm256_fmadd_ps(v0h, v0h, acc0_hi);
   }
-  for (; i + 8u <= n; i += 8u) {
-    __m256 v0 = _mm256_loadu_ps(in + i);
-    acc0 = _mm256_fmadd_ps(v0, v0, acc0);
-  }
-  float sum = hsum8_ps_core(_mm256_add_ps(acc0, acc1));
+  __m256 s_lo = _mm256_add_ps(acc0_lo, acc1_lo);
+  __m256 s_hi = _mm256_add_ps(acc0_hi, acc1_hi);
+  float sum = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; i < n; i++)
     sum += in[i] * in[i];
   float inv = 1.0f / root(sum / (float)n + 1e-6f);
@@ -476,17 +488,32 @@ gemma_dot_f32_avx512(const float *a, const float *b, unsigned n) {
 
 __attribute__((target("avx2,fma"))) static float
 gemma_dot_f32_avx2(const float *a, const float *b, unsigned n) {
-  __m256 s0 = _mm256_setzero_ps();
-  __m256 s1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with gemma_dot_f32_avx512).
+  __m256 s0_lo = _mm256_setzero_ps();
+  __m256 s0_hi = _mm256_setzero_ps();
+  __m256 s1_lo = _mm256_setzero_ps();
+  __m256 s1_hi = _mm256_setzero_ps();
   unsigned d = 0u;
-  for (; d + 16u <= n; d += 16u) {
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
-    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8u),
-                         _mm256_loadu_ps(b + d + 8u), s1);
+  for (; d + 32u <= n; d += 32u) {
+    s0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 0u),
+                            _mm256_loadu_ps(b + d + 0u), s0_lo);
+    s0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8u),
+                            _mm256_loadu_ps(b + d + 8u), s0_hi);
+    s1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 16u),
+                            _mm256_loadu_ps(b + d + 16u), s1_lo);
+    s1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 24u),
+                            _mm256_loadu_ps(b + d + 24u), s1_hi);
   }
-  for (; d + 8u <= n; d += 8u)
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), s0);
-  float dot = hsum8_ps_core(_mm256_add_ps(s0, s1));
+  for (; d + 16u <= n; d += 16u) {
+    s0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 0u),
+                            _mm256_loadu_ps(b + d + 0u), s0_lo);
+    s0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8u),
+                            _mm256_loadu_ps(b + d + 8u), s0_hi);
+  }
+  __m256 s_lo = _mm256_add_ps(s0_lo, s1_lo);
+  __m256 s_hi = _mm256_add_ps(s0_hi, s1_hi);
+  float dot = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; d < n; d++)
     dot += a[d] * b[d];
   return dot;
@@ -516,20 +543,34 @@ gemma_dot_f16_avx512(const float *q, const uint16_t *k, unsigned n) {
 
 __attribute__((target("avx2,fma,f16c"))) static float
 gemma_dot_f16_avx2(const float *q, const uint16_t *k, unsigned n) {
-  __m256 s0 = _mm256_setzero_ps();
-  __m256 s1 = _mm256_setzero_ps();
+  // 4x8-wide accumulators emulate the exact 2x16-wide AVX-512 reduction tree
+  // (0-ULP bit-exact with gemma_dot_f16_avx512).
+  __m256 s0_lo = _mm256_setzero_ps();
+  __m256 s0_hi = _mm256_setzero_ps();
+  __m256 s1_lo = _mm256_setzero_ps();
+  __m256 s1_hi = _mm256_setzero_ps();
   unsigned d = 0u;
+  for (; d + 32u <= n; d += 32u) {
+    __m256 k0l = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 0u)));
+    __m256 k0h = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    __m256 k1l =
+        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 16u)));
+    __m256 k1h =
+        _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 24u)));
+    s0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 0u), k0l, s0_lo);
+    s0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), k0h, s0_hi);
+    s1_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 16u), k1l, s1_lo);
+    s1_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 24u), k1h, s1_hi);
+  }
   for (; d + 16u <= n; d += 16u) {
-    __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
-    __m256 k1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), k0, s0);
-    s1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), k1, s1);
+    __m256 k0l = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 0u)));
+    __m256 k0h = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d + 8u)));
+    s0_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 0u), k0l, s0_lo);
+    s0_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q + d + 8u), k0h, s0_hi);
   }
-  for (; d + 8u <= n; d += 8u) {
-    __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d)));
-    s0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + d), k0, s0);
-  }
-  float dot = hsum8_ps_core(_mm256_add_ps(s0, s1));
+  __m256 s_lo = _mm256_add_ps(s0_lo, s1_lo);
+  __m256 s_hi = _mm256_add_ps(s0_hi, s1_hi);
+  float dot = hsum8_ps_core(_mm256_add_ps(s_lo, s_hi));
   for (; d < n; d++)
     dot += q[d] * half_value[k[d]];
   return dot;
@@ -631,15 +672,21 @@ gemma_softmax_exp_avx512(float *scores, unsigned len, float max_s) {
 
 __attribute__((target("avx2,fma"))) static float
 gemma_softmax_exp_avx2(float *scores, unsigned len, float max_s) {
+  // 2x8-wide stride-16 loop emulates the exact 16-wide AVX-512 reduction tree
+  // and tail boundary (0-ULP bit-exact with gemma_softmax_exp_avx512).
   __m256 vmax = _mm256_set1_ps(max_s);
-  __m256 vsum = _mm256_setzero_ps();
+  __m256 vsum_lo = _mm256_setzero_ps();
+  __m256 vsum_hi = _mm256_setzero_ps();
   unsigned i = 0u;
-  for (; i + 8u <= len; i += 8u) {
-    __m256 e = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + i), vmax));
-    _mm256_storeu_ps(scores + i, e);
-    vsum = _mm256_add_ps(vsum, e);
+  for (; i + 16u <= len; i += 16u) {
+    __m256 el = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + i + 0u), vmax));
+    __m256 eh = exp_avx2(_mm256_sub_ps(_mm256_loadu_ps(scores + i + 8u), vmax));
+    _mm256_storeu_ps(scores + i + 0u, el);
+    _mm256_storeu_ps(scores + i + 8u, eh);
+    vsum_lo = _mm256_add_ps(vsum_lo, el);
+    vsum_hi = _mm256_add_ps(vsum_hi, eh);
   }
-  float sum = hsum8_ps_core(vsum);
+  float sum = hsum8_ps_core(_mm256_add_ps(vsum_lo, vsum_hi));
   for (; i < len; i++) {
     float e = exponential(scores[i] - max_s);
     scores[i] = e;
@@ -660,7 +707,7 @@ static inline void gemma_rms(float *out, const float *in, unsigned n,
     gemma_rms_unit_avx512(out, in, n);
     return;
   }
-  if (use_avx2 && use_fma && n >= 16u) {
+  if (use_avx2 && use_fma && n >= 32u) {
     gemma_rms_unit_avx2(out, in, n);
     return;
   }
@@ -1200,7 +1247,7 @@ static void gemma_attn_head_compute_ex(float *qh, float *oh, float *scores,
 #ifndef AIAH_HOST_TEST
   if (use_avx512_vnni && len >= 16u) {
     sum_exp = gemma_softmax_exp_avx512(scores + start, len, max_s);
-  } else if (use_avx2 && use_fma && len >= 8u) {
+  } else if (use_avx2 && use_fma && len >= 16u) {
     sum_exp = gemma_softmax_exp_avx2(scores + start, len, max_s);
   } else
 #endif

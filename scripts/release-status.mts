@@ -20,6 +20,7 @@ export type ReleaseVerdict =
   | 'version-drift'
   | 'ready-to-publish'
   | 'bump-needed'
+  | 'bump-optional'
   | 'up-to-date'
   | 'offline'
 
@@ -38,8 +39,15 @@ export interface ReleaseStatusReport {
   readonly rootVersion: string
   readonly releaseTag: string | null
   readonly latestGitTag: string | null
+  readonly latestRemoteTag: string | null
+  readonly remoteTagExists: boolean
+  readonly remoteTagAhead: boolean
   readonly commitsSinceTag: number
+  readonly srcCommitsSinceTag: number
+  readonly nonSrcCommitsSinceTag: number
   readonly recentCommits: readonly string[]
+  readonly srcCommits: readonly string[]
+  readonly nonSrcCommits: readonly string[]
   readonly packages: readonly PackageReleaseStatus[]
   readonly journal: {
     readonly exists: boolean
@@ -136,13 +144,75 @@ function readReleaseConfigTag(root: string): string | null {
   return typeof parsed.tag === 'string' ? parsed.tag : null
 }
 
+const SRC_RELEASE_PATHS = ['src/', 'packages/'] as const
+
+export function parseRemoteSemverTags(lsRemoteOutput: string): string[] {
+  const tags = new Set<string>()
+  for (const rawLine of lsRemoteOutput.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.endsWith('^{}')) {
+      continue
+    }
+    const match = /\brefs\/tags\/(v?\d+\.\d+\.\d+(?:[-+][^\s^]+)?)$/.exec(line)
+    const tag = match?.[1]
+    if (tag && semver.valid(tag)) {
+      tags.add(tag)
+    }
+  }
+  return [...tags].toSorted((a, b) => semver.rcompare(a, b))
+}
+
+function inspectRemoteTags(
+  root: string,
+  offline: boolean,
+  rootVersion: string,
+  latestGitTag: string | null,
+  runGit: (args: readonly string[], cwd: string) => string,
+): {
+  latestRemoteTag: string | null
+  remoteTagExists: boolean
+  remoteTagAhead: boolean
+} {
+  if (offline) {
+    return {
+      latestRemoteTag: null,
+      remoteTagExists: false,
+      remoteTagAhead: false,
+    }
+  }
+  try {
+    const raw = runGit(['ls-remote', '--tags', 'origin'], root)
+    const remoteTags = parseRemoteSemverTags(raw)
+    const latestRemoteTag = remoteTags[0] ?? null
+    const expectedTag = `v${rootVersion}`
+    const remoteTagExists = remoteTags.includes(expectedTag)
+    const remoteTagAhead =
+      latestRemoteTag !== null &&
+      (latestGitTag === null ||
+        (Boolean(semver.valid(latestRemoteTag)) &&
+          Boolean(semver.valid(latestGitTag)) &&
+          semver.gt(latestRemoteTag, latestGitTag)))
+    return { latestRemoteTag, remoteTagExists, remoteTagAhead }
+  } catch {
+    return {
+      latestRemoteTag: null,
+      remoteTagExists: false,
+      remoteTagAhead: false,
+    }
+  }
+}
+
 function inspectGitHistory(
   root: string,
   runGit: (args: readonly string[], cwd: string) => string,
 ): {
   latestGitTag: string | null
   commitsSinceTag: number
+  srcCommitsSinceTag: number
+  nonSrcCommitsSinceTag: number
   recentCommits: string[]
+  srcCommits: string[]
+  nonSrcCommits: string[]
 } {
   let latestGitTag: string | null = null
   try {
@@ -158,16 +228,70 @@ function inspectGitHistory(
     const log = runGit(['log', '--oneline', '--max-count=20', range], root)
     const lines = log ? log.split('\n').filter(Boolean) : []
     const countRaw = runGit(['rev-list', '--count', range], root)
-    const commitsSinceTag = Number.parseInt(countRaw, 10)
+    const parsedTotal = Number.parseInt(countRaw, 10)
+    const commitsSinceTag = Number.isFinite(parsedTotal)
+      ? parsedTotal
+      : lines.length
+
+    let srcCommitsSinceTag = 0
+    let srcCommits: string[] = []
+    if (commitsSinceTag > 0) {
+      try {
+        const srcCountRaw = runGit(
+          ['rev-list', '--count', range, '--', ...SRC_RELEASE_PATHS],
+          root,
+        )
+        const parsedSrc = Number.parseInt(srcCountRaw, 10)
+        srcCommitsSinceTag = Number.isFinite(parsedSrc)
+          ? Math.min(Math.max(parsedSrc, 0), commitsSinceTag)
+          : 0
+      } catch {
+        srcCommitsSinceTag = 0
+      }
+      if (srcCommitsSinceTag > 0) {
+        try {
+          const srcLog = runGit(
+            [
+              'log',
+              '--oneline',
+              '--max-count=20',
+              range,
+              '--',
+              ...SRC_RELEASE_PATHS,
+            ],
+            root,
+          )
+          srcCommits = srcLog ? srcLog.split('\n').filter(Boolean) : []
+        } catch {
+          srcCommits = []
+        }
+      }
+    }
+    const srcSet = new Set(srcCommits)
+    const nonSrcCommits = lines.filter(line => !srcSet.has(line))
+    const nonSrcCommitsSinceTag = Math.max(
+      0,
+      commitsSinceTag - srcCommitsSinceTag,
+    )
     return {
       latestGitTag,
-      commitsSinceTag: Number.isFinite(commitsSinceTag)
-        ? commitsSinceTag
-        : lines.length,
+      commitsSinceTag,
+      srcCommitsSinceTag,
+      nonSrcCommitsSinceTag,
       recentCommits: lines,
+      srcCommits,
+      nonSrcCommits,
     }
   } catch {
-    return { latestGitTag, commitsSinceTag: 0, recentCommits: [] }
+    return {
+      latestGitTag,
+      commitsSinceTag: 0,
+      srcCommitsSinceTag: 0,
+      nonSrcCommitsSinceTag: 0,
+      recentCommits: [],
+      srcCommits: [],
+      nonSrcCommits: [],
+    }
   }
 }
 
@@ -201,6 +325,8 @@ function classifyVerdict(params: {
   journalExists: boolean
   packages: readonly PackageReleaseStatus[]
   commitsSinceTag: number
+  srcCommitsSinceTag: number
+  nonSrcCommitsSinceTag: number
   rootVersion: string
 }): { verdict: ReleaseVerdict; summary: string } {
   if (params.journalExists) {
@@ -219,7 +345,7 @@ function classifyVerdict(params: {
   if (params.offline) {
     return {
       verdict: 'offline',
-      summary: `Offline check for v${params.rootVersion} (${params.commitsSinceTag} commit(s) since last tag).`,
+      summary: `Offline check for v${params.rootVersion} (${params.commitsSinceTag} commit(s) since last tag: ${params.srcCommitsSinceTag} src/package, ${params.nonSrcCommitsSinceTag} docs/tooling).`,
     }
   }
   const failedRegistries = params.packages.filter(p => Boolean(p.registryError))
@@ -258,10 +384,16 @@ function classifyVerdict(params: {
       summary: `Local v${params.rootVersion} is ahead of npm; ready to publish without another bump.`,
     }
   }
-  if (params.commitsSinceTag > 0) {
+  if (params.srcCommitsSinceTag > 0) {
     return {
       verdict: 'bump-needed',
-      summary: `npm already has v${params.rootVersion} and ${params.commitsSinceTag} unreleased commit(s) exist; a version bump is warranted.`,
+      summary: `npm already has v${params.rootVersion} and ${params.srcCommitsSinceTag} src/package commit(s) (+ ${params.nonSrcCommitsSinceTag} docs/tooling) exist since last tag; a version bump is warranted.`,
+    }
+  }
+  if (params.commitsSinceTag > 0) {
+    return {
+      verdict: 'bump-optional',
+      summary: `npm already has v${params.rootVersion}; ${params.nonSrcCommitsSinceTag} docs/tooling-only commit(s) exist since last tag (0 src/package changes).`,
     }
   }
   return {
@@ -311,6 +443,7 @@ function collectDriftErrors(
   manifests: ReadonlyArray<{ relPath: string; version: string }>,
   rootVersion: string,
   releaseTag: string | null,
+  latestRemoteTag: string | null,
 ): string[] {
   const driftErrors: string[] = []
   if (releaseTag !== null && releaseTag !== `v${rootVersion}`) {
@@ -324,6 +457,16 @@ function collectDriftErrors(
         `${pkg.relPath} version (${pkg.version}) does not match root package.json (${rootVersion}).`,
       )
     }
+  }
+  if (
+    latestRemoteTag !== null &&
+    semver.valid(latestRemoteTag) &&
+    semver.valid(rootVersion) &&
+    semver.gt(latestRemoteTag, rootVersion)
+  ) {
+    driftErrors.push(
+      `Remote git tag ${latestRemoteTag} on origin is ahead of local package.json (${rootVersion}).`,
+    )
   }
   return driftErrors
 }
@@ -346,13 +489,25 @@ export async function collectReleaseStatus(
   ) as { version?: string }
   const rootVersion = rootPkg.version ?? '0.0.0'
   const releaseTag = readReleaseConfigTag(root)
-  const driftErrors = collectDriftErrors(manifests, rootVersion, releaseTag)
+  const history = inspectGitHistory(root, runGit)
+  const remote = inspectRemoteTags(
+    root,
+    offline,
+    rootVersion,
+    history.latestGitTag,
+    runGit,
+  )
+  const driftErrors = collectDriftErrors(
+    manifests,
+    rootVersion,
+    releaseTag,
+    remote.latestRemoteTag,
+  )
   const packages = await resolvePackageStatuses(
     manifests,
     offline,
     fetchRegistry,
   )
-  const history = inspectGitHistory(root, runGit)
   const journalInfo = inspectJournal(root)
   const { verdict, summary } = classifyVerdict({
     offline,
@@ -360,6 +515,8 @@ export async function collectReleaseStatus(
     journalExists: journalInfo.exists,
     packages,
     commitsSinceTag: history.commitsSinceTag,
+    srcCommitsSinceTag: history.srcCommitsSinceTag,
+    nonSrcCommitsSinceTag: history.nonSrcCommitsSinceTag,
     rootVersion,
   })
 
@@ -372,8 +529,15 @@ export async function collectReleaseStatus(
     rootVersion,
     releaseTag,
     latestGitTag: history.latestGitTag,
+    latestRemoteTag: remote.latestRemoteTag,
+    remoteTagExists: remote.remoteTagExists,
+    remoteTagAhead: remote.remoteTagAhead,
     commitsSinceTag: history.commitsSinceTag,
+    srcCommitsSinceTag: history.srcCommitsSinceTag,
+    nonSrcCommitsSinceTag: history.nonSrcCommitsSinceTag,
     recentCommits: history.recentCommits,
+    srcCommits: history.srcCommits,
+    nonSrcCommits: history.nonSrcCommits,
     packages,
     journal: {
       exists: journalInfo.exists,
@@ -410,6 +574,56 @@ export const SCRIPT_META: ScriptMeta = {
   json: 'native',
 }
 
+function formatRemoteTagSummary(
+  report: ReleaseStatusReport,
+  offline: boolean,
+): string {
+  if (offline) {
+    return 'skipped (--offline)'
+  }
+  if (!report.latestRemoteTag) {
+    return '<unavailable>'
+  }
+  const presence = report.remoteTagExists ? 'present' : 'not pushed'
+  const behind = report.remoteTagAhead ? '; local tags behind origin' : ''
+  return `latest=${report.latestRemoteTag} (v${report.rootVersion} ${presence}${behind})`
+}
+
+function writeHumanReleaseReport(
+  report: ReleaseStatusReport,
+  offline: boolean,
+): void {
+  process.stdout.write(`Release verdict: ${report.verdict}\n`)
+  process.stdout.write(`Summary:         ${report.summary}\n`)
+  process.stdout.write(
+    `Local version:   v${report.rootVersion} (release.json: ${report.releaseTag ?? '<missing>'})\n`,
+  )
+  process.stdout.write(
+    `Git history:     ${report.commitsSinceTag} commit(s) since ${report.latestGitTag ?? '<no tag>'} (${report.srcCommitsSinceTag} src/package, ${report.nonSrcCommitsSinceTag} docs/tooling)\n`,
+  )
+  process.stdout.write(
+    `Remote tags:     ${formatRemoteTagSummary(report, offline)}\n`,
+  )
+  process.stdout.write(
+    `Publish journal: ${report.journal.exists ? `ACTIVE (${report.journal.path})` : 'none'}\n`,
+  )
+  process.stdout.write('\nPackages:\n')
+  for (const pkg of report.packages) {
+    const remote = pkg.registryError
+      ? `error (${pkg.registryError})`
+      : (pkg.registryVersion ?? (offline ? 'skipped' : 'unpublished'))
+    process.stdout.write(
+      `  ${pkg.name.padEnd(16)} local=${pkg.localVersion}  npm=${remote}\n`,
+    )
+  }
+  if (report.driftErrors.length > 0) {
+    process.stderr.write('\nDrift errors:\n')
+    for (const err of report.driftErrors) {
+      process.stderr.write(`  - ${err}\n`)
+    }
+  }
+}
+
 async function main(): Promise<number> {
   const rawArgs = process.argv.slice(2)
   const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
@@ -433,32 +647,7 @@ async function main(): Promise<number> {
     return report.ok ? 0 : 1
   }
 
-  process.stdout.write(`Release verdict: ${report.verdict}\n`)
-  process.stdout.write(`Summary:         ${report.summary}\n`)
-  process.stdout.write(
-    `Local version:   v${report.rootVersion} (release.json: ${report.releaseTag ?? '<missing>'})\n`,
-  )
-  process.stdout.write(
-    `Git history:     ${report.commitsSinceTag} commit(s) since ${report.latestGitTag ?? '<no tag>'}\n`,
-  )
-  process.stdout.write(
-    `Publish journal: ${report.journal.exists ? `ACTIVE (${report.journal.path})` : 'none'}\n`,
-  )
-  process.stdout.write('\nPackages:\n')
-  for (const pkg of report.packages) {
-    const remote = pkg.registryError
-      ? `error (${pkg.registryError})`
-      : (pkg.registryVersion ?? (values.offline ? 'skipped' : 'unpublished'))
-    process.stdout.write(
-      `  ${pkg.name.padEnd(16)} local=${pkg.localVersion}  npm=${remote}\n`,
-    )
-  }
-  if (report.driftErrors.length > 0) {
-    process.stderr.write('\nDrift errors:\n')
-    for (const err of report.driftErrors) {
-      process.stderr.write(`  - ${err}\n`)
-    }
-  }
+  writeHumanReleaseReport(report, Boolean(values.offline))
   return report.ok ? 0 : 1
 }
 
