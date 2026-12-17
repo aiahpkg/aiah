@@ -35,8 +35,52 @@ jobs:
       - name: Check release configuration
         run: pnpm run check:release
 
-  publish:
+  build-binaries:
+    name: Build SEA binary (${{ matrix.asset }})
     needs: release
+    if: github.event_name == 'push' || inputs.release == true
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: macos-15
+            asset: aiah-macos-arm64
+          - runner: macos-15-intel
+            asset: aiah-macos-x86_64
+          - runner: ubuntu-24.04-arm
+            asset: aiah-linux-arm64
+          - runner: ubuntu-24.04
+            asset: aiah-linux-x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm install --global pnpm@12.12.0 && pnpm install --frozen-lockfile
+
+      - name: Build and verify standalone SEA binary
+        run: node scripts/build-sea.mts --out-dir dist/sea --json
+
+      - name: Upload standalone SEA binary artifact
+        uses: ./.github/actions/vowen/upload-artifact
+        with:
+          name: release-binary-${{ matrix.asset }}
+          path: dist/sea/${{ matrix.asset }}
+
+  publish:
+    needs: [release, build-binaries]
+    if: always() && needs.release.result == 'success' && (needs.build-binaries.result == 'success' || needs.build-binaries.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -52,6 +96,12 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+
+      - name: Download standalone SEA binary artifacts
+        if: needs.build-binaries.result == 'success'
+        uses: ./.github/actions/vowen/download-artifact
+        with:
+          path: dist/sea
 
       - name: Resolve release target
         id: target
@@ -98,4 +148,5 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ steps.target.outputs.tag }}
           RELEASE_SHA: ${{ steps.target.outputs.sha }}
+          RELEASE_ASSETS_DIR: dist/sea
         run: node scripts/ci/release-github.mts create-release

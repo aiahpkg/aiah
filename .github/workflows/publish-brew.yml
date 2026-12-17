@@ -1,0 +1,133 @@
+name: Publish Homebrew
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published immutable release tag (for example v0.2.3)
+        required: true
+        type: string
+      name:
+        description: Formula and binary name
+        required: true
+        default: aiah
+        type: string
+      tap:
+        description: Optional Homebrew tap repository (owner/homebrew-tap)
+        required: false
+        type: string
+      mode:
+        description: Tap update mode (pr stages a PR on protected main; push commits and tags directly)
+        required: false
+        default: pr
+        type: choice
+        options:
+          - pr
+          - push
+      dry_run:
+        description: Verify immutable release and render formula artifact without attesting or updating tap
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: brew-publish-${{ inputs.name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Verify Release, Render, Attest & Publish Homebrew Formula
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: publish-brew
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+
+      - name: Verify published immutable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ inputs.name }}
+          TAP: ${{ inputs.tap }}
+        run: node scripts/ci/publish-brew.mts verify-release
+
+      - name: Render formula from release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          NAME: ${{ inputs.name }}
+        run: node scripts/ci/publish-brew.mts render-formula
+
+      - name: Upload rendered formula artifact
+        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: brew-formula-${{ inputs.name }}-${{ inputs.tag }}
+          path: /tmp/brew-assets/${{ inputs.name }}.rb
+          if-no-files-found: error
+
+      - name: Attest formula build provenance
+        if: inputs.dry_run != true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2 (2025-06-11)
+        with:
+          subject-path: /tmp/brew-assets/${{ inputs.name }}.rb
+
+      - name: Parse tap coordinates
+        id: tap_coords
+        if: inputs.dry_run != true && inputs.tap != ''
+        env:
+          TAP: ${{ inputs.tap }}
+        run: node scripts/ci/publish-brew.mts parse-tap
+
+      - name: Mint PR bot token for Homebrew tap
+        id: tap_pr_app
+        if: inputs.dry_run != true && inputs.tap != '' && inputs.mode == 'pr'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.VOWEN_PR_CLIENT_ID || vars.VOWEN_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID || secrets.VOWEN_RELEASE_CLIENT_ID || vars.VOWEN_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.VOWEN_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY || secrets.VOWEN_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.tap_coords.outputs.owner }}
+          repositories: ${{ steps.tap_coords.outputs.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Mint release bot token for Homebrew tap
+        id: tap_release_app
+        if: inputs.dry_run != true && inputs.tap != '' && inputs.mode == 'push'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.VOWEN_RELEASE_CLIENT_ID || vars.VOWEN_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID || secrets.VOWEN_PR_CLIENT_ID || vars.VOWEN_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.VOWEN_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY || secrets.VOWEN_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          owner: ${{ steps.tap_coords.outputs.owner }}
+          repositories: ${{ steps.tap_coords.outputs.repo }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Publish formula to Homebrew tap
+        if: inputs.dry_run != true && inputs.tap != ''
+        env:
+          GH_TOKEN: ${{ steps.tap_pr_app.outputs.token || steps.tap_release_app.outputs.token }}
+          RELEASE_GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NAME: ${{ inputs.name }}
+          TAG: ${{ inputs.tag }}
+          TAP: ${{ inputs.tap }}
+          MODE: ${{ inputs.mode }}
+        run: node scripts/ci/publish-brew.mts publish-tap

@@ -36,18 +36,23 @@ export const SCRIPT_META = {
 
 function readLocalVersion(root: string): string {
   try {
-    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+    const pkg = JSON.parse(
+      readFileSync(resolve(root, 'package.json'), 'utf8'),
+    ) as {
       version?: unknown
     }
-    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0'
+    return typeof pkg.version === 'string' && pkg.version
+      ? pkg.version
+      : '0.0.0'
   } catch {
     return '0.0.0'
   }
 }
 
 function handleCommandMetaArgs(args: readonly string[], root: string): boolean {
-  const doubleDash = args.indexOf('--')
-  const control = doubleDash >= 0 ? args.slice(0, doubleDash) : args
+  const normalized = args[0] === '--' ? args.slice(1) : args
+  const doubleDash = normalized.indexOf('--')
+  const control = doubleDash >= 0 ? normalized.slice(0, doubleDash) : normalized
   const wantsDescribe = control.includes('--describe')
   const wantsHelp = control.includes('-h') || control.includes('--help')
   if (!wantsDescribe && !wantsHelp) {
@@ -64,7 +69,9 @@ function handleCommandMetaArgs(args: readonly string[], root: string): boolean {
     json: SCRIPT_META.json,
   }
   if (wantsDescribe) {
-    process.stdout.write(`${json ? JSON.stringify(payload) : SCRIPT_META.describe}\n`)
+    process.stdout.write(
+      `${json ? JSON.stringify(payload) : SCRIPT_META.describe}\n`,
+    )
     return true
   }
   process.stdout.write(
@@ -218,6 +225,19 @@ function runBuiltinCheck(name: string, args: string[], root: string): number {
   return errors.length ? 1 : 0
 }
 
+const BUILTIN_CHECK_TASKS = new Set([
+  'check:publish',
+  'check:release',
+  'check:lockstep',
+  'check:docs',
+  'check:deopt',
+  'check:deopt:js',
+  'check:deopt:rs',
+  'check:deopt:go',
+  'check:deopt:cpp',
+  'report:lockstep',
+])
+
 export function runTask(
   name: string,
   args: string[],
@@ -234,22 +254,55 @@ export function runTask(
   if (name === 'check' || name === 'fix') {
     return runUmbrella(name, args, root, config, runCommand)
   }
-  if (
-    (name === 'check:publish' ||
-      name === 'check:release' ||
-      name === 'check:lockstep' ||
-      name === 'check:docs' ||
-      name === 'check:deopt' ||
-      name === 'check:deopt:js' ||
-      name === 'check:deopt:rs' ||
-      name === 'check:deopt:go' ||
-      name === 'check:deopt:cpp' ||
-      name === 'report:lockstep') &&
-    !config.tasks[name]
-  ) {
+  if (BUILTIN_CHECK_TASKS.has(name) && !config.tasks[name]) {
     return runBuiltinCheck(name, args, root)
   }
   return runCoreTask(name, args, root, config, runCommand)
+}
+
+function runUpdateTask(
+  args: string[],
+  root: string,
+  config: CommandConfig,
+  runCommand: typeof execute,
+): number {
+  const updateArgs = args[0] === '--' ? args.slice(1) : args
+  if (updateArgs.some(arg => arg !== '--dry-run' && arg !== '--json')) {
+    throw new Error(
+      'update accepts only --dry-run and --json; gate bypasses must be configured through the existing policy tooling.',
+    )
+  }
+  const dryRun = updateArgs.includes('--dry-run')
+  const json = updateArgs.includes('--json')
+  const stages = config.updateStages ?? []
+  if (json && dryRun) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: true, dryRun: true, stages: stages.map(s => s.name) }, null, 2)}\n`,
+    )
+    return 0
+  }
+  const code = runUpdateStages(
+    stages,
+    (commands, label) => {
+      if (!json) {
+        console.log(label)
+      }
+      return runRecipe(
+        label,
+        [],
+        root,
+        { ...config, tasks: { [label]: commands } },
+        runCommand,
+      )
+    },
+    dryRun,
+  )
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: code === 0, dryRun, exitCode: code }, null, 2)}\n`,
+    )
+  }
+  return code
 }
 
 export function runCoreTask(
@@ -260,43 +313,7 @@ export function runCoreTask(
   runCommand = execute,
 ): number {
   if (name === 'update') {
-    const updateArgs = args[0] === '--' ? args.slice(1) : args
-    if (updateArgs.some(arg => arg !== '--dry-run' && arg !== '--json')) {
-      throw new Error(
-        'update accepts only --dry-run and --json; gate bypasses must be configured through the existing policy tooling.',
-      )
-    }
-    const dryRun = updateArgs.includes('--dry-run')
-    const json = updateArgs.includes('--json')
-    const stages = config.updateStages ?? []
-    if (json && dryRun) {
-      process.stdout.write(
-        `${JSON.stringify({ ok: true, dryRun: true, stages: stages.map(s => s.name) }, null, 2)}\n`,
-      )
-      return 0
-    }
-    const code = runUpdateStages(
-      stages,
-      (commands, label) => {
-        if (!json) {
-          console.log(label)
-        }
-        return runRecipe(
-          label,
-          [],
-          root,
-          { ...config, tasks: { [label]: commands } },
-          runCommand,
-        )
-      },
-      dryRun,
-    )
-    if (json) {
-      process.stdout.write(
-        `${JSON.stringify({ ok: code === 0, dryRun, exitCode: code }, null, 2)}\n`,
-      )
-    }
-    return code
+    return runUpdateTask(args, root, config, runCommand)
   }
   if (name === 'coverage:run') {
     return runCoverageSuites(root, runCommand)
@@ -330,13 +347,14 @@ export function main(
   args = process.argv.slice(2),
   root = process.cwd(),
 ): number {
-  if (handleCommandMetaArgs(args, root)) {
+  const normalized = args[0] === '--' ? args.slice(1) : args
+  if (handleCommandMetaArgs(normalized, root)) {
     return 0
   }
   const config: CommandConfig = JSON.parse(
     readFileSync(resolve(root, '.config/repository-commands.json'), 'utf8'),
   )
-  const [name = 'check', ...rest] = args
+  const [name = 'check', ...rest] = normalized
   return runTask(name, rest, root, config)
 }
 

@@ -163,6 +163,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['build', 'rolldown', 'tsc', 'dist', 'bundle', 'declarations'],
     supportsJson: true,
   },
+  'build:sea': {
+    category: 'build',
+    action: 'Build standalone SEA binary',
+    description:
+      'Build a standalone Node.js SEA executable (aiah-<os>-<arch>) for GitHub Releases and Homebrew.',
+    tags: ['build', 'sea', 'binary', 'homebrew', 'release', 'executable'],
+    supportsJson: true,
+  },
   check: {
     category: 'check',
     action: 'Run full check suite',
@@ -347,6 +355,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Lifecycle hook running full check and packed-package verification before publish.',
     tags: ['prepublish', 'lifecycle', 'release', 'gate'],
+  },
+  'publish:brew': {
+    category: 'release',
+    action: 'Publish Homebrew formula',
+    description:
+      'Render and publish an immutable Homebrew formula from a published GitHub Release, or dispatch publish-brew.yml locally.',
+    tags: ['publish', 'brew', 'homebrew', 'formula', 'tap', 'release'],
+    supportsJson: true,
   },
   'publish:npm': {
     category: 'release',

@@ -39,10 +39,11 @@
 
 ## Build
 
-| Action                       | Command                                         | JSON     | Description                                                                  |
-| ---------------------------- | ----------------------------------------------- | -------- | ---------------------------------------------------------------------------- |
-| Build bundles & types        | `pnpm run build`                                | `--json` | Build the runtime bundles and their declaration dependencies.                |
-| Smolmaxxing extract includes | `node scripts/smolmaxxing/extract-includes.mts` | —        | Extract upstream smolmaxxing source files into build-time include fragments. |
+| Action                       | Command                                         | JSON     | Description                                                                                    |
+| ---------------------------- | ----------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
+| Build bundles & types        | `pnpm run build`                                | `--json` | Build the runtime bundles and their declaration dependencies.                                  |
+| Build standalone SEA binary  | `pnpm run build:sea`                            | `--json` | Build a standalone Node.js SEA executable (aiah-<os>-<arch>) for GitHub Releases and Homebrew. |
+| Smolmaxxing extract includes | `node scripts/smolmaxxing/extract-includes.mts` | —        | Extract upstream smolmaxxing source files into build-time include fragments.                   |
 
 ## Benchmark
 
@@ -65,12 +66,14 @@
 | Approve staged npm releases    | `pnpm run npm:approve`                 | `--json` | Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.                      |
 | List staged npm releases       | `pnpm run npm:staged`                  | `--json` | Merge local publish journal pending stages with live pnpm stage list (with graceful 401 handling).                              |
 | Prepublish gate                | `pnpm run prepublishOnly`              | —        | Lifecycle hook running full check and packed-package verification before publish.                                               |
+| Publish Homebrew formula       | `pnpm run publish:brew`                | `--json` | Render and publish an immutable Homebrew formula from a published GitHub Release, or dispatch publish-brew.yml locally.         |
 | Orchestrate npm publish        | `pnpm run publish:npm`                 | `--json` | Run OIDC staged npm publish orchestrator with auto-resume journal support.                                                      |
 | Publish major npm release      | `pnpm run publish:npm:major`           | `--json` | Run OIDC staged npm publish orchestrator targeting the next major version.                                                      |
 | Publish minor npm release      | `pnpm run publish:npm:minor`           | `--json` | Run OIDC staged npm publish orchestrator targeting the next minor version.                                                      |
 | Dispatch/verify GitHub release | `pnpm run release:github`              | `--json` | Dispatch release-github.yml locally (defaulting to v<package.json.version>) or run CI release provenance preflight/write-check. |
 | Check release/bump status      | `pnpm run release:status`              | `--json` | Compare live npm versions, package.json, git log since last tag, and active publish journal to emit a release verdict.          |
 | Ci prebake workflow            | `node scripts/ci/prebake-workflow.mts` | —        | CI helper for smolmaxxing-prebake.yml: verify cached runtime/validation state and publish GHCR runtime images.                  |
+| Ci publish brew                | `node scripts/ci/publish-brew.mts`     | `--json` | CI helper for publish-brew.yml: verify immutable release, render formula, parse tap coordinates, and publish to Homebrew tap.   |
 | Ci publish npm                 | `node scripts/ci/publish-npm.mts`      | `--json` | CI helper for publish-npm.yml: stage-publish workspace packages and create/verify the GitHub release tag.                       |
 | Ci release github              | `node scripts/ci/release-github.mts`   | `--json` | CI helper for release-github.yml: resolve release tag/SHA target and publish GitHub releases.                                   |
 

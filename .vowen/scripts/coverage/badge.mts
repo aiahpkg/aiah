@@ -2,14 +2,6 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-export const SCRIPT_META = {
-  describe: 'Generate or update the repository coverage SVG badge.',
-  help: 'Usage: pnpm run coverage:badge [coverage-summary.json]',
-  category: 'test',
-  tags: ['coverage', 'badge', 'svg'],
-  npmScript: 'coverage:badge',
-} as const
-
 import {
   BADGE_ASSET_PATH,
   coverageBadgeRef,
@@ -17,6 +9,14 @@ import {
   resolveCoverageBadgeSlug,
   updateReadmeCoverageBadge,
 } from '../../../.config/coverage/accumulate.mts'
+
+export const SCRIPT_META = {
+  describe: 'Generate or update the repository coverage SVG badge.',
+  help: 'Usage: pnpm run coverage:badge [coverage-summary.json]',
+  category: 'test',
+  tags: ['coverage', 'badge', 'svg'],
+  npmScript: 'coverage:badge',
+} as const
 
 interface LineCounts {
   covered: number
@@ -71,10 +71,14 @@ export function updateCoverageBadge(root: string, reportPath: string): void {
 
 function readLocalVersion(root: string): string {
   try {
-    const pkg = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')) as {
+    const pkg = JSON.parse(
+      readFileSync(resolve(root, 'package.json'), 'utf8'),
+    ) as {
       version?: unknown
     }
-    return typeof pkg.version === 'string' && pkg.version ? pkg.version : '0.0.0'
+    return typeof pkg.version === 'string' && pkg.version
+      ? pkg.version
+      : '0.0.0'
   } catch {
     return '0.0.0'
   }

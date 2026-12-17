@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
@@ -20,7 +20,29 @@ export interface CreateReleaseSummary {
   readonly tag: string
   readonly repo: string
   readonly isPrerelease: boolean
+  readonly assets: readonly string[]
   readonly plannedCommands: ReadonlyArray<readonly string[]>
+}
+
+export function collectReleaseAssets(assetsDir: string | undefined): string[] {
+  if (!assetsDir || !existsSync(assetsDir)) {
+    return []
+  }
+  const files: string[] = []
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).toSorted(
+      (a, b) => a.name.localeCompare(b.name),
+    )) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(full)
+      } else if (entry.isFile()) {
+        files.push(full)
+      }
+    }
+  }
+  walk(assetsDir)
+  return files
 }
 
 function buildDryRunTarget(cwd: string): ResolvedReleaseTarget {
@@ -66,6 +88,42 @@ export function resolveReleaseTarget(
   throw new Error('REF_NAME and GITHUB_SHA are required for tag pushes.')
 }
 
+function resolveReleaseAssets(env: NodeJS.ProcessEnv, root: string): string[] {
+  const assetsDir = env.RELEASE_ASSETS_DIR
+    ? path.resolve(root, env.RELEASE_ASSETS_DIR)
+    : undefined
+  return collectReleaseAssets(assetsDir)
+}
+
+function resolveReleaseMeta(
+  env: NodeJS.ProcessEnv,
+  root: string,
+  dryRun: boolean,
+): {
+  readonly tag: string
+  readonly repo: string
+  readonly isPrerelease: boolean
+  readonly assets: string[]
+} {
+  const pkg = JSON.parse(
+    readFileSync(path.join(root, 'package.json'), 'utf8'),
+  ) as { version?: string }
+  const pkgVersion = (pkg.version ?? '').split('+')[0] ?? ''
+  const tag = env.RELEASE_TAG || (dryRun ? `v${pkgVersion}` : '')
+  const repo = env.GITHUB_REPOSITORY || (dryRun ? 'aiahpkg/aiah' : '')
+  if (!tag || !repo) {
+    throw new Error('RELEASE_TAG and GITHUB_REPOSITORY are required.')
+  }
+  const assets = resolveReleaseAssets(env, root)
+  if (env.RELEASE_ASSETS_DIR && !dryRun && assets.length === 0) {
+    throw new Error(
+      `RELEASE_ASSETS_DIR="${env.RELEASE_ASSETS_DIR}" contained no binary assets; refusing to publish an asset-less immutable release.`,
+    )
+  }
+  const tagVersion = (tag.replace(/^v/, '').split('+')[0] ?? '') || pkgVersion
+  return { tag, repo, isPrerelease: tagVersion.includes('-'), assets }
+}
+
 export function createGitHubRelease(
   env: NodeJS.ProcessEnv = process.env,
   root = REPO_ROOT,
@@ -74,20 +132,17 @@ export function createGitHubRelease(
     readonly quiet?: boolean | undefined
   } = {},
 ): CreateReleaseSummary {
-  const pkg = JSON.parse(
-    readFileSync(path.join(root, 'package.json'), 'utf8'),
-  ) as { version?: string }
-  const version = (pkg.version ?? '').split('+')[0] ?? ''
-  const tag = env.RELEASE_TAG || (options.dryRun ? `v${version}` : '')
-  const repo = env.GITHUB_REPOSITORY || (options.dryRun ? 'aiahpkg/aiah' : '')
-  if (!tag || !repo) {
-    throw new Error('RELEASE_TAG and GITHUB_REPOSITORY are required.')
-  }
-  const isPrerelease = version.includes('-')
+  const dryRun = Boolean(options.dryRun)
+  const { tag, repo, isPrerelease, assets } = resolveReleaseMeta(
+    env,
+    root,
+    dryRun,
+  )
   const createArgs = [
     'release',
     'create',
     tag,
+    ...assets,
     '--repo',
     repo,
     '--verify-tag',
@@ -111,6 +166,7 @@ export function createGitHubRelease(
     tag,
     repo,
     isPrerelease,
+    assets,
     plannedCommands,
   }
 }
