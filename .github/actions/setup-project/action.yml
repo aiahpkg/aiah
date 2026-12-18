@@ -53,4 +53,5 @@ runs:
         SETUP_MODE: ${{ inputs.mode }}
         NM_KEY: ${{ steps.caches.outputs.nm-key }}
         pnpm_config_enable_global_virtual_store: 'false'
+        pnpm_config_virtual_store_type: 'local'
       run: node scripts/ci/setup-project.mts install-deps
