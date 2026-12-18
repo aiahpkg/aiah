@@ -63,6 +63,7 @@ export const SCRIPT_META = {
   ],
   npmScript: 'publish:brew',
   json: 'native',
+  mutates: true,
 } as const
 
 export interface DispatchPublishBrewOptions {
@@ -1426,15 +1427,10 @@ export function dispatchPublishBrew(
   return options.tap ? { ...result, tap: options.tap } : result
 }
 
-async function runSetupSubcommand(args: readonly string[]): Promise<void> {
-  const filteredArgs = args.filter(
-    (arg, index) => !(index === 0 && arg === 'setup') && arg !== '--setup',
+async function runSetupSubcommand(_args: readonly string[]): Promise<void> {
+  throw new Error(
+    'Homebrew tap setup helper is not installed in .vowen/scripts/publish/. Configure your tap repository manually or run `pnpm run setup:actions`.',
   )
-  const setupPath = './setup-brew.mts'
-  const { main: setupMain } = (await import(setupPath)) as {
-    main: (args: string[]) => Promise<void>
-  }
-  await setupMain(filteredArgs)
 }
 
 function writeDispatchResult(

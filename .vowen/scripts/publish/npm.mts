@@ -106,6 +106,7 @@ export const SCRIPT_META = {
   ],
   npmScript: 'publish:npm',
   json: 'native',
+  mutates: true,
 } as const
 
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?$/

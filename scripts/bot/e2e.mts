@@ -10,6 +10,7 @@ import { REPO_ROOT } from '../paths/root.mts'
 
 export interface BotE2eOptions {
   readonly command?: string | undefined
+  readonly autoReview?: boolean | undefined
   readonly base?: string | undefined
   readonly repo?: string | undefined
   readonly workflow?: string | undefined
@@ -21,6 +22,7 @@ export interface BotE2eOptions {
 export interface BotE2eReport {
   readonly ok: boolean
   readonly dryRun: boolean
+  readonly mode: 'comment' | 'auto-review'
   readonly repo: string
   readonly base: string
   readonly branch: string
@@ -72,14 +74,29 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms))
 }
 
-function readBotProofRequirement(root: string): boolean {
+function readBotConfigFlags(root: string): {
+  showProofBadge: boolean
+  autoReviewEnabled: boolean
+  autoReviewSkipDrafts: boolean
+} {
   try {
     const cfg = JSON.parse(
       readFileSync(path.join(root, '.config/aiah-bot.json'), 'utf8'),
-    ) as { runtime?: { showProofBadge?: boolean } }
-    return cfg.runtime?.showProofBadge !== false
+    ) as {
+      runtime?: { showProofBadge?: boolean }
+      autoReview?: { enabled?: boolean; skipDrafts?: boolean }
+    }
+    return {
+      showProofBadge: cfg.runtime?.showProofBadge !== false,
+      autoReviewEnabled: cfg.autoReview?.enabled === true,
+      autoReviewSkipDrafts: cfg.autoReview?.skipDrafts !== false,
+    }
   } catch {
-    return true
+    return {
+      showProofBadge: true,
+      autoReviewEnabled: true,
+      autoReviewSkipDrafts: true,
+    }
   }
 }
 
@@ -121,7 +138,7 @@ export function assertBotReplyComments(
   )
   const replyMatched = completedReplies.length > 0
   if (replies.length === 0) {
-    errors.push('No bot reply comment was found on the draft PR.')
+    errors.push('No bot reply comment was found on the ephemeral PR.')
   } else if (!replyMatched) {
     if (replies.some(c => FAILED_REPLY_RE.test(c.body))) {
       errors.push('Bot reply reported a failed /aiah run.')
@@ -142,9 +159,10 @@ export function assertBotReplyComments(
   return { replyMatched, proofBadgePresent, errors }
 }
 
-function listBotIssueCommentRuns(
+function listBotWorkflowRuns(
   repo: string,
   workflow: string,
+  eventName: 'issue_comment' | 'pull_request',
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   cwd: string,
 ): Array<{ databaseId: number; createdAt: string; event?: string }> {
@@ -158,7 +176,7 @@ function listBotIssueCommentRuns(
       '--workflow',
       workflow,
       '--event',
-      'issue_comment',
+      eventName,
       '--limit',
       '10',
       '--json',
@@ -176,14 +194,15 @@ function listBotIssueCommentRuns(
 function snapshotBotRunIds(
   repo: string,
   workflow: string,
+  eventName: 'issue_comment' | 'pull_request',
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   cwd: string,
 ): Set<number> | undefined {
   try {
-    const runs = listBotIssueCommentRuns(repo, workflow, runCmd, cwd)
+    const runs = listBotWorkflowRuns(repo, workflow, eventName, runCmd, cwd)
     return new Set(
       runs
-        .filter(r => !r.event || r.event === 'issue_comment')
+        .filter(r => !r.event || r.event === eventName)
         .map(r => r.databaseId)
         .filter((id): id is number => typeof id === 'number'),
     )
@@ -195,19 +214,21 @@ function snapshotBotRunIds(
 async function waitForBotWorkflowRun(
   repo: string,
   workflow: string,
+  eventName: 'issue_comment' | 'pull_request',
   startedAtIso: string,
   priorRunIds: ReadonlySet<number> | undefined,
   timeoutSec: number,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   sleep: (ms: number) => Promise<void>,
+  now: () => number,
   cwd: string,
 ): Promise<number> {
-  const deadline = Date.now() + timeoutSec * 1000
-  while (Date.now() < deadline) {
-    const runs = listBotIssueCommentRuns(repo, workflow, runCmd, cwd)
+  const deadline = now() + timeoutSec * 1000
+  while (now() < deadline) {
+    const runs = listBotWorkflowRuns(repo, workflow, eventName, runCmd, cwd)
     const matched = runs.find(
       r =>
-        (!r.event || r.event === 'issue_comment') &&
+        (!r.event || r.event === eventName) &&
         (priorRunIds
           ? !priorRunIds.has(r.databaseId)
           : r.createdAt >= startedAtIso),
@@ -218,23 +239,24 @@ async function waitForBotWorkflowRun(
     await sleep(3000)
   }
   throw new Error(
-    `Timed out waiting for ${workflow} issue_comment run triggered after ${startedAtIso}.`,
+    `Timed out waiting for ${workflow} ${eventName} run triggered after ${startedAtIso}.`,
   )
 }
 
-function createEphemeralDraftPr(
+function createEphemeralPr(
   params: {
     repo: string
     base: string
     branch: string
     stamp: string
     command: string
+    draft: boolean
     root: string
   },
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   onBranchCreated: () => void,
 ): number {
-  const { repo, base, branch, stamp, command, root } = params
+  const { repo, base, branch, stamp, command, draft, root } = params
   const baseSha = runCmd(
     'gh',
     ['api', `repos/${repo}/git/ref/heads/${base}`, '--jq', '.object.sha'],
@@ -253,7 +275,7 @@ function createEphemeralDraftPr(
       '--method',
       'POST',
       '-f',
-      `message=chore(bot-e2e): ephemeral draft PR probe ${stamp}`,
+      `message=chore(bot-e2e): ephemeral PR probe ${stamp}`,
       '-f',
       `tree=${baseCommitTree}`,
       '-f',
@@ -278,25 +300,22 @@ function createEphemeralDraftPr(
     root,
   )
   onBranchCreated()
-  const prOut = runCmd(
-    'gh',
-    [
-      'pr',
-      'create',
-      '--repo',
-      repo,
-      '--draft',
-      '--base',
-      base,
-      '--head',
-      branch,
-      '--title',
-      `[bot-e2e] ${command} (${stamp})`,
-      '--body',
-      'Automated ephemeral E2E probe created by `pnpm run bot:e2e`. Will close automatically.',
-    ],
-    root,
-  )
+  const prCreateArgs = [
+    'pr',
+    'create',
+    '--repo',
+    repo,
+    ...(draft ? ['--draft'] : []),
+    '--base',
+    base,
+    '--head',
+    branch,
+    '--title',
+    `[bot-e2e] ${command} (${stamp})`,
+    '--body',
+    'Automated ephemeral E2E probe created by `pnpm run bot:e2e`. Will close automatically.',
+  ]
+  const prOut = runCmd('gh', prCreateArgs, root)
   const numMatch = /\/pull\/(\d+)/.exec(prOut)
   if (!numMatch) {
     throw new Error(`Could not parse PR number from gh output: ${prOut}`)
@@ -327,7 +346,7 @@ function cleanupEphemeralPr(
           '--repo',
           params.repo,
           '--comment',
-          'Closing ephemeral bot-e2e draft PR.',
+          'Closing ephemeral bot-e2e PR.',
         ],
         params.root,
       )
@@ -366,7 +385,11 @@ function resolveBotE2eConfig(
   now: () => number,
 ) {
   const root = options.root ?? REPO_ROOT
-  const command = options.command ?? '/aiah run check:codify'
+  const autoReview = Boolean(options.autoReview)
+  const mode: 'comment' | 'auto-review' = autoReview ? 'auto-review' : 'comment'
+  const command = autoReview
+    ? '(auto-review)'
+    : (options.command ?? '/aiah run check:codify')
   const base = options.base ?? 'main'
   const workflow = options.workflow ?? 'aiah-bot.yml'
   const timeoutSec = options.timeoutSec ?? 600
@@ -378,6 +401,8 @@ function resolveBotE2eConfig(
     : resolveGitHubRepo(options.repo, runCmd, root)
   return {
     root,
+    autoReview,
+    mode,
     command,
     base,
     workflow,
@@ -389,6 +414,107 @@ function resolveBotE2eConfig(
   }
 }
 
+async function executeLiveBotE2e(params: {
+  readonly cfg: ReturnType<typeof resolveBotE2eConfig>
+  readonly botConfig: ReturnType<typeof readBotConfigFlags>
+  readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
+  readonly sleep: (ms: number) => Promise<void>
+  readonly now: () => number
+  readonly onPrNumber: (n: number) => void
+  readonly onBranchCreated: () => void
+}): Promise<{
+  runId: number
+  replyMatched: boolean
+  proofBadgePresent: boolean
+  errors: string[]
+}> {
+  const { cfg, botConfig, runCmd, sleep, now, onPrNumber, onBranchCreated } =
+    params
+  const {
+    root,
+    autoReview,
+    command,
+    base,
+    workflow,
+    timeoutSec,
+    stamp,
+    branch,
+    repo,
+  } = cfg
+  if (autoReview && !botConfig.autoReviewEnabled) {
+    throw new Error(
+      'Automatic PR review is disabled in .config/aiah-bot.json (set autoReview.enabled=true).',
+    )
+  }
+  const eventName: 'issue_comment' | 'pull_request' = autoReview
+    ? 'pull_request'
+    : 'issue_comment'
+  let priorRunIds = autoReview
+    ? snapshotBotRunIds(repo, workflow, eventName, runCmd, root)
+    : undefined
+  let triggerIso = new Date(now() - 2000).toISOString()
+  const prNumber = createEphemeralPr(
+    {
+      repo,
+      base,
+      branch,
+      stamp,
+      command,
+      draft: !autoReview || !botConfig.autoReviewSkipDrafts,
+      root,
+    },
+    runCmd,
+    onBranchCreated,
+  )
+  onPrNumber(prNumber)
+  if (!autoReview) {
+    priorRunIds = snapshotBotRunIds(repo, workflow, eventName, runCmd, root)
+    triggerIso = new Date(now() - 2000).toISOString()
+    runCmd(
+      'gh',
+      ['pr', 'comment', String(prNumber), '--repo', repo, '--body', command],
+      root,
+    )
+  }
+  const runId = await waitForBotWorkflowRun(
+    repo,
+    workflow,
+    eventName,
+    triggerIso,
+    priorRunIds,
+    timeoutSec,
+    runCmd,
+    sleep,
+    now,
+    root,
+  )
+  runCmd(
+    'gh',
+    ['run', 'watch', String(runId), '--repo', repo, '--exit-status'],
+    root,
+  )
+  const commentsRaw = runCmd(
+    'gh',
+    ['api', `repos/${repo}/issues/${prNumber}/comments`],
+    root,
+  )
+  const comments = JSON.parse(commentsRaw || '[]') as Array<{
+    body: string
+    user?: { login?: string }
+  }>
+  const assertion = assertBotReplyComments(
+    comments,
+    command,
+    botConfig.showProofBadge,
+  )
+  return {
+    runId,
+    replyMatched: assertion.replyMatched,
+    proofBadgePresent: assertion.proofBadgePresent,
+    errors: assertion.errors,
+  }
+}
+
 export async function runBotE2e(
   options: BotE2eOptions = {},
   deps: BotE2eDeps = {},
@@ -397,28 +523,23 @@ export async function runBotE2e(
   const sleep = deps.sleep ?? defaultSleep
   const now = deps.now ?? Date.now
   const cfg = resolveBotE2eConfig(options, runCmd, now)
-  const {
-    root,
-    command,
-    base,
-    workflow,
-    timeoutSec,
-    dryRun,
-    stamp,
-    branch,
-    repo,
-  } = cfg
+  const { root, autoReview, mode, command, base, dryRun, branch, repo } = cfg
+  const botConfig = readBotConfigFlags(root)
 
   if (dryRun) {
     return {
-      ok: true,
+      ok: !autoReview || botConfig.autoReviewEnabled,
       dryRun: true,
+      mode,
       repo,
       base,
       branch,
       command,
       cleanedUp: true,
-      errors: [],
+      errors:
+        autoReview && !botConfig.autoReviewEnabled
+          ? ['Automatic PR review is disabled in .config/aiah-bot.json.']
+          : [],
     }
   }
 
@@ -431,52 +552,23 @@ export async function runBotE2e(
   let cleanedUp = false
 
   try {
-    prNumber = createEphemeralDraftPr(
-      { repo, base, branch, stamp, command, root },
-      runCmd,
-      () => {
-        branchCreated = true
-      },
-    )
-    const priorRunIds = snapshotBotRunIds(repo, workflow, runCmd, root)
-    const triggerIso = new Date(now() - 2000).toISOString()
-    runCmd(
-      'gh',
-      ['pr', 'comment', String(prNumber), '--repo', repo, '--body', command],
-      root,
-    )
-    runId = await waitForBotWorkflowRun(
-      repo,
-      workflow,
-      triggerIso,
-      priorRunIds,
-      timeoutSec,
+    const res = await executeLiveBotE2e({
+      cfg,
+      botConfig,
       runCmd,
       sleep,
-      root,
-    )
-    runCmd(
-      'gh',
-      ['run', 'watch', String(runId), '--repo', repo, '--exit-status'],
-      root,
-    )
-    const commentsRaw = runCmd(
-      'gh',
-      ['api', `repos/${repo}/issues/${prNumber}/comments`],
-      root,
-    )
-    const comments = JSON.parse(commentsRaw || '[]') as Array<{
-      body: string
-      user?: { login?: string }
-    }>
-    const assertion = assertBotReplyComments(
-      comments,
-      command,
-      readBotProofRequirement(root),
-    )
-    replyMatched = assertion.replyMatched
-    proofBadgePresent = assertion.proofBadgePresent
-    errors.push(...assertion.errors)
+      now,
+      onPrNumber: n => {
+        prNumber = n
+      },
+      onBranchCreated: () => {
+        branchCreated = true
+      },
+    })
+    runId = res.runId
+    replyMatched = res.replyMatched
+    proofBadgePresent = res.proofBadgePresent
+    errors.push(...res.errors)
   } catch (error) {
     errors.push(error instanceof Error ? error.message : String(error))
   } finally {
@@ -490,6 +582,7 @@ export async function runBotE2e(
   return {
     ok: errors.length === 0,
     dryRun: false,
+    mode,
     repo,
     base,
     branch,
@@ -505,23 +598,26 @@ export async function runBotE2e(
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Run a deterministic draft-PR E2E test for /aiah bot: open draft PR, trigger comment, watch run, assert reply + proof badge, and clean up in finally.',
+    'Run a deterministic PR E2E test for /aiah bot (interactive comment or --auto-review), watch the run, assert reply + proof badge, and clean up in finally.',
   help: [
-    'Usage: pnpm run bot:e2e [--command "<cmd>"] [--dry-run] [--json]',
+    'Usage: pnpm run bot:e2e [--command "<cmd>"] [--auto-review] [--dry-run] [--json]',
     '',
     'Options:',
     '  --command <cmd>    Trigger comment body (default: "/aiah run check:codify")',
+    '  --auto-review      Open an ephemeral PR without commenting to verify automatic PR review',
     '  --dry-run          Print planned branch/command without calling GitHub',
     '  --json             Emit machine-readable JSON report',
   ].join('\n'),
   category: 'bot',
-  tags: ['bot', 'e2e', 'github', 'pr', 'proof', 'aiah-bot'],
+  tags: ['bot', 'e2e', 'github', 'pr', 'proof', 'aiah-bot', 'auto-review'],
   examples: [
     'pnpm run bot:e2e --dry-run --json',
+    'pnpm run bot:e2e --auto-review --dry-run --json',
     'pnpm run bot:e2e --command "/aiah run check:codify"',
   ],
   npmScript: 'bot:e2e',
   json: 'native',
+  mutates: true,
 }
 
 async function main(): Promise<number> {
@@ -531,6 +627,7 @@ async function main(): Promise<number> {
     args,
     options: {
       command: { type: 'string' },
+      'auto-review': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
@@ -539,6 +636,7 @@ async function main(): Promise<number> {
   })
   const report = await runBotE2e({
     command: values.command,
+    autoReview: values['auto-review'],
     dryRun: values['dry-run'],
   })
 
@@ -548,7 +646,7 @@ async function main(): Promise<number> {
   }
 
   process.stdout.write(
-    `bot:e2e ${report.ok ? 'passed' : 'failed'} (repo=${report.repo}, branch=${report.branch}, dryRun=${report.dryRun}, cleanedUp=${report.cleanedUp})\n`,
+    `bot:e2e ${report.ok ? 'passed' : 'failed'} (mode=${report.mode}, repo=${report.repo}, branch=${report.branch}, dryRun=${report.dryRun}, cleanedUp=${report.cleanedUp})\n`,
   )
   if (report.prNumber !== undefined) {
     process.stdout.write(

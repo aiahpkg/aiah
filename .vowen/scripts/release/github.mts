@@ -100,6 +100,7 @@ export const SCRIPT_META = {
   ],
   npmScript: 'release:github',
   json: 'native',
+  mutates: true,
 } as const
 
 const shaPattern = /^[a-f0-9]{40}$/
