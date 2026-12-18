@@ -24,10 +24,13 @@ import type { ScriptMeta } from '../_shared/cli.mts'
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Generate or update a pinned GGUF range manifest (model.pin / mtp.pin) from an immutable Hugging Face revision.',
-  help: 'Usage: node scripts/smolmaxxing/update-model.mts [--family <id>] [--pin FILE] [repo revision filename]',
+  help: 'Usage: pnpm run metal:update-model [--quant <profile>] [--source <path>] [--pin <path>] [--dry-run] [--json] [<repo> <revision> <filename>]',
   category: 'metal',
   tags: ['smolmaxxing', 'model', 'pin', 'gguf', 'update'],
+  npmScript: 'metal:update-model',
+  json: 'native',
   passthroughArgs: true,
+  mutates: true,
 }
 import { resolveQwen35QuantProfile } from '../boot/metal/serve/model-profile.mts'
 import {
@@ -299,8 +302,37 @@ Options:
                      default output pin (model.pin|model.q5_k_m.pin|model.q4_k_m.pin)
   --source <path>    Use an existing GGUF after verifying it
   --pin <path>       Output pin file path (default: ./model.pin or quant profile pin)
+  --dry-run          Print planned model pin update without network or file writes
+  --json             Emit machine-readable JSON output
   -h, --help         Show this help message
 `
+
+function emitUpdateModelDryRun(
+  values: { quant?: string; source?: string; pin?: string; json?: boolean },
+  positionals: readonly string[],
+): void {
+  const profile = resolveQwen35QuantProfile(values.quant ?? 'q6_k')
+  const repo = positionals[0] ?? profile.hfRepo
+  const revision = positionals[1] ?? profile.hfRevision
+  const filename = positionals[2] ?? profile.ggufFilename
+  const pin =
+    values.pin ??
+    fileURLToPath(new URL(`./${profile.pinFilename}`, import.meta.url))
+  const payload = {
+    ok: true,
+    dryRun: true,
+    repo,
+    revision,
+    filename,
+    pin,
+    ...(values.source ? { source: values.source } : {}),
+  }
+  process.stdout.write(
+    values.json
+      ? `${JSON.stringify(payload, null, 2)}\n`
+      : `[dry-run] Would update ${pin} from ${repo}@${revision}/${filename}\n`,
+  )
+}
 
 export async function main(
   argv: string[] = process.argv.slice(2),
@@ -309,19 +341,27 @@ export async function main(
     'rangeSize' | 'workers' | 'baseUrl' | 'timeoutMs'
   > = {},
 ): Promise<void> {
+  const normalizedArgv = argv[0] === '--' ? argv.slice(1) : argv
   const { values, positionals } = parseArgs({
-    args: argv,
+    args: normalizedArgv,
     allowPositionals: true,
     options: {
       quant: { type: 'string' },
       source: { type: 'string' },
       pin: { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
       help: { type: 'boolean', short: 'h' },
     },
   })
 
   if (values.help) {
     process.stdout.write(USAGE)
+    return
+  }
+
+  if (values['dry-run']) {
+    emitUpdateModelDryRun(values, positionals)
     return
   }
 

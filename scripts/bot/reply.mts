@@ -901,6 +901,7 @@ Options:
   --results <path>       Directory or file containing check result JSON artifacts
   --fail                 Update the progress comment with a failure notice
   --reason <text>        Custom failure reason when using --fail`,
+  mutates: false,
 }
 
 function readFlag(argv: readonly string[], name: string): string {

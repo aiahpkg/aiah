@@ -1,0 +1,803 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { runMainAsync } from '../../../scripts/_shared/cli.mts'
+import {
+  aggregateMedianMetrics,
+  findLedgerMatch,
+  readMetalAbLedger,
+  runMetalAb,
+  writeMetalAbLedger,
+} from '../../../scripts/boot/metal/ci.mts'
+import { runBotE2e } from '../../../scripts/bot/e2e.mts'
+import {
+  loadScriptRecipes,
+  runScriptRecipe,
+} from '../../../scripts/catalog.mts'
+import {
+  applyCodifyFixes,
+  checkPatchContracts,
+  checkShellScriptsAudit,
+  checkSiblingIsaParity,
+  checkThinWorkflows,
+  MAX_WORKFLOW_RUN_STEP_LINES,
+  runCodifyChecks,
+  SIBLING_ISA_ALLOWLIST,
+} from '../../../scripts/check/codify.mts'
+import { checkMutatesFalseHonesty } from '../../../scripts/check/codify-extra.mts'
+import { runCiWatch } from '../../../scripts/ci/watch.mts'
+import { syncApiDocs } from '../../../scripts/docs-api.mts'
+import { REPO_ROOT } from '../../../scripts/paths/root.mts'
+import { runReleaseFinish } from '../../../scripts/release-finish.mts'
+import { runSetupBrew } from '../../../scripts/setup-brew.mts'
+import {
+  extractPatchedPackageName,
+  verifyInstalledPatchContracts,
+} from '../../../scripts/update/check-brace-expansion.mts'
+import { runVowenDiff } from '../../../scripts/vowen.mts'
+
+const tempDirs: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+  process.exitCode = undefined
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+describe('Wave A: executable recipes, operational scripts, and orphan wiring', () => {
+  it('places publish:npm between npm:approve and release:github in finish-release-after-2fa and runs recipes safely', () => {
+    const recipes = loadScriptRecipes(REPO_ROOT)
+    const finish = recipes.find(r => r.id === 'finish-release-after-2fa')
+    expect(finish).toBeDefined()
+    const ids = finish!.steps.map(s => s.scriptId)
+    expect(ids.indexOf('npm:approve')).toBeGreaterThanOrEqual(0)
+    expect(ids.indexOf('publish:npm')).toBe(ids.indexOf('npm:approve') + 1)
+    expect(ids.indexOf('release:github')).toBe(ids.indexOf('publish:npm') + 1)
+
+    const dryReport = runScriptRecipe('finish-release-after-2fa', {
+      root: REPO_ROOT,
+      dryRun: true,
+    })
+    expect(dryReport.ok).toBe(true)
+    expect(dryReport.dryRun).toBe(true)
+    expect(dryReport.steps).toHaveLength(finish!.steps.length)
+
+    const executed: string[][] = []
+    const liveReport = runScriptRecipe('audit-patches', {
+      root: REPO_ROOT,
+      dryRun: false,
+      execStep: args => {
+        executed.push([...args])
+        return { exitCode: executed.length === 1 ? 0 : 1, error: 'boom' }
+      },
+    })
+    expect(liveReport.ok).toBe(false)
+    expect(executed).toHaveLength(2)
+    expect(liveReport.steps[0]?.ok).toBe(true)
+    expect(liveReport.steps[1]?.ok).toBe(false)
+
+    // Placeholder commands must fail fast in non-dry-run mode.
+    const placeholderReport = runScriptRecipe('scaffold-codify-rule', {
+      root: REPO_ROOT,
+      dryRun: false,
+      execStep: () => ({ exitCode: 0 }),
+    })
+    expect(placeholderReport.ok).toBe(false)
+    expect(placeholderReport.errors[0]).toContain('<check-id>')
+
+    expect(() =>
+      runScriptRecipe('no-such-recipe', { root: REPO_ROOT }),
+    ).toThrow(/Unknown recipe/)
+  })
+
+  it('watches CI runs cleanly across dry-run, pass, fail, and no-runs verdicts', async () => {
+    const dry = await runCiWatch({
+      dryRun: true,
+      branch: 'main',
+      sha: 'a'.repeat(40),
+    })
+    expect(dry.ok).toBe(true)
+    expect(dry.verdict).toBe('dry-run')
+
+    const pass = await runCiWatch(
+      {
+        repo: 'aiahpkg/aiah',
+        branch: 'main',
+        sha: 'b'.repeat(40),
+        waitAppearSec: 0,
+      },
+      {
+        runCmd: (_cmd, args) => {
+          if (args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 101,
+                name: 'CI',
+                workflowName: 'CI',
+                status: 'in_progress',
+                conclusion: null,
+                url: 'https://github.com/aiahpkg/aiah/actions/runs/101',
+              },
+            ])
+          }
+          if (args[1] === 'view') {
+            return JSON.stringify({
+              databaseId: 101,
+              name: 'CI',
+              workflowName: 'CI',
+              status: 'completed',
+              conclusion: 'success',
+              url: 'https://github.com/aiahpkg/aiah/actions/runs/101',
+            })
+          }
+          return ''
+        },
+      },
+    )
+    expect(pass.ok).toBe(true)
+    expect(pass.verdict).toBe('pass')
+    expect(pass.runs).toHaveLength(1)
+
+    const noRuns = await runCiWatch(
+      {
+        repo: 'aiahpkg/aiah',
+        branch: 'main',
+        sha: 'c'.repeat(40),
+        waitAppearSec: 0,
+      },
+      { runCmd: () => '[]' },
+    )
+    expect(noRuns.ok).toBe(false)
+    expect(noRuns.verdict).toBe('no-runs')
+
+    // Detached HEAD must omit --branch so gh run list --commit still finds runs.
+    const detachedArgs: string[][] = []
+    const detached = await runCiWatch(
+      {
+        repo: 'aiahpkg/aiah',
+        waitAppearSec: 0,
+      },
+      {
+        runCmd: (cmd, args) => {
+          if (cmd === 'git' && args.includes('--abbrev-ref')) {
+            return 'HEAD'
+          }
+          if (cmd === 'git') {
+            return 'd'.repeat(40)
+          }
+          detachedArgs.push([...args])
+          if (args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 202,
+                name: 'CI',
+                workflowName: 'CI',
+                status: 'completed',
+                conclusion: 'success',
+                url: 'https://github.com/aiahpkg/aiah/actions/runs/202',
+              },
+            ])
+          }
+          return ''
+        },
+      },
+    )
+    expect(detached.ok).toBe(true)
+    expect(detachedArgs[0]).not.toContain('--branch')
+    expect(detachedArgs[0]).toContain('--commit')
+  })
+
+  it('orchestrates release:finish with skip flags and fail-fast handling', () => {
+    const dry = runReleaseFinish({ dryRun: true, tag: 'v0.2.4' })
+    expect(dry.ok).toBe(true)
+    expect(dry.steps.map(s => s.id)).toEqual([
+      'npm:staged',
+      'npm:approve',
+      'publish:npm',
+      'release:github',
+      'publish:brew',
+      'check:npm-smoke',
+    ])
+
+    const ran: string[] = []
+    const partial = runReleaseFinish(
+      { tag: 'v0.2.4', skipApprove: true, skipBrew: true },
+      {
+        execStep: step => {
+          ran.push(step.id)
+          return { exitCode: 0 }
+        },
+      },
+    )
+    expect(partial.ok).toBe(true)
+    expect(ran).toEqual([
+      'npm:staged',
+      'publish:npm',
+      'release:github',
+      'check:npm-smoke',
+    ])
+
+    const failed = runReleaseFinish(
+      { tag: 'v0.2.4', skipApprove: true },
+      {
+        execStep: step => ({
+          exitCode: step.id === 'publish:npm' ? 1 : 0,
+          error: step.id === 'publish:npm' ? '2FA pending' : undefined,
+        }),
+      },
+    )
+    expect(failed.ok).toBe(false)
+    expect(failed.steps.map(s => s.id)).toEqual(['npm:staged', 'publish:npm'])
+  })
+
+  it('audits and optionally bootstraps Homebrew tap prerequisites via setup:brew', () => {
+    const dry = runSetupBrew({ dryRun: true, root: REPO_ROOT })
+    expect(dry.ok).toBe(true)
+    expect(dry.verdict).toBe('dry-run')
+
+    const created: string[] = []
+    const applied = runSetupBrew(
+      { apply: true, root: REPO_ROOT },
+      {
+        runCmd: (_cmd, args) => {
+          const joined = args.join(' ')
+          if (joined.startsWith('repo view')) {
+            throw new Error('404')
+          }
+          if (joined.startsWith('repo create')) {
+            created.push('tap')
+            return ''
+          }
+          if (
+            joined.includes('environments/publish-brew') &&
+            !args.includes('PUT')
+          ) {
+            throw new Error('404')
+          }
+          if (args.includes('PUT')) {
+            created.push('env')
+            return ''
+          }
+          if (joined.startsWith('secret list')) {
+            return JSON.stringify([{ name: 'VOWEN_PR_APP_PRIVATE_KEY' }])
+          }
+          if (joined.startsWith('variable list')) {
+            return JSON.stringify([{ name: 'VOWEN_PR_CLIENT_ID' }])
+          }
+          return '[]'
+        },
+      },
+    )
+    expect(applied.ok).toBe(true)
+    expect(created).toEqual(['tap', 'env'])
+
+    // Missing publish-brew environment must not abort repo-level credential checks,
+    // and env-scoped variables must also be checked.
+    const missingEnvCheck = runSetupBrew(
+      { apply: false, root: REPO_ROOT },
+      {
+        runCmd: (_cmd, args) => {
+          const joined = args.join(' ')
+          if (joined.startsWith('repo view')) {
+            return '{"nameWithOwner":"aiahpkg/homebrew-tap"}'
+          }
+          if (joined.includes('environments/publish-brew')) {
+            throw new Error('404')
+          }
+          if (args.includes('--env')) {
+            throw new Error('404 environment not found')
+          }
+          if (joined.startsWith('secret list')) {
+            return JSON.stringify([{ name: 'AIAH_PR_BOT_PRIVATE_KEY' }])
+          }
+          if (joined.startsWith('variable list')) {
+            return JSON.stringify([{ name: 'AIAH_PR_BOT_APP_ID' }])
+          }
+          return '[]'
+        },
+      },
+    )
+    expect(
+      missingEnvCheck.checks.find(c => c.id === 'app-credentials')?.ok,
+    ).toBe(true)
+    expect(
+      missingEnvCheck.checks.find(c => c.id === 'github-environment')?.ok,
+    ).toBe(false)
+  })
+
+  it('supports bot:e2e --auto-review without posting a trigger comment and cleans up', async () => {
+    const dry = await runBotE2e({
+      autoReview: true,
+      dryRun: true,
+      root: REPO_ROOT,
+    })
+    expect(dry.ok).toBe(true)
+    expect(dry.mode).toBe('auto-review')
+
+    const calls: string[] = []
+    let listedRuns = 0
+    const mockApiResponse = (target: string): string => {
+      if (target.includes('/git/ref/heads/')) {
+        return 'a'.repeat(40)
+      }
+      if (target.includes('/git/commits/')) {
+        return 'b'.repeat(40)
+      }
+      if (target.endsWith('/git/commits')) {
+        return 'c'.repeat(40)
+      }
+      if (target.endsWith('/comments')) {
+        return JSON.stringify([
+          {
+            body: '<!-- aiah-bot-reply:501:head:mode=auto-review -->\nLooks good!\n<!-- aiah-proof:verified -->\n0-ULP verified · sha256:0123456789ab',
+            user: { login: 'github-actions[bot]' },
+          },
+        ])
+      }
+      return ''
+    }
+    const mockAutoReviewCmd = (
+      _cmd: string,
+      args: readonly string[],
+    ): string => {
+      calls.push(args.join(' '))
+      const target = args[1] ?? ''
+      if (args[0] === 'api') {
+        return mockApiResponse(target)
+      }
+      if (args[0] === 'pr' && target === 'create') {
+        expect(args).not.toContain('--draft')
+        return 'https://github.com/aiahpkg/aiah/pull/999'
+      }
+      if (args[0] === 'run' && target === 'list') {
+        expect(args).toContain('pull_request')
+        listedRuns += 1
+        return JSON.stringify([
+          {
+            databaseId: listedRuns === 1 ? 500 : 501,
+            createdAt:
+              listedRuns === 1
+                ? '2026-01-01T00:00:00Z'
+                : '2026-12-18T00:00:00Z',
+            event: 'pull_request',
+          },
+        ])
+      }
+      return ''
+    }
+    const live = await runBotE2e(
+      { autoReview: true, repo: 'aiahpkg/aiah', root: REPO_ROOT },
+      { sleep: async () => {}, runCmd: mockAutoReviewCmd },
+    )
+    expect(live.ok).toBe(true)
+    expect(live.mode).toBe('auto-review')
+    expect(live.runId).toBe(501)
+    expect(live.cleanedUp).toBe(true)
+    expect(calls.some(c => c.startsWith('pr comment'))).toBe(false)
+  })
+
+  it('detects Vowen script drift via runVowenDiff and verifies patch contracts', async () => {
+    const tmp = makeTempDir('aiah-vowen-diff-')
+    const repo = path.join(tmp, 'repo')
+    const vowen = path.join(tmp, 'vowen')
+    mkdirSync(path.join(repo, '.vowen/scripts/foo'), { recursive: true })
+    mkdirSync(path.join(vowen, 'scripts/foo'), { recursive: true })
+    writeFileSync(
+      path.join(repo, '.vowen/scripts/foo/bar.mts'),
+      'export const x = 1\n',
+    )
+    writeFileSync(
+      path.join(vowen, 'scripts/foo/bar.mts'),
+      'export const x = 2\n',
+    )
+
+    const drifted = runVowenDiff({ root: repo, vowenRoot: vowen })
+    expect(drifted.ok).toBe(false)
+    expect(drifted.verdict).toBe('drifted')
+    expect(drifted.comparedFiles).toBe(1)
+    expect(drifted.driftedFiles).toEqual(['.vowen/scripts/foo/bar.mts'])
+
+    // Unmatched/empty upstream directory must report unavailable, never false-green in-sync.
+    const emptyUpstream = path.join(tmp, 'empty-vowen')
+    mkdirSync(emptyUpstream, { recursive: true })
+    const unavailable = runVowenDiff({ root: repo, vowenRoot: emptyUpstream })
+    expect(unavailable.verdict).toBe('unavailable')
+    expect(unavailable.comparedFiles).toBe(0)
+
+    const installed = await verifyInstalledPatchContracts(REPO_ROOT)
+    expect(installed.ok).toBe(true)
+    expect(installed.checked).toBeGreaterThanOrEqual(5)
+
+    // Broken CJS runtime shim must fail verifyInstalledPatchContracts (never silently swallowed).
+    expect(extractPatchedPackageName('brace-expansion')).toBe('brace-expansion')
+    expect(extractPatchedPackageName('@polka/url@1.0.0')).toBe('@polka/url')
+    const brokenRoot = path.join(tmp, 'broken-patch-repo')
+    mkdirSync(path.join(brokenRoot, 'patches/aiah'), { recursive: true })
+    mkdirSync(path.join(brokenRoot, 'node_modules/brace-expansion'), {
+      recursive: true,
+    })
+    writeFileSync(
+      path.join(brokenRoot, 'package.json'),
+      JSON.stringify({ name: 'fixture', version: '0.0.0' }),
+    )
+    writeFileSync(
+      path.join(brokenRoot, 'node_modules/brace-expansion/package.json'),
+      JSON.stringify({ name: 'brace-expansion', main: 'index.cjs' }),
+    )
+    writeFileSync(
+      path.join(brokenRoot, 'node_modules/brace-expansion/index.cjs'),
+      'module.exports = { expand: () => [] }\n',
+    )
+    writeFileSync(
+      path.join(brokenRoot, 'patches/aiah/brace-expansion@5.0.12.patch'),
+      'diff --git a/index.js b/index.js\n--- a/index.js\n+++ b/index.js\n',
+    )
+    writeFileSync(
+      path.join(brokenRoot, 'pnpm-workspace.yaml'),
+      'patchedDependencies:\n  brace-expansion@5.0.12: patches/aiah/brace-expansion@5.0.12.patch\n',
+    )
+    const brokenReport = await verifyInstalledPatchContracts(brokenRoot)
+    expect(brokenReport.ok).toBe(false)
+    expect(brokenReport.errors[0]).toContain('CJS default export missing')
+  })
+})
+
+describe('Wave B: thin composite actions <= 3 lines, shell-scripts-audit, and patch-contracts', () => {
+  it('enforces MAX_WORKFLOW_RUN_STEP_LINES = 3 across both workflows and composite actions', () => {
+    expect(MAX_WORKFLOW_RUN_STEP_LINES).toBe(3)
+    expect(checkThinWorkflows(REPO_ROOT).ok).toBe(true)
+
+    const tmp = makeTempDir('aiah-thin-action-')
+    mkdirSync(path.join(tmp, '.github/actions/sample'), { recursive: true })
+    writeFileSync(
+      path.join(tmp, '.github/actions/sample/action.yml'),
+      [
+        'name: Sample',
+        'runs:',
+        '  using: composite',
+        '  steps:',
+        '    - shell: bash',
+        '      run: |',
+        '        echo 1',
+        '        echo 2',
+        '        echo 3',
+        '        echo 4',
+      ].join('\n'),
+    )
+    const res = checkThinWorkflows(tmp)
+    expect(res.ok).toBe(false)
+    expect(res.errors[0]).toContain('.github/actions/sample/action.yml')
+    expect(res.errors[0]).toContain('4 lines (budget <= 3)')
+  })
+
+  it('audits shell scripts for syntax, shebang, strict mode, CRLF, and curl|sh', () => {
+    expect(checkShellScriptsAudit(REPO_ROOT).ok).toBe(true)
+
+    const tmp = makeTempDir('aiah-shell-audit-')
+    mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
+    writeFileSync(
+      path.join(tmp, 'scripts/bad.sh'),
+      'echo hi\r\ncurl -s https://example.com | bash\r\nif [; then\r\n',
+    )
+    const res = checkShellScriptsAudit(tmp)
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toContain('CRLF')
+    expect(res.errors.join('\n')).toContain(
+      'must start with #!/usr/bin/env bash',
+    )
+    expect(res.errors.join('\n')).toContain('shell error policy')
+    expect(res.errors.join('\n')).toContain('curl-pipe-shell')
+    expect(res.errors.join('\n')).toContain('bash -n')
+  })
+
+  it('audits patch contracts for comments, diff headers, and orphaned patches', () => {
+    expect(checkPatchContracts(REPO_ROOT).ok).toBe(true)
+
+    const tmp = makeTempDir('aiah-patch-contracts-')
+    mkdirSync(path.join(tmp, 'patches/aiah'), { recursive: true })
+    writeFileSync(path.join(tmp, 'patches/aiah/foo@1.0.0.patch'), '')
+    writeFileSync(
+      path.join(tmp, 'patches/aiah/orphan@1.0.0.patch'),
+      'diff --git a/x b/x\n',
+    )
+    writeFileSync(
+      path.join(tmp, 'pnpm-workspace.yaml'),
+      'patchedDependencies:\n  foo@1.0.0: patches/aiah/foo@1.0.0.patch\n',
+    )
+    const res = checkPatchContracts(tmp)
+    expect(res.ok).toBe(false)
+    expect(res.errors.join('\n')).toContain(
+      'empty or lacks unified diff headers',
+    )
+    expect(res.errors.join('\n')).toContain('documenting comment')
+    expect(res.errors.join('\n')).toContain('Orphaned patch file')
+  })
+})
+
+describe('Wave C: mutates honesty, codify --fix, docs:api sync, auto --json, ISA ratchet, and metal:ab ledger', () => {
+  it('flags dishonest mutates:false scripts while allowing temp-isolated checks', () => {
+    expect(
+      checkMutatesFalseHonesty(
+        'scripts/evil.mts',
+        "writeFileSync('package.json', '{}')",
+      ),
+    ).toContain('writes files directly')
+    expect(
+      checkMutatesFalseHonesty(
+        'scripts/push.mts',
+        "execFileSync('git', ['push', 'origin', 'main'])",
+      ),
+    ).toContain('mutating git command')
+    expect(
+      checkMutatesFalseHonesty(
+        'scripts/safe.mts',
+        "const d = mkdtempSync(tmpdir()); writeFileSync(d + '/a', '1')",
+      ),
+    ).toBeUndefined()
+  })
+
+  it('auto-remediates drifted formatter-guards and release-sync via applyCodifyFixes', () => {
+    const tmp = makeTempDir('aiah-codify-fix-')
+    mkdirSync(path.join(tmp, '.config'), { recursive: true })
+    writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({ name: '@aiah/core', version: '0.2.5' }, null, 2),
+    )
+    writeFileSync(
+      path.join(tmp, '.config/release.json'),
+      JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 2),
+    )
+    writeFileSync(
+      path.join(tmp, '.oxfmtrc.json'),
+      JSON.stringify({ ignorePatterns: ['*.c'] }, null, 2),
+    )
+    writeFileSync(
+      path.join(tmp, '.oxlintrc.json'),
+      JSON.stringify({ ignorePatterns: [] }, null, 2),
+    )
+
+    const run = () =>
+      runCodifyChecks({ root: tmp, only: ['formatter-guards', 'release-sync'] })
+    const before = run()
+    expect(before.ok).toBe(false)
+
+    const fixed = applyCodifyFixes(before, run, { root: tmp, dryRun: false })
+    expect(fixed.ok).toBe(true)
+    expect(fixed.after.ok).toBe(true)
+    expect(
+      JSON.parse(readFileSync(path.join(tmp, '.config/release.json'), 'utf8'))
+        .tag,
+    ).toBe('v0.2.5')
+  })
+
+  it('burns api-undocumented-allowlist.json to 0 and keeps docs/api.md synced', () => {
+    const allowlist = JSON.parse(
+      readFileSync(
+        path.join(REPO_ROOT, '.config/api-undocumented-allowlist.json'),
+        'utf8',
+      ),
+    ) as unknown[]
+    expect(allowlist).toHaveLength(0)
+
+    const dry = syncApiDocs(REPO_ROOT, { dryRun: true })
+    expect(dry.ok).toBe(true)
+    expect(dry.totalExports).toBe(250)
+    expect(dry.changedFiles).toEqual([])
+  })
+
+  it('provides automatic standalone --json wrapping in runMainAsync', async () => {
+    const writes: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation(chunk => {
+      writes.push(String(chunk))
+      return true
+    })
+
+    await runMainAsync(
+      () => {
+        process.stdout.write('hello world\n')
+        return 0
+      },
+      { describe: 'Standalone plain script.' },
+      ['--json'],
+      '/tmp/standalone.mts',
+    )
+    expect(JSON.parse(writes.pop()!)).toEqual({
+      ok: true,
+      script: 'standalone.mts',
+      exitCode: 0,
+      output: 'hello world',
+    })
+
+    await runMainAsync(
+      () => {
+        throw new Error('standalone fail')
+      },
+      { describe: 'Standalone plain script.' },
+      ['--json'],
+      '/tmp/standalone.mts',
+    )
+    expect(JSON.parse(writes.pop()!)).toEqual({
+      ok: false,
+      script: 'standalone.mts',
+      exitCode: 1,
+      error: 'standalone fail',
+    })
+
+    // Uint8Array chunks decode as UTF-8, write callbacks fire, and duplicate --json flags are stripped.
+    let callbackFired = false
+    const origArgv = process.argv
+    process.argv = ['node', '/tmp/standalone.mts', '--json', '--json']
+    try {
+      let seenArgv: string[] = []
+      await runMainAsync(
+        () => {
+          seenArgv = process.argv.slice(2)
+          process.stdout.write(new TextEncoder().encode('utf8-ok\n'), () => {
+            callbackFired = true
+          })
+          return 0
+        },
+        { describe: 'Standalone plain script.' },
+        ['--json', '--json'],
+        '/tmp/standalone.mts',
+      )
+      expect(seenArgv).toEqual([])
+      expect(callbackFired).toBe(true)
+      expect(JSON.parse(writes.pop()!)).toEqual({
+        ok: true,
+        script: 'standalone.mts',
+        exitCode: 0,
+        output: 'utf8-ok',
+      })
+    } finally {
+      process.argv = origArgv
+    }
+  })
+
+  it('ratchets SIBLING_ISA_ALLOWLIST from 39 down to 25 and verifies 129 pairs', () => {
+    const totalAllowlisted = Object.values(SIBLING_ISA_ALLOWLIST).reduce(
+      (sum, set) => sum + set.size,
+      0,
+    )
+    expect(totalAllowlisted).toBeLessThanOrEqual(25)
+    const res = checkSiblingIsaParity(REPO_ROOT)
+    expect(res.ok).toBe(true)
+    expect(res.summary).toContain('129 AVX2 <-> AVX-512')
+  })
+
+  it('computes median across metal:ab samples and skips re-testing reverted tree SHAs via ledger', () => {
+    const median = aggregateMedianMetrics([
+      {
+        runId: '1',
+        isa: 'avx512',
+        decodeTokS: 20,
+        prefillTokS: 100,
+        ttftMs: 55,
+      },
+      {
+        runId: '2',
+        isa: 'avx512',
+        decodeTokS: 24,
+        prefillTokS: 120,
+        ttftMs: 45,
+      },
+      {
+        runId: '3',
+        isa: 'avx512',
+        decodeTokS: 22,
+        prefillTokS: 110,
+        ttftMs: 50,
+      },
+    ])
+    expect(median.decodeTokS).toBe(22)
+    expect(median.prefillTokS).toBe(110)
+    expect(median.ttftMs).toBe(50)
+    expect(median.runId).toBe('1,2,3')
+
+    const tmp = makeTempDir('aiah-ab-ledger-')
+    const ledgerPath = path.join(tmp, 'ledger.json')
+    writeMetalAbLedger(ledgerPath, {
+      sha: '1'.repeat(40),
+      treeSha: '9'.repeat(40),
+      runId: '777',
+      isa: 'avx512',
+      metrics: {
+        runId: '777',
+        isa: 'avx512',
+        decodeTokS: 25,
+        prefillTokS: 120,
+      },
+      ok: true,
+      recordedAt: '2026-12-18T00:00:00Z',
+    })
+    const loaded = readMetalAbLedger(ledgerPath)
+    expect(findLedgerMatch(loaded, '9'.repeat(40))?.runId).toBe('777')
+
+    const abRes = runMetalAb(
+      { base: '500', head: 'HEAD', ledgerPath },
+      {
+        runCmd: (cmd, args) => {
+          if (cmd === 'git' && args[1]?.endsWith('^{commit}')) {
+            return '2'.repeat(40)
+          }
+          if (cmd === 'git' && args[1]?.endsWith('^{tree}')) {
+            return '9'.repeat(40)
+          }
+          if (cmd === 'gh' && args[1] === 'view' && args[2] === '500') {
+            return 'metal-generation {"isa":"avx512","decode_tok_s":25,"input_tokens":120,"output_tokens":25,"first_token_ms":1000,"total_ms":2000}'
+          }
+          throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`)
+        },
+      },
+    )
+    expect(abRes.ok).toBe(true)
+    expect(abRes.ledgerHit).toBe(true)
+    expect(abRes.skippedRetest).toBe(true)
+    expect(abRes.head.runId).toBe('777')
+
+    // --samples 3 must exclude ALL previously seen run IDs so all 3 distinct runs are aggregated.
+    const sampleRuns = [
+      {
+        databaseId: 801,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+      {
+        databaseId: 802,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+      {
+        databaseId: 803,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+    ]
+    const sampleDecodeById: Record<string, number> = {
+      '500': 22,
+      '801': 20,
+      '802': 24,
+      '803': 22,
+    }
+    const multiSample = runMetalAb(
+      { base: '500', head: 'a'.repeat(40), samples: 3, noLedger: true },
+      {
+        runCmd: (cmd, args) => {
+          if (cmd === 'git') {
+            return 'a'.repeat(40)
+          }
+          if (cmd === 'gh' && args[1] === 'list') {
+            return JSON.stringify(sampleRuns)
+          }
+          if (cmd === 'gh' && args[1] === 'view') {
+            const id = args[2] ?? ''
+            const dec = sampleDecodeById[id] ?? 22
+            return `metal-generation {"isa":"avx512","decode_tok_s":${dec},"input_tokens":120,"output_tokens":25,"first_token_ms":1000,"total_ms":2000}`
+          }
+          throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`)
+        },
+      },
+    )
+    expect(multiSample.ok).toBe(true)
+    expect(multiSample.headSamples).toHaveLength(3)
+    expect(multiSample.head.runId).toBe('801,802,803')
+    expect(multiSample.head.decodeTokS).toBe(22)
+  })
+})

@@ -833,6 +833,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'check:webgpu',
   json: 'native',
+  mutates: false,
 }
 
 async function main(): Promise<number> {

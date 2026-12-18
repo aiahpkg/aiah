@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/finish-reason.mts [--expect-answer] [--expect-task-tools]',
   category: 'pullfrog',
   tags: ['pullfrog', 'finish-reason', 'check', 'logs'],
+  mutates: false,
 }
 
 export interface LoggedChatRequest {

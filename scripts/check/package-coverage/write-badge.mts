@@ -3,7 +3,7 @@
  *   verifying >= 99% coverage.
  */
 
-import { isMainModule, runMain } from '../../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../../_shared/cli.mts'
 import { runSelectedPackages } from '../package-coverage.mts'
 
 async function main(): Promise<void> {
@@ -13,10 +13,16 @@ async function main(): Promise<void> {
 const SCRIPT_META = {
   describe:
     'Verify >= 99% V8 coverage per package and update SVG badges and README hashes.',
-  help: 'Usage: node scripts/check/package-coverage/write-badge.mts [--package=core|node|browser]',
+  help: 'Usage: node scripts/check/package-coverage/write-badge.mts [--package=core|node|browser] [--dry-run] [--json]',
   json: 'result',
+  mutates: true,
 } as const
 
 if (isMainModule(import.meta.url)) {
-  runMain(main, SCRIPT_META)
+  runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

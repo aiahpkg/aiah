@@ -441,5 +441,6 @@ if (isMainModule(import.meta.url)) {
   await runMain(() => main(process.argv.slice(2)), {
     describe: 'Compare independently verified local model variants.',
     help: 'Usage: node scripts/pullfrog/check/adapter.mts CORPUS.json --unmodified-url URL --adapter-url URL [--repo DIR] [--timed-shadow]',
+    mutates: false,
   })
 }

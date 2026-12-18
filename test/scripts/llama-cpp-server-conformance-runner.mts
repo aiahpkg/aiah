@@ -39,6 +39,7 @@ const SCRIPT_META: ScriptMeta = {
     "runs llama.cpp's server test suite against aiah's shim and classifies every result against the allowlist",
   help: 'Usage: node test/scripts/llama-cpp-server-conformance-runner.mts',
   json: 'result',
+  mutates: false,
 }
 
 async function main(): Promise<number> {

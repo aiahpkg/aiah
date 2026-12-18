@@ -574,5 +574,6 @@ if (isMainModule(import.meta.url)) {
     describe:
       'Run one trusted probe or exact Node test on two committed snapshots in offline containers.',
     help: 'Usage: node scripts/pullfrog/check/regression.mts [--repo DIR] --base SHA --head SHA --image sha256:ID (--probe SCRIPT | --node-test NAME --unchanged-test PATH) [--expect regression|fix|clean]',
+    mutates: false,
   })
 }

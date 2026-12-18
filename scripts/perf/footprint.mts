@@ -108,6 +108,7 @@ const SCRIPT_META = {
     'Measure generated JavaScript bytes and complete entry import closures without writing dist.',
   help: 'Usage: pnpm run perf:footprint [--output <path>]\nWithout --output, prints the JSON report to stdout.',
   json: 'native',
+  mutates: false,
 } as const
 
 if (isMainModule(import.meta.url)) {

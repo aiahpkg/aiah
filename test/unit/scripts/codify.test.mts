@@ -21,6 +21,7 @@ import {
 } from '../../../scripts/_shared/coverage-badge.mts'
 import {
   ALL_CODIFY_IDS,
+  API_UNDOCUMENTED_ALLOWLIST_PATH,
   checkActionsShaPins,
   checkApiSync,
   checkBotConfigSync,
@@ -32,11 +33,14 @@ import {
   checkReleaseSync,
   checkScriptMetaCoverage,
   checkSiblingIsaParity,
+  checkStagedCodifyFiles,
   checkThinWorkflows,
+  getDiffBaseFiles,
   REQUIRED_OXFMT_IGNORES,
   REQUIRED_OXLINT_IGNORES,
   runCodifyChecks,
 } from '../../../scripts/check/codify.mts'
+import { extractRelativeImportTargets } from '../../../scripts/check/codify-extra.mts'
 import { REPO_ROOT } from '../../../scripts/paths/root.mts'
 
 const tempDirs: string[] = []
@@ -60,16 +64,16 @@ afterEach(() => {
 })
 
 describe('scripts/check/codify.mts repository codify checks', () => {
-  it('passes all 13 codify checks on the live repository', () => {
+  it('passes all 15 codify checks on the live repository', () => {
     const report = runCodifyChecks({ root: REPO_ROOT })
-    expect(ALL_CODIFY_IDS).toHaveLength(13)
+    expect(ALL_CODIFY_IDS).toHaveLength(15)
     expect(report.checks.map(c => c.id)).toEqual(ALL_CODIFY_IDS)
     for (const check of report.checks) {
       expect(check.errors, `Codify check ${check.id} failed`).toEqual([])
       expect(check.ok, `Codify check ${check.id} ok`).toBe(true)
     }
     expect(report.ok).toBe(true)
-  })
+  }, 15_000)
 
   it('ships executable .git-hooks/pre-commit and .git-hooks/pre-push wired to check:codify', () => {
     for (const hook of ['pre-commit', 'pre-push']) {
@@ -357,7 +361,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     writeFixture(
       dir,
       'docs/api.md',
-      '# API\n\n| Export | Source |\n| --- | --- |\n| `createAiahModel` | [index](../src/index.mts) |\n',
+      '# API\n\n| Export | Source |\n| --- | --- |\n| `AIAH_MODE_ENV_VAR`, `createAiahModel` | [index](../src/index.mts) |\n',
     )
     writeFixture(dir, 'test/unit/api.test.mts', 'export {}\n')
 
@@ -369,6 +373,53 @@ describe('scripts/check/codify.mts repository codify checks', () => {
         'test/unit/api.test.mts',
       ]).ok,
     ).toBe(true)
+
+    // Bidirectional ratchet: undocumented export fails unless allowlisted, and stale allowlist fails.
+    writeFixture(
+      dir,
+      'src/index.mts',
+      'export const AIAH_MODE_ENV_VAR = "AIAH_MODE"\nexport function createAiahModel() {}\nexport function undocumentedHelper() {}\n',
+    )
+    const undocFail = checkApiSync(dir)
+    expect(undocFail.ok).toBe(false)
+    expect(
+      undocFail.errors.some(e =>
+        e.includes('Public export "undocumentedHelper" is not documented'),
+      ),
+    ).toBe(true)
+
+    writeFixture(
+      dir,
+      API_UNDOCUMENTED_ALLOWLIST_PATH,
+      JSON.stringify(['undocumentedHelper']),
+    )
+    expect(checkApiSync(dir).ok).toBe(true)
+
+    writeFixture(
+      dir,
+      API_UNDOCUMENTED_ALLOWLIST_PATH,
+      JSON.stringify(['undocumentedHelper', 'createAiahModel', 'removedSym']),
+    )
+    const staleAllow = checkApiSync(dir)
+    expect(staleAllow.ok).toBe(false)
+    expect(
+      staleAllow.errors.some(e =>
+        e.includes('"createAiahModel" is now documented'),
+      ),
+    ).toBe(true)
+    expect(
+      staleAllow.errors.some(e =>
+        e.includes('"removedSym" is no longer exported'),
+      ),
+    ).toBe(true)
+
+    // Reset clean fixture before continuing checks.
+    writeFixture(
+      dir,
+      'src/index.mts',
+      'export const AIAH_MODE_ENV_VAR = "AIAH_MODE"\nexport function createAiahModel() {}\n',
+    )
+    writeFixture(dir, API_UNDOCUMENTED_ALLOWLIST_PATH, '[]')
 
     // Staged src/index.mts without docs/ and test/ -> rejected.
     const stagedDrift = checkApiSync(dir, ['src/index.mts'])
@@ -677,14 +728,28 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     expect(emptyOnlyRes.stderr).toContain('requires at least one')
   })
 
-  it('enforces script-meta-coverage across runnable scripts', () => {
+  it('enforces script-meta-coverage across runnable scripts, relative imports, and mutates contracts', () => {
     const dir = makeTempDir()
+    writeFixture(
+      dir,
+      'scripts/_shared/cli.mts',
+      [
+        'export function isMainModule() { return true }',
+        'export function runMain(fn, meta) {',
+        '  if (process.argv.includes("--describe")) {',
+        '    process.stdout.write(JSON.stringify({ name: "good.mts", version: "1.0.0", description: meta.describe }) + "\\n")',
+        '    return',
+        '  }',
+        '  return fn()',
+        '}',
+      ].join('\n'),
+    )
     writeFixture(
       dir,
       'scripts/good.mts',
       [
         "import { isMainModule, runMain } from './_shared/cli.mts'",
-        "export const SCRIPT_META = { describe: 'Good CLI script.' }",
+        "export const SCRIPT_META = { describe: 'Good CLI script.', mutates: false }",
         'if (isMainModule(import.meta.url)) { void runMain(() => 0, SCRIPT_META) }',
       ].join('\n'),
     )
@@ -695,15 +760,45 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     )
     expect(checkScriptMetaCoverage(dir).ok).toBe(true)
 
+    // Missing mutates, missing runMain/describe, and broken relative import -> all caught.
     writeFixture(
       dir,
       'scripts/bad.mts',
-      'if (isMainModule(import.meta.url)) { console.log("hi") }\n',
+      [
+        "import './missing-helper.mts'",
+        'if (isMainModule(import.meta.url)) { console.log("hi") }',
+      ].join('\n'),
     )
     const bad = checkScriptMetaCoverage(dir)
     expect(bad.ok).toBe(false)
     expect(bad.errors.some(e => e.includes('runMain'))).toBe(true)
     expect(bad.errors.some(e => e.includes('SCRIPT_META.describe'))).toBe(true)
+    expect(bad.errors.some(e => e.includes('SCRIPT_META.mutates'))).toBe(true)
+    expect(
+      bad.errors.some(e => e.includes('imports missing relative module')),
+    ).toBe(true)
+
+    // Relative import scanner handles static, dynamic, wrapped multiline `from`, and regex literals with quotes while ignoring string literals.
+    const extracted = extractRelativeImportTargets(
+      [
+        "import { a } from './one.mts'",
+        "export * from '../two.mts'",
+        'const quoteRe = /([\'"`])/g',
+        "const apostropheRe = /don't/",
+        'const code = "import { fake } from \'./not-an-import.mts\'"',
+        'import {\n  wrapped,\n} from\n  "./four.mts"',
+        "const setupPath = './setup-brew.mts'",
+        'await import(setupPath)',
+        "await import('./three.mts')",
+      ].join('\n'),
+    )
+    expect(extracted).toEqual([
+      '../two.mts',
+      './four.mts',
+      './one.mts',
+      './setup-brew.mts',
+      './three.mts',
+    ])
 
     // Verify package.json .vowen/scripts/** --describe --json and mutating --dry-run/--json contract checks.
     const pkgDir = makeTempDir()
@@ -721,7 +816,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     writeFixture(
       pkgDir,
       '.vowen/scripts/publish/npm.mts',
-      'console.log("not json")\n',
+      'export const SCRIPT_META = { describe: "Publish.", mutates: true }\nconsole.log("not json")\n',
     )
     const missingContract = checkScriptMetaCoverage(pkgDir)
     expect(missingContract.ok).toBe(false)
@@ -846,12 +941,18 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     ])
     expect(checkHooksIntegrity(dir).ok).toBe(true)
 
-    // Initialize a temp git repo with wrong core.hooksPath -> rejected!
+    // Initialize a temp git repo with unset core.hooksPath -> fails locally, passes in CI!
     spawnSync('git', ['init', '-q'], { cwd: dir })
+    const unsetLocal = checkHooksIntegrity(dir, {})
+    expect(unsetLocal.ok).toBe(false)
+    expect(unsetLocal.errors[0]).toContain('is not configured')
+    expect(checkHooksIntegrity(dir, { CI: 'true' }).ok).toBe(true)
+
+    // Wrong core.hooksPath -> rejected even in CI!
     spawnSync('git', ['config', '--local', 'core.hooksPath', '.githooks'], {
       cwd: dir,
     })
-    const wrongPath = checkHooksIntegrity(dir)
+    const wrongPath = checkHooksIntegrity(dir, { CI: 'true' })
     expect(wrongPath.ok).toBe(false)
     expect(wrongPath.errors[0]).toContain('.githooks')
 
@@ -859,12 +960,112 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     spawnSync('git', ['config', '--local', 'core.hooksPath', '.git-hooks'], {
       cwd: dir,
     })
-    expect(checkHooksIntegrity(dir).ok).toBe(true)
+    expect(checkHooksIntegrity(dir, {}).ok).toBe(true)
   })
 
-  it('enforces sibling-isa-parity between AVX2 and AVX-512 kernel functions', () => {
+  it('rejects partially-staged and unstaged codify-governed files in --staged mode and resolves --diff-base', () => {
     const dir = makeTempDir()
-    // Populate all 4 kernel files with matching pairs (and no allowlisted items -> stale allowlist check).
+    spawnSync('git', ['init', '-q'], { cwd: dir })
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: dir })
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'x', version: '1.0.0' }),
+    )
+    writeFixture(dir, '.config/release.json', JSON.stringify({ tag: 'v1.0.0' }))
+    writeFixture(dir, 'src/index.mts', 'export function a() {}\n')
+    spawnSync('git', ['add', '.'], { cwd: dir })
+    spawnSync(
+      'git',
+      [
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '--no-verify',
+        '-q',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    )
+
+    // Clean index -> passes.
+    expect(checkStagedCodifyFiles(dir).ok).toBe(true)
+
+    // Stage package.json, then edit it again in working tree -> partially staged error!
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'x', version: '1.0.1' }),
+    )
+    spawnSync('git', ['add', 'package.json'], { cwd: dir })
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'x', version: '1.0.2' }),
+    )
+    const partial = checkStagedCodifyFiles(dir)
+    expect(partial.ok).toBe(false)
+    expect(partial.errors[0]).toContain(
+      'stage all changes to package.json before committing',
+    )
+
+    // Stage all of package.json, leave .config/release.json unstaged -> unstaged manifest error!
+    spawnSync('git', ['add', 'package.json'], { cwd: dir })
+    writeFixture(dir, '.config/release.json', JSON.stringify({ tag: 'v1.0.2' }))
+    const unstagedManifest = checkStagedCodifyFiles(dir)
+    expect(unstagedManifest.ok).toBe(false)
+    expect(unstagedManifest.errors[0]).toContain(
+      'stage all changes to .config/release.json before committing',
+    )
+
+    // Stage .config/release.json too -> clean!
+    spawnSync('git', ['add', '.config/release.json'], { cwd: dir })
+    expect(checkStagedCodifyFiles(dir).ok).toBe(true)
+
+    // Partially staged re-exported src/ file is also caught by checkStagedCodifyFiles.
+    writeFixture(dir, 'src/helper.mts', 'export const h = 1\n')
+    spawnSync('git', ['add', 'src/helper.mts'], { cwd: dir })
+    writeFixture(dir, 'src/helper.mts', 'export const h = 2\n')
+    const partialSrc = checkStagedCodifyFiles(dir)
+    expect(partialSrc.ok).toBe(false)
+    expect(partialSrc.errors[0]).toContain(
+      'stage all changes to src/helper.mts before committing',
+    )
+    spawnSync('git', ['add', 'src/helper.mts'], { cwd: dir })
+
+    // Commit a second commit touching src/index.mts -> getDiffBaseFiles finds it!
+    writeFixture(
+      dir,
+      'src/index.mts',
+      'export function a() {}\nexport function b() {}\n',
+    )
+    spawnSync('git', ['add', 'src/index.mts'], { cwd: dir })
+    spawnSync(
+      'git',
+      [
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '--no-verify',
+        '-q',
+        '-m',
+        'touch-api',
+      ],
+      { cwd: dir },
+    )
+    expect(getDiffBaseFiles(dir, 'HEAD~1')).toContain('src/index.mts')
+    expect(() => getDiffBaseFiles(dir, 'nonexistent-ref-xyz')).toThrow(
+      'Unable to resolve --diff-base',
+    )
+    expect(() => getDiffBaseFiles(dir, '--cached')).toThrow(
+      'must not be empty or start with "-"',
+    )
+  })
+
+  it('enforces sibling-isa-parity across single-file kernels and cross-file quant_avx2/quant_avx512 pairs', () => {
+    const dir = makeTempDir()
     writeFixture(
       dir,
       'scripts/boot/metal/kernel/core.h',
@@ -877,13 +1078,38 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     )
     writeFixture(
       dir,
+      'scripts/boot/metal/kernel/moe.h',
+      'static void m_avx2(void) {}\nstatic void m_avx512(void) {}\n',
+    )
+    writeFixture(
+      dir,
       'scripts/boot/metal/kernel/moe_model.c',
       'static void moe_exp_sub_sum_avx2(void) {}\n',
     )
     writeFixture(
       dir,
+      'scripts/boot/metal/kernel/quant.h',
+      'static void store_tile8_avx2(void) {}\nstatic void store_tile16_avx512(void) {}\n',
+    )
+    writeFixture(
+      dir,
       'scripts/boot/metal/kernel/qwen35.c',
       'static void baz_avx2(void) {}\n',
+    )
+    writeFixture(
+      dir,
+      'scripts/boot/metal/kernel/qwen35_mtp.c',
+      'static void mtp_only_avx2(void) {}\n',
+    )
+    writeFixture(
+      dir,
+      'scripts/boot/metal/kernel/quant_avx2.c',
+      '#include "quant.h"\nstatic void cross_only_avx2(void) {}\nstatic void misplaced_avx512(void) {}\n',
+    )
+    writeFixture(
+      dir,
+      'scripts/boot/metal/kernel/quant_avx512.c',
+      '#include "config.h"\n#include "quant.h"\nstatic void misplaced_avx2(void) {}\n',
     )
     const parityFail = checkSiblingIsaParity(dir)
     expect(parityFail.ok).toBe(false)
@@ -895,7 +1121,32 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     expect(
       parityFail.errors.some(e => e.includes('baz_avx2 without a sibling')),
     ).toBe(true)
-    // Live repo passes sibling-isa-parity cleanly.
-    expect(checkSiblingIsaParity(REPO_ROOT).ok).toBe(true)
+    expect(
+      parityFail.errors.some(e =>
+        e.includes('mtp_only_avx2 without a sibling'),
+      ),
+    ).toBe(true)
+    expect(
+      parityFail.errors.some(e =>
+        e.includes('cross_only_avx2 without a sibling'),
+      ),
+    ).toBe(true)
+    expect(
+      parityFail.errors.some(e =>
+        e.includes('misplaced_avx512 inside the AVX2 translation unit'),
+      ),
+    ).toBe(true)
+    expect(
+      parityFail.errors.some(e =>
+        e.includes('misplaced_avx2 inside the AVX-512 translation unit'),
+      ),
+    ).toBe(true)
+    expect(
+      parityFail.errors.some(e => e.includes('header includes diverge')),
+    ).toBe(true)
+    // Live repo passes sibling-isa-parity cleanly with >= 122 pairs.
+    const live = checkSiblingIsaParity(REPO_ROOT)
+    expect(live.ok).toBe(true)
+    expect(live.summary).toContain('129 AVX2 <-> AVX-512')
   })
 })

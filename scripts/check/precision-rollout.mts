@@ -517,5 +517,6 @@ if (isMainModule(import.meta.url)) {
     describe:
       'Join verified precision traces with paired PR timings for rollout checks.',
     help: 'Usage: node scripts/check/precision-rollout.mts PRECISION.json [TIMINGS.json]',
+    mutates: false,
   })
 }

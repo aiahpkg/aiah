@@ -49,6 +49,7 @@ export const SCRIPT_META: ScriptMeta = {
   examples: ['pnpm run npm:staged', 'pnpm run npm:staged --json'],
   npmScript: 'npm:staged',
   json: 'native',
+  mutates: false,
 }
 
 const AUTH_ERROR_RE =

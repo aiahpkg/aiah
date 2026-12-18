@@ -181,6 +181,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/boot/metal/ci/roofline-summary.mts [--mode review|publish] [--log <path>]',
   category: 'metal',
   tags: ['metal', 'roofline', 'summary', 'ci', 'metrics'],
+  mutates: false,
 }
 
 function main(): void {

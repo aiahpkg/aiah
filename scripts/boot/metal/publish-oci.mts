@@ -15,10 +15,12 @@ import { gzipSync } from 'node:zlib'
 export const SCRIPT_META = {
   describe:
     'Publish deterministic bare-metal guest OCI layers to GHCR and emit a 6-field guest.pin.',
-  help: 'Usage: node scripts/boot/metal/publish-oci.mts --guest-dir <dir> --repo <owner/repo> --tag <tag>',
+  help: 'Usage: node scripts/boot/metal/publish-oci.mts --guest-dir <dir> --repo <owner/repo> --tag <tag> [--dry-run] [--json]',
   category: 'metal' as const,
   tags: ['metal', 'oci', 'ghcr', 'publish', 'pin'] as const,
+  json: 'native' as const,
   passthroughArgs: true,
+  mutates: true,
 }
 
 export type ModelFamilyId = 'qwen35' | 'gemma4' | 'moe'
@@ -1047,5 +1049,25 @@ async function runMain(
 }
 
 if (isMainModule(process.argv[1])) {
-  await runMain(() => main(), SCRIPT_META)
+  await runMain(async () => {
+    const args = process.argv.slice(2)
+    if (
+      args.includes('--dry-run') &&
+      args.every(arg => arg === '--dry-run' || arg === '--json' || arg === '--')
+    ) {
+      const payload = {
+        ok: true,
+        dryRun: true,
+        script: 'publish-oci.mts',
+        description: SCRIPT_META.describe,
+      }
+      process.stdout.write(
+        args.includes('--json')
+          ? `${JSON.stringify(payload, null, 2)}\n`
+          : '[dry-run] publish-oci.mts: would publish OCI layers to GHCR.\n',
+      )
+      return
+    }
+    await main()
+  }, SCRIPT_META)
 }

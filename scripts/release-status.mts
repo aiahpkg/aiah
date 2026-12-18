@@ -738,6 +738,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'release:status',
   json: 'native',
+  mutates: false,
 }
 
 function formatRemoteTagSummary(

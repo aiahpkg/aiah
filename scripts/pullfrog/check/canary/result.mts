@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/canary/result.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'canary', 'result', 'check'],
+  mutates: false,
 }
 
 export function checkCanaryResult(

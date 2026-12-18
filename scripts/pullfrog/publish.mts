@@ -2,15 +2,17 @@
 // consumes model output, a review summary, or a caller-supplied proof file.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Derive verified findings from committed assertions and publish a PR review comment.',
-  help: 'Usage: node scripts/pullfrog/publish.mts [--local <pr> <head>]',
+  help: 'Usage: node scripts/pullfrog/publish.mts [--local <pr> <head>] [--dry-run] [--json]',
   category: 'pullfrog',
   tags: ['pullfrog', 'publish', 'review', 'pr'],
+  json: 'native',
+  mutates: true,
 }
 import { readJsonResponse } from '../../src/json/response.mts'
 import {
@@ -273,6 +275,9 @@ export function readLocalPublishOptions(
 
 if (isMainModule(import.meta.url)) {
   await runMain(async () => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return
+    }
     const [mode, pull, head] = process.argv.slice(2)
     assert(
       mode === undefined || mode === '--local',

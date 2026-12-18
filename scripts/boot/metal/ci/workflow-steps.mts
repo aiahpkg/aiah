@@ -52,6 +52,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: `Usage: node scripts/boot/metal/ci/workflow-steps.mts <${METAL_WORKFLOW_STEPS.join('|')}>`,
   category: 'metal',
   tags: ['metal', 'ci', 'workflow', 'gemma-boot', 'kvm'],
+  mutates: false,
 }
 
 if (isMainModule(import.meta.url)) {

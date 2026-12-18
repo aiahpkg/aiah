@@ -3,15 +3,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Preflight or enable guarded native GitHub auto-merge for a verified PR head SHA.',
-  help: 'Usage: node scripts/ship/merge.mts <preflight|enable>',
+  help: 'Usage: node scripts/ship/merge.mts <preflight|enable> [--dry-run] [--json]',
   category: 'ship',
   tags: ['ship', 'merge', 'auto-merge', 'pr'],
+  json: 'native',
+  mutates: true,
 }
 import { readApproval } from './approval.mts'
 import { shipCi } from './ci.mts'
@@ -279,6 +281,9 @@ function configFromEnv(env = process.env): MergeConfig {
 
 if (isMainModule(import.meta.url)) {
   void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return
+    }
     const mode = process.argv[2]
     const config = configFromEnv()
     if (mode === 'preflight') {

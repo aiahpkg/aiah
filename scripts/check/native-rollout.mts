@@ -349,5 +349,6 @@ if (isMainModule(import.meta.url)) {
   await runMain(() => main(process.argv.slice(2)), {
     describe: 'Score advisory native named-test selection evidence.',
     help: 'Usage: node scripts/check/native-rollout.mts <native-review.json>',
+    mutates: false,
   })
 }

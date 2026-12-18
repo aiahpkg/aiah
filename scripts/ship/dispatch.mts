@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { appendFileSync } from 'node:fs'
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Dispatch an approved ship repair workflow when budget and control gates pass.',
-  help: 'Usage: node scripts/ship/dispatch.mts',
+  help: 'Usage: node scripts/ship/dispatch.mts [--dry-run] [--json]',
   category: 'ship',
   tags: ['ship', 'dispatch', 'repair', 'ci'],
+  json: 'native',
+  mutates: true,
 }
 import { budgetAllows, runnerMinutes } from './budget.mts'
 import { ghJson, isManagedBranch, writeEnabled } from './control.mts'
@@ -302,6 +304,9 @@ export function runDispatch(
 
 if (isMainModule(import.meta.url)) {
   void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return
+    }
     const target = runDispatch()
     appendFileSync(
       process.env.GITHUB_OUTPUT ?? '',

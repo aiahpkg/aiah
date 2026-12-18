@@ -12,6 +12,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/pilot/review.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'pilot', 'review', 'benchmark'],
+  mutates: false,
 }
 import { extractJsonFence } from '../../../src/json/index.mts'
 import { FOCUSED_REVIEW_TARGET_MS } from '../../smolmaxxing/context.mts'

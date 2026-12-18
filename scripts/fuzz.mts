@@ -157,6 +157,7 @@ const SCRIPT_META: ScriptMeta = {
     'runs the coverage-guided fuzz targets with an isolated Vitest process',
   help: 'Usage: pnpm run test:fuzz [test-path]',
   json: 'result',
+  mutates: false,
 }
 
 if (isMainModule(import.meta.url)) {

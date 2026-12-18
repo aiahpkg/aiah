@@ -13,6 +13,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/smoke/review-canary.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'smoke', 'canary', 'review'],
+  mutates: false,
 }
 
 const cli = fileURLToPath(new URL('../review.mts', import.meta.url))

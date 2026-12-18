@@ -398,6 +398,7 @@ Reads GitHub Actions environment variables (GITHUB_EVENT_NAME, GITHUB_EVENT_PATH
 GITHUB_REPOSITORY, GH_TOKEN/GITHUB_TOKEN, GITHUB_RUN_ID, GITHUB_SERVER_URL,
 GITHUB_API_URL, GITHUB_OUTPUT), posts the single progress comment, and writes
 step outputs.`,
+  mutates: false,
 }
 
 function readFlag(argv: readonly string[], name: string): string {

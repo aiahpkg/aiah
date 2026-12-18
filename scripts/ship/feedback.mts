@@ -10,6 +10,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/feedback.mts < feedback.json',
   category: 'ship',
   tags: ['ship', 'feedback', 'issue', 'maintenance'],
+  mutates: false,
 }
 
 const categories = [

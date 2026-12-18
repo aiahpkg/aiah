@@ -4,15 +4,21 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
-import { isMainModule as isCliMain, runMain } from '../_shared/cli.mts'
+import {
+  handleDryRunFlag,
+  isMainModule as isCliMain,
+  runMain,
+} from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Discover dependency or prose review work and execute reviews against a local Gemma server.',
-  help: 'Usage: node scripts/automation/review.mts <discover|review> <dependencies|prose> <items.json> [args...]',
+  help: 'Usage: node scripts/automation/review.mts <discover|review> <dependencies|prose> <items.json> [args...] [--dry-run] [--json]',
   category: 'util',
   tags: ['automation', 'review', 'gemma', 'dependencies', 'prose'],
+  json: 'native',
+  mutates: true,
 }
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { extname } from 'node:path'
@@ -476,5 +482,10 @@ export async function main(
 }
 
 if (isCliMain(import.meta.url)) {
-  await runMain(() => main(), SCRIPT_META)
+  await runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

@@ -16,6 +16,7 @@ export const SCRIPT_META: ScriptMeta = {
   category: 'metal',
   tags: ['metal', 'check', 'gemma4', 'parity', 'benchmark'],
   passthroughArgs: true,
+  mutates: false,
 }
 import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'

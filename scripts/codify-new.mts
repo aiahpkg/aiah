@@ -245,6 +245,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'codify:new',
   json: 'native',
+  mutates: true,
 }
 
 async function main(): Promise<number> {
@@ -262,11 +263,12 @@ async function main(): Promise<number> {
     strict: true,
     allowPositionals: false,
   })
-  if (!values.id) {
+  const id = values.id ?? (values['dry-run'] ? 'sample-check' : undefined)
+  if (!id) {
     throw new Error('Missing required flag --id <check-id>.')
   }
   const result = scaffoldCodifyCheck({
-    id: values.id,
+    id,
     summary: values.summary,
     root: values.root,
     dryRun: values['dry-run'],

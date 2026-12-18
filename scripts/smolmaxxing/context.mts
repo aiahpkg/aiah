@@ -7,6 +7,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/smolmaxxing/context.mts [tokens]',
   category: 'util',
   tags: ['smolmaxxing', 'context', 'tokens', 'gemma'],
+  mutates: false,
 }
 
 // qwen35.context_length in the GGUF revision recorded in model.pin.

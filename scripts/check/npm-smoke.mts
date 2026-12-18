@@ -361,6 +361,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'check:npm-smoke',
   json: 'native',
+  mutates: false,
 }
 
 async function main(): Promise<number> {

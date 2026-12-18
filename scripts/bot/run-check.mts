@@ -288,6 +288,7 @@ const SCRIPT_META: ScriptMeta = {
 Re-validates the check specification against .config/aiah-bot.json, strips
 GitHub/Actions/secret environment variables, executes argv without a shell,
 and writes a bounded JSON result file.`,
+  mutates: false,
 }
 
 function main(): void {

@@ -10,6 +10,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/task-prompt.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'task', 'prompt', 'ci'],
+  mutates: false,
 }
 
 export function writeTaskPrompt(directory: string, text: string): void {

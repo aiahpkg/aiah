@@ -1,13 +1,15 @@
-import { isMainModule, runMain } from '../../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../../_shared/cli.mts'
 import type { ScriptMeta } from '../../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Restore multiple GitHub Actions / Vowen bare-metal build and model caches in parallel.',
-  help: 'Usage: node scripts/boot/metal/restore-caches.mts --job <key=path> [...]',
+  help: 'Usage: node scripts/boot/metal/restore-caches.mts --job <key=path> [...] [--dry-run] [--json]',
   category: 'metal',
   tags: ['metal', 'cache', 'restore', 'ci'],
+  json: 'native',
   passthroughArgs: true,
+  mutates: true,
 }
 
 import { execFile } from 'node:child_process'
@@ -2355,6 +2357,9 @@ export function runRestoreCacheJobs(
 
 if (isMainModule(import.meta.url)) {
   await runMain(async () => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return
+    }
     const jobs = parseRestoreCacheJobs(process.argv.slice(2))
     await runRestoreCacheJobs(jobs)
   }, SCRIPT_META)

@@ -8,13 +8,17 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { delimiter, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { fileURLToPath } from 'node:url'
-import { isMainModule, runMain } from '../../../_shared/cli.mts'
+import {
+  handleDryRunFlag,
+  isMainModule,
+  runMain,
+} from '../../../_shared/cli.mts'
 import type { ScriptMeta } from '../../../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Cross-compile and stage the freestanding bare-metal guest kernel ELF for qwen35, gemma4, or moe.',
-  help: 'Usage: node scripts/boot/metal/build/release.mts <dir> [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
+  help: 'Usage: node scripts/boot/metal/build/release.mts <dir> [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only] [--dry-run] [--json]',
   category: 'metal',
   tags: [
     'metal',
@@ -26,6 +30,8 @@ export const SCRIPT_META: ScriptMeta = {
     'gemma4',
     'moe',
   ],
+  json: 'native',
+  mutates: true,
 }
 import { resolveModelFamilyProfile } from '../serve/model-profile.mts'
 import type { ModelFamilyId } from '../serve/model-profile.mts'
@@ -202,36 +208,50 @@ export async function buildFamilyGuestDir(
   )
 }
 
-if (isMainModule(import.meta.url)) {
-  await runMain(async () => {
-    const args = process.argv.slice(2)
-    let dir: string | undefined
-    let family: MetalModelFamily =
-      (process.env.AIAH_METAL_MODEL_FAMILY as MetalModelFamily | undefined) ??
-      'qwen35'
-    let modelPath: string | undefined
-    let elfOnly = false
-    for (let i = 0; i < args.length; i += 1) {
-      const arg = args[i]!
-      if (arg === '--family') {
-        family = resolveModelFamilyProfile(args[++i] ?? '').id
-      } else if (arg === '--model') {
-        modelPath = args[++i] ?? ''
-      } else if (arg === '--elf-only') {
-        elfOnly = true
-      } else if (!arg.startsWith('-') && !dir) {
-        dir = arg
-      } else {
-        throw new Error(
-          'Usage: release.mts NEW_DIRECTORY [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
-        )
-      }
-    }
-    if (!dir) {
+function parseReleaseCliArgs(args: readonly string[]): {
+  dir: string
+  family: MetalModelFamily
+  modelPath: string | undefined
+  elfOnly: boolean
+} {
+  let dir: string | undefined
+  let family: MetalModelFamily =
+    (process.env.AIAH_METAL_MODEL_FAMILY as MetalModelFamily | undefined) ??
+    'qwen35'
+  let modelPath: string | undefined
+  let elfOnly = false
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]!
+    if (arg === '--family') {
+      family = resolveModelFamilyProfile(args[++i] ?? '').id
+    } else if (arg === '--model') {
+      modelPath = args[++i] ?? ''
+    } else if (arg === '--elf-only') {
+      elfOnly = true
+    } else if (!arg.startsWith('-') && !dir) {
+      dir = arg
+    } else {
       throw new Error(
         'Usage: release.mts NEW_DIRECTORY [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
       )
     }
+  }
+  if (!dir) {
+    throw new Error(
+      'Usage: release.mts NEW_DIRECTORY [--family qwen35|gemma4|moe] [--model GGUF] [--elf-only]',
+    )
+  }
+  return { dir, family, modelPath, elfOnly }
+}
+
+if (isMainModule(import.meta.url)) {
+  await runMain(async () => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return
+    }
+    const { dir, family, modelPath, elfOnly } = parseReleaseCliArgs(
+      process.argv.slice(2),
+    )
     if (elfOnly || modelPath || family !== 'qwen35') {
       await buildFamilyGuestDir(
         resolve(dir),

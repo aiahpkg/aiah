@@ -304,6 +304,7 @@ export const SCRIPT_META = {
   examples: ['pnpm run check:package', 'pnpm run check:package --json'],
   npmScript: 'check:package',
   json: 'native',
+  mutates: false,
 } as const
 
 async function main(): Promise<number> {

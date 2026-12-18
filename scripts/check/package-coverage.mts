@@ -272,8 +272,12 @@ async function main(): Promise<void> {
 const SCRIPT_META = {
   describe:
     'Verify >= 99% V8 coverage (lines, statements, branches, functions) per package.',
-  help: 'Usage: node scripts/check/package-coverage.mts [--package=core|node|browser]',
+  help: 'Usage: pnpm run coverage:packages [-- --package=core|node|browser]',
+  category: 'test',
+  tags: ['coverage', 'packages', 'v8', 'threshold'],
+  npmScript: 'coverage:packages',
   json: 'result',
+  mutates: false,
 } as const
 
 if (isMainModule(import.meta.url)) {
