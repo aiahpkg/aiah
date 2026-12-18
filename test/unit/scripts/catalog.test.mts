@@ -827,5 +827,29 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       { cwd: dir, encoding: 'utf8' },
     )
     expect(typecheckRes.status, typecheckRes.stderr).toBe(0)
+
+    for (const readOnlyTask of [
+      'check:publish',
+      'check:release',
+      'coverage',
+      'typecheck',
+    ] as const) {
+      const dryReject = spawnSync(
+        process.execPath,
+        [commandsScript, readOnlyTask, '--dry-run', '--json'],
+        { cwd: dir, encoding: 'utf8' },
+      )
+      expect(dryReject.status, `${readOnlyTask} should reject --dry-run`).toBe(
+        1,
+      )
+      const parsedReject = JSON.parse(dryReject.stdout) as {
+        ok: boolean
+        verdict: string
+        errors: string[]
+      }
+      expect(parsedReject.ok).toBe(false)
+      expect(parsedReject.verdict).toBe('error')
+      expect(parsedReject.errors[0]).toContain('read-only')
+    }
   })
 })

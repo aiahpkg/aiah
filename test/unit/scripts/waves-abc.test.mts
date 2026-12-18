@@ -43,7 +43,7 @@ import {
   extractPatchedPackageName,
   verifyInstalledPatchContracts,
 } from '../../../scripts/update/check-brace-expansion.mts'
-import { runVowenDiff } from '../../../scripts/vowen.mts'
+import { findUpstreamVowenFile, runVowenDiff } from '../../../scripts/vowen.mts'
 
 const tempDirs: string[] = []
 
@@ -414,6 +414,82 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(drifted.comparedFiles).toBe(1)
     expect(drifted.driftedFiles).toEqual(['.vowen/scripts/foo/bar.mts'])
 
+    // Catalog manifest.json + packages/ fallback + direct .vowen/scripts/ mirror mapping.
+    const pkgRepo = path.join(tmp, 'pkg-repo')
+    const pkgVowen = path.join(tmp, 'pkg-vowen')
+    mkdirSync(path.join(pkgRepo, '.vowen/scripts/repository'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(pkgRepo, '.vowen/scripts/coverage'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(pkgRepo, '.vowen/scripts/publish'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(pkgRepo, '.vowen/scripts/cache'), { recursive: true })
+    mkdirSync(path.join(pkgVowen, 'src/vowen/catalog'), { recursive: true })
+    mkdirSync(path.join(pkgVowen, 'packages/check/repo'), { recursive: true })
+    mkdirSync(path.join(pkgVowen, 'packages/check/coverage'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(pkgVowen, 'packages/ship/scripts'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(pkgVowen, '.vowen/scripts/cache'), { recursive: true })
+    writeFileSync(
+      path.join(pkgVowen, 'src/vowen/catalog/manifest.json'),
+      JSON.stringify({
+        entries: [
+          {
+            files: {
+              'packages/check/repo/commands.mts':
+                '.vowen/scripts/repository/commands.mts',
+            },
+          },
+        ],
+      }),
+    )
+    writeFileSync(
+      path.join(pkgRepo, '.vowen/scripts/repository/commands.mts'),
+      'export const a = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgVowen, 'packages/check/repo/commands.mts'),
+      'export const a = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgRepo, '.vowen/scripts/coverage/badge.mts'),
+      'export const b = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgVowen, 'packages/check/coverage/badge.mts'),
+      'export const b = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgRepo, '.vowen/scripts/publish/npm.mts'),
+      'export const c = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgVowen, 'packages/ship/scripts/publish-npm.mts'),
+      'export const c = 2\n',
+    )
+    writeFileSync(
+      path.join(pkgRepo, '.vowen/scripts/cache/client.mts'),
+      'export const d = 1\n',
+    )
+    writeFileSync(
+      path.join(pkgVowen, '.vowen/scripts/cache/client.mts'),
+      'export const d = 1\n',
+    )
+
+    const mapped = runVowenDiff({ root: pkgRepo, vowenRoot: pkgVowen })
+    expect(mapped.ok).toBe(false)
+    expect(mapped.verdict).toBe('drifted')
+    expect(mapped.checkedFiles).toBe(4)
+    expect(mapped.comparedFiles).toBe(4)
+    expect(mapped.missingUpstreamFiles).toEqual([])
+    expect(mapped.driftedFiles).toEqual(['.vowen/scripts/publish/npm.mts'])
+
     // Unmatched/empty upstream directory must report unavailable, never false-green in-sync.
     const emptyUpstream = path.join(tmp, 'empty-vowen')
     mkdirSync(emptyUpstream, { recursive: true })
@@ -456,6 +532,109 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     const brokenReport = await verifyInstalledPatchContracts(brokenRoot)
     expect(brokenReport.ok).toBe(false)
     expect(brokenReport.errors[0]).toContain('CJS default export missing')
+  })
+
+  it('handles Windows separators, corrupt primary manifests, traversal guards, and ship/codify fallbacks in vowen:diff', () => {
+    const tmp = makeTempDir('aiah-vowen-edge-')
+    const repo = path.join(tmp, 'repo')
+    const vowen = path.join(tmp, 'vowen')
+    const outsideSecret = path.join(tmp, 'outside.mts')
+    writeFileSync(outsideSecret, 'export const leaked = true\n')
+
+    mkdirSync(path.join(repo, '.vowen/scripts/repository'), { recursive: true })
+    mkdirSync(path.join(repo, '.vowen/scripts/publish'), { recursive: true })
+    mkdirSync(path.join(repo, '.vowen/scripts/code-is-law'), {
+      recursive: true,
+    })
+    mkdirSync(path.join(repo, '.vowen/scripts/escape'), { recursive: true })
+
+    mkdirSync(path.join(vowen, 'src/vowen/catalog'), { recursive: true })
+    mkdirSync(path.join(vowen, 'dist/src/vowen/catalog'), { recursive: true })
+    mkdirSync(path.join(vowen, 'packages/custom'), { recursive: true })
+    mkdirSync(path.join(vowen, 'packages/ship/scripts'), { recursive: true })
+    mkdirSync(path.join(vowen, 'packages/check/codify'), { recursive: true })
+
+    // Corrupt primary manifest must fall back to dist manifest.
+    writeFileSync(
+      path.join(vowen, 'src/vowen/catalog/manifest.json'),
+      '{ not valid json',
+    )
+    writeFileSync(
+      path.join(vowen, 'dist/src/vowen/catalog/manifest.json'),
+      JSON.stringify({
+        entries: [
+          null,
+          { files: 'invalid' },
+          {
+            files: {
+              'packages\\custom\\commands.mts':
+                '.vowen\\scripts\\repository\\commands.mts',
+              '../outside.mts': '.vowen/scripts/escape/secret.mts',
+            },
+          },
+        ],
+      }),
+    )
+
+    writeFileSync(
+      path.join(repo, '.vowen/scripts/repository/commands.mts'),
+      'export const ok = 1\n',
+    )
+    writeFileSync(
+      path.join(vowen, 'packages/custom/commands.mts'),
+      'export const ok = 1\n',
+    )
+    writeFileSync(
+      path.join(repo, '.vowen/scripts/publish/publish-brew-dispatch.mts'),
+      'export const d = 1\n',
+    )
+    writeFileSync(
+      path.join(vowen, 'packages/ship/scripts/publish-brew-dispatch.mts'),
+      'export const d = 1\n',
+    )
+    writeFileSync(
+      path.join(repo, '.vowen/scripts/code-is-law/check.mts'),
+      'export const c = 1\n',
+    )
+    writeFileSync(
+      path.join(vowen, 'packages/check/codify/check.mts'),
+      'export const c = 2\n',
+    )
+    writeFileSync(
+      path.join(repo, '.vowen/scripts/escape/secret.mts'),
+      'export const leaked = true\n',
+    )
+
+    const report = runVowenDiff({ root: repo, vowenRoot: vowen })
+    expect(report.ok).toBe(false)
+    expect(report.verdict).toBe('drifted')
+    expect(report.checkedFiles).toBe(4)
+    expect(report.comparedFiles).toBe(3)
+    expect(report.driftedFiles).toEqual([
+      '.vowen/scripts/code-is-law/check.mts',
+    ])
+    expect(report.missingUpstreamFiles).toEqual([
+      '.vowen/scripts/escape/secret.mts',
+    ])
+
+    // Direct findUpstreamVowenFile calls normalize Windows separators and reject traversal.
+    const map = new Map<string, string>([
+      [
+        '.vowen/scripts/repository/commands.mts',
+        'packages/custom/commands.mts',
+      ],
+      ['.vowen/scripts/escape/secret.mts', '../outside.mts'],
+    ])
+    expect(
+      findUpstreamVowenFile(
+        vowen,
+        '.vowen\\scripts\\repository\\commands.mts',
+        map,
+      ),
+    ).toBe(path.join(vowen, 'packages/custom/commands.mts'))
+    expect(
+      findUpstreamVowenFile(vowen, '.vowen\\scripts\\escape\\secret.mts', map),
+    ).toBeUndefined()
   })
 })
 
