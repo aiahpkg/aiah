@@ -63,7 +63,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v4.4.0
         with:
-          node-version-file: .node-version
+          node-version: '26'
           package-manager-cache: false
 
       - name: Install dependencies
