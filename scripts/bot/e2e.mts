@@ -44,7 +44,12 @@ export interface BotE2eDeps {
 }
 
 const PROOF_BADGE_RE =
-  /<!--\s*aiah-proof:|0-ULP verified\s*·\s*sha256:[0-9a-f]{12}|Proof:|Verified by Aiah|proof:/i
+  /<!--\s*aiah-proof:|(?:0-ULP\s+)?verified\s*·\s*sha256:[0-9a-f]{12}/i
+
+const FAILED_REPLY_RE = /<!--\s*aiah-bot-reply:[^>]*:mode=failed\s*-->/
+const INVALID_REPLY_RE = /<!--\s*aiah-bot-reply:[^>]*:mode=invalid\s*-->/
+const PROGRESS_ONLY_RE =
+  /^\s*(?:<!--\s*aiah-bot-reply:[^>]*-->\s*)?Working on [^\n]+ at `[0-9a-f]{12}`\.\.\./
 
 const WATCH_CMD_TIMEOUT_MS = 20 * 60 * 1000
 const SHORT_CMD_TIMEOUT_MS = 180_000
@@ -108,11 +113,27 @@ export function assertBotReplyComments(
       c.body.trim() !== triggerCommand.trim() &&
       (/aiah/i.test(c.body) || c.user?.login?.includes('[bot]')),
   )
-  const replyMatched = replies.length > 0
-  if (!replyMatched) {
+  const completedReplies = replies.filter(
+    c =>
+      !FAILED_REPLY_RE.test(c.body) &&
+      !INVALID_REPLY_RE.test(c.body) &&
+      !PROGRESS_ONLY_RE.test(c.body),
+  )
+  const replyMatched = completedReplies.length > 0
+  if (replies.length === 0) {
     errors.push('No bot reply comment was found on the draft PR.')
+  } else if (!replyMatched) {
+    if (replies.some(c => FAILED_REPLY_RE.test(c.body))) {
+      errors.push('Bot reply reported a failed /aiah run.')
+    } else if (replies.some(c => INVALID_REPLY_RE.test(c.body))) {
+      errors.push('Bot reply rejected the trigger command as invalid.')
+    } else {
+      errors.push('Bot reply remained stuck on its initial progress comment.')
+    }
   }
-  const proofBadgePresent = replies.some(c => PROOF_BADGE_RE.test(c.body))
+  const proofBadgePresent = completedReplies.some(c =>
+    PROOF_BADGE_RE.test(c.body),
+  )
   if (requireProofBadge && !proofBadgePresent) {
     errors.push(
       'Bot reply comment did not include an expected Aiah proof badge.',
@@ -121,10 +142,61 @@ export function assertBotReplyComments(
   return { replyMatched, proofBadgePresent, errors }
 }
 
+function listBotIssueCommentRuns(
+  repo: string,
+  workflow: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  cwd: string,
+): Array<{ databaseId: number; createdAt: string; event?: string }> {
+  const raw = runCmd(
+    'gh',
+    [
+      'run',
+      'list',
+      '--repo',
+      repo,
+      '--workflow',
+      workflow,
+      '--event',
+      'issue_comment',
+      '--limit',
+      '10',
+      '--json',
+      'databaseId,createdAt,status,event',
+    ],
+    cwd,
+  )
+  return JSON.parse(raw || '[]') as Array<{
+    databaseId: number
+    createdAt: string
+    event?: string
+  }>
+}
+
+function snapshotBotRunIds(
+  repo: string,
+  workflow: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  cwd: string,
+): Set<number> | undefined {
+  try {
+    const runs = listBotIssueCommentRuns(repo, workflow, runCmd, cwd)
+    return new Set(
+      runs
+        .filter(r => !r.event || r.event === 'issue_comment')
+        .map(r => r.databaseId)
+        .filter((id): id is number => typeof id === 'number'),
+    )
+  } catch {
+    return undefined
+  }
+}
+
 async function waitForBotWorkflowRun(
   repo: string,
   workflow: string,
   startedAtIso: string,
+  priorRunIds: ReadonlySet<number> | undefined,
   timeoutSec: number,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   sleep: (ms: number) => Promise<void>,
@@ -132,33 +204,13 @@ async function waitForBotWorkflowRun(
 ): Promise<number> {
   const deadline = Date.now() + timeoutSec * 1000
   while (Date.now() < deadline) {
-    const raw = runCmd(
-      'gh',
-      [
-        'run',
-        'list',
-        '--repo',
-        repo,
-        '--workflow',
-        workflow,
-        '--event',
-        'issue_comment',
-        '--limit',
-        '10',
-        '--json',
-        'databaseId,createdAt,status,event',
-      ],
-      cwd,
-    )
-    const runs = JSON.parse(raw || '[]') as Array<{
-      databaseId: number
-      createdAt: string
-      event?: string
-    }>
+    const runs = listBotIssueCommentRuns(repo, workflow, runCmd, cwd)
     const matched = runs.find(
       r =>
         (!r.event || r.event === 'issue_comment') &&
-        r.createdAt >= startedAtIso,
+        (priorRunIds
+          ? !priorRunIds.has(r.databaseId)
+          : r.createdAt >= startedAtIso),
     )
     if (matched) {
       return matched.databaseId
@@ -386,6 +438,7 @@ export async function runBotE2e(
         branchCreated = true
       },
     )
+    const priorRunIds = snapshotBotRunIds(repo, workflow, runCmd, root)
     const triggerIso = new Date(now() - 2000).toISOString()
     runCmd(
       'gh',
@@ -396,6 +449,7 @@ export async function runBotE2e(
       repo,
       workflow,
       triggerIso,
+      priorRunIds,
       timeoutSec,
       runCmd,
       sleep,

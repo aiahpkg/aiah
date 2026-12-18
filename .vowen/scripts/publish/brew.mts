@@ -49,6 +49,7 @@ export const SCRIPT_META = {
     '  --pr                    Open a PR in tap instead of pushing directly to main',
     '  --apply                 Apply formula update to tap (required for remote mutations)',
     '  --dispatch              Dispatch publish-brew.yml workflow on GitHub Actions',
+    '  --workflow-dry-run      Dispatch publish-brew.yml with workflow input dry_run=true',
     '  --dry-run               Preview planned dispatch or formula render without mutating',
     '  --json                  Emit machine-readable JSON output',
     '  --describe              Print script description (combine with --json for metadata)',
@@ -72,6 +73,7 @@ export interface DispatchPublishBrewOptions {
   readonly mode?: 'pr' | 'push' | undefined
   readonly ref?: string | undefined
   readonly dryRun?: boolean | undefined
+  readonly workflowDryRun?: boolean | undefined
   readonly root?: string | undefined
 }
 
@@ -79,6 +81,7 @@ export interface DispatchPublishBrewResult {
   readonly ok: boolean
   readonly verdict: 'dispatched' | 'dry-run'
   readonly dryRun: boolean
+  readonly workflowDryRun: boolean
   readonly workflow: string
   readonly repo: string
   readonly ref: string
@@ -628,7 +631,7 @@ export function renderFormula(spec: FormulaSpec): string {
 
   const testSnippet =
     spec.testSnippet ??
-    `assert_match "", shell_output("#{bin}/#{bin.children.first} --help")`
+    `assert_match "", shell_output("#{bin}/${spec.name} --help")`
 
   return `class ${className} < Formula
   desc "${spec.desc}"
@@ -1390,6 +1393,7 @@ export function dispatchPublishBrew(
   const ref = options.ref || 'main'
   const mode = parseDispatchMode(options.mode)
   const dryRun = options.dryRun === true
+  const workflowDryRun = options.workflowDryRun ?? (dryRun || !options.tap)
   const workflow = 'publish-brew.yml'
 
   validateDispatchTarget(name, tag, repo, options.tap)
@@ -1400,7 +1404,7 @@ export function dispatchPublishBrew(
     tag,
     name,
     mode,
-    dryRun,
+    dryRun: workflowDryRun,
     tap: options.tap,
   })
   if (!dryRun) {
@@ -1410,6 +1414,7 @@ export function dispatchPublishBrew(
     ok: true,
     verdict: dryRun ? 'dry-run' : 'dispatched',
     dryRun,
+    workflowDryRun,
     workflow,
     repo,
     ref,
@@ -1442,7 +1447,7 @@ function writeDispatchResult(
   }
   const message = result.dryRun
     ? `Dry-run publish-brew plan for ${result.name} ${result.tag}: ${result.plannedCommand.join(' ')}\n`
-    : `Dispatched ${result.workflow} for ${result.name} ${result.tag} on ${result.repo}@${result.ref}.\n`
+    : `Dispatched ${result.workflow} for ${result.name} ${result.tag} on ${result.repo}@${result.ref} (dry_run=${String(result.workflowDryRun)}).\n`
   process.stdout.write(message)
 }
 
@@ -1468,6 +1473,7 @@ function parseCliValues(args: string[]) {
       sha: { default: [], multiple: true, type: 'string' },
       tag: { type: 'string' },
       tap: { type: 'string' },
+      'workflow-dry-run': { default: false, type: 'boolean' },
     },
     strict: true,
   }).values
@@ -1532,6 +1538,7 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       mode: parseDispatchMode(values.mode),
       ref: values.ref,
       dryRun,
+      workflowDryRun: values['workflow-dry-run'] ? true : undefined,
     })
     writeDispatchResult(result, values.json)
     return

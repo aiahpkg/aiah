@@ -410,26 +410,12 @@ describe('scripts/codify-new.mts', () => {
 describe('scripts/bot/e2e.mts', () => {
   it('executes full draft-PR lifecycle, asserts reply + proof badge, and cleans up in finally even on error', async () => {
     const calls: string[] = []
+    let commentPosted = false
     const responses = new Map<string, string>([
       ['api repos/aiahpkg/aiah/git/ref/heads/main', 'a'.repeat(40)],
       [`api repos/aiahpkg/aiah/git/commits/${'a'.repeat(40)}`, 'b'.repeat(40)],
       ['api repos/aiahpkg/aiah/git/commits', 'c'.repeat(40)],
       ['pr create', 'https://github.com/aiahpkg/aiah/pull/999'],
-      [
-        'run list',
-        JSON.stringify([
-          {
-            databaseId: 4111,
-            createdAt: '2023-11-14T22:13:20.000Z',
-            event: 'pull_request',
-          },
-          {
-            databaseId: 4242,
-            createdAt: '2023-11-14T22:13:20.000Z',
-            event: 'issue_comment',
-          },
-        ]),
-      ],
       [
         'api repos/aiahpkg/aiah/issues/999/comments',
         JSON.stringify([
@@ -448,6 +434,40 @@ describe('scripts/bot/e2e.mts', () => {
         sleep: async () => {},
         runCmd: (_cmd, args) => {
           calls.push(args.join(' '))
+          if (args[0] === 'pr' && args[1] === 'comment') {
+            commentPosted = true
+            return ''
+          }
+          if (args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify(
+              commentPosted
+                ? [
+                    {
+                      databaseId: 4242,
+                      // Deliberately earlier than local clock to prove NTP clock-skew resilience.
+                      createdAt: '2023-11-14T22:13:05.000Z',
+                      event: 'issue_comment',
+                    },
+                    {
+                      databaseId: 4111,
+                      createdAt: '2023-11-14T22:13:20.000Z',
+                      event: 'pull_request',
+                    },
+                    {
+                      databaseId: 4000,
+                      createdAt: '2023-11-14T22:13:20.000Z',
+                      event: 'issue_comment',
+                    },
+                  ]
+                : [
+                    {
+                      databaseId: 4000,
+                      createdAt: '2023-11-14T22:13:20.000Z',
+                      event: 'issue_comment',
+                    },
+                  ],
+            )
+          }
           return responses.get(`${args[0]} ${args[1]}`) ?? ''
         },
       },
@@ -465,9 +485,14 @@ describe('scripts/bot/e2e.mts', () => {
     expect(calls.some(c => c.startsWith('pr close 999'))).toBe(true)
     expect(calls.some(c => c.includes('--method DELETE'))).toBe(true)
 
-    // Missing proof badge fails assertion cleanly.
+    // Missing proof badge fails assertion cleanly (and plain English "proof:" prose must not satisfy it).
     const missingProof = assertBotReplyComments(
-      [{ body: 'Aiah says hello', user: { login: 'github-actions[bot]' } }],
+      [
+        {
+          body: 'Aiah says hello. As proof: all checks ran.',
+          user: { login: 'github-actions[bot]' },
+        },
+      ],
       '/aiah run lint',
       true,
     )
@@ -475,8 +500,49 @@ describe('scripts/bot/e2e.mts', () => {
     expect(missingProof.proofBadgePresent).toBe(false)
     expect(missingProof.errors).toHaveLength(1)
 
+    // Failed, invalid, and stuck progress replies must fail assertion even when proof badge is not required.
+    const failedReply = assertBotReplyComments(
+      [
+        {
+          body: `<!-- aiah-bot-reply:run=12:sha=${'a'.repeat(40)}:mode=failed -->\n\n**The \`/aiah\` run did not complete:** timeout`,
+          user: { login: 'github-actions[bot]' },
+        },
+      ],
+      '/aiah run check:codify',
+      false,
+    )
+    expect(failedReply.replyMatched).toBe(false)
+    expect(failedReply.errors[0]).toContain('failed')
+
+    const invalidReply = assertBotReplyComments(
+      [
+        {
+          body: `<!-- aiah-bot-reply:run=12:sha=${'a'.repeat(40)}:mode=invalid -->\n\n**Could not run that \`/aiah\` command:** unknown`,
+          user: { login: 'github-actions[bot]' },
+        },
+      ],
+      '/aiah bogus',
+      false,
+    )
+    expect(invalidReply.replyMatched).toBe(false)
+    expect(invalidReply.errors[0]).toContain('invalid')
+
+    const progressOnlyReply = assertBotReplyComments(
+      [
+        {
+          body: `<!-- aiah-bot-reply:run=12:sha=${'a'.repeat(40)} -->\nWorking on \`/aiah run check:codify\` at \`aaaaaaaaaaaa\`...`,
+          user: { login: 'github-actions[bot]' },
+        },
+      ],
+      '/aiah run check:codify',
+      false,
+    )
+    expect(progressOnlyReply.replyMatched).toBe(false)
+    expect(progressOnlyReply.errors[0]).toContain('progress')
+
     // Error during run watch still closes PR and deletes branch in finally.
     const failCalls: string[] = []
+    let failCommentPosted = false
     const failed = await runBotE2e(
       { repo: 'aiahpkg/aiah' },
       {
@@ -487,10 +553,16 @@ describe('scripts/bot/e2e.mts', () => {
           if (args[0] === 'pr' && args[1] === 'create') {
             return 'https://github.com/aiahpkg/aiah/pull/1001'
           }
+          if (args[0] === 'pr' && args[1] === 'comment') {
+            failCommentPosted = true
+            return ''
+          }
           if (args[0] === 'run' && args[1] === 'list') {
-            return JSON.stringify([
-              { databaseId: 5555, createdAt: '2023-11-14T22:13:20.000Z' },
-            ])
+            return JSON.stringify(
+              failCommentPosted
+                ? [{ databaseId: 5555, createdAt: '2023-11-14T22:13:20.000Z' }]
+                : [],
+            )
           }
           if (args[0] === 'run' && args[1] === 'watch') {
             throw new Error('workflow failed')
@@ -678,6 +750,70 @@ describe('scripts/boot/metal/check/elf-audit.mts & scripts/boot/metal/ci.mts', (
     expect(quantAb.ok).toBe(true)
     expect(quantAb.base.runId).toBe('900')
     expect(quantAb.head.runId).toBe('903')
+
+    // Self-comparison is explicitly refused even when metrics are identical.
+    const selfComp = compareSameIsaMetrics(q6kBase, q6kBase, 3)
+    expect(selfComp.ok).toBe(false)
+    expect(selfComp.errors.some(e => e.includes('self-comparison'))).toBe(true)
+
+    // Commit titles containing "review" (like "enable automatic /aiah PR reviews") must NOT
+    // bypass job/quant checks, and zero-flag metal:ab without --dispatch steps base back to
+    // the previous q6_k review run instead of self-comparing HEAD's run.
+    const headMainSha = 'd'.repeat(40)
+    const noDispatchAb = runMetalAb(
+      { dispatch: false },
+      {
+        runCmd: (cmd, args) => {
+          const joined = `${cmd} ${args.join(' ')}`
+          if (joined.startsWith('git rev-parse HEAD')) {
+            return headMainSha
+          }
+          if (joined.startsWith('gh run list') && args.includes('--branch')) {
+            return JSON.stringify([
+              {
+                databaseId: 920,
+                conclusion: 'success',
+                displayTitle: 'feat(bot): enable automatic /aiah PR reviews',
+              },
+              {
+                databaseId: 919,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal (review / q6_k)',
+              },
+              {
+                databaseId: 918,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal (review / q6_k)',
+              },
+            ])
+          }
+          if (joined.startsWith('gh run list') && args.includes(headMainSha)) {
+            return JSON.stringify([
+              {
+                databaseId: 919,
+                conclusion: 'success',
+                displayTitle: 'Boot Gemma on metal (review / q6_k)',
+              },
+            ])
+          }
+          if (joined.includes('run view 920 --json jobs')) {
+            return JSON.stringify({
+              jobs: [{ name: 'publish-metal', conclusion: 'success' }],
+            })
+          }
+          if (joined.includes('run view 918 --log')) {
+            return 'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q6_k\nISA: AVX512_VNNI\n{"decodeTokS": 30.0}'
+          }
+          if (joined.includes('run view 919 --log')) {
+            return 'Cloud: AWS\nAIAH_METAL_QUANT_PROFILE: q6_k\nISA: AVX512_VNNI\n{"decodeTokS": 30.5}'
+          }
+          return ''
+        },
+      },
+    )
+    expect(noDispatchAb.ok).toBe(true)
+    expect(noDispatchAb.base.runId).toBe('918')
+    expect(noDispatchAb.head.runId).toBe('919')
 
     const pinLine = `ghcr.io/aiahpkg/aiah-llama@sha256:${'1'.repeat(64)} ${'2'.repeat(64)} ${'3'.repeat(64)} ${'4'.repeat(64)} ${'5'.repeat(64)} ${'6'.repeat(64)}`
     expect(extractGuestPinFromLogs(`log\n${pinLine}\ndone`)).toBe(pinLine)
@@ -1109,5 +1245,65 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
     )
     expect(ciRel.status, ciRel.stderr).toBe(0)
     expect(JSON.parse(ciRel.stdout).dryRun).toBe(true)
+  })
+
+  it('runBotE2e falls back to createdAt >= startedAtIso when initial run snapshot throws', async () => {
+    let runListCalls = 0
+    const watchedRunIds: string[] = []
+    const ghHandlers: Record<string, (args: readonly string[]) => string> = {
+      pr: () => 'https://github.com/aiahpkg/aiah/pull/999\n',
+      run: args => {
+        if (args[1] === 'list') {
+          runListCalls += 1
+          if (runListCalls === 1) {
+            throw new Error('transient gh run list failure')
+          }
+          return JSON.stringify([
+            {
+              databaseId: 100,
+              createdAt: '2026-12-18T00:00:01.000Z',
+              event: 'issue_comment',
+            },
+            {
+              databaseId: 200,
+              createdAt: '2026-12-18T00:00:09.000Z',
+              event: 'issue_comment',
+            },
+          ])
+        }
+        if (args[1] === 'watch') {
+          watchedRunIds.push(args[2] ?? '')
+        }
+        return ''
+      },
+      api: () =>
+        JSON.stringify([
+          {
+            id: 1,
+            body: '<!-- aiah-bot-reply:mode=comment -->\n<!-- aiah-proof:abc123 -->\nverified · sha256:0123456789ab',
+            user: { login: 'aiah-bot[bot]' },
+          },
+        ]),
+    }
+    const result = await runBotE2e(
+      {
+        repo: 'aiahpkg/aiah',
+        dryRun: false,
+      },
+      {
+        sleep: async () => {},
+        now: () => Date.parse('2026-12-18T00:00:10.000Z'),
+        runCmd: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return 'main'
+          }
+          return cmd === 'gh' ? (ghHandlers[args[0] ?? '']?.(args) ?? '') : ''
+        },
+      },
+    )
+    expect(result.errors).toEqual([])
+    expect(result.ok).toBe(true)
+    expect(result.runId).toBe(200)
+    expect(watchedRunIds).toEqual(['200'])
   })
 })

@@ -250,6 +250,11 @@ export function compareSameIsaMetrics(
   const errors: string[] = []
   const deltas: MetalAbDelta[] = []
 
+  if (base.runId === head.runId) {
+    errors.push(
+      `Refusing self-comparison: base and head resolved to the same run "${base.runId}" (pass --base <runId> or --dispatch to compare distinct runs).`,
+    )
+  }
   if (base.isa === 'unknown' || head.isa === 'unknown') {
     errors.push(
       `Unable to verify same-ISA parity: base.isa="${base.isa}", head.isa="${head.isa}".`,
@@ -488,11 +493,8 @@ function titleMatchesReviewQuant(
   title: string,
   expectedQuant: string,
 ): boolean {
-  if (!/review/i.test(title)) {
-    return false
-  }
   const titleQuant = extractTitleQuantProfile(title)
-  return !titleQuant || titleQuant === expectedQuant
+  return titleQuant !== undefined && titleQuant === expectedQuant
 }
 
 function runLogMatchesQuantProfile(
@@ -581,6 +583,7 @@ function resolveDefaultAbBase(
   workflow: string,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
+  excludeRunId?: string,
 ): string {
   try {
     const out = runCmd(
@@ -609,7 +612,9 @@ function resolveDefaultAbBase(
     const successful = runs.filter(
       r => r.conclusion === 'success' && typeof r.databaseId === 'number',
     )
-    const chosenId = pickReviewRunId(successful, runCmd, root)
+    const chosenId = pickReviewRunId(successful, runCmd, root, {
+      excludeRunId,
+    })
     if (chosenId) {
       return chosenId
     }
@@ -797,6 +802,49 @@ function resolveRunId(
   return { runId: String(id), dispatched: true }
 }
 
+function resolveAbRunPair(params: {
+  readonly base?: string | undefined
+  readonly head?: string | undefined
+  readonly workflow: string
+  readonly dispatch: boolean
+  readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
+  readonly root: string
+}): {
+  readonly base: { runId: string; dispatched: boolean }
+  readonly head: { runId: string; dispatched: boolean }
+} {
+  const { workflow, dispatch, runCmd, root } = params
+  const baseTarget = params.base ?? resolveDefaultAbBase(workflow, runCmd, root)
+  const headTarget = params.head ?? resolveDefaultAbHead(runCmd, root)
+  let baseResolved = resolveRunId(
+    baseTarget,
+    workflow,
+    Boolean(dispatch && params.base),
+    runCmd,
+    root,
+  )
+  const headResolved = resolveRunId(
+    headTarget,
+    workflow,
+    dispatch,
+    runCmd,
+    root,
+    baseResolved.runId,
+  )
+  if (!params.base && !dispatch && baseResolved.runId === headResolved.runId) {
+    const priorBase = resolveDefaultAbBase(
+      workflow,
+      runCmd,
+      root,
+      headResolved.runId,
+    )
+    if (/^\d+$/.test(priorBase) && priorBase !== headResolved.runId) {
+      baseResolved = { runId: priorBase, dispatched: false }
+    }
+  }
+  return { base: baseResolved, head: headResolved }
+}
+
 export function runMetalAb(
   options: {
     readonly base?: string | undefined
@@ -829,24 +877,14 @@ export function runMetalAb(
     }
   }
 
-  const baseTarget =
-    options.base ?? resolveDefaultAbBase(workflow, runCmd, root)
-  const headTarget = options.head ?? resolveDefaultAbHead(runCmd, root)
-  const baseResolved = resolveRunId(
-    baseTarget,
+  const { base: baseResolved, head: headResolved } = resolveAbRunPair({
+    base: options.base,
+    head: options.head,
     workflow,
-    Boolean(options.dispatch && options.base),
+    dispatch: Boolean(options.dispatch),
     runCmd,
     root,
-  )
-  const headResolved = resolveRunId(
-    headTarget,
-    workflow,
-    Boolean(options.dispatch),
-    runCmd,
-    root,
-    baseResolved.runId,
-  )
+  })
   if (baseResolved.dispatched) {
     runCmd('gh', ['run', 'watch', baseResolved.runId, '--exit-status'], root)
   }

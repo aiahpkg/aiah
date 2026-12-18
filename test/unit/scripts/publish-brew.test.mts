@@ -104,6 +104,8 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
       'https://github.com/aiahpkg/aiah/releases/download/v0.2.3/aiah-linux-x86_64',
     )
     expect(formula).toContain(`sha256 "${SHA_2}"`)
+    expect(formula).toContain('shell_output("#{bin}/aiah --help")')
+    expect(formula).not.toContain('#{bin}/#{bin.children.first}')
 
     const burned = evaluateTapImmutability({
       name: 'aiah',
@@ -148,6 +150,79 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(res.tap).toBe('aiahpkg/homebrew-tap')
     expect(res.plannedCommand).toContain('publish-brew.yml')
     expect(res.plannedCommand).toContain('dry_run=true')
+    expect(res.workflowDryRun).toBe(true)
+
+    // Live dispatch without --tap defaults workflow dry_run=true to match publish-brew.yml.
+    const dispatchedCalls: string[][] = []
+    const noTapDispatch = dispatchPublishBrew(
+      { tag: 'v0.2.4', root: REPO_ROOT },
+      {
+        readText: () =>
+          JSON.stringify({
+            name: '@aiah/core',
+            version: '0.2.4',
+            bin: { aiah: 'dist/cli.js' },
+          }),
+        run: (cmd, args) => {
+          dispatchedCalls.push([cmd, ...args])
+          return ''
+        },
+      },
+    )
+    expect(noTapDispatch.verdict).toBe('dispatched')
+    expect(noTapDispatch.workflowDryRun).toBe(true)
+    expect(noTapDispatch.plannedCommand).toContain('dry_run=true')
+    expect(dispatchedCalls).toHaveLength(1)
+
+    // Live dispatch with --tap and --workflow-dry-run dispatches with dry_run=true.
+    const tapDryDispatch = dispatchPublishBrew(
+      {
+        tag: 'v0.2.4',
+        tap: 'aiahpkg/homebrew-tap',
+        workflowDryRun: true,
+        root: REPO_ROOT,
+      },
+      {
+        readText: () =>
+          JSON.stringify({
+            name: '@aiah/core',
+            version: '0.2.4',
+            bin: { aiah: 'dist/cli.js' },
+          }),
+        run: (cmd, args) => {
+          dispatchedCalls.push([cmd, ...args])
+          return ''
+        },
+      },
+    )
+    expect(tapDryDispatch.verdict).toBe('dispatched')
+    expect(tapDryDispatch.workflowDryRun).toBe(true)
+    expect(tapDryDispatch.plannedCommand).toContain('dry_run=true')
+    expect(tapDryDispatch.plannedCommand).toContain('tap=aiahpkg/homebrew-tap')
+
+    // Live dispatch with --tap (no workflowDryRun) dispatches real attested publish (dry_run=false).
+    const tapLiveDispatch = dispatchPublishBrew(
+      {
+        tag: 'v0.2.4',
+        tap: 'aiahpkg/homebrew-tap',
+        root: REPO_ROOT,
+      },
+      {
+        readText: () =>
+          JSON.stringify({
+            name: '@aiah/core',
+            version: '0.2.4',
+            bin: { aiah: 'dist/cli.js' },
+          }),
+        run: (cmd, args) => {
+          dispatchedCalls.push([cmd, ...args])
+          return ''
+        },
+      },
+    )
+    expect(tapLiveDispatch.verdict).toBe('dispatched')
+    expect(tapLiveDispatch.workflowDryRun).toBe(false)
+    expect(tapLiveDispatch.plannedCommand).toContain('dry_run=false')
   })
 
   it('validates publish-brew CI helper inputs, tap parsing, and SHA collection', () => {
@@ -386,12 +461,16 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts render-formula/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts publish-tap/)
 
-    // release-github.yml checks out inputs.tag on workflow_dispatch in build-binaries.
+    // release-github.yml checks out inputs.tag on workflow_dispatch in both build-binaries and publish,
+    // and disables pnpm's global virtual store in build-binaries.
     const releaseYml = readFileSync(
       path.join(REPO_ROOT, '.github/workflows/release-github.yml'),
       'utf8',
     )
-    expect(releaseYml).toMatch(/inputs\.tag \|\| github\.ref/)
+    expect(releaseYml.match(/inputs\.tag \|\| github\.ref/g)).toHaveLength(2)
+    expect(releaseYml).toContain(
+      "pnpm_config_enable_global_virtual_store: 'false'",
+    )
 
     // CLI contract smoke check including pnpm-forwarded leading `--`.
     const meta = JSON.parse(

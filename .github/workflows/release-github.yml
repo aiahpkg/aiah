@@ -67,6 +67,9 @@ jobs:
           package-manager-cache: false
 
       - name: Install dependencies
+        env:
+          pnpm_config_enable_global_virtual_store: 'false'
+          pnpm_config_verify_deps_before_run: 'false'
         run: npm install --global pnpm@12.12.0 && pnpm install --frozen-lockfile
 
       - name: Build and verify standalone SEA binary
@@ -89,6 +92,7 @@ jobs:
       - name: Check out release metadata
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-tags: true
           persist-credentials: false
 
