@@ -253,15 +253,7 @@ jobs:
           AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
           CHECK_SPEC_JSON: ${{ toJSON(matrix.check) }}
           CHECK_INDEX: ${{ strategy.job-index }}
-        run: |
-          tar -xf "$RUNNER_TEMP/deps/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP"
-          tar -xf "$RUNNER_TEMP/deps/aiah-bot-node-modules.tar" -C .
-          export PATH="$RUNNER_TEMP/pnpm-tool/node_modules/.bin:$PATH"
-          node "$GITHUB_WORKSPACE/scripts/bot/run-check.mts" \
-            --config "$GITHUB_WORKSPACE/.config/aiah-bot.json" \
-            --spec "$CHECK_SPEC_JSON" \
-            --head-sha "$AIAH_BOT_HEAD_SHA" \
-            --out "$RUNNER_TEMP/check-result-$CHECK_INDEX.json"
+        run: node "$GITHUB_WORKSPACE/scripts/ci/bot-workflow.mts" run-check
       - name: Upload check result artifact
         uses: ./.github/actions/vowen/upload-artifact
         with:
@@ -304,13 +296,7 @@ jobs:
         run: node scripts/ci/bot-fetch-pr.mts
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Download initial check result artifacts
-        run: |
-          mkdir -p "$RUNNER_TEMP/check-results"
-          for idx in 0 1 2 3 4; do
-            node .vowen/scripts/artifact/download.mts \
-              --name "aiah-bot-check-${idx}-${GITHUB_RUN_ID}" \
-              --path "$RUNNER_TEMP/check-results/${idx}" 2>/dev/null || true
-          done
+        run: node scripts/ci/bot-workflow.mts download-results
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
@@ -384,15 +370,8 @@ jobs:
           pnpm_config_verify_deps_before_run: 'false'
           AIAH_BOT_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
           CHECK_SPEC_JSON: ${{ needs.plan-followup.outputs.followup }}
-        run: |
-          tar -xf "$RUNNER_TEMP/deps/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP"
-          tar -xf "$RUNNER_TEMP/deps/aiah-bot-node-modules.tar" -C .
-          export PATH="$RUNNER_TEMP/pnpm-tool/node_modules/.bin:$PATH"
-          node "$GITHUB_WORKSPACE/scripts/bot/run-check.mts" \
-            --config "$GITHUB_WORKSPACE/.config/aiah-bot.json" \
-            --spec "$CHECK_SPEC_JSON" \
-            --head-sha "$AIAH_BOT_HEAD_SHA" \
-            --out "$RUNNER_TEMP/check-result-followup.json"
+          CHECK_OUT_NAME: check-result-followup.json
+        run: node "$GITHUB_WORKSPACE/scripts/ci/bot-workflow.mts" run-check
       - name: Upload follow-up check result artifact
         uses: ./.github/actions/vowen/upload-artifact
         with:
@@ -429,25 +408,12 @@ jobs:
           PR_NUMBER: ${{ needs.gate.outputs.number }}
           BASE_SHA: ${{ needs.gate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
-        run: |
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          EXTRA_HEADER_KEY="http.${GITHUB_SERVER_URL:-https://github.com}/.extraheader"
-          git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "refs/pull/$PR_NUMBER/head" "$BASE_SHA" || true
-          git cat-file -e "$HEAD_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$HEAD_SHA"
-          git cat-file -e "$BASE_SHA^{commit}" || git -c "$EXTRA_HEADER_KEY=$AUTH_HEADER" fetch --no-tags origin "$BASE_SHA"
-          git cat-file -e "$HEAD_SHA^{commit}"
-          git cat-file -e "$BASE_SHA^{commit}"
+        run: node scripts/ci/bot-fetch-pr.mts
       - uses: ./.github/actions/vowen/expose-actions-runtime
         if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'
       - name: Download check result artifacts when checks ran
         if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'
-        run: |
-          mkdir -p "$RUNNER_TEMP/check-results"
-          for idx in 0 1 2 3 4 followup; do
-            node .vowen/scripts/artifact/download.mts \
-              --name "aiah-bot-check-${idx}-${GITHUB_RUN_ID}" \
-              --path "$RUNNER_TEMP/check-results/${idx}" 2>/dev/null || true
-          done
+        run: node scripts/ci/bot-workflow.mts download-all-results
       - id: gemma
         uses: ./.github/actions/prepare-gemma
         with:
@@ -469,12 +435,7 @@ jobs:
           AIAH_BOT_CHECKS_RESULT: ${{ needs.checks.result }}
           AIAH_BOT_PLAN_FOLLOWUP_RESULT: ${{ needs.plan-followup.result }}
           AIAH_BOT_FOLLOWUP_RESULT: ${{ needs.followup-check.result }}
-        run: |
-          RESULTS_ARGS=()
-          if [[ -d "$RUNNER_TEMP/check-results" ]]; then
-            RESULTS_ARGS=(--results "$RUNNER_TEMP/check-results")
-          fi
-          node scripts/bot/reply.mts "${RESULTS_ARGS[@]}"
+        run: node scripts/ci/bot-workflow.mts reply
       - name: Update progress comment on failure
         if: failure() || cancelled()
         env:
@@ -485,9 +446,4 @@ jobs:
           AIAH_BOT_CHECKS_RESULT: ${{ needs.checks.result }}
           AIAH_BOT_PLAN_FOLLOWUP_RESULT: ${{ needs.plan-followup.result }}
           AIAH_BOT_FOLLOWUP_RESULT: ${{ needs.followup-check.result }}
-        run: |
-          RESULTS_ARGS=()
-          if [[ -d "$RUNNER_TEMP/check-results" ]]; then
-            RESULTS_ARGS=(--results "$RUNNER_TEMP/check-results")
-          fi
-          node scripts/bot/reply.mts --fail "${RESULTS_ARGS[@]}"
+        run: node scripts/ci/bot-workflow.mts reply-fail

@@ -461,25 +461,39 @@ describe('metal review runtime wiring', () => {
     const tunePath = fileURLToPath(
       new URL('../../../../scripts/boot/tune-runner.sh', import.meta.url),
     )
-    const [tuneScript, prepareScript, setupProject, gemmaBoot] =
-      await Promise.all([
-        readFile(tunePath, 'utf8'),
-        readFile(prepare, 'utf8'),
-        readFile(
-          new URL(
-            '../../../../.github/actions/setup-project/action.yml',
-            import.meta.url,
-          ),
-          'utf8',
+    const [
+      tuneScript,
+      prepareScript,
+      setupProject,
+      setupProjectScript,
+      gemmaBoot,
+      gemmaBootStepsScript,
+    ] = await Promise.all([
+      readFile(tunePath, 'utf8'),
+      readFile(prepare, 'utf8'),
+      readFile(
+        new URL(
+          '../../../../.github/actions/setup-project/action.yml',
+          import.meta.url,
         ),
-        readFile(
-          new URL(
-            '../../../../.github/workflows/gemma-boot.yml',
-            import.meta.url,
-          ),
-          'utf8',
+        'utf8',
+      ),
+      readFile(
+        new URL('../../../../scripts/ci/setup-project.mts', import.meta.url),
+        'utf8',
+      ),
+      readFile(
+        new URL(
+          '../../../../.github/workflows/gemma-boot.yml',
+          import.meta.url,
         ),
-      ])
+        'utf8',
+      ),
+      readFile(
+        new URL('../../../../scripts/ci/gemma-boot-steps.mts', import.meta.url),
+        'utf8',
+      ),
+    ])
 
     const syntax = spawnSync('bash', ['-n', tunePath], { encoding: 'utf8' })
     expect(syntax.status).toBe(0)
@@ -500,7 +514,13 @@ describe('metal review runtime wiring', () => {
     expect(noop.status).toBe(0)
 
     expect(prepareScript).toContain('scripts/boot/tune-runner.sh')
-    expect(setupProject).toContain('scripts/boot/tune-runner.sh')
-    expect(gemmaBoot).toContain('scripts/boot/tune-runner.sh')
+    expect(setupProject).toContain(
+      'scripts/ci/setup-project.mts restore-caches',
+    )
+    expect(setupProjectScript).toContain('scripts/boot/tune-runner.sh')
+    expect(gemmaBoot).toContain(
+      'scripts/ci/gemma-boot-steps.mts check-amx-silicon',
+    )
+    expect(gemmaBootStepsScript).toContain('scripts/boot/tune-runner.sh')
   })
 })

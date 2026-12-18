@@ -22,6 +22,12 @@
     "lint:fix": [["pnpm", "exec", "oxlint", "--fix", "."]],
     "format": [["pnpm", "exec", "oxfmt", "."]],
     "format:check": [["pnpm", "exec", "oxfmt", "--check", "."]],
+    "typecheck": [
+      ["pnpm", "exec", "tsc", "--project", "tsconfig.json", "--noEmit"]
+    ],
+    "typecheck:scripts": [
+      ["pnpm", "exec", "tsc", "--project", "tsconfig.scripts.json", "--noEmit"]
+    ],
     "test": [["pnpm", "exec", "vitest", "run"]],
     "fuzz": [["pnpm", "run", "test:fuzz"]]
   },

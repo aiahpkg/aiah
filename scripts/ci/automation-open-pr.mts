@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import process from 'node:process'
 
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 import { controlFromEnv, writeEnabled } from '../ship/control.mts'
@@ -105,11 +105,18 @@ export function openDependencyPullRequest(
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'CI helper for automation-review.yml: push tested dependency updates and open a guarded draft PR.',
-  help: 'Usage: node scripts/ci/automation-open-pr.mts',
+  help: 'Usage: node scripts/ci/automation-open-pr.mts [--dry-run] [--json]',
   category: 'ship',
   tags: ['ci', 'automation', 'dependencies', 'pr', 'ship'],
+  json: 'native',
+  mutates: true,
 }
 
 if (isMainModule(import.meta.url)) {
-  void runMain(() => openDependencyPullRequest(), SCRIPT_META)
+  void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return openDependencyPullRequest()
+  }, SCRIPT_META)
 }
