@@ -460,6 +460,8 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts verify-release/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts render-formula/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts publish-tap/)
+    expect(yml).toMatch(/uses:\s*\.\/\.github\/actions\/vowen\/upload-artifact/)
+    expect(yml).not.toMatch(/actions\/upload-artifact@/)
 
     // release-github.yml checks out inputs.tag on workflow_dispatch in both build-binaries and publish,
     // and disables pnpm's global virtual store in build-binaries.

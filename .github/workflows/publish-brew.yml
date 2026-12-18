@@ -77,7 +77,7 @@ jobs:
         run: node scripts/ci/publish-brew.mts render-formula
 
       - name: Upload rendered formula artifact
-        uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        uses: ./.github/actions/vowen/upload-artifact
         with:
           name: brew-formula-${{ inputs.name }}-${{ inputs.tag }}
           path: /tmp/brew-assets/${{ inputs.name }}.rb
