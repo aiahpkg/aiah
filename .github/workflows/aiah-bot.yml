@@ -164,7 +164,7 @@ jobs:
           ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           ACTIONS_ID_TOKEN_REQUEST_URL: ''
         run: |
-          npm install --prefix "$RUNNER_TEMP/pnpm-tool" --ignore-scripts --no-audit --no-fund pnpm@12.25.1
+          npm install --prefix "$RUNNER_TEMP/pnpm-tool" --ignore-scripts --no-audit --no-fund pnpm@12.30.1
           tar -cf "$RUNNER_TEMP/aiah-bot-pnpm-tool.tar" -C "$RUNNER_TEMP" pnpm-tool
       - name: Install frozen dependencies without GitHub token
         working-directory: _pr-worktree

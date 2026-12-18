@@ -23,7 +23,7 @@ catalog:
   # pinned while this repository migrates; the 0.x entry is deleted once no import
   # imports the scoped name. 1.3.10 is inside the 7-day soak, so it carries a
   # dated minimumReleaseAgeExclude entry above.
-  'typebox': 1.3.37
+  'typebox': 1.4.3
   '@socketregistry/packageurl-js': 1.6.0
   # -stable aliases: pnpm `overrides:` can't redirect a package's own
   # name when used INSIDE that same package — Node ESM treats it as a
@@ -43,7 +43,7 @@ catalog:
   '@socketsecurity/sdk': 4.2.0
   '@socketsecurity/sdk-stable': 'npm:@socketsecurity/sdk@4.2.0'
   '@types/mdast': 4.0.4
-  '@types/node': 26.6.4
+  '@types/node': 26.6.7
   '@types/semver': 7.8.0
   '@types/shell-quote': 1.7.5
   'compromise': 14.18.0
@@ -131,7 +131,7 @@ catalog:
   'comptime': 0.1.0
   'rolldown-plugin-dts': 0.28.6
   'svgo': 4.1.0
-  'vite': 8.3.1
+  'vite': 8.4.2
   'vitiate': 0.3.1
   '@vitiate/core': 0.3.1
 
@@ -409,8 +409,6 @@ minimumReleaseAgeExclude:
   - 'pnpm@12.12.0'
   # published: 2026-12-02 | removable: 2026-12-09
   - 'portless@0.19.0'
-  # published: 2026-10-12 | removable: 2026-10-19
-  - 'typebox@1.3.37'
   # published: 2026-12-17 | removable: 2026-12-24
   - 'typescript@7.1.2'
   # published: 2026-12-17 | removable: 2026-12-24
@@ -496,20 +494,26 @@ minimumReleaseAgeExclude:
 # works with the builds skipped — so we decline to run their post-install
 # scripts. Declining is the safe default; running native build scripts from a
 # transitive dep is unnecessary attack surface here.
-allowBuilds:
+permissions:
   # The CLI's postinstall is its own installer bootstrap; unneeded as a dep.
-  '@anthropic-ai/claude-code': false
+  '@anthropic-ai/claude-code':
+    build: false
   # Optional native addon for ssh2 crypto acceleration; JS fallback is fine.
-  cpu-features: false
+  cpu-features:
+    build: false
   # Ships prebuilt dist; its postinstall codegen isn't needed as a dependency.
-  protobufjs: false
+  protobufjs:
+    build: false
   # Native bindings are optional (cpu-features above); pure-JS paths suffice.
-  ssh2: false
+  ssh2:
+    build: false
   # sdk 4.0.3 ships a `preinstall` bootstrap script in the published tarball;
   # it is repo-setup tooling and is unneeded when consumed as a dep.
-  '@socketsecurity/sdk': false
+  '@socketsecurity/sdk':
+    build: false
   # @swc/core native binding — vitiate's coverage-guided fuzz lane.
-  '@swc/core': true
+  '@swc/core':
+    build: true
 
 # Proceed with a node_modules purge WITHOUT an interactive confirm. CI and
 # development scripts run pnpm non-interactively —

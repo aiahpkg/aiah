@@ -22,7 +22,7 @@ import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
 const execFileAsync = promisify(execFile)
-const PNPM_VERSION = '12.25.1'
+const PNPM_VERSION = '12.30.1'
 const CACHE_RESTORE_TIMEOUT_MS = 45_000
 
 function sha256Files(paths: readonly string[]): string {
