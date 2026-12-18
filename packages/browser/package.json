@@ -1,6 +1,6 @@
 {
   "name": "@aiah/browser",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": false,
   "description": "Browser-safe local on-device AI library for Aiah",
   "homepage": "https://github.com/aiahpkg/aiah",
@@ -31,7 +31,7 @@
     "provenance": true
   },
   "dependencies": {
-    "@aiah/core": "0.2.3",
+    "@aiah/core": "0.2.4",
     "@sinclair/typebox": "0.34.52"
   }
 }
