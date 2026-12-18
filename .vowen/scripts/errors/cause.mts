@@ -58,7 +58,7 @@ export function messageWithCauses(error: Error): string {
     const skipCauseMessage = typeof current.cause === 'function'
     return `${message}${skipCauseMessage ? '' : ': '}${visit(cause, seen, skipCauseMessage)}`
   }
-  return visit(error, new Set(), false)
+  return visit(error, new Set())
 }
 
 export function stackWithCauses(error: Error): string {

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// max-file-lines: shipped-cli: standalone shipped GitHub Release preflight, provenance check, and dispatch CLI.
 /**
  * Release preflight, post-release provenance verification, and local workflow
  * dispatch for GitHub Releases.
@@ -100,7 +101,12 @@ export const SCRIPT_META = {
   ],
   npmScript: 'release:github',
   json: 'native',
-  mutates: true,
+  intents: [
+    'cut github release',
+    'create github release',
+    'dispatch github release',
+  ],
+  replaces: ['gh release create'],
 } as const
 
 const shaPattern = /^[a-f0-9]{40}$/

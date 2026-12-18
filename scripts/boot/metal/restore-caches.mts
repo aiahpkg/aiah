@@ -56,8 +56,8 @@ import {
   restoreCache,
   validateCacheKeySet,
   validateCachePaths,
-} from '../../../.vowen/scripts/cache/client.mts'
-import type { CacheCompressionMethod } from '../../../.vowen/scripts/cache/client.mts'
+} from './vowen-cache-client.mjs'
+import type { CacheCompressionMethod } from './vowen-cache-client.mjs'
 
 const execFileAsync = promisify(execFile)
 

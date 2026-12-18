@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -467,12 +468,17 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       errors: [],
     })
 
-    // brew.mts setup subcommand fails gracefully with structured JSON (no dead ./setup-brew.mts import).
+    // brew.mts setup subcommand delegates to the installed ./setup-brew.mts helper and fails gracefully with structured JSON on invalid args.
+    expect(
+      existsSync(path.join(REPO_ROOT, '.vowen/scripts/publish/setup-brew.mts')),
+    ).toBe(true)
     const brewSetup = spawnSync(
       process.execPath,
       [
         path.join(REPO_ROOT, '.vowen/scripts/publish/brew.mts'),
         'setup',
+        '--mode',
+        'invalid',
         '--json',
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
@@ -483,7 +489,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       error: string
     }
     expect(brewErr.ok).toBe(false)
-    expect(brewErr.error).toContain('not installed')
+    expect(brewErr.error).toContain('--mode')
   }, 15_000)
 
   it('ranks intent queries accurately and handles empty/unmatched queries', () => {

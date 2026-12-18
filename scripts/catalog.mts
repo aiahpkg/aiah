@@ -490,6 +490,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Render and publish an immutable Homebrew formula from a published GitHub Release, or dispatch publish-brew.yml locally.',
     tags: ['publish', 'brew', 'homebrew', 'formula', 'tap', 'release'],
     supportsJson: true,
+    mutates: true,
   },
   'publish:npm': {
     category: 'release',
@@ -534,6 +535,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Dispatch release-github.yml locally (defaulting to v<package.json.version>) or run CI provenance preflight/write-check.',
     tags: ['release', 'github', 'provenance', 'tag', 'dispatch'],
     supportsJson: true,
+    mutates: true,
   },
   'release:status': {
     category: 'release',

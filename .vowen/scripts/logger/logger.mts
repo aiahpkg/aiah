@@ -140,24 +140,24 @@ export class Logger {
     this.console.assert(...args)
     return this
   }
-  count(label?: string): this {
-    this.console.count(label)
+  count(...args: unknown[]): this {
+    this.console.count(...args)
     return this
   }
-  countReset(label?: string): this {
-    this.console.countReset(label)
+  countReset(...args: unknown[]): this {
+    this.console.countReset(...args)
     return this
   }
-  time(label?: string): this {
-    this.console.time(label)
+  time(...args: unknown[]): this {
+    this.console.time(...args)
     return this
   }
-  timeLog(label?: string, ...data: unknown[]): this {
-    this.console.timeLog(label, ...data)
+  timeLog(...args: unknown[]): this {
+    this.console.timeLog(...args)
     return this
   }
-  timeEnd(label?: string): this {
-    this.console.timeEnd(label)
+  timeEnd(...args: unknown[]): this {
+    this.console.timeEnd(...args)
     return this
   }
   clearLine(

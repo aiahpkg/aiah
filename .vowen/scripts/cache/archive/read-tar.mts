@@ -459,9 +459,7 @@ export async function scanCacheTar(
     )
     // The root itself is not a cache path to publish. Its child entries are
     // still validated against the requested roots and restored normally.
-    if (!isArchiveRootEntry(record)) {
-      records.push(record)
-    }
+    if (!isArchiveRootEntry(record)) records.push(record)
   }
   if (zeros !== 2) {
     throw new Error('Cache archive is missing its end marker.')

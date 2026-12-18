@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -635,6 +636,148 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(
       findUpstreamVowenFile(vowen, '.vowen\\scripts\\escape\\secret.mts', map),
     ).toBeUndefined()
+  })
+
+  it('keeps vowen-cache-client.mjs in runtime parity with .vowen/scripts/cache/client.mts and removes legacy download.mts barrel', async () => {
+    expect(
+      existsSync(
+        path.join(REPO_ROOT, '.vowen/scripts/http-request/download.mts'),
+      ),
+    ).toBe(false)
+    expect(
+      existsSync(
+        path.join(
+          REPO_ROOT,
+          '.vowen/scripts/http-request/download/download.mts',
+        ),
+      ),
+    ).toBe(true)
+
+    const shim =
+      (await import('../../../scripts/boot/metal/vowen-cache-client.mjs')) as Record<
+        string,
+        unknown
+      >
+    const client =
+      (await import('../../../.vowen/scripts/cache/client.mts')) as Record<
+        string,
+        unknown
+      >
+    const shimKeys = Object.keys(shim).toSorted()
+    expect(shimKeys.length).toBe(18)
+    for (const key of shimKeys) {
+      expect(shim[key], `re-exported symbol ${key}`).toBe(client[key])
+    }
+
+    const dtsSource = readFileSync(
+      path.join(REPO_ROOT, 'scripts/boot/metal/vowen-cache-client.d.mts'),
+      'utf8',
+    )
+    const declaredValues = [
+      ...dtsSource.matchAll(/^export declare (?:const|function) (\w+)/gm),
+    ]
+      .map(match => match[1]!)
+      .toSorted()
+    expect(declaredValues).toEqual(shimKeys)
+  })
+
+  it('exercises synced deopt.mts verbose trace/vendored filtering and setup-brew.mts dry-run reporting', async () => {
+    const { parseV8TraceDeopt, isLineInVendoredBundleSection } =
+      await import('../../../.vowen/scripts/repository/deopt.mts')
+    const sampleTrace = [
+      '[bailout (kind: deopt-eager, reason: wrong map): begin. deoptimizing 0x123 <JSFunction foo> (opt #1), bytecode offset 42]',
+      `  ;;; deoptimize at <${REPO_ROOT}/dist/index.mjs:123:45>`,
+      '[bailout end. deoptimizing 0x123]',
+    ].join('\n')
+    const findings = parseV8TraceDeopt(sampleTrace, { rootDir: REPO_ROOT })
+    expect(findings).toHaveLength(1)
+    expect(findings[0]).toMatchObject({
+      file: 'dist/index.mjs',
+      line: 123,
+      column: 45,
+      severity: 'high',
+    })
+
+    const bundleDir = makeTempDir('aiah-deopt-bundle-')
+    writeFileSync(
+      path.join(bundleDir, 'bundle.mjs'),
+      [
+        '//#region node_modules/pkg/index.js',
+        'function vendored() {}',
+        '//#endregion',
+        '//#region src/app.ts',
+        'function authored() {}',
+        '//#endregion',
+      ].join('\n'),
+      'utf8',
+    )
+    const sectionCache = new Map<string, readonly string[]>()
+    expect(
+      isLineInVendoredBundleSection(bundleDir, 'bundle.mjs', 2, sectionCache),
+    ).toBe(true)
+    expect(
+      isLineInVendoredBundleSection(bundleDir, 'bundle.mjs', 5, sectionCache),
+    ).toBe(false)
+
+    const { parseBrewSetupArgs, setupBrewPublish } =
+      await import('../../../.vowen/scripts/publish/setup-brew.mts')
+    const parsedArgs = parseBrewSetupArgs([
+      '--repo',
+      'aiahpkg/aiah',
+      '--mode',
+      'pr',
+      '--json',
+    ])
+    expect(parsedArgs.tap).toBe('aiahpkg/homebrew-tap')
+    const logs: string[] = []
+    const report = setupBrewPublish(parsedArgs, {
+      run: (_cmd, args) => {
+        const joined = args.join(' ')
+        if (joined === 'api /repos/aiahpkg/homebrew-tap') {
+          return '{}'
+        }
+        if (joined.includes('/rulesets')) {
+          return '[]'
+        }
+        if (joined === 'api /repos/aiahpkg/aiah') {
+          return JSON.stringify({
+            default_branch: 'main',
+            owner: { type: 'Organization' },
+          })
+        }
+        if (joined.includes('/environments/publish-brew')) {
+          return '{}'
+        }
+        if (joined.includes('/actions/variables')) {
+          return JSON.stringify({
+            variables: [{ name: 'AIAH_PR_BOT_APP_ID' }],
+          })
+        }
+        if (joined.includes('/actions/secrets')) {
+          return JSON.stringify({
+            secrets: [{ name: 'AIAH_PR_BOT_PRIVATE_KEY' }],
+          })
+        }
+        return '{}'
+      },
+      log: msg => {
+        logs.push(msg)
+      },
+    })
+    expect(report).toMatchObject({
+      repo: 'aiahpkg/aiah',
+      tap: 'aiahpkg/homebrew-tap',
+      mode: 'pr',
+      applied: false,
+      tapExists: true,
+      tapMainProtected: false,
+      environmentReady: true,
+      prBotConfigured: true,
+    })
+    expect(JSON.parse(logs[0] ?? '{}')).toMatchObject({
+      repo: 'aiahpkg/aiah',
+      tap: 'aiahpkg/homebrew-tap',
+    })
   })
 })
 

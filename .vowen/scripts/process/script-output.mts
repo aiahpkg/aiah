@@ -2,17 +2,32 @@ import process from 'node:process'
 import type { StdioOptions } from 'node:child_process'
 
 interface ScriptLogger {
+  info(message: string): void
   log(message: string): void
+  success(message: string): void
+  warn(message: string): void
   error(message: string): void
+  fail(message: string): void
+  write(chunk: string): void
+}
+
+const stdoutMessage = (message: string) => process.stdout.write(`${message}\n`)
+const stderrMessage = (message: string) => process.stderr.write(`${message}\n`)
+const stdoutWrite = (chunk: string) => {
+  process.stdout.write(chunk)
+}
+const stderrWrite = (chunk: string) => {
+  process.stderr.write(chunk)
 }
 
 const logger: ScriptLogger = {
-  log(message) {
-    process.stdout.write(`${message}\n`)
-  },
-  error(message) {
-    process.stderr.write(`${message}\n`)
-  },
+  info: stdoutMessage,
+  log: stdoutMessage,
+  success: stdoutMessage,
+  warn: stderrMessage,
+  error: stderrMessage,
+  fail: stderrMessage,
+  write: stdoutWrite,
 }
 
 export function getScriptArgs(
@@ -28,8 +43,13 @@ export function getScriptLogger(
   const argv = options.argv ?? process.argv.slice(2)
   return argv.includes('--json')
     ? {
-        log: message => process.stderr.write(`${message}\n`),
-        error: message => process.stderr.write(`${message}\n`),
+        info: stderrMessage,
+        log: stderrMessage,
+        success: stderrMessage,
+        warn: stderrMessage,
+        error: stderrMessage,
+        fail: stderrMessage,
+        write: stderrWrite,
       }
     : logger
 }
