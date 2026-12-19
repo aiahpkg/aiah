@@ -1,13 +1,13 @@
 catalog:
-  '@mdn/browser-compat-data': 8.1.5
-  '@modelcontextprotocol/client': 2.4.0
+  '@mdn/browser-compat-data': 8.1.7
+  '@modelcontextprotocol/client': 2.5.0
   # run-local-ci (bin: local-ci, formerly published as @redwoodjs/agent-ci)
   # runs a repo's GitHub Actions workflows locally in Docker so a change can
   # be validated before it's pushed (see the `agent-ci` skill). dtu-github-
   # actions is its GitHub-Actions parser, pinned explicitly (not left
   # transitive) so its version is uniform across the workspace.
   '@ultrathink/acorn.rs.wasm': 0.2.0
-  'ata-validator': 1.66.0
+  'ata-validator': 1.66.2
   'brace-expansion': 5.0.12
   'dtu-github-actions': 0.18.1
   # shadscan — shadcn UI audit CLI for the design skills (missing UI
@@ -46,13 +46,13 @@ catalog:
   '@types/node': 26.6.7
   '@types/semver': 7.8.0
   '@types/shell-quote': 1.7.5
-  'compromise': 14.18.0
+  'compromise': 14.19.0
   # fast-check — property-based testing for pure repository scripts (pin
   # derivation, version compare, config validation). Runs standalone in vitest.
   # published: 2026-07-08 (past 7-day soak). See the test suite for usage.
   'fast-check': 4.10.2
   'magic-string': 1.4.3
-  'markdownlint-cli2': 0.23.3
+  'markdownlint-cli2': 0.24.0
   'mdast-util-from-markdown': 2.1.0
   # GFM pair for render-faithful markdown parsing (tables, footnotes,
   # strikethrough, autolinks) — mdast-util-from-markdown must always be
@@ -85,7 +85,7 @@ catalog:
   # attribute-level edits need parse5's per-attribute source locations to land
   # on a real attribute value instead of a string match. Paired with the mdast
   # + micromark GFM entries above; see lib/markdown-ast.mts.
-  'parse5': 8.0.1
+  'parse5': 8.1.1
   'portless': 0.19.0
   # Direct bundler pin for repos that run rolldown as their build
   # (socket-packageurl-js, socket-webext, the trusted-publisher
@@ -98,7 +98,7 @@ catalog:
   'regjsparser': 0.13.4
   # Rolldown 1.4.0 introduces persistent scan-stage caching (`experimental.cache`).
   'rolldown': 1.5.1
-  'semver': 7.8.5
+  'semver': 7.8.6
   'shell-quote': 1.12.0
   'taze': 21.3.0
   # vite 8.0.16 swaps esbuild → rolldown natively (bundles rolldown
@@ -107,12 +107,12 @@ catalog:
   # override below pins every transitive `vite` (vitest, @vitest/*,
   # plugin authors) to it.
   'typescript': 7.1.2
-  'vitest': 5.0.3
-  '@vitest/coverage-v8': 5.0.3
+  'vitest': 5.1.2
+  '@vitest/coverage-v8': 5.1.2
   '@bcoe/v8-coverage': 1.0.2
-  ast-v8-to-istanbul: 1.0.7
-  '@vitest/ui': 5.0.3
-  'sharp': 0.35.5
+  ast-v8-to-istanbul: 1.1.1
+  '@vitest/ui': 5.1.2
+  'sharp': 0.35.6
   c8: 12.0.0
   # Declared by the root package.json as a catalog devDep; pinned in this catalog.
   'yaml': 2.9.1
@@ -129,7 +129,7 @@ catalog:
   # Use in rolldown.config.mts for any repo with a Rolldown build.
   # published: 2026-05-07 (26 days, past 7-day soak)
   'comptime': 0.1.0
-  'rolldown-plugin-dts': 0.28.6
+  'rolldown-plugin-dts': 0.28.8
   'svgo': 4.1.0
   'vite': 8.4.2
   'vitiate': 0.3.1
@@ -178,7 +178,7 @@ overrides:
   'isexe@>=3': '4.0.0'
   'js-yaml@>=5.0.0 <5.2.2': '5.4.2'
   'lru-cache@>=10': '11.5.3'
-  'magic-string': '1.4.2'
+  'magic-string': '1.4.3'
   'mime-db': '1.54.0'
   'mime-types@>=3': '3.0.2'
   'minimatch@>=3': '10.2.6'
@@ -186,7 +186,7 @@ overrides:
   'postcss@>=8': '8.5.28'
   'safe-buffer': 'npm:@socketregistry/safe-buffer@1.0.9'
   'safer-buffer': 'npm:@socketregistry/safer-buffer@1.0.10'
-  'semver@>=5.0.0 <7.6.0': '7.8.5'
+  'semver@>=5.0.0 <7.6.0': '7.8.6'
   'side-channel': 'npm:@socketregistry/side-channel@1.0.10'
   'ssri@>=12': '13.0.1'
   'string-width@>=5': '8.3.0'
@@ -258,7 +258,7 @@ overrides:
   # sharp 0.35.0 dropped its install script (source compile is opt-in); pin the
   # logo generator's sharp to 0.35.3 so it stays on a no-build-script line — its
   # prebuilt @img/sharp-* binaries cover the rasterize + animated-GIF encode.
-  'sharp': '0.35.5'
+  'sharp': '0.35.6'
   'string-width': '8.3.0'
   # Dedup compat shim: strip-ansi 6 (CJS yargs@17 cluster) vs 7 (ESM,
   # via string-width@8 -> markdownlint). See the patchedDependencies note
@@ -569,4 +569,4 @@ patchedDependencies:
   # This preserves membership and bounds matcher memory for coverage collection.
   # CPU-profiled forks use the configured teardown deadline to flush profiles.
   # Ordinary forks retain the upstream 500 ms termination grace.
-  vitest@5.0.3: patches/aiah/vitest@5.0.3.patch
+  vitest@5.1.2: patches/aiah/vitest@5.1.2.patch
