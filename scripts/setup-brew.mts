@@ -97,7 +97,30 @@ function checkTapRepository(
   root: string,
 ): SetupBrewCheck {
   try {
-    runCmd('gh', ['repo', 'view', tap, '--json', 'nameWithOwner'], root)
+    const raw = runCmd(
+      'gh',
+      ['repo', 'view', tap, '--json', 'nameWithOwner,isEmpty,defaultBranchRef'],
+      root,
+    )
+    const parsed = JSON.parse(raw || '{}') as {
+      isEmpty?: unknown
+      defaultBranchRef?: { name?: unknown } | null
+    }
+    const defaultBranch =
+      parsed.defaultBranchRef && typeof parsed.defaultBranchRef === 'object'
+        ? parsed.defaultBranchRef.name
+        : undefined
+    if (
+      parsed.isEmpty === true ||
+      (parsed.defaultBranchRef !== undefined &&
+        (typeof defaultBranch !== 'string' || defaultBranch.length === 0))
+    ) {
+      return {
+        id: 'tap-repo',
+        ok: false,
+        detail: `Tap repository ${tap} is empty (no default branch yet); publish-brew mode=pr requires an initialized "main" branch (initialize ${tap} with a README or run initial publish with --mode push).`,
+      }
+    }
     return {
       id: 'tap-repo',
       ok: true,
@@ -294,7 +317,7 @@ export function runSetupBrew(
 
   const localCheck = checkLocalBrewFiles(root)
   const plannedCommands = [
-    `gh repo view ${tap} --json nameWithOwner`,
+    `gh repo view ${tap} --json nameWithOwner,isEmpty,defaultBranchRef`,
     `gh api repos/${repo}/environments/${environment}`,
     `gh secret list --repo ${repo} --json name`,
     `gh variable list --repo ${repo} --json name`,

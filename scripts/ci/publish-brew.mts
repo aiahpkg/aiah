@@ -397,6 +397,25 @@ function readPublishTapEnv(
   return { repo, tag, name, tap, mode, assetsDir, formulaPath }
 }
 
+function assertTapMainBranchExists(
+  exec: NonNullable<PublishBrewCiDeps['exec']>,
+  tap: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  try {
+    const raw = exec('gh', ['api', `/repos/${tap}/git/ref/heads/main`], { env })
+    const refData = JSON.parse(raw) as { ref?: unknown } | unknown[]
+    if (Array.isArray(refData) || refData.ref !== 'refs/heads/main') {
+      throw new Error(`Expected refs/heads/main on ${tap}`)
+    }
+  } catch (error) {
+    const detail = extractStderr(error)
+    throw new Error(
+      `Tap repository ${tap} has no "main" branch yet (${detail}). Refusing to push an orphan PR branch in mode=pr; initialize "main" (for example with a README) or bootstrap the first release with --mode push.`,
+    )
+  }
+}
+
 export function publishTapStep(
   env: NodeJS.ProcessEnv = process.env,
   options: {
@@ -431,6 +450,9 @@ export function publishTapStep(
     throw new Error(`Failed to mint GitHub App bot token for ${cfg.tap}`)
   }
   const exec = deps.exec ?? defaultExec
+  if (cfg.mode === 'pr') {
+    assertTapMainBranchExists(exec, cfg.tap, env)
+  }
   const pkgMeta = readPackageFormulaMeta(root)
   configureBotGitAuth(exec, token, env)
   const shaArgs = collectPlatformShaArgs(cfg.assetsDir, cfg.name)

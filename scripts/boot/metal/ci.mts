@@ -883,6 +883,61 @@ function medianOf(values: readonly number[]): number | undefined {
   return round2(raw)
 }
 
+function summarizeDimension(
+  values: ReadonlyArray<string | undefined>,
+): string | undefined {
+  const unique = [
+    ...new Set(
+      values.filter((v): v is string => typeof v === 'string' && v.length > 0),
+    ),
+  ].toSorted()
+  if (unique.length === 0) {
+    return undefined
+  }
+  if (unique.length === 1) {
+    return unique[0]
+  }
+  return `mixed(${unique.join('+')})`
+}
+
+function hasMixedDimension(metrics: MetalBenchMetrics): boolean {
+  return (
+    metrics.isa.startsWith('mixed(') ||
+    Boolean(metrics.cloud?.startsWith('mixed(')) ||
+    Boolean(metrics.quantProfile?.startsWith('mixed('))
+  )
+}
+
+export function selectComparableHeadSamples(
+  base: MetalBenchMetrics,
+  samples: readonly MetalBenchMetrics[],
+): readonly MetalBenchMetrics[] {
+  if (samples.length <= 1) {
+    return samples
+  }
+  const matched = samples.filter(sample => {
+    if (
+      base.isa !== 'unknown' &&
+      sample.isa !== 'unknown' &&
+      sample.isa !== base.isa
+    ) {
+      return false
+    }
+    if (base.cloud && sample.cloud && sample.cloud !== base.cloud) {
+      return false
+    }
+    if (
+      base.quantProfile &&
+      sample.quantProfile &&
+      sample.quantProfile !== base.quantProfile
+    ) {
+      return false
+    }
+    return true
+  })
+  return matched.length > 0 ? matched : samples
+}
+
 export function aggregateMedianMetrics(
   samples: readonly MetalBenchMetrics[],
 ): MetalBenchMetrics {
@@ -893,6 +948,9 @@ export function aggregateMedianMetrics(
     return samples[0]!
   }
   const first = samples[0]!
+  const isa = summarizeDimension(samples.map(s => s.isa)) ?? first.isa
+  const cloud = summarizeDimension(samples.map(s => s.cloud))
+  const quantProfile = summarizeDimension(samples.map(s => s.quantProfile))
   const pickNums = (
     getter: (m: MetalBenchMetrics) => number | undefined,
   ): number[] =>
@@ -901,11 +959,9 @@ export function aggregateMedianMetrics(
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
   return {
     runId: samples.map(s => s.runId).join(','),
-    isa: first.isa,
-    ...(first.cloud !== undefined ? { cloud: first.cloud } : {}),
-    ...(first.quantProfile !== undefined
-      ? { quantProfile: first.quantProfile }
-      : {}),
+    isa,
+    ...(cloud !== undefined ? { cloud } : {}),
+    ...(quantProfile !== undefined ? { quantProfile } : {}),
     ...(medianOf(pickNums(m => m.prefillTokS)) !== undefined
       ? { prefillTokS: medianOf(pickNums(m => m.prefillTokS)) }
       : {}),
@@ -958,7 +1014,8 @@ export function writeMetalAbLedger(
       !(
         e.treeSha === entry.treeSha &&
         e.isa === entry.isa &&
-        e.quantProfile === entry.quantProfile
+        e.quantProfile === entry.quantProfile &&
+        e.metrics.cloud === entry.metrics.cloud
       ),
   )
   const next: MetalAbLedger = {
@@ -974,13 +1031,20 @@ export function findLedgerMatch(
   ledger: MetalAbLedger,
   treeSha: string | undefined,
   isa?: string,
+  cloud?: string,
 ): MetalAbLedgerEntry | undefined {
   if (!treeSha) {
     return undefined
   }
   return ledger.entries
     .toReversed()
-    .find(e => e.treeSha === treeSha && (!isa || e.isa === isa))
+    .find(
+      e =>
+        e.treeSha === treeSha &&
+        !hasMixedDimension(e.metrics) &&
+        (!isa || e.isa === isa) &&
+        (!cloud || !e.metrics.cloud || e.metrics.cloud === cloud),
+    )
 }
 
 function tryResolveGitShas(
@@ -1073,7 +1137,7 @@ function compareCachedLedgerHead(params: {
   readonly fallbackEntry: MetalAbLedgerEntry
   readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
   readonly root: string
-}): MetalAbResult {
+}): MetalAbResult | undefined {
   const {
     base,
     workflow,
@@ -1093,10 +1157,25 @@ function compareCachedLedgerHead(params: {
     root,
   )
   const baseMetrics = parseMetalRunMetrics(baseResolved.runId, baseLog)
+  const matchedEntry =
+    ledgerPath && baseMetrics.isa !== 'unknown'
+      ? findLedgerMatch(
+          readMetalAbLedger(ledgerPath),
+          treeSha,
+          baseMetrics.isa,
+          baseMetrics.cloud,
+        )
+      : undefined
+  const fallbackCompatible =
+    (baseMetrics.isa === 'unknown' || fallbackEntry.isa === baseMetrics.isa) &&
+    (!baseMetrics.cloud ||
+      !fallbackEntry.metrics.cloud ||
+      fallbackEntry.metrics.cloud === baseMetrics.cloud)
   const cachedHead =
-    (ledgerPath && baseMetrics.isa !== 'unknown'
-      ? findLedgerMatch(readMetalAbLedger(ledgerPath), treeSha, baseMetrics.isa)
-      : undefined) ?? fallbackEntry
+    matchedEntry ?? (fallbackCompatible ? fallbackEntry : undefined)
+  if (!cachedHead) {
+    return undefined
+  }
   const comparison = compareSameIsaMetrics(
     baseMetrics,
     cachedHead.metrics,
@@ -1123,7 +1202,12 @@ function recordLedgerEntryIfPresent(
   headMetrics: MetalBenchMetrics,
   ok: boolean,
 ): void {
-  if (!ledgerPath || !headGit.sha || !headGit.treeSha) {
+  if (
+    !ledgerPath ||
+    !headGit.sha ||
+    !headGit.treeSha ||
+    hasMixedDimension(headMetrics)
+  ) {
     return
   }
   writeMetalAbLedger(ledgerPath, {
@@ -1202,7 +1286,11 @@ function executeFreshMetalAb(params: {
           root,
         })
       : [firstHeadMetrics]
-  const headMetrics = aggregateMedianMetrics(headSamples)
+  const comparableHeadSamples = selectComparableHeadSamples(
+    baseMetrics,
+    headSamples,
+  )
+  const headMetrics = aggregateMedianMetrics(comparableHeadSamples)
   const comparison = compareSameIsaMetrics(
     baseMetrics,
     headMetrics,
@@ -1305,7 +1393,7 @@ export function runMetalAb(
     samples,
   )
   if (cachedHead && headGit.treeSha) {
-    return compareCachedLedgerHead({
+    const cachedResult = compareCachedLedgerHead({
       base: options.base,
       workflow,
       maxRegressionPct,
@@ -1316,6 +1404,9 @@ export function runMetalAb(
       runCmd,
       root,
     })
+    if (cachedResult) {
+      return cachedResult
+    }
   }
   return executeFreshMetalAb({
     base: options.base,

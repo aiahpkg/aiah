@@ -362,6 +362,69 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
       expect(brewCall).toBeDefined()
       expect(brewCall!.some(arg => arg.startsWith('macos-arm='))).toBe(true)
       expect(brewCall!.some(arg => arg.startsWith('linux-arm='))).toBe(false)
+
+      // publishTapStep in mode=pr must fail closed before invoking brew.mts when tap has no main branch.
+      const prFailCalls: string[][] = []
+      expect(() =>
+        publishTapStep(
+          {
+            GH_TOKEN: 'bot-token',
+            REPO: 'aiahpkg/aiah',
+            TAG: 'v0.2.4',
+            NAME: 'aiah',
+            TAP: 'aiahpkg/homebrew-tap',
+            MODE: 'pr',
+            BREW_ASSETS_DIR: cleanDir,
+          },
+          { root: REPO_ROOT },
+          {
+            exec: (cmd, args) => {
+              prFailCalls.push([cmd, ...args])
+              if (
+                cmd === 'gh' &&
+                args[0] === 'api' &&
+                args[1] === '/repos/aiahpkg/homebrew-tap/git/ref/heads/main'
+              ) {
+                throw new Error('HTTP 409: Git Repository is empty.')
+              }
+              return ''
+            },
+          },
+        ),
+      ).toThrow(/has no "main" branch yet/)
+      expect(prFailCalls).toHaveLength(1)
+
+      // publishTapStep in mode=pr succeeds when tap has refs/heads/main.
+      const prOkCalls: string[][] = []
+      const prOk = publishTapStep(
+        {
+          GH_TOKEN: 'bot-token',
+          REPO: 'aiahpkg/aiah',
+          TAG: 'v0.2.4',
+          NAME: 'aiah',
+          TAP: 'aiahpkg/homebrew-tap',
+          MODE: 'pr',
+          BREW_ASSETS_DIR: cleanDir,
+        },
+        { root: REPO_ROOT },
+        {
+          exec: (cmd, args) => {
+            prOkCalls.push([cmd, ...args])
+            if (
+              cmd === 'gh' &&
+              args[0] === 'api' &&
+              args[1] === '/repos/aiahpkg/homebrew-tap/git/ref/heads/main'
+            ) {
+              return JSON.stringify({ ref: 'refs/heads/main' })
+            }
+            return ''
+          },
+        },
+      )
+      expect(prOk.ok).toBe(true)
+      expect(prOkCalls.some(c => c.some(arg => arg.includes('brew.mts')))).toBe(
+        true,
+      )
     } finally {
       rmSync(cleanDir, { recursive: true, force: true })
     }
