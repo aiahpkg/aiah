@@ -29,8 +29,5 @@
   "publishConfig": {
     "access": "public",
     "provenance": true
-  },
-  "dependencies": {
-    "@aiah/core": "0.2.4"
   }
 }

@@ -165,10 +165,23 @@ describe('scripts/check/codify.mts repository codify checks', () => {
       JSON.stringify({
         name: '@aiah/node',
         version: '0.2.2',
-        dependencies: { '@aiah/core': '0.2.2' },
       }),
     )
     expect(checkReleaseSync(dir).ok).toBe(true)
+
+    // Runtime dependencies in published packages -> rejected.
+    writeFixture(
+      dir,
+      'packages/node/package.json',
+      JSON.stringify({
+        name: '@aiah/node',
+        version: '0.2.2',
+        dependencies: { '@aiah/core': '0.2.2' },
+      }),
+    )
+    const runtimeDep = checkReleaseSync(dir)
+    expect(runtimeDep.ok).toBe(false)
+    expect(runtimeDep.errors[0]).toContain('zero runtime dependencies')
 
     // Stale release.json tag -> rejected.
     writeFixture(
@@ -197,7 +210,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     )
     const wsDrift = checkReleaseSync(dir)
     expect(wsDrift.ok).toBe(false)
-    expect(wsDrift.errors).toHaveLength(2)
+    expect(wsDrift.errors).toHaveLength(3)
   })
 
   it('enforces .oxfmtrc.json, .oxlintrc.json, and repository-commands.json native/patch guards', () => {
@@ -374,6 +387,19 @@ describe('scripts/check/codify.mts repository codify checks', () => {
       ]).ok,
     ).toBe(true)
 
+    // Wildcard re-export in public entrypoint -> rejected.
+    writeFixture(dir, 'src/other.mts', 'export const extraHelper = 2\n')
+    writeFixture(
+      dir,
+      'src/index.mts',
+      'export const AIAH_MODE_ENV_VAR = "AIAH_MODE"\nexport function createAiahModel() {}\nexport * from "./other.mts"\n',
+    )
+    const wildcardFail = checkApiSync(dir)
+    expect(wildcardFail.ok).toBe(false)
+    expect(
+      wildcardFail.errors.some(e => e.includes('uses wildcard re-export')),
+    ).toBe(true)
+
     // Bidirectional ratchet: undocumented export fails unless allowlisted, and stale allowlist fails.
     writeFixture(
       dir,
@@ -456,7 +482,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
       [
         '// export const LEGACY_ENV_VAR = "LEGACY"',
         '/* export function commentedOut() {} */',
-        'export * from "./sub.mts"',
+        'export { fromSubmodule } from "./sub.mts"',
       ].join('\n'),
     )
     writeFixture(

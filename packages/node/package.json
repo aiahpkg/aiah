@@ -2,7 +2,7 @@
   "name": "@aiah/node",
   "version": "0.2.4",
   "private": false,
-  "description": "Node.js runtime, CLI, Kev decision client, and native backends on top of @aiah/core",
+  "description": "Node.js runtime, CLI, Kev decision client, and native backends for Aiah",
   "homepage": "https://github.com/aiahpkg/aiah",
   "bugs": {
     "url": "https://github.com/aiahpkg/aiah/issues"
@@ -32,8 +32,5 @@
   "publishConfig": {
     "access": "public",
     "provenance": true
-  },
-  "dependencies": {
-    "@aiah/core": "0.2.4"
   }
 }

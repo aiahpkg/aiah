@@ -242,6 +242,25 @@ export function checkPinCoupling(root = REPO_ROOT): CodifyCheckResult {
   }
 }
 
+function checkZeroRuntimeDependencies(
+  pkg: {
+    dependencies?: Record<string, string>
+    optionalDependencies?: Record<string, string>
+  },
+  label: string,
+): string[] {
+  const errors: string[] = []
+  for (const section of ['dependencies', 'optionalDependencies'] as const) {
+    const names = Object.keys(pkg[section] ?? {})
+    if (names.length > 0) {
+      errors.push(
+        `${label} must have zero runtime ${section} (found: ${names.join(', ')}); bundle dependencies instead.`,
+      )
+    }
+  }
+  return errors
+}
+
 function checkWorkspacePackageVersions(
   root: string,
   rootName: string,
@@ -265,11 +284,13 @@ function checkWorkspacePackageVersions(
       version?: string
       private?: boolean
       dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
     }>(pkgPath)
     if (pkg.private === true) {
       continue
     }
     const label = `packages/${entry.name}/package.json`
+    errors.push(...checkZeroRuntimeDependencies(pkg, label))
     if (pkg.version !== rootVersion) {
       errors.push(
         `${label} version (${pkg.version ?? '<missing>'}) does not match root package.json (${rootVersion}).`,
@@ -294,7 +315,13 @@ export function checkReleaseSync(root = REPO_ROOT): CodifyCheckResult {
     errors.push('Missing root package.json.')
   }
   if (existsSync(pkgPath) && existsSync(releasePath)) {
-    const pkg = readJsonFile<{ name?: string; version?: string }>(pkgPath)
+    const pkg = readJsonFile<{
+      name?: string
+      version?: string
+      dependencies?: Record<string, string>
+      optionalDependencies?: Record<string, string>
+    }>(pkgPath)
+    errors.push(...checkZeroRuntimeDependencies(pkg, 'package.json'))
     const releaseCfg = readJsonFile<{ tag?: string }>(releasePath)
     const expectedTag = pkg.version ? `v${pkg.version}` : ''
     if (!pkg.version) {
@@ -893,6 +920,18 @@ function validateApiDocsLinksAndTables(
   return errors
 }
 
+function checkNoWildcardExports(rel: string, cleanedSource: string): string[] {
+  const errors: string[] = []
+  for (const match of cleanedSource.matchAll(
+    /export\s+(?:type\s+)?\*\s+from\s+['"]([^'"]+)['"]/g,
+  )) {
+    errors.push(
+      `Public entrypoint "${rel}" uses wildcard re-export (\`export * from "${match[1]!}"\`); use explicit named exports instead.`,
+    )
+  }
+  return errors
+}
+
 export function checkApiSync(
   root = REPO_ROOT,
   changedFiles?: readonly string[],
@@ -907,6 +946,12 @@ export function checkApiSync(
       continue
     }
     existingEntrypoints.push(rel)
+    errors.push(
+      ...checkNoWildcardExports(
+        rel,
+        stripJsComments(readFileSync(fullPath, 'utf8')),
+      ),
+    )
     const exports = collectEntrypointExports(fullPath)
     for (const symbol of exports) {
       allExports.add(symbol)

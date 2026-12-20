@@ -100,16 +100,37 @@ export async function preparePackageConsumer(
     '@aiah/core',
     temporaryRoot,
   )
-  await packIntoConsumer(
+  const browserRoot = await packIntoConsumer(
     path.join(REPO_ROOT, 'packages', 'browser'),
     '@aiah/browser',
     temporaryRoot,
   )
-  await packIntoConsumer(
+  const nodeRoot = await packIntoConsumer(
     path.join(REPO_ROOT, 'packages', 'node'),
     '@aiah/node',
     temporaryRoot,
   )
+  for (const [pkgName, pkgDir] of [
+    ['@aiah/core', packageRoot],
+    ['@aiah/browser', browserRoot],
+    ['@aiah/node', nodeRoot],
+  ] as const) {
+    const pkgManifest = JSON.parse(
+      await readFile(path.join(pkgDir, 'package.json'), 'utf8'),
+    ) as {
+      dependencies?: Record<string, string> | undefined
+      optionalDependencies?: Record<string, string> | undefined
+    }
+    const runtimeDeps = [
+      ...Object.keys(pkgManifest.dependencies ?? {}),
+      ...Object.keys(pkgManifest.optionalDependencies ?? {}),
+    ]
+    if (runtimeDeps.length > 0) {
+      throw new Error(
+        `Packed ${pkgName} must have zero runtime dependencies (found: ${runtimeDeps.join(', ')}).`,
+      )
+    }
+  }
   const manifest = JSON.parse(
     await readFile(path.join(packageRoot, 'package.json'), 'utf8'),
   ) as {
