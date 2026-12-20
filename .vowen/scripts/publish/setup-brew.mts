@@ -17,7 +17,7 @@ import { parseArgs } from 'node:util'
 export const SCRIPT_META = {
   describe:
     'Guided setup for Vowen Homebrew publishing: checks/creates homebrew-tap repository, branch/tag protection rulesets, and publish-brew environment.',
-  help: 'Usage: node packages/ship/scripts/setup-brew.mts [--repo <owner/repo>] [--tap <owner/tap>] [--mode pr|push] [--apply] [--json]',
+  help: 'Usage: node packages/ship/scripts/setup-brew.mts [--repo <owner/repo>] [--tap <owner/tap>] [--mode pr|push] [--apply] [--dry-run] [--json]',
   json: 'native',
   intents: [
     'setup homebrew tap',
@@ -296,6 +296,7 @@ export function parseBrewSetupArgs(
       tap: { type: 'string' },
       mode: { type: 'string', default: 'pr' },
       apply: { type: 'boolean', default: false },
+      'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
     },
     strict: true,
@@ -315,7 +316,7 @@ export function parseBrewSetupArgs(
     repo,
     tap,
     mode: values.mode,
-    apply: values.apply,
+    apply: values.apply && !values['dry-run'],
     json: values.json,
   }
 }
@@ -403,6 +404,28 @@ export function inspectBotCredentials(
   }
 }
 
+function initTapFormulaDir(tap: string, deps: BrewSetupDeps): void {
+  deps.run('gh', [
+    'api',
+    '--method',
+    'PUT',
+    `/repos/${tap}/contents/Formula/.gitkeep`,
+    '-f',
+    'message=chore: initialize Formula directory',
+    '-f',
+    'content=',
+  ])
+}
+
+function isTapRepoEmpty(tap: string, deps: BrewSetupDeps): boolean {
+  try {
+    deps.run('gh', ['api', `/repos/${tap}/git/ref/heads/main`])
+    return false
+  } catch {
+    return true
+  }
+}
+
 function ensureTapRepo(
   args: BrewSetupArgs,
   tapOwner: string,
@@ -417,6 +440,14 @@ function ensureTapRepo(
     tapExists = false
   }
   if (tapExists) {
+    if (isTapRepoEmpty(args.tap, deps)) {
+      actions.push(
+        `Initialize empty Homebrew tap repo ${args.tap} with Formula/.gitkeep on main`,
+      )
+      if (args.apply) {
+        initTapFormulaDir(args.tap, deps)
+      }
+    }
     return true
   }
   actions.push(
@@ -433,16 +464,7 @@ function ensureTapRepo(
     '--description',
     `Homebrew formulae for ${tapOwner}`,
   ])
-  deps.run('gh', [
-    'api',
-    '--method',
-    'PUT',
-    `/repos/${args.tap}/contents/Formula/.gitkeep`,
-    '-f',
-    'message=chore: initialize Formula directory',
-    '-f',
-    'content=',
-  ])
+  initTapFormulaDir(args.tap, deps)
   return true
 }
 

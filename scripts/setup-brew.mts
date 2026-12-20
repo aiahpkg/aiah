@@ -31,6 +31,7 @@ export interface SetupBrewReport {
   readonly repo: string
   readonly tap: string
   readonly environment: string
+  readonly appInstallUrl: string
   readonly checks: readonly SetupBrewCheck[]
   readonly plannedCommands: readonly string[]
   readonly errors: readonly string[]
@@ -90,6 +91,33 @@ function checkLocalBrewFiles(root: string): SetupBrewCheck {
   }
 }
 
+function initTapReadme(
+  tap: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): void {
+  const readmeContent = Buffer.from(
+    `# ${tap} Homebrew Tap\n\nOfficial Homebrew tap for [Aiah](https://github.com/aiahpkg/aiah).\n\n\`\`\`sh\nbrew install ${tap.split('/')[0]}/tap/aiah\n\`\`\`\n`,
+    'utf8',
+  ).toString('base64')
+  runCmd(
+    'gh',
+    [
+      'api',
+      `repos/${tap}/contents/README.md`,
+      '--method',
+      'PUT',
+      '-f',
+      'message=chore: initialize tap repository',
+      '-f',
+      'branch=main',
+      '-f',
+      `content=${readmeContent}`,
+    ],
+    root,
+  )
+}
+
 function checkTapRepository(
   tap: string,
   apply: boolean,
@@ -97,7 +125,38 @@ function checkTapRepository(
   root: string,
 ): SetupBrewCheck {
   try {
-    runCmd('gh', ['repo', 'view', tap, '--json', 'nameWithOwner'], root)
+    const raw = runCmd(
+      'gh',
+      ['repo', 'view', tap, '--json', 'nameWithOwner,isEmpty,defaultBranchRef'],
+      root,
+    )
+    const parsed = JSON.parse(raw || '{}') as {
+      isEmpty?: unknown
+      defaultBranchRef?: { name?: unknown } | null
+    }
+    const defaultBranch =
+      parsed.defaultBranchRef && typeof parsed.defaultBranchRef === 'object'
+        ? parsed.defaultBranchRef.name
+        : undefined
+    if (
+      parsed.isEmpty === true ||
+      (parsed.defaultBranchRef !== undefined &&
+        (typeof defaultBranch !== 'string' || defaultBranch.length === 0))
+    ) {
+      if (apply) {
+        initTapReadme(tap, runCmd, root)
+        return {
+          id: 'tap-repo',
+          ok: true,
+          detail: `Initialized empty Homebrew tap repository ${tap} on main.`,
+        }
+      }
+      return {
+        id: 'tap-repo',
+        ok: false,
+        detail: `Tap repository ${tap} is empty (no default branch yet); publish-brew mode=pr requires an initialized "main" branch (initialize ${tap} with a README or run initial publish with --mode push).`,
+      }
+    }
     return {
       id: 'tap-repo',
       ok: true,
@@ -124,10 +183,11 @@ function checkTapRepository(
         ],
         root,
       )
+      initTapReadme(tap, runCmd, root)
       return {
         id: 'tap-repo',
         ok: true,
-        detail: `Created public Homebrew tap repository ${tap}.`,
+        detail: `Created and initialized public Homebrew tap repository ${tap}.`,
       }
     } catch (error) {
       return {
@@ -291,10 +351,11 @@ export function runSetupBrew(
   const owner = repo.split('/')[0] ?? 'aiahpkg'
   const tap = options.tap ?? `${owner}/homebrew-tap`
   const environment = options.environment ?? 'publish-brew'
+  const appInstallUrl = `https://github.com/organizations/${owner}/settings/installations`
 
   const localCheck = checkLocalBrewFiles(root)
   const plannedCommands = [
-    `gh repo view ${tap} --json nameWithOwner`,
+    `gh repo view ${tap} --json nameWithOwner,isEmpty,defaultBranchRef`,
     `gh api repos/${repo}/environments/${environment}`,
     `gh secret list --repo ${repo} --json name`,
     `gh variable list --repo ${repo} --json name`,
@@ -315,6 +376,7 @@ export function runSetupBrew(
       repo,
       tap,
       environment,
+      appInstallUrl,
       checks: [localCheck],
       plannedCommands,
       errors: localCheck.ok ? [] : [localCheck.detail],
@@ -336,6 +398,7 @@ export function runSetupBrew(
     repo,
     tap,
     environment,
+    appInstallUrl,
     checks,
     plannedCommands,
     errors,
@@ -401,6 +464,7 @@ function main(): number {
   process.stdout.write(
     `setup:brew ${report.verdict} (repo=${report.repo}, tap=${report.tap}, env=${report.environment})\n`,
   )
+  process.stdout.write(`  appInstallUrl: ${report.appInstallUrl}\n`)
   for (const check of report.checks) {
     process.stdout.write(
       `  ${check.ok ? '✓' : '✗'} [${check.id}] ${check.detail}\n`,

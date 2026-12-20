@@ -17,6 +17,7 @@ import {
   findLedgerMatch,
   readMetalAbLedger,
   runMetalAb,
+  selectComparableHeadSamples,
   writeMetalAbLedger,
 } from '../../../scripts/boot/metal/ci.mts'
 import { runBotE2e } from '../../../scripts/bot/e2e.mts'
@@ -272,6 +273,10 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
           ) {
             throw new Error('404')
           }
+          if (joined.includes('contents/README.md')) {
+            created.push('readme')
+            return ''
+          }
           if (args.includes('PUT')) {
             created.push('env')
             return ''
@@ -287,7 +292,10 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
       },
     )
     expect(applied.ok).toBe(true)
-    expect(created).toEqual(['tap', 'env'])
+    expect(applied.appInstallUrl).toBe(
+      'https://github.com/organizations/aiahpkg/settings/installations',
+    )
+    expect(created).toEqual(['tap', 'readme', 'env'])
 
     // Missing publish-brew environment must not abort repo-level credential checks,
     // and env-scoped variables must also be checked.
@@ -321,6 +329,38 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(
       missingEnvCheck.checks.find(c => c.id === 'github-environment')?.ok,
     ).toBe(false)
+
+    // Empty tap repository (no default branch yet) must fail tap-repo check with actionable guidance.
+    const emptyTapCheck = runSetupBrew(
+      { apply: false, root: REPO_ROOT },
+      {
+        runCmd: (_cmd, args) => {
+          const joined = args.join(' ')
+          if (joined.startsWith('repo view')) {
+            return JSON.stringify({
+              nameWithOwner: 'aiahpkg/homebrew-tap',
+              isEmpty: true,
+              defaultBranchRef: { name: '' },
+            })
+          }
+          if (joined.includes('environments/publish-brew')) {
+            return '{}'
+          }
+          if (joined.startsWith('secret list')) {
+            return JSON.stringify([{ name: 'AIAH_PR_BOT_PRIVATE_KEY' }])
+          }
+          if (joined.startsWith('variable list')) {
+            return JSON.stringify([{ name: 'AIAH_PR_BOT_APP_ID' }])
+          }
+          return '[]'
+        },
+      },
+    )
+    expect(emptyTapCheck.ok).toBe(false)
+    const tapCheck = emptyTapCheck.checks.find(c => c.id === 'tap-repo')
+    expect(tapCheck?.ok).toBe(false)
+    expect(tapCheck?.detail).toContain('is empty')
+    expect(tapCheck?.detail).toContain('--mode push')
   })
 
   it('supports bot:e2e --auto-review without posting a trigger comment and cleans up', async () => {
@@ -721,6 +761,14 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
 
     const { parseBrewSetupArgs, setupBrewPublish } =
       await import('../../../.vowen/scripts/publish/setup-brew.mts')
+    const parsedDry = parseBrewSetupArgs([
+      '--repo',
+      'aiahpkg/aiah',
+      '--apply',
+      '--dry-run',
+      '--json',
+    ])
+    expect(parsedDry.apply).toBe(false)
     const parsedArgs = parseBrewSetupArgs([
       '--repo',
       'aiahpkg/aiah',
@@ -1121,5 +1169,209 @@ describe('Wave C: mutates honesty, codify --fix, docs:api sync, auto --json, ISA
     expect(multiSample.headSamples).toHaveLength(3)
     expect(multiSample.head.runId).toBe('801,802,803')
     expect(multiSample.head.decodeTokS).toBe(22)
+
+    // Mixed-cloud aggregate must report mixed(aws+azure) instead of silently labeling first.cloud.
+    const mixedMedian = aggregateMedianMetrics([
+      {
+        runId: '901',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 26.42,
+      },
+      {
+        runId: '902',
+        isa: 'avx512-vnni',
+        cloud: 'aws',
+        quantProfile: 'q6_k',
+        decodeTokS: 30.6,
+      },
+      {
+        runId: '903',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 47.62,
+      },
+    ])
+    expect(mixedMedian.cloud).toBe('mixed(aws+azure)')
+    expect(mixedMedian.isa).toBe('avx512-vnni')
+    expect(mixedMedian.quantProfile).toBe('q6_k')
+
+    // selectComparableHeadSamples filters to base cloud/ISA/quant when matching samples exist,
+    // and falls back to all samples when none match so cross-cloud refusal still triggers.
+    const awsBase = {
+      runId: '500',
+      isa: 'avx512-vnni',
+      cloud: 'aws',
+      quantProfile: 'q6_k',
+      decodeTokS: 29.17,
+    }
+    const mixedSamples = [
+      {
+        runId: '901',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 26.42,
+      },
+      {
+        runId: '902',
+        isa: 'avx512-vnni',
+        cloud: 'aws',
+        quantProfile: 'q6_k',
+        decodeTokS: 30.6,
+      },
+      {
+        runId: '903',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 47.62,
+      },
+    ]
+    expect(
+      selectComparableHeadSamples(awsBase, mixedSamples).map(s => s.runId),
+    ).toEqual(['902'])
+    expect(
+      selectComparableHeadSamples(awsBase, [
+        mixedSamples[0]!,
+        mixedSamples[2]!,
+      ]).map(s => s.runId),
+    ).toEqual(['901', '903'])
+
+    // End-to-end mixed-cloud runMetalAb selects same-cloud sample(s), avoids bogus cross-cloud refusal,
+    // and keys ledger entries per cloud without clobbering or storing mixed(...) entries.
+    const cloudLedgerPath = path.join(tmp, 'cloud-ledger.json')
+    writeMetalAbLedger(cloudLedgerPath, {
+      sha: 'b'.repeat(40),
+      treeSha: 'c'.repeat(40),
+      runId: '901,903',
+      isa: 'avx512-vnni',
+      quantProfile: 'q6_k',
+      metrics: {
+        runId: '901,903',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 37.02,
+      },
+      ok: true,
+      recordedAt: '2026-12-18T00:00:00Z',
+    })
+    const mixedAbRuns = [
+      {
+        databaseId: 901,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+      {
+        databaseId: 902,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+      {
+        databaseId: 903,
+        conclusion: 'success',
+        displayTitle: 'review / q6_k',
+      },
+    ]
+    const mixedAbLogs: Record<string, string> = {
+      '500':
+        'Cloud: aws\nAIAH_METAL_QUANT_PROFILE: q6_k\nmetal-generation {"isa":"avx512-vnni","decode_tok_s":29.17,"input_tokens":120,"output_tokens":600,"first_token_ms":300,"total_ms":29000}',
+      '901':
+        'Cloud: azure\nAIAH_METAL_QUANT_PROFILE: q6_k\nmetal-generation {"isa":"avx512-vnni","decode_tok_s":26.42,"input_tokens":120,"output_tokens":600,"first_token_ms":321,"total_ms":32774}',
+      '902':
+        'Cloud: aws\nAIAH_METAL_QUANT_PROFILE: q6_k\nmetal-generation {"isa":"avx512-vnni","decode_tok_s":30.6,"input_tokens":120,"output_tokens":600,"first_token_ms":302,"total_ms":29100}',
+      '903':
+        'Cloud: azure\nAIAH_METAL_QUANT_PROFILE: q6_k\nmetal-generation {"isa":"avx512-vnni","decode_tok_s":47.62,"input_tokens":120,"output_tokens":600,"first_token_ms":206,"total_ms":20636}',
+    }
+    const mixedAbRes = runMetalAb(
+      {
+        base: '500',
+        head: 'b'.repeat(40),
+        samples: 3,
+        ledgerPath: cloudLedgerPath,
+      },
+      {
+        runCmd: (cmd, args) => {
+          if (cmd === 'git' && args[1]?.endsWith('^{commit}')) {
+            return 'b'.repeat(40)
+          }
+          if (cmd === 'git' && args[1]?.endsWith('^{tree}')) {
+            return 'c'.repeat(40)
+          }
+          if (cmd === 'gh' && args[1] === 'list') {
+            return JSON.stringify(mixedAbRuns)
+          }
+          if (cmd === 'gh' && args[1] === 'view') {
+            return mixedAbLogs[args[2] ?? ''] ?? ''
+          }
+          throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`)
+        },
+      },
+    )
+    expect(mixedAbRes.ok).toBe(true)
+    expect(mixedAbRes.headSamples).toHaveLength(3)
+    expect(mixedAbRes.head.runId).toBe('902')
+    expect(mixedAbRes.head.cloud).toBe('aws')
+    expect(mixedAbRes.errors).toEqual([])
+    const cloudLedger = readMetalAbLedger(cloudLedgerPath)
+    expect(cloudLedger.entries).toHaveLength(2)
+    expect(
+      findLedgerMatch(cloudLedger, 'c'.repeat(40), 'avx512-vnni', 'aws')?.runId,
+    ).toBe('902')
+    expect(
+      findLedgerMatch(cloudLedger, 'c'.repeat(40), 'avx512-vnni', 'azure')
+        ?.runId,
+    ).toBe('901,903')
+
+    // Wrong-cloud ledger entry must miss cache instead of returning a bogus cross-cloud hit.
+    const azureOnlyLedger = path.join(tmp, 'azure-only-ledger.json')
+    writeMetalAbLedger(azureOnlyLedger, {
+      sha: 'b'.repeat(40),
+      treeSha: 'c'.repeat(40),
+      runId: '901',
+      isa: 'avx512-vnni',
+      quantProfile: 'q6_k',
+      metrics: {
+        runId: '901',
+        isa: 'avx512-vnni',
+        cloud: 'azure',
+        quantProfile: 'q6_k',
+        decodeTokS: 26.42,
+      },
+      ok: false,
+      recordedAt: '2026-12-18T00:00:00Z',
+    })
+    const cloudMissRes = runMetalAb(
+      {
+        base: '500',
+        head: 'b'.repeat(40),
+        samples: 1,
+        ledgerPath: azureOnlyLedger,
+      },
+      {
+        runCmd: (cmd, args) => {
+          if (cmd === 'git' && args[1]?.endsWith('^{commit}')) {
+            return 'b'.repeat(40)
+          }
+          if (cmd === 'git' && args[1]?.endsWith('^{tree}')) {
+            return 'c'.repeat(40)
+          }
+          if (cmd === 'gh' && args[1] === 'list') {
+            return JSON.stringify([mixedAbRuns[1]!])
+          }
+          if (cmd === 'gh' && args[1] === 'view') {
+            return mixedAbLogs[args[2] ?? ''] ?? ''
+          }
+          throw new Error(`Unexpected command: ${cmd} ${args.join(' ')}`)
+        },
+      },
+    )
+    expect(cloudMissRes.ok).toBe(true)
+    expect(cloudMissRes.ledgerHit).toBe(false)
+    expect(cloudMissRes.head.runId).toBe('902')
+    expect(cloudMissRes.head.cloud).toBe('aws')
   })
 })
