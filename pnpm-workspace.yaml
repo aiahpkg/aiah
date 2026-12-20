@@ -1,13 +1,13 @@
 catalog:
-  '@mdn/browser-compat-data': 8.1.5
-  '@modelcontextprotocol/client': 2.4.0
+  '@mdn/browser-compat-data': 8.1.7
+  '@modelcontextprotocol/client': 2.5.0
   # run-local-ci (bin: local-ci, formerly published as @redwoodjs/agent-ci)
   # runs a repo's GitHub Actions workflows locally in Docker so a change can
   # be validated before it's pushed (see the `agent-ci` skill). dtu-github-
   # actions is its GitHub-Actions parser, pinned explicitly (not left
   # transitive) so its version is uniform across the workspace.
   '@ultrathink/acorn.rs.wasm': 0.2.0
-  'ata-validator': 1.66.0
+  'ata-validator': 1.66.2
   'brace-expansion': 5.0.12
   'dtu-github-actions': 0.18.1
   # shadscan — shadcn UI audit CLI for the design skills (missing UI
@@ -16,14 +16,14 @@ catalog:
   '@shadscan/cli': 0.17.0
   '@sinclair/typebox': 0.34.52
   'ecc-agentshield': 1.6.0
-  'fallow': 3.32.0
+  'fallow': 3.53.0
   'mcp-tada': 0.5.0
   'run-local-ci': 0.18.1
   # typebox 1.x — the unscoped rewrite of @sinclair/typebox. Both names are
   # pinned while this repository migrates; the 0.x entry is deleted once no import
   # imports the scoped name. 1.3.10 is inside the 7-day soak, so it carries a
   # dated minimumReleaseAgeExclude entry above.
-  'typebox': 1.3.37
+  'typebox': 1.4.3
   '@socketregistry/packageurl-js': 1.6.0
   # -stable aliases: pnpm `overrides:` can't redirect a package's own
   # name when used INSIDE that same package — Node ESM treats it as a
@@ -43,16 +43,16 @@ catalog:
   '@socketsecurity/sdk': 4.2.0
   '@socketsecurity/sdk-stable': 'npm:@socketsecurity/sdk@4.2.0'
   '@types/mdast': 4.0.4
-  '@types/node': 26.6.4
+  '@types/node': 26.6.7
   '@types/semver': 7.8.0
   '@types/shell-quote': 1.7.5
-  'compromise': 14.18.0
+  'compromise': 14.19.0
   # fast-check — property-based testing for pure repository scripts (pin
   # derivation, version compare, config validation). Runs standalone in vitest.
   # published: 2026-07-08 (past 7-day soak). See the test suite for usage.
   'fast-check': 4.10.2
   'magic-string': 1.4.3
-  'markdownlint-cli2': 0.23.3
+  'markdownlint-cli2': 0.24.0
   'mdast-util-from-markdown': 2.1.0
   # GFM pair for render-faithful markdown parsing (tables, footnotes,
   # strikethrough, autolinks) — mdast-util-from-markdown must always be
@@ -85,7 +85,7 @@ catalog:
   # attribute-level edits need parse5's per-attribute source locations to land
   # on a real attribute value instead of a string match. Paired with the mdast
   # + micromark GFM entries above; see lib/markdown-ast.mts.
-  'parse5': 8.0.1
+  'parse5': 8.1.1
   'portless': 0.19.0
   # Direct bundler pin for repos that run rolldown as their build
   # (socket-packageurl-js, socket-webext, the trusted-publisher
@@ -97,8 +97,8 @@ catalog:
   # transitives (consumers depend on `rolldown` only).
   'regjsparser': 0.13.4
   # Rolldown 1.4.0 introduces persistent scan-stage caching (`experimental.cache`).
-  'rolldown': 1.4.0
-  'semver': 7.8.5
+  'rolldown': 1.5.1
+  'semver': 7.8.6
   'shell-quote': 1.12.0
   'taze': 21.3.0
   # vite 8.0.16 swaps esbuild → rolldown natively (bundles rolldown
@@ -107,12 +107,12 @@ catalog:
   # override below pins every transitive `vite` (vitest, @vitest/*,
   # plugin authors) to it.
   'typescript': 7.1.2
-  'vitest': 5.0.3
-  '@vitest/coverage-v8': 5.0.3
+  'vitest': 5.1.2
+  '@vitest/coverage-v8': 5.1.2
   '@bcoe/v8-coverage': 1.0.2
-  ast-v8-to-istanbul: 1.0.7
-  '@vitest/ui': 5.0.3
-  'sharp': 0.35.5
+  ast-v8-to-istanbul: 1.1.1
+  '@vitest/ui': 5.1.2
+  'sharp': 0.35.6
   c8: 12.0.0
   # Declared by the root package.json as a catalog devDep; pinned in this catalog.
   'yaml': 2.9.1
@@ -129,9 +129,9 @@ catalog:
   # Use in rolldown.config.mts for any repo with a Rolldown build.
   # published: 2026-05-07 (26 days, past 7-day soak)
   'comptime': 0.1.0
-  'rolldown-plugin-dts': 0.28.6
+  'rolldown-plugin-dts': 0.28.8
   'svgo': 4.1.0
-  'vite': 8.3.1
+  'vite': 8.4.2
   'vitiate': 0.3.1
   '@vitiate/core': 0.3.1
 
@@ -157,6 +157,9 @@ overrides:
   '@sinclair/typebox': 'catalog:'
   '@socketregistry/packageurl-js': 'catalog:'
   '@socketsecurity/lib': 'catalog:'
+  '@socketsecurity/lib>typescript:peer': '7.1.2'
+  '@socketsecurity/registry>typescript:peer': '7.1.2'
+  'mcp-tada>typescript:peer': '7.1.2'
   '@socketsecurity/registry': 'catalog:'
   '@socketsecurity/sdk': 'catalog:'
   '@swc/core': '1.16.1'
@@ -175,7 +178,7 @@ overrides:
   'isexe@>=3': '4.0.0'
   'js-yaml@>=5.0.0 <5.2.2': '5.4.2'
   'lru-cache@>=10': '11.5.3'
-  'magic-string': '1.4.2'
+  'magic-string': '1.4.3'
   'mime-db': '1.54.0'
   'mime-types@>=3': '3.0.2'
   'minimatch@>=3': '10.2.6'
@@ -183,7 +186,7 @@ overrides:
   'postcss@>=8': '8.5.28'
   'safe-buffer': 'npm:@socketregistry/safe-buffer@1.0.9'
   'safer-buffer': 'npm:@socketregistry/safer-buffer@1.0.10'
-  'semver@>=5.0.0 <7.6.0': '7.8.5'
+  'semver@>=5.0.0 <7.6.0': '7.8.6'
   'side-channel': 'npm:@socketregistry/side-channel@1.0.10'
   'ssri@>=12': '13.0.1'
   'string-width@>=5': '8.3.0'
@@ -255,7 +258,7 @@ overrides:
   # sharp 0.35.0 dropped its install script (source compile is opt-in); pin the
   # logo generator's sharp to 0.35.3 so it stays on a no-build-script line — its
   # prebuilt @img/sharp-* binaries cover the rasterize + animated-GIF encode.
-  'sharp': '0.35.5'
+  'sharp': '0.35.6'
   'string-width': '8.3.0'
   # Dedup compat shim: strip-ansi 6 (CJS yargs@17 cluster) vs 7 (ESM,
   # via string-width@8 -> markdownlint). See the patchedDependencies note
@@ -308,7 +311,10 @@ saveExact: true
 trustPolicy: no-downgrade
 trustPolicyExclude:
   - 'oxlint-plugin-slimdeer@0.6.8'
-enableGlobalVirtualStore: true
+virtualStoreType: global
+failIfNoMatch: true
+lockfile:
+  includeResolutionSettings: true
 
 # Refuse transitive (sub-) deps declared via git/tarball/local-tarball
 # specs. Direct git deps in this repo are still allowed; this only
@@ -318,47 +324,8 @@ enableGlobalVirtualStore: true
 # default is `false`; declared explicitly so a future default flip
 # can't silently widen the trust boundary.
 minimumReleaseAgeExclude:
-  - '@oxfmt/binding-android-arm-eabi@0.82.0'
-  - '@oxfmt/binding-android-arm64@0.82.0'
-  - '@oxfmt/binding-darwin-arm64@0.82.0'
-  - '@oxfmt/binding-darwin-x64@0.82.0'
-  - '@oxfmt/binding-freebsd-x64@0.82.0'
-  - '@oxfmt/binding-linux-arm-gnueabihf@0.82.0'
-  - '@oxfmt/binding-linux-arm-musleabihf@0.82.0'
-  - '@oxfmt/binding-linux-arm64-gnu@0.82.0'
-  - '@oxfmt/binding-linux-arm64-musl@0.82.0'
-  - '@oxfmt/binding-linux-ppc64-gnu@0.82.0'
-  - '@oxfmt/binding-linux-riscv64-gnu@0.82.0'
-  - '@oxfmt/binding-linux-riscv64-musl@0.82.0'
-  - '@oxfmt/binding-linux-s390x-gnu@0.82.0'
-  - '@oxfmt/binding-linux-x64-gnu@0.82.0'
-  - '@oxfmt/binding-linux-x64-musl@0.82.0'
-  - '@oxfmt/binding-openharmony-arm64@0.82.0'
-  - '@oxfmt/binding-win32-arm64-msvc@0.82.0'
-  - '@oxfmt/binding-win32-ia32-msvc@0.82.0'
-  - '@oxfmt/binding-win32-x64-msvc@0.82.0'
-  - '@oxlint/binding-android-arm-eabi@1.97.0'
-  - '@oxlint/binding-android-arm64@1.97.0'
-  - '@oxlint/binding-darwin-arm64@1.97.0'
-  - '@oxlint/binding-darwin-x64@1.97.0'
-  - '@oxlint/binding-freebsd-x64@1.97.0'
-  - '@oxlint/binding-linux-arm-gnueabihf@1.97.0'
-  - '@oxlint/binding-linux-arm-musleabihf@1.97.0'
-  - '@oxlint/binding-linux-arm64-gnu@1.97.0'
-  - '@oxlint/binding-linux-arm64-musl@1.97.0'
-  - '@oxlint/binding-linux-ppc64-gnu@1.97.0'
-  - '@oxlint/binding-linux-riscv64-gnu@1.97.0'
-  - '@oxlint/binding-linux-riscv64-musl@1.97.0'
-  - '@oxlint/binding-linux-s390x-gnu@1.97.0'
-  - '@oxlint/binding-linux-x64-gnu@1.97.0'
-  - '@oxlint/binding-linux-x64-musl@1.97.0'
-  - '@oxlint/binding-openharmony-arm64@1.97.0'
-  - '@oxlint/binding-win32-arm64-msvc@1.97.0'
-  - '@oxlint/binding-win32-ia32-msvc@1.97.0'
-  - '@oxlint/binding-win32-x64-msvc@1.97.0'
-  - 'oxfmt@0.82.0'
+  - '@oxc-project/types@0.163.0'
   - 'oxlint-plugin-slimdeer@0.6.8'
-  - 'oxlint@1.97.0'
   - '@socketoverride/*'
   - '@socketregistry/*'
   - '@socketsecurity/*'
@@ -394,44 +361,6 @@ minimumReleaseAgeExclude:
   - '@oxc-project/types@0.154.0'
   # published: 2026-11-30 | removable: 2026-12-07
   - '@oxc-project/types@0.161.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-android-arm-eabi@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-android-arm64@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-darwin-arm64@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-darwin-x64@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-freebsd-x64@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-arm-gnueabihf@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-arm-musleabihf@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-arm64-gnu@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-arm64-musl@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-ppc64-gnu@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-riscv64-gnu@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-riscv64-musl@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-s390x-gnu@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-x64-gnu@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-linux-x64-musl@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-openharmony-arm64@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-win32-arm64-msvc@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-win32-ia32-msvc@0.73.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxfmt/binding-win32-x64-msvc@0.73.0'
   # published: 2026-10-10 | removable: 2026-10-17
   - '@oxlint-tsgolint/darwin-arm64@7.0.2004'
   # published: 2026-10-10 | removable: 2026-10-17
@@ -444,44 +373,6 @@ minimumReleaseAgeExclude:
   - '@oxlint-tsgolint/win32-arm64@7.0.2004'
   # published: 2026-10-10 | removable: 2026-10-17
   - '@oxlint-tsgolint/win32-x64@7.0.2004'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-android-arm-eabi@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-android-arm64@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-darwin-arm64@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-darwin-x64@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-freebsd-x64@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-arm-gnueabihf@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-arm-musleabihf@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-arm64-gnu@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-arm64-musl@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-ppc64-gnu@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-riscv64-gnu@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-riscv64-musl@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-s390x-gnu@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-x64-gnu@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-linux-x64-musl@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-openharmony-arm64@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-win32-arm64-msvc@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-win32-ia32-msvc@1.88.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - '@oxlint/binding-win32-x64-msvc@1.88.0'
   # published: 2026-10-10 | removable: 2026-10-17
   - '@pnpm/exe.android-arm64@12.12.0'
   # published: 2026-10-10 | removable: 2026-10-17
@@ -510,54 +401,14 @@ minimumReleaseAgeExclude:
   - '@pnpm/exe.win32-arm64@12.12.0'
   # published: 2026-10-10 | removable: 2026-10-17
   - '@pnpm/exe.win32-x64@12.12.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-android-arm-eabi@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-android-arm64@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-darwin-arm64@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-darwin-x64@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-freebsd-x64@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-arm-gnueabihf@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-arm64-gnu@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-arm64-musl@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-ppc64-gnu@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-s390x-gnu@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-x64-gnu@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-linux-x64-musl@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-openharmony-arm64@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-wasm32-wasi@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-win32-arm64-msvc@1.4.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - '@rolldown/binding-win32-x64-msvc@1.4.0'
   # published: 2026-10-11 | removable: 2026-10-18
   - 'ata-validator@1.53.0'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - 'oxfmt@0.73.0'
   # published: 2026-10-10 | removable: 2026-10-17
   - 'oxlint-tsgolint@7.0.2004'
-  # published: 2026-10-13 | removable: 2026-10-20
-  - 'oxlint@1.88.0'
   # published: 2026-10-10 | removable: 2026-10-17
   - 'pnpm@12.12.0'
   # published: 2026-12-02 | removable: 2026-12-09
   - 'portless@0.19.0'
-  # published: 2026-12-02 | removable: 2026-12-09
-  - 'rolldown@1.4.0'
-  # published: 2026-10-12 | removable: 2026-10-19
-  - 'typebox@1.3.37'
   # published: 2026-12-17 | removable: 2026-12-24
   - 'typescript@7.1.2'
   # published: 2026-12-17 | removable: 2026-12-24
@@ -602,6 +453,40 @@ minimumReleaseAgeExclude:
   - '@typescript/typescript-win32-arm64@7.1.2'
   # published: 2026-12-17 | removable: 2026-12-24
   - '@typescript/typescript-win32-x64@7.1.2'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - 'rolldown@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-android-arm-eabi@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-android-arm64@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-darwin-arm64@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-darwin-x64@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-freebsd-x64@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-arm-gnueabihf@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-arm64-gnu@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-arm64-musl@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-ppc64-gnu@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-s390x-gnu@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-x64-gnu@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-linux-x64-musl@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-openharmony-arm64@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-wasm32-wasi@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-win32-arm64-msvc@1.5.1'
+  # published: 2026-12-16 | removable: 2026-12-23
+  - '@rolldown/binding-win32-x64-msvc@1.5.1'
 
 # Native post-install build scripts. These three arrive transitively via
 # @redwoodjs/agent-ci's `ssh2` (optional crypto acceleration). agent-ci's
@@ -609,20 +494,26 @@ minimumReleaseAgeExclude:
 # works with the builds skipped — so we decline to run their post-install
 # scripts. Declining is the safe default; running native build scripts from a
 # transitive dep is unnecessary attack surface here.
-allowBuilds:
+permissions:
   # The CLI's postinstall is its own installer bootstrap; unneeded as a dep.
-  '@anthropic-ai/claude-code': false
+  '@anthropic-ai/claude-code':
+    build: false
   # Optional native addon for ssh2 crypto acceleration; JS fallback is fine.
-  cpu-features: false
+  cpu-features:
+    build: false
   # Ships prebuilt dist; its postinstall codegen isn't needed as a dependency.
-  protobufjs: false
+  protobufjs:
+    build: false
   # Native bindings are optional (cpu-features above); pure-JS paths suffice.
-  ssh2: false
+  ssh2:
+    build: false
   # sdk 4.0.3 ships a `preinstall` bootstrap script in the published tarball;
   # it is repo-setup tooling and is unneeded when consumed as a dep.
-  '@socketsecurity/sdk': false
+  '@socketsecurity/sdk':
+    build: false
   # @swc/core native binding — vitiate's coverage-guided fuzz lane.
-  '@swc/core': true
+  '@swc/core':
+    build: true
 
 # Proceed with a node_modules purge WITHOUT an interactive confirm. CI and
 # development scripts run pnpm non-interactively —
@@ -639,11 +530,6 @@ allowBuilds:
 # ("This project is configured to use <pin> ... your current pnpm is <run>")
 # the moment the runner's pnpm differs from the pin.
 includeWorkspaceRoot: true
-peerDependencyRules:
-  allowedVersions:
-    '@socketsecurity/lib>typescript': 7.1.2
-    '@socketsecurity/registry>typescript': 7.1.2
-    mcp-tada>typescript: 7.1.2
 
 patchedDependencies:
   # dedup compat shim: @polka/url@1 replaced the @polka/url@0.5 default-callable
@@ -683,4 +569,4 @@ patchedDependencies:
   # This preserves membership and bounds matcher memory for coverage collection.
   # CPU-profiled forks use the configured teardown deadline to flush profiles.
   # Ordinary forks retain the upstream 500 ms termination grace.
-  vitest@5.0.3: patches/aiah/vitest@5.0.3.patch
+  vitest@5.1.2: patches/aiah/vitest@5.1.2.patch

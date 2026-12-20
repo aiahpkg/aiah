@@ -22,7 +22,7 @@ import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
 const execFileAsync = promisify(execFile)
-const PNPM_VERSION = '12.12.0'
+const PNPM_VERSION = '12.30.1'
 const CACHE_RESTORE_TIMEOUT_MS = 45_000
 
 function sha256Files(paths: readonly string[]): string {
@@ -158,6 +158,7 @@ export async function runRestoreCaches(
   const nodeDir = `${env.RUNNER_TOOL_CACHE || '/opt/hostedtoolcache'}/node/${nodeVer}`
   appendKv(env.GITHUB_ENV, {
     pnpm_config_enable_global_virtual_store: 'false',
+    pnpm_config_virtual_store_type: 'local',
     pnpm_config_verify_deps_before_run: 'false',
   })
   if ((env.SETUP_MODE || 'full') === 'runtime') {
@@ -252,7 +253,11 @@ export function runInstallDeps(
   ensurePnpmInstalled(root, env)
   execFileSync('pnpm', ['install', '--frozen-lockfile'], {
     cwd: root,
-    env: { ...env, pnpm_config_enable_global_virtual_store: 'false' },
+    env: {
+      ...env,
+      pnpm_config_enable_global_virtual_store: 'false',
+      pnpm_config_virtual_store_type: 'local',
+    },
     stdio: 'inherit',
   })
   if ((env.SETUP_MODE || 'full') === 'runtime') {

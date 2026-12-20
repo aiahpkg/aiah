@@ -161,7 +161,7 @@
       },
       {
         "name": "pnpm",
-        "version": ">=12.12.0",
+        "version": ">=12.30.1",
         "onFail": "error"
       }
     ]
@@ -169,7 +169,7 @@
   "engines": {
     "node": ">=24",
     "npm": ">=12.2.0",
-    "pnpm": ">=12.12.0"
+    "pnpm": ">=12.30.1"
   },
   "allowScripts": {
     "cpu-features": false,
