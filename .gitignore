@@ -48,6 +48,7 @@
 !/.vowen/
 !/.vowen/**/
 !/.vowen/**/*.json
+!/.vowen/**/*.mjs
 !/.vowen/**/*.mts
 
 !/agents/

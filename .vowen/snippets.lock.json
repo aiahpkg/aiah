@@ -27,7 +27,8 @@
     },
     "settings/quality": {
       "packages/lint/settings/oxlintrc.json": "c2efcf330ecc7e1b2834b899be58bd41c0b58b4fe26501bc1cbac6b358a8064b",
-      "packages/fmt/settings/oxfmtrc.json": "b7e9861a019e39c03686cb434daf2b00bc6cf81da06fc501fc4c2b81ed500832"
+      "packages/fmt/settings/oxfmtrc.json": "b7e9861a019e39c03686cb434daf2b00bc6cf81da06fc501fc4c2b81ed500832",
+      "packages/lint/settings/oxlint-plugin.generated.mjs": "22890d2aa0b96ad75c47d56873245b6961407e3f994ef8b442cf5e26a4658023"
     },
     "workflow/publish-npm": {
       "packages/ship/github/workflows/publish-npm.yml": "b77fdc64db600f9ae13915e1ffc7dbaebc36da9ff52cb2af6e55df33c7a28843",
@@ -117,6 +118,9 @@
     },
     ".vowen/scripts/publish/publish-npm-journal.mts": {
       "sha256": "ed02dc400281361f5a6f079a95dfc9fde59feb795eeebc48cac28052a2888c49"
+    },
+    ".vowen/scripts/lint/oxlint-plugin.generated.mjs": {
+      "sha256": "22890d2aa0b96ad75c47d56873245b6961407e3f994ef8b442cf5e26a4658023"
     }
   }
 }
