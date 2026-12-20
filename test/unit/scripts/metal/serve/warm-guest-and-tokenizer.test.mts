@@ -3073,7 +3073,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
     const stdoutChunks: string[] = []
 
     const fakeSpawn: SpawnLike = (cmd, args) => {
-      if (cmd === '/fake/aiah-metal-tokenizer') {
+      if (cmd === '/fake/aiah-metal-codec') {
         tokSpawnArgs.push(args)
         const sockIdx = args.indexOf('--sampler-ipc-sock')
         if (sockIdx >= 0) {
@@ -3123,7 +3123,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       await MetalAdapter.create({
         guestDir: fixture.guestDir,
         model: fixture.modelPath,
-        tokenizerBin: '/fake/aiah-metal-tokenizer',
+        tokenizerBin: '/fake/aiah-metal-codec',
         context: DEFAULT_CONTEXT,
         kvmBin: process.execPath,
         devKvmPath: devKvmFake,
@@ -3209,7 +3209,7 @@ describe('Metal serve warm guest, telemetry, and tokenizer', () => {
       await MetalAdapter.create({
         guestDir: fixture.guestDir,
         model: fixture.modelPath,
-        tokenizerBin: '/fake/aiah-metal-tokenizer',
+        tokenizerBin: '/fake/aiah-metal-codec',
         context: DEFAULT_CONTEXT,
         kvmBin: process.execPath,
         devKvmPath: devKvmFake,

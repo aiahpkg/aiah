@@ -5457,7 +5457,7 @@ export class MetalAdapter {
   ): Promise<void> {
     const hasSnapshotCow = this._kvmFeatureArgs.includes('--snapshot-cow')
     // When booting from a CoW snapshot with stage file already present, launch
-    // aiah-kvm --snapshot-cow in parallel with aiah-metal-tokenizer init when
+    // aiah-kvm --snapshot-cow in parallel with aiah-metal-codec init when
     // spawning a fresh tokenizer. When attaching to a persistent --tokenizer-sock
     // sidecar, attach first (~1 ms) so aiah-kvm receives the sidecar's real
     // sampler_ipc_sock instead of an unlistened reserved path.

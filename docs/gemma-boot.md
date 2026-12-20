@@ -99,7 +99,7 @@ On x86-64 Linux, prepare the image and start the service:
 ```sh
 node scripts/boot/metal/guest.mts prepare /tmp/aiah-metal /path/to/model.gguf
 node scripts/boot/metal/serve.mts --model /path/to/model.gguf \
-  --guest-dir /tmp/aiah-metal --tokenizer-bin /tmp/aiah-metal/aiah-metal-tokenizer \
+  --guest-dir /tmp/aiah-metal --tokenizer-bin /tmp/aiah-metal/aiah-metal-codec \
   --port 8403 --context 32768
 ```
 
@@ -121,7 +121,7 @@ the resulting executable to `--tokenizer-bin`:
 
 ```sh
 bash scripts/smolmaxxing/runtime.sh prepare /tmp/aiah-llama-src
-node scripts/boot/metal/build/tokenizer.mts /tmp/aiah-llama-src /tmp/aiah-metal-tokenizer
+node scripts/boot/metal/build/codec.mts /tmp/aiah-llama-src /tmp/aiah-metal-codec
 ```
 
 To exercise the published guest with a harmless diff and a streaming request,

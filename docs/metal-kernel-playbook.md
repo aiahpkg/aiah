@@ -51,14 +51,14 @@ Complete this scorecard **before writing code** when onboarding a 3rd model fami
 | Max context length        |                               **`65,535`** (`uint16_t` index) | `main.c:166, 169` (`ngram_hist_prev[MODEL_CONTEXT]`)                                                                                    | Widen `ngram_hist_prev` from `uint16_t` to `uint32_t` for `>= 64k` context.                                                                                                                                                                       |
 | Kernel `.bss` + Low RAM   |                                 **`< 56 MiB`** (`0x03800000`) | `guest.ld:8`, `aiah-kvm.c:27`                                                                                                           | Place all multi-MiB caches/states/screening tables in `CACHE_STORAGE_BASE` or `DRAFT_CACHE_BASE`, never `.bss`.                                                                                                                                   |
 | Tensor rank / Untied head | **1D/2D + `Tensor3D` (`AIAH_ENABLE_MOE`), tied `token_embd`** | `core.h` (`tensor3d_from_gguf`, `tensor3d_slice`), `moe.h`, `gemma4.c:172`, `qwen35.c:301`, `src/browser/gguf.mts:441`                  | Use `Tensor3D` (`[in, out, n_experts]`, up to `MOE_MAX_EXPERTS=256`) + `dot_q6_k_4rows_strided_*_bx` for MoE families; add optional `output.weight` fallback if untied.                                                                           |
-| EOS / Family IDs          |          **Parameterized (`config.h` + `model-profile.mts`)** | `kernel/config.h` (`aiah_is_eos_id`, `aiah_eos_tile_mask`), `serve/model-profile.mts`, `tokenizer/main.cpp` (`ready`/`model-info`)      | Add `AIAH_EOS_ID_*` in `config.h` and register a `ModelFamilyProfile` entry; live tokenizer overlays `vocab_size`, `eog_ids`, `endoftext`, and `end_think` automatically.                                                                         |
+| EOS / Family IDs          |          **Parameterized (`config.h` + `model-profile.mts`)** | `kernel/config.h` (`aiah_is_eos_id`, `aiah_eos_tile_mask`), `serve/model-profile.mts`, `codec/main.cpp` (`ready`/`model-info`)          | Add `AIAH_EOS_ID_*` in `config.h` and register a `ModelFamilyProfile` entry; live tokenizer overlays `vocab_size`, `eog_ids`, `endoftext`, and `end_think` automatically.                                                                         |
 
 ### Complete File-Touch Checklist for a New Model Family
 
 - [ ] **Pins & Licenses**: `scripts/smolmaxxing/model.pin`, `scripts/smolmaxxing/mtp.pin` (if native MTP), `patches/smolmaxxing/LICENSE-<family>`, `agents/metal-weights.md`
 - [ ] **Kernel**: `scripts/boot/metal/kernel/config.h`, `layout.h`, `quant.h` (if new quant), `<family>.c`, `<family>_mtp.c` (if MTP), `main.c`, `entry.S` / `guest.ld` (only if scale boundary exceeded)
 - [ ] **Build & Pack**: `scripts/boot/metal/build/release.mts`, `scripts/boot/metal/build/mtp-pack.c` (if MTP)
-- [ ] **Host Runtime & OCI**: `scripts/boot/metal/aiah-kvm.c`, `serve/model-profile.mts`, `stage.mts`, `guest.mts`, `publish-oci.mts`, `scripts/boot/weights-dir.sh`, `scripts/boot/metal/tokenizer/main.cpp`
+- [ ] **Host Runtime & OCI**: `scripts/boot/metal/aiah-kvm.c`, `serve/model-profile.mts`, `stage.mts`, `guest.mts`, `publish-oci.mts`, `scripts/boot/weights-dir.sh`, `scripts/boot/metal/codec/main.cpp`
 - [ ] **CI & Verification**: `scripts/boot/metal/check/index.mts`, `check/review.mts`, `check/tools.mts`, `.github/actions/prepare-gemma/prepare.sh`, `.github/workflows/gemma-boot.yml`
 - [ ] **Browser WebGPU Mirror**: `src/browser/gguf.mts`, `src/browser/webgpu/shaders.mts`, `src/browser/webgpu/backend.mts`, `src/browser/webgpu/decode.mts`, `src/browser/webgpu/tokenizer.mts`
 
@@ -119,7 +119,7 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
     - 4-field (legacy / `--no-mtp`): `ghcr.io/<repo>@sha256:<manifest> <elf_sha> <model_sha> <tok_sha>`
     - 6-field (GHCR OCI Layer 2 MTP): `ghcr.io/<repo>@sha256:<manifest> <elf_sha> <model_sha> <tok_sha> <mtp_sha> <mtp_pin_sha>`
 17. **Add a hard model-digest guard in `stage.mts`.** Require `stageGuest()` to reject an unvalidated `modelDigest` until graph shapes, quantizations, and cache layouts are verified.
-18. **Audit tokenizer, chat template, and reasoning/tool markers against `llama-server`.** Check `scripts/boot/metal/tokenizer/main.cpp`:
+18. **Audit tokenizer, chat template, and reasoning/tool markers against `llama-server`.** Check `scripts/boot/metal/codec/main.cpp`:
     - Verify `common_chat_templates_init` parses the model's Jinja template identically.
     - Verify `COMMON_REASONING_FORMAT_AUTO` and thinking delimiters (`<think>` / `</think>` vs model-specific markers).
     - Verify native OpenAI (`/v1/chat/completions`) AND Anthropic (`/v1/messages`) tool-call schemas & parsing.
@@ -139,12 +139,12 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
     - `0x100000000 .. 0x200000000` (`4..8 GiB`): Read-only `MODEL_BASE` mapping GGUF weights above the PCI hole.
     - `0x200000000 .. 0x240000000` (`8..9 GiB`): Read-only `DRAFT_MODEL_BASE` (`mtp.bin` or `draft.gguf`).
     - `0x240000000 .. 0x280000000` (`9..10 GiB`): Writable `DRAFT_CACHE_BASE` (`MtpPersistHeader` at offset `0`, FP16 target hidden states, draft KV cache, draft RAM slots).
-24. **Preserve the exact Shared-Memory IPC & I/O Port Wire Contract (`main.c:22-54`, `tokenizer/main.cpp:23-50`, `aiah-kvm.c:458-495`):**
+24. **Preserve the exact Shared-Memory IPC & I/O Port Wire Contract (`main.c:22-54`, `codec/main.cpp:23-50`, `aiah-kvm.c:458-495`):**
     - `SAMPLER_LOGITS` (`0x03800000`, `56 MiB`, max `1 MiB` = `262,144` floats).
     - `SAMPLER_SYNC` (`0x03900000`, `57 MiB`, 4 KiB control page):
       - `+0`: `sampled_token` (`0xffffffffu` = guest waiting; host writes ID; guest spins 64× `pause` then `outl(3, 0xf5)` yield)
       - `+4`: `guest_argmax` (`SAMPLER_ARGMAX_ID`)
-      - `+8`: `guest_argmax_magic` (`0x4152474du` = `"ARGM"`, enables O(1) pure-greedy fast-path in `tokenizer/main.cpp:691-702`)
+      - `+8`: `guest_argmax_magic` (`0x4152474du` = `"ARGM"`, enables O(1) pure-greedy fast-path in `codec/main.cpp:691-702`)
       - `+12`: `spec_cap` (`1` iff pure greedy: `(temp==0 || top_k==1) && pres==0 && freq==0`)
       - `+16`: `spec_count`, `+20`: `spec_nan_mask`
       - `+64..+115` (13 × `uint32_t`): `PersistentRequest` (`count, ignore_eos, sampler_enabled, reuse_checkpoint, save_checkpoint, stop_early, reuse_slot, save_ram_slot, save_checkpoint_2, save_ram_slot_2, reasoning_budget, end_think_token, write_logits`)
@@ -284,11 +284,11 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
 ## Phase 7 — Host Serve, Tokenizer IPC & Eliminating Model Hardcoding (Steps 100–113)
 
 100. **Centralize per-family host config into a `ModelFamilyProfile` abstraction** before onboarding a 3rd family so `serve.py`, `stage.mts`, `guest.mts`, and `publish-oci.mts` stop hardcoding Qwen3.5 dimensions, KV slice math, `VOCAB = 248320`, `</think> = 248069`, XML tool tags, and `stop_ids = {1,50,106,248044,248046}`.
-101. **Query `TokenizerProcess` at startup for model-derived token IDs** (`vocab_size`, `llama_vocab_is_eog` stop IDs, `endoftext_id`, `end_think_token_id`, reasoning delimiters) instead of hardcoding IDs in `serve.py` and `tokenizer/main.cpp`.
+101. **Query `TokenizerProcess` at startup for model-derived token IDs** (`vocab_size`, `llama_vocab_is_eog` stop IDs, `endoftext_id`, `end_think_token_id`, reasoning delimiters) instead of hardcoding IDs in `serve.py` and `codec/main.cpp`.
 102. **Keep one warm persistent KVM guest alive across HTTP requests (`serve.py`).**
 103. **Pre-boot `TokenizerProcess` via `--range0-ready` + `--wait-for-stage-file` (`A3` R22A).** `download-model.py` writes directly to `model.gguf` and touches `--range0-ready` once Range 0 (`32–64 MiB`, containing the full GGUF header + vocab) completes at `t ≈ 0.3s`, hiding `~0.85s` of vocab parsing 100% behind the remaining download!
 104. **Always pass `--pidfile` to `serve.py` and signal/wait on the `$USER`-owned Python PID.** Non-root `kill -0` on a `sudo`-owned PGID leader fails with `EPERM` at iteration `0` before async prefix flushes complete.
-105. **Cache `aiah-metal-tokenizer` separately (`aiah-metal-tok-v1-<tok_sha>`).**
+105. **Cache `aiah-metal-codec` separately (`aiah-metal-tok-v1-<tok_sha>`).**
 106. **Support both OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` natively** (`serve.py` + `src/shim/server.mts`).
 107. **Keep `prepare.sh` runtime deps minimal (`aiah-rt-v2`: only `@sinclair/typebox` + `@socketsecurity/lib`)** and lazy-import heavy optional tools (`rolldown`, `5371345`).
 108. **Use HTTP/1.1 keep-alive pooling (`download-model.py`) with `--group-ranges 2`** (`53` vs `106` Range GETs).
@@ -306,7 +306,7 @@ Adopt a strict **`<= 3%` regression ceiling** (combining an explicit `> 3%` feat
 115. **Gate legacy draft engines behind `#if AIAH_ENABLE_LEGACY_DRAFT` (default `0`).**
 116. **Use direct GHCR OCI v2 push (`publish-oci.mts`) and pull (`guest.mts`) — zero Docker daemon:**
      - **Layer 0** (`tar+gzip`, `~90 KB`): `aiah-metal.elf`, `LICENSE*` (incl. `LICENSE-qwen`), `model.sha256`, `mtp.sha256`, `mtp.pin.sha256`.
-     - **Layer 1** (`tar+gzip`, `~3 MB`): `/usr/local/bin/aiah-metal-tokenizer` (`HEAD`-deduped on push, skipped on pull on `aiah-metal-tok-v1` hit).
+     - **Layer 1** (`tar+gzip`, `~3 MB`): `/usr/local/bin/aiah-metal-codec` (`HEAD`-deduped on push, skipped on pull on `aiah-metal-tok-v1` hit).
      - **Layer 2** (**uncompressed `application/vnd.oci.image.layer.v1.tar`**, `98.98 MB`): `mtp.bin` (`HEAD`-deduped on push = `0 ms` on kernel-only publishes, zero gzip CPU, pulls from Azure-local GHCR in `~0.3s`).
 117. **Enforce code-as-law 6-field `guest.pin` coupling (`verifyWeightPinCoupling()` in `stage.mts` + `guest.mts`).** Changing `model.pin` or `mtp.pin` without running `publish-metal` and updating `guest.pin` throws `PinCouplingError` immediately.
 118. **Keep `publish` as a separate least-privilege CI job (`gemma-boot.yml`).** `metal` holds only `packages: read`; `publish` holds `packages: write` + `concurrency: gemma-metal-publication`. Pass `compression-level: 0` to `actions/upload-artifact` so `99 MB` incompressible `mtp.bin` transfers at wire speed.

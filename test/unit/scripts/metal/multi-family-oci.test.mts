@@ -48,7 +48,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
       writeFileSync(join(work, familyLicense), `${family} license\n`, 'utf8')
       writeFileSync(join(work, 'model.sha256'), `${modelSha}\n`, 'utf8')
       writeFileSync(
-        join(work, 'aiah-metal-tokenizer'),
+        join(work, 'aiah-metal-codec'),
         Buffer.from('#!/bin/sh\necho tok\n'),
       )
 
@@ -360,7 +360,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
       '--model',
       model,
       '--tokenizer-bin',
-      join(dir, 'aiah-metal-tokenizer'),
+      join(dir, 'aiah-metal-codec'),
     ]
 
     const parsedInPlace = parseCliArgs([
@@ -400,7 +400,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
 
     const inPlaceAdapter = new MetalAdapter({
       guestDir: dir,
-      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      tokenizerBin: join(dir, 'aiah-metal-codec'),
       model,
       modelFamily: 'gemma4',
       repackInPlace: true,
@@ -413,7 +413,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
 
     const cacheAdapter = new MetalAdapter({
       guestDir: dir,
-      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      tokenizerBin: join(dir, 'aiah-metal-codec'),
       model,
       modelFamily: 'moe',
       repackCachePath: cacheFile,
@@ -428,7 +428,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
 
     const envInPlaceAdapter = new MetalAdapter({
       guestDir: dir,
-      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      tokenizerBin: join(dir, 'aiah-metal-codec'),
       model,
       modelFamily: 'gemma4',
       startWarmGuest: false,
@@ -438,7 +438,7 @@ describe('multi-family OCI packaging, staging, and persistent serve wiring (gemm
 
     const envCacheAdapter = new MetalAdapter({
       guestDir: dir,
-      tokenizerBin: join(dir, 'aiah-metal-tokenizer'),
+      tokenizerBin: join(dir, 'aiah-metal-codec'),
       model,
       modelFamily: 'moe',
       startWarmGuest: false,

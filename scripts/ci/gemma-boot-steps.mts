@@ -32,7 +32,7 @@ export function stageTestedGuest(
     [path.join(gemmaGuest, 'aiah-metal.elf'), 'aiah-metal.elf'],
     [path.join(root, 'LICENSE'), 'LICENSE'],
     [path.join(root, 'patches/smolmaxxing/LICENSE-qwen'), 'LICENSE-qwen'],
-    [path.join(tokDir, 'aiah-metal-tokenizer'), 'aiah-metal-tokenizer'],
+    [path.join(tokDir, 'aiah-metal-codec'), 'aiah-metal-codec'],
     [path.join(tokDir, 'LICENSE-llama'), 'LICENSE-llama'],
     [path.join(tokDir, 'LICENSE-smolmaxxing'), 'LICENSE-smolmaxxing'],
   ] as const) {

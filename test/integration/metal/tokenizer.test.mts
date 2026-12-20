@@ -372,7 +372,7 @@ function defineSuite(
           messages: [{ role: 'user', content: 'Select the maximum logit.' }],
         })
         const directory = mkdtempSync(
-          path.join(tmpdir(), 'aiah-metal-tokenizer-test-'),
+          path.join(tmpdir(), 'aiah-metal-codec-test-'),
         )
         const logitsPath = path.join(directory, 'sampler.bin')
         const fd = openSync(logitsPath, 'w+')

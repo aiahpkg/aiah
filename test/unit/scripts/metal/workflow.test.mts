@@ -225,7 +225,7 @@ describe('metal review runtime wiring', () => {
         'AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}"',
       )
     }
-    // llama_libs_sha key must exclude tokenizer/main.cpp so main.cpp edits reuse cached llama.cpp libs.
+    // llama_libs_sha key must exclude codec/main.cpp so main.cpp edits reuse cached llama.cpp libs.
     const llamaLibsLine = gemmaBootCombined
       .split('\n')
       .find(line => line.includes('llama_libs_sha='))

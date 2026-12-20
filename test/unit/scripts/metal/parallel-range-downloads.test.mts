@@ -838,7 +838,7 @@ describe('guest.mts hedged Layer 2 pull, single-pass SHA-256 & early Layer 1 tok
     expect(existsSync(join(outDir, '.mtp.bin.part'))).toBe(false)
   })
 
-  it('exports Layer 1 aiah-metal-tokenizer into guestCacheDir and touches AIAH_METAL_TOK_READY_FILE before Layer 2 completes', async () => {
+  it('exports Layer 1 aiah-metal-codec into guestCacheDir and touches AIAH_METAL_TOK_READY_FILE before Layer 2 completes', async () => {
     const tokenizerBytes = randomBytes(16 * 1024 + 5)
     const tokenizerSha = sha256Hex(tokenizerBytes)
     const layer0Gzip = gzipSync(
@@ -849,7 +849,7 @@ describe('guest.mts hedged Layer 2 pull, single-pass SHA-256 & early Layer 1 tok
     const layer1Gzip = gzipSync(
       buildUstarTar([
         {
-          name: 'usr/local/bin/aiah-metal-tokenizer',
+          name: 'usr/local/bin/aiah-metal-codec',
           typeFlag: '0',
           mode: 0o755,
           content: tokenizerBytes,
@@ -927,8 +927,8 @@ describe('guest.mts hedged Layer 2 pull, single-pass SHA-256 & early Layer 1 tok
       outDir,
       [
         {
-          imagePath: '/usr/local/bin/aiah-metal-tokenizer',
-          name: 'aiah-metal-tokenizer',
+          imagePath: '/usr/local/bin/aiah-metal-codec',
+          name: 'aiah-metal-codec',
           expected: tokenizerSha,
           verify: 'sha256',
         },
@@ -954,18 +954,18 @@ describe('guest.mts hedged Layer 2 pull, single-pass SHA-256 & early Layer 1 tok
     // Layer 1 tokenizer must be exported and ready BEFORE Layer 2 is even released.
     await waitForFileExists(tokReadyFile, 3000)
     expect(layer2Released).toBe(false)
-    const cachedTokPath = join(guestCacheDir, 'aiah-metal-tokenizer')
+    const cachedTokPath = join(guestCacheDir, 'aiah-metal-codec')
     expect(sha256Hex(await readFile(cachedTokPath))).toBe(tokenizerSha)
     expect((await stat(cachedTokPath)).mode & 0o777).toBe(0o755)
-    expect(exportedToCache.has('aiah-metal-tokenizer')).toBe(true)
+    expect(exportedToCache.has('aiah-metal-codec')).toBe(true)
 
     releaseLayer2()
     await pullPromise
 
     expect(sha256Hex(await readFile(join(outDir, 'mtp.bin')))).toBe(mtpSha)
-    expect(
-      sha256Hex(await readFile(join(outDir, 'aiah-metal-tokenizer'))),
-    ).toBe(tokenizerSha)
+    expect(sha256Hex(await readFile(join(outDir, 'aiah-metal-codec')))).toBe(
+      tokenizerSha,
+    )
   })
 
   it('falls back to single-stream when server returns 200 OK instead of 206', async () => {

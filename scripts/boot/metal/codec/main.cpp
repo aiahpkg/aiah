@@ -4150,14 +4150,14 @@ int main(int argc, char **argv) {
     } else if (arg == "--vocab-cache" && i + 1 < argc) {
       vocab_cache_path = argv[++i];
     } else {
-      std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
+      std::cerr << "usage: aiah-metal-codec --model MODEL.gguf "
                    "[--sampler-ipc-sock PATH] [--control-sock PATH] "
                    "[--vocab-cache PATH]\n";
       return 2;
     }
   }
   if (model_path.empty()) {
-    std::cerr << "usage: aiah-metal-tokenizer --model MODEL.gguf "
+    std::cerr << "usage: aiah-metal-codec --model MODEL.gguf "
                  "[--sampler-ipc-sock PATH] [--control-sock PATH] "
                  "[--vocab-cache PATH]\n";
     return 2;

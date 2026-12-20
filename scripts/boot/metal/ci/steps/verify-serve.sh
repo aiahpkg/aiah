@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-chmod +x "$TOK_DIR/aiah-metal-tokenizer"
+chmod +x "$TOK_DIR/aiah-metal-codec"
 pre_sig=''
 if [[ -d "$PREFIX_CACHE_DIR" ]]; then
   pre_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
@@ -14,7 +14,7 @@ serve_pidfile="$RUNNER_TEMP/metal-serve.pid"
 rm -f "$serve_pidfile"
 # Overlap tokenizer integration tests with serve.mts startup.
 (
-  AIAH_METAL_TOKENIZER_BIN="$TOK_DIR/aiah-metal-tokenizer" \
+  AIAH_METAL_TOKENIZER_BIN="$TOK_DIR/aiah-metal-codec" \
   AIAH_METAL_TOKENIZER_MODEL="$GEMMA_GUEST/model.gguf" \
     node --test test/integration/metal/tokenizer.test.mts
 ) &
@@ -27,7 +27,7 @@ if [[ -s dist/metal-serve.mjs ]]; then
 fi
 setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$(command -v node)" AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_PREFIX_CACHE_DIR="$PREFIX_CACHE_DIR" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$PREFIX_SLOTS_CACHE_DIR" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-q6k}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-0}" \
   node "$serve_entry" --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" \
-  --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
+  --tokenizer-bin "$TOK_DIR/aiah-metal-codec" --port 8403 --pidfile "$serve_pidfile" >"$RUNNER_TEMP/metal-serve.log" 2>&1 &
 pid=$!
 stop_serve() {
   local stop_pid=''
@@ -88,10 +88,10 @@ if [[ -f "$PREFIX_SLOTS_CACHE_DIR/prefix-cache-slots.json" ]]; then
 fi
 # Pre-seed aiah-metal-tok-v1-<sha256> using prepare.sh's exact path so post-publish review runs hit immediately.
 tok_stage_dir="$RUNNER_TEMP/aiah-metal-bin"
-if [[ -x "$TOK_DIR/aiah-metal-tokenizer" ]]; then
-  tok_bin_sha=$(sha256sum "$TOK_DIR/aiah-metal-tokenizer" | awk '{print $1}')
+if [[ -x "$TOK_DIR/aiah-metal-codec" ]]; then
+  tok_bin_sha=$(sha256sum "$TOK_DIR/aiah-metal-codec" | awk '{print $1}')
   mkdir -p "$tok_stage_dir"
-  cp -f "$TOK_DIR/aiah-metal-tokenizer" "$tok_stage_dir/aiah-metal-tokenizer"
+  cp -f "$TOK_DIR/aiah-metal-codec" "$tok_stage_dir/aiah-metal-codec"
   (node .vowen/scripts/cache/save.mts --key "aiah-metal-tok-v1-${tok_bin_sha}" --path "$tok_stage_dir" || true) &
   save_pids+=($!)
 fi

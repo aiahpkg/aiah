@@ -2,7 +2,7 @@
 
 The bare-metal Qwen3.5-4B guest ships pre-packed `mtp.bin` (`98.98 MB` uniform `Q6_K` default; opt-in `AIAH_METAL_MTP_QUANT=q4k_ffn` `80.73 MB` with `Q4_K` FFN `gate/up/down` + `Q6_K` attention/fc `q6k_mask=0x1f`, `q4km` `78.70 MB`, `q4k` `67.89 MB`) as
 uncompressed GHCR OCI Layer 2 (`application/vnd.oci.image.layer.v1.tar`)
-alongside `aiah-metal.elf` (Layer 0) and `aiah-metal-tokenizer` (Layer 1).
+alongside `aiah-metal.elf` (Layer 0) and `aiah-metal-codec` (Layer 1).
 
 ## Required workflow when weights change
 

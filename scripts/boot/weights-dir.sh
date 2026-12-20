@@ -21,8 +21,6 @@ if [[ $mode == metal && ${AIAH_METAL_DISABLE_DRAFT:-false} != true ]]; then
     else
       draft_size=$((128 * 1048576))
     fi
-  elif [[ -f scripts/smolmaxxing/draft.pin ]]; then
-    { read -r _; read -r _; read -r _; read -r _; read -r draft_size; } < scripts/smolmaxxing/draft.pin
   fi
 fi
 total_size=$((size + draft_size))

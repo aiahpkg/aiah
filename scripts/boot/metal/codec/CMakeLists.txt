@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(aiah_metal_tokenizer LANGUAGES C CXX)
+project(aiah_metal_codec LANGUAGES C CXX)
 
 if(NOT DEFINED LLAMA_CPP_SOURCE OR NOT EXISTS "${LLAMA_CPP_SOURCE}/CMakeLists.txt")
     message(FATAL_ERROR "Set LLAMA_CPP_SOURCE to the patched llama.cpp runtime source tree")
@@ -19,9 +19,9 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 add_subdirectory("${LLAMA_CPP_SOURCE}" llama-runtime)
 
-add_executable(aiah-metal-tokenizer main.cpp)
-target_link_libraries(aiah-metal-tokenizer PRIVATE llama-common llama)
-target_compile_features(aiah-metal-tokenizer PRIVATE cxx_std_17)
-set_target_properties(aiah-metal-tokenizer PROPERTIES
+add_executable(aiah-metal-codec main.cpp)
+target_link_libraries(aiah-metal-codec PRIVATE llama-common llama)
+target_compile_features(aiah-metal-codec PRIVATE cxx_std_17)
+set_target_properties(aiah-metal-codec PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

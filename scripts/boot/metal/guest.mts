@@ -337,7 +337,7 @@ async function fetchGhcrBlob(
 const DIRECT_OCI_LAYER_HINTS: Record<string, number> = {
   'aiah-metal.elf': 0,
   'mtp.pin.sha256': 0,
-  'usr/local/bin/aiah-metal-tokenizer': 1,
+  'usr/local/bin/aiah-metal-codec': 1,
   'mtp.bin': 2,
 }
 
@@ -1550,7 +1550,7 @@ async function commitExtractedArtifact(
   options: PullSessionOptions,
 ): Promise<void> {
   verifyArtifactContent(artifact, content)
-  const isTokenizer = artifact.name === 'aiah-metal-tokenizer'
+  const isTokenizer = artifact.name === 'aiah-metal-codec'
   const fileMode = isTokenizer ? 0o755 : 0o644
   // Export Layer 1 tokenizer into guestCacheDir and signal AIAH_METAL_TOK_READY_FILE
   // immediately as soon as Layer 1 completes, without waiting on Layer 2 mtp.bin.
@@ -1702,7 +1702,7 @@ export async function pullArtifactsFromSession(
 
   // Pull ONLY the needed layer(s):
   //   Layer 0 (~90 KB, gzip): aiah-metal.elf, mtp.pin.sha256
-  //   Layer 1 (~3 MB, gzip): usr/local/bin/aiah-metal-tokenizer
+  //   Layer 1 (~3 MB, gzip): usr/local/bin/aiah-metal-codec
   //   Layer 2 (~98.98 MB, uncompressed tar): mtp.bin (streamed in single pass)
   const primaryIndices = selectPrimaryLayerIndices(
     remaining.keys(),
@@ -1799,14 +1799,14 @@ async function resolveCachedArtifacts(
         const cachedPath = join(guestCacheDir, artifact.name)
         const content = await readFile(cachedPath)
         verifyArtifactContent(artifact, content)
-        if (artifact.name === 'aiah-metal-tokenizer') {
+        if (artifact.name === 'aiah-metal-codec') {
           await chmod(cachedPath, 0o755)
           if (tokenizerReadyFile) {
             await touchFileAtomically(tokenizerReadyFile)
           }
         }
         await beforeWrite?.()
-        if (tokenizerOnlyCache && artifact.name === 'aiah-metal-tokenizer') {
+        if (tokenizerOnlyCache && artifact.name === 'aiah-metal-codec') {
           await symlink(cachedPath, join(output, artifact.name))
         } else {
           await copyFile(cachedPath, join(output, artifact.name))
@@ -1840,8 +1840,8 @@ function buildGuestArtifacts(parsedPin: ParsedGuestPin): GuestArtifact[] {
       verify: 'sha256',
     },
     {
-      imagePath: '/usr/local/bin/aiah-metal-tokenizer',
-      name: 'aiah-metal-tokenizer',
+      imagePath: '/usr/local/bin/aiah-metal-codec',
+      name: 'aiah-metal-codec',
       expected: parsedPin.tokenizer,
       verify: 'sha256',
     },
@@ -1944,7 +1944,7 @@ async function populateGuestCache(
       if (cachedNames.has(artifact.name) || exportedNames.has(artifact.name)) {
         return
       }
-      const isTokenizer = artifact.name === 'aiah-metal-tokenizer'
+      const isTokenizer = artifact.name === 'aiah-metal-codec'
       await copyFileAtomically(
         join(output, artifact.name),
         join(guestCacheDir, artifact.name),
@@ -1974,7 +1974,7 @@ async function pullGuest(
   const isCacheable = (name: string) =>
     Boolean(guestCacheDir) &&
     (tokenizerOnlyCache
-      ? name === 'aiah-metal-tokenizer'
+      ? name === 'aiah-metal-codec'
       : name !== 'mtp.bin' && name !== 'mtp.pin.sha256')
   const cacheable = artifacts.filter(a => isCacheable(a.name))
   const uncacheable = artifacts.filter(a => !isCacheable(a.name))

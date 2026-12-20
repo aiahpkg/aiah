@@ -171,7 +171,7 @@ describe('Wave I #5: TokenizerSocketClient persistent Unix sidecar', () => {
     const snapPath = join(dir, 'warm-v2.snap')
     const kvmBin = join(dir, 'aiah-kvm')
     const devKvm = join(dir, 'dev-kvm')
-    const tokBin = join(dir, 'aiah-metal-tokenizer')
+    const tokBin = join(dir, 'aiah-metal-codec')
     writeFileSync(samplerSockPath, '')
     writeFileSync(modelPath, Buffer.alloc(4096, 0x11))
     writeFileSync(snapPath, Buffer.alloc(64, 0x22))

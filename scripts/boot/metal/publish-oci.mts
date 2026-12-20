@@ -1,7 +1,7 @@
 // Direct GHCR OCI v2 publisher for the bare-metal Aiah guest image.
 // Builds deterministic OCI layers:
 //   Layer 0 (tar+gzip, ~90 KB): kernel ELF + licenses + model.sha256 + mtp.sha256 + mtp.pin.sha256
-//   Layer 1 (tar+gzip, ~3 MB): /usr/local/bin/aiah-metal-tokenizer (skipped on HEAD hit)
+//   Layer 1 (tar+gzip, ~3 MB): /usr/local/bin/aiah-metal-codec (skipped on HEAD hit)
 //   Layer 2 (uncompressed tar, ~98.98 MB): mtp.bin (zero gzip CPU, skipped on HEAD hit)
 // Pushes config + manifest with weight-coupling annotations and emits guest.pin.
 // Uses only Node built-in modules so the publish job needs no repo checkout or Docker.
@@ -522,7 +522,7 @@ export async function buildOciImageFromGuestDir(
     readOptionalFile(join(root, 'LICENSE-gemma4')),
     readOptionalFile(join(root, 'LICENSE-olmoe')),
     readFile(join(root, 'model.sha256')),
-    readFile(join(root, 'aiah-metal-tokenizer')),
+    readFile(join(root, 'aiah-metal-codec')),
     loadMtpArtifacts(root, effectiveIncludeMtp),
   ])
   const modelSha256 = modelShaRaw.toString('utf8').trim()
@@ -554,7 +554,7 @@ export async function buildOciImageFromGuestDir(
     { name: 'usr/local/', type: 'dir', mode: 0o755 },
     { name: 'usr/local/bin/', type: 'dir', mode: 0o755 },
     {
-      name: 'usr/local/bin/aiah-metal-tokenizer',
+      name: 'usr/local/bin/aiah-metal-codec',
       content: tokenizer,
       mode: 0o755,
     },

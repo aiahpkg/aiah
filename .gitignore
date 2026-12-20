@@ -145,5 +145,5 @@ test-results/
 !/scripts/boot/metal/kernel/*.h
 !/scripts/boot/metal/kernel/*.c
 !/scripts/boot/metal/kernel/README.md
-!/scripts/boot/metal/tokenizer/CMakeLists.txt
-!/scripts/boot/metal/tokenizer/*.cpp
+!/scripts/boot/metal/codec/CMakeLists.txt
+!/scripts/boot/metal/codec/*.cpp

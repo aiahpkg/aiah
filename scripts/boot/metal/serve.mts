@@ -69,7 +69,7 @@ const USAGE_TEXT = [
   '  --repack-in-place            Repack disposable job-local /dev/shm GGUF in-place (MAP_SHARED, 0 extra RAM)',
   '  --repack-cache PATH          Reuse or atomically build a pre-repacked GGUF cache file for 0 ms repeat repack',
   '  --vocab-cache PATH           Serialized tokenizer vocab/grammar index cache for fast warm restarts',
-  '  --tokenizer-sock PATH        Attach to a persistent warm aiah-metal-tokenizer Unix control socket (with spawn fallback)',
+  '  --tokenizer-sock PATH        Attach to a persistent warm aiah-metal-codec Unix control socket (with spawn fallback)',
   '  -h, --help                   Show this help message and exit',
 ].join('\n')
 

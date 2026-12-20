@@ -37,8 +37,8 @@ tok_dir="$RUNNER_TEMP/tokenizer"
 llama_libs_dir="$RUNNER_TEMP/llama-libs"
 kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c scripts/boot/metal/kernel/q6k_tile4.h scripts/boot/metal/kernel/q4_0_repack.h | sha256sum | awk '{print $1}')"
 oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
-tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
-llama_libs_sha=$( (sha256sum scripts/smolmaxxing/runtime.pin scripts/smolmaxxing/runtime.sh patches/smolmaxxing/aiah.patch patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/tokenizer/CMakeLists.txt; find patches/smolmaxxing/includes -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | awk '{print $1}' )
+tok_key="aiah-metal-codec-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/codec.mts scripts/boot/metal/codec/CMakeLists.txt scripts/boot/metal/codec/main.cpp | sha256sum | awk '{print $1}')"
+llama_libs_sha=$( (sha256sum scripts/smolmaxxing/runtime.pin scripts/smolmaxxing/runtime.sh patches/smolmaxxing/aiah.patch patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/codec/CMakeLists.txt; find patches/smolmaxxing/includes -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | awk '{print $1}' )
 llama_libs_key="aiah-llama-libs-v1-${llama_libs_sha}"
 prefix_abi=''
 _target_family="${AIAH_METAL_MODEL_FAMILY:-}"
@@ -202,7 +202,7 @@ kvm_pid=$!
     sleep 0.01
   done
   tok_hit=$(cat "$tok_hit_file" 2>/dev/null || echo false)
-  if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-tokenizer" || ! -f "$tok_dir/LICENSE-llama" || ! -f "$tok_dir/LICENSE-smolmaxxing" ]]; then
+  if [[ "${tok_hit:-false}" != "true" || ! -x "$tok_dir/aiah-metal-codec" || ! -f "$tok_dir/LICENSE-llama" || ! -f "$tok_dir/LICENSE-smolmaxxing" ]]; then
     mkdir -p "$tok_dir"
     fast_built=false
     libs_out=$(mktemp)
@@ -210,7 +210,7 @@ kvm_pid=$!
     libs_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$libs_out" | tail -n 1)
     rm -f "$libs_out"
     if [[ "${libs_hit:-false}" == "true" && -f "$llama_libs_dir/build-main.sh" && -f "$llama_libs_dir/LICENSE-llama" ]]; then
-      if LLAMA_SRC="$llama_libs_dir/src" LLAMA_BUILD="$llama_libs_dir/build" MAIN_CPP="$PWD/scripts/boot/metal/tokenizer/main.cpp" OUT_BIN="$tok_dir/aiah-metal-tokenizer" bash "$llama_libs_dir/build-main.sh" && [[ -x "$tok_dir/aiah-metal-tokenizer" ]]; then
+      if LLAMA_SRC="$llama_libs_dir/src" LLAMA_BUILD="$llama_libs_dir/build" MAIN_CPP="$PWD/scripts/boot/metal/codec/main.cpp" OUT_BIN="$tok_dir/aiah-metal-codec" bash "$llama_libs_dir/build-main.sh" && [[ -x "$tok_dir/aiah-metal-codec" ]]; then
         cp "$llama_libs_dir/LICENSE-llama" "$tok_dir/LICENSE-llama"
         cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
         fast_built=true
@@ -222,14 +222,14 @@ kvm_pid=$!
       rm -rf -- "$llama_src" "$llama_build" "$llama_libs_dir"
       bash scripts/smolmaxxing/runtime.sh prepare "$llama_src"
       llama_src=$(realpath "$llama_src")
-      cmake -S "$PWD/scripts/boot/metal/tokenizer" -B "$llama_build" -G Ninja \
+      cmake -S "$PWD/scripts/boot/metal/codec" -B "$llama_build" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLAMA_CPP_SOURCE="$llama_src" \
         -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
         -DCMAKE_EXE_LINKER_FLAGS=-static \
         -DGGML_BLAS=OFF -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF
-      cmake --build "$llama_build" --target aiah-metal-tokenizer --parallel "$(nproc)"
-      cp "$llama_build/bin/aiah-metal-tokenizer" "$tok_dir/aiah-metal-tokenizer"
+      cmake --build "$llama_build" --target aiah-metal-codec --parallel "$(nproc)"
+      cp "$llama_build/bin/aiah-metal-codec" "$tok_dir/aiah-metal-codec"
       cp "$llama_src/LICENSE" "$tok_dir/LICENSE-llama"
       cp patches/smolmaxxing/LICENSE-smolmaxxing "$tok_dir/"
       # Stage reusable static libraries, headers, and exact compile/link commands.
@@ -237,18 +237,18 @@ kvm_pid=$!
       (cd "$llama_src" && find . \( -name '*.h' -o -name '*.hpp' -o -name '*.hh' -o -name '*.inc' \) -print0 | tar --null -T - -cf - | tar -xf - -C "$llama_libs_dir/src")
       (cd "$llama_build" && find . \( -name '*.a' -o -name '*.h' -o -name '*.hpp' \) -print0 | tar --null -T - -cf - | tar -xf - -C "$llama_libs_dir/build")
       cp "$llama_src/LICENSE" "$llama_libs_dir/LICENSE-llama"
-      LLAMA_SRC_REAL="$llama_src" LLAMA_BUILD_REAL="$(realpath "$llama_build")" MAIN_CPP_REAL="$PWD/scripts/boot/metal/tokenizer/main.cpp" OUT_SCRIPT="$llama_libs_dir/build-main.sh" node -e '
+      LLAMA_SRC_REAL="$llama_src" LLAMA_BUILD_REAL="$(realpath "$llama_build")" MAIN_CPP_REAL="$PWD/scripts/boot/metal/codec/main.cpp" OUT_SCRIPT="$llama_libs_dir/build-main.sh" node -e '
         const { execFileSync } = require("node:child_process");
         const { writeFileSync } = require("node:fs");
         const src = process.env.LLAMA_SRC_REAL;
         const bld = process.env.LLAMA_BUILD_REAL;
         const mainCpp = process.env.MAIN_CPP_REAL;
-        const cmds = execFileSync("ninja", ["-C", bld, "-t", "commands", "aiah-metal-tokenizer"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
+        const cmds = execFileSync("ninja", ["-C", bld, "-t", "commands", "aiah-metal-codec"], { encoding: "utf8" }).split(/\r?\n/).filter(Boolean);
         const compileCmd = cmds.find(c => c.includes(mainCpp) && c.includes(" -c "));
-        const linkCmd = [...cmds].reverse().find(c => c.includes("bin/aiah-metal-tokenizer") && c.includes(" -o "));
+        const linkCmd = [...cmds].reverse().find(c => c.includes("bin/aiah-metal-codec") && c.includes(" -o "));
         if (!compileCmd || !linkCmd) process.exit(1);
-        const rewrite = s => s.replaceAll(src, "$LLAMA_SRC").replaceAll(bld, "$LLAMA_BUILD").replaceAll(mainCpp, "$MAIN_CPP").replaceAll("bin/aiah-metal-tokenizer", "$OUT_BIN");
-        writeFileSync(process.env.OUT_SCRIPT, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$LLAMA_BUILD\"\nmkdir -p CMakeFiles/aiah-metal-tokenizer.dir \"$(dirname \"$OUT_BIN\")\"\n" + rewrite(compileCmd) + "\n" + rewrite(linkCmd) + "\n", { mode: 0o755 });
+        const rewrite = s => s.replaceAll(src, "$LLAMA_SRC").replaceAll(bld, "$LLAMA_BUILD").replaceAll(mainCpp, "$MAIN_CPP").replaceAll("bin/aiah-metal-codec", "$OUT_BIN");
+        writeFileSync(process.env.OUT_SCRIPT, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$LLAMA_BUILD\"\nmkdir -p CMakeFiles/aiah-metal-codec.dir \"$(dirname \"$OUT_BIN\")\"\n" + rewrite(compileCmd) + "\n" + rewrite(linkCmd) + "\n", { mode: 0o755 });
       ' || rm -f -- "$llama_libs_dir/build-main.sh"
       if [[ -f "$llama_libs_dir/build-main.sh" ]]; then
         (node .vowen/scripts/cache/save.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true) &

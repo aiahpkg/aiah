@@ -700,11 +700,11 @@ if [[ -n $fetch_pid ]]; then
     while [[ ! -f $fetch_done_file ]]; do
       if [[ -f $range0_ready && -f $udev_ready && -f $metal_dir/model.gguf ]]; then
         tok_ready=false
-        if [[ -f $tok_ready_file && -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
+        if [[ -f $tok_ready_file && -f $metal_bin_dir/aiah-metal-codec ]]; then
           tok_ready=true
-        elif [[ -f $guest_cache_ready && -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
+        elif [[ -f $guest_cache_ready && -f $metal_bin_dir/aiah-metal-codec ]]; then
           read -r _bin_hit < "$bin_hit_file" 2>/dev/null || _bin_hit=false
-          if [[ $_bin_hit == true || -x $metal_bin_dir/aiah-metal-tokenizer ]]; then
+          if [[ $_bin_hit == true || -x $metal_bin_dir/aiah-metal-codec ]]; then
             tok_ready=true
           fi
         fi
@@ -727,7 +727,7 @@ if [[ -n $fetch_pid ]]; then
               sleep 0.01
             done
           fi
-          chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer" 2>/dev/null || true
+          chmod 0755 "$metal_bin_dir/aiah-metal-codec" 2>/dev/null || true
           serve_entry="$AIAH_ROOT/scripts/boot/metal/serve.mts"
           if [[ -s $AIAH_ROOT/dist/metal-serve.mjs ]]; then
             serve_entry="$AIAH_ROOT/dist/metal-serve.mjs"
@@ -737,7 +737,7 @@ if [[ -n $fetch_pid ]]; then
           if [[ -n ${stream_progress_file:-} ]]; then
             stream_args+=(--stream-progress-file "$stream_progress_file")
           fi
-          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-tokenizer" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" ${stream_args[@]+"${stream_args[@]}"} </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
+          setsid sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_NODE="$AIAH_NODE" AIAH_METAL_KVM_BIN="$metal_kvm" AIAH_METAL_PREFIX_CACHE_DIR="$metal_prefix_cache" AIAH_METAL_PREFIX_READY_FILE="$prefix_ready_file" AIAH_METAL_PREFIX_SLOTS_CACHE_DIR="$metal_prefix_slots_cache" AIAH_METAL_PREFIX_SLOTS_READY_FILE="$prefix_slots_ready_file" AIAH_METAL_DISABLE_DRAFT="${AIAH_METAL_DISABLE_DRAFT:-}" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" AIAH_METAL_QUANT_PROFILE="${AIAH_METAL_QUANT_PROFILE:-}" AIAH_METAL_MTP_QUANT="${AIAH_METAL_MTP_QUANT:-}" AIAH_METAL_SNAPSHOT_COW="${AIAH_METAL_SNAPSHOT_COW:-}" AIAH_METAL_SNAPSHOT_SAVE="${AIAH_METAL_SNAPSHOT_SAVE:-}" AIAH_METAL_BATCH_CONCURRENCY="${AIAH_METAL_BATCH_CONCURRENCY:-}" AIAH_METAL_REPACK_TILE4="${AIAH_METAL_REPACK_TILE4:-}" AIAH_METAL_REPACK_Q4_0="${AIAH_METAL_REPACK_Q4_0:-}" AIAH_METAL_REPACK_IN_PLACE="$repack_in_place_env" AIAH_METAL_REPACK_CACHE="${AIAH_METAL_REPACK_CACHE:-}" "$AIAH_NODE" "$serve_entry" --guest-dir "$metal_dir" --port 0 --model "$metal_dir/model.gguf" --tokenizer-bin "$metal_bin_dir/aiah-metal-codec" --vocab-cache "$metal_bin_dir/vocab.cache" --context "$context" --wait-for-stage-file "$stage_ready_file" --pidfile "$metal_pidfile" ${stream_args[@]+"${stream_args[@]}"} </dev/null >"$RUNNER_TEMP/aiah-metal.log" 2>&1 &
           echo "$!" > "$early_serve_flag"
           exit 0
         fi
@@ -873,13 +873,13 @@ if [[ -n $metal_dir ]]; then
   else
     rm -f "$early_serve_flag"
     # The private weights filesystem is mounted noexec; execute tokenizer directly from RUNNER_TEMP cache dir.
-    if [[ -f $metal_bin_dir/aiah-metal-tokenizer ]]; then
-      chmod 0755 "$metal_bin_dir/aiah-metal-tokenizer"
-      metal_bin="$metal_bin_dir/aiah-metal-tokenizer"
+    if [[ -f $metal_bin_dir/aiah-metal-codec ]]; then
+      chmod 0755 "$metal_bin_dir/aiah-metal-codec"
+      metal_bin="$metal_bin_dir/aiah-metal-codec"
     else
-      metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-tokenizer.XXXXXXXX")
+      metal_bin=$(mktemp "$RUNNER_TEMP/aiah-metal-codec.XXXXXXXX")
       echo "metal_bin=$metal_bin" >> "$GITHUB_STATE"
-      install -m 0755 "$metal_dir/aiah-metal-tokenizer" "$metal_bin"
+      install -m 0755 "$metal_dir/aiah-metal-codec" "$metal_bin"
     fi
     serve_entry="$AIAH_ROOT/scripts/boot/metal/serve.mts"
     if [[ -s $AIAH_ROOT/dist/metal-serve.mjs ]]; then

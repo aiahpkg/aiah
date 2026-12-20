@@ -68,7 +68,7 @@ describe('publish-oci deterministic tar, manifest, and Layer 1 HEAD skip', () =>
     writeFileSync(join(work, 'LICENSE-smolmaxxing'), 'MIT-smol\n', 'utf8')
     writeFileSync(join(work, 'model.sha256'), `${modelSha}\n`, 'utf8')
     writeFileSync(
-      join(work, 'aiah-metal-tokenizer'),
+      join(work, 'aiah-metal-codec'),
       Buffer.from('#!/bin/sh\necho tok\n'),
     )
 
@@ -194,7 +194,7 @@ describe('publish-oci deterministic tar, manifest, and Layer 1 HEAD skip', () =>
       writeFileSync(join(dir, 'LICENSE-qwen'), 'Apache-2.0\n', 'utf8')
       writeFileSync(join(dir, 'model.sha256'), `${modelSha}\n`, 'utf8')
       writeFileSync(join(dir, 'mtp.pin.sha256'), `${mtpPinSha}\n`, 'utf8')
-      writeFileSync(join(dir, 'aiah-metal-tokenizer'), tokBytes)
+      writeFileSync(join(dir, 'aiah-metal-codec'), tokBytes)
     }
     writeFileSync(join(fullDir, 'mtp.bin'), mtpBytes)
 
@@ -388,7 +388,7 @@ describe('publish-oci deterministic tar, manifest, and Layer 1 HEAD skip', () =>
     writeFileSync(join(guestDir, 'LICENSE-smolmaxxing'), 'MIT-smol\n', 'utf8')
     writeFileSync(join(guestDir, 'model.sha256'), `${modelSha}\n`, 'utf8')
     writeFileSync(
-      join(guestDir, 'aiah-metal-tokenizer'),
+      join(guestDir, 'aiah-metal-codec'),
       Buffer.from('#!/bin/sh\necho tok\n'),
     )
     writeFileSync(join(guestDir, 'mtp.pin.sha256'), `${mtpPinSha}\n`, 'utf8')

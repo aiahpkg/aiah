@@ -72,7 +72,7 @@ describe('GHCR OCI Layer 2 mtp.bin and weight-pin coupling', () => {
       writeFile(join(dir, 'LICENSE-llama'), 'MIT-llama\n'),
       writeFile(join(dir, 'LICENSE-smolmaxxing'), 'MIT-smol\n'),
       writeFile(join(dir, 'model.sha256'), modelSha + '\n'),
-      writeFile(join(dir, 'aiah-metal-tokenizer'), '#!/bin/sh\necho tok\n'),
+      writeFile(join(dir, 'aiah-metal-codec'), '#!/bin/sh\necho tok\n'),
     ])
     if (opts.withMtp) {
       const mtp =
@@ -138,7 +138,7 @@ describe('GHCR OCI Layer 2 mtp.bin and weight-pin coupling', () => {
       'application/vnd.oci.image.layer.v1.tar+gzip',
     )
     const l1Entries = listTarEntries(gunzipSync(l1.gzipBytes!))
-    expect(l1Entries.has('usr/local/bin/aiah-metal-tokenizer')).toBe(true)
+    expect(l1Entries.has('usr/local/bin/aiah-metal-codec')).toBe(true)
 
     // Layer 2: UNCOMPRESSED tar carrying mtp.bin (zero gzip CPU; diffId === descriptor.digest)
     const l2 = built.layers[2]!
