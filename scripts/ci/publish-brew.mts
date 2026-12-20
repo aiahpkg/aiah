@@ -486,6 +486,7 @@ export const SCRIPT_META: ScriptMeta = {
     'node scripts/ci/publish-brew.mts render-formula --dry-run --json',
   ],
   json: 'native',
+  mutates: true,
 }
 
 function writeOut(value: unknown, json: boolean, human: string): void {
@@ -508,6 +509,23 @@ function main(): void {
   })
   const sub = positionals[0]
   const dryRun = values['dry-run']
+  if (!sub && dryRun) {
+    writeOut(
+      {
+        ok: true,
+        dryRun: true,
+        subcommands: [
+          'verify-release',
+          'render-formula',
+          'parse-tap',
+          'publish-tap',
+        ],
+      },
+      values.json,
+      'Dry-run publish-brew CI helper (subcommands: verify-release, render-formula, parse-tap, publish-tap).',
+    )
+    return
+  }
   if (sub === 'verify-release') {
     const res = verifyImmutableReleaseStep(process.env, { dryRun })
     writeOut(

@@ -30,6 +30,7 @@ export interface ScriptMeta {
   readonly examples?: readonly string[] | undefined
   readonly npmScript?: string | undefined
   readonly json?: 'native' | 'result' | undefined
+  readonly mutates?: boolean | undefined
   readonly passthroughArgs?: boolean | undefined
   readonly commandBoundary?: '--exec' | 'exec' | undefined
 }
@@ -44,6 +45,7 @@ export interface DescribePayload {
   readonly help?: string | undefined
   readonly examples?: readonly string[] | undefined
   readonly json?: 'native' | 'result' | undefined
+  readonly mutates?: boolean | undefined
 }
 
 export function isMainModule(url: string, entry = process.argv[1]): boolean {
@@ -68,6 +70,37 @@ export function hasBareDoubleDash(argv: readonly string[]): boolean {
 
 export function isJsonRequested(argv: readonly string[]): boolean {
   return argv.includes('--json')
+}
+
+export function isDryRunRequested(argv: readonly string[]): boolean {
+  return argv.includes('--dry-run')
+}
+
+export function handleDryRunFlag(
+  meta: ScriptMeta,
+  plan: Record<string, unknown> = {},
+  argv = process.argv.slice(2),
+  entryPath = process.argv[1],
+): boolean {
+  const controlArgs = sliceControlArgs(argv, meta)
+  if (!controlArgs.includes('--dry-run')) {
+    return false
+  }
+  const name =
+    meta.name ?? (entryPath ? path.basename(entryPath) : 'script.mts')
+  const payload = {
+    ok: true,
+    dryRun: true,
+    script: name,
+    description: meta.describe ?? '',
+    ...plan,
+  }
+  process.stdout.write(
+    isJsonRequested(controlArgs)
+      ? `${JSON.stringify(payload, null, 2)}\n`
+      : `[dry-run] ${name}: ${meta.describe ?? 'would execute mutating operation'}\n`,
+  )
+  return true
 }
 
 export function helpRequest(
@@ -107,6 +140,7 @@ export function buildDescribePayload(
       ? { examples: [...meta.examples] }
       : {}),
     ...(meta.json !== undefined ? { json: meta.json } : {}),
+    ...(meta.mutates !== undefined ? { mutates: meta.mutates } : {}),
   }
 }
 
@@ -177,6 +211,122 @@ function handleMetaQuery(
   return false
 }
 
+function stripControlJsonFlags(
+  liveArgv: readonly string[],
+  meta: ScriptMeta,
+): string[] {
+  const userArgs = liveArgv.slice(2)
+  const controlLen = sliceControlArgs(userArgs, meta).length
+  const filteredControl = userArgs
+    .slice(0, controlLen)
+    .filter(arg => arg !== '--json')
+  return [
+    ...liveArgv.slice(0, 2),
+    ...filteredControl,
+    ...userArgs.slice(controlLen),
+  ]
+}
+
+function decodeStdoutChunk(chunk: unknown, encoding?: unknown): string {
+  if (typeof chunk === 'string') {
+    return chunk
+  }
+  if (Buffer.isBuffer(chunk)) {
+    return chunk.toString(
+      typeof encoding === 'string' ? (encoding as BufferEncoding) : 'utf8',
+    )
+  }
+  if (chunk instanceof Uint8Array) {
+    return Buffer.from(
+      chunk.buffer,
+      chunk.byteOffset,
+      chunk.byteLength,
+    ).toString('utf8')
+  }
+  return String(chunk)
+}
+
+function runWithAutoJsonCapture(
+  main: () => unknown | Promise<unknown>,
+  meta: ScriptMeta,
+): Promise<{ result: unknown; capturedOutput: string }> {
+  const prevArgv = process.argv
+  const prevWrite = process.stdout.write.bind(process.stdout)
+  const chunks: string[] = []
+  if (process.argv.includes('--json')) {
+    process.argv = stripControlJsonFlags(process.argv, meta)
+  }
+  process.stdout.write = ((
+    chunk: unknown,
+    encodingOrCb?: unknown,
+    cb?: unknown,
+  ): boolean => {
+    const encoding = typeof encodingOrCb === 'string' ? encodingOrCb : undefined
+    chunks.push(decodeStdoutChunk(chunk, encoding))
+    const callback =
+      typeof encodingOrCb === 'function'
+        ? encodingOrCb
+        : typeof cb === 'function'
+          ? cb
+          : undefined
+    if (callback) {
+      ;(callback as () => void)()
+    }
+    return true
+  }) as typeof process.stdout.write
+  return Promise.resolve()
+    .then(() => main())
+    .then(result => ({ result, capturedOutput: chunks.join('').trim() }))
+    .finally(() => {
+      process.stdout.write = prevWrite
+      process.argv = prevArgv
+    })
+}
+
+async function executeAutoJsonMain(
+  main: () => unknown | Promise<unknown>,
+  meta: ScriptMeta,
+  scriptName: string,
+): Promise<void> {
+  const { result, capturedOutput } = await runWithAutoJsonCapture(main, meta)
+  const exitCode =
+    typeof result === 'number' && Number.isInteger(result)
+      ? result
+      : typeof process.exitCode === 'number'
+        ? process.exitCode
+        : 0
+  if (exitCode !== 0) {
+    process.exitCode = exitCode
+  }
+  const payload = {
+    ok: exitCode === 0,
+    script: scriptName,
+    exitCode,
+    ...(result !== undefined && typeof result !== 'number' ? { result } : {}),
+    ...(capturedOutput ? { output: capturedOutput } : {}),
+  }
+  process.stdout.write(`${JSON.stringify(payload)}\n`)
+}
+
+function reportMainError(
+  error: unknown,
+  scriptName: string,
+  wantsResultJson: boolean,
+  wantsAutoJson: boolean,
+): void {
+  const message = error instanceof Error ? error.message : String(error)
+  if (wantsResultJson) {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`)
+  } else if (wantsAutoJson) {
+    process.stdout.write(
+      `${JSON.stringify({ ok: false, script: scriptName, exitCode: 1, error: message })}\n`,
+    )
+  } else {
+    process.stderr.write(`${message}\n`)
+  }
+  process.exitCode = 1
+}
+
 export async function runMainAsync(
   main: () => unknown | Promise<unknown>,
   meta: ScriptMeta = {},
@@ -187,8 +337,17 @@ export async function runMainAsync(
   if (handleMetaQuery(controlArgs, meta, entryPath)) {
     return
   }
-  const wantsResultJson = isJsonRequested(controlArgs) && meta.json === 'result'
+  const jsonRequested = isJsonRequested(controlArgs)
+  const wantsResultJson = jsonRequested && meta.json === 'result'
+  const wantsAutoJson =
+    jsonRequested && meta.json === undefined && !meta.passthroughArgs
+  const scriptName =
+    meta.name ?? (entryPath ? path.basename(entryPath) : 'script.mts')
   try {
+    if (wantsAutoJson) {
+      await executeAutoJsonMain(main, meta, scriptName)
+      return
+    }
     const result = await main()
     if (typeof result === 'number' && Number.isInteger(result)) {
       process.exitCode = result
@@ -196,13 +355,7 @@ export async function runMainAsync(
       process.stdout.write(`${JSON.stringify(result)}\n`)
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (wantsResultJson) {
-      process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`)
-    } else {
-      process.stderr.write(`${message}\n`)
-    }
-    process.exitCode = 1
+    reportMainError(error, scriptName, wantsResultJson, wantsAutoJson)
   }
 }
 

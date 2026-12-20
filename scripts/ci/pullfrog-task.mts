@@ -1,5 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  existsSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 
@@ -87,6 +92,53 @@ export function preparePullfrogCanary(
   appendFileSync(env.GITHUB_ENV, `PULLFROG_OUTPUT_SCHEMA=${CANARY_SCHEMA}\n`)
 }
 
+export function prepareFocusedContext(
+  env: NodeJS.ProcessEnv = process.env,
+  cwd = REPO_ROOT,
+): void {
+  if (env.CONFLICT === 'true') {
+    throw new Error(
+      'Choose one mode: focused review, plain-answer smoke, or structured tool smoke.',
+    )
+  }
+  const out = execFileSync(
+    process.execPath,
+    ['scripts/pullfrog/context.mts', '--focused'],
+    { cwd, env, encoding: 'utf8' },
+  )
+  if (env.GITHUB_ENV) {
+    appendFileSync(env.GITHUB_ENV, out)
+  }
+}
+
+export function verifyPullfrogReached(
+  env: NodeJS.ProcessEnv = process.env,
+  flags: readonly string[] = [],
+  cwd = REPO_ROOT,
+): void {
+  const runnerTemp = env.RUNNER_TEMP
+  if (runnerTemp) {
+    const logPath = path.join(runnerTemp, 'aiah-serve.log')
+    if (existsSync(logPath)) {
+      const matched = readFileSync(logPath, 'utf8')
+        .split('\n')
+        .filter(line =>
+          /^  -> (?:finish_reason|first_output_ms|stream_duration_ms)=/.test(
+            line,
+          ),
+        )
+      if (matched.length > 0) {
+        process.stdout.write(`${matched.join('\n')}\n`)
+      }
+    }
+  }
+  execFileSync(
+    process.execPath,
+    ['scripts/pullfrog/check/finish-reason.mts', ...flags],
+    { cwd, env, stdio: 'inherit' },
+  )
+}
+
 export function verifyPullfrogFinishReason(
   env: NodeJS.ProcessEnv = process.env,
   flags: readonly string[] = [],
@@ -100,28 +152,56 @@ export function verifyPullfrogFinishReason(
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'CI helper for pullfrog.yml: prepare task mode prompts, tool-smoke fixtures, and ordered-read canary fixtures.',
-  help: 'Usage: node scripts/ci/pullfrog-task.mts <prepare-task|prepare-tool-smoke|prepare-canary>',
+    'CI helper for pullfrog.yml: prepare task/focused/tool-smoke/canary modes and verify finish-reason metrics.',
+  help: 'Usage: node scripts/ci/pullfrog-task.mts <prepare-task|prepare-focused|prepare-tool-smoke|prepare-canary|verify-reached> [--dry-run] [--json]',
   category: 'pullfrog',
   tags: ['ci', 'pullfrog', 'task', 'canary', 'smoke'],
+  json: 'native',
+  mutates: true,
 }
 
-function main(): void {
-  const sub = process.argv[2]
+function main(): number {
+  const rawArgs = process.argv.slice(2).filter(arg => arg !== '--')
+  const dryRun = rawArgs.includes('--dry-run')
+  const json = rawArgs.includes('--json')
+  const rest = rawArgs.filter(arg => arg !== '--dry-run' && arg !== '--json')
+  const [sub = 'prepare-task', ...extraFlags] = rest
+  if (dryRun) {
+    const payload = {
+      ok: true,
+      dryRun: true,
+      subcommand: sub,
+      flags: extraFlags,
+    }
+    process.stdout.write(
+      json
+        ? `${JSON.stringify(payload, null, 2)}\n`
+        : `[dry-run] Would run pullfrog-task subcommand: ${sub}\n`,
+    )
+    return 0
+  }
   if (sub === 'prepare-task') {
     preparePullfrogTask()
-    return
+    return 0
+  }
+  if (sub === 'prepare-focused') {
+    prepareFocusedContext()
+    return 0
   }
   if (sub === 'prepare-tool-smoke') {
     preparePullfrogToolSmoke()
-    return
+    return 0
   }
   if (sub === 'prepare-canary') {
     preparePullfrogCanary()
-    return
+    return 0
+  }
+  if (sub === 'verify-reached') {
+    verifyPullfrogReached(process.env, extraFlags)
+    return 0
   }
   throw new Error(
-    `Unknown subcommand "${sub ?? ''}". Expected prepare-task, prepare-tool-smoke, or prepare-canary.`,
+    `Unknown subcommand "${sub}". Expected prepare-task, prepare-focused, prepare-tool-smoke, prepare-canary, or verify-reached.`,
   )
 }
 

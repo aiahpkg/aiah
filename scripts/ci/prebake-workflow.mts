@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   accessSync,
   appendFileSync,
@@ -155,30 +156,119 @@ export function publishPrebakeImage(
   return runtime
 }
 
-export const SCRIPT_META: ScriptMeta = {
-  describe:
-    'CI helper for smolmaxxing-prebake.yml: verify cached runtime/validation state and publish GHCR runtime images.',
-  help: 'Usage: node scripts/ci/prebake-workflow.mts <verify-runtime|verify-validation|publish>',
-  category: 'release',
-  tags: ['ci', 'prebake', 'smolmaxxing', 'docker', 'ghcr'],
+export function computePrebakeBuildKey(
+  env: NodeJS.ProcessEnv = process.env,
+  root = REPO_ROOT,
+): string {
+  const image =
+    env.ImageVersion ||
+    `run-${env.GITHUB_RUN_ID ?? '0'}-${env.GITHUB_RUN_ATTEMPT ?? '0'}`
+  const submoduleSha = execFileSync(
+    'git',
+    ['rev-parse', ':upstream/smolmaxxing'],
+    {
+      cwd: root,
+      encoding: 'utf8',
+    },
+  ).trim()
+  const payload =
+    [
+      env.INPUTS ?? '',
+      submoduleSha,
+      env.RUNNER_OS ?? '',
+      env.RUNNER_ARCH ?? '',
+      env.ImageOS || 'unknown',
+      image,
+    ].join('\n') + '\n'
+  const key = createHash('sha256').update(payload).digest('hex')
+  writeOutputs(env.GITHUB_OUTPUT, { key })
+  return key
 }
 
-function main(): void {
-  const sub = process.argv[2]
+export function verifyPriorRecoveryPackage(
+  env: NodeJS.ProcessEnv = process.env,
+  root = REPO_ROOT,
+): { usable: boolean; key?: string | undefined } {
+  const matchedKey = env.MATCHED_KEY ?? ''
+  if (matchedKey && prebakeRuntimeIsValid(root)) {
+    writeOutputs(env.GITHUB_OUTPUT, { usable: 'true', key: matchedKey })
+    return { usable: true, key: matchedKey }
+  }
+  rmSync(path.join(root, 'prebake'), { recursive: true, force: true })
+  writeOutputs(env.GITHUB_OUTPUT, { usable: 'false' })
+  return { usable: false }
+}
+
+export function verifyPriorValidationRecovery(
+  env: NodeJS.ProcessEnv = process.env,
+  root = REPO_ROOT,
+): { usable: boolean; key?: string | undefined } {
+  const matchedKey = env.MATCHED_KEY ?? ''
+  const verifiedKey = env.VERIFIED_KEY ?? ''
+  const recordPath = path.join(root, 'verified-prebake')
+  if (
+    matchedKey &&
+    existsSync(recordPath) &&
+    readFileSync(recordPath, 'utf8').trim() === verifiedKey
+  ) {
+    writeOutputs(env.GITHUB_OUTPUT, { usable: 'true', key: matchedKey })
+    return { usable: true, key: matchedKey }
+  }
+  rmSync(recordPath, { recursive: true, force: true })
+  writeOutputs(env.GITHUB_OUTPUT, { usable: 'false' })
+  return { usable: false }
+}
+
+export const SCRIPT_META: ScriptMeta = {
+  describe:
+    'CI helper for smolmaxxing-prebake.yml: compute build keys, verify cached/recovery runtime and validation state, and publish GHCR runtime images.',
+  help: 'Usage: node scripts/ci/prebake-workflow.mts <compute-build-key|verify-recovery|verify-runtime|verify-validation-recovery|verify-validation|publish> [--dry-run] [--json]',
+  category: 'release',
+  tags: ['ci', 'prebake', 'smolmaxxing', 'docker', 'ghcr'],
+  json: 'native',
+  mutates: true,
+}
+
+function main(): number {
+  const rawArgs = process.argv.slice(2).filter(arg => arg !== '--')
+  const dryRun = rawArgs.includes('--dry-run')
+  const json = rawArgs.includes('--json')
+  const sub = rawArgs.find(arg => !arg.startsWith('-')) ?? 'compute-build-key'
+  if (dryRun) {
+    const payload = { ok: true, dryRun: true, subcommand: sub }
+    process.stdout.write(
+      json
+        ? `${JSON.stringify(payload, null, 2)}\n`
+        : `[dry-run] Would run prebake-workflow subcommand: ${sub}\n`,
+    )
+    return 0
+  }
+  if (sub === 'compute-build-key') {
+    computePrebakeBuildKey()
+    return 0
+  }
+  if (sub === 'verify-recovery') {
+    verifyPriorRecoveryPackage()
+    return 0
+  }
   if (sub === 'verify-runtime') {
     verifyRestoredRuntime()
-    return
+    return 0
+  }
+  if (sub === 'verify-validation-recovery') {
+    verifyPriorValidationRecovery()
+    return 0
   }
   if (sub === 'verify-validation') {
     verifyCachedValidation()
-    return
+    return 0
   }
   if (sub === 'publish') {
     publishPrebakeImage()
-    return
+    return 0
   }
   throw new Error(
-    `Unknown subcommand "${sub ?? ''}". Expected verify-runtime, verify-validation, or publish.`,
+    `Unknown subcommand "${sub}". Expected compute-build-key, verify-recovery, verify-runtime, verify-validation-recovery, verify-validation, or publish.`,
   )
 }
 

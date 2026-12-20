@@ -10,9 +10,12 @@ import type { ScriptMeta } from '../../_shared/cli.mts'
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Check, update, or initialize pinned upstream reference submodules.',
-  help: 'Usage: node scripts/update/submodule/pins.mts [check|update|init] [name...]',
-  category: 'util',
+  help: 'Usage: pnpm run update:pins -- [check|update|init] [name...] [--dry-run] [--json]',
+  category: 'vowen',
   tags: ['update', 'submodule', 'pins', 'upstream'],
+  npmScript: 'update:pins',
+  json: 'native',
+  mutates: true,
 }
 
 const specs = [
@@ -70,7 +73,13 @@ function git(...args: string[]) {
 // oxlint-disable-next-line complexity -- top-level submodule pin updater wrapped for --describe support.
 function runSubmodulePins(argv: readonly string[]): void {
   process.chdir(fileURLToPath(new URL('../../../', import.meta.url)))
-  const [mode = 'check', ...names] = argv
+  const normalized = argv.filter(arg => arg !== '--')
+  const dryRun = normalized.includes('--dry-run')
+  const json = normalized.includes('--json')
+  const positionals = normalized.filter(
+    arg => arg !== '--dry-run' && arg !== '--json',
+  )
+  const [mode = 'check', ...names] = positionals
   assert(
     ['check', 'update', 'init'].includes(mode),
     'Use check, update or init, optionally followed by reference names',
@@ -79,6 +88,23 @@ function runSubmodulePins(argv: readonly string[]): void {
     names.every(name => specs.some(([id]) => id === name)),
     'Unknown reference name',
   )
+  if (dryRun) {
+    const selected = specs
+      .filter(([id]) => !names.length || names.includes(id!))
+      .map(([id, repo]) => ({ name: id, repo }))
+    const payload = {
+      ok: true,
+      dryRun: true,
+      mode,
+      selected,
+    }
+    process.stdout.write(
+      json
+        ? `${JSON.stringify(payload, null, 2)}\n`
+        : `[dry-run] Would run submodule pins mode=${mode} for ${selected.map(s => s.name).join(', ')}\n`,
+    )
+    return
+  }
   for (const [name, repo, prefix, major, files] of specs) {
     if (!name || !repo || prefix === undefined || !files) {
       continue

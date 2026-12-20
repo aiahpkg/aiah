@@ -9,7 +9,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
@@ -115,11 +115,18 @@ export async function submitRepairReplacement(
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'CI helper for ship-repair.yml: run scoped OpenCode v2 agent with 180s deadline and materialize replacement patch.',
-  help: 'Usage: node scripts/ci/ship-repair-submit.mts',
+  help: 'Usage: node scripts/ci/ship-repair-submit.mts [--dry-run] [--json]',
   category: 'ship',
   tags: ['ci', 'ship', 'repair', 'opencode'],
+  json: 'native',
+  mutates: true,
 }
 
 if (isMainModule(import.meta.url)) {
-  void runMain(() => submitRepairReplacement(), SCRIPT_META)
+  void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return submitRepairReplacement()
+  }, SCRIPT_META)
 }

@@ -12,10 +12,12 @@ import {
 
 export const SCRIPT_META = {
   describe: 'Generate or update the repository coverage SVG badge.',
-  help: 'Usage: pnpm run coverage:badge [coverage-summary.json]',
+  help: 'Usage: pnpm run coverage:badge [coverage-summary.json] [--dry-run] [--json]',
   category: 'test',
   tags: ['coverage', 'badge', 'svg'],
   npmScript: 'coverage:badge',
+  json: 'native',
+  mutates: true,
 } as const
 
 interface LineCounts {
@@ -85,7 +87,7 @@ function readLocalVersion(root: string): string {
 }
 
 export function main(args: string[], root = process.cwd()): void {
-  const normalized = args[0] === '--' ? args.slice(1) : args
+  const normalized = args.filter(arg => arg !== '--')
   if (
     normalized.includes('--describe') ||
     normalized.includes('-h') ||
@@ -100,6 +102,8 @@ export function main(args: string[], root = process.cwd()): void {
       tags: [...SCRIPT_META.tags],
       npmScript: SCRIPT_META.npmScript,
       help: SCRIPT_META.help,
+      json: SCRIPT_META.json,
+      mutates: SCRIPT_META.mutates,
     }
     const text = normalized.includes('--describe')
       ? SCRIPT_META.describe
@@ -107,17 +111,79 @@ export function main(args: string[], root = process.cwd()): void {
     process.stdout.write(`${json ? JSON.stringify(payload) : text}\n`)
     return
   }
-  if (normalized.length > 1 || normalized[0]?.startsWith('-')) {
+  const dryRun = normalized.includes('--dry-run')
+  const json = normalized.includes('--json')
+  const positionals = normalized.filter(
+    arg => arg !== '--dry-run' && arg !== '--json',
+  )
+  if (positionals.length > 1 || positionals[0]?.startsWith('-')) {
     throw new Error(
-      'Usage: node .vowen/scripts/coverage/badge.mts [coverage-summary.json]',
+      'Usage: node .vowen/scripts/coverage/badge.mts [coverage-summary.json] [--dry-run] [--json]',
     )
   }
-  updateCoverageBadge(root, normalized[0] ?? 'coverage/coverage-summary.json')
+  const reportPath = positionals[0] ?? 'coverage/coverage-summary.json'
+  if (dryRun) {
+    const result = {
+      ok: true,
+      dryRun: true,
+      verdict: 'dry-run',
+      reportPath,
+      badgePath: BADGE_ASSET_PATH,
+      readmePath: 'README.md',
+      errors: [],
+    }
+    process.stdout.write(
+      json
+        ? `${JSON.stringify(result, null, 2)}\n`
+        : `[dry-run] Would update ${BADGE_ASSET_PATH} and README.md from ${reportPath}.\n`,
+    )
+    return
+  }
+  updateCoverageBadge(root, reportPath)
+  if (json) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          ok: true,
+          dryRun: false,
+          verdict: 'updated',
+          reportPath,
+          badgePath: BADGE_ASSET_PATH,
+          readmePath: 'README.md',
+          errors: [],
+        },
+        null,
+        2,
+      )}\n`,
+    )
+  }
 }
 
 if (
   process.argv[1] &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
-  main(process.argv.slice(2))
+  const cliArgs = process.argv.slice(2)
+  try {
+    main(cliArgs)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (cliArgs.includes('--json')) {
+      process.stdout.write(
+        `${JSON.stringify(
+          {
+            ok: false,
+            dryRun: cliArgs.includes('--dry-run'),
+            verdict: 'fail',
+            errors: [message],
+          },
+          null,
+          2,
+        )}\n`,
+      )
+    } else {
+      process.stderr.write(`${message}\n`)
+    }
+    process.exitCode = 1
+  }
 }

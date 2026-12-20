@@ -54,13 +54,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
-            curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          else
-            curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
-              || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          fi | tar -xz --strip-components=1 --wildcards \
-            '*/.github/actions/prepare-gemma' '*/.vowen' '*/scripts' '*/src' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/prepare-gemma' '*/.vowen' '*/scripts' '*/src' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
       - id: gemma
         uses: ./.github/actions/prepare-gemma
@@ -104,13 +98,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
-            curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          else
-            curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
-              || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          fi | tar -xz --strip-components=1 --wildcards \
-            '*/scripts' '*/src' '*/.vowen' '*/.github/actions/vowen' '*/package.json'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/scripts' '*/src' '*/.vowen' '*/.github/actions/vowen' '*/package.json'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
@@ -146,13 +134,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
-            curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          else
-            curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
-              || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          fi | tar -xz --strip-components=1 --wildcards \
-            '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/test/integration/metal' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/test/integration/metal' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Prepare virtualization, caches, release guest, and optional reference server
@@ -185,17 +167,7 @@ jobs:
             scripts/boot/metal/check/http-batch-live.mts --guest-dir "$GEMMA_GUEST" --model "$GEMMA_GUEST/model.gguf" --tokenizer-bin "$TOK_DIR/aiah-metal-tokenizer"
       - name: Stage the tested guest
         if: inputs.sweep == 'publish-metal'
-        run: |
-          mkdir "$RUNNER_TEMP/guest-release"
-          cp "$GEMMA_GUEST/aiah-metal.elf" LICENSE patches/smolmaxxing/LICENSE-qwen "$RUNNER_TEMP/guest-release/"
-          cp "$TOK_DIR/aiah-metal-tokenizer" "$TOK_DIR/LICENSE-llama" "$TOK_DIR/LICENSE-smolmaxxing" "$RUNNER_TEMP/guest-release/"
-          sed -n '4p' scripts/smolmaxxing/model.pin > "$RUNNER_TEMP/guest-release/model.sha256"
-          sha256sum scripts/smolmaxxing/mtp.pin | awk '{print $1}' > "$RUNNER_TEMP/guest-release/mtp.pin.sha256"
-          if [[ "${CAN_REUSE_MTP:-false}" == "true" && -s "$RUNNER_TEMP/mtp-layer2.json" ]]; then
-            cp "$RUNNER_TEMP/mtp-layer2.json" "$RUNNER_TEMP/guest-release/mtp-layer2.json"
-          else
-            cp "$GEMMA_GUEST/mtp.bin" "$RUNNER_TEMP/guest-release/"
-          fi
+        run: node scripts/ci/gemma-boot-steps.mts stage-guest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.sweep == 'publish-metal'
         with:
@@ -250,13 +222,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
-            curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          else
-            curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
-              || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          fi | tar -xz --strip-components=1 --wildcards \
-            '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Build aiah-kvm, MoE guest ELF, extract llama-server, and fetch OLMoE-1B-7B GGUF
         env:
@@ -264,16 +230,7 @@ jobs:
         shell: bash
         run: node scripts/boot/metal/ci/workflow-steps.mts prepare-moe
       - name: Run OLMoE-1B-7B bare-metal 0-ULP parity and throughput check
-        run: |
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
-            scripts/boot/metal/check/moe.mts \
-            --guest-dir "$MOE_GUEST" \
-            --model "$MOE_GUEST/model.gguf" \
-            --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
-            --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
-            --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
-            --prompt "The capital of France is" \
-            --count 32
+        run: node scripts/ci/gemma-boot-steps.mts run-moe-check
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''
         run: |
@@ -297,13 +254,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then
-            curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          else
-            curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null \
-              || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"
-          fi | tar -xz --strip-components=1 --wildcards \
-            '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Build aiah-kvm, Gemma 4 guest ELF, extract llama-server, and fetch Gemma 4 E2B GGUF
         env:
@@ -311,17 +262,7 @@ jobs:
         shell: bash
         run: node scripts/boot/metal/ci/workflow-steps.mts prepare-gemma4
       - name: Run Gemma 4 E2B bare-metal 0-ULP parity and throughput check
-        run: |
-          sudo runuser -u "$USER" -g kvm -- env AIAH_REQUIRE_KVM=true AIAH_METAL_VCPUS=4 AIAH_METAL_KVM_BIN="$AIAH_METAL_KVM_BIN" AIAH_METAL_MODEL_FAMILY="${AIAH_METAL_MODEL_FAMILY:-}" GITHUB_STEP_SUMMARY="${GITHUB_STEP_SUMMARY:-}" RUNNER_TEMP="${RUNNER_TEMP:-}" "$(command -v node)" \
-            scripts/boot/metal/check/gemma4.mts \
-            --guest-dir "$GEMMA4_GUEST" \
-            --model "$GEMMA4_GUEST/model.gguf" \
-            --llama-server "$RUNNER_TEMP/runtime/usr/local/bin/llama-server" \
-            --llama-loader "$RUNNER_TEMP/runtime/lib64/ld-linux-x86-64.so.2" \
-            --llama-lib-path "$RUNNER_TEMP/runtime/lib/x86_64-linux-gnu" \
-            --prompt "The capital of France is" \
-            --ignore-eos \
-            --count 32
+        run: node scripts/ci/gemma-boot-steps.mts run-gemma4-check
       - name: Release the job's weight mount
         if: always() && env.WEIGHTS_DIR != ''
         run: |
@@ -343,16 +284,9 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Check Intel AMX-INT8 silicon & allocate weight directory
-        run: |
-          bash scripts/boot/tune-runner.sh || true
-          flags=$(grep -m1 '^flags' /proc/cpuinfo || true)
-          has_amx_tile=false
-          has_amx_int8=false
-          if [[ " $flags " == *" amx_tile "* ]]; then has_amx_tile=true; fi
-          if [[ " $flags " == *" amx_int8 "* ]]; then has_amx_int8=true; fi
-          echo "amx_tile=$has_amx_tile amx_int8=$has_amx_int8 runner=${{ inputs.amx_runner || 'ubuntu-24.04' }} quant=${AIAH_METAL_QUANT_PROFILE}"
-          echo "HAS_AMX_SILICON=$([[ $has_amx_tile == true && $has_amx_int8 == true ]] && echo true || echo false)" >> "$GITHUB_ENV"
-          echo "WEIGHTS_DIR=$(bash scripts/boot/weights-dir.sh "$RUNNER_TEMP" 2048 metal)" >> "$GITHUB_ENV"
+        env:
+          AMX_RUNNER: ${{ inputs.amx_runner || 'ubuntu-24.04' }}
+        run: node scripts/ci/gemma-boot-steps.mts check-amx-silicon
       - name: Build AMX-INT8 bare-metal ELF, audit tile4 disassembly, and compile aiah-kvm
         run: node scripts/boot/metal/ci/workflow-steps.mts amx-build
       - name: Run live Intel AMX-INT8 KVM verification (--repack-tile4)

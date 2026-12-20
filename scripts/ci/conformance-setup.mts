@@ -15,7 +15,7 @@ import {
 import path from 'node:path'
 import process from 'node:process'
 
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 
@@ -123,11 +123,18 @@ export function runConformanceSetup(
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'CI helper for ci.yml llama-cpp-conformance: stage uv, setup e2e fixtures, normalize cache symlinks, and save cache.',
-  help: 'Usage: node scripts/ci/conformance-setup.mts',
+  help: 'Usage: node scripts/ci/conformance-setup.mts [--dry-run] [--json]',
   category: 'setup',
   tags: ['ci', 'conformance', 'llama', 'python', 'cache'],
+  json: 'native',
+  mutates: true,
 }
 
 if (isMainModule(import.meta.url)) {
-  void runMain(() => runConformanceSetup(), SCRIPT_META)
+  void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return runConformanceSetup()
+  }, SCRIPT_META)
 }

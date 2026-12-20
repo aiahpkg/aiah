@@ -188,6 +188,7 @@ export const SCRIPT_META: ScriptMeta = {
     'node scripts/ci/release-github.mts create-release --dry-run --json',
   ],
   json: 'native',
+  mutates: true,
 }
 
 function main(): void {
@@ -203,6 +204,19 @@ function main(): void {
     allowPositionals: true,
   })
   const sub = positionals[0]
+  if (!sub && values['dry-run']) {
+    const payload = {
+      ok: true,
+      dryRun: true,
+      subcommands: ['resolve-target', 'create-release'],
+    }
+    process.stdout.write(
+      values.json
+        ? `${JSON.stringify(payload, null, 2)}\n`
+        : 'Dry-run release-github CI helper (subcommands: resolve-target, create-release).\n',
+    )
+    return
+  }
   if (sub === 'resolve-target') {
     const target = resolveReleaseTarget(
       process.env,

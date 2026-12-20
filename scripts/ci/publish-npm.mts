@@ -277,6 +277,7 @@ export const SCRIPT_META: ScriptMeta = {
     'node scripts/ci/publish-npm.mts tag-release --dry-run --json',
   ],
   json: 'native',
+  mutates: true,
 }
 
 async function main(): Promise<void> {
@@ -292,6 +293,19 @@ async function main(): Promise<void> {
     allowPositionals: true,
   })
   const sub = positionals[0]
+  if (!sub && values['dry-run']) {
+    const payload = {
+      ok: true,
+      dryRun: true,
+      subcommands: ['publish', 'tag-release'],
+    }
+    process.stdout.write(
+      values.json
+        ? `${JSON.stringify(payload, null, 2)}\n`
+        : 'Dry-run publish-npm CI helper (subcommands: publish, tag-release).\n',
+    )
+    return
+  }
   if (sub === 'publish') {
     const summary = values['dry-run']
       ? buildPublishPlan(process.env, REPO_ROOT, true)

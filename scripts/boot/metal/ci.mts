@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
@@ -57,10 +57,33 @@ export interface MetalAbDelta {
   readonly regressed: boolean
 }
 
+export const DEFAULT_METAL_AB_LEDGER_PATH = '.cache/aiah/metal-ab-ledger.json'
+
+export interface MetalAbLedgerEntry {
+  readonly sha: string
+  readonly treeSha: string
+  readonly runId: string
+  readonly isa: string
+  readonly quantProfile?: string | undefined
+  readonly metrics: MetalBenchMetrics
+  readonly ok: boolean
+  readonly recordedAt: string
+}
+
+export interface MetalAbLedger {
+  readonly schemaVersion: 1
+  readonly entries: readonly MetalAbLedgerEntry[]
+}
+
 export interface MetalAbResult {
   readonly ok: boolean
   readonly dryRun: boolean
   readonly maxRegressionPct: number
+  readonly samples?: number | undefined
+  readonly ledgerPath?: string | undefined
+  readonly ledgerHit?: boolean | undefined
+  readonly skippedRetest?: boolean | undefined
+  readonly headSamples?: readonly MetalBenchMetrics[] | undefined
   readonly base: MetalBenchMetrics
   readonly head: MetalBenchMetrics
   readonly deltas: readonly MetalAbDelta[]
@@ -546,15 +569,17 @@ function pickReviewRunId(
   root: string,
   options: {
     readonly expectedQuant?: string | undefined
-    readonly excludeRunId?: string | undefined
+    readonly excludeRunIds?: ReadonlySet<string> | undefined
   } = {},
 ): string | undefined {
   const expectedQuant = (
     options.expectedQuant ?? DEFAULT_QUANT_PROFILE
   ).toLowerCase()
-  const candidates = options.excludeRunId
-    ? successful.filter(r => String(r.databaseId) !== options.excludeRunId)
-    : successful
+  const excluded = options.excludeRunIds
+  const candidates =
+    excluded && excluded.size > 0
+      ? successful.filter(r => !excluded.has(String(r.databaseId)))
+      : successful
   const byTitle = candidates.find(r =>
     titleMatchesReviewQuant(r.displayTitle ?? '', expectedQuant),
   )
@@ -613,7 +638,7 @@ function resolveDefaultAbBase(
       r => r.conclusion === 'success' && typeof r.databaseId === 'number',
     )
     const chosenId = pickReviewRunId(successful, runCmd, root, {
-      excludeRunId,
+      excludeRunIds: excludeRunId ? new Set([excludeRunId]) : undefined,
     })
     if (chosenId) {
       return chosenId
@@ -683,7 +708,7 @@ function findCompletedReviewRunId(
   workflow: string,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
-  excludeRunId?: string,
+  excludeRunIds?: ReadonlySet<string>,
 ): string | undefined {
   const refFlag = /^[0-9a-f]{40}$/i.test(refOrId) ? '--commit' : '--branch'
   const out = runCmd(
@@ -712,7 +737,7 @@ function findCompletedReviewRunId(
   const successful = runs.filter(
     r => r.conclusion === 'success' && typeof r.databaseId === 'number',
   )
-  return pickReviewRunId(successful, runCmd, root, { excludeRunId })
+  return pickReviewRunId(successful, runCmd, root, { excludeRunIds })
 }
 
 function pollDispatchedRunId(
@@ -760,7 +785,7 @@ function resolveRunId(
   dispatch: boolean,
   runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
   root: string,
-  excludeRunId?: string,
+  excludeRunIds?: ReadonlySet<string>,
 ): { runId: string; dispatched: boolean } {
   if (/^\d+$/.test(refOrId)) {
     return { runId: refOrId, dispatched: false }
@@ -770,7 +795,7 @@ function resolveRunId(
     workflow,
     runCmd,
     root,
-    dispatch ? excludeRunId : undefined,
+    dispatch ? excludeRunIds : undefined,
   )
   if (existing) {
     return { runId: existing, dispatched: false }
@@ -829,7 +854,7 @@ function resolveAbRunPair(params: {
     dispatch,
     runCmd,
     root,
-    baseResolved.runId,
+    new Set([baseResolved.runId]),
   )
   if (!params.base && !dispatch && baseResolved.runId === headResolved.runId) {
     const priorBase = resolveDefaultAbBase(
@@ -845,43 +870,307 @@ function resolveAbRunPair(params: {
   return { base: baseResolved, head: headResolved }
 }
 
-export function runMetalAb(
-  options: {
-    readonly base?: string | undefined
-    readonly head?: string | undefined
-    readonly root?: string | undefined
-    readonly workflow?: string | undefined
-    readonly dispatch?: boolean | undefined
-    readonly maxRegressionPct?: number | undefined
-    readonly dryRun?: boolean | undefined
-  } = {},
-  deps: MetalCiDeps = {},
-): MetalAbResult {
-  const root = options.root ?? REPO_ROOT
-  const workflow = options.workflow ?? 'gemma-boot.yml'
-  const maxRegressionPct =
-    options.maxRegressionPct ?? DEFAULT_MAX_REGRESSION_PCT
-  const runCmd = deps.runCmd ?? defaultRunCmd
-
-  if (options.dryRun) {
-    const baseRef = options.base ?? 'origin/main'
-    const headRef = options.head ?? 'HEAD'
-    return {
-      ok: true,
-      dryRun: true,
-      maxRegressionPct,
-      base: { runId: baseRef, isa: 'dry-run' },
-      head: { runId: headRef, isa: 'dry-run' },
-      deltas: [],
-      errors: [],
-    }
+function medianOf(values: readonly number[]): number | undefined {
+  if (values.length === 0) {
+    return undefined
   }
+  const sorted = [...values].toSorted((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  const raw =
+    sorted.length % 2 === 1
+      ? sorted[mid]!
+      : (sorted[mid - 1]! + sorted[mid]!) / 2
+  return round2(raw)
+}
 
-  const { base: baseResolved, head: headResolved } = resolveAbRunPair({
-    base: options.base,
-    head: options.head,
+export function aggregateMedianMetrics(
+  samples: readonly MetalBenchMetrics[],
+): MetalBenchMetrics {
+  if (samples.length === 0) {
+    throw new Error('Cannot aggregate empty MetalBenchMetrics samples.')
+  }
+  if (samples.length === 1) {
+    return samples[0]!
+  }
+  const first = samples[0]!
+  const pickNums = (
+    getter: (m: MetalBenchMetrics) => number | undefined,
+  ): number[] =>
+    samples
+      .map(getter)
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  return {
+    runId: samples.map(s => s.runId).join(','),
+    isa: first.isa,
+    ...(first.cloud !== undefined ? { cloud: first.cloud } : {}),
+    ...(first.quantProfile !== undefined
+      ? { quantProfile: first.quantProfile }
+      : {}),
+    ...(medianOf(pickNums(m => m.prefillTokS)) !== undefined
+      ? { prefillTokS: medianOf(pickNums(m => m.prefillTokS)) }
+      : {}),
+    ...(medianOf(pickNums(m => m.decodeTokS)) !== undefined
+      ? { decodeTokS: medianOf(pickNums(m => m.decodeTokS)) }
+      : {}),
+    ...(medianOf(pickNums(m => m.overallTokS)) !== undefined
+      ? { overallTokS: medianOf(pickNums(m => m.overallTokS)) }
+      : {}),
+    ...(medianOf(pickNums(m => m.ttftMs)) !== undefined
+      ? { ttftMs: medianOf(pickNums(m => m.ttftMs)) }
+      : {}),
+    ...(medianOf(pickNums(m => m.bootMs)) !== undefined
+      ? { bootMs: medianOf(pickNums(m => m.bootMs)) }
+      : {}),
+    ...(medianOf(pickNums(m => m.totalMs)) !== undefined
+      ? { totalMs: medianOf(pickNums(m => m.totalMs)) }
+      : {}),
+  }
+}
+
+export function readMetalAbLedger(ledgerPath: string): MetalAbLedger {
+  if (!existsSync(ledgerPath)) {
+    return { schemaVersion: 1, entries: [] }
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8')) as {
+      schemaVersion?: unknown
+      entries?: unknown
+    }
+    if (parsed.schemaVersion === 1 && Array.isArray(parsed.entries)) {
+      return {
+        schemaVersion: 1,
+        entries: parsed.entries as MetalAbLedgerEntry[],
+      }
+    }
+  } catch {
+    // Ignore malformed ledger and reinitialize cleanly.
+  }
+  return { schemaVersion: 1, entries: [] }
+}
+
+export function writeMetalAbLedger(
+  ledgerPath: string,
+  entry: MetalAbLedgerEntry,
+): MetalAbLedger {
+  const current = readMetalAbLedger(ledgerPath)
+  const filtered = current.entries.filter(
+    e =>
+      !(
+        e.treeSha === entry.treeSha &&
+        e.isa === entry.isa &&
+        e.quantProfile === entry.quantProfile
+      ),
+  )
+  const next: MetalAbLedger = {
+    schemaVersion: 1,
+    entries: [...filtered, entry].slice(-200),
+  }
+  mkdirSync(path.dirname(ledgerPath), { recursive: true })
+  writeFileSync(ledgerPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8')
+  return next
+}
+
+export function findLedgerMatch(
+  ledger: MetalAbLedger,
+  treeSha: string | undefined,
+  isa?: string,
+): MetalAbLedgerEntry | undefined {
+  if (!treeSha) {
+    return undefined
+  }
+  return ledger.entries
+    .toReversed()
+    .find(e => e.treeSha === treeSha && (!isa || e.isa === isa))
+}
+
+function tryResolveGitShas(
+  refOrId: string,
+  runCmd: (cmd: string, args: readonly string[], cwd: string) => string,
+  root: string,
+): { sha?: string; treeSha?: string } {
+  if (/^\d+$/.test(refOrId)) {
+    return {}
+  }
+  try {
+    const sha = runCmd('git', ['rev-parse', `${refOrId}^{commit}`], root)
+    const treeSha = runCmd('git', ['rev-parse', `${refOrId}^{tree}`], root)
+    if (/^[0-9a-f]{40}$/i.test(sha) && /^[0-9a-f]{40}$/i.test(treeSha)) {
+      return { sha, treeSha }
+    }
+  } catch {
+    // Non-local ref or run ID; skip git tree lookup.
+  }
+  return {}
+}
+
+function collectHeadSampleMetrics(params: {
+  readonly headTarget: string
+  readonly baseRunId: string
+  readonly firstHead: { runId: string; dispatched: boolean }
+  readonly firstMetrics: MetalBenchMetrics
+  readonly samples: number
+  readonly workflow: string
+  readonly dispatch: boolean
+  readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
+  readonly root: string
+}): MetalBenchMetrics[] {
+  const {
+    headTarget,
+    baseRunId,
+    firstHead,
+    firstMetrics,
+    samples,
     workflow,
-    dispatch: Boolean(options.dispatch),
+    dispatch,
+    runCmd,
+    root,
+  } = params
+  const collected: MetalBenchMetrics[] = [firstMetrics]
+  const seenIds = new Set<string>([firstHead.runId])
+  const excludedIds = new Set<string>([baseRunId, firstHead.runId])
+  for (let i = 1; i < samples; i += 1) {
+    let nextRunId: string | undefined
+    if (dispatch) {
+      const resolved = resolveRunId(
+        headTarget,
+        workflow,
+        true,
+        runCmd,
+        root,
+        excludedIds,
+      )
+      if (resolved.dispatched) {
+        runCmd('gh', ['run', 'watch', resolved.runId, '--exit-status'], root)
+      }
+      nextRunId = resolved.runId
+    } else if (!/^\d+$/.test(headTarget)) {
+      nextRunId = findCompletedReviewRunId(
+        headTarget,
+        workflow,
+        runCmd,
+        root,
+        excludedIds,
+      )
+    }
+    if (!nextRunId || seenIds.has(nextRunId)) {
+      break
+    }
+    seenIds.add(nextRunId)
+    excludedIds.add(nextRunId)
+    const log = runCmd('gh', ['run', 'view', nextRunId, '--log'], root)
+    collected.push(parseMetalRunMetrics(nextRunId, log))
+  }
+  return collected
+}
+
+function compareCachedLedgerHead(params: {
+  readonly base?: string | undefined
+  readonly workflow: string
+  readonly maxRegressionPct: number
+  readonly samples: number
+  readonly ledgerPath: string | undefined
+  readonly treeSha: string
+  readonly fallbackEntry: MetalAbLedgerEntry
+  readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
+  readonly root: string
+}): MetalAbResult {
+  const {
+    base,
+    workflow,
+    maxRegressionPct,
+    samples,
+    ledgerPath,
+    treeSha,
+    fallbackEntry,
+    runCmd,
+    root,
+  } = params
+  const baseTarget = base ?? resolveDefaultAbBase(workflow, runCmd, root)
+  const baseResolved = resolveRunId(baseTarget, workflow, false, runCmd, root)
+  const baseLog = runCmd(
+    'gh',
+    ['run', 'view', baseResolved.runId, '--log'],
+    root,
+  )
+  const baseMetrics = parseMetalRunMetrics(baseResolved.runId, baseLog)
+  const cachedHead =
+    (ledgerPath && baseMetrics.isa !== 'unknown'
+      ? findLedgerMatch(readMetalAbLedger(ledgerPath), treeSha, baseMetrics.isa)
+      : undefined) ?? fallbackEntry
+  const comparison = compareSameIsaMetrics(
+    baseMetrics,
+    cachedHead.metrics,
+    maxRegressionPct,
+  )
+  return {
+    ok: comparison.ok,
+    dryRun: false,
+    maxRegressionPct,
+    samples,
+    ...(ledgerPath ? { ledgerPath } : {}),
+    ledgerHit: true,
+    skippedRetest: true,
+    base: baseMetrics,
+    head: cachedHead.metrics,
+    deltas: comparison.deltas,
+    errors: comparison.errors,
+  }
+}
+
+function recordLedgerEntryIfPresent(
+  ledgerPath: string | undefined,
+  headGit: { sha?: string; treeSha?: string },
+  headMetrics: MetalBenchMetrics,
+  ok: boolean,
+): void {
+  if (!ledgerPath || !headGit.sha || !headGit.treeSha) {
+    return
+  }
+  writeMetalAbLedger(ledgerPath, {
+    sha: headGit.sha,
+    treeSha: headGit.treeSha,
+    runId: headMetrics.runId,
+    isa: headMetrics.isa,
+    ...(headMetrics.quantProfile
+      ? { quantProfile: headMetrics.quantProfile }
+      : {}),
+    metrics: headMetrics,
+    ok,
+    recordedAt: new Date().toISOString(),
+  })
+}
+
+function executeFreshMetalAb(params: {
+  readonly base?: string | undefined
+  readonly head?: string | undefined
+  readonly headRefForLedger: string
+  readonly headGit: { sha?: string; treeSha?: string }
+  readonly workflow: string
+  readonly dispatch: boolean
+  readonly maxRegressionPct: number
+  readonly samples: number
+  readonly ledgerPath: string | undefined
+  readonly runCmd: (cmd: string, args: readonly string[], cwd: string) => string
+  readonly root: string
+}): MetalAbResult {
+  const {
+    base,
+    head,
+    headRefForLedger,
+    headGit,
+    workflow,
+    dispatch,
+    maxRegressionPct,
+    samples,
+    ledgerPath,
+    runCmd,
+    root,
+  } = params
+  const { base: baseResolved, head: headResolved } = resolveAbRunPair({
+    base,
+    head,
+    workflow,
+    dispatch,
     runCmd,
     root,
   })
@@ -891,32 +1180,156 @@ export function runMetalAb(
   if (headResolved.dispatched) {
     runCmd('gh', ['run', 'watch', headResolved.runId, '--exit-status'], root)
   }
-  const baseLog = runCmd(
-    'gh',
-    ['run', 'view', baseResolved.runId, '--log'],
-    root,
+  const baseMetrics = parseMetalRunMetrics(
+    baseResolved.runId,
+    runCmd('gh', ['run', 'view', baseResolved.runId, '--log'], root),
   )
-  const headLog = runCmd(
-    'gh',
-    ['run', 'view', headResolved.runId, '--log'],
-    root,
+  const firstHeadMetrics = parseMetalRunMetrics(
+    headResolved.runId,
+    runCmd('gh', ['run', 'view', headResolved.runId, '--log'], root),
   )
-  const baseMetrics = parseMetalRunMetrics(baseResolved.runId, baseLog)
-  const headMetrics = parseMetalRunMetrics(headResolved.runId, headLog)
+  const headSamples =
+    samples > 1
+      ? collectHeadSampleMetrics({
+          headTarget: headRefForLedger,
+          baseRunId: baseResolved.runId,
+          firstHead: headResolved,
+          firstMetrics: firstHeadMetrics,
+          samples,
+          workflow,
+          dispatch,
+          runCmd,
+          root,
+        })
+      : [firstHeadMetrics]
+  const headMetrics = aggregateMedianMetrics(headSamples)
   const comparison = compareSameIsaMetrics(
     baseMetrics,
     headMetrics,
     maxRegressionPct,
   )
+  recordLedgerEntryIfPresent(ledgerPath, headGit, headMetrics, comparison.ok)
   return {
     ok: comparison.ok,
     dryRun: false,
     maxRegressionPct,
+    samples,
+    ...(ledgerPath ? { ledgerPath } : {}),
+    ledgerHit: false,
+    skippedRetest: false,
+    ...(headSamples.length > 1 ? { headSamples } : {}),
     base: baseMetrics,
     head: headMetrics,
     deltas: comparison.deltas,
     errors: comparison.errors,
   }
+}
+
+function lookupCachedLedgerHead(
+  ledgerPath: string | undefined,
+  treeSha: string | undefined,
+  dispatch: boolean,
+  samples: number,
+): MetalAbLedgerEntry | undefined {
+  if (!ledgerPath || !treeSha || dispatch || samples !== 1) {
+    return undefined
+  }
+  return findLedgerMatch(readMetalAbLedger(ledgerPath), treeSha)
+}
+
+function normalizeAbOptions(options: {
+  readonly base?: string | undefined
+  readonly head?: string | undefined
+  readonly root?: string | undefined
+  readonly workflow?: string | undefined
+  readonly dispatch?: boolean | undefined
+  readonly maxRegressionPct?: number | undefined
+  readonly samples?: number | undefined
+  readonly ledgerPath?: string | undefined
+  readonly noLedger?: boolean | undefined
+  readonly dryRun?: boolean | undefined
+}) {
+  const root = options.root ?? REPO_ROOT
+  const workflow = options.workflow ?? 'gemma-boot.yml'
+  const maxRegressionPct =
+    options.maxRegressionPct ?? DEFAULT_MAX_REGRESSION_PCT
+  const samples = options.samples ?? 1
+  if (!Number.isInteger(samples) || samples < 1 || samples > 10) {
+    throw new Error('--samples must be an integer between 1 and 10.')
+  }
+  const ledgerPath = options.noLedger
+    ? undefined
+    : path.resolve(root, options.ledgerPath ?? DEFAULT_METAL_AB_LEDGER_PATH)
+  return { root, workflow, maxRegressionPct, samples, ledgerPath }
+}
+
+export function runMetalAb(
+  options: {
+    readonly base?: string | undefined
+    readonly head?: string | undefined
+    readonly root?: string | undefined
+    readonly workflow?: string | undefined
+    readonly dispatch?: boolean | undefined
+    readonly maxRegressionPct?: number | undefined
+    readonly samples?: number | undefined
+    readonly ledgerPath?: string | undefined
+    readonly noLedger?: boolean | undefined
+    readonly dryRun?: boolean | undefined
+  } = {},
+  deps: MetalCiDeps = {},
+): MetalAbResult {
+  const { root, workflow, maxRegressionPct, samples, ledgerPath } =
+    normalizeAbOptions(options)
+  const runCmd = deps.runCmd ?? defaultRunCmd
+
+  if (options.dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      maxRegressionPct,
+      samples,
+      ...(ledgerPath ? { ledgerPath } : {}),
+      base: { runId: options.base ?? 'origin/main', isa: 'dry-run' },
+      head: { runId: options.head ?? 'HEAD', isa: 'dry-run' },
+      deltas: [],
+      errors: [],
+    }
+  }
+
+  const headRefForLedger = options.head ?? resolveDefaultAbHead(runCmd, root)
+  const headGit = tryResolveGitShas(headRefForLedger, runCmd, root)
+  const cachedHead = lookupCachedLedgerHead(
+    ledgerPath,
+    headGit.treeSha,
+    Boolean(options.dispatch),
+    samples,
+  )
+  if (cachedHead && headGit.treeSha) {
+    return compareCachedLedgerHead({
+      base: options.base,
+      workflow,
+      maxRegressionPct,
+      samples,
+      ledgerPath,
+      treeSha: headGit.treeSha,
+      fallbackEntry: cachedHead,
+      runCmd,
+      root,
+    })
+  }
+  return executeFreshMetalAb({
+    base: options.base,
+    head: options.head,
+    headRefForLedger,
+    headGit,
+    workflow,
+    dispatch: Boolean(options.dispatch),
+    maxRegressionPct,
+    samples,
+    ledgerPath,
+    runCmd,
+    root,
+  })
 }
 
 export const SCRIPT_META: ScriptMeta = {
@@ -925,11 +1338,11 @@ export const SCRIPT_META: ScriptMeta = {
   help: [
     'Usage:',
     '  pnpm run metal:publish [--dry-run] [--json]',
-    '  pnpm run metal:ab [--base <sha|runId>] [--head <sha|runId>] [--dispatch] [--dry-run] [--json]',
+    '  pnpm run metal:ab [--base <sha|runId>] [--head <sha|runId>] [--samples <1-10>] [--ledger <path>] [--no-ledger] [--dispatch] [--dry-run] [--json]',
     '',
     'Defaults:',
     '  metal:publish  Dispatches gemma-boot.yml (sweep=publish-metal) on main and watches to completion.',
-    '  metal:ab       Defaults --base to latest successful review run on main, --head to HEAD, with hard 3% ceiling.',
+    '  metal:ab       Defaults --base to latest successful review run on main, --head to HEAD, --samples 1, SHA tree ledger at .cache/aiah/metal-ab-ledger.json, hard 3% ceiling.',
   ].join('\n'),
   category: 'metal',
   tags: ['metal', 'publish', 'ab', 'benchmark', 'regression', 'pin', 'ci'],
@@ -940,6 +1353,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'metal:publish',
   json: 'native',
+  mutates: true,
 }
 
 function printPublishResult(result: MetalPublishResult, json: boolean): number {
@@ -986,6 +1400,9 @@ async function main(): Promise<number> {
       base: { type: 'string' },
       head: { type: 'string' },
       workflow: { type: 'string', default: 'gemma-boot.yml' },
+      samples: { type: 'string' },
+      ledger: { type: 'string' },
+      'no-ledger': { type: 'boolean', default: false },
       dispatch: { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
@@ -1004,10 +1421,20 @@ async function main(): Promise<number> {
     return printPublishResult(result, values.json)
   }
   if (subcommand === 'ab') {
+    let samples: number | undefined
+    if (values.samples !== undefined) {
+      if (!/^\d+$/.test(values.samples)) {
+        throw new Error('--samples must be an integer between 1 and 10.')
+      }
+      samples = Number.parseInt(values.samples, 10)
+    }
     const result = runMetalAb({
       base: values.base,
       head: values.head,
       workflow: values.workflow,
+      samples,
+      ledgerPath: values.ledger,
+      noLedger: values['no-ledger'],
       dispatch: values.dispatch,
       maxRegressionPct: DEFAULT_MAX_REGRESSION_PCT,
       dryRun: values['dry-run'],

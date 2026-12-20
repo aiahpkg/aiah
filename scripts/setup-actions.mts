@@ -8,25 +8,64 @@ import type { ScriptMeta } from './_shared/cli.mts'
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Walk through least-privilege GitHub App bot setup for an Actions repository.',
-  help: 'Usage: pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]',
+  help: 'Usage: pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview] [--json]',
   category: 'setup',
   tags: ['setup', 'actions', 'github', 'apps', 'bots'],
   npmScript: 'setup:actions',
+  json: 'native',
+  mutates: false,
 }
 
-const { values } = parseArgs({
-  options: {
-    workflow: { type: 'string' },
-    bots: { type: 'boolean' },
-    browser: { type: 'string', default: 'system' },
-    preview: { type: 'boolean' },
-    describe: { type: 'boolean' },
-    json: { type: 'boolean' },
-    help: { type: 'boolean' },
-  },
-})
+const cliArgs = process.argv.slice(2).filter(arg => arg !== '--')
+const wantsJson = cliArgs.includes('--json')
 const usage =
   'pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]'
+
+function failSetupActions(message: string): never | void {
+  if (wantsJson) {
+    console.log(
+      JSON.stringify(
+        {
+          ok: false,
+          verdict: 'error',
+          errors: [message],
+        },
+        null,
+        2,
+      ),
+    )
+    process.exit(1)
+  }
+  throw new Error(message)
+}
+
+let values: {
+  workflow?: string | undefined
+  bots?: boolean | undefined
+  browser: string
+  preview?: boolean | undefined
+  describe?: boolean | undefined
+  json?: boolean | undefined
+  help?: boolean | undefined
+}
+try {
+  values = parseArgs({
+    args: cliArgs,
+    options: {
+      workflow: { type: 'string' },
+      bots: { type: 'boolean' },
+      browser: { type: 'string', default: 'system' },
+      preview: { type: 'boolean' },
+      describe: { type: 'boolean' },
+      json: { type: 'boolean' },
+      help: { type: 'boolean' },
+    },
+  }).values
+} catch (error) {
+  const message = error instanceof Error ? error.message : String(error)
+  failSetupActions(message)
+  throw error
+}
 if (values.describe) {
   const output = values.json
     ? JSON.stringify(buildDescribePayload(SCRIPT_META))
@@ -45,6 +84,7 @@ if (
   !repo.test(workflow) ||
   !['system', 'agent-browser'].includes(values.browser)
 ) {
+  failSetupActions(usage)
   throw new Error(usage)
 }
 
@@ -53,6 +93,7 @@ function metadata(name: string) {
     execFileSync('gh', ['api', 'repos/' + name], { encoding: 'utf8' }),
   )
   if (data.visibility !== 'private') {
+    failSetupActions(name + ' must be private.')
     throw new Error(name + ' must be private.')
   }
   return data
@@ -99,8 +140,28 @@ for (const role of ['PR', 'RELEASE']) {
     ],
   )
 }
-for (const [url, task] of steps) {
-  console.log(task + '\n' + url + '\n')
+if (values.json && values.preview) {
+  console.log(
+    JSON.stringify(
+      {
+        ok: true,
+        verdict: 'preview',
+        workflow,
+        steps: steps.map(([url, task, sensitive]) => ({
+          url,
+          task,
+          sensitive: Boolean(sensitive),
+        })),
+        errors: [],
+      },
+      null,
+      2,
+    ),
+  )
+} else {
+  for (const [url, task] of steps) {
+    console.log(task + '\n' + url + '\n')
+  }
 }
 if (!values.preview) {
   if (!process.stdin.isTTY) {

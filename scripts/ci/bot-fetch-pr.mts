@@ -71,6 +71,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ci/bot-fetch-pr.mts',
   category: 'bot',
   tags: ['ci', 'bot', 'git', 'pr', 'security'],
+  mutates: false,
 }
 
 if (isMainModule(import.meta.url)) {

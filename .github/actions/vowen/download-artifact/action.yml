@@ -42,10 +42,5 @@ runs:
         ARTIFACT_PATH: ${{ inputs.path }}
       run: |
         set -euo pipefail
-        args=(--path "$ARTIFACT_PATH")
-        # An empty name means every artifact; passing --name '' would ask for
-        # one literally named the empty string.
-        if [ -n "$ARTIFACT_NAME" ]; then
-          args+=(--name "$ARTIFACT_NAME")
-        fi
+        args=(--path "$ARTIFACT_PATH"); if [ -n "$ARTIFACT_NAME" ]; then args+=(--name "$ARTIFACT_NAME"); fi
         node .vowen/scripts/artifact/download.mts "${args[@]}"

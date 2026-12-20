@@ -73,11 +73,7 @@ jobs:
         id: build
         env:
           INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/smolmaxxing/runtime.pin', 'scripts/smolmaxxing/runtime.sh', 'scripts/smolmaxxing/extract-includes.mts', 'scripts/prebake/smolmaxxing.sh') }}
-        run: |
-          # A runner without a versioned image gets a run-specific key.
-          image=${ImageVersion:-run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT}
-          key=$(printf '%s\n' "$INPUTS" "$(git rev-parse :upstream/smolmaxxing)" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "$image" | sha256sum)
-          echo "key=${key%% *}" >> "$GITHUB_OUTPUT"
+        run: node scripts/ci/prebake-workflow.mts compute-build-key
       - uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Restore prior recovery package
         id: recovery
@@ -88,14 +84,7 @@ jobs:
         id: recovery-check
         env:
           MATCHED_KEY: ${{ steps.recovery.outputs.cache-matched-key }}
-        run: |
-          if [[ -n $MATCHED_KEY ]] && (cd prebake && test -x llama-server && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-            echo 'usable=true' >> "$GITHUB_OUTPUT"
-            echo "key=$MATCHED_KEY" >> "$GITHUB_OUTPUT"
-          else
-            rm -rf -- prebake
-            echo 'usable=false' >> "$GITHUB_OUTPUT"
-          fi
+        run: node scripts/ci/prebake-workflow.mts verify-recovery
       - name: Restore canonical runtime package
         if: steps.recovery-check.outputs.usable != 'true'
         id: runtime
@@ -131,14 +120,7 @@ jobs:
         env:
           MATCHED_KEY: ${{ steps.verified-recovery.outputs.cache-matched-key }}
           VERIFIED_KEY: ${{ steps.validation.outputs.key }}
-        run: |
-          if [[ -n $MATCHED_KEY ]] && [[ -f verified-prebake ]] && [[ $(cat verified-prebake) == "$VERIFIED_KEY" ]]; then
-            echo 'usable=true' >> "$GITHUB_OUTPUT"
-            echo "key=$MATCHED_KEY" >> "$GITHUB_OUTPUT"
-          else
-            rm -rf -- verified-prebake
-            echo 'usable=false' >> "$GITHUB_OUTPUT"
-          fi
+        run: node scripts/ci/prebake-workflow.mts verify-validation-recovery
       - name: Restore successful validation
         if: steps.verified-recovery-check.outputs.usable != 'true'
         id: verified
@@ -238,6 +220,4 @@ jobs:
         run: |
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           image="ghcr.io/${GITHUB_REPOSITORY,,}-llama"
-          if [[ -z $REUSED_RUNTIME ]]; then
-            docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$RUNTIME_IMAGE"
-          fi
+          if [[ -z $REUSED_RUNTIME ]]; then docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$RUNTIME_IMAGE"; fi
