@@ -1,6 +1,6 @@
 Aiah runtime patch
 llama.cpp base: b1b770d90d94cad9e9ea5b993bdbc383a522fb28
-smolmaxxing source: 8d12bb17fd389c25f3c6167a5b73f93034d6324f
+smolmaxxing source: c600635b4e23d8c53ee84e35b7d3c320c7b13ed6
 
 MIT License
 
@@ -2064,10 +2064,10 @@ index 2cbee61d4a69dba0b9e9851019583e36dd16e234..44de265a2c756a454622c99a8100501e
          if (progress_callback) {
              // Even though the model is done loading, we still honor
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df5e3391ba 100644
+index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..e83b821c7a08a7c2d5fc90d59aa0d50116907573 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -1663,6 +1663,21 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
+@@ -1663,6 +1663,29 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
      // per-arch hparams
      load_arch_hparams(ml);
  
@@ -2080,16 +2080,24 @@ index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df
 +    }
 +    // tvbox: the expert pager's routing hook (ggml-cpu ops.cpp) makes the top GGML_MOE_USED experts resident and used to assume 8.
 +    // Qwen3-Next routes through 10, so ranks 9-10 ran on empty pages unless already cached (E166): tell the hook the real count.
++    // A GGML_MOE_USED below it made the expert matmuls wait forever for experts the hook never loads (llama-server hung at start-up
++    // with GGML_MOE_USED=6 on Ling's 8, E167), so it is raised; LLAMA_MOE_USED is what routes through fewer experts.
 +    {
 +        uint32_t mx = 0;
 +        for (auto v : hparams.n_expert_used_arr) { mx = std::max(mx, v); }
-+        if (mx > 0) { setenv("GGML_MOE_USED", std::to_string(mx).c_str(), 0); }
++        const char * gu = getenv("GGML_MOE_USED");
++        if (mx > 0 && gu && atoi(gu) < (int) mx) {
++            // stderr, not the log: the server's first (memory-fit) load runs with the log muted and already raises the variable
++            fprintf(stderr, "%s: GGML_MOE_USED=%s is below the model's %u experts per token, using %u (set LLAMA_MOE_USED to route through fewer)\n",
++                    __func__, gu, mx, mx);
++        }
++        if (mx > 0 && (!gu || atoi(gu) < (int) mx)) { setenv("GGML_MOE_USED", std::to_string(mx).c_str(), 1); }
 +    }
 +
      pimpl->n_bytes = ml.n_bytes;
  
      pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
-@@ -2183,7 +2198,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
+@@ -2183,7 +2206,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
          if ((hadamard_version == 2) != hdmd.tied_output) {
              throw std::runtime_error("prism.hadamard version 2 requires tied_output=true; version 1 forbids it");
          }
@@ -2099,7 +2107,7 @@ index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df
              throw std::runtime_error("prism.hadamard.tied_output requires output.weight to be absent");
          }
  
-@@ -2365,7 +2381,8 @@ void llama_model_base::load_tensors_hadamard() {
+@@ -2365,7 +2389,8 @@ void llama_model_base::load_tensors_hadamard() {
              const ggml_tensor * weight = get_tensor(weight_name.c_str());
              if (hdmd.tied_output && weight_name == "token_embd.weight") {
                  weight = target == &hdmd.rot ? output : tok_embd;
@@ -2109,7 +2117,7 @@ index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df
                      throw std::runtime_error("prism.hadamard.tied_output is not bound to the token embedding");
                  }
              }
-@@ -3101,7 +3118,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3101,7 +3126,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                      /* attn_n_swa        */ hparams.n_swa,
                      /* attn_swa_type     */ hparams.swa_type,
                      /* recurrent_type_r  */ GGML_TYPE_F32,
@@ -2118,7 +2126,7 @@ index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df
                      /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                      /* n_seq_max         */ cparams.n_seq_max,
                      /* n_rs_seq          */ cparams.n_rs_seq,
-@@ -3366,7 +3383,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3366,7 +3391,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* attn_kv_size      */ cparams.n_ctx_seq,
                              /* attn_n_ubatch     */ cparams.n_ubatch,
                              /* recurrent_type_r  */ GGML_TYPE_F32,
@@ -2127,7 +2135,7 @@ index 7c75ab55ef307f3b4e30421fee4a2c2a77bc5463..d7d4a2b9fed105e8e1769b71b141a0df
                              /* recurrent_rs_size */ std::max((uint32_t) 1, cparams.n_seq_max),
                              /* n_seq_max         */ cparams.n_seq_max,
                              /* n_rs_seq          */ cparams.n_rs_seq,
-@@ -3386,7 +3403,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+@@ -3386,7 +3411,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
                              /* attn_n_swa        */ hparams.n_swa,
                              /* attn_swa_type     */ hparams.swa_type,
                              /* recurrent_type_k  */ GGML_TYPE_F32,

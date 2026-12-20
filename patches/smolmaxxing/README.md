@@ -9,8 +9,8 @@ The [v1.0.0 port](llama-v1-port.diff) adapts five files in Hyperion’s v0.8.0 p
 ## What Hyperion contributed
 
 - **Lower memory during model loading.** After copying weights into a backend buffer, the Linux loader releases the corresponding mapped source pages. With the same Gemma 4 E2B binary, releasing those pages reduced cold peak memory from 3.87 to 2.96 GiB. Both cold repeats reproduced the difference. [Controlled experiment](https://github.com/aiahpkg/aiah/actions/runs/44632977572)
-- **Optional ways to run models larger than available RAM.** Hyperion added disk-backed weight streaming, a mixture-of-experts pager, prefetching and a reusable repack cache. The validated Gemma configuration leaves explicit weight streaming off. [Hyperion’s implementation guide](https://github.com/hyperionaidev/smolmaxxing/blob/8d12bb17fd389c25f3c6167a5b73f93034d6324f/docs/how-it-works.md)
-- **Device and model optimizations.** Hyperion added low-bit CPU kernels, guided matrix scheduling, pruned output heads for selected architectures, and device-specific tuning. Which paths execute depends on the hardware, model and quantization. [Full upstream patch](https://github.com/hyperionaidev/smolmaxxing/blob/8d12bb17fd389c25f3c6167a5b73f93034d6324f/patches/llama.cpp-v0.8.0-tvbox.patch)
+- **Optional ways to run models larger than available RAM.** Hyperion added disk-backed weight streaming, a mixture-of-experts pager, prefetching and a reusable repack cache. The validated Gemma configuration leaves explicit weight streaming off. [Hyperion’s implementation guide](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/docs/how-it-works.md)
+- **Device and model optimizations.** Hyperion added low-bit CPU kernels, guided matrix scheduling, pruned output heads for selected architectures, and device-specific tuning. Which paths execute depends on the hardware, model and quantization. [Full upstream patch](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/patches/llama.cpp-v0.8.0-tvbox.patch)
 
 ## What Aiah adds
 

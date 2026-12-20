@@ -526,6 +526,17 @@ extern "C" int ggml_cpu_moe_expert_ready(const struct ggml_tensor * src0, int e)
 extern "C" void ggml_cpu_moe_expert_wait(const struct ggml_tensor * src0, int e, int ith) {
     const mp_tensor * t = mp_find(src0);
     if (!t || mp_tready(*t, e)) { return; }
+    // an empty page here was never requested (the routing hook ran on thread 0 before this op and nothing evicts in between):
+    // waiting would never end, so say why instead of hanging (E167)
+    {
+        size_t p0, p1; mp_pages(*t, e, p0, p1);
+        for (size_t p = p0; p < p1; p++) {
+            if (t->pg[p].load(std::memory_order_acquire) == PG_EMPTY) {
+                GGML_ABORT("moe pager: %s expert %d is used but was never loaded; is GGML_MOE_USED (%s) below the model's experts per token?",
+                           t->name.c_str(), e, getenv("GGML_MOE_USED") ? getenv("GGML_MOE_USED") : "unset");
+            }
+        }
+    }
     mp_state & s = mp_get();
     const int64_t t0 = mp_now();
     {
