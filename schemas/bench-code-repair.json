@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "required": ["explanation", "fixed"],
+  "properties": {
+    "explanation": { "type": "string" },
+    "fixed": { "type": "string" }
+  }
+}

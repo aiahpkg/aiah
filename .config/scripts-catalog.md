@@ -64,11 +64,10 @@
 
 ## Build
 
-| Action                       | Command                                         | JSON     | Description                                                                                    |
-| ---------------------------- | ----------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------- |
-| Build bundles & types        | `pnpm run build`                                | `--json` | Build the runtime bundles and their declaration dependencies.                                  |
-| Build standalone SEA binary  | `pnpm run build:sea`                            | `--json` | Build a standalone Node.js SEA executable (aiah-<os>-<arch>) for GitHub Releases and Homebrew. |
-| Smolmaxxing extract includes | `node scripts/smolmaxxing/extract-includes.mts` | `--json` | Extract upstream smolmaxxing source files into build-time include fragments.                   |
+| Action                       | Command                                         | JSON     | Description                                                                  |
+| ---------------------------- | ----------------------------------------------- | -------- | ---------------------------------------------------------------------------- |
+| Build bundles & types        | `pnpm run build`                                | `--json` | Build the runtime bundles and their declaration dependencies.                |
+| Smolmaxxing extract includes | `node scripts/smolmaxxing/extract-includes.mts` | `--json` | Extract upstream smolmaxxing source files into build-time include fragments. |
 
 ## Benchmark
 
@@ -86,6 +85,7 @@
 
 | Action                         | Command                                | JSON     | Description                                                                                                                                                           |
 | ------------------------------ | -------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Build standalone SEA binary    | `pnpm run build:sea`                   | `--json` | Build a standalone native binary (aiah-<os>-<arch>) via Perry v0.5.1665 for GitHub Releases and Homebrew.                                                             |
 | Preflight npm publish          | `pnpm run check:publish`               | `--json` | Run Vowen local npm publish preflight against .config/publish.json and package.json.                                                                                  |
 | Preflight GitHub release       | `pnpm run check:release`               | `--json` | Validate .config/release.json tag, assets, and version lockstep with package.json.                                                                                    |
 | Approve staged npm releases    | `pnpm run npm:approve`                 | `--json` | Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.                                                            |

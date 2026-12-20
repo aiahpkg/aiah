@@ -36,7 +36,6 @@ fi
 tok_dir="$RUNNER_TEMP/tokenizer"
 llama_libs_dir="$RUNNER_TEMP/llama-libs"
 kvm_key="aiah-kvm-v1-$(cat scripts/boot/metal/aiah-kvm.c scripts/boot/metal/elf32-loader.h scripts/boot/metal/build/mtp-pack.c scripts/boot/metal/kernel/q6k_tile4.h scripts/boot/metal/kernel/q4_0_repack.h | sha256sum | awk '{print $1}')"
-rt_key="aiah-rt-v2-$(sha256sum pnpm-lock.yaml | awk '{print $1}')"
 oracle_key="metal-oracle-v1-$(cat scripts/smolmaxxing/model.pin scripts/smolmaxxing/images.pin scripts/boot/metal/check/index.mts | sha256sum | awk '{print $1}')"
 tok_key="aiah-metal-tokenizer-v1-$(sha256sum scripts/smolmaxxing/runtime.sh patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/build/tokenizer.mts scripts/boot/metal/tokenizer/CMakeLists.txt scripts/boot/metal/tokenizer/main.cpp | sha256sum | awk '{print $1}')"
 llama_libs_sha=$( (sha256sum scripts/smolmaxxing/runtime.pin scripts/smolmaxxing/runtime.sh patches/smolmaxxing/aiah.patch patches/smolmaxxing/LICENSE-smolmaxxing scripts/boot/metal/tokenizer/CMakeLists.txt; find patches/smolmaxxing/includes -type f | LC_ALL=C sort | xargs sha256sum) | sha256sum | awk '{print $1}' )
@@ -103,8 +102,6 @@ kvm_ready="$RUNNER_TEMP/kvm.ready"
 kvm_hit_file="$RUNNER_TEMP/kvm.hit"
 kvm_restore_hit_file="$RUNNER_TEMP/kvm-restore.hit"
 kvm_restore_ready="$RUNNER_TEMP/kvm-restore.ready"
-rt_hit_file="$RUNNER_TEMP/rt.hit"
-rt_restore_ready="$RUNNER_TEMP/rt.ready"
 oracle_hit_file="$RUNNER_TEMP/oracle.hit"
 oracle_restore_ready="$RUNNER_TEMP/oracle.ready"
 tok_hit_file="$RUNNER_TEMP/tok.hit"
@@ -113,14 +110,13 @@ serve_bundle_sha=$( (LC_ALL=C ls -1 scripts/boot/metal/serve.mts scripts/boot/me
 serve_bundle_key="aiah-metal-serve-v1-${serve_bundle_sha}"
 serve_bundle_hit_file="$RUNNER_TEMP/serve-bundle.hit"
 serve_bundle_ready="$RUNNER_TEMP/serve-bundle.ready"
-rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$rt_hit_file" "$rt_restore_ready" "$oracle_hit_file" "$oracle_restore_ready" "$tok_hit_file" "$tok_restore_ready" "$serve_bundle_hit_file" "$serve_bundle_ready"
+rm -f "$toolchain_ready" "$kvm_ready" "$kvm_hit_file" "$kvm_restore_hit_file" "$kvm_restore_ready" "$oracle_hit_file" "$oracle_restore_ready" "$tok_hit_file" "$tok_restore_ready" "$serve_bundle_hit_file" "$serve_bundle_ready"
 
 # Restore all ext4-targeted caches concurrently in one Node process using
 # real ext4 RUNNER_TEMP; each job touches its ready-file on completion.
 (
   node scripts/boot/metal/restore-caches.mts \
     --job --key "$kvm_key" --path "$kvm_dir" --ensure-dir --hit-file "$kvm_restore_hit_file" --ready-file "$kvm_restore_ready" \
-    --job --key "$rt_key" --path node_modules --hit-file "$rt_hit_file" --ready-file "$rt_restore_ready" \
     --job --key "$oracle_key" --path "$oracle_dir" --hit-file "$oracle_hit_file" --ready-file "$oracle_restore_ready" \
     --job --key "$tok_key" --path "$tok_dir" --hit-file "$tok_hit_file" --ready-file "$tok_restore_ready" \
     --job --key "$serve_bundle_key" --path dist --ensure-dir --hit-file "$serve_bundle_hit_file" --ready-file "$serve_bundle_ready" || true
@@ -146,7 +142,6 @@ caches_restore_pid=$!
           await build({
             input: "scripts/boot/metal/serve.mts",
             platform: "node",
-            external: ["@sinclair/typebox"],
             treeshake: true,
             output: {
               dir: "dist",
@@ -197,26 +192,7 @@ toolchain_pid=$!
 ) &
 kvm_pid=$!
 
-# 3. Install minimal runtime deps (aiah-rt-v2) on cache miss.
-(
-  while [[ ! -f $rt_restore_ready ]] && kill -0 "$caches_restore_pid" 2>/dev/null; do
-    sleep 0.01
-  done
-  rt_hit=$(cat "$rt_hit_file" 2>/dev/null || echo false)
-  if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
-    tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-    sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-    rt_tmp=$(mktemp -d)
-    npm install --prefix "$rt_tmp" --no-save --ignore-scripts --no-audit --no-fund \
-      "@sinclair/typebox@${tb_ver:-0.34.52}" \
-      "@socketsecurity/lib@${sl_ver:-7.1.0}"
-    rm -rf node_modules
-    mv "$rt_tmp/node_modules" node_modules
-    rm -rf "$rt_tmp"
-    node .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
-  fi
-) &
-rt_pid=$!
+# 3. Runtime requires zero npm dependencies (all schemas are AOT-compiled by ata build).
 
 # 4. Build pinned native tokenizer helper inline only on cache miss.
 #    When main.cpp changes (tok_key miss) but llama.cpp static libs are cached
@@ -415,7 +391,7 @@ fi
 wait "$caches_restore_pid" || true
 if [[ -n "$mtp_reuse_pid" ]]; then wait "$mtp_reuse_pid" || true; fi
 wait "$serve_bundle_pid" || true
-wait "$toolchain_pid" "$kvm_pid" "$rt_pid" "$tok_pid" "$build_pid"
+wait "$toolchain_pid" "$kvm_pid" "$tok_pid" "$build_pid"
 rm -rf -- "$prepacked_mtp_dir"
 echo "KVM_HIT=$(cat "$kvm_hit_file" 2>/dev/null || echo false)" >> "$GITHUB_ENV"
 if [[ "$can_reuse_mtp" == "true" && -s "$RUNNER_TEMP/mtp-layer2.json" ]]; then

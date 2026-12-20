@@ -17,11 +17,11 @@ import path from 'node:path'
 import os from 'node:os'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
+// oxlint-disable-next-line eslint/no-restricted-imports -- browser-global smoke test in Node
 import { runInNewContext } from 'node:vm'
 
-import { extractTarGz } from '@socketsecurity/lib-stable/archives/tar'
-import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
-import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+import { safeDelete } from '../_shared/fs-safe.mts'
+import { spawn } from '../../src/_vowen/process/spawn.mts'
 import { rolldown } from 'rolldown'
 
 import { REPO_ROOT } from '../paths/root.mts'
@@ -81,9 +81,14 @@ async function packIntoConsumer(
     )
   }
   const packageRoot = path.join(temporaryRoot, 'node_modules', packageName)
-  await extractTarGz(path.join(packDir, archives[0]!), packageRoot, {
-    strip: 1,
-  })
+  await mkdir(packageRoot, { recursive: true })
+  await spawn('tar', [
+    '-xzf',
+    path.join(packDir, archives[0]!),
+    '-C',
+    packageRoot,
+    '--strip-components=1',
+  ])
   return packageRoot
 }
 

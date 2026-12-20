@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "required": ["sentences", "topConcern"],
+  "properties": {
+    "sentences": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "topConcern": { "type": "string" }
+  }
+}

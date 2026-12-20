@@ -10,9 +10,8 @@
  *   reliable.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
+import { validate as validateHoistExtraction } from '../schemas/generated/hoist-extraction.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 
 import { majorityResult } from '../best-of-n.mts'
 import {
@@ -38,28 +37,45 @@ export type {
   HoistInput,
 }
 
-const HoistExtractionSchema = Type.Object(
-  {
-    breakingChanges: Type.Array(
-      Type.Object(
-        {
-          droppedNodeMajor: Type.Union([Type.Number(), Type.Null()]),
-          isNodeDrop: Type.Boolean(),
-          text: Type.String(),
+export const HoistExtractionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['breakingChanges'],
+  properties: {
+    breakingChanges: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['droppedNodeMajor', 'isNodeDrop', 'text'],
+        properties: {
+          droppedNodeMajor: {
+            anyOf: [{ type: 'number' }, { type: 'null' }],
+          },
+          isNodeDrop: { type: 'boolean' },
+          text: { type: 'string' },
         },
-        { additionalProperties: false },
-      ),
-    ),
+      },
+    },
   },
-  { additionalProperties: false },
+} as const
+
+interface RawHoistExtraction {
+  breakingChanges: Array<{
+    droppedNodeMajor: number | null
+    isNodeDrop: boolean
+    text: string
+  }>
+}
+
+const rawHoistExtractionSchema = createCompiledSchemaLike<RawHoistExtraction>(
+  'HoistExtraction',
+  validateHoistExtraction,
 )
 
 const HoistExtractionSchemaLike = {
   parse(value: unknown): HoistExtraction {
-    const parsed: Static<typeof HoistExtractionSchema> = Value.Parse(
-      HoistExtractionSchema,
-      value,
-    )
+    const parsed = rawHoistExtractionSchema.parse(value)
     return {
       breakingChanges: parsed.breakingChanges.map(change => ({
         __proto__: null,

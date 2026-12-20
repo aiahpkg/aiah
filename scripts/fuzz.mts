@@ -21,9 +21,8 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 
-import { getDefaultLogger } from '@socketsecurity/lib-stable/logger/default'
-import { spawnSync } from '@socketsecurity/lib-stable/process/spawn/child'
-import type { SpawnSyncOptions } from '@socketsecurity/lib-stable/process/spawn/types'
+import { spawnSync } from 'node:child_process'
+import { getDefaultLogger } from '../src/_vowen/logger/default.mts'
 
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptMeta } from './_shared/cli.mts'
@@ -99,13 +98,9 @@ export function sweepOrphanedShmSegments(): void {
     return
   }
   const listing = spawnSync('ipcs', ['-ma'], {
-    __proto__: null,
+    encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
-    stdioString: true,
-  } as unknown as SpawnSyncOptions) as {
-    status?: number | null | undefined
-    stdout?: string | undefined
-  }
+  })
   if (listing.status !== 0 || typeof listing.stdout !== 'string') {
     return
   }
@@ -116,9 +111,8 @@ export function sweepOrphanedShmSegments(): void {
       continue
     }
     const rm = spawnSync('ipcrm', ['-m', String(row.shmid)], {
-      __proto__: null,
       stdio: 'ignore',
-    } as unknown as SpawnSyncOptions) as { status?: number | null | undefined }
+    })
     if (rm.status === 0) {
       swept += 1
     }
@@ -142,12 +136,11 @@ function main(): number {
     // on (the child never receives --config). See vitest.config.mts header.
     ['run', ...process.argv.slice(2)],
     {
-      __proto__: null,
       cwd: REPO_ROOT,
-      env: { __proto__: null, ...process.env, VITIATE_FUZZ: '1' },
+      env: { ...process.env, VITIATE_FUZZ: '1' },
       stdio: 'inherit',
-    } as unknown as SpawnSyncOptions,
-  ) as { status?: number | null | undefined }
+    },
+  )
 
   return result.status ?? 1
 }

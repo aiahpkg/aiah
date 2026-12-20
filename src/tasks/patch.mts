@@ -3,10 +3,8 @@
  *   then returns a unified-diff-style patch plus an explanation.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateCodePatch } from '../schemas/generated/code-patch.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   createPatchPrompt,
   PATCH_FEW_SHOT,
@@ -20,26 +18,17 @@ import type { TaskResult } from '../types.mts'
 
 export type { CodePatch }
 
-const CodePatchSchema = Type.Object(
-  {
-    explanation: Type.String(),
-    patch: Type.String(),
-  },
-  { additionalProperties: false },
+const CodePatchSchemaLike = createCompiledSchemaLike<CodePatch>(
+  'CodePatch',
+  validateCodePatch,
 )
-
-const CodePatchSchemaLike = {
-  parse(value: unknown): Static<typeof CodePatchSchema> {
-    return Value.Parse(CodePatchSchema, value)
-  },
-}
 
 export async function generateCodePatch(
   model: AiahModel,
   fileContent: string,
   instruction: string,
 ): Promise<TaskResult<CodePatch>> {
-  return model.promptStructured<Static<typeof CodePatchSchema>>(
+  return model.promptStructured<CodePatch>(
     createPatchPrompt(fileContent, instruction),
     {
       initialPrompts: [

@@ -113,8 +113,6 @@ jobs:
       - id: gemma
         if: inputs.review == '' || env.REVIEW_DIAGNOSTICS == 'true'
         uses: ./.github/actions/prepare-gemma
-        env:
-          AIAH_RESTORE_RUNTIME_DEPS: ${{ inputs.review == '' }}
         with:
           image: ${{ vars.AIAH_RUNTIME_IMAGE }}
           token: ${{ github.token }}

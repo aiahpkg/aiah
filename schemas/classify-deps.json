@@ -1,0 +1,13 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["flags", "note", "surprise"],
+  "properties": {
+    "flags": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "note": { "type": "string" },
+    "surprise": { "type": "boolean" }
+  }
+}

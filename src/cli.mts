@@ -2,10 +2,8 @@
  * @file Aiah CLI entry point.
  */
 
-import { getDefaultLogger } from '@socketsecurity/lib/logger/default'
-
+import { getDefaultLogger } from './_vowen/logger/default.mts'
 import { runCli } from './cli/run.mts'
-import { isMainModule } from './is-main-module.mts'
 
 /* c8 ignore start - bin entrypoint; exercised via subprocess */
 const logger = getDefaultLogger()
@@ -15,10 +13,8 @@ async function main(): Promise<void> {
   process.exit(code)
 }
 
-if (isMainModule(import.meta.url)) {
-  main().catch((error: unknown) => {
-    logger.fail(error)
-    process.exit(1)
-  })
-}
+main().catch((error: unknown) => {
+  logger.fail(error)
+  process.exit(1)
+})
 /* c8 ignore stop */

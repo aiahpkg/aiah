@@ -12,7 +12,8 @@
     "*.S",
     "patches/**",
     ".config/**",
-    ".vowen/**"
+    ".vowen/**",
+    "src/schemas/generated/**"
   ],
   "useTabs": false,
   "tabWidth": 2,

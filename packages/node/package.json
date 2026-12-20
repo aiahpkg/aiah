@@ -34,7 +34,6 @@
     "provenance": true
   },
   "dependencies": {
-    "@aiah/core": "0.2.4",
-    "@sinclair/typebox": "0.34.52"
+    "@aiah/core": "0.2.4"
   }
 }

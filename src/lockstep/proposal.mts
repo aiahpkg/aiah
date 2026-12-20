@@ -1,7 +1,6 @@
-import { Value } from '@sinclair/typebox/value'
+import { isValid as isValidLockstepProposal } from '../schemas/generated/lockstep-proposal.compiled.mjs'
 
 import { isLockstepArea, isLockstepPatchPath } from './paths.mts'
-import { LockstepProposalSchema } from './schema.mts'
 import type {
   LockstepAnalysis,
   LockstepInput,
@@ -108,21 +107,22 @@ export function parseLockstepProposal(
   input: LockstepInput,
   value: unknown,
 ): LockstepAnalysis {
-  if (!Value.Check(LockstepProposalSchema, value)) {
+  if (!isValidLockstepProposal(value)) {
     throw new Error('lockstep:invalid-analysis')
   }
-  if (!validFacts(input, { ...value, patches: [] })) {
+  const proposal = value as LockstepProposal
+  if (!validFacts(input, { ...proposal, patches: [] })) {
     throw new Error('lockstep:invalid-citation')
   }
-  const patches = proposalPatches(input, value)
+  const patches = proposalPatches(input, proposal)
   if (patches === undefined) {
     throw new Error('lockstep:invalid-change')
   }
   const analysis = validateLockstepAnalysis(input, {
-    verdict: value.verdict,
-    facts: value.facts,
+    verdict: proposal.verdict,
+    facts: proposal.facts,
     patches,
-    questions: value.questions,
+    questions: proposal.questions,
   })
   const reason = analysis.questions[0]
   if (analysis.verdict === 'abstain' && reason?.startsWith('lockstep:')) {

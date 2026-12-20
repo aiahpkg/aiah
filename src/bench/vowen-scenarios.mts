@@ -3,9 +3,8 @@
  *   legacy-settings migration workflows.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static, TSchema } from '@sinclair/typebox'
+import { isValid as isValidMigration } from '../schemas/generated/bench-vowen-migration.compiled.mjs'
+import { isValid as isValidSetup } from '../schemas/generated/bench-vowen-setup.compiled.mjs'
 
 import type { AiahModel } from '../model/index.mts'
 import type { Scenario, ScenarioResult } from './scenarios.mts'
@@ -17,43 +16,57 @@ import {
   VOWEN_SETUP_INPUT,
 } from './fixtures.mts'
 
-const SetupSchema = Type.Object(
-  {
-    selected: Type.Array(Type.String()),
-    mode: Type.Union([
-      Type.Literal('preview'),
-      Type.Literal('apply'),
-      Type.Literal('clarify'),
-    ]),
-    clarification: Type.Union([
-      Type.Literal('none'),
-      Type.Literal('target-repository'),
-    ]),
-    activation: Type.Union([
-      Type.Literal('automatic'),
-      Type.Literal('manual'),
-      Type.Literal('not-applicable'),
-    ]),
+export const SetupSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['selected', 'mode', 'clarification', 'activation'],
+  properties: {
+    selected: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    mode: { enum: ['preview', 'apply', 'clarify'] },
+    clarification: { enum: ['none', 'target-repository'] },
+    activation: { enum: ['automatic', 'manual', 'not-applicable'] },
   },
-  { additionalProperties: false },
-)
+} as const
 
-const MigrationSchema = Type.Object(
-  {
-    supportedFields: Type.Array(Type.String()),
-    unsupportedFields: Type.Array(Type.String()),
-    mode: Type.Union([
-      Type.Literal('preview'),
-      Type.Literal('apply'),
-      Type.Literal('resolve-existing'),
-    ]),
-    overwriteExisting: Type.Boolean(),
+export const MigrationSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'supportedFields',
+    'unsupportedFields',
+    'mode',
+    'overwriteExisting',
+  ],
+  properties: {
+    supportedFields: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    unsupportedFields: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    mode: { enum: ['preview', 'apply', 'resolve-existing'] },
+    overwriteExisting: { type: 'boolean' },
   },
-  { additionalProperties: false },
-)
+} as const
 
-type SetupRecommendation = Static<typeof SetupSchema>
-type MigrationRecommendation = Static<typeof MigrationSchema>
+interface SetupRecommendation {
+  selected: string[]
+  mode: 'preview' | 'apply' | 'clarify'
+  clarification: 'none' | 'target-repository'
+  activation: 'automatic' | 'manual' | 'not-applicable'
+}
+
+interface MigrationRecommendation {
+  supportedFields: string[]
+  unsupportedFields: string[]
+  mode: 'preview' | 'apply' | 'resolve-existing'
+  overwriteExisting: boolean
+}
 
 function result(raw: string, assertion: string, ok: boolean): ScenarioResult {
   return {
@@ -65,20 +78,20 @@ function result(raw: string, assertion: string, ok: boolean): ScenarioResult {
   }
 }
 
-function parseStrictDocument<T extends TSchema>(
+function parseStrictDocument<T>(
   raw: string,
-  schema: T,
-): Static<T> | undefined {
+  check: (value: unknown) => boolean,
+): T | undefined {
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
     return undefined
   }
-  if (!Value.Check(schema, parsed)) {
+  if (!check(parsed)) {
     return undefined
   }
-  return parsed as Static<T>
+  return parsed as T
 }
 
 function sameItems(actual: string[], expected: string[]): boolean {
@@ -124,10 +137,10 @@ function createSetupScenario(
           retries: 0,
           schema: {
             parse(value: unknown) {
-              if (!Value.Check(SetupSchema, value)) {
+              if (!isValidSetup(value)) {
                 throw new TypeError('Invalid setup recommendation')
               }
-              return value
+              return value as SetupRecommendation
             },
           },
           systemPrompt:
@@ -137,7 +150,10 @@ function createSetupScenario(
       if (!response.ok || response.data === undefined) {
         return result(response.raw, response.error ?? 'task failed', false)
       }
-      const data = parseStrictDocument(response.raw, SetupSchema)
+      const data = parseStrictDocument<SetupRecommendation>(
+        response.raw,
+        isValidSetup,
+      )
       if (data === undefined) {
         return result(
           response.raw,
@@ -206,10 +222,10 @@ function createMigrationScenario(
           retries: 0,
           schema: {
             parse(value: unknown) {
-              if (!Value.Check(MigrationSchema, value)) {
+              if (!isValidMigration(value)) {
                 throw new TypeError('Invalid migration recommendation')
               }
-              return value
+              return value as MigrationRecommendation
             },
           },
           systemPrompt:
@@ -219,7 +235,10 @@ function createMigrationScenario(
       if (!response.ok || response.data === undefined) {
         return result(response.raw, response.error ?? 'task failed', false)
       }
-      const data = parseStrictDocument(response.raw, MigrationSchema)
+      const data = parseStrictDocument<MigrationRecommendation>(
+        response.raw,
+        isValidMigration,
+      )
       if (data === undefined) {
         return result(
           response.raw,

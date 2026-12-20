@@ -1,0 +1,15 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["level", "notes"],
+  "properties": {
+    "level": {
+      "enum": ["patch", "minor"]
+    },
+    "notes": {
+      "type": "array",
+      "maxItems": 20,
+      "items": { "type": "string", "maxLength": 500 }
+    }
+  }
+}

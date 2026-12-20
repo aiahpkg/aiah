@@ -1,0 +1,21 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["candidates"],
+  "properties": {
+    "candidates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["daysSincePublished", "from", "name", "to"],
+        "properties": {
+          "daysSincePublished": { "type": "number" },
+          "from": { "type": "string" },
+          "name": { "type": "string" },
+          "to": { "type": "string" }
+        }
+      }
+    }
+  }
+}

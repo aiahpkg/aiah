@@ -8,7 +8,7 @@
 
 import path from 'node:path'
 
-import { getDefaultLogger } from '@socketsecurity/lib/logger/default'
+import { getDefaultLogger } from '../../src/_vowen/logger/default.mts'
 
 import { runMain } from '../../scripts/_shared/cli.mts'
 import { SERVER_SUBMODULE } from '../../scripts/paths/llama-cpp.mts'

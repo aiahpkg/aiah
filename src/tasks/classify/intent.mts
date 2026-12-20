@@ -1,5 +1,4 @@
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
+import { isValid as isValidClassifyIntent } from '../../schemas/generated/classify-intent.compiled.mjs'
 
 import { INTENT_SYSTEM_PROMPT } from '../../prompts/classify/intent.mts'
 import type {
@@ -24,28 +23,36 @@ export async function classifyIntent(
     throw new RangeError('Intent retries must be an integer between 0 and 2.')
   }
   options.abortSignal?.throwIfAborted()
-  const schema = Type.Object(
-    {
-      actionId: Type.Union([
-        ...input.candidates.map(candidate => Type.Literal(candidate.id)),
-        Type.Null(),
-      ]),
+  const allowedIds = new Set(input.candidates.map(candidate => candidate.id))
+  const responseConstraint = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['actionId'],
+    properties: {
+      actionId: {
+        anyOf: [
+          ...input.candidates.map(candidate => ({ const: candidate.id })),
+          { type: 'null' },
+        ],
+      },
     },
-    { additionalProperties: false },
-  )
+  } as const
   return await model.promptStructured(JSON.stringify(input), {
     abortSignal: options.abortSignal,
     prefill: '',
-    responseConstraint: schema,
+    responseConstraint,
     retries: options.retries ?? 0,
     schema: {
       parse(value: unknown): IntentResult {
-        if (!Value.Check(schema, value)) {
+        if (
+          !isValidClassifyIntent(value) ||
+          (value.actionId !== null && !allowedIds.has(value.actionId))
+        ) {
           throw new TypeError(
             'Intent output must contain only an allowed actionId or null.',
           )
         }
-        return value
+        return value as IntentResult
       },
     },
     systemPrompt: INTENT_SYSTEM_PROMPT,

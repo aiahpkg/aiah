@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line", "input", "expected", "actual"],
+      "properties": {
+        "line": { "type": "integer", "minimum": 1 },
+        "input": { "type": "integer" },
+        "expected": { "type": "integer" },
+        "actual": { "type": "integer" }
+      }
+    },
+    "review": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "findings"],
+          "properties": {
+            "status": { "const": "findings" },
+            "findings": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 5,
+              "items": { "$ref": "#/$defs/finding" }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": { "const": "no-finding" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status"],
+          "properties": {
+            "status": { "const": "abstain" }
+          }
+        }
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["a", "b", "c"],
+  "properties": {
+    "a": { "$ref": "#/$defs/review" },
+    "b": { "$ref": "#/$defs/review" },
+    "c": { "$ref": "#/$defs/review" }
+  }
+}

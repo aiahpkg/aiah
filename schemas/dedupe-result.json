@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["suggestions"],
+  "properties": {
+    "suggestions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["packages", "recommendedVersion", "reasoning"],
+        "properties": {
+          "packages": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "recommendedVersion": { "type": "string" },
+          "reasoning": { "type": "string" }
+        }
+      }
+    }
+  }
+}

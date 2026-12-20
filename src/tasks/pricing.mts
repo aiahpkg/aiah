@@ -5,10 +5,8 @@
  *   code, so a hallucinated model id can never reach the caller.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validatePricingExtraction } from '../schemas/generated/pricing-extraction.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   createPricingPrompt,
   PRICING_FEW_SHOT,
@@ -22,20 +20,9 @@ import type { TaskResult } from '../types.mts'
 
 export type { PricingExtraction, PricingInput }
 
-const PricingExtractionSchema = Type.Object(
-  {
-    prices: Type.Record(
-      Type.String(),
-      Type.Object(
-        {
-          inputPerMtok: Type.Number(),
-          outputPerMtok: Type.Number(),
-        },
-        { additionalProperties: false },
-      ),
-    ),
-  },
-  { additionalProperties: false },
+const rawPricingExtractionSchema = createCompiledSchemaLike<PricingExtraction>(
+  'PricingExtraction',
+  validatePricingExtraction,
 )
 
 export async function extractPrices(
@@ -44,8 +31,8 @@ export async function extractPrices(
 ): Promise<TaskResult<PricingExtraction>> {
   const requested = new Set(input.models)
   const PricingExtractionSchemaLike = {
-    parse(value: unknown): Static<typeof PricingExtractionSchema> {
-      const parsed = Value.Parse(PricingExtractionSchema, value)
+    parse(value: unknown): PricingExtraction {
+      const parsed = rawPricingExtractionSchema.parse(value)
       // Deterministic guard: only ids the caller asked for survive, however
       // the model read the page.
       const prices: PricingExtraction['prices'] = { __proto__: null } as never
@@ -57,16 +44,13 @@ export async function extractPrices(
       return { prices }
     },
   }
-  return model.promptStructured<Static<typeof PricingExtractionSchema>>(
-    createPricingPrompt(input),
-    {
-      initialPrompts: [
-        { content: PRICING_SYSTEM_PROMPT, role: 'system' },
-        ...PRICING_FEW_SHOT,
-      ],
-      prefill: PRICING_PREFILL,
-      schema: PricingExtractionSchemaLike,
-      synonymMap: PRICING_SYNONYM_MAP,
-    },
-  )
+  return model.promptStructured<PricingExtraction>(createPricingPrompt(input), {
+    initialPrompts: [
+      { content: PRICING_SYSTEM_PROMPT, role: 'system' },
+      ...PRICING_FEW_SHOT,
+    ],
+    prefill: PRICING_PREFILL,
+    schema: PricingExtractionSchemaLike,
+    synonymMap: PRICING_SYNONYM_MAP,
+  })
 }

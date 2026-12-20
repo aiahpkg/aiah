@@ -4,12 +4,9 @@ import {
   accessSync,
   appendFileSync,
   constants,
-  cpSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
-  renameSync,
   rmSync,
 } from 'node:fs'
 import os from 'node:os'
@@ -24,14 +21,6 @@ import { REPO_ROOT } from '../paths/root.mts'
 const execFileAsync = promisify(execFile)
 const PNPM_VERSION = '12.30.1'
 const CACHE_RESTORE_TIMEOUT_MS = 45_000
-
-function sha256Files(paths: readonly string[]): string {
-  const hash = createHash('sha256')
-  for (const filePath of paths) {
-    hash.update(readFileSync(filePath))
-  }
-  return hash.digest('hex')
-}
 
 function sha256CombinedLikeShell(paths: readonly string[]): string {
   const lines = paths.map(filePath => {
@@ -100,12 +89,10 @@ async function restoreCacheAsync(
 }
 
 async function runRuntimeRestoreCaches(
-  root: string,
+  _root: string,
   nodeDir: string,
   env: NodeJS.ProcessEnv,
 ): Promise<Record<string, string>> {
-  const rtKey = `aiah-rt-v2-${sha256Files([path.join(root, 'pnpm-lock.yaml')])}`
-  const rtHit = await restoreCacheAsync(root, rtKey, ['node_modules'], env)
   const nodeMajor = Number.parseInt(
     process.versions.node.split('.')[0] ?? '0',
     10,
@@ -116,9 +103,9 @@ async function runRuntimeRestoreCaches(
   }
   const outputs = {
     'node-dir': nodeDir,
-    'nm-key': rtKey,
+    'nm-key': '',
     'node-hit': String(nodeHit),
-    'nm-hit': String(rtHit),
+    'nm-hit': 'true',
     'extra-hit': 'false',
   }
   appendKv(env.GITHUB_OUTPUT, outputs)
@@ -250,6 +237,9 @@ export function runInstallDeps(
   env: NodeJS.ProcessEnv = process.env,
   root = REPO_ROOT,
 ): void {
+  if ((env.SETUP_MODE || 'full') === 'runtime') {
+    return
+  }
   ensurePnpmInstalled(root, env)
   execFileSync('pnpm', ['install', '--frozen-lockfile'], {
     cwd: root,
@@ -260,29 +250,6 @@ export function runInstallDeps(
     },
     stdio: 'inherit',
   })
-  if ((env.SETUP_MODE || 'full') === 'runtime') {
-    const rtDir = mkdtempSync(path.join(os.tmpdir(), 'aiah-rt-nm-'))
-    mkdirSync(path.join(rtDir, '@sinclair'), { recursive: true })
-    mkdirSync(path.join(rtDir, '@socketsecurity'), { recursive: true })
-    cpSync(
-      path.join(root, 'node_modules/@sinclair/typebox'),
-      path.join(rtDir, '@sinclair/typebox'),
-      { recursive: true, dereference: true },
-    )
-    cpSync(
-      path.join(root, 'node_modules/@socketsecurity/lib'),
-      path.join(rtDir, '@socketsecurity/lib'),
-      { recursive: true, dereference: true },
-    )
-    const nmPath = path.join(root, 'node_modules')
-    rmSync(nmPath, { recursive: true, force: true })
-    try {
-      renameSync(rtDir, nmPath)
-    } catch {
-      cpSync(rtDir, nmPath, { recursive: true })
-      rmSync(rtDir, { recursive: true, force: true })
-    }
-  }
   const nmKey = env.NM_KEY ?? ''
   if (nmKey) {
     spawnSync(

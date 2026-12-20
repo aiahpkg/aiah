@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
+import { isValid as isValidPilotReview } from '../../../src/schemas/generated/pullfrog-pilot-review.compiled.mjs'
 import { isMainModule, runMain } from '../../_shared/cli.mts'
 import type { ScriptMeta } from '../../_shared/cli.mts'
 
@@ -25,37 +24,23 @@ const languageTimeoutMs = Math.floor(
   FOCUSED_REVIEW_TARGET_MS / languages.length,
 )
 
-const Finding = Type.Object(
-  {
-    line: Type.Integer({ minimum: 1 }),
-    input: Type.Integer(),
-    expected: Type.Integer(),
-    actual: Type.Integer(),
-  },
-  { additionalProperties: false },
-)
-const Review = Type.Union([
-  Type.Object(
-    {
-      status: Type.Literal('findings'),
-      findings: Type.Array(Finding, { minItems: 1, maxItems: 5 }),
-    },
-    { additionalProperties: false },
-  ),
-  Type.Object(
-    { status: Type.Literal('no-finding') },
-    { additionalProperties: false },
-  ),
-  Type.Object(
-    { status: Type.Literal('abstain') },
-    { additionalProperties: false },
-  ),
-])
+interface PilotFinding {
+  line: number
+  input: number
+  expected: number
+  actual: number
+}
 
-const schema = Type.Object(
-  { a: Review, b: Review, c: Review },
-  { additionalProperties: false },
-)
+type PilotReview =
+  | { status: 'findings'; findings: PilotFinding[] }
+  | { status: 'no-finding' }
+  | { status: 'abstain' }
+
+interface PilotResult {
+  a: PilotReview
+  b: PilotReview
+  c: PilotReview
+}
 
 export const fixtureDigest = createHash('sha256')
   .update(JSON.stringify(fixtures))
@@ -66,9 +51,10 @@ type Language = (typeof languages)[number]
 export function scoreResult(language: Language, raw: string) {
   const result: unknown = JSON.parse(extractJsonFence(raw) ?? raw)
   assert(
-    Value.Check(schema, result),
+    isValidPilotReview(result),
     'The local model returned an invalid review result',
   )
+  const typed = result as PilotResult
   const counts = {
     confirmed: 0,
     incorrect: 0,
@@ -80,7 +66,7 @@ export function scoreResult(language: Language, raw: string) {
   }
   for (const id of fixtureIds) {
     const fixture: Fixture = fixtures[language][id]
-    const review = result[id]
+    const review = typed[id]
     let confirmed = false
     if (review.status === 'abstain') {
       counts.abstentions++

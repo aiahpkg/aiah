@@ -4,8 +4,8 @@
  *   tests exercise every path without a real backend.
  */
 
-import { joinOr } from '@socketsecurity/lib/arrays/join'
-import { errorMessage } from '@socketsecurity/lib/errors/message'
+import { joinOr } from '../_vowen/arrays/join.mts'
+import { errorMessage } from '../_vowen/errors/message.mts'
 
 import { CliUsageError } from './args.mts'
 import { TASK_NAMES } from './commands.mts'

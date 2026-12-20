@@ -4,6 +4,11 @@
     "src/**/*.{mts,ts,mjs,cjs,js}",
     "scripts/**/*.{mts,ts,mjs,cjs,js}"
   ],
-  "exclude": ["**/*.d.ts", "**/*.d.mts", "**/*.d.cts"],
+  "exclude": [
+    "**/*.d.ts",
+    "**/*.d.mts",
+    "**/*.d.cts",
+    "src/schemas/generated/**"
+  ],
   "platformExclude": {}
 }

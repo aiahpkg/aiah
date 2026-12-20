@@ -3,10 +3,8 @@
  *   returns plain-language sentences plus the top concern.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateAlertTriage } from '../schemas/generated/alert-triage.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   createTriagePrompt,
   TRIAGE_FEW_SHOT,
@@ -20,34 +18,22 @@ import type { TaskResult } from '../types.mts'
 
 export type { AlertTriage }
 
-const AlertTriageSchema = Type.Object(
-  {
-    sentences: Type.Array(Type.String()),
-    topConcern: Type.String(),
-  },
-  { additionalProperties: false },
+const AlertTriageSchemaLike = createCompiledSchemaLike<AlertTriage>(
+  'AlertTriage',
+  validateAlertTriage,
 )
-
-const AlertTriageSchemaLike = {
-  parse(value: unknown): Static<typeof AlertTriageSchema> {
-    return Value.Parse(AlertTriageSchema, value)
-  },
-}
 
 export async function triageAlerts(
   model: AiahModel,
   findingsText: string,
 ): Promise<TaskResult<AlertTriage>> {
-  return model.promptStructured<Static<typeof AlertTriageSchema>>(
-    createTriagePrompt(findingsText),
-    {
-      initialPrompts: [
-        { content: TRIAGE_SYSTEM_PROMPT, role: 'system' },
-        ...TRIAGE_FEW_SHOT,
-      ],
-      prefill: TRIAGE_PREFILL,
-      schema: AlertTriageSchemaLike,
-      synonymMap: TRIAGE_SYNONYM_MAP,
-    },
-  )
+  return model.promptStructured<AlertTriage>(createTriagePrompt(findingsText), {
+    initialPrompts: [
+      { content: TRIAGE_SYSTEM_PROMPT, role: 'system' },
+      ...TRIAGE_FEW_SHOT,
+    ],
+    prefill: TRIAGE_PREFILL,
+    schema: AlertTriageSchemaLike,
+    synonymMap: TRIAGE_SYNONYM_MAP,
+  })
 }

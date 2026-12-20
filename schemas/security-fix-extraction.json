@@ -1,0 +1,11 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["alsoVulnerable"],
+  "properties": {
+    "alsoVulnerable": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

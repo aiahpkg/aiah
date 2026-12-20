@@ -3,12 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
+import { safeDelete } from '../../scripts/_shared/fs-safe.mts'
 
 import { fetchChangelog } from '../../src/changelog.mts'
 
 const httpRequestMock = vi.hoisted(() => vi.fn())
-vi.mock(import('@socketsecurity/lib-stable/http-request'), () => ({
+vi.mock(import('../../src/_vowen/http-request.mts'), () => ({
   httpRequest: httpRequestMock,
 }))
 

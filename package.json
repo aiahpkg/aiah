@@ -92,9 +92,6 @@
     "vowen:plan": "node scripts/vowen.mts plan",
     "vowen:sync": "node scripts/vowen.mts inline repository/commands --apply"
   },
-  "dependencies": {
-    "@sinclair/typebox": "catalog:"
-  },
   "devDependencies": {
     "@bcoe/v8-coverage": "catalog:",
     "@mdn/browser-compat-data": "catalog:",
@@ -102,10 +99,6 @@
     "@shadscan/cli": "catalog:",
     "@socketregistry/packageurl-js": "catalog:",
     "@socketregistry/packageurl-js-stable": "catalog:",
-    "@socketsecurity/lib": "catalog:",
-    "@socketsecurity/lib-stable": "catalog:",
-    "@socketsecurity/sdk": "catalog:",
-    "@socketsecurity/sdk-stable": "catalog:",
     "@termless/core": "0.11.0",
     "@termless/xtermjs": "0.11.0",
     "@types/mdast": "catalog:",
@@ -146,7 +139,6 @@
     "shell-quote": "catalog:",
     "svgo": "catalog:",
     "taze": "catalog:",
-    "typebox": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
     "vitiate": "catalog:",

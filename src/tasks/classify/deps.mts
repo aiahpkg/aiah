@@ -4,10 +4,8 @@
  *   returns a usable routine-vs-surprise verdict over a pre-narrowed diff.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateDepClassification } from '../../schemas/generated/classify-deps.compiled.mjs'
+import { createCompiledSchemaLike } from '../../schemas/parse.mts'
 import {
   CLASSIFY_DEPS_FEW_SHOT,
   CLASSIFY_DEPS_PREFILL,
@@ -21,26 +19,16 @@ import type { TaskResult } from '../../types.mts'
 
 export type { DepClassification }
 
-const DepClassificationSchema = Type.Object(
-  {
-    flags: Type.Array(Type.String()),
-    note: Type.String(),
-    surprise: Type.Boolean(),
-  },
-  { additionalProperties: false },
+const DepClassificationSchemaLike = createCompiledSchemaLike<DepClassification>(
+  'DepClassification',
+  validateDepClassification,
 )
-
-const DepClassificationSchemaLike = {
-  parse(value: unknown): Static<typeof DepClassificationSchema> {
-    return Value.Parse(DepClassificationSchema, value)
-  },
-}
 
 export async function classifyDependencyChange(
   model: AiahModel,
   narrowedDiffText: string,
 ): Promise<TaskResult<DepClassification>> {
-  return model.promptStructured<Static<typeof DepClassificationSchema>>(
+  return model.promptStructured<DepClassification>(
     createClassifyDepsPrompt(narrowedDiffText),
     {
       initialPrompts: [

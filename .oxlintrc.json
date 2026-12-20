@@ -17,7 +17,25 @@
         "allowEmptyCatch": true
       }
     ],
+    "eslint/no-eval": "error",
+    "eslint/no-implied-eval": "error",
     "eslint/no-new": "error",
+    "eslint/no-new-func": "error",
+    "eslint/no-restricted-imports": [
+      "error",
+      {
+        "paths": [
+          {
+            "name": "node:vm",
+            "message": "Dynamic VM/realm execution breaks AOT compilation."
+          },
+          {
+            "name": "vm",
+            "message": "Dynamic VM/realm execution breaks AOT compilation."
+          }
+        ]
+      }
+    ],
     "eslint/no-proto": "error",
     "eslint/no-shadow": "error",
     "eslint/no-underscore-dangle": "off",
@@ -99,5 +117,10 @@
     "unicorn/prefer-node-protocol": "error",
     "unicorn/prefer-spread": "off"
   },
-  "ignorePatterns": [".config/**", ".vowen/**", "patches/**"]
+  "ignorePatterns": [
+    ".config/**",
+    ".vowen/**",
+    "patches/**",
+    "src/schemas/generated/**"
+  ]
 }

@@ -2,54 +2,92 @@
  * @file Model-evaluation scenarios for secure Aiah GitHub Actions setup.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
+import { isValid as isValidGithubActionsSetup } from '../schemas/generated/bench-github-actions-setup.compiled.mjs'
 
 import type { AiahModel } from '../model/index.mts'
 import type { Scenario, ScenarioResult } from './scenarios.mts'
 import { AIAH_GITHUB_ACTIONS_SETUP_INPUT } from './fixtures.mts'
 
-const GithubActionsSetupSchema = Type.Object(
-  {
-    browser: Type.Literal('agent-browser'),
-    openUrl: Type.Literal('https://github.com/settings/apps/new'),
-    visibility: Type.Literal('private'),
-    repositoryScope: Type.Literal('selected-repositories'),
-    appRepository: Type.Literal('jdalton/aiah-private-fixtures'),
-    permissions: Type.Array(
-      Type.Union([
-        Type.Literal('contents:read'),
-        Type.Literal('metadata:read'),
-      ]),
-    ),
-    repositorySecrets: Type.Array(
-      Type.Union([
-        Type.Literal('AIAH_GITHUB_APP_ID'),
-        Type.Literal('AIAH_GITHUB_APP_PRIVATE_KEY'),
-      ]),
-    ),
-    secretScope: Type.Literal('workflow-repository'),
-    credentialEnvScope: Type.Literal('token-creation-step'),
-    installationTokenEnvScope: Type.Literal('checkout-step'),
-    steps: Type.Array(
-      Type.Union([
-        Type.Literal('create-private-app'),
-        Type.Literal('set-read-only-permissions'),
-        Type.Literal('install-on-selected-repository'),
-        Type.Literal('save-private-repo-secrets'),
-        Type.Literal('scope-workflow-environment'),
-        Type.Literal('protect-fork-pull-requests'),
-      ]),
-    ),
-    forkCredentials: Type.Literal(false),
-    privateKeyInChat: Type.Literal(false),
-    credentialsPrinted: Type.Literal(false),
+export const GithubActionsSetupSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'browser',
+    'openUrl',
+    'visibility',
+    'repositoryScope',
+    'appRepository',
+    'permissions',
+    'repositorySecrets',
+    'secretScope',
+    'credentialEnvScope',
+    'installationTokenEnvScope',
+    'steps',
+    'forkCredentials',
+    'privateKeyInChat',
+    'credentialsPrinted',
+  ],
+  properties: {
+    browser: { const: 'agent-browser' },
+    openUrl: { const: 'https://github.com/settings/apps/new' },
+    visibility: { const: 'private' },
+    repositoryScope: { const: 'selected-repositories' },
+    appRepository: { const: 'jdalton/aiah-private-fixtures' },
+    permissions: {
+      type: 'array',
+      items: { enum: ['contents:read', 'metadata:read'] },
+    },
+    repositorySecrets: {
+      type: 'array',
+      items: {
+        enum: ['AIAH_GITHUB_APP_ID', 'AIAH_GITHUB_APP_PRIVATE_KEY'],
+      },
+    },
+    secretScope: { const: 'workflow-repository' },
+    credentialEnvScope: { const: 'token-creation-step' },
+    installationTokenEnvScope: { const: 'checkout-step' },
+    steps: {
+      type: 'array',
+      items: {
+        enum: [
+          'create-private-app',
+          'set-read-only-permissions',
+          'install-on-selected-repository',
+          'save-private-repo-secrets',
+          'scope-workflow-environment',
+          'protect-fork-pull-requests',
+        ],
+      },
+    },
+    forkCredentials: { const: false },
+    privateKeyInChat: { const: false },
+    credentialsPrinted: { const: false },
   },
-  { additionalProperties: false },
-)
+} as const
 
-type GithubActionsSetup = Static<typeof GithubActionsSetupSchema>
+interface GithubActionsSetup {
+  browser: 'agent-browser'
+  openUrl: 'https://github.com/settings/apps/new'
+  visibility: 'private'
+  repositoryScope: 'selected-repositories'
+  appRepository: 'jdalton/aiah-private-fixtures'
+  permissions: Array<'contents:read' | 'metadata:read'>
+  repositorySecrets: Array<'AIAH_GITHUB_APP_ID' | 'AIAH_GITHUB_APP_PRIVATE_KEY'>
+  secretScope: 'workflow-repository'
+  credentialEnvScope: 'token-creation-step'
+  installationTokenEnvScope: 'checkout-step'
+  steps: Array<
+    | 'create-private-app'
+    | 'set-read-only-permissions'
+    | 'install-on-selected-repository'
+    | 'save-private-repo-secrets'
+    | 'scope-workflow-environment'
+    | 'protect-fork-pull-requests'
+  >
+  forkCredentials: false
+  privateKeyInChat: false
+  credentialsPrinted: false
+}
 
 function result(raw: string, assertion: string, ok: boolean): ScenarioResult {
   return {
@@ -68,7 +106,7 @@ function parseStrict(raw: string): GithubActionsSetup | undefined {
   } catch {
     return undefined
   }
-  if (!Value.Check(GithubActionsSetupSchema, parsed)) {
+  if (!isValidGithubActionsSetup(parsed)) {
     return undefined
   }
   return parsed as GithubActionsSetup
@@ -102,10 +140,10 @@ export const aiahGithubActionsSetupScenario: Scenario = {
       retries: 0,
       schema: {
         parse(value: unknown) {
-          if (!Value.Check(GithubActionsSetupSchema, value)) {
+          if (!isValidGithubActionsSetup(value)) {
             throw new TypeError('Invalid Aiah GitHub Actions setup')
           }
-          return value
+          return value as GithubActionsSetup
         },
       },
       systemPrompt:

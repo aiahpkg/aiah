@@ -202,12 +202,6 @@ catalogs:
     '@socketregistry/packageurl-js-stable':
       specifier: npm:@socketregistry/packageurl-js@1.6.0
       version: 1.6.0
-    '@socketsecurity/lib-stable':
-      specifier: npm:@socketsecurity/lib@7.1.0
-      version: 7.1.0
-    '@socketsecurity/sdk-stable':
-      specifier: npm:@socketsecurity/sdk@4.2.0
-      version: 4.2.0
     '@types/mdast':
       specifier: 4.0.4
       version: 4.0.4
@@ -322,26 +316,13 @@ catalogs:
 
 overrides:
   '@polka/url': 1.0.0-next.29
-  '@sinclair/typebox': 0.34.52
   '@socketregistry/packageurl-js': 1.6.0
-  '@socketsecurity/lib': 7.1.0
-  '@socketsecurity/lib>typescript:peer': 7.1.2
-  '@socketsecurity/registry>typescript:peer': 7.1.2
   mcp-tada>typescript:peer: 7.1.2
-  '@socketsecurity/registry': 2.0.5
-  '@socketsecurity/sdk': 4.2.0
   '@swc/core': 1.16.1
   '@vitiate/core@0.3.1>@swc/core': 1.15.41
   brace-expansion@>=4: 5.0.12
-  chalk@>=5: 5.6.2
   es-define-property: npm:@socketregistry/es-define-property@1.0.7
-  es-set-tostringtag: npm:@socketregistry/es-set-tostringtag@1.0.10
-  function-bind: npm:@socketregistry/function-bind@1.0.7
   glob: 13.0.6
-  gopd: npm:@socketregistry/gopd@1.0.7
-  has-symbols: npm:@socketregistry/has-symbols@1.0.7
-  has-tostringtag: npm:@socketregistry/has-tostringtag@1.0.7
-  hasown: npm:@socketregistry/hasown@1.0.7
   iconv-lite: 0.7.3
   isexe@>=3: 4.0.0
   js-yaml@>=5.0.0 <5.2.2: 5.4.2
@@ -356,13 +337,8 @@ overrides:
   safer-buffer: npm:@socketregistry/safer-buffer@1.0.10
   semver@>=5.0.0 <7.6.0: 7.8.6
   side-channel: npm:@socketregistry/side-channel@1.0.10
-  ssri@>=12: 13.0.1
   string-width@>=5: 8.3.0
   tinyexec: 1.3.1
-  typebox: 1.4.3
-  undici@<6: 6.28.0
-  update-notifier@>=4.0.0: 7.3.1
-  uuid: 11.1.1
   which: 7.0.0
   wrap-ansi@>=8: 9.0.2
   yaml@2: 2.9.1
@@ -373,14 +349,10 @@ overrides:
   commander: 11.1.0
   content-type: 2.1.0
   css-tree: 3.2.1
-  is-interactive: npm:@socketregistry/is-interactive@1.0.6
-  is-unicode-supported: npm:@socketregistry/is-unicode-supported@1.0.5
-  json-stable-stringify: npm:@socketregistry/json-stable-stringify@1.0.14
   markdown-it: 14.3.2
   picomatch: 4.0.7
   protobufjs: 7.6.6
   rolldown: 1.5.1
-  sharp: 0.35.6
   string-width: 8.3.0
   strip-ansi: 7.2.0
   vite: 8.4.2
@@ -396,10 +368,6 @@ patchedDependencies:
 importers:
 
   .:
-    dependencies:
-      '@sinclair/typebox':
-        specifier: 0.34.52
-        version: 0.34.52
     devDependencies:
       '@bcoe/v8-coverage':
         specifier: 'catalog:'
@@ -419,18 +387,6 @@ importers:
       '@socketregistry/packageurl-js-stable':
         specifier: 'catalog:'
         version: '@socketregistry/packageurl-js@1.6.0'
-      '@socketsecurity/lib':
-        specifier: 7.1.0
-        version: 7.1.0(typescript@7.1.2)
-      '@socketsecurity/lib-stable':
-        specifier: 'catalog:'
-        version: '@socketsecurity/lib@7.1.0(typescript@7.1.2)'
-      '@socketsecurity/sdk':
-        specifier: 4.2.0
-        version: 4.2.0
-      '@socketsecurity/sdk-stable':
-        specifier: 'catalog:'
-        version: '@socketsecurity/sdk@4.2.0'
       '@termless/core':
         specifier: 0.11.0
         version: 0.11.0
@@ -551,9 +507,6 @@ importers:
       taze:
         specifier: 'catalog:'
         version: 21.3.0
-      typebox:
-        specifier: 1.4.3
-        version: 1.4.3
       typescript:
         specifier: 'catalog:'
         version: 7.1.2
@@ -1344,9 +1297,6 @@ packages:
     engines: {node: '>=18'}
     hasBin: true
 
-  '@sinclair/typebox@0.34.52':
-    resolution: {integrity: sha512-XiMQh7qqVlxZzcVD+kkGMNGMzcTrDMLWI7S4x7z1MkCkbDPrekpZXEUK0eZqZFMuHQg2a2DZOcDIh9o5v3Gonw==}
-
   '@sindresorhus/merge-streams@4.0.0':
     resolution: {integrity: sha512-tlqY9xq5ukxTUZBmoOp+m61cqwQD5pHJtFY3Mn8CA8ps6yghLH/Hw8UPdqg4OLmFW3IFlcXnQNmo/dh8HzXYIQ==}
     engines: {node: '>=18'}
@@ -1370,20 +1320,6 @@ packages:
   '@socketregistry/side-channel@1.0.10':
     resolution: {integrity: sha512-nqm2QgbXHldY6DgIBap3i1MlQms+eP7zIC0vPuyy9FmxF62ITa80hjj/3w6zH7DCxV4nQBcJsz3CaGNulQAP7g==}
     engines: {node: '>=18'}
-
-  '@socketsecurity/lib@7.1.0':
-    resolution: {integrity: sha512-ptmbIpHqa7bW/aIhNGRdugIm3gkNgiTmv0mHRP5oYcZrUXpYZ2xpwK1XoWGkjDrRKB1hTO4Prv9rOE7/JoB/YQ==}
-    engines: {node: '>=24', npm: ^11.19.0 || >=12.0.2, pnpm: ^11.25.0 || >=12.3.4}
-    hasBin: true
-    peerDependencies:
-      typescript: 7.1.2
-    peerDependenciesMeta:
-      typescript:
-        optional: true
-
-  '@socketsecurity/sdk@4.2.0':
-    resolution: {integrity: sha512-5EztLjiddkPwHORj6gpV33WKlN5wjGrNau1pnjdb2AY2SJtMnsKCiK7iOAq+dzKmklVvXwzDU0VsRN1MQbe7Lw==}
-    engines: {node: '>=24', npm: ^11.19.0 || >=12.0.2, pnpm: ^11.25.0 || >=12.3.4}
 
   '@swc/core-darwin-arm64@1.15.41':
     resolution: {integrity: sha512-kREh6J5paQFvP3i7f/4FbqRNOJREutVFVOkder4GVyCBQ39YmER55cW/y1NNjwrchzFqgYswFn0mMDCqbqKzrw==}
@@ -2936,9 +2872,6 @@ packages:
     resolution: {integrity: sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA==}
     engines: {node: '>= 18'}
 
-  typebox@1.4.3:
-    resolution: {integrity: sha512-u3nyf7ZciAv1GOijVpI0TDt9At5wmEi7lSHSlRrnjuThv1DcB7fgGBqqrz+fGZ54jAfTpOOX0JXwxSIg3pnxQA==}
-
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
@@ -3642,8 +3575,6 @@ snapshots:
       typescript: 5.9.3
       zod: 4.1.13
 
-  '@sinclair/typebox@0.34.52': {}
-
   '@sindresorhus/merge-streams@4.0.0': {}
 
   '@socketregistry/es-define-property@1.0.7': {}
@@ -3655,12 +3586,6 @@ snapshots:
   '@socketregistry/safer-buffer@1.0.10': {}
 
   '@socketregistry/side-channel@1.0.10': {}
-
-  '@socketsecurity/lib@7.1.0(typescript@7.1.2)':
-    optionalDependencies:
-      typescript: 7.1.2
-
-  '@socketsecurity/sdk@4.2.0': {}
 
   '@swc/core-darwin-arm64@1.15.41':
     optional: true
@@ -5285,8 +5210,6 @@ snapshots:
       content-type: 2.1.0
       media-typer: 1.1.1
       mime-types: 3.0.2
-
-  typebox@1.4.3: {}
 
   typescript@5.9.3: {}
 

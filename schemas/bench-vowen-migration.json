@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "supportedFields",
+    "unsupportedFields",
+    "mode",
+    "overwriteExisting"
+  ],
+  "properties": {
+    "supportedFields": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "unsupportedFields": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "mode": {
+      "enum": ["preview", "apply", "resolve-existing"]
+    },
+    "overwriteExisting": { "type": "boolean" }
+  }
+}

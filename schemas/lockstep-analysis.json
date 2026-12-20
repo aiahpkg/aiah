@@ -1,0 +1,47 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["verdict", "facts", "patches", "questions"],
+  "properties": {
+    "verdict": {
+      "enum": ["port", "no-change", "abstain"]
+    },
+    "facts": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["description", "evidenceId", "startLine", "endLine"],
+        "properties": {
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "evidenceId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "startLine": { "type": "integer", "minimum": 1, "maximum": 10000000 },
+          "endLine": { "type": "integer", "minimum": 1, "maximum": 10000000 }
+        }
+      }
+    },
+    "patches": {
+      "type": "array",
+      "maxItems": 16,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "patch"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "patch": { "type": "string", "minLength": 1, "maxLength": 32768 }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "maxItems": 16,
+      "items": { "type": "string", "minLength": 1, "maxLength": 2000 }
+    }
+  }
+}

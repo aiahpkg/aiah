@@ -1,4 +1,4 @@
-import { isPlainObject } from '@socketsecurity/lib-stable/objects/predicates'
+import { isPlainObject } from '../_vowen/objects/predicates.mts'
 
 import type {
   KevDecision,

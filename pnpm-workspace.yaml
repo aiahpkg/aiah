@@ -14,16 +14,10 @@ catalog:
   # fundamentals report). Exact-pinned; the whole package is younger than
   # the soak window, so it carries a minimumReleaseAgeExclude entry below.
   '@shadscan/cli': 0.17.0
-  '@sinclair/typebox': 0.34.52
   'ecc-agentshield': 1.6.0
   'fallow': 3.53.0
   'mcp-tada': 0.5.0
   'run-local-ci': 0.18.1
-  # typebox 1.x — the unscoped rewrite of @sinclair/typebox. Both names are
-  # pinned while this repository migrates; the 0.x entry is deleted once no import
-  # imports the scoped name. 1.3.10 is inside the 7-day soak, so it carries a
-  # dated minimumReleaseAgeExclude entry above.
-  'typebox': 1.4.3
   '@socketregistry/packageurl-js': 1.6.0
   # -stable aliases: pnpm `overrides:` can't redirect a package's own
   # name when used INSIDE that same package — Node ESM treats it as a
@@ -36,12 +30,6 @@ catalog:
   # test/ code uses the canonical name because vitest aliases that
   # to local src/.
   '@socketregistry/packageurl-js-stable': 'npm:@socketregistry/packageurl-js@1.6.0'
-  '@socketsecurity/lib': 7.1.0
-  '@socketsecurity/lib-stable': 'npm:@socketsecurity/lib@7.1.0'
-  '@socketsecurity/registry': 2.0.5
-  '@socketsecurity/registry-stable': 'npm:@socketsecurity/registry@2.0.5'
-  '@socketsecurity/sdk': 4.2.0
-  '@socketsecurity/sdk-stable': 'npm:@socketsecurity/sdk@4.2.0'
   '@types/mdast': 4.0.4
   '@types/node': 26.6.7
   '@types/semver': 7.8.0
@@ -143,37 +131,21 @@ catalog:
 #    esbuild from the install tree — without it, vitest would still
 #    resolve vite ^6.x.
 #
-# 2. Force every consumer of Socket's own packages to resolve through
-#    the catalog-pinned published versions. The `catalog:` form rewrites
-#    `workspace:*`, `^x.y.z`, and bare-version specs alike to the version
-#    in the default `catalog:` block above. This is the safety property
-#    that prevents accidental local-checkout resolution when a sibling
-#    repo is on disk: even if a downstream package declares
-#    `"@socketsecurity/lib": "workspace:*"`, pnpm rewrites it to the
-#    pinned npm version instead of a sibling working tree.
+# 2. Force every consumer of catalog-pinned packages to resolve through
+#    their published versions. The `catalog:` form rewrites `workspace:*`,
+#    `^x.y.z`, and bare-version specs alike to the version in the default
+#    `catalog:` block above, preventing accidental local-checkout resolution
+#    when a sibling repo is on disk.
 overrides:
   # Compatibility overrides maintained by Aiah.
   '@polka/url': '1.0.0-next.29'
-  '@sinclair/typebox': 'catalog:'
   '@socketregistry/packageurl-js': 'catalog:'
-  '@socketsecurity/lib': 'catalog:'
-  '@socketsecurity/lib>typescript:peer': '7.1.2'
-  '@socketsecurity/registry>typescript:peer': '7.1.2'
   'mcp-tada>typescript:peer': '7.1.2'
-  '@socketsecurity/registry': 'catalog:'
-  '@socketsecurity/sdk': 'catalog:'
   '@swc/core': '1.16.1'
   '@vitiate/core@0.3.1>@swc/core': '1.15.41'
   'brace-expansion@>=4': '5.0.12'
-  'chalk@>=5': '5.6.2'
   'es-define-property': 'npm:@socketregistry/es-define-property@1.0.7'
-  'es-set-tostringtag': 'npm:@socketregistry/es-set-tostringtag@1.0.10'
-  'function-bind': 'npm:@socketregistry/function-bind@1.0.7'
   'glob': '13.0.6'
-  'gopd': 'npm:@socketregistry/gopd@1.0.7'
-  'has-symbols': 'npm:@socketregistry/has-symbols@1.0.7'
-  'has-tostringtag': 'npm:@socketregistry/has-tostringtag@1.0.7'
-  'hasown': 'npm:@socketregistry/hasown@1.0.7'
   'iconv-lite': '0.7.3'
   'isexe@>=3': '4.0.0'
   'js-yaml@>=5.0.0 <5.2.2': '5.4.2'
@@ -188,13 +160,8 @@ overrides:
   'safer-buffer': 'npm:@socketregistry/safer-buffer@1.0.10'
   'semver@>=5.0.0 <7.6.0': '7.8.6'
   'side-channel': 'npm:@socketregistry/side-channel@1.0.10'
-  'ssri@>=12': '13.0.1'
   'string-width@>=5': '8.3.0'
   'tinyexec': '1.3.1'
-  'typebox': 'catalog:'
-  'undici@<6': '6.28.0'
-  'update-notifier@>=4.0.0': '7.3.1'
-  'uuid': '11.1.1'
   'which': '7.0.0'
   'wrap-ansi@>=8': '9.0.2'
   'yaml@2': '2.9.1'
@@ -240,9 +207,6 @@ overrides:
   # forced onto css-tree@3.2.1 and produced correct output. Collapse unscoped
   # to 3.2.1.
   'css-tree': '3.2.1'
-  'is-interactive': 'npm:@socketregistry/is-interactive@1.0.6'
-  'is-unicode-supported': 'npm:@socketregistry/is-unicode-supported@1.0.5'
-  'json-stable-stringify': 'npm:@socketregistry/json-stable-stringify@1.0.14'
   # Dependabot transitive-advisory pin (soaked, semver-compatible).
   'markdown-it': '14.3.2'
   # Dedup: picomatch 2 (micromatch, via fast-glob -> globby ->
@@ -255,10 +219,6 @@ overrides:
   'picomatch': '4.0.7'
   'protobufjs': '7.6.6'
   'rolldown': 'catalog:'
-  # sharp 0.35.0 dropped its install script (source compile is opt-in); pin the
-  # logo generator's sharp to 0.35.3 so it stays on a no-build-script line — its
-  # prebuilt @img/sharp-* binaries cover the rasterize + animated-GIF encode.
-  'sharp': '0.35.6'
   'string-width': '8.3.0'
   # Dedup compat shim: strip-ansi 6 (CJS yargs@17 cluster) vs 7 (ESM,
   # via string-width@8 -> markdownlint). See the patchedDependencies note
@@ -328,7 +288,6 @@ minimumReleaseAgeExclude:
   - 'oxlint-plugin-slimdeer@0.6.8'
   - '@socketoverride/*'
   - '@socketregistry/*'
-  - '@socketsecurity/*'
   - sfw
   - socket
   - '@stuie/*'
@@ -506,10 +465,6 @@ permissions:
     build: false
   # Native bindings are optional (cpu-features above); pure-JS paths suffice.
   ssh2:
-    build: false
-  # sdk 4.0.3 ships a `preinstall` bootstrap script in the published tarball;
-  # it is repo-setup tooling and is unneeded when consumed as a dep.
-  '@socketsecurity/sdk':
     build: false
   # @swc/core native binding — vitiate's coverage-guided fuzz lane.
   '@swc/core':

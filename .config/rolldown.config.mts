@@ -38,7 +38,6 @@ function createExperimental(
 }
 
 const baseConfig: RolldownOptions = {
-  external: ['@sinclair/typebox'],
   output: {
     chunkFileNames: 'chunk/[name]-[hash].js',
     dir: distPath,
@@ -137,7 +136,6 @@ const benchConfig: RolldownOptions = {
 }
 
 const metalServeConfig: RolldownOptions = {
-  external: ['@sinclair/typebox'],
   experimental: createExperimental('metal-serve'),
   input: path.join(rootPath, 'scripts', 'boot', 'metal', 'serve.mts'),
   output: {

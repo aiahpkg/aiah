@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["actionId"],
+  "properties": {
+    "actionId": {
+      "anyOf": [{ "type": "string" }, { "type": "null" }]
+    }
+  }
+}

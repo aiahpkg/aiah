@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["selected", "mode", "clarification", "activation"],
+  "properties": {
+    "selected": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "mode": {
+      "enum": ["preview", "apply", "clarify"]
+    },
+    "clarification": {
+      "enum": ["none", "target-repository"]
+    },
+    "activation": {
+      "enum": ["automatic", "manual", "not-applicable"]
+    }
+  }
+}

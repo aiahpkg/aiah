@@ -340,7 +340,6 @@ metal_prefix_slots_cache=''
 ext4_caches_restore_pid=''
 kvm_build_pid=''
 udev_pid=''
-rt_restore_pid=''
 fetch_pid=''
 kvm_key=''
 bin_key=''
@@ -348,8 +347,6 @@ bin_hit_file=''
 kvm_hit_file=''
 kvm_restore_hit_file=''
 kvm_restore_ready=''
-rt_hit_file=''
-rt_restore_ready=''
 guest_cache_ready=''
 tok_ready_file=''
 kvm_ready_file=''
@@ -662,17 +659,7 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
       --job --key "$serve_bundle_key" --path dist --ensure-dir --hit-file "$serve_bundle_hit_file" --ready-file "$serve_bundle_ready"
     )
   fi
-  rt_key=''
-  if [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
-    read -r rt_sha _ < <(sha256sum "$AIAH_ROOT/pnpm-lock.yaml")
-    rt_key="aiah-rt-v2-${rt_sha}"
-    rt_hit_file="$RUNNER_TEMP/aiah-rt.hit"
-    rt_restore_ready="$RUNNER_TEMP/aiah-rt.ready"
-    rm -f "$rt_hit_file" "$rt_restore_ready"
-    ext4_restore_args+=(
-      --job --key "$rt_key" --path node_modules --hit-file "$rt_hit_file" --ready-file "$rt_restore_ready"
-    )
-  fi
+  # Runtime requires zero external npm dependencies (schemas are AOT-compiled by ata build).
   # Process 2: restore all ext4-targeted caches concurrently in one Node process
   # using real ext4 RUNNER_TEMP (zero EXDEV copies across node_modules / tokenizer / kvm).
   (
@@ -700,57 +687,11 @@ if [[ ${INPUT_SERVE:-false} == true && $runtime == metal ]]; then
     : > "$kvm_ready_file"
   ) &
   kvm_build_pid=$!
-  if [[ -n $rt_key ]]; then
-    (
-      cd "$AIAH_ROOT"
-      while [[ ! -f $rt_restore_ready ]] && kill -0 "$ext4_caches_restore_pid" 2>/dev/null; do
-        sleep 0.01
-      done
-      rt_hit=false
-      read -r rt_hit < "$rt_hit_file" 2>/dev/null || rt_hit=false
-      if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
-        tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-        sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-        rt_tmp=$(mktemp -d)
-        npm install --prefix "$rt_tmp" --no-save --ignore-scripts --no-audit --no-fund \
-          "@sinclair/typebox@${tb_ver:-0.34.52}" \
-          "@socketsecurity/lib@${sl_ver:-7.1.0}"
-        rm -rf node_modules
-        mv "$rt_tmp/node_modules" node_modules
-        rm -rf "$rt_tmp"
-        "$AIAH_NODE" .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
-      fi
-    ) &
-    rt_restore_pid=$!
-  fi
   (
     bash "$AIAH_ROOT/scripts/boot/metal/setup-kvm.sh" --udev-only
     : > "$udev_ready"
   ) &
   udev_pid=$!
-elif [[ ${AIAH_RESTORE_RUNTIME_DEPS:-false} == true && ! -d $AIAH_ROOT/node_modules/@socketsecurity/lib ]]; then
-  (
-    cd "$AIAH_ROOT"
-    read -r rt_sha _ < <(sha256sum pnpm-lock.yaml)
-    rt_key="aiah-rt-v2-${rt_sha}"
-    rt_out=$(mktemp)
-    GITHUB_OUTPUT="$rt_out" "$AIAH_NODE" .vowen/scripts/cache/restore.mts --key "$rt_key" --path node_modules || true
-    rt_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$rt_out" | tail -n 1)
-    rm -f "$rt_out"
-    if [[ "${rt_hit:-false}" != "true" || ! -d node_modules/@socketsecurity/lib ]]; then
-      tb_ver=$(awk -F: '/@sinclair\/typebox:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-      sl_ver=$(awk -F: '/@socketsecurity\/lib:/ { gsub(/[^0-9.]/, "", $2); print $2; exit }' pnpm-workspace.yaml)
-      rt_tmp=$(mktemp -d)
-      npm install --prefix "$rt_tmp" --no-save --ignore-scripts --no-audit --no-fund \
-        "@sinclair/typebox@${tb_ver:-0.34.52}" \
-        "@socketsecurity/lib@${sl_ver:-7.1.0}"
-      rm -rf node_modules
-      mv "$rt_tmp/node_modules" node_modules
-      rm -rf "$rt_tmp"
-      "$AIAH_NODE" .vowen/scripts/cache/save.mts --key "$rt_key" --path node_modules || true
-    fi
-  ) &
-  rt_restore_pid=$!
 fi
 if [[ -n $fetch_pid ]]; then
   # Pre-boot serve.mts as soon as Range 0 + tokenizer (cached OR Layer 1 landed) + udev are ready so
@@ -974,9 +915,6 @@ if [[ -n $metal_dir ]]; then
       if [[ -n $ext4_caches_restore_pid ]]; then
         wait "$ext4_caches_restore_pid" || true
       fi
-      if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
-      if [[ -n $rt_hit_file ]]; then rm -f -- "$rt_hit_file"; fi
-      if [[ -n $rt_restore_ready ]]; then rm -f -- "$rt_restore_ready"; fi
       if [[ -n $prefix_restore_pid ]] && kill -0 "$prefix_restore_pid" 2>/dev/null; then
         # Let prefix_restore_pid finish asynchronously in the background; save reads
         # STATE_metal_prefix_sig_file and owns cleanup of the temp files.
@@ -1105,7 +1043,6 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
       echo "Gemma container start to healthy: $(( $(date +%s%3N) - start_ms )) ms"
       echo "Gemma total setup to healthy: $(( $(date +%s%3N) - prepare_start_ms )) ms"
       docker logs "$id" 2>&1 | grep -F 'model loaded' || true
-      if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi
       echo "endpoint=$endpoint/v1" >> "$GITHUB_OUTPUT"
       exit 0
     fi
@@ -1115,4 +1052,3 @@ if [[ ${INPUT_SERVE:-false} == true ]]; then
   docker logs --tail 20 "$id" >&2
   exit 1
 fi
-if [[ -n $rt_restore_pid ]]; then wait "$rt_restore_pid"; fi

@@ -1,6 +1,6 @@
 import path from 'node:path'
 
-import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+import { spawn } from '../../src/_vowen/process/spawn.mts'
 import { expect, test } from 'vitest'
 
 import packageJson from '../../package.json' with { type: 'json' }

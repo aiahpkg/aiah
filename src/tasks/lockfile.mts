@@ -3,10 +3,8 @@
  *   examples, and synonym normalization so a small model returns usable JSON.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateLockfileReasoning } from '../schemas/generated/lockfile-reasoning.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   createLockfilePrompt,
   LOCKFILE_FEW_SHOT,
@@ -20,38 +18,16 @@ import type { TaskResult } from '../types.mts'
 
 export type { LockfileReasoning }
 
-const LockfileFindingSchema = Type.Object(
-  {
-    package: Type.String(),
-    reason: Type.String(),
-    severity: Type.Union([
-      Type.Literal('high'),
-      Type.Literal('medium'),
-      Type.Literal('low'),
-    ]),
-  },
-  { additionalProperties: false },
+const LockfileReasoningSchemaLike = createCompiledSchemaLike<LockfileReasoning>(
+  'LockfileReasoning',
+  validateLockfileReasoning,
 )
-
-const LockfileReasoningSchema = Type.Object(
-  {
-    findings: Type.Array(LockfileFindingSchema),
-    summary: Type.String(),
-  },
-  { additionalProperties: false },
-)
-
-const LockfileReasoningSchemaLike = {
-  parse(value: unknown): Static<typeof LockfileReasoningSchema> {
-    return Value.Parse(LockfileReasoningSchema, value)
-  },
-}
 
 export async function reasonAboutLockfile(
   model: AiahModel,
   lockfileText: string,
 ): Promise<TaskResult<LockfileReasoning>> {
-  return model.promptStructured<Static<typeof LockfileReasoningSchema>>(
+  return model.promptStructured<LockfileReasoning>(
     createLockfilePrompt(lockfileText),
     {
       initialPrompts: [

@@ -1,6 +1,6 @@
 import path from 'node:path'
 
-import { compareStr } from '@socketsecurity/lib-stable/sorts/strings'
+import { compareStr } from '../../_shared/sorts.mts'
 
 import { measureBytes } from './bytes.mts'
 import type { ByteLengths } from './bytes.mts'

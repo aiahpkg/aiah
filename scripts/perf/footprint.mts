@@ -3,8 +3,8 @@ import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
 
-import { stringify, writeJson } from '@socketsecurity/lib-stable/fs/write-json'
-import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+import { stringify, writeJson } from '../_shared/write-json.mts'
+import { spawn } from '../../src/_vowen/process/spawn.mts'
 import { rolldown } from 'rolldown'
 import type { OutputOptions } from 'rolldown'
 

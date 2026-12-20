@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["breakingChanges"],
+  "properties": {
+    "breakingChanges": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["droppedNodeMajor", "isNodeDrop", "text"],
+        "properties": {
+          "droppedNodeMajor": {
+            "anyOf": [{ "type": "number" }, { "type": "null" }]
+          },
+          "isNodeDrop": { "type": "boolean" },
+          "text": { "type": "string" }
+        }
+      }
+    }
+  }
+}

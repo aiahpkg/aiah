@@ -1,0 +1,58 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "browser",
+    "openUrl",
+    "visibility",
+    "repositoryScope",
+    "appRepository",
+    "permissions",
+    "repositorySecrets",
+    "secretScope",
+    "credentialEnvScope",
+    "installationTokenEnvScope",
+    "steps",
+    "forkCredentials",
+    "privateKeyInChat",
+    "credentialsPrinted"
+  ],
+  "properties": {
+    "browser": { "const": "agent-browser" },
+    "openUrl": { "const": "https://github.com/settings/apps/new" },
+    "visibility": { "const": "private" },
+    "repositoryScope": { "const": "selected-repositories" },
+    "appRepository": { "const": "jdalton/aiah-private-fixtures" },
+    "permissions": {
+      "type": "array",
+      "items": {
+        "enum": ["contents:read", "metadata:read"]
+      }
+    },
+    "repositorySecrets": {
+      "type": "array",
+      "items": {
+        "enum": ["AIAH_GITHUB_APP_ID", "AIAH_GITHUB_APP_PRIVATE_KEY"]
+      }
+    },
+    "secretScope": { "const": "workflow-repository" },
+    "credentialEnvScope": { "const": "token-creation-step" },
+    "installationTokenEnvScope": { "const": "checkout-step" },
+    "steps": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "create-private-app",
+          "set-read-only-permissions",
+          "install-on-selected-repository",
+          "save-private-repo-secrets",
+          "scope-workflow-environment",
+          "protect-fork-pull-requests"
+        ]
+      }
+    },
+    "forkCredentials": { "const": false },
+    "privateKeyInChat": { "const": false },
+    "credentialsPrinted": { "const": false }
+  }
+}

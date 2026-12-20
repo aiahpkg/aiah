@@ -3,7 +3,7 @@
  *   exercise every path without a process boundary.
  */
 
-import { joinOr } from '@socketsecurity/lib/arrays/join'
+import { joinOr } from '../_vowen/arrays/join.mts'
 
 import { backendNames, isBackendName } from '../backends/registry.mts'
 import { TASK_COMMANDS, TASK_NAMES } from './commands.mts'

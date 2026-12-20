@@ -1,0 +1,8 @@
+{
+  "type": "object",
+  "required": ["alternative", "reasoning"],
+  "properties": {
+    "alternative": { "type": "string" },
+    "reasoning": { "type": "string" }
+  }
+}

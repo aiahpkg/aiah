@@ -1,6 +1,6 @@
 import process from 'node:process'
 
-import { spawn } from '@socketsecurity/lib/process/spawn/child'
+import { spawn } from '../src/_vowen/process/spawn.mts'
 
 import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'

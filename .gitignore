@@ -82,6 +82,9 @@
 !/patches/**/README.md
 !/patches/**/LICENSE-*
 
+!/schemas/
+!/schemas/**/*.json
+
 !/scripts/
 !/scripts/**/
 !/scripts/**/*.mts
@@ -96,6 +99,8 @@
 !/src/**/
 !/src/**/*.mts
 !/src/**/*.d.ts
+!/src/schemas/generated/*.compiled.mjs
+!/src/schemas/generated/*.compiled.d.mts
 !/src/external/acorn.js
 
 !/test/

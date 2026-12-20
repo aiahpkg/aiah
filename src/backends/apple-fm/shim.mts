@@ -15,8 +15,8 @@ import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { promisify } from 'node:util'
 
-import { errorMessage } from '@socketsecurity/lib/errors/message'
-import { spawn } from '@socketsecurity/lib/process/spawn/child'
+import { errorMessage } from '../../_vowen/errors/message.mts'
+import { spawn } from '../../_vowen/process/spawn.mts'
 
 import type { Message, SessionLike } from '../../types.mts'
 

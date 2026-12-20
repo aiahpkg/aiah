@@ -1,4 +1,4 @@
-import { errorMessage } from '@socketsecurity/lib/errors/message'
+import { errorMessage } from '../_vowen/errors/message.mts'
 
 import { CliUsageError } from './args.mts'
 import type { CliArgs } from './args.mts'

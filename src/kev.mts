@@ -4,7 +4,7 @@
  *   text-generation backend in aiah's LanguageModel chain.
  */
 
-import { errorMessage } from '@socketsecurity/lib-stable/errors/message'
+import { errorMessage } from './_vowen/errors/message.mts'
 
 import {
   parseKevResponse,

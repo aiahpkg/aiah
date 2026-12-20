@@ -83,8 +83,8 @@ export interface PromptOptions {
    * A JSON Schema passed to a backend that supports constrained decoding
    * (`responseConstraint`). Backends that cannot honor it may ignore the option
    * or report an unsupported constraint without resending
-   * a stateful turn. A TypeBox schema is valid JSON Schema, so a task
-   * can pass its own `Type.Object(...)` here.
+   * a stateful turn. Tasks pass plain JSON Schema objects here and validate
+   * responses with `ata build`-compiled validators.
    */
   responseConstraint?: object | undefined
   systemPrompt?: string | undefined

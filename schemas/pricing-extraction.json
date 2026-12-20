@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["prices"],
+  "properties": {
+    "prices": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["inputPerMtok", "outputPerMtok"],
+        "properties": {
+          "inputPerMtok": { "type": "number" },
+          "outputPerMtok": { "type": "number" }
+        }
+      }
+    }
+  }
+}

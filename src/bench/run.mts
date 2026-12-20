@@ -1,5 +1,5 @@
 import { parseArgs as parseNodeArgs } from 'node:util'
-import { getDefaultLogger } from '@socketsecurity/lib-stable/logger/default'
+import { getDefaultLogger } from '../_vowen/logger/default.mts'
 
 import { createSimulatorBackend } from '../backends/simulator.mts'
 import { createBackend, isBackendName } from '../backends/registry.mts'

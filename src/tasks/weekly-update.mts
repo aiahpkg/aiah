@@ -6,9 +6,8 @@
  *   comparisons in code makes the on-device plan reliable.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
+import { validate as validateWeeklyUpdateExtraction } from '../schemas/generated/weekly-update-extraction.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 
 import { majorityResult } from '../best-of-n.mts'
 import {
@@ -36,29 +35,37 @@ export type {
   WeeklyUpdatePlan,
 }
 
-const WeeklyUpdateExtractionSchema = Type.Object(
-  {
-    candidates: Type.Array(
-      Type.Object(
-        {
-          daysSincePublished: Type.Number(),
-          from: Type.String(),
-          name: Type.String(),
-          to: Type.String(),
+export const WeeklyUpdateExtractionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['candidates'],
+  properties: {
+    candidates: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['daysSincePublished', 'from', 'name', 'to'],
+        properties: {
+          daysSincePublished: { type: 'number' },
+          from: { type: 'string' },
+          name: { type: 'string' },
+          to: { type: 'string' },
         },
-        { additionalProperties: false },
-      ),
-    ),
+      },
+    },
   },
-  { additionalProperties: false },
-)
+} as const
+
+const rawWeeklyUpdateExtractionSchema =
+  createCompiledSchemaLike<WeeklyUpdateExtraction>(
+    'WeeklyUpdateExtraction',
+    validateWeeklyUpdateExtraction,
+  )
 
 const WeeklyUpdateExtractionSchemaLike = {
   parse(value: unknown): WeeklyUpdateExtraction {
-    const parsed: Static<typeof WeeklyUpdateExtractionSchema> = Value.Parse(
-      WeeklyUpdateExtractionSchema,
-      value,
-    )
+    const parsed = rawWeeklyUpdateExtractionSchema.parse(value)
     return {
       candidates: parsed.candidates.map(candidate => ({
         __proto__: null,

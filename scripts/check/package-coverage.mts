@@ -8,8 +8,8 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
-import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+import { safeDelete } from '../_shared/fs-safe.mts'
+import { spawn } from '../../src/_vowen/process/spawn.mts'
 
 import { isMainModule, runMain } from '../_shared/cli.mts'
 import {
@@ -67,11 +67,15 @@ export const PACKAGE_COVERAGE_SPECS: Readonly<
       'src/backends/apple-fm/shim.mts',
       'src/shim/**',
       'src/external/**',
+      'src/_vowen/http-request.mts',
+      'src/_vowen/objects/predicates.mts',
+      'src/_vowen/process/spawn.mts',
     ],
     include: ['src/**/*.mts'],
     name: '@aiah/core',
     readmePath: 'README.md',
     tests: [
+      'test/unit/_vowen/core.test.mts',
       'test/unit/availability.test.mts',
       'test/unit/backends/llama-server/',
       'test/unit/backends/registry.test.mts',
@@ -99,6 +103,7 @@ export const PACKAGE_COVERAGE_SPECS: Readonly<
       'test/unit/provider.test.mts',
       'test/unit/routing.test.mts',
       'test/unit/sbom-scan.test.mts',
+      'test/unit/schemas/parse.test.mts',
       'test/unit/security-fix.test.mts',
       'test/unit/session/',
       'test/unit/simulator.test.mts',
@@ -124,10 +129,14 @@ export const PACKAGE_COVERAGE_SPECS: Readonly<
       'src/backends/apple-fm/index.mts',
       'src/backends/apple-fm/shim.mts',
       'src/shim/**/*.mts',
+      'src/_vowen/http-request.mts',
+      'src/_vowen/objects/predicates.mts',
+      'src/_vowen/process/spawn.mts',
     ],
     name: '@aiah/node',
     readmePath: 'packages/node/README.md',
     tests: [
+      'test/unit/_vowen/node.test.mts',
       'test/unit/backends/apple-fm/index.test.mts',
       'test/unit/backends/apple-fm/edges.test.mts',
       'test/unit/backends/apple-fm/import.test.mts',

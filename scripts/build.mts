@@ -7,9 +7,9 @@ import { chmod, copyFile, cp, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
-import { getDefaultLogger } from '@socketsecurity/lib-stable/logger/default'
-import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
+import { safeDelete } from './_shared/fs-safe.mts'
+import { getDefaultLogger } from '../src/_vowen/logger/default.mts'
+import { spawn } from '../src/_vowen/process/spawn.mts'
 
 import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
@@ -55,6 +55,31 @@ async function main(): Promise<void> {
   ])
 
   let exitCode = await run(process.execPath, [
+    fileURLToPath(
+      new URL(
+        './bin/ata.js',
+        import.meta.resolve('ata-validator/package.json'),
+      ),
+    ),
+    'build',
+    'schemas/*.json',
+    '--out-dir',
+    'src/schemas/generated',
+    '--no-source',
+    '--errors',
+    'inline',
+    '--strict',
+    '--strict-schema',
+    '--pattern-fallback',
+    'reject',
+  ])
+  if (exitCode !== 0) {
+    logger.error('Schema compilation failed')
+    process.exitCode = exitCode
+    return
+  }
+
+  exitCode = await run(process.execPath, [
     fileURLToPath(
       new URL('./bin/cli.mjs', import.meta.resolve('rolldown/package.json')),
     ),

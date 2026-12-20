@@ -3,10 +3,8 @@
  *   which package versions can be collapsed without breaking consumers.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateDedupeResult } from '../schemas/generated/dedupe-result.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   createDedupePrompt,
   DEDUPE_FEW_SHOT,
@@ -20,34 +18,17 @@ import type { TaskResult } from '../types.mts'
 
 export type { DedupeResult }
 
-const DedupeSuggestionSchema = Type.Object(
-  {
-    packages: Type.Array(Type.String()),
-    recommendedVersion: Type.String(),
-    reasoning: Type.String(),
-  },
-  { additionalProperties: false },
+const DedupeResultSchemaLike = createCompiledSchemaLike<DedupeResult>(
+  'DedupeResult',
+  validateDedupeResult,
 )
-
-const DedupeResultSchema = Type.Object(
-  {
-    suggestions: Type.Array(DedupeSuggestionSchema),
-  },
-  { additionalProperties: false },
-)
-
-const DedupeResultSchemaLike = {
-  parse(value: unknown): Static<typeof DedupeResultSchema> {
-    return Value.Parse(DedupeResultSchema, value)
-  },
-}
 
 export async function dedupeDependencies(
   model: AiahModel,
   manifestText: string,
   lockfileText: string,
 ): Promise<TaskResult<DedupeResult>> {
-  return model.promptStructured<Static<typeof DedupeResultSchema>>(
+  return model.promptStructured<DedupeResult>(
     createDedupePrompt(manifestText, lockfileText),
     {
       initialPrompts: [

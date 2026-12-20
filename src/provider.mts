@@ -3,7 +3,7 @@
  *   selection is shared across availability checks and session creation.
  */
 
-import { isLanguageModelFactory as isBuiltinLanguageModelFactory } from '@socketsecurity/lib/ai/builtin'
+import { isLanguageModelFactory as isBuiltinLanguageModelFactory } from './_vowen/ai/builtin.mts'
 
 import { selectBackend } from './backends/registry.mts'
 import type { SelectBackendOptions } from './backends/registry.mts'

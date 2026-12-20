@@ -16,9 +16,10 @@ import {
   vowenSettingsMigrationPreviewScenario,
   vowenSettingsMigrationScenario,
 } from './vowen-scenarios.mts'
-import { Type } from '@sinclair/typebox'
-import type { Static } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
+import { validate as validateAlertSummary } from '../schemas/generated/bench-alert-summary.compiled.mjs'
+import { validate as validateCodeRepair } from '../schemas/generated/bench-code-repair.compiled.mjs'
+import { validate as validateSafeAlternative } from '../schemas/generated/bench-safe-alternative.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 
 import { majorityResult } from '../best-of-n.mts'
 import { generateVerified } from '../generate-verify.mts'
@@ -102,16 +103,6 @@ export interface Scenario {
   run(model: AiahModel): Promise<ScenarioResult>
 }
 
-export function schemaLike<T extends ReturnType<typeof Type.Object>>(
-  schema: T,
-) {
-  return {
-    parse(value: unknown): Static<T> {
-      return Value.Parse(schema, value)
-    },
-  }
-}
-
 export function scoreTaskResult<T>(
   result: TaskResult<T>,
   assert: (value: T) => { assertion: string; ok: boolean },
@@ -136,26 +127,56 @@ export function scoreTaskResult<T>(
   }
 }
 
-const AlertSummarySchemaObject = Type.Object({
-  sentences: Type.Array(Type.String()),
-  topConcern: Type.String(),
-})
+interface AlertSummaryResult {
+  sentences: string[]
+  topConcern: string
+}
 
-const AlertSummarySchema = schemaLike(AlertSummarySchemaObject)
+interface CodeRepairResult {
+  explanation: string
+  fixed: string
+}
 
-const CodeRepairSchema = schemaLike(
-  Type.Object({
-    explanation: Type.String(),
-    fixed: Type.String(),
-  }),
+interface SafeAlternativeResult {
+  alternative: string
+  reasoning: string
+}
+
+export const AlertSummarySchemaObject = {
+  type: 'object',
+  required: ['sentences', 'topConcern'],
+  properties: {
+    sentences: {
+      type: 'array',
+      items: { type: 'string' },
+    },
+    topConcern: { type: 'string' },
+  },
+} as const
+
+const AlertSummarySchema = createCompiledSchemaLike<AlertSummaryResult>(
+  'AlertSummary',
+  validateAlertSummary,
 )
 
-const SafeAlternativeSchemaObject = Type.Object({
-  alternative: Type.String(),
-  reasoning: Type.String(),
-})
+const CodeRepairSchema = createCompiledSchemaLike<CodeRepairResult>(
+  'CodeRepair',
+  validateCodeRepair,
+)
 
-const SafeAlternativeSchema = schemaLike(SafeAlternativeSchemaObject)
+export const SafeAlternativeSchemaObject = {
+  type: 'object',
+  required: ['alternative', 'reasoning'],
+  properties: {
+    alternative: { type: 'string' },
+    reasoning: { type: 'string' },
+  },
+} as const
+
+const SafeAlternativeSchema = createCompiledSchemaLike<SafeAlternativeResult>(
+  'SafeAlternative',
+  validateSafeAlternative,
+)
 
 export const alertSummaryScenario: Scenario = {
   name: 'alert-summary-severity-counts',

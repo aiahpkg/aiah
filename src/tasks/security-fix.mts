@@ -10,9 +10,8 @@
  *   reliable.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
+import { validate as validateSecurityFixExtraction } from '../schemas/generated/security-fix-extraction.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 
 import { majorityResult } from '../best-of-n.mts'
 import {
@@ -34,19 +33,27 @@ import type { TaskResult } from '../types.mts'
 
 export type { SecurityFixAssessment, SecurityFixExtraction, SecurityFixInput }
 
-const SecurityFixExtractionSchema = Type.Object(
-  {
-    alsoVulnerable: Type.Array(Type.String()),
+export const SecurityFixExtractionSchema = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['alsoVulnerable'],
+  properties: {
+    alsoVulnerable: {
+      type: 'array',
+      items: { type: 'string' },
+    },
   },
-  { additionalProperties: false },
-)
+} as const
+
+const rawSecurityFixExtractionSchema =
+  createCompiledSchemaLike<SecurityFixExtraction>(
+    'SecurityFixExtraction',
+    validateSecurityFixExtraction,
+  )
 
 const SecurityFixExtractionSchemaLike = {
   parse(value: unknown): SecurityFixExtraction {
-    const parsed: Static<typeof SecurityFixExtractionSchema> = Value.Parse(
-      SecurityFixExtractionSchema,
-      value,
-    )
+    const parsed = rawSecurityFixExtractionSchema.parse(value)
     return { alsoVulnerable: parsed.alsoVulnerable }
   },
 }

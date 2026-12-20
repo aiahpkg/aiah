@@ -2,9 +2,8 @@
  * @file Classify a package release and summarize its user-facing changes.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
+import { validate as validateReleaseBump } from '../schemas/generated/release-bump.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 
 import {
   createReleaseBumpPrompt,
@@ -20,26 +19,17 @@ import type { TaskResult } from '../types.mts'
 
 export type { ReleaseBumpAdvice, ReleaseBumpInput }
 
-const ReleaseBumpSchema = Type.Object(
-  {
-    level: Type.Union([Type.Literal('patch'), Type.Literal('minor')]),
-    notes: Type.Array(Type.String({ maxLength: 500 }), { maxItems: 20 }),
-  },
-  { additionalProperties: false },
+const ReleaseBumpSchemaLike = createCompiledSchemaLike<ReleaseBumpAdvice>(
+  'ReleaseBumpAdvice',
+  validateReleaseBump,
 )
-
-const ReleaseBumpSchemaLike = {
-  parse(value: unknown): Static<typeof ReleaseBumpSchema> {
-    return Value.Parse(ReleaseBumpSchema, value)
-  },
-}
 
 export async function classifyReleaseBump(
   model: AiahModel,
   input: ReleaseBumpInput,
 ): Promise<TaskResult<ReleaseBumpAdvice>> {
   validateReleaseBumpInput(input)
-  const result = await model.promptStructured<Static<typeof ReleaseBumpSchema>>(
+  const result = await model.promptStructured<ReleaseBumpAdvice>(
     createReleaseBumpPrompt(input),
     {
       initialPrompts: [

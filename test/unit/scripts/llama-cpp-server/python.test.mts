@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { expect, it, vi } from 'vitest'
-import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
+import { safeDelete } from '../../../../scripts/_shared/fs-safe.mts'
 
 import { withIsolatedEnv } from '../../../scripts/llama-cpp-server/python.mts'
 

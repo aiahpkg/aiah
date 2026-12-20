@@ -3,10 +3,8 @@
  *   Conventional Commits subject line.
  */
 
-import { Type } from '@sinclair/typebox'
-import { Value } from '@sinclair/typebox/value'
-import type { Static } from '@sinclair/typebox'
-
+import { validate as validateCommitMessage } from '../schemas/generated/commit-message.compiled.mjs'
+import { createCompiledSchemaLike } from '../schemas/parse.mts'
 import {
   COMMIT_FEW_SHOT,
   COMMIT_PREFILL,
@@ -20,24 +18,16 @@ import type { TaskResult } from '../types.mts'
 
 export type { CommitMessage }
 
-const CommitMessageSchema = Type.Object(
-  {
-    subject: Type.String(),
-  },
-  { additionalProperties: false },
+const CommitMessageSchemaLike = createCompiledSchemaLike<CommitMessage>(
+  'CommitMessage',
+  validateCommitMessage,
 )
-
-const CommitMessageSchemaLike = {
-  parse(value: unknown): Static<typeof CommitMessageSchema> {
-    return Value.Parse(CommitMessageSchema, value)
-  },
-}
 
 export async function suggestCommitMessage(
   model: AiahModel,
   diff: string,
 ): Promise<TaskResult<CommitMessage>> {
-  return model.promptStructured<Static<typeof CommitMessageSchema>>(
+  return model.promptStructured<CommitMessage>(
     createCommitMessagePrompt(diff),
     {
       initialPrompts: [

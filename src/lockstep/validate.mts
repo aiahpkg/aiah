@@ -1,4 +1,5 @@
-import { Value } from '@sinclair/typebox/value'
+import { isValid as isValidLockstepAnalysis } from '../schemas/generated/lockstep-analysis.compiled.mjs'
+import { isValid as isValidLockstepInput } from '../schemas/generated/lockstep-input.compiled.mjs'
 
 import { isLockstepPatch } from './patch.mts'
 import {
@@ -6,7 +7,6 @@ import {
   isLockstepPatchPath,
   isLockstepPath,
 } from './paths.mts'
-import { LockstepAnalysisSchema, LockstepInputSchema } from './schema.mts'
 import type { LockstepAnalysis, LockstepInput } from './schema.mts'
 
 export function abstainLockstep(reason: string): LockstepAnalysis {
@@ -68,10 +68,11 @@ export function lockstepVerdictError(
 
 export function parseLockstepInput(value: unknown): LockstepInput {
   // Check preserves the caller's exact authority. Parse would coerce or remove properties.
-  if (!Value.Check(LockstepInputSchema, value)) {
+  if (!isValidLockstepInput(value)) {
     throw new Error('lockstep:invalid-input')
   }
-  const { localAreas, testAreas, sparseCone, materialization } = value.row
+  const typed = value as LockstepInput
+  const { localAreas, testAreas, sparseCone, materialization } = typed.row
   if (![...localAreas, ...testAreas, ...sparseCone].every(isLockstepPath)) {
     throw new Error('lockstep:invalid-area')
   }
@@ -87,8 +88,8 @@ export function parseLockstepInput(value: unknown): LockstepInput {
   if ((materialization === 'sparse') !== sparseCone.length > 0) {
     throw new Error('lockstep:invalid-materialization')
   }
-  validateEvidence(value)
-  return Value.Clone(value)
+  validateEvidence(typed)
+  return structuredClone(typed)
 }
 
 export function validateEvidence(input: LockstepInput): void {
@@ -134,26 +135,27 @@ export function validateLockstepAnalysis(
   } catch {
     return abstainLockstep('lockstep:invalid-input')
   }
-  if (!Value.Check(LockstepAnalysisSchema, value)) {
+  if (!isValidLockstepAnalysis(value)) {
     return abstainLockstep('lockstep:invalid-analysis')
   }
+  const typed = value as LockstepAnalysis
   if (
     input.truncated ||
     !input.evidence.some(item => item.side === 'upstream')
   ) {
     return abstainLockstep('lockstep:incomplete-evidence')
   }
-  if (!validFacts(input, value)) {
+  if (!validFacts(input, typed)) {
     return abstainLockstep('lockstep:invalid-citation')
   }
-  if (!validPatches(input, value)) {
+  if (!validPatches(input, typed)) {
     return abstainLockstep('lockstep:invalid-patch')
   }
-  const verdictError = lockstepVerdictError(input, value)
+  const verdictError = lockstepVerdictError(input, typed)
   if (verdictError !== undefined) {
     return abstainLockstep(verdictError)
   }
-  return Value.Clone(value)
+  return structuredClone(typed)
 }
 
 export function validFacts(

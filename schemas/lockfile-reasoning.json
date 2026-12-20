@@ -1,0 +1,23 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings", "summary"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["package", "reason", "severity"],
+        "properties": {
+          "package": { "type": "string" },
+          "reason": { "type": "string" },
+          "severity": {
+            "enum": ["high", "medium", "low"]
+          }
+        }
+      }
+    },
+    "summary": { "type": "string" }
+  }
+}
