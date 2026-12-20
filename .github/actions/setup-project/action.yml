@@ -36,7 +36,7 @@ runs:
         for d in /opt/hostedtoolcache/node/24.*/x64/bin /home/runner/runners/*/externals/node24/bin; do if [ -x "$d/node" ]; then NODE="$d/node"; break; fi; done
         "$NODE" scripts/ci/setup-project.mts restore-caches
     - if: steps.caches.outputs.node-hit != 'true'
-      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      uses: actions/setup-node@395ad3262231945c25e8478fd5baf05154b1d79f # v6.1.0
       with:
         node-version-file: .node-version
         package-manager-cache: false

@@ -167,7 +167,7 @@ jobs:
       - name: Stage the tested guest
         if: inputs.sweep == 'publish-metal'
         run: node scripts/ci/gemma-boot-steps.mts stage-guest
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
         if: inputs.sweep == 'publish-metal'
         with:
           name: tested-guest
@@ -281,7 +281,7 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Check Intel AMX-INT8 silicon & allocate weight directory
         env:
           AMX_RUNNER: ${{ inputs.amx_runner || 'ubuntu-24.04' }}

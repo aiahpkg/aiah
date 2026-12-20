@@ -2,7 +2,7 @@
   "plugins": ["typescript", "unicorn", "import"],
   "jsPlugins": [
     "oxlint-plugin-slimdeer",
-    "./.vowen/scripts/lint/oxlint-plugin.mts"
+    "./.vowen/scripts/lint/oxlint-plugin.generated.mjs"
   ],
   "categories": {
     "correctness": "error",
