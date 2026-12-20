@@ -31,7 +31,7 @@ import process from 'node:process'
 
 import { errorMessage } from '../errors/message.mts'
 import { httpRequest, HttpResponseError } from '../http-request.mts'
-import { httpDownload } from '../http-request/download.mts'
+import { httpDownload } from '../http-request/download/download.mts'
 
 import {
   cacheArchiveFileName,

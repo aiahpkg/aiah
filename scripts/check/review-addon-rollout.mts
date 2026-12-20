@@ -10,6 +10,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/check/review-addon-rollout.mts <paired-reviews.json>',
   category: 'check',
   tags: ['check', 'review', 'addon', 'rollout', 'precision'],
+  mutates: false,
 }
 
 type Verdict = 'regression' | 'clean' | 'unknown'

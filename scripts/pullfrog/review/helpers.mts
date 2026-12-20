@@ -222,6 +222,7 @@ if (isMainModule(import.meta.url)) {
       describe:
         'Retrieve unchanged JavaScript and TypeScript helpers for review diagnostics.',
       json: 'result',
+      mutates: false,
     },
   )
 }

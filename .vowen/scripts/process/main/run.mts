@@ -24,9 +24,7 @@
 import { readFileSync } from 'node:fs'
 import process from 'node:process'
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
+import { errorMessage } from '../../errors/message.mts'
 
 const logger = {
   log(message: string): void {
@@ -107,7 +105,18 @@ function scriptBasename(
  *   }
  *   ```
  */
+const WORKER_RUN_MAIN_CAPTURE_KEY = Symbol.for(
+  'vowen.check.workerRunMainCapture',
+)
+
 export function runMain(main: MainFn, meta?: ScriptMeta | undefined): void {
+  const capture = (globalThis as Record<PropertyKey, unknown>)[
+    WORKER_RUN_MAIN_CAPTURE_KEY
+  ] as ((fn: MainFn, m?: ScriptMeta | undefined) => void) | undefined
+  if (typeof capture === 'function') {
+    capture(main, meta)
+    return
+  }
   void executeMain(main, meta)
 }
 
@@ -126,15 +135,74 @@ export function runMainAsync(
   return executeMain(main, meta)
 }
 
+function isPassthroughDescribeRequest(
+  argumentsList: readonly string[],
+): boolean {
+  return (
+    argumentsList.length > 0 &&
+    argumentsList.includes('--describe') &&
+    argumentsList.every(arg => arg === '--describe' || arg === '--json')
+  )
+}
+
+function rejectBareDoubleDash(json: boolean): void {
+  const scriptName = scriptBasename(process.argv[1], 'this script')
+  const error = bareDoubleDashMessage(scriptName)
+  if (json) {
+    logger.log(renderScriptResult({ exitCode: 1, error }))
+  } else {
+    logger.error(error)
+  }
+  process.exitCode = 1
+}
+
+function preflightScriptArgv(
+  argumentsList: string[],
+  meta: ScriptMeta | undefined,
+): { done: boolean; json: boolean } {
+  const passthroughArgs = meta?.passthroughArgs === true
+  if (passthroughArgs) {
+    if (isPassthroughDescribeRequest(argumentsList)) {
+      answerScriptHelp(argumentsList, meta)
+      return { done: true, json: false }
+    }
+    return { done: false, json: false }
+  }
+  const boundary = meta?.commandBoundary
+    ? argumentsList.indexOf(meta.commandBoundary)
+    : -1
+  const argv = boundary < 0 ? argumentsList : argumentsList.slice(0, boundary)
+  if (answerScriptHelp(argv, meta)) {
+    return { done: true, json: false }
+  }
+  const json = isJsonRequested(argv)
+  if (json && !meta?.json) {
+    logger.log(
+      renderScriptResult({
+        exitCode: 1,
+        error: 'This script has not declared JSON execution support.',
+      }),
+    )
+    process.exitCode = 1
+    return { done: true, json }
+  }
+  if (hasBareDoubleDash(argv)) {
+    // Refuse rather than guess. Silently dropping flags fails OPEN, which for a
+    // destructive script means running live when a preview was requested.
+    rejectBareDoubleDash(json)
+    return { done: true, json }
+  }
+  return { done: false, json }
+}
+
 async function executeMain(
   main: MainFn,
   meta?: ScriptMeta | undefined,
 ): Promise<void> {
-  const invocation = scriptInvocation(meta)
-  if (!invocation) {
+  const { done, json } = preflightScriptArgv(process.argv.slice(2), meta)
+  if (done) {
     return
   }
-  const { json } = invocation
   try {
     await invokeScriptMain(main, meta, { json })
   } catch (e) {
@@ -146,58 +214,6 @@ async function executeMain(
     }
     process.exitCode = exitCode
   }
-}
-
-function isDescribeRequest(args: string[]): boolean {
-  return (
-    args.includes('--describe') &&
-    args.every(arg => arg === '--describe' || arg === '--json')
-  )
-}
-
-function scriptInvocation(
-  meta?: ScriptMeta | undefined,
-): { json: boolean } | undefined {
-  const argumentsList = process.argv.slice(2)
-  if (meta?.passthroughArgs) {
-    if (isDescribeRequest(argumentsList)) {
-      answerScriptHelp(argumentsList, meta)
-      return
-    }
-    return { json: false }
-  }
-  const boundary = meta?.commandBoundary
-    ? argumentsList.indexOf(meta.commandBoundary)
-    : -1
-  const argv = boundary < 0 ? argumentsList : argumentsList.slice(0, boundary)
-  if (answerScriptHelp(argv, meta)) {
-    return
-  }
-  const json = isJsonRequested(argv)
-  if (json && !meta?.json) {
-    logger.log(
-      renderScriptResult({
-        exitCode: 1,
-        error: 'This script has not declared JSON execution support.',
-      }),
-    )
-    process.exitCode = 1
-    return
-  }
-  if (hasBareDoubleDash(argv)) {
-    // Refuse rather than guess. Silently dropping flags fails OPEN, which for a
-    // destructive script means running live when a preview was requested.
-    const scriptName = scriptBasename(process.argv[1], 'this script')
-    const error = bareDoubleDashMessage(scriptName)
-    if (json) {
-      logger.log(renderScriptResult({ exitCode: 1, error }))
-    } else {
-      logger.error(error)
-    }
-    process.exitCode = 1
-    return
-  }
-  return { json }
 }
 
 function answerScriptHelp(

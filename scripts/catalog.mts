@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import {
   existsSync,
   globSync,
@@ -20,6 +20,71 @@ const execFileAsync = promisify(execFile)
 export const CATALOG_SCHEMA_VERSION = 2
 export const AGENTS_CATALOG_START = '<!-- scripts-catalog:start -->'
 export const AGENTS_CATALOG_END = '<!-- scripts-catalog:end -->'
+export const SCRIPT_RECIPES_PATH = '.config/script-recipes.json'
+
+export interface ScriptRecipeStep {
+  readonly scriptId: string
+  readonly command: string
+  readonly note: string
+}
+
+export interface ScriptRecipe {
+  readonly id: string
+  readonly title: string
+  readonly description: string
+  readonly intents: readonly string[]
+  readonly steps: readonly ScriptRecipeStep[]
+}
+
+export interface RecipeStepExecution {
+  readonly index: number
+  readonly scriptId: string
+  readonly command: string
+  readonly note: string
+  readonly ok: boolean
+  readonly exitCode: number
+  readonly durationMs: number
+  readonly dryRun: boolean
+  readonly placeholders?: readonly string[] | undefined
+  readonly stdout?: string | undefined
+  readonly stderr?: string | undefined
+  readonly error?: string | undefined
+}
+
+export interface RecipeRunReport {
+  readonly ok: boolean
+  readonly recipeId: string
+  readonly title: string
+  readonly dryRun: boolean
+  readonly durationMs: number
+  readonly steps: readonly RecipeStepExecution[]
+  readonly errors: readonly string[]
+}
+
+export interface RunScriptRecipeOptions {
+  readonly root?: string | undefined
+  readonly dryRun?: boolean | undefined
+  readonly json?: boolean | undefined
+  readonly execStep?:
+    | ((
+        args: readonly string[],
+        cwd: string,
+        captureOutput: boolean,
+      ) => {
+        exitCode: number
+        stdout?: string
+        stderr?: string
+        error?: string
+      })
+    | undefined
+}
+
+export interface ScriptRecipeMatch {
+  readonly recipe: ScriptRecipe
+  readonly score: number
+  readonly matchedIntent?: string | undefined
+  readonly matchedTerms: readonly string[]
+}
 
 export interface CatalogEntry {
   readonly id: string
@@ -36,6 +101,7 @@ export interface CatalogEntry {
   readonly tags: readonly string[]
   readonly hasScriptMeta: boolean
   readonly supportsJson: boolean
+  readonly mutates: boolean
 }
 
 export interface CatalogFindMatch {
@@ -77,6 +143,7 @@ interface StaticScriptMeta {
   examples?: string[] | undefined
   npmScript?: string | undefined
   json?: 'native' | 'result' | undefined
+  mutates?: boolean | undefined
 }
 
 interface BuiltinScriptInfo {
@@ -85,6 +152,7 @@ interface BuiltinScriptInfo {
   readonly description: string
   readonly tags: readonly string[]
   readonly supportsJson?: boolean | undefined
+  readonly mutates?: boolean | undefined
 }
 
 const VALID_CATEGORIES = new Set<ScriptCategory>([
@@ -177,12 +245,13 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Run format:check, lint, typecheck, typecheck:scripts, check:codify, test, and build in sequence.',
     tags: ['check', 'ci', 'verify', 'all', 'quality'],
+    supportsJson: true,
   },
   'check:codify': {
     category: 'check',
     action: 'Enforce codify checks',
     description:
-      'Enforce all 13 Aiah codify guardrails (weight pins, release, formatter, lockfile, API, Actions SHA, badges, catalog, script-meta, bot config, thin workflows, hooks, and ISA parity).',
+      'Enforce all 15 Aiah codify guardrails (weight pins, release, formatter, lockfile, API, Actions SHA, badges, catalog, script-meta, bot config, thin workflows/actions, hooks, ISA parity, shell script hygiene, and patch contracts).',
     tags: [
       'codify',
       'code-is-law',
@@ -219,12 +288,21 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['package', 'tarball', 'pack', 'exports', 'publish', 'verify'],
     supportsJson: true,
   },
+  'check:patches': {
+    category: 'check',
+    action: 'Audit patched dependencies',
+    description:
+      'Verify pnpm-workspace.yaml patchedDependencies, patches/aiah/*.patch files, and live module compatibility contracts.',
+    tags: ['patches', 'dependencies', 'brace-expansion', 'minimatch', 'check'],
+    supportsJson: true,
+  },
   'check:publish': {
     category: 'release',
     action: 'Preflight npm publish',
     description:
       'Run Vowen local npm publish preflight against .config/publish.json and package.json.',
     tags: ['publish', 'npm', 'preflight', 'check'],
+    supportsJson: true,
   },
   'check:release': {
     category: 'release',
@@ -232,6 +310,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Validate .config/release.json tag, assets, and version lockstep with package.json.',
     tags: ['release', 'github', 'tag', 'preflight', 'sync'],
+    supportsJson: true,
   },
   'check:webgpu': {
     category: 'check',
@@ -239,6 +318,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Compile all WebGPU WGSL shader variants in headless Chrome Metal-3 with float64 parity and GB/s benchmark (exit 69 if unavailable).',
     tags: ['check', 'webgpu', 'wgsl', 'chrome', 'metal', 'shaders', 'parity'],
+    supportsJson: true,
+  },
+  'ci:watch': {
+    category: 'check',
+    action: 'Watch GitHub Actions CI',
+    description:
+      'Watch GitHub Actions workflow runs for the current branch and commit until completion.',
+    tags: ['ci', 'watch', 'github', 'actions', 'runs', 'status'],
     supportsJson: true,
   },
   'codify:new': {
@@ -255,12 +342,32 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Collect cumulative V8 coverage and enforce configured thresholds.',
     tags: ['coverage', 'v8', 'istanbul', 'threshold'],
+    supportsJson: true,
   },
   'coverage:badge': {
     category: 'test',
     action: 'Update coverage badge',
     description: 'Generate or update the repository coverage SVG badge.',
     tags: ['coverage', 'badge', 'svg'],
+    supportsJson: true,
+    mutates: true,
+  },
+  'coverage:packages': {
+    category: 'test',
+    action: 'Check per-package coverage',
+    description:
+      'Verify >= 99% V8 coverage (lines, statements, branches, functions) for @aiah/core, @aiah/node, and @aiah/browser.',
+    tags: ['coverage', 'packages', 'v8', 'threshold', '99'],
+    supportsJson: true,
+  },
+  'docs:api': {
+    category: 'check',
+    action: 'Sync public API docs',
+    description:
+      'Generate, sync, or verify the complete public API export index in docs/api.md and burn down .config/api-undocumented-allowlist.json.',
+    tags: ['docs', 'api', 'exports', 'sync', 'codify'],
+    supportsJson: true,
+    mutates: true,
   },
   fix: {
     category: 'check',
@@ -268,6 +375,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Format scoped files, apply oxlint fixes, and verify format:check and lint.',
     tags: ['fix', 'format', 'lint', 'autofix'],
+    supportsJson: true,
+    mutates: true,
   },
   format: {
     category: 'check',
@@ -275,6 +384,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Format scoped JS/TS/JSON/MD/YAML files with oxfmt (never touches C/C++/asm/.inc/patches).',
     tags: ['format', 'oxfmt', 'prettier', 'style'],
+    supportsJson: true,
+    mutates: true,
   },
   'format:check': {
     category: 'check',
@@ -282,24 +393,29 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Verify formatting of scoped JS/TS/JSON/MD/YAML files without writing.',
     tags: ['format', 'oxfmt', 'check', 'style'],
+    supportsJson: true,
   },
   fuzz: {
     category: 'test',
     action: 'Run Vowen fuzz lane',
     description: 'Run the configured coverage-guided fuzz suite via Vowen.',
     tags: ['fuzz', 'vitiate', 'property'],
+    supportsJson: true,
   },
   lint: {
     category: 'check',
     action: 'Lint code (zero warnings)',
     description: 'Run oxlint --deny-warnings across scoped JS/TS files.',
     tags: ['lint', 'oxlint', 'warnings', 'static-analysis'],
+    supportsJson: true,
   },
   'lint:fix': {
     category: 'check',
     action: 'Apply lint fixes',
     description: 'Apply supported oxlint auto-fixes across scoped JS/TS files.',
     tags: ['lint', 'oxlint', 'fix'],
+    supportsJson: true,
+    mutates: true,
   },
   'metal:ab': {
     category: 'metal',
@@ -308,6 +424,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Dispatch/compare same-ISA bare-metal review runs enforcing the >3% regression ceiling.',
     tags: ['metal', 'ab', 'benchmark', 'regression', 'isa'],
     supportsJson: true,
+    mutates: true,
   },
   'metal:audit': {
     category: 'metal',
@@ -324,6 +441,16 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Dispatch publish-metal workflow, update 6-field guest.pin, and verify pin coupling.',
     tags: ['metal', 'publish', 'ghcr', 'pin', 'oci'],
     supportsJson: true,
+    mutates: true,
+  },
+  'metal:update-model': {
+    category: 'metal',
+    action: 'Update GGUF model pin',
+    description:
+      'Generate or update a pinned GGUF range manifest (model.pin / mtp.pin) from an immutable Hugging Face revision.',
+    tags: ['metal', 'model', 'pin', 'gguf', 'update', 'smolmaxxing'],
+    supportsJson: true,
+    mutates: true,
   },
   'npm:approve': {
     category: 'release',
@@ -363,6 +490,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Render and publish an immutable Homebrew formula from a published GitHub Release, or dispatch publish-brew.yml locally.',
     tags: ['publish', 'brew', 'homebrew', 'formula', 'tap', 'release'],
     supportsJson: true,
+    mutates: true,
   },
   'publish:npm': {
     category: 'release',
@@ -371,6 +499,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Run OIDC staged npm publish orchestrator with auto-resume journal support.',
     tags: ['publish', 'npm', 'release', 'oidc', 'journal'],
     supportsJson: true,
+    mutates: true,
   },
   'publish:npm:major': {
     category: 'release',
@@ -379,6 +508,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Run OIDC staged npm publish orchestrator targeting the next major version.',
     tags: ['publish', 'npm', 'release', 'major', 'oidc', 'journal'],
     supportsJson: true,
+    mutates: true,
   },
   'publish:npm:minor': {
     category: 'release',
@@ -387,6 +517,16 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Run OIDC staged npm publish orchestrator targeting the next minor version.',
     tags: ['publish', 'npm', 'release', 'minor', 'oidc', 'journal'],
     supportsJson: true,
+    mutates: true,
+  },
+  'release:finish': {
+    category: 'release',
+    action: 'Finish staged release (2FA)',
+    description:
+      'Complete a staged release after 2FA: npm:staged, npm:approve, publish:npm resume, release:github, publish:brew, and check:npm-smoke.',
+    tags: ['release', 'finish', '2fa', 'approve', 'npm', 'github', 'brew'],
+    supportsJson: true,
+    mutates: true,
   },
   'release:github': {
     category: 'release',
@@ -395,6 +535,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Dispatch release-github.yml locally (defaulting to v<package.json.version>) or run CI provenance preflight/write-check.',
     tags: ['release', 'github', 'provenance', 'tag', 'dispatch'],
     supportsJson: true,
+    mutates: true,
   },
   'release:status': {
     category: 'release',
@@ -408,8 +549,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'catalog',
     action: 'Discover & search scripts',
     description:
-      'List all repository scripts, search by intent (--find), emit JSON (--json), or sync AGENTS.md (--sync-docs).',
-    tags: ['scripts', 'catalog', 'discover', 'find', 'help', 'docs'],
+      'List all repository scripts, search by intent (--find), run recipes (--run), emit JSON (--json), or sync AGENTS.md (--sync-docs).',
+    tags: ['scripts', 'catalog', 'discover', 'find', 'run', 'recipes', 'docs'],
     supportsJson: true,
   },
   'setup:actions': {
@@ -418,6 +559,16 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Interactive walkthrough to create least-privilege PR and release GitHub Apps.',
     tags: ['setup', 'actions', 'github', 'apps', 'bots'],
+    supportsJson: true,
+  },
+  'setup:brew': {
+    category: 'setup',
+    action: 'Verify/setup Homebrew tap',
+    description:
+      'Verify or bootstrap Homebrew tap publishing prerequisites (tap repo, publish-brew environment, and GitHub App credentials).',
+    tags: ['setup', 'brew', 'homebrew', 'tap', 'release'],
+    supportsJson: true,
+    mutates: true,
   },
   'setup:e2e': {
     category: 'setup',
@@ -432,12 +583,15 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Configure git core.hooksPath to .git-hooks (pre-commit and pre-push codify guards).',
     tags: ['hooks', 'git', 'pre-commit', 'pre-push', 'setup', 'codify', 'law'],
+    supportsJson: true,
+    mutates: true,
   },
   test: {
     category: 'test',
     action: 'Run Vitest test suite',
     description: 'Run the full Vitest unit and integration test suite.',
     tags: ['test', 'vitest', 'unit', 'integration'],
+    supportsJson: true,
   },
   'test:conformance': {
     category: 'test',
@@ -458,12 +612,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     action: 'Type-check TypeScript',
     description: 'Run tsc --noEmit against tsconfig.json.',
     tags: ['typecheck', 'tsc', 'typescript', 'types'],
+    supportsJson: true,
   },
   'typecheck:scripts': {
     category: 'check',
     action: 'Type-check scripts',
     description: 'Run tsc --noEmit against tsconfig.scripts.json.',
     tags: ['typecheck', 'scripts', 'tsc', 'typescript', 'types'],
+    supportsJson: true,
   },
   update: {
     category: 'vowen',
@@ -472,6 +628,24 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Run gated dependency and Vowen update stages (supports --dry-run and --json).',
     tags: ['update', 'vowen', 'dependencies', 'upgrade'],
     supportsJson: true,
+    mutates: true,
+  },
+  'update:pins': {
+    category: 'vowen',
+    action: 'Check/update submodule pins',
+    description:
+      'Check, update, or initialize pinned upstream reference submodules.',
+    tags: ['update', 'submodule', 'pins', 'upstream'],
+    supportsJson: true,
+    mutates: true,
+  },
+  'vowen:diff': {
+    category: 'vowen',
+    action: 'Check Vowen script drift',
+    description:
+      'Diff local .vowen/scripts against the adjacent Vowen checkout to detect drift.',
+    tags: ['vowen', 'diff', 'drift', 'sync', 'check'],
+    supportsJson: true,
   },
   'vowen:plan': {
     category: 'vowen',
@@ -479,6 +653,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Preview pending Vowen repository command updates without modifying files.',
     tags: ['vowen', 'plan', 'sync', 'preview'],
+    supportsJson: true,
   },
   'vowen:sync': {
     category: 'vowen',
@@ -486,6 +661,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Apply reviewed Vowen repository/commands updates into the repository.',
     tags: ['vowen', 'sync', 'inline', 'apply'],
+    supportsJson: true,
+    mutates: true,
   },
 }
 
@@ -512,11 +689,6 @@ const CURATED_STANDALONE_SCRIPTS: Record<
     action: 'Run isolated /aiah check',
     category: 'bot',
     tags: ['bot', 'check', 'isolated', 'sandbox'],
-  },
-  'scripts/check/package-coverage.mts': {
-    action: 'Check package coverage',
-    category: 'check',
-    tags: ['check', 'coverage', 'package'],
   },
   'scripts/submodule.mts': {
     action: 'Clone sparse llama.cpp',
@@ -658,6 +830,28 @@ function locateMetaObjectBlock(source: string): string | undefined {
   return undefined
 }
 
+function extractBooleanField(block: string, key: string): boolean | undefined {
+  const match = new RegExp(`\\b${key}\\s*:\\s*(true|false)\\b`).exec(block)
+  if (!match) {
+    return undefined
+  }
+  return match[1] === 'true'
+}
+
+function parseStaticCategory(
+  raw: string | undefined,
+): ScriptCategory | undefined {
+  return raw && VALID_CATEGORIES.has(raw as ScriptCategory)
+    ? (raw as ScriptCategory)
+    : undefined
+}
+
+function parseStaticJsonMode(
+  raw: string | undefined,
+): 'native' | 'result' | undefined {
+  return raw === 'native' || raw === 'result' ? raw : undefined
+}
+
 export function extractStaticScriptMeta(
   source: string,
 ): StaticScriptMeta | undefined {
@@ -665,39 +859,23 @@ export function extractStaticScriptMeta(
   if (!block) {
     return undefined
   }
-  const describe = extractStringField(block, 'describe')
-  const help = extractStringField(block, 'help')
-  const categoryRaw = extractStringField(block, 'category')
-  const category =
-    categoryRaw && VALID_CATEGORIES.has(categoryRaw as ScriptCategory)
-      ? (categoryRaw as ScriptCategory)
-      : undefined
-  const tags = extractStringArrayField(block, 'tags')
+  const meta: StaticScriptMeta = {
+    describe: extractStringField(block, 'describe'),
+    help: extractStringField(block, 'help'),
+    category: parseStaticCategory(extractStringField(block, 'category')),
+    tags: extractStringArrayField(block, 'tags'),
+    npmScript: extractStringField(block, 'npmScript'),
+    json: parseStaticJsonMode(extractStringField(block, 'json')),
+  }
   const examples = extractStringArrayField(block, 'examples')
-  const npmScript = extractStringField(block, 'npmScript')
-  const jsonRaw = extractStringField(block, 'json')
-  const json =
-    jsonRaw === 'native' || jsonRaw === 'result' ? jsonRaw : undefined
-  if (
-    !describe &&
-    !help &&
-    !category &&
-    !tags &&
-    !examples &&
-    !npmScript &&
-    !json
-  ) {
-    return undefined
+  if (examples) {
+    meta.examples = examples
   }
-  return {
-    describe,
-    help,
-    category,
-    tags,
-    ...(examples ? { examples } : {}),
-    npmScript,
-    json,
+  const mutates = extractBooleanField(block, 'mutates')
+  if (mutates !== undefined) {
+    meta.mutates = mutates
   }
+  return Object.values(meta).some(v => v !== undefined) ? meta : undefined
 }
 
 export function extractNodeScriptTarget(command: string): string | undefined {
@@ -809,12 +987,14 @@ function isSharedMultiCommandEntry(
 function buildSharedBuiltinDetails(
   builtin: BuiltinScriptInfo,
   usage: string | undefined,
+  staticMeta: StaticScriptMeta | undefined,
 ): {
   category: ScriptCategory
   action: string
   description: string
   usage: string | undefined
   supportsJson: boolean
+  mutates: boolean
 } {
   return {
     category: builtin.category,
@@ -822,6 +1002,7 @@ function buildSharedBuiltinDetails(
     description: capitalizeSentence(builtin.description),
     usage,
     supportsJson: Boolean(builtin.supportsJson),
+    mutates: builtin.mutates ?? Boolean(staticMeta?.mutates),
   }
 }
 
@@ -837,18 +1018,19 @@ function resolveEntryDetails(
   description: string
   usage: string | undefined
   supportsJson: boolean
+  mutates: boolean
 } {
+  const meta = staticMeta ?? {}
+  const info: Partial<BuiltinScriptInfo> = builtin ?? {}
   return {
-    category:
-      staticMeta?.category ??
-      builtin?.category ??
-      inferCategory(name, scriptFile),
-    action: builtin?.action ?? defaultActionFromId(name),
+    category: meta.category ?? info.category ?? inferCategory(name, scriptFile),
+    action: info.action ?? defaultActionFromId(name),
     description: capitalizeSentence(
-      staticMeta?.describe ?? builtin?.description ?? `Run ${rawCommand}`,
+      meta.describe ?? info.description ?? `Run ${rawCommand}`,
     ),
-    usage: staticMeta?.help,
-    supportsJson: Boolean(staticMeta?.json ?? builtin?.supportsJson),
+    usage: meta.help,
+    supportsJson: meta.json !== undefined || Boolean(info.supportsJson),
+    mutates: meta.mutates ?? Boolean(info.mutates),
   }
 }
 
@@ -863,7 +1045,7 @@ function buildPackageEntry(
   const details =
     builtin &&
     isSharedMultiCommandEntry(name, rawCommand, scriptFile, staticMeta)
-      ? buildSharedBuiltinDetails(builtin, staticMeta?.help)
+      ? buildSharedBuiltinDetails(builtin, staticMeta?.help, staticMeta)
       : resolveEntryDetails(name, rawCommand, scriptFile, staticMeta, builtin)
   const entry: CatalogEntry = {
     id: name,
@@ -932,6 +1114,7 @@ function buildStandaloneEntry(
     tags: [...tagSet].toSorted(),
     hasScriptMeta: true,
     supportsJson: staticMeta.json !== undefined,
+    mutates: Boolean(staticMeta.mutates),
   }
 }
 
@@ -1095,8 +1278,431 @@ function formatMarkdownTable(
   return [padRow(headers), divider, ...rows.map(padRow)].join('\n')
 }
 
+export function loadScriptRecipes(root = REPO_ROOT): ScriptRecipe[] {
+  const recipesPath = path.resolve(root, SCRIPT_RECIPES_PATH)
+  if (!existsSync(recipesPath)) {
+    return []
+  }
+  const parsed = JSON.parse(readFileSync(recipesPath, 'utf8')) as {
+    recipes?: ScriptRecipe[]
+  }
+  return Array.isArray(parsed.recipes) ? parsed.recipes : []
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0
+}
+
+function validateRecipeStep(
+  step: Partial<ScriptRecipeStep> | undefined,
+  stepLoc: string,
+  byId: ReadonlyMap<string, CatalogEntry>,
+  errors: string[],
+): void {
+  if (
+    typeof step?.scriptId !== 'string' ||
+    typeof step?.command !== 'string' ||
+    typeof step?.note !== 'string'
+  ) {
+    errors.push(`${stepLoc} must specify string scriptId, command, and note.`)
+    return
+  }
+  const catalogEntry = byId.get(step.scriptId)
+  if (!catalogEntry) {
+    errors.push(`${stepLoc} references unknown scriptId "${step.scriptId}".`)
+    return
+  }
+  if (
+    step.command !== catalogEntry.command &&
+    !step.command.startsWith(`${catalogEntry.command} `)
+  ) {
+    errors.push(
+      `${stepLoc} command "${step.command}" does not start with "${catalogEntry.command}".`,
+    )
+  }
+}
+
+function validateSingleRecipe(
+  raw: unknown,
+  idx: number,
+  seenRecipeIds: Set<string>,
+  byId: ReadonlyMap<string, CatalogEntry>,
+  errors: string[],
+): void {
+  const loc = `${SCRIPT_RECIPES_PATH} recipes[${idx}]`
+  if (typeof raw !== 'object' || raw === null) {
+    errors.push(`${loc} must be an object.`)
+    return
+  }
+  const recipe = raw as Partial<ScriptRecipe>
+  if (!isNonEmptyString(recipe.id)) {
+    errors.push(`${loc} is missing non-empty string "id".`)
+    return
+  }
+  if (seenRecipeIds.has(recipe.id)) {
+    errors.push(
+      `${SCRIPT_RECIPES_PATH} has duplicate recipe id "${recipe.id}".`,
+    )
+  }
+  seenRecipeIds.add(recipe.id)
+  if (!isNonEmptyString(recipe.title)) {
+    errors.push(`${loc} ("${recipe.id}") is missing non-empty "title".`)
+  }
+  if (!isNonEmptyString(recipe.description)) {
+    errors.push(`${loc} ("${recipe.id}") is missing non-empty "description".`)
+  }
+  if (
+    !Array.isArray(recipe.intents) ||
+    recipe.intents.length === 0 ||
+    recipe.intents.some(i => !isNonEmptyString(i))
+  ) {
+    errors.push(
+      `${loc} ("${recipe.id}") must define at least one non-empty intent phrase.`,
+    )
+  }
+  if (!Array.isArray(recipe.steps) || recipe.steps.length === 0) {
+    errors.push(
+      `${loc} ("${recipe.id}") must define at least one ordered step.`,
+    )
+    return
+  }
+  for (const [stepIdx, step] of recipe.steps.entries()) {
+    validateRecipeStep(
+      step,
+      `${loc} ("${recipe.id}") step[${stepIdx}]`,
+      byId,
+      errors,
+    )
+  }
+}
+
+function validateScriptRecipes(
+  root: string,
+  entries: readonly CatalogEntry[],
+): string[] {
+  const recipesPath = path.resolve(root, SCRIPT_RECIPES_PATH)
+  if (!existsSync(recipesPath)) {
+    return []
+  }
+  let parsed: { recipes?: unknown }
+  try {
+    parsed = JSON.parse(readFileSync(recipesPath, 'utf8')) as {
+      recipes?: unknown
+    }
+  } catch (error) {
+    return [
+      `Failed to parse ${SCRIPT_RECIPES_PATH}: ${error instanceof Error ? error.message : String(error)}`,
+    ]
+  }
+  if (!Array.isArray(parsed.recipes)) {
+    return [`${SCRIPT_RECIPES_PATH} must contain a "recipes" array.`]
+  }
+  const errors: string[] = []
+  const byId = new Map(entries.map(e => [e.id, e]))
+  const seenRecipeIds = new Set<string>()
+  for (const [idx, raw] of parsed.recipes.entries()) {
+    validateSingleRecipe(raw, idx, seenRecipeIds, byId, errors)
+  }
+  return errors
+}
+
+function normalizePhrase(value: string): string {
+  return tokenizeIntent(value).join(' ')
+}
+
+function scoreRecipeIntentPhrases(
+  normalizedQuery: string,
+  terms: readonly string[],
+  intents: ReadonlyArray<{ raw: string; norm: string; terms: string[] }>,
+  matchedTerms: Set<string>,
+): { score: number; matchedIntent?: string | undefined } {
+  let score = 0
+  let matchedIntent: string | undefined
+  for (const intent of intents) {
+    if (intent.norm === normalizedQuery) {
+      for (const t of terms) {
+        matchedTerms.add(t)
+      }
+      return { score: 120, matchedIntent: intent.raw }
+    }
+    if (
+      normalizedQuery.length >= 4 &&
+      (intent.norm.includes(normalizedQuery) ||
+        normalizedQuery.includes(intent.norm))
+    ) {
+      score += 60
+      matchedIntent ??= intent.raw
+      for (const t of terms) {
+        if (intent.norm.includes(t)) {
+          matchedTerms.add(t)
+        }
+      }
+    }
+  }
+  return { score, matchedIntent }
+}
+
+function scoreRecipeTerm(
+  term: string,
+  intents: ReadonlyArray<{ norm: string; terms: string[] }>,
+  fields: { idLower: string; titleLower: string; descLower: string },
+): number {
+  let termScore = 0
+  if (intents.some(i => i.terms.includes(term))) {
+    termScore += 20
+  } else if (intents.some(i => i.norm.includes(term))) {
+    termScore += 10
+  }
+  if (fields.idLower.includes(term)) {
+    termScore += 14
+  }
+  if (fields.titleLower.includes(term)) {
+    termScore += 10
+  }
+  if (fields.descLower.includes(term)) {
+    termScore += 4
+  }
+  return termScore
+}
+
+function scoreSingleRecipe(
+  recipe: ScriptRecipe,
+  normalizedQuery: string,
+  terms: readonly string[],
+): ScriptRecipeMatch | undefined {
+  const matchedTerms = new Set<string>()
+  const fields = {
+    idLower: recipe.id.toLowerCase(),
+    titleLower: recipe.title.toLowerCase(),
+    descLower: recipe.description.toLowerCase(),
+  }
+  const normalizedIntents = recipe.intents.map(intent => ({
+    raw: intent,
+    norm: normalizePhrase(intent),
+    terms: tokenizeIntent(intent),
+  }))
+
+  let score = fields.idLower === normalizedQuery ? 120 : 0
+  let matchedIntent = fields.idLower === normalizedQuery ? recipe.id : undefined
+  if (matchedIntent) {
+    matchedTerms.add(normalizedQuery)
+  }
+
+  const phrase = scoreRecipeIntentPhrases(
+    normalizedQuery,
+    terms,
+    normalizedIntents,
+    matchedTerms,
+  )
+  score += phrase.score
+  matchedIntent ??= phrase.matchedIntent
+
+  for (const term of terms) {
+    const termScore = scoreRecipeTerm(term, normalizedIntents, fields)
+    if (termScore > 0) {
+      score += termScore
+      matchedTerms.add(term)
+    }
+  }
+  if (matchedTerms.size === terms.length && terms.length > 1) {
+    score += 25
+  }
+  if (score < 20) {
+    return undefined
+  }
+  return {
+    recipe,
+    score,
+    ...(matchedIntent ? { matchedIntent } : {}),
+    matchedTerms: [...matchedTerms],
+  }
+}
+
+export function findScriptRecipes(
+  recipes: readonly ScriptRecipe[],
+  query: string,
+): ScriptRecipeMatch[] {
+  const terms = tokenizeIntent(query)
+  if (terms.length === 0) {
+    return []
+  }
+  const normalizedQuery = terms.join(' ')
+  const matches: ScriptRecipeMatch[] = []
+  for (const recipe of recipes) {
+    const scored = scoreSingleRecipe(recipe, normalizedQuery, terms)
+    if (scored) {
+      matches.push(scored)
+    }
+  }
+  return matches.toSorted(
+    (a, b) => b.score - a.score || a.recipe.id.localeCompare(b.recipe.id),
+  )
+}
+
+function tokenizeRecipeCommand(command: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | undefined
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!
+    if (quote) {
+      if (ch === quote) {
+        quote = undefined
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (current) {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+  if (current) {
+    tokens.push(current)
+  }
+  return tokens
+}
+
+function findRecipePlaceholders(command: string): string[] {
+  return [...command.matchAll(/<[^>\s]+>/g)].map(m => m[0])
+}
+
+function defaultExecRecipeStep(
+  args: readonly string[],
+  cwd: string,
+  captureOutput: boolean,
+): { exitCode: number; stdout?: string; stderr?: string; error?: string } {
+  const [cmd, ...rest] = args
+  if (!cmd) {
+    return { exitCode: 1, error: 'Empty recipe step command.' }
+  }
+  const res = spawnSync(cmd, rest, {
+    cwd,
+    encoding: 'utf8',
+    stdio: captureOutput ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+  })
+  if (res.error) {
+    return { exitCode: 1, error: res.error.message }
+  }
+  const exitCode = res.status ?? 1
+  return {
+    exitCode,
+    ...(captureOutput && res.stdout ? { stdout: res.stdout.trim() } : {}),
+    ...(captureOutput && res.stderr ? { stderr: res.stderr.trim() } : {}),
+    ...(exitCode !== 0 && !res.error
+      ? {
+          error:
+            (res.stderr || res.stdout || '')
+              .trim()
+              .split('\n')
+              .slice(-4)
+              .join(' | ') || `Exited with status ${exitCode}`,
+        }
+      : {}),
+  }
+}
+
+export function runScriptRecipe(
+  recipeId: string,
+  options: RunScriptRecipeOptions = {},
+): RecipeRunReport {
+  const startedAt = performance.now()
+  const root = options.root ?? REPO_ROOT
+  const dryRun = Boolean(options.dryRun)
+  const recipes = loadScriptRecipes(root)
+  const recipe = recipes.find(r => r.id === recipeId)
+  if (!recipe) {
+    const validIds = recipes.map(r => r.id).join(', ')
+    throw new Error(
+      `Unknown recipe "${recipeId}". Valid recipes: ${validIds || '(none)'}`,
+    )
+  }
+  const execStep = options.execStep ?? defaultExecRecipeStep
+  const steps: RecipeStepExecution[] = []
+  const errors: string[] = []
+
+  for (let i = 0; i < recipe.steps.length; i += 1) {
+    const step = recipe.steps[i]!
+    const placeholders = findRecipePlaceholders(step.command)
+    if (dryRun) {
+      steps.push({
+        index: i + 1,
+        scriptId: step.scriptId,
+        command: step.command,
+        note: step.note,
+        ok: true,
+        exitCode: 0,
+        durationMs: 0,
+        dryRun: true,
+        ...(placeholders.length > 0 ? { placeholders } : {}),
+      })
+      continue
+    }
+    if (placeholders.length > 0) {
+      const msg = `Step ${i + 1} (${step.scriptId}) contains unresolved placeholder(s): ${placeholders.join(', ')}. Run the command manually with concrete values.`
+      errors.push(msg)
+      steps.push({
+        index: i + 1,
+        scriptId: step.scriptId,
+        command: step.command,
+        note: step.note,
+        ok: false,
+        exitCode: 2,
+        durationMs: 0,
+        dryRun: false,
+        placeholders,
+        error: msg,
+      })
+      break
+    }
+    const stepStart = performance.now()
+    const tokens = tokenizeRecipeCommand(step.command)
+    const outcome = execStep(tokens, root, Boolean(options.json))
+    const ok = outcome.exitCode === 0
+    steps.push({
+      index: i + 1,
+      scriptId: step.scriptId,
+      command: step.command,
+      note: step.note,
+      ok,
+      exitCode: outcome.exitCode,
+      durationMs: Math.round(performance.now() - stepStart),
+      dryRun: false,
+      ...(outcome.stdout ? { stdout: outcome.stdout } : {}),
+      ...(outcome.stderr ? { stderr: outcome.stderr } : {}),
+      ...(outcome.error ? { error: outcome.error } : {}),
+    })
+    if (!ok) {
+      errors.push(
+        `Recipe "${recipe.id}" failed at step ${i + 1} (${step.command}): ${outcome.error ?? `exit ${outcome.exitCode}`}`,
+      )
+      break
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    recipeId: recipe.id,
+    title: recipe.title,
+    dryRun,
+    durationMs: Math.round(performance.now() - startedAt),
+    steps,
+    errors,
+  }
+}
+
 export function renderAgentsCatalogTable(
   entries: readonly CatalogEntry[],
+  recipes: readonly ScriptRecipe[] = [],
 ): string {
   const pkgEntries = entries
     .filter(e => e.source === 'package.json' && e.id !== 'prepublishOnly')
@@ -1110,21 +1716,38 @@ export function renderAgentsCatalogTable(
     `\`${e.command}\``,
     e.description.replaceAll('|', '\\|'),
   ])
-  return [
+  const sections: string[] = [
     AGENTS_CATALOG_START,
     '',
     '## Action → Exact Script',
     '',
-    'Auto-generated from `package.json` and `SCRIPT_META` via `pnpm run scripts --sync-docs` (verified by `pnpm run check:codify`). Use `pnpm run scripts --find "<intent>"` to search all scripts.',
+    'Auto-generated from `package.json`, `SCRIPT_META`, and `.config/script-recipes.json` via `pnpm run scripts --sync-docs` (verified by `pnpm run check:codify`). Use `pnpm run scripts --find "<intent>"` to route high-level intents to recipes and scripts.',
     '',
     formatMarkdownTable(['Action', 'Exact script', 'Purpose'], rows),
-    '',
-    AGENTS_CATALOG_END,
-  ].join('\n')
+  ]
+  if (recipes.length > 0) {
+    const recipeRows = recipes.map(r => [
+      r.intents[0] ?? r.title,
+      r.steps.map(s => `\`${s.command}\``).join(' → '),
+      r.description.replaceAll('|', '\\|'),
+    ])
+    sections.push(
+      '',
+      '### Intent → Recipe',
+      '',
+      formatMarkdownTable(
+        ['Intent', 'Ordered sequence', 'Outcome'],
+        recipeRows,
+      ),
+    )
+  }
+  sections.push('', AGENTS_CATALOG_END)
+  return sections.join('\n')
 }
 
 export function renderCatalogMarkdown(
   entries: readonly CatalogEntry[],
+  recipes: readonly ScriptRecipe[] = [],
 ): string {
   const lines: string[] = [
     '# Aiah Script Catalog',
@@ -1132,6 +1755,22 @@ export function renderCatalogMarkdown(
     '> Auto-generated by `node scripts/catalog.mts --sync-docs`. Do not hand-edit.',
     '',
   ]
+  if (recipes.length > 0) {
+    lines.push('## Intent → Recipe', '')
+    const recipeRows = recipes.map(r => [
+      `\`${r.id}\``,
+      r.intents.map(i => `\`${i}\``).join(', '),
+      r.steps.map(s => `\`${s.command}\``).join(' → '),
+      r.description.replaceAll('|', '\\|'),
+    ])
+    lines.push(
+      formatMarkdownTable(
+        ['Recipe', 'Intents', 'Ordered sequence', 'Description'],
+        recipeRows,
+      ),
+      '',
+    )
+  }
   for (const category of CATEGORY_ORDER) {
     const group = entries.filter(e => e.category === category)
     if (group.length === 0) {
@@ -1175,16 +1814,21 @@ export function syncCatalogDocs(root = REPO_ROOT): {
   catalogPath: string
 } {
   const report = buildScriptCatalog(root)
+  const recipes = loadScriptRecipes(root)
   const agentsPath = path.resolve(root, 'AGENTS.md')
   const catalogPath = path.resolve(root, '.config/scripts-catalog.md')
   const currentAgents = readFileSync(agentsPath, 'utf8')
   const nextAgents = spliceAgentsCatalog(
     currentAgents,
-    renderAgentsCatalogTable(report.entries),
+    renderAgentsCatalogTable(report.entries, recipes),
   )
   writeFileSync(agentsPath, nextAgents, 'utf8')
   mkdirSync(path.dirname(catalogPath), { recursive: true })
-  writeFileSync(catalogPath, renderCatalogMarkdown(report.entries), 'utf8')
+  writeFileSync(
+    catalogPath,
+    renderCatalogMarkdown(report.entries, recipes),
+    'utf8',
+  )
   return { agentsPath, catalogPath }
 }
 
@@ -1224,6 +1868,7 @@ function verifyPackageScriptTargets(
 function verifyGeneratedCatalogFiles(
   root: string,
   entries: readonly CatalogEntry[],
+  recipes: readonly ScriptRecipe[],
 ): string[] {
   const errors: string[] = []
   const agentsPath = path.resolve(root, 'AGENTS.md')
@@ -1236,7 +1881,7 @@ function verifyGeneratedCatalogFiles(
       currentAgents.includes(AGENTS_CATALOG_END)
     const expectedAgents = spliceAgentsCatalog(
       currentAgents,
-      renderAgentsCatalogTable(entries),
+      renderAgentsCatalogTable(entries, recipes),
     )
     if (!hasMarkers) {
       errors.push(
@@ -1255,7 +1900,8 @@ function verifyGeneratedCatalogFiles(
       'Missing .config/scripts-catalog.md; run `pnpm run scripts --sync-docs`.',
     )
   } else if (
-    readFileSync(catalogDocPath, 'utf8') !== renderCatalogMarkdown(entries)
+    readFileSync(catalogDocPath, 'utf8') !==
+    renderCatalogMarkdown(entries, recipes)
   ) {
     errors.push(
       '.config/scripts-catalog.md is out of sync; run `pnpm run scripts --sync-docs`.',
@@ -1271,12 +1917,15 @@ export function verifyCatalogIntegrity(root = REPO_ROOT): string[] {
   }
   const scripts = manifest.scripts ?? {}
   const report = buildScriptCatalog(root)
+  const recipeErrors = validateScriptRecipes(root, report.entries)
+  const recipes = recipeErrors.length === 0 ? loadScriptRecipes(root) : []
   return [
     ...scriptAliasProblems(scripts).map(
       aliasError => `package.json script alias violation: ${aliasError}`,
     ),
     ...verifyPackageScriptTargets(root, scripts),
-    ...verifyGeneratedCatalogFiles(root, report.entries),
+    ...recipeErrors,
+    ...verifyGeneratedCatalogFiles(root, report.entries, recipes),
   ]
 }
 
@@ -1352,24 +2001,8 @@ async function smokeCheckSingleScript(
   }
 }
 
-const MUTATING_CONTRACT_CATEGORIES = new Set<string>([
-  'release',
-  'publish',
-  'metal',
-  'bot',
-  'sync',
-])
-
-const READ_ONLY_CONTRACT_SCRIPT_RE =
-  /^(?:check:|prepublish)|:(?:status|staged|audit|plan)$/
-
 export function isMutatingContractEntry(entry: CatalogEntry): boolean {
-  return (
-    entry.source === 'package.json' &&
-    Boolean(entry.scriptFile) &&
-    MUTATING_CONTRACT_CATEGORIES.has(entry.category) &&
-    !READ_ONLY_CONTRACT_SCRIPT_RE.test(entry.id)
-  )
+  return entry.mutates && Boolean(entry.scriptFile)
 }
 
 function splitNodeScriptCommand(rawCommand: string): string[] | undefined {
@@ -1427,9 +2060,30 @@ async function smokeCheckMutatingDryRun(
   }
 }
 
+async function runWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = Array.from<R>({ length: items.length })
+  let nextIndex = 0
+  const workers = Array.from(
+    { length: Math.min(Math.max(1, concurrency), items.length) },
+    async () => {
+      while (nextIndex < items.length) {
+        const idx = nextIndex
+        nextIndex += 1
+        results[idx] = await fn(items[idx]!)
+      }
+    },
+  )
+  await Promise.all(workers)
+  return results
+}
+
 export async function smokeCheckCatalogScripts(
   root = REPO_ROOT,
-  concurrency = 8,
+  concurrency = 10,
 ): Promise<ScriptSmokeCheckReport> {
   const startedAt = performance.now()
   const report = buildScriptCatalog(root)
@@ -1445,23 +2099,14 @@ export async function smokeCheckCatalogScripts(
     ),
   ].toSorted()
 
-  const results: ScriptSmokeCheckItem[] = []
-  for (let i = 0; i < scriptFiles.length; i += concurrency) {
-    const batch = scriptFiles.slice(i, i + concurrency)
-    const batchResults = await Promise.all(
-      batch.map(file => smokeCheckSingleScript(root, file)),
-    )
-    results.push(...batchResults)
-  }
-
   const mutatingEntries = report.entries.filter(isMutatingContractEntry)
-  for (let i = 0; i < mutatingEntries.length; i += concurrency) {
-    const batch = mutatingEntries.slice(i, i + concurrency)
-    const batchResults = await Promise.all(
-      batch.map(entry => smokeCheckMutatingDryRun(root, entry)),
-    )
-    results.push(...batchResults)
-  }
+  const tasks: Array<() => Promise<ScriptSmokeCheckItem>> = [
+    ...scriptFiles.map(file => () => smokeCheckSingleScript(root, file)),
+    ...mutatingEntries.map(
+      entry => () => smokeCheckMutatingDryRun(root, entry),
+    ),
+  ]
+  const results = await runWithConcurrency(tasks, concurrency, task => task())
 
   const failed = results.filter(r => !r.ok).length
   return {
@@ -1475,40 +2120,56 @@ export async function smokeCheckCatalogScripts(
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Discover, search, smoke-check, validate, and sync the self-describing Aiah script catalog.',
+    'Discover, search, execute recipes, smoke-check, validate, and sync the self-describing Aiah script catalog.',
   help: [
-    'Usage: pnpm run scripts [--all] [--find "<intent>"] [--category <name>] [--json] [--check] [--sync-docs] [--check-docs]',
+    'Usage: pnpm run scripts [--all] [--find "<intent>"] [--run <recipe-id> [--dry-run]] [--category <name>] [--json] [--check] [--sync-docs] [--check-docs]',
     '',
     'Options:',
     '  --all               Include all standalone runnable scripts under scripts/ in listing output',
-    '  --find <query>      Rank scripts matching a natural-language intent or keyword',
+    '  --find <query>      Rank recipes and scripts matching a natural-language intent or keyword',
+    '  --run <recipe-id>   Execute a recipe from .config/script-recipes.json step-by-step (fail-fast)',
+    '  --dry-run           With --run, print the ordered recipe steps without executing them',
     '  --category <name>   Filter scripts by category (check, test, build, release, vowen, setup, bot, metal, ...)',
-    '  --json              Emit machine-readable JSON catalog (schemaVersion 2) or search/check results',
+    '  --json              Emit machine-readable JSON catalog (schemaVersion 2) or search/run/check results',
     '  --check             Run subprocess --describe --json smoke tests across every self-describing script',
     '  --sync-docs         Regenerate AGENTS.md lookup table and .config/scripts-catalog.md',
     '  --check-docs        Verify AGENTS.md, .config/scripts-catalog.md, and package.json scripts are in sync',
   ].join('\n'),
   category: 'catalog',
-  tags: ['scripts', 'catalog', 'discover', 'find', 'docs', 'agents', 'check'],
+  tags: [
+    'scripts',
+    'catalog',
+    'discover',
+    'find',
+    'run',
+    'recipes',
+    'docs',
+    'agents',
+    'check',
+  ],
   examples: [
     'pnpm run scripts',
     'pnpm run scripts --all',
     'pnpm run scripts --all --json',
     'pnpm run scripts --find "release tag"',
+    'pnpm run scripts -- --run finish-release-after-2fa --dry-run --json',
     'pnpm run scripts --check --json',
     'pnpm run scripts --sync-docs',
     'pnpm run scripts --check-docs',
   ],
   npmScript: 'scripts',
   json: 'native',
+  mutates: false,
 }
 
 function renderFindOutput(
   query: string,
   entries: readonly CatalogEntry[],
+  recipes: readonly ScriptRecipe[],
   schemaVersion: number,
   json: boolean,
 ): number {
+  const recipeMatches = findScriptRecipes(recipes, query)
   const matches = findCatalogEntries(entries, query)
   if (json) {
     process.stdout.write(
@@ -1517,6 +2178,13 @@ function renderFindOutput(
           schemaVersion,
           query,
           count: matches.length,
+          recipeCount: recipeMatches.length,
+          recipes: recipeMatches.map(m => ({
+            score: m.score,
+            ...(m.matchedIntent ? { matchedIntent: m.matchedIntent } : {}),
+            matchedTerms: m.matchedTerms,
+            ...m.recipe,
+          })),
           matches: matches.map(m => ({
             score: m.score,
             matchedTerms: m.matchedTerms,
@@ -1529,21 +2197,42 @@ function renderFindOutput(
     )
     return 0
   }
-  if (matches.length === 0) {
-    process.stdout.write(`No scripts matched "${query}".\n`)
+  if (recipeMatches.length === 0 && matches.length === 0) {
+    process.stdout.write(`No recipes or scripts matched "${query}".\n`)
     return 0
   }
-  const maxCmd = Math.max(...matches.map(m => m.entry.command.length))
-  for (const m of matches) {
-    process.stdout.write(
-      `${m.entry.command.padEnd(maxCmd + 2)}${m.entry.description}\n`,
-    )
+  if (recipeMatches.length > 0) {
+    process.stdout.write('Recommended Recipe(s):\n')
+    for (const rm of recipeMatches.slice(0, 3)) {
+      process.stdout.write(
+        `\n  [${rm.recipe.id}] ${rm.recipe.title} — ${rm.recipe.description}\n`,
+      )
+      rm.recipe.steps.forEach((step, idx) => {
+        process.stdout.write(
+          `    ${idx + 1}. ${step.command}  # ${step.note}\n`,
+        )
+      })
+    }
+    if (matches.length > 0) {
+      process.stdout.write('\nMatching Scripts:\n')
+    }
+  }
+  if (matches.length > 0) {
+    const maxCmd = Math.max(...matches.map(m => m.entry.command.length))
+    for (const m of matches) {
+      process.stdout.write(
+        `${m.entry.command.padEnd(maxCmd + 2)}${m.entry.description}\n`,
+      )
+    }
   }
   return 0
 }
 
-async function runCatalogCheckMode(json: boolean): Promise<number> {
-  const smoke = await smokeCheckCatalogScripts(REPO_ROOT)
+async function runCatalogCheckMode(
+  root: string,
+  json: boolean,
+): Promise<number> {
+  const smoke = await smokeCheckCatalogScripts(root)
   if (json) {
     process.stdout.write(`${JSON.stringify(smoke, null, 2)}\n`)
     return smoke.ok ? 0 : 1
@@ -1559,8 +2248,8 @@ async function runCatalogCheckMode(json: boolean): Promise<number> {
   return smoke.ok ? 0 : 1
 }
 
-function runCatalogCheckDocsMode(json: boolean): number {
-  const errors = verifyCatalogIntegrity(REPO_ROOT)
+function runCatalogCheckDocsMode(root: string, json: boolean): number {
+  const errors = verifyCatalogIntegrity(root)
   if (json) {
     process.stdout.write(
       `${JSON.stringify({ ok: errors.length === 0, errors }, null, 2)}\n`,
@@ -1575,6 +2264,32 @@ function runCatalogCheckDocsMode(json: boolean): number {
   return errors.length === 0 ? 0 : 1
 }
 
+function runCatalogRecipeMode(
+  recipeId: string,
+  root: string,
+  dryRun: boolean,
+  json: boolean,
+): number {
+  const report = runScriptRecipe(recipeId, { root, dryRun, json })
+  if (json) {
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+    return report.ok ? 0 : 1
+  }
+  process.stdout.write(
+    `Recipe [${report.recipeId}] ${report.title} (${report.dryRun ? 'dry-run' : report.ok ? 'passed' : 'failed'}):\n`,
+  )
+  for (const step of report.steps) {
+    const marker = step.dryRun ? '[dry-run]' : step.ok ? '[ok]' : '[fail]'
+    process.stdout.write(
+      `  ${step.index}. ${marker} ${step.command}  # ${step.note}\n`,
+    )
+  }
+  for (const err of report.errors) {
+    process.stderr.write(`✗ ${err}\n`)
+  }
+  return report.ok ? 0 : 1
+}
+
 async function main(): Promise<number> {
   const rawArgs = process.argv.slice(2)
   const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
@@ -1583,18 +2298,22 @@ async function main(): Promise<number> {
     options: {
       all: { type: 'boolean', default: false },
       find: { type: 'string' },
+      run: { type: 'string' },
+      'dry-run': { type: 'boolean', default: false },
       category: { type: 'string' },
       json: { type: 'boolean', default: false },
       check: { type: 'boolean', default: false },
       'sync-docs': { type: 'boolean', default: false },
       'check-docs': { type: 'boolean', default: false },
+      root: { type: 'string' },
     },
     strict: true,
     allowPositionals: false,
   })
+  const root = values.root ? path.resolve(values.root) : REPO_ROOT
 
   if (values['sync-docs']) {
-    const { agentsPath, catalogPath } = syncCatalogDocs(REPO_ROOT)
+    const { agentsPath, catalogPath } = syncCatalogDocs(root)
     const msg = values.json
       ? `${JSON.stringify({ ok: true, synced: [agentsPath, catalogPath] }, null, 2)}\n`
       : 'Synced script catalog to AGENTS.md and .config/scripts-catalog.md.\n'
@@ -1602,13 +2321,21 @@ async function main(): Promise<number> {
     return 0
   }
   if (values['check-docs']) {
-    return runCatalogCheckDocsMode(values.json)
+    return runCatalogCheckDocsMode(root, values.json)
   }
   if (values.check) {
-    return runCatalogCheckMode(values.json)
+    return runCatalogCheckMode(root, values.json)
+  }
+  if (values.run !== undefined) {
+    return runCatalogRecipeMode(
+      values.run,
+      root,
+      values['dry-run'],
+      values.json,
+    )
   }
 
-  const report = buildScriptCatalog(REPO_ROOT)
+  const report = buildScriptCatalog(root)
   let entries =
     !values.all && values.find === undefined && !values.category
       ? report.entries.filter(e => e.source === 'package.json')
@@ -1618,9 +2345,11 @@ async function main(): Promise<number> {
     entries = entries.filter(e => e.category === wanted)
   }
   if (values.find !== undefined) {
+    const recipes = loadScriptRecipes(root)
     return renderFindOutput(
       values.find,
       entries,
+      recipes,
       report.schemaVersion,
       values.json,
     )

@@ -13,6 +13,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/review.mts --base <sha> --head <sha> [--verify-only]',
   category: 'pullfrog',
   tags: ['pullfrog', 'review', 'diff', 'assertions'],
+  mutates: false,
 }
 import { readJsonResponse } from '../../src/json/response.mts'
 import { extractJsonFence } from '../../src/json/index.mts'

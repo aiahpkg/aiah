@@ -33,7 +33,7 @@ import path from 'node:path'
 
 import { safeDeleteSync } from '../fs/safe.mts'
 import { httpRequest } from '../http-request.mts'
-import { httpDownload } from '../http-request/download.mts'
+import { httpDownload } from '../http-request/download/download.mts'
 import { normalizePath } from '../paths/normalize.mts'
 
 import {

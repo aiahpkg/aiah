@@ -154,7 +154,7 @@ export function isExactKeyMatch(
  * The GITHUB_OUTPUT lines a restore emits — the same three outputs the
  * upstream actions/cache/restore action publishes, which the vowen
  * composites consume (`cache-hit` in cache-pnpm-store, `cache-matched-key`
- * in setup-odai). A miss writes an empty matched key and a false hit, never
+ * in setup-aiah). A miss writes an empty matched key and a false hit, never
  * nothing — downstream `if:` expressions compare against ''.
  */
 export function composeRestoreOutputLines(

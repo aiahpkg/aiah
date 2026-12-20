@@ -1,0 +1,475 @@
+{
+  "schemaVersion": 1,
+  "recipes": [
+    {
+      "id": "cut-release",
+      "title": "Cut a new release",
+      "description": "Inspect release status, run the full check and packed-tarball gates, verify release/publish preflights, and stage-publish to npm.",
+      "intents": [
+        "cut release",
+        "publish release",
+        "release npm",
+        "ship release",
+        "bump version and publish",
+        "new version"
+      ],
+      "steps": [
+        {
+          "scriptId": "release:status",
+          "command": "pnpm run release:status -- --json",
+          "note": "Compare live npm, package.json, git log, and publish journal"
+        },
+        {
+          "scriptId": "check",
+          "command": "pnpm run check",
+          "note": "Run full format, lint, typecheck, codify, test, and build gate"
+        },
+        {
+          "scriptId": "check:package",
+          "command": "pnpm run check:package",
+          "note": "Verify packed tarballs in isolated Node, browser, and TypeScript consumers"
+        },
+        {
+          "scriptId": "check:release",
+          "command": "pnpm run check:release -- --json",
+          "note": "Verify .config/release.json and workspace versions match package.json"
+        },
+        {
+          "scriptId": "check:publish",
+          "command": "pnpm run check:publish -- --json",
+          "note": "Run Vowen local npm publish preflight"
+        },
+        {
+          "scriptId": "publish:npm",
+          "command": "pnpm run publish:npm",
+          "note": "Stage-publish packages via OIDC with auto-resume journal"
+        }
+      ]
+    },
+    {
+      "id": "finish-release-after-2fa",
+      "title": "Finish release after 2FA",
+      "description": "List and approve pending staged npm packages, resume publish:npm to finalize and auto-tag, dispatch the GitHub Release and Homebrew formula update, and run live npm smoke (or run `pnpm run release:finish`).",
+      "intents": [
+        "finish release after 2fa",
+        "approve staged npm",
+        "complete npm release",
+        "2fa approve",
+        "publish github and brew",
+        "finish publish"
+      ],
+      "steps": [
+        {
+          "scriptId": "npm:staged",
+          "command": "pnpm run npm:staged -- --json",
+          "note": "Inspect pending staged npm releases from journal and pnpm"
+        },
+        {
+          "scriptId": "npm:approve",
+          "command": "pnpm run npm:approve",
+          "note": "Approve pending staged releases interactively with 2FA"
+        },
+        {
+          "scriptId": "publish:npm",
+          "command": "pnpm run publish:npm",
+          "note": "Resume staged publish journal to finalize npm publish and auto-tag release"
+        },
+        {
+          "scriptId": "release:github",
+          "command": "pnpm run release:github",
+          "note": "Dispatch release-github.yml to create the immutable GitHub Release"
+        },
+        {
+          "scriptId": "publish:brew",
+          "command": "pnpm run publish:brew",
+          "note": "Dispatch publish-brew.yml to update the Homebrew tap formula"
+        },
+        {
+          "scriptId": "check:npm-smoke",
+          "command": "pnpm run check:npm-smoke -- --json",
+          "note": "Install published packages from live npm and verify imports + CLI"
+        }
+      ]
+    },
+    {
+      "id": "push-and-watch-ci",
+      "title": "Verify before push and watch CI",
+      "description": "Run all codify guardrails, script smoke checks, full check suite, packed-package verification, and watch live GitHub Actions runs.",
+      "intents": [
+        "push and watch ci",
+        "verify before push",
+        "pre-push checks",
+        "full quality gate",
+        "run all checks",
+        "ci checks",
+        "watch ci"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --json",
+          "note": "Enforce all Aiah codify guardrails"
+        },
+        {
+          "scriptId": "scripts",
+          "command": "pnpm run scripts -- --check --json",
+          "note": "Smoke-test --describe --json and mutating --dry-run --json across every script"
+        },
+        {
+          "scriptId": "check",
+          "command": "pnpm run check",
+          "note": "Run format:check, lint, typecheck, typecheck:scripts, codify, test, and build"
+        },
+        {
+          "scriptId": "check:package",
+          "command": "pnpm run check:package",
+          "note": "Validate packed tarballs"
+        },
+        {
+          "scriptId": "ci:watch",
+          "command": "pnpm run ci:watch -- --json",
+          "note": "Watch live GitHub Actions runs for the pushed commit"
+        }
+      ]
+    },
+    {
+      "id": "verify-bot-live",
+      "title": "Verify /aiah bot live",
+      "description": "Validate bot configuration schema/scripts and run the deterministic draft-PR E2E smoke test.",
+      "intents": [
+        "verify bot live",
+        "test aiah bot",
+        "bot e2e",
+        "smoke test bot",
+        "check bot"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only bot-config-sync --json",
+          "note": "Validate .config/aiah-bot.json against schema and package.json"
+        },
+        {
+          "scriptId": "bot:e2e",
+          "command": "pnpm run bot:e2e",
+          "note": "Open ephemeral draft PR, trigger /aiah, verify reply + proof badge, and clean up"
+        }
+      ]
+    },
+    {
+      "id": "update-metal-weights",
+      "title": "Update bare-metal weights & guest.pin",
+      "description": "Audit bare-metal ELFs, dispatch publish-metal to republish GHCR layers and update 6-field guest.pin, and verify pin coupling + ISA parity.",
+      "intents": [
+        "update metal weights",
+        "republish mtp weights",
+        "update guest pin",
+        "metal publish",
+        "bump model pin",
+        "publish metal oci"
+      ],
+      "steps": [
+        {
+          "scriptId": "metal:audit",
+          "command": "pnpm run metal:audit -- --json",
+          "note": "Verify .bss budget, 0 cross-family symbols, 0 hot-loop spills, and IEEE-754 parity"
+        },
+        {
+          "scriptId": "metal:publish",
+          "command": "pnpm run metal:publish",
+          "note": "Dispatch publish-metal workflow and update 6-field scripts/boot/metal/guest.pin"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only pin-coupling,sibling-isa-parity --json",
+          "note": "Verify model.pin + mtp.pin + guest.pin coupling and AVX2 <-> AVX-512 parity"
+        }
+      ]
+    },
+    {
+      "id": "sync-vowen",
+      "title": "Sync Vowen repository commands",
+      "description": "Preview pending Vowen updates, apply repository command sync, and verify all codify + repo checks pass.",
+      "intents": [
+        "sync vowen",
+        "update vowen commands",
+        "vowen plan and sync",
+        "upgrade vowen",
+        "vowen update"
+      ],
+      "steps": [
+        {
+          "scriptId": "vowen:plan",
+          "command": "pnpm run vowen:plan -- --json",
+          "note": "Preview pending Vowen repository command updates without writing"
+        },
+        {
+          "scriptId": "vowen:sync",
+          "command": "pnpm run vowen:sync",
+          "note": "Apply reviewed Vowen repository/commands updates"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --json",
+          "note": "Verify codify guardrails after syncing"
+        },
+        {
+          "scriptId": "check",
+          "command": "pnpm run check",
+          "note": "Run full repository check suite"
+        }
+      ]
+    },
+    {
+      "id": "fix-format-and-lint",
+      "title": "Auto-fix formatting & lint",
+      "description": "Auto-format scoped files, apply oxlint fixes, and verify TypeScript typechecks.",
+      "intents": [
+        "fix formatting and lint",
+        "auto fix",
+        "format and lint",
+        "clean lint errors",
+        "fix style"
+      ],
+      "steps": [
+        {
+          "scriptId": "fix",
+          "command": "pnpm run fix",
+          "note": "Run format, lint:fix, format:check, and lint"
+        },
+        {
+          "scriptId": "typecheck",
+          "command": "pnpm run typecheck -- --json",
+          "note": "Type-check src/ with tsconfig.json"
+        },
+        {
+          "scriptId": "typecheck:scripts",
+          "command": "pnpm run typecheck:scripts -- --json",
+          "note": "Type-check scripts/ with tsconfig.scripts.json"
+        }
+      ]
+    },
+    {
+      "id": "bootstrap-fresh-clone",
+      "title": "Bootstrap a fresh clone",
+      "description": "Configure local git core.hooksPath to .git-hooks and verify codify guardrails and catalog sync.",
+      "intents": [
+        "setup fresh clone",
+        "enable git hooks",
+        "bootstrap repo",
+        "install hooks",
+        "fresh clone setup"
+      ],
+      "steps": [
+        {
+          "scriptId": "setup:hooks",
+          "command": "pnpm run setup:hooks -- --json",
+          "note": "Configure local git core.hooksPath to .git-hooks"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --json",
+          "note": "Verify hooks-integrity and all 15 codify guardrails"
+        }
+      ]
+    },
+    {
+      "id": "scaffold-codify-rule",
+      "title": "Add a new codify guardrail",
+      "description": "Scaffold a new check:codify rule + unit test stub, sync catalog docs, and verify codify + tests.",
+      "intents": [
+        "add codify rule",
+        "new codify guardrail",
+        "scaffold codify check",
+        "codify new"
+      ],
+      "steps": [
+        {
+          "scriptId": "codify:new",
+          "command": "pnpm run codify:new -- --id <check-id> --dry-run --json",
+          "note": "Preview scaffolded codify check and test edits"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --json",
+          "note": "Verify all codify checks pass"
+        },
+        {
+          "scriptId": "test",
+          "command": "pnpm run test",
+          "note": "Run the Vitest suite"
+        }
+      ]
+    },
+    {
+      "id": "benchmark-metal-ab",
+      "title": "Compare bare-metal kernel A/B",
+      "description": "Audit sibling ISA parity and ELFs, then dispatch/compare same-ISA bare-metal A/B runs enforcing the >3% regression ceiling.",
+      "intents": [
+        "compare metal kernel",
+        "metal ab benchmark",
+        "verify no regression",
+        "isa parity check",
+        "metal benchmark"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only sibling-isa-parity --json",
+          "note": "Verify AVX2 <-> AVX-512 sibling kernel parity"
+        },
+        {
+          "scriptId": "metal:audit",
+          "command": "pnpm run metal:audit -- --json",
+          "note": "Verify .bss, symbol isolation, 0 hot-loop spills, and IEEE-754 parity"
+        },
+        {
+          "scriptId": "metal:ab",
+          "command": "pnpm run metal:ab",
+          "note": "Dispatch/compare same-ISA bare-metal review runs"
+        }
+      ]
+    },
+    {
+      "id": "setup-homebrew-tap",
+      "title": "Verify & bootstrap Homebrew tap publishing",
+      "description": "Verify Homebrew tap repo, publish-brew environment, and GitHub App credentials, then dry-run publish:brew.",
+      "intents": [
+        "setup brew",
+        "bootstrap homebrew tap",
+        "configure homebrew publish",
+        "verify brew tap"
+      ],
+      "steps": [
+        {
+          "scriptId": "setup:brew",
+          "command": "pnpm run setup:brew -- --json",
+          "note": "Verify local Homebrew publish files, tap repo, publish-brew environment, and credentials"
+        },
+        {
+          "scriptId": "publish:brew",
+          "command": "pnpm run publish:brew -- --dry-run --json",
+          "note": "Dry-run Homebrew formula dispatch against the current release tag"
+        }
+      ]
+    },
+    {
+      "id": "verify-bot-auto-review",
+      "title": "Verify automatic /aiah PR review live",
+      "description": "Validate bot configuration and open an ephemeral non-draft PR without comments to verify automatic /aiah PR review.",
+      "intents": [
+        "verify auto review",
+        "test bot auto review",
+        "auto review e2e",
+        "pr auto review"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only bot-config-sync --json",
+          "note": "Verify .config/aiah-bot.json schema and allowed checks"
+        },
+        {
+          "scriptId": "bot:e2e",
+          "command": "pnpm run bot:e2e -- --auto-review",
+          "note": "Open ephemeral PR, wait for pull_request auto-review run, assert reply + proof badge, and clean up"
+        }
+      ]
+    },
+    {
+      "id": "audit-patches",
+      "title": "Audit patched dependencies & contracts",
+      "description": "Verify pnpm-workspace.yaml patchedDependencies, patches/aiah/*.patch files, and live module compatibility contracts.",
+      "intents": [
+        "audit patches",
+        "check patched dependencies",
+        "verify patch contracts",
+        "check brace expansion"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:patches",
+          "command": "pnpm run check:patches -- --json",
+          "note": "Verify installed patch files and runtime ESM/CJS shims"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only lockfile-sync,patch-contracts --json",
+          "note": "Verify lockfile and pnpm-workspace.yaml patchedDependencies consistency and contracts"
+        }
+      ]
+    },
+    {
+      "id": "verify-package-coverage",
+      "title": "Verify per-package 99% coverage & badges",
+      "description": "Run >= 99% V8 coverage per package (@aiah/core, @aiah/node, @aiah/browser), update badges, and verify codify badge alignment.",
+      "intents": [
+        "package coverage",
+        "check package coverage",
+        "update coverage badges",
+        "verify 99 coverage"
+      ],
+      "steps": [
+        {
+          "scriptId": "coverage:packages",
+          "command": "pnpm run coverage:packages",
+          "note": "Enforce >= 99% V8 coverage across @aiah/core, @aiah/node, and @aiah/browser"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only coverage-badges --json",
+          "note": "Verify Vowen-aligned SVG badges and README hashes"
+        }
+      ]
+    },
+    {
+      "id": "check-vowen-drift",
+      "title": "Check Vowen script drift & preview sync",
+      "description": "Diff local .vowen/scripts against the adjacent Vowen checkout and preview any pending command updates.",
+      "intents": [
+        "check vowen drift",
+        "vowen diff",
+        "compare vowen scripts"
+      ],
+      "steps": [
+        {
+          "scriptId": "vowen:diff",
+          "command": "pnpm run vowen:diff -- --json",
+          "note": "Compare local .vowen/scripts/**/*.mts against ../vowen"
+        },
+        {
+          "scriptId": "vowen:plan",
+          "command": "pnpm run vowen:plan -- --json",
+          "note": "Preview pending Vowen repository command sync plan"
+        }
+      ]
+    },
+    {
+      "id": "update-upstream-pins",
+      "title": "Check upstream submodule & GGUF model pins",
+      "description": "Audit upstream reference submodule pins and preview Qwen3.5 GGUF model pin updates without mutating.",
+      "intents": [
+        "update upstream pins",
+        "check submodule pins",
+        "update model pin"
+      ],
+      "steps": [
+        {
+          "scriptId": "update:pins",
+          "command": "pnpm run update:pins -- check",
+          "note": "Check upstream reference submodules for newer release tags"
+        },
+        {
+          "scriptId": "metal:update-model",
+          "command": "pnpm run metal:update-model -- --dry-run --json",
+          "note": "Preview Qwen3.5 GGUF model pin target and digest configuration"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only pin-coupling --json",
+          "note": "Verify model.pin, mtp.pin, and guest.pin remain coupled"
+        }
+      ]
+    }
+  ]
+}

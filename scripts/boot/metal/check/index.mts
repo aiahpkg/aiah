@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/boot/metal/check/index.mts <guest-dir> [llama-url] [--oracle-file ORACLE_JSON]',
   category: 'metal',
   tags: ['metal', 'check', 'oracle', 'parity', 'qwen35'],
+  mutates: false,
 }
 import { spawn } from 'node:child_process'
 import { accessSync, constants } from 'node:fs'

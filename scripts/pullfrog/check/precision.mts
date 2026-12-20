@@ -538,5 +538,6 @@ if (isMainModule(import.meta.url)) {
     describe:
       'Measure the precision of publishable Aiah findings against reviewed PRs.',
     help: 'Usage: node scripts/pullfrog/check/precision.mts CORPUS.json [--repo DIR]',
+    mutates: false,
   })
 }

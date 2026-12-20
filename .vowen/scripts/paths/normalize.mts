@@ -7,7 +7,6 @@ const MSYS_DRIVE_REGEXP = /^\/([a-zA-Z])($|\/)/
 interface NormalizedPathState {
   collapsed: string
   segmentCount: number
-  leadingDotDots: number
 }
 
 function isSeparatorCode(code: number): boolean {
@@ -70,23 +69,12 @@ function collapseParent(state: NormalizedPathState, prefix: string): void {
     if (lastSeparatorIndex === -1) {
       state.collapsed = ''
       state.segmentCount = 0
-      if (state.leadingDotDots > 0 && !prefix) {
-        state.collapsed = '..'
-        state.leadingDotDots = 1
-      }
     } else {
-      const lastSegment = state.collapsed.slice(lastSeparatorIndex + 1)
-      if (lastSegment === '..') {
-        state.collapsed += '/..'
-        state.leadingDotDots += 1
-      } else {
-        state.collapsed = state.collapsed.slice(0, lastSeparatorIndex)
-        state.segmentCount -= 1
-      }
+      state.collapsed = state.collapsed.slice(0, lastSeparatorIndex)
+      state.segmentCount -= 1
     }
   } else if (!prefix) {
     state.collapsed += `${state.collapsed.length === 0 ? '' : '/'}..`
-    state.leadingDotDots += 1
   }
 }
 
@@ -159,7 +147,6 @@ export function normalizePath(pathLike: string | Buffer | URL): string {
   const state: NormalizedPathState = {
     collapsed: '',
     segmentCount: 0,
-    leadingDotDots: 0,
   }
   while (nextIndex !== -1) {
     appendSegment(state, filepath.slice(start, nextIndex), prefix)

@@ -10,6 +10,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/control.mts',
   category: 'ship',
   tags: ['ship', 'control', 'branch-protection', 'ci'],
+  mutates: false,
 }
 
 export const ciChecks = [

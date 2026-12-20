@@ -42,16 +42,18 @@ import {
   workerData,
 } from 'node:worker_threads'
 
-import { isMainModule, runMain } from '../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Download and SHA-256 verify pinned GGUF weight ranges with HTTP keep-alive pooling.',
-  help: 'Usage: node scripts/smolmaxxing/download-model.mts [--pin FILE] [--workers N] <output-file>',
+  help: 'Usage: node scripts/smolmaxxing/download-model.mts [--pin FILE] [--workers N] [--dry-run] [--json] <output-file>',
   category: 'metal',
   tags: ['smolmaxxing', 'download', 'model', 'gguf', 'pin'],
+  json: 'native',
   passthroughArgs: true,
+  mutates: true,
 }
 
 const execFileAsync = promisify(execFile)
@@ -2955,5 +2957,10 @@ if (!isMainThread && isDownloadWorkerData(workerData)) {
   basename(fileURLToPath(import.meta.url)) === 'download-model.mts' &&
   isMainModule(import.meta.url)
 ) {
-  await runMain(() => main(), SCRIPT_META)
+  await runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

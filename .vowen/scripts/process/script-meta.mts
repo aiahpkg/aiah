@@ -49,6 +49,8 @@ export interface ScriptMeta {
   readonly json?: 'native' | 'result' | undefined
   readonly describe: string
   readonly help: string
+  readonly intents?: readonly string[] | undefined
+  readonly replaces?: readonly string[] | undefined
 }
 
 /**
@@ -110,7 +112,7 @@ export function describeManifestText(
   return JSON.stringify(
     {
       $schema:
-        'https://raw.githubusercontent.com/jdalton/vowen/main/schemas/cli-describe.schema.json',
+        'https://raw.githubusercontent.com/vowenpkg/vowen/main/schemas/cli-describe.schema.json',
       name,
       version,
       description: meta.describe,

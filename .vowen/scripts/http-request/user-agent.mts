@@ -59,8 +59,8 @@ export function buildUserAgent(
  * is collapsed so re-proxying doesn't stutter the same hop twice.
  *
  * @example
- *   chainUserAgents(['socketsecurity-firewall-api-proxy/0.0.0', 'vlt/1.2.3'])
- *   // 'socketsecurity-firewall-api-proxy/0.0.0 vlt/1.2.3'
+ *   chainUserAgents(['vowen-purl-guard/0.1.0', 'vlt/1.2.3'])
+ *   // 'vowen-purl-guard/0.1.0 vlt/1.2.3'
  */
 export function chainUserAgents(
   parts: ReadonlyArray<string | undefined>,

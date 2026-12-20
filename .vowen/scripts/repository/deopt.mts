@@ -161,9 +161,13 @@ export function parseCppOptOutput(output: string): DeoptFinding[] {
 }
 
 const V8_LOCATION_RE =
-  /(?:file:\/\/)?([^\s(),'"<>]+\.(?:[cm]?js|[cm]?ts)):(\d+):(\d+)/u
-const V8_TRACE_FILE_RE = /<(?:file:\/\/)?([^\s(),'"<>]+\.(?:[cm]?js|[cm]?ts))>/u
+  /((?:file:\/\/)?[^\s(),'"<>]+\.(?:[cm]?js|[cm]?ts)):(\d+):(\d+)/u
+const V8_TRACE_FILE_RE =
+  /<((?:file:\/\/)?[^<>(),'"\r\n]+\.(?:[cm]?js|[cm]?ts))>/u
 const V8_NODE_BUILTIN_RE = /\bnode:[^\s,"'>)]+/u
+const V8_NODE_BUILTIN_LOC_RE = /^(node:[^\s,"'>)]+?)(?::(\d+):(\d+))?$/u
+const V8_DEOPT_AT_TARGET_RE =
+  /^((?:file:\/\/)?.+\.(?:[cm]?js|[cm]?ts)):(\d+):(\d+)$/u
 const V8_CODE_CREATION_RE =
   /^code-creation,[^,]*,[^,]*,\d+,(0x[0-9a-f]+),(\d+),(.*)$/iu
 const V8_CODE_MOVE_RE = /^code-move,(0x[0-9a-f]+),(0x[0-9a-f]+)/iu
@@ -171,9 +175,14 @@ const V8_MAP_NORM_CSV_RE =
   /^map,(?:Normalize|NormalizeCached),\d+,0x[0-9a-f]+,0x[0-9a-f]+,(0x[0-9a-f]+),(-?\d+),(-?\d+),Normalize_AttributesMismatchProtoMap/iu
 const V8_DEOPT_LINE_RE =
   /\[(?:bailout|deoptimizing)\s+\((?:kind:\s*)?(?:DEOPT\s+)?(deopt-\w+|eager|lazy|soft)(?:,\s*reason:\s*([^)]+))?\)/iu
+const V8_DEOPT_AT_RE = /;;;\s*deoptimize at\s+<([^>]+)>/u
 const V8_IC_MEGA_RE = /\b([A-Za-z]*IC)\b[^[\n]*\(([^)\n]*->MEGAMORPHIC)\)/u
 const V8_LOG_IC_CSV_RE =
   /^([A-Za-z]*IC),(0x[0-9a-f]+),\d+,(-?\d+),(-?\d+),([^,]+),N,/iu
+const ROLLDOWN_REGION_BANNER_RE = /^\/\/\s*#region\s+(.+\.[cm]?[jt]s)\s*$/u
+const ROLLDOWN_PLAIN_BANNER_RE = /^\/\/\s+(\S+\.[cm]?[jt]s)\s*$/u
+const ROLLDOWN_ENDREGION_RE = /^\/\/\s*#endregion\b/u
+const NODE_MODULES_SEGMENT_RE = /(?:^|\/)node_modules\//u
 
 interface V8CodeRange {
   readonly start: bigint
@@ -185,6 +194,14 @@ function normalizeV8File(raw: string, rootDir?: string): string {
   let clean = raw.replaceAll('\\', '/')
   if (clean.startsWith('file://')) {
     clean = clean.slice('file://'.length)
+    try {
+      clean = decodeURIComponent(clean)
+    } catch {
+      // Keep undecoded path if percent-encoding is malformed.
+    }
+    if (/^\/[A-Za-z]:\//u.test(clean)) {
+      clean = clean.slice(1)
+    }
   }
   if (rootDir) {
     const normRoot = rootDir.replaceAll('\\', '/').replace(/\/+$/u, '')
@@ -193,6 +210,36 @@ function normalizeV8File(raw: string, rootDir?: string): string {
     }
   }
   return clean
+}
+
+export function isLineInVendoredBundleSection(
+  rootDir: string,
+  relFile: string,
+  line: number,
+  sectionCache: Map<string, readonly string[]>,
+): boolean {
+  let lines = sectionCache.get(relFile)
+  if (!lines) {
+    const abs = resolve(rootDir, relFile)
+    lines = existsSync(abs) ? readFileSync(abs, 'utf8').split('\n') : []
+    sectionCache.set(relFile, lines)
+  }
+  const start = Math.min(line - 2, lines.length - 1)
+  for (let i = start; i >= 0; i -= 1) {
+    const raw = lines[i]!
+    if (!raw.startsWith('//')) {
+      continue
+    }
+    if (ROLLDOWN_ENDREGION_RE.test(raw)) {
+      return false
+    }
+    const m =
+      ROLLDOWN_REGION_BANNER_RE.exec(raw) ?? ROLLDOWN_PLAIN_BANNER_RE.exec(raw)
+    if (m) {
+      return NODE_MODULES_SEGMENT_RE.test(m[1]!.replaceAll('\\', '/'))
+    }
+  }
+  return false
 }
 
 function resolveCodeCreationFile(
@@ -373,6 +420,48 @@ export function parseV8MapLog(
   return findings
 }
 
+function extractVerboseDeoptLocation(
+  lines: readonly string[],
+  startIndex: number,
+  options: { defaultFile?: string; rootDir?: string },
+): { file: string; line: number; column: number } | undefined {
+  const limit = Math.min(lines.length, startIndex + 21)
+  for (let j = startIndex + 1; j < limit; j += 1) {
+    const nextLine = lines[j]!
+    if (
+      nextLine.includes('[bailout end') ||
+      nextLine.includes('reading input frame') ||
+      nextLine.includes('translating interpreted frame') ||
+      V8_DEOPT_LINE_RE.test(nextLine)
+    ) {
+      break
+    }
+    const atMatch = V8_DEOPT_AT_RE.exec(nextLine)
+    if (!atMatch) {
+      continue
+    }
+    const target = atMatch[1]!
+    const exactLoc = V8_DEOPT_AT_TARGET_RE.exec(target)
+    if (exactLoc) {
+      return {
+        file: normalizeV8File(exactLoc[1]!, options.rootDir),
+        line: parsePositiveIntOrOne(exactLoc[2]),
+        column: parsePositiveIntOrOne(exactLoc[3]),
+      }
+    }
+    const builtin = V8_NODE_BUILTIN_LOC_RE.exec(target)
+    if (builtin) {
+      return {
+        file: builtin[1]!,
+        line: parsePositiveIntOrOne(builtin[2]),
+        column: parsePositiveIntOrOne(builtin[3]),
+      }
+    }
+    break
+  }
+  return undefined
+}
+
 export function parseV8TraceDeopt(
   traceText: string,
   options: { defaultFile?: string; rootDir?: string } = {},
@@ -387,7 +476,9 @@ export function parseV8TraceDeopt(
     }
     const kind = m[1]!.toLowerCase()
     const reason = (m[2] ?? 'unknown').trim()
-    const loc = extractTraceFileLocation(line, options)
+    const loc =
+      extractVerboseDeoptLocation(lines, i, options) ??
+      extractTraceFileLocation(line, options)
     const isHigh =
       kind.includes('eager') ||
       reason.includes('wrong map') ||
@@ -607,6 +698,7 @@ function executeDeoptTarget(
     try {
       const nodeArgs = [
         '--trace-deopt',
+        '--trace-deopt-verbose',
         '--trace-file-names',
         '--log-code',
         '--log-ic',
@@ -655,10 +747,17 @@ function parseTargetDeoptFindings(
     return parseDeoptMarkdown(result.stdout)
   }
   if (target.mode === 'v8-bundle-proof') {
+    const sectionCache = new Map<string, readonly string[]>()
+    const keepAuthored = (f: DeoptFinding): boolean =>
+      f.file.startsWith('node:') ||
+      f.file.includes('node_modules/') ||
+      !isLineInVendoredBundleSection(root, f.file, f.line, sectionCache)
     return [
       ...parseV8MapLog(v8MapLogText, { rootDir: root }),
-      ...parseV8TraceDeopt(combined, { rootDir: root }),
-      ...parseV8TraceIc(`${combined}\n${v8MapLogText}`, { rootDir: root }),
+      ...parseV8TraceDeopt(combined, { rootDir: root }).filter(keepAuthored),
+      ...parseV8TraceIc(`${combined}\n${v8MapLogText}`, {
+        rootDir: root,
+      }).filter(keepAuthored),
     ]
   }
   return target.mode === 'deopt-go'

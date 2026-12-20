@@ -226,6 +226,7 @@ const SCRIPT_META: ScriptMeta = {
   describe: 'provisions the pinned llama.cpp conformance prerequisites',
   help: 'Usage: node test/scripts/setup-e2e.mts [--check] [--conformance]',
   json: 'result',
+  mutates: false,
 }
 
 if (isMainModule(import.meta.url)) {

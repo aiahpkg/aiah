@@ -7,6 +7,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/context.mts [--focused]',
   category: 'pullfrog',
   tags: ['pullfrog', 'context', 'tokens'],
+  mutates: false,
 }
 import {
   DEFAULT_FOCUSED_REVIEW_CONTEXT,

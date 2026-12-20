@@ -8,9 +8,10 @@ type CheckTimelessDocsFn = (
 
 let checkTimelessDocsText: CheckTimelessDocsFn = () => []
 try {
-  const timelessMod = (await import(
-    '../code-is-law/check-timeless-docs.mts'
-  )) as { checkTimelessDocsText?: CheckTimelessDocsFn }
+  const timelessMod =
+    (await import('../code-is-law/check-timeless-docs.mts')) as {
+      checkTimelessDocsText?: CheckTimelessDocsFn
+    }
   if (typeof timelessMod.checkTimelessDocsText === 'function') {
     checkTimelessDocsText = timelessMod.checkTimelessDocsText
   }
@@ -314,7 +315,10 @@ function checkPlacement(
   if (vowenManaged.has(file)) {
     return
   }
-  if (/(?:^|\/)(?:docs|agents|agents\.md|\.agents|skills)\//u.test(file)) {
+  if (
+    /(?:^|\/)(?:docs|agents|agents\.md|\.agents|skills)\//u.test(file) ||
+    /(?:^|\/)data\/[^/]+\.generated\.md$/u.test(file)
+  ) {
     return
   }
   if (!STANDARD_DOC_BASENAMES.has(path.basename(file))) {

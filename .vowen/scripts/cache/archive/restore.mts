@@ -154,7 +154,7 @@ export function preflightDestinations(records: readonly MappedRecord[]): void {
 
 export function assertDestinationType(
   record: MappedRecord,
-  info: NonNullable<ReturnType<typeof lstatSync>>,
+  info: ReturnType<typeof lstatSync>,
 ): void {
   if (record.type === 'directory' && !info.isDirectory()) {
     throw new Error(
@@ -327,12 +327,14 @@ export function publishFile(source: string, destination: string): void {
   try {
     renameSync(source, destination)
   } catch (error) {
-    if (!(
-      error &&
-      typeof error === 'object' &&
-      'code' in error &&
-      error.code === 'EXDEV'
-    )) {
+    if (
+      !(
+        error &&
+        typeof error === 'object' &&
+        'code' in error &&
+        error.code === 'EXDEV'
+      )
+    ) {
       throw error
     }
     copyFileSync(source, destination)

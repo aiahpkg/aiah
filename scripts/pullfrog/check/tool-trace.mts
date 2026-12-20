@@ -10,6 +10,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/tool-trace.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'tool-trace', 'canary', 'check'],
+  mutates: false,
 }
 
 export function hash(value: string): string {

@@ -2,7 +2,7 @@ import process from 'node:process'
 
 import { spawn } from '@socketsecurity/lib/process/spawn/child'
 
-import { isMainModule, runMain } from './_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
 import { SERVER_SUBMODULE } from './paths/llama-cpp.mts'
 
@@ -41,9 +41,18 @@ async function main(): Promise<void> {
   await clonePartialSubmodule(submodulePath)
 }
 
+const SCRIPT_META = {
+  describe: 'Initialize the sparse upstream llama.cpp test submodule.',
+  help: `Usage: node scripts/submodule.mts clone ${SERVER_SUBMODULE} [--dry-run] [--json]`,
+  json: 'native' as const,
+  mutates: true,
+}
+
 if (isMainModule(import.meta.url)) {
-  runMain(main, {
-    describe: 'Initialize the sparse upstream llama.cpp test submodule.',
-    help: `Usage: node scripts/submodule.mts clone ${SERVER_SUBMODULE}`,
-  })
+  runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META, { submodule: SERVER_SUBMODULE })) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

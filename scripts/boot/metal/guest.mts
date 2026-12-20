@@ -8,6 +8,7 @@ export const SCRIPT_META: ScriptMeta = {
   category: 'metal',
   tags: ['metal', 'guest', 'kvm', 'qemu', 'vm', 'inference'],
   passthroughArgs: true,
+  mutates: false,
 }
 
 import { execFile, spawn } from 'node:child_process'

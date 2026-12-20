@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/check/snapshot-files.mts',
   category: 'check',
   tags: ['check', 'snapshots', 'termless', 'vite', 'files'],
+  mutates: false,
 }
 
 export function findUnexpectedSnapshotFiles(

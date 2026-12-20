@@ -15,6 +15,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/review-workflow.mts [--resolve|--native-shadow]',
   category: 'pullfrog',
   tags: ['pullfrog', 'review', 'workflow', 'ci'],
+  mutates: false,
 }
 import {
   formatProofCommentBadge,

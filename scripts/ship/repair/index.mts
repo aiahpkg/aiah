@@ -11,15 +11,17 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { isMainModule, runMain } from '../../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../../_shared/cli.mts'
 import type { ScriptMeta } from '../../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Execute ship repair workflow stages (prompt, prompt-change, materialize, validate, publish).',
-  help: 'Usage: node scripts/ship/repair/index.mts <prompt|prompt-change|materialize|validate|publish>',
+  help: 'Usage: node scripts/ship/repair/index.mts <prompt|prompt-change|materialize|validate|publish> [--dry-run] [--json]',
   category: 'ship',
   tags: ['ship', 'repair', 'workflow', 'pr'],
+  json: 'native',
+  mutates: true,
 }
 import { resolveReviewRefs } from '../../pullfrog/review-workflow.mts'
 import {
@@ -646,5 +648,10 @@ export async function main(
 }
 
 if (isMainModule(import.meta.url)) {
-  await runMain(() => main(), SCRIPT_META)
+  await runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

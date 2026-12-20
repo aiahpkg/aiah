@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/run.mts <pr-number> [expected-decision]',
   category: 'ship',
   tags: ['ship', 'run', 'dispatch', 'observe'],
+  mutates: false,
 }
 
 const prNumber = /^[1-9]\d*$/

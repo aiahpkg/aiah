@@ -43,6 +43,8 @@ it('scores only independently labeled assertions using the publishable review pa
       'user.name=Test',
       '-c',
       'user.email=test@example.invalid',
+      '-c',
+      'commit.gpgsign=false',
       'commit',
       '-qm',
       'fixture',

@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/manager.mts',
   category: 'ship',
   tags: ['ship', 'manager', 'queue', 'budget', 'ci'],
+  mutates: false,
 }
 import { ghJson, isManagedBranch } from './control.mts'
 import { budgetAllows, runnerMinutes } from './budget.mts'

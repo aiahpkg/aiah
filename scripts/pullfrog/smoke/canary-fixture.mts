@@ -1,15 +1,17 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 
-import { isMainModule, runMain } from '../../_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from '../../_shared/cli.mts'
 import type { ScriptMeta } from '../../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Create randomized canary index and fallback fixture files for Pullfrog smoke tests.',
-  help: 'Usage: node scripts/pullfrog/smoke/canary-fixture.mts',
+  help: 'Usage: node scripts/pullfrog/smoke/canary-fixture.mts [--dry-run] [--json]',
   category: 'pullfrog',
   tags: ['pullfrog', 'smoke', 'canary', 'fixture'],
+  json: 'native',
+  mutates: true,
 }
 
 export const CANARY_INDEX_PATH = '.pullfrog-smoke/canary-index.json'
@@ -43,5 +45,10 @@ export function prepareCanaryFixture(
 }
 
 if (isMainModule(import.meta.url)) {
-  void runMain(() => prepareCanaryFixture(), SCRIPT_META)
+  void runMain(() => {
+    if (handleDryRunFlag(SCRIPT_META)) {
+      return 0
+    }
+    return prepareCanaryFixture()
+  }, SCRIPT_META)
 }

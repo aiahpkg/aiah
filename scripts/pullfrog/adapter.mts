@@ -12,6 +12,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/adapter.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'adapter', 'opencode', 'ci'],
+  mutates: false,
 }
 
 export function configureAdapter(env = process.env, cwd = process.cwd()): void {

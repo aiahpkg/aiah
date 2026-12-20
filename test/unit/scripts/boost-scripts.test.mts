@@ -998,7 +998,7 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
       'utf8',
     )
     expect(patchedCodify).toContain("? 'Verify api repository invariant.'")
-    expect(patchedTest).toContain('expect(ALL_CODIFY_IDS).toHaveLength(14)')
+    expect(patchedTest).toContain('expect(ALL_CODIFY_IDS).toHaveLength(16)')
 
     // 7. bot:e2e recognizes compact 0-ULP proof badges.
     const badgeCheck = assertBotReplyComments(

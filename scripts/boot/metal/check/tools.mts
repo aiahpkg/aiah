@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/boot/metal/check/tools.mts <metal-base-url>',
   category: 'metal',
   tags: ['metal', 'check', 'tools', 'openai', 'anthropic', 'shim'],
+  mutates: false,
 }
 import { startShimServer } from '../../../../src/shim/server.mts'
 import { reviewEndpoint } from '../../../pullfrog/review/tokenizer.mts'

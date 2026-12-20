@@ -418,6 +418,7 @@ Options:
   --question <text>  User question (or AIAH_BOT_QUESTION)
   --endpoint <url>   Local OpenAI-compatible server URL (or AIAH_BOT_ENDPOINT)
   --results <path>   Initial check results directory/file (followup mode)`,
+  mutates: false,
 }
 
 function readFlag(argv: readonly string[], name: string): string {

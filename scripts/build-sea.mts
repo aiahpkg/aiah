@@ -278,6 +278,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'build:sea',
   json: 'native',
+  mutates: true,
 }
 
 async function main(): Promise<number> {

@@ -4,7 +4,7 @@
  *   (./client.mts). Restores the given paths from the cache service and
  *   mirrors the upstream action's outputs on GITHUB_OUTPUT
  *   (`cache-primary-key`, `cache-matched-key`, `cache-hit`), which the vowen
- *   composites consume: cache-pnpm-store reads `cache-hit`, setup-odai gates
+ *   composites consume: cache-pnpm-store reads `cache-hit`, setup-aiah gates
  *   its model fill on `cache-matched-key`.
  *   A cache MISS is a normal result (exit 0, empty matched key); service
  *   errors warn and report a miss so the job can continue with a cold build.

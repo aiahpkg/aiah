@@ -14,6 +14,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/boot/metal/build/tokenizer.mts <patched-llama-source> <output-binary>',
   category: 'metal',
   tags: ['metal', 'build', 'tokenizer', 'cmake'],
+  mutates: false,
 }
 
 export async function buildTokenizer(tree: string, output: string) {

@@ -596,6 +596,7 @@ export const SCRIPT_META: ScriptMeta = {
   ],
   npmScript: 'metal:audit',
   json: 'native',
+  mutates: false,
 }
 
 async function main(): Promise<number> {

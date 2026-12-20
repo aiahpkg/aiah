@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/canary/latency.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'canary', 'latency', 'check'],
+  mutates: false,
 }
 import { checkToolTrace } from '../tool-trace.mts'
 

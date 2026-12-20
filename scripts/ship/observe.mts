@@ -13,6 +13,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/observe.mts',
   category: 'ship',
   tags: ['ship', 'observe', 'ci', 'pr'],
+  mutates: false,
 }
 import { resolveReviewRefs } from '../pullfrog/review-workflow.mts'
 import {

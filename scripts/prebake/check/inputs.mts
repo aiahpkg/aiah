@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/prebake/check/inputs.mts',
   category: 'check',
   tags: ['prebake', 'inputs', 'smolmaxxing', 'docker', 'ci'],
+  mutates: false,
 }
 
 // Keep the workflow path filter aligned with the exact tree comparison.

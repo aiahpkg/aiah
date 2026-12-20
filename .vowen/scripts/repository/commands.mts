@@ -208,6 +208,29 @@ function writeJsonEnvelope(payload: Record<string, unknown>): void {
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
 }
 
+function createJsonRunner(
+  json: boolean,
+  runCommand: typeof execute,
+  capturedErrors: string[],
+  labelFor?: (cmd: string[]) => string,
+): typeof execute {
+  if (!json || runCommand !== execute) {
+    return runCommand
+  }
+  return (cmd: string[], cwd: string) => {
+    const cap = executeCaptured(cmd, cwd)
+    if (cap.code !== 0) {
+      capturedErrors.push(
+        ...extractErrorsFromCaptured(
+          cap,
+          labelFor ? labelFor(cmd) : cmd.join(' '),
+        ),
+      )
+    }
+    return cap.code
+  }
+}
+
 export function execute(command: string[], root: string): number {
   const result = spawnSync(command[0]!, command.slice(1), {
     cwd: root,
@@ -270,6 +293,49 @@ export function runCoverage(root: string, runCommand = execute): number {
   return collected || gated
 }
 
+const DEOPT_LANG_BY_TASK: Record<string, 'js' | 'rs' | 'go' | 'cpp'> = {
+  'check:deopt:js': 'js',
+  'check:deopt:rs': 'rs',
+  'check:deopt:go': 'go',
+  'check:deopt:cpp': 'cpp',
+}
+
+function runReleaseBuiltinCheck(
+  name: string,
+  args: string[],
+  root: string,
+): number {
+  const { json, dryRun, rest } = extractWrapperFlags(args)
+  if (dryRun) {
+    throw new Error(`${name} is read-only and does not accept --dry-run`)
+  }
+  if (rest.length) {
+    throw new Error(`${name} does not accept mutation flags`)
+  }
+  const startedAt = performance.now()
+  const errors = releaseChecks(
+    root,
+    name === 'check:publish' ? 'publish' : 'release',
+  )
+  const ok = errors.length === 0
+  const exitCode = ok ? 0 : 1
+  if (json) {
+    writeJsonEnvelope({
+      ok,
+      task: name,
+      verdict: ok ? 'pass' : 'fail',
+      exitCode,
+      durationMs: Math.round(performance.now() - startedAt),
+      errors,
+    })
+    return exitCode
+  }
+  for (const error of errors) {
+    console.error(error)
+  }
+  return exitCode
+}
+
 function runBuiltinCheck(name: string, args: string[], root: string): number {
   if (name === 'check:lockstep') {
     if (args.some(arg => arg !== '--strict')) {
@@ -289,44 +355,19 @@ function runBuiltinCheck(name: string, args: string[], root: string): number {
   if (name === 'check:deopt') {
     return runDeoptCheck(root, args)
   }
-  if (name === 'check:deopt:js') {
-    return runDeoptCheck(root, args, { lang: 'js' })
+  const deoptLang = DEOPT_LANG_BY_TASK[name]
+  if (deoptLang) {
+    return runDeoptCheck(root, args, { lang: deoptLang })
   }
-  if (name === 'check:deopt:rs') {
-    return runDeoptCheck(root, args, { lang: 'rs' })
-  }
-  if (name === 'check:deopt:go') {
-    return runDeoptCheck(root, args, { lang: 'go' })
-  }
-  if (name === 'check:deopt:cpp') {
-    return runDeoptCheck(root, args, { lang: 'cpp' })
-  }
-  const { json, rest } = extractWrapperFlags(args)
-  if (rest.length) {
-    throw new Error(`${name} does not accept mutation flags`)
-  }
-  const startedAt = performance.now()
-  const errors = releaseChecks(
-    root,
-    name === 'check:publish' ? 'publish' : 'release',
-  )
-  const ok = errors.length === 0
-  if (json) {
-    writeJsonEnvelope({
-      ok,
-      task: name,
-      verdict: ok ? 'pass' : 'fail',
-      exitCode: ok ? 0 : 1,
-      durationMs: Math.round(performance.now() - startedAt),
-      errors,
-    })
-    return ok ? 0 : 1
-  }
-  for (const error of errors) {
-    console.error(error)
-  }
-  return ok ? 0 : 1
+  return runReleaseBuiltinCheck(name, args, root)
 }
+
+const SCOPED_UMBRELLA_TASKS = new Set([
+  'lint',
+  'lint:fix',
+  'format',
+  'format:check',
+])
 
 const BUILTIN_CHECK_TASKS = new Set([
   'check:publish',
@@ -392,18 +433,7 @@ function runUpdateTask(
     return 0
   }
   const capturedErrors: string[] = []
-  const effectiveRunner =
-    json && runCommand === execute
-      ? (cmd: string[], cwd: string) => {
-          const cap = executeCaptured(cmd, cwd)
-          if (cap.code !== 0) {
-            capturedErrors.push(
-              ...extractErrorsFromCaptured(cap, cmd.join(' ')),
-            )
-          }
-          return cap.code
-        }
-      : runCommand
+  const effectiveRunner = createJsonRunner(json, runCommand, capturedErrors)
   const code = runUpdateStages(
     stages,
     (commands, label) => {
@@ -435,6 +465,70 @@ function runUpdateTask(
   return code
 }
 
+function runCoverageTask(
+  args: string[],
+  root: string,
+  runCommand: typeof execute,
+): number {
+  const { json, dryRun, rest } = extractWrapperFlags(args)
+  if (dryRun) {
+    throw new Error('coverage is read-only and does not accept --dry-run')
+  }
+  if (rest.length) {
+    throw new Error(
+      'coverage runs the complete check suite; configure suites in the repository coverage setup.',
+    )
+  }
+  const startedAt = performance.now()
+  const capturedErrors: string[] = []
+  const runner = createJsonRunner(json, runCommand, capturedErrors)
+  const code = runCoverage(root, runner)
+  if (json) {
+    writeJsonEnvelope({
+      ok: code === 0,
+      task: 'coverage',
+      verdict: code === 0 ? 'pass' : 'fail',
+      exitCode: code,
+      durationMs: Math.round(performance.now() - startedAt),
+      errors: capturedErrors,
+    })
+  }
+  return code
+}
+
+function runDefaultTestTask(
+  name: 'test' | 'fuzz',
+  rest: string[],
+  json: boolean,
+  root: string,
+  config: CommandConfig,
+  runCommand: typeof execute,
+): number {
+  const patterns = name === 'test' ? config.testPatterns : config.fuzzPatterns
+  const cmd = [
+    process.execPath,
+    '--test',
+    ...rest,
+    ...discoverTests(root, patterns, name),
+  ]
+  if (!json) {
+    return runCommand(cmd, root)
+  }
+  const startedAt = performance.now()
+  const capturedErrors: string[] = []
+  const runner = createJsonRunner(json, runCommand, capturedErrors, () => name)
+  const code = runner(cmd, root)
+  writeJsonEnvelope({
+    ok: code === 0,
+    task: name,
+    verdict: code === 0 ? 'pass' : 'fail',
+    exitCode: code,
+    durationMs: Math.round(performance.now() - startedAt),
+    errors: capturedErrors,
+  })
+  return code
+}
+
 export function runCoreTask(
   name: string,
   args: string[],
@@ -449,92 +543,31 @@ export function runCoreTask(
     return runCoverageSuites(root, runCommand)
   }
   if (name === 'coverage') {
-    const { json, rest } = extractWrapperFlags(args)
-    if (rest.length) {
-      throw new Error(
-        'coverage runs the complete check suite; configure suites in the repository coverage setup.',
-      )
-    }
-    const startedAt = performance.now()
-    const capturedErrors: string[] = []
-    const runner =
-      json && runCommand === execute
-        ? (cmd: string[], cwd: string) => {
-            const cap = executeCaptured(cmd, cwd)
-            if (cap.code !== 0) {
-              capturedErrors.push(
-                ...extractErrorsFromCaptured(cap, cmd.join(' ')),
-              )
-            }
-            return cap.code
-          }
-        : runCommand
-    const code = runCoverage(root, runner)
-    if (json) {
-      writeJsonEnvelope({
-        ok: code === 0,
-        task: 'coverage',
-        verdict: code === 0 ? 'pass' : 'fail',
-        exitCode: code,
-        durationMs: Math.round(performance.now() - startedAt),
-        errors: capturedErrors,
-      })
-    }
-    return code
+    return runCoverageTask(args, root, runCommand)
   }
-  const { json, rest } = extractWrapperFlags(args)
-  if (name === 'test' || name === 'fuzz') {
-    const patterns = name === 'test' ? config.testPatterns : config.fuzzPatterns
-    if (!config.tasks[name]) {
-      const cmd = [
-        process.execPath,
-        '--test',
-        ...rest,
-        ...discoverTests(root, patterns, name),
-      ]
-      if (json && runCommand === execute) {
-        const startedAt = performance.now()
-        const cap = executeCaptured(cmd, root)
-        writeJsonEnvelope({
-          ok: cap.code === 0,
-          task: name,
-          verdict: cap.code === 0 ? 'pass' : 'fail',
-          exitCode: cap.code,
-          durationMs: Math.round(performance.now() - startedAt),
-          errors: extractErrorsFromCaptured(cap, name),
-        })
-        return cap.code
-      }
-      return runCommand(cmd, root)
-    }
+  const { json, dryRun, rest } = extractWrapperFlags(args)
+  if (dryRun) {
+    throw new Error(`${name} is read-only and does not accept --dry-run`)
   }
-  if (json) {
-    const startedAt = performance.now()
-    const capturedErrors: string[] = []
-    const runner =
-      runCommand === execute
-        ? (cmd: string[], cwd: string) => {
-            const cap = executeCaptured(cmd, cwd)
-            if (cap.code !== 0) {
-              capturedErrors.push(
-                ...extractErrorsFromCaptured(cap, cmd.join(' ')),
-              )
-            }
-            return cap.code
-          }
-        : runCommand
-    const code = runRecipe(name, rest, root, config, runner)
-    writeJsonEnvelope({
-      ok: code === 0,
-      task: name,
-      verdict: code === 0 ? 'pass' : 'fail',
-      exitCode: code,
-      durationMs: Math.round(performance.now() - startedAt),
-      errors: capturedErrors,
-    })
-    return code
+  if ((name === 'test' || name === 'fuzz') && !config.tasks[name]) {
+    return runDefaultTestTask(name, rest, json, root, config, runCommand)
   }
-  return runRecipe(name, rest, root, config, runCommand)
+  if (!json) {
+    return runRecipe(name, rest, root, config, runCommand)
+  }
+  const startedAt = performance.now()
+  const capturedErrors: string[] = []
+  const runner = createJsonRunner(json, runCommand, capturedErrors)
+  const code = runRecipe(name, rest, root, config, runner)
+  writeJsonEnvelope({
+    ok: code === 0,
+    task: name,
+    verdict: code === 0 ? 'pass' : 'fail',
+    exitCode: code,
+    durationMs: Math.round(performance.now() - startedAt),
+    errors: capturedErrors,
+  })
+  return code
 }
 
 export function main(
@@ -681,18 +714,7 @@ export function runScopedTask(
   }
   if (json) {
     const capturedErrors: string[] = []
-    const runner =
-      runCommand === execute
-        ? (cmd: string[], cwd: string) => {
-            const cap = executeCaptured(cmd, cwd)
-            if (cap.code !== 0) {
-              capturedErrors.push(
-                ...extractErrorsFromCaptured(cap, cmd.join(' ')),
-              )
-            }
-            return cap.code
-          }
-        : runCommand
+    const runner = createJsonRunner(json, runCommand, capturedErrors)
     const code = runRecipe(
       name,
       [],
@@ -732,6 +754,45 @@ export function assertNoScriptAliases(root: string): void {
   }
 }
 
+function formatUmbrellaStepCommand(
+  command: string[],
+  scope: string[],
+): string[] {
+  const scoped =
+    command[0] === 'pnpm' &&
+    command[1] === 'run' &&
+    SCOPED_UMBRELLA_TASKS.has(command[2] ?? '')
+  return scoped ? [...command, ...scope] : [...command]
+}
+
+function emitUmbrellaDryRun(
+  name: string,
+  recipe: Recipe,
+  scope: string[],
+  json: boolean,
+  startedAt: number,
+): number {
+  const plannedSteps = recipe.map(command =>
+    formatUmbrellaStepCommand(command, scope).join(' '),
+  )
+  if (json) {
+    writeJsonEnvelope({
+      ok: true,
+      task: name,
+      verdict: 'dry-run',
+      dryRun: true,
+      steps: plannedSteps,
+      durationMs: Math.round(performance.now() - startedAt),
+      errors: [],
+    })
+  } else {
+    console.log(
+      `[dry-run] ${name} would run ${plannedSteps.length} step(s): ${plannedSteps.join(' -> ')}`,
+    )
+  }
+  return 0
+}
+
 export function runUmbrella(
   name: string,
   args: string[],
@@ -754,29 +815,7 @@ export function runUmbrella(
   }
   const startedAt = performance.now()
   if (dryRun) {
-    const plannedSteps = recipe.map(command => {
-      const scoped =
-        command[0] === 'pnpm' &&
-        command[1] === 'run' &&
-        ['lint', 'lint:fix', 'format', 'format:check'].includes(command[2]!)
-      return [...command, ...(scoped ? scope : [])]
-    })
-    if (json) {
-      writeJsonEnvelope({
-        ok: true,
-        task: name,
-        verdict: 'dry-run',
-        dryRun: true,
-        steps: plannedSteps.map(s => s.join(' ')),
-        durationMs: Math.round(performance.now() - startedAt),
-        errors: [],
-      })
-    } else {
-      console.log(
-        `[dry-run] ${name} would run ${plannedSteps.length} step(s): ${plannedSteps.map(s => s.join(' ')).join(' -> ')}`,
-      )
-    }
-    return 0
+    return emitUmbrellaDryRun(name, recipe, scope, json, startedAt)
   }
   const stepResults: Array<{
     command: string
@@ -787,24 +826,11 @@ export function runUmbrella(
   const errors: string[] = []
   let finalCode = 0
   for (const command of recipe) {
-    const scoped =
-      command[0] === 'pnpm' &&
-      command[1] === 'run' &&
-      ['lint', 'lint:fix', 'format', 'format:check'].includes(command[2]!)
-    const fullCmd = [...command, ...(scoped ? scope : [])]
+    const fullCmd = formatUmbrellaStepCommand(command, scope)
     const stepStart = performance.now()
-    const runner =
-      json && runCommand === execute
-        ? (cmd: string[], cwd: string) => {
-            const cap = executeCaptured(cmd, cwd)
-            if (cap.code !== 0) {
-              errors.push(
-                ...extractErrorsFromCaptured(cap, fullCmd.join(' ')),
-              )
-            }
-            return cap.code
-          }
-        : runCommand
+    const runner = createJsonRunner(json, runCommand, errors, () =>
+      fullCmd.join(' '),
+    )
     const code = runRecipe(
       name,
       [],

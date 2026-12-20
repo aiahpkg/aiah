@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   category: 'metal',
   tags: ['metal', 'serve', 'http', 'openai', 'anthropic', 'kvm'],
   passthroughArgs: true,
+  mutates: false,
 }
 
 import { randomBytes } from 'node:crypto'

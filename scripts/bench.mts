@@ -10,6 +10,7 @@ const SCRIPT_META: ScriptMeta = {
   describe: 'runs the Aiah benchmark scenarios against one selected backend',
   help: 'Usage: pnpm run bench [--backend <name> | --routed | --mock] [--scenario <name-or-prefix>] [--timeout <ms>] [--json]',
   json: 'native',
+  mutates: false,
 }
 
 if (isMainModule(import.meta.url)) {

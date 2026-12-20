@@ -11,7 +11,7 @@ import { safeDelete } from '@socketsecurity/lib-stable/fs/safe'
 import { getDefaultLogger } from '@socketsecurity/lib-stable/logger/default'
 import { spawn } from '@socketsecurity/lib-stable/process/spawn/child'
 
-import { isMainModule, runMain } from './_shared/cli.mts'
+import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
 
 const logger = getDefaultLogger()
@@ -102,10 +102,20 @@ async function main(): Promise<void> {
 
 const SCRIPT_META = {
   describe: 'Build the runtime bundles and their declaration dependencies.',
-  help: 'Usage: pnpm run build',
+  help: 'Usage: pnpm run build [--dry-run] [--json]',
   json: 'result',
+  mutates: true,
 } as const
 
 if (isMainModule(import.meta.url)) {
-  runMain(main, SCRIPT_META)
+  runMain(() => {
+    if (
+      handleDryRunFlag(SCRIPT_META, {
+        outputs: ['dist/', 'packages/browser/dist/', 'packages/node/dist/'],
+      })
+    ) {
+      return 0
+    }
+    return main()
+  }, SCRIPT_META)
 }

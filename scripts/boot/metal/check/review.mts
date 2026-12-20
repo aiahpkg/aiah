@@ -12,6 +12,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/boot/metal/check/review.mts <http://127.0.0.1:PORT/v1> [--with-tools] [--batch-review]',
   category: 'metal',
   tags: ['metal', 'check', 'review', 'streaming', 'tools'],
+  mutates: false,
 }
 import {
   askReviewer,

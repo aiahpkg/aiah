@@ -71,14 +71,144 @@ function isReadableDirectory(dirPath: string): boolean {
   }
 }
 
-function findUpstreamVowenFile(
+function isSafeRelativePath(vowenRoot: string, relPath: string): boolean {
+  const rootAbs = path.resolve(vowenRoot)
+  const targetAbs = path.resolve(rootAbs, relPath)
+  const rel = path.relative(rootAbs, targetAbs)
+  return (
+    rel.length > 0 &&
+    !path.isAbsolute(rel) &&
+    rel !== '..' &&
+    !rel.startsWith('../') &&
+    !rel.startsWith('..\\')
+  )
+}
+
+function addManifestEntryFiles(
   vowenRoot: string,
-  relUnderVowen: string,
+  files: unknown,
+  destToSrc: Map<string, string>,
+): void {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) {
+    return
+  }
+  for (const [srcRel, destRel] of Object.entries(
+    files as Record<string, unknown>,
+  )) {
+    if (typeof destRel !== 'string' || !srcRel || !destRel) {
+      continue
+    }
+    const normalizedSrc = srcRel.replaceAll('\\', '/')
+    if (isSafeRelativePath(vowenRoot, normalizedSrc)) {
+      destToSrc.set(destRel.replaceAll('\\', '/'), normalizedSrc)
+    }
+  }
+}
+
+function loadVowenCatalogMap(vowenRoot: string): Map<string, string> {
+  const destToSrc = new Map<string, string>()
+  const manifestCandidates = [
+    path.join(vowenRoot, 'src/vowen/catalog/manifest.json'),
+    path.join(vowenRoot, 'dist/src/vowen/catalog/manifest.json'),
+  ]
+  for (const manifestPath of manifestCandidates) {
+    if (!existsSync(manifestPath)) {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+        entries?: unknown
+      }
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !Array.isArray(parsed.entries)
+      ) {
+        continue
+      }
+      for (const entry of parsed.entries) {
+        if (entry && typeof entry === 'object') {
+          addManifestEntryFiles(
+            vowenRoot,
+            (entry as { files?: unknown }).files,
+            destToSrc,
+          )
+        }
+      }
+      return destToSrc
+    } catch {
+      destToSrc.clear()
+    }
+  }
+  return destToSrc
+}
+
+function packageFallbackCandidates(
+  vowenRoot: string,
+  localRel: string,
+): string[] {
+  const candidates: string[] = []
+  if (localRel.startsWith('.vowen/scripts/repository/')) {
+    candidates.push(
+      path.join(
+        vowenRoot,
+        'packages/check/repo',
+        localRel.slice('.vowen/scripts/repository/'.length),
+      ),
+    )
+  } else if (localRel.startsWith('.vowen/scripts/coverage/')) {
+    candidates.push(
+      path.join(
+        vowenRoot,
+        'packages/check/coverage',
+        localRel.slice('.vowen/scripts/coverage/'.length),
+      ),
+    )
+  } else if (localRel.startsWith('.vowen/scripts/code-is-law/')) {
+    candidates.push(
+      path.join(
+        vowenRoot,
+        'packages/check/codify',
+        localRel.slice('.vowen/scripts/code-is-law/'.length),
+      ),
+    )
+  } else if (localRel.startsWith('.vowen/scripts/publish/')) {
+    const rest = localRel.slice('.vowen/scripts/publish/'.length)
+    candidates.push(
+      path.join(vowenRoot, 'packages/ship/scripts', `publish-${rest}`),
+      path.join(vowenRoot, 'packages/ship/scripts', rest),
+    )
+  } else if (localRel.startsWith('.vowen/scripts/release/')) {
+    const rest = localRel.slice('.vowen/scripts/release/'.length)
+    candidates.push(
+      path.join(vowenRoot, 'packages/ship/scripts', `release-${rest}`),
+      path.join(vowenRoot, 'packages/ship/scripts', rest),
+    )
+  }
+  return candidates
+}
+
+export function findUpstreamVowenFile(
+  vowenRoot: string,
+  localRel: string,
+  catalogMap?: ReadonlyMap<string, string>,
 ): string | undefined {
+  const normalizedRel = localRel.replaceAll('\\', '/')
+  const subPath = normalizedRel.startsWith('.vowen/')
+    ? normalizedRel.slice('.vowen/'.length)
+    : normalizedRel
+  const mappedSrc = catalogMap?.get(normalizedRel)
+  const safeMapped =
+    mappedSrc && isSafeRelativePath(vowenRoot, mappedSrc)
+      ? [path.join(vowenRoot, mappedSrc)]
+      : []
   const candidates = [
-    path.join(vowenRoot, relUnderVowen),
-    path.join(vowenRoot, 'templates', relUnderVowen),
-    path.join(vowenRoot, 'src', relUnderVowen),
+    ...safeMapped,
+    ...packageFallbackCandidates(vowenRoot, normalizedRel),
+    path.join(vowenRoot, normalizedRel),
+    path.join(vowenRoot, subPath),
+    path.join(vowenRoot, 'templates', subPath),
+    path.join(vowenRoot, 'src', subPath),
   ]
   return candidates.find(candidate => existsSync(candidate))
 }
@@ -95,9 +225,9 @@ function compareLocalVowenFiles(
   let comparedFiles = 0
   const driftedFiles: string[] = []
   const missingUpstreamFiles: string[] = []
+  const catalogMap = loadVowenCatalogMap(vowenRoot)
   for (const rel of localFiles) {
-    const subPath = rel.slice('.vowen/'.length)
-    const upstream = findUpstreamVowenFile(vowenRoot, subPath)
+    const upstream = findUpstreamVowenFile(vowenRoot, rel, catalogMap)
     if (!upstream) {
       missingUpstreamFiles.push(rel)
       continue

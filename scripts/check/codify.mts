@@ -33,27 +33,37 @@ import {
 import { parseMtpPin, verifyWeightPinCoupling } from '../boot/metal/stage.mts'
 import { verifyCatalogIntegrity } from '../catalog.mts'
 import { REPO_ROOT } from '../paths/root.mts'
+import { applyCodifyFixes } from './codify-fix.mts'
+import type { CodifyFixAction, CodifyFixReport } from './codify-fix.mts'
 import {
   checkBotConfigSync,
   checkHooksIntegrity,
+  checkPatchContracts,
   checkScriptMetaCoverage,
+  checkShellScriptsAudit,
   checkSiblingIsaParity,
   checkThinWorkflows,
   MAX_WORKFLOW_RUN_STEP_LINES,
   SIBLING_ISA_ALLOWLIST,
   SIBLING_ISA_KERNEL_FILES,
+  SIBLING_ISA_KERNEL_PAIRS,
 } from './codify-extra.mts'
 
 export {
+  applyCodifyFixes,
   checkBotConfigSync,
   checkHooksIntegrity,
+  checkPatchContracts,
   checkScriptMetaCoverage,
+  checkShellScriptsAudit,
   checkSiblingIsaParity,
   checkThinWorkflows,
   MAX_WORKFLOW_RUN_STEP_LINES,
   SIBLING_ISA_ALLOWLIST,
   SIBLING_ISA_KERNEL_FILES,
+  SIBLING_ISA_KERNEL_PAIRS,
 }
+export type { CodifyFixAction, CodifyFixReport }
 
 export type CodifyCheckId =
   | 'pin-coupling'
@@ -69,9 +79,11 @@ export type CodifyCheckId =
   | 'thin-workflows'
   | 'hooks-integrity'
   | 'sibling-isa-parity'
+  | 'shell-scripts-audit'
+  | 'patch-contracts'
 
 export interface CodifyCheckResult {
-  readonly id: CodifyCheckId
+  readonly id: CodifyCheckId | 'staged-files'
   readonly ok: boolean
   readonly summary: string
   readonly errors: readonly string[]
@@ -87,6 +99,7 @@ export interface CodifyRunOptions {
   readonly root?: string | undefined
   readonly only?: readonly CodifyCheckId[] | undefined
   readonly changedFiles?: readonly string[] | undefined
+  readonly staged?: boolean | undefined
 }
 
 const SHA256_RE = /^[0-9a-f]{64}$/
@@ -765,6 +778,81 @@ function collectEntrypointExports(
   return symbols
 }
 
+export const API_UNDOCUMENTED_ALLOWLIST_PATH =
+  '.config/api-undocumented-allowlist.json'
+
+function loadApiUndocumentedAllowlist(
+  root: string,
+  errors: string[],
+): Set<string> {
+  const allowlistPath = path.resolve(root, API_UNDOCUMENTED_ALLOWLIST_PATH)
+  if (!existsSync(allowlistPath)) {
+    return new Set()
+  }
+  try {
+    const raw = JSON.parse(readFileSync(allowlistPath, 'utf8')) as unknown
+    if (
+      !Array.isArray(raw) ||
+      raw.some(item => typeof item !== 'string' || item.trim().length === 0)
+    ) {
+      errors.push(
+        `${API_UNDOCUMENTED_ALLOWLIST_PATH} must be a JSON array of non-empty symbol names.`,
+      )
+      return new Set()
+    }
+    const seen = new Set<string>()
+    for (const sym of raw) {
+      if (seen.has(sym)) {
+        errors.push(
+          `${API_UNDOCUMENTED_ALLOWLIST_PATH} contains duplicate symbol "${sym}".`,
+        )
+      }
+      seen.add(sym)
+    }
+    return seen
+  } catch (error) {
+    errors.push(
+      `Failed to parse ${API_UNDOCUMENTED_ALLOWLIST_PATH}: ${error instanceof Error ? error.message : String(error)}`,
+    )
+    return new Set()
+  }
+}
+
+function validateUndocumentedExports(
+  root: string,
+  apiDoc: string,
+  allExports: ReadonlySet<string>,
+  errors: string[],
+): void {
+  const documentedExports = new Set<string>()
+  for (const match of apiDoc.matchAll(/`([A-Za-z0-9_$]+)`/g)) {
+    const symbol = match[1]!
+    if (allExports.has(symbol)) {
+      documentedExports.add(symbol)
+    }
+  }
+
+  const allowlist = loadApiUndocumentedAllowlist(root, errors)
+  for (const symbol of [...allExports].toSorted()) {
+    if (!documentedExports.has(symbol) && !allowlist.has(symbol)) {
+      errors.push(
+        `Public export "${symbol}" is not documented in docs/api.md (document it or allowlist in ${API_UNDOCUMENTED_ALLOWLIST_PATH}).`,
+      )
+    }
+  }
+  for (const symbol of [...allowlist].toSorted()) {
+    if (!allExports.has(symbol)) {
+      errors.push(
+        `Stale ${API_UNDOCUMENTED_ALLOWLIST_PATH} entry "${symbol}" is no longer exported (remove it to tighten the ratchet).`,
+      )
+    } else if (documentedExports.has(symbol)) {
+      errors.push(
+        `Stale ${API_UNDOCUMENTED_ALLOWLIST_PATH} entry "${symbol}" is now documented in docs/api.md (remove it to tighten the ratchet).`,
+      )
+    }
+  }
+}
+
 function validateApiDocsLinksAndTables(
   root: string,
   allExports: ReadonlySet<string>,
@@ -778,16 +866,10 @@ function validateApiDocsLinksAndTables(
 
   for (const match of apiDoc.matchAll(/\]\(([^)#]+)(?:#[^)]*)?\)/g)) {
     const target = match[1]?.trim()
-    if (
-      !target ||
-      target.startsWith('http://') ||
-      target.startsWith('https://') ||
-      target.startsWith('mailto:')
-    ) {
+    if (!target || /^(?:https?:|mailto:)/.test(target)) {
       continue
     }
-    const resolved = path.resolve(path.dirname(apiDocPath), target)
-    if (!existsSync(resolved)) {
+    if (!existsSync(path.resolve(path.dirname(apiDocPath), target))) {
       errors.push(`Broken link in docs/api.md: ${target}`)
     }
   }
@@ -807,6 +889,7 @@ function validateApiDocsLinksAndTables(
     }
   }
 
+  validateUndocumentedExports(root, apiDoc, allExports, errors)
   return errors
 }
 
@@ -1200,6 +1283,8 @@ export const ALL_CODIFY_IDS: readonly CodifyCheckId[] = [
   'thin-workflows',
   'hooks-integrity',
   'sibling-isa-parity',
+  'shell-scripts-audit',
+  'patch-contracts',
 ]
 
 const CODIFY_RUNNERS: Record<
@@ -1219,15 +1304,125 @@ const CODIFY_RUNNERS: Record<
   'thin-workflows': root => checkThinWorkflows(root),
   'hooks-integrity': root => checkHooksIntegrity(root),
   'sibling-isa-parity': root => checkSiblingIsaParity(root),
+  'shell-scripts-audit': root => checkShellScriptsAudit(root),
+  'patch-contracts': root => checkPatchContracts(root),
+}
+
+const CORE_MANIFEST_EXACT = new Set([
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'AGENTS.md',
+  'README.md',
+  'docs/api.md',
+  'assets/coverage.svg',
+  '.oxfmtrc.json',
+  '.oxlintrc.json',
+])
+
+const CORE_MANIFEST_PREFIXES = [
+  '.config/',
+  '.github/workflows/',
+  '.github/actions/',
+  '.git-hooks/',
+] as const
+
+const CORE_MANIFEST_PATTERNS = [
+  /^packages\/[^/]+\/package\.json$/,
+  /^packages\/[^/]+\/README\.md$/,
+  /^packages\/[^/]+\/assets\/coverage\.svg$/,
+] as const
+
+export function isCoreCodifyManifestFile(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/')
+  return (
+    CORE_MANIFEST_EXACT.has(normalized) ||
+    normalized.endsWith('.pin') ||
+    CORE_MANIFEST_PREFIXES.some(prefix => normalized.startsWith(prefix)) ||
+    CORE_MANIFEST_PATTERNS.some(pattern => pattern.test(normalized))
+  )
+}
+
+export function isCodifyGovernedFile(relPath: string): boolean {
+  const normalized = relPath.replaceAll('\\', '/')
+  if (isCoreCodifyManifestFile(normalized)) {
+    return true
+  }
+  return (
+    (PUBLIC_API_ENTRYPOINTS as readonly string[]).includes(normalized) ||
+    ((normalized.startsWith('src/') ||
+      /^packages\/[^/]+\/src\//.test(normalized)) &&
+      normalized.endsWith('.mts')) ||
+    (normalized.startsWith('scripts/') && normalized.endsWith('.mts')) ||
+    (normalized.startsWith('test/scripts/') && normalized.endsWith('.mts')) ||
+    (normalized.startsWith('.vowen/scripts/') && normalized.endsWith('.mts')) ||
+    normalized.startsWith('scripts/boot/metal/kernel/')
+  )
+}
+
+function readGitNameOnly(root: string, gitArgs: readonly string[]): string[] {
+  try {
+    const out = execFileSync('git', [...gitArgs], {
+      cwd: root,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    return out
+      .split('\n')
+      .map(line => line.trim().replaceAll('\\', '/'))
+      .filter(Boolean)
+  } catch {
+    return []
+  }
+}
+
+export function checkStagedCodifyFiles(root = REPO_ROOT): CodifyCheckResult {
+  const errors: string[] = []
+  if (!existsSync(path.resolve(root, '.git'))) {
+    return {
+      id: 'staged-files',
+      ok: true,
+      summary: 'No git repository detected; skipped staged-index check.',
+      errors,
+    }
+  }
+  const staged = new Set(
+    readGitNameOnly(root, ['diff', '--cached', '--name-only']),
+  )
+  const unstaged = readGitNameOnly(root, ['diff', '--name-only'])
+  for (const file of unstaged.toSorted()) {
+    if (staged.has(file) && isCodifyGovernedFile(file)) {
+      errors.push(
+        `Partially staged codify-governed file "${file}" has unstaged working-tree edits; stage all changes to ${file} before committing.`,
+      )
+    } else if (staged.size > 0 && isCoreCodifyManifestFile(file)) {
+      errors.push(
+        `Unstaged codify-governed file "${file}" diverges from index while committing; stage all changes to ${file} before committing.`,
+      )
+    }
+  }
+  return {
+    id: 'staged-files',
+    ok: errors.length === 0,
+    summary:
+      errors.length === 0
+        ? `Staged index is clean across codify-governed files (${staged.size} staged file(s)).`
+        : `${errors.length} partially-staged or unstaged codify-governed file(s) detected.`,
+    errors,
+  }
 }
 
 export function runCodifyChecks(options: CodifyRunOptions = {}): CodifyReport {
   const startedAt = performance.now()
   const root = options.root ?? REPO_ROOT
   const selectedIds = options.only?.length ? options.only : ALL_CODIFY_IDS
-  const checks = selectedIds.map(id =>
-    CODIFY_RUNNERS[id](root, options.changedFiles),
-  )
+  const checks: CodifyCheckResult[] = []
+  if (options.staged) {
+    checks.push(checkStagedCodifyFiles(root))
+  }
+  for (const id of selectedIds) {
+    checks.push(CODIFY_RUNNERS[id](root, options.changedFiles))
+  }
   return {
     ok: checks.every(c => c.ok),
     durationMs: Math.round(performance.now() - startedAt),
@@ -1236,18 +1431,62 @@ export function runCodifyChecks(options: CodifyRunOptions = {}): CodifyReport {
 }
 
 function getStagedFiles(root: string): string[] {
+  return readGitNameOnly(root, [
+    'diff',
+    '--cached',
+    '--name-only',
+    '--diff-filter=ACMR',
+  ])
+}
+
+export function getDiffBaseFiles(root: string, diffBase: string): string[] {
+  const trimmed = diffBase.trim()
+  if (!trimmed || trimmed.startsWith('-')) {
+    throw new Error(
+      'Flag --diff-base requires a valid git ref (must not be empty or start with "-").',
+    )
+  }
+  try {
+    execFileSync(
+      'git',
+      ['rev-parse', '--verify', '--quiet', `${trimmed}^{commit}`],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    )
+  } catch (error) {
+    throw new Error(
+      `Unable to resolve --diff-base "${trimmed}": ${error instanceof Error ? error.message : String(error)}`,
+    )
+  }
   try {
     const out = execFileSync(
       'git',
-      ['diff', '--cached', '--name-only', '--diff-filter=ACMR'],
-      { cwd: root, encoding: 'utf8' },
+      ['diff', '--name-only', '--diff-filter=ACMR', `${trimmed}...HEAD`],
+      { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
     return out
       .split('\n')
-      .map(line => line.trim())
+      .map(line => line.trim().replaceAll('\\', '/'))
       .filter(Boolean)
   } catch {
-    return []
+    try {
+      const out = execFileSync(
+        'git',
+        ['diff', '--name-only', '--diff-filter=ACMR', trimmed, 'HEAD'],
+        { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      return out
+        .split('\n')
+        .map(line => line.trim().replaceAll('\\', '/'))
+        .filter(Boolean)
+    } catch (error) {
+      throw new Error(
+        `Unable to resolve --diff-base "${trimmed}": ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
   }
 }
 
@@ -1277,24 +1516,30 @@ function parseOnlyIds(raw: string | undefined): CodifyCheckId[] | undefined {
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Enforce all 13 Aiah codify guardrails (weight pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows, hooks integrity, and sibling ISA parity).',
+    'Enforce all 15 Aiah codify guardrails (weight pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows/actions, hooks integrity, sibling ISA parity, shell script hygiene, and patch contracts).',
   help: [
-    'Usage: pnpm run check:codify [--only <id[,id...]>] [--staged] [--list|--list-checks] [--json]',
+    'Usage: pnpm run check:codify [--only <id[,id...]>] [--fix [--dry-run]] [--staged] [--diff-base <ref>] [--list|--list-checks] [--json]',
+    '',
+    'Options:',
+    '  --fix                 Auto-remediate deterministic drift (catalog-sync, api-sync, release-sync, formatter-guards, hooks-integrity)',
+    '  --dry-run             With --fix, preview planned remediations without modifying files',
     '',
     'Checks:',
     '  pin-coupling          Verify model.pin + mtp.pin + guest.pin coupling',
     '  release-sync          Verify .config/release.json and workspace versions match package.json',
     '  formatter-guards      Verify .oxfmtrc.json / .oxlintrc.json protect C/C++/asm/.inc/patches',
     '  lockfile-sync         Verify package.json, pnpm-workspace.yaml catalog, and pnpm-lock.yaml match',
-    '  api-sync              Verify src/ public exports, Aiah env naming, docs/api.md links/tables, and staged src/docs/test coupling',
+    '  api-sync              Verify bidirectional src/ <-> docs/api.md sync, Aiah env naming, and staged/PR diff coupling',
     '  actions-sha-pin       Verify all external GitHub Actions are pinned to 40-char commit SHAs',
     '  coverage-badges       Verify Vowen-aligned coverage SVG badges and README raw-GitHub markup',
     '  catalog-sync          Verify package.json scripts, SCRIPT_META, AGENTS.md, and .config/scripts-catalog.md',
-    '  script-meta-coverage  Verify all runnable CLI entrypoints under scripts/ use runMain and define static SCRIPT_META',
+    '  script-meta-coverage  Verify all runnable CLI entrypoints under scripts/ use runMain, define static SCRIPT_META + mutates, and have valid relative imports',
     '  bot-config-sync       Validate .config/aiah-bot.json against schema and package.json scripts',
-    '  thin-workflows        Enforce <= 10-line inline run step budget across .github/workflows/*.yml',
+    '  thin-workflows        Enforce <= 3-line inline run step budget across .github/workflows/*.yml and .github/actions/**/action.yml',
     '  hooks-integrity       Verify .git-hooks/{pre-commit,pre-push}, setup:hooks, and local git core.hooksPath',
-    '  sibling-isa-parity    Audit AVX2 <-> AVX-512 sibling kernel parity across core.h, qwen35.c, gemma4.c, and moe_model.c',
+    '  sibling-isa-parity    Audit AVX2 <-> AVX-512 sibling kernel parity across core.h, gemma4.c, moe.h, moe_model.c, quant.h, quant_avx{2,512}.c, qwen35.c, and qwen35_mtp.c',
+    '  shell-scripts-audit   Audit shell scripts for shebangs, strict error policy, LF endings, and bash -n syntax',
+    '  patch-contracts       Audit pnpm-workspace.yaml patchedDependencies comments, unified diff integrity, and zero orphaned patches',
   ].join('\n'),
   category: 'check',
   tags: [
@@ -1318,46 +1563,64 @@ export const SCRIPT_META: ScriptMeta = {
     'pnpm run check:codify',
     'pnpm run check:codify --json',
     'pnpm run check:codify --only pin-coupling,release-sync',
+    'pnpm run check:codify -- --fix --dry-run --json',
     'pnpm run check:codify --staged',
+    'pnpm run check:codify -- --diff-base origin/main',
     'pnpm run check:codify --list-checks',
   ],
   npmScript: 'check:codify',
   json: 'native',
+  mutates: false,
 }
 
-async function main(): Promise<number> {
-  const { values } = parseArgs({
-    options: {
-      only: { type: 'string' },
-      staged: { type: 'boolean', default: false },
-      list: { type: 'boolean', default: false },
-      'list-checks': { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-    },
-    strict: true,
-    allowPositionals: false,
-  })
-
-  if (values.list || values['list-checks']) {
-    if (values.json) {
-      process.stdout.write(
-        `${JSON.stringify({ checks: ALL_CODIFY_IDS }, null, 2)}\n`,
-      )
-    } else {
-      process.stdout.write(`${ALL_CODIFY_IDS.join('\n')}\n`)
-    }
-    return 0
+function resolveChangedFiles(
+  root: string,
+  staged: boolean,
+  diffBase: string | undefined,
+): string[] | undefined {
+  if (!staged && diffBase === undefined) {
+    return undefined
   }
+  const changedSet = new Set<string>()
+  if (staged) {
+    for (const file of getStagedFiles(root)) {
+      changedSet.add(file)
+    }
+  }
+  if (diffBase !== undefined) {
+    for (const file of getDiffBaseFiles(root, diffBase)) {
+      changedSet.add(file)
+    }
+  }
+  return [...changedSet]
+}
 
-  const only = parseOnlyIds(values.only)
-  const changedFiles = values.staged ? getStagedFiles(REPO_ROOT) : undefined
-  const report = runCodifyChecks({ root: REPO_ROOT, only, changedFiles })
+function renderCodifyFixOutput(
+  fixReport: CodifyFixReport,
+  json: boolean,
+): number {
+  if (json) {
+    process.stdout.write(`${JSON.stringify(fixReport, null, 2)}\n`)
+    return fixReport.ok ? 0 : 1
+  }
+  for (const action of fixReport.fixed) {
+    process.stdout.write(
+      `${action.dryRun ? '[dry-run]' : '[fixed]'} [${action.id}] ${action.summary}\n`,
+    )
+  }
+  if (fixReport.unfixable.length > 0) {
+    process.stderr.write(
+      `Unfixable check(s) require manual action: ${fixReport.unfixable.join(', ')}\n`,
+    )
+  }
+  return fixReport.ok ? 0 : 1
+}
 
-  if (values.json) {
+function renderCodifyReport(report: CodifyReport, json: boolean): number {
+  if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
     return report.ok ? 0 : 1
   }
-
   for (const check of report.checks) {
     const icon = check.ok ? '✓' : '✗'
     process.stdout.write(`${icon} [${check.id}] ${check.summary}\n`)
@@ -1369,6 +1632,60 @@ async function main(): Promise<number> {
     `\nCodify check ${report.ok ? 'passed' : 'failed'} (${report.checks.filter(c => c.ok).length}/${report.checks.length} ok in ${report.durationMs}ms).\n`,
   )
   return report.ok ? 0 : 1
+}
+
+async function main(): Promise<number> {
+  const rawArgs = process.argv.slice(2)
+  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+  const { values } = parseArgs({
+    args,
+    options: {
+      only: { type: 'string' },
+      fix: { type: 'boolean', default: false },
+      'dry-run': { type: 'boolean', default: false },
+      staged: { type: 'boolean', default: false },
+      'diff-base': { type: 'string' },
+      list: { type: 'boolean', default: false },
+      'list-checks': { type: 'boolean', default: false },
+      json: { type: 'boolean', default: false },
+    },
+    strict: true,
+    allowPositionals: false,
+  })
+
+  if (values.list || values['list-checks']) {
+    process.stdout.write(
+      values.json
+        ? `${JSON.stringify({ checks: ALL_CODIFY_IDS }, null, 2)}\n`
+        : `${ALL_CODIFY_IDS.join('\n')}\n`,
+    )
+    return 0
+  }
+
+  const only = parseOnlyIds(values.only)
+  const changedFiles = resolveChangedFiles(
+    REPO_ROOT,
+    values.staged,
+    values['diff-base'],
+  )
+  const runOnce = () =>
+    runCodifyChecks({
+      root: REPO_ROOT,
+      only,
+      changedFiles,
+      staged: values.staged,
+    })
+  const report = runOnce()
+
+  if (values.fix) {
+    const fixReport = applyCodifyFixes(report, runOnce, {
+      root: REPO_ROOT,
+      dryRun: values['dry-run'],
+    })
+    return renderCodifyFixOutput(fixReport, values.json)
+  }
+
+  return renderCodifyReport(report, values.json)
 }
 
 if (isMainModule(import.meta.url)) {

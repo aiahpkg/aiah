@@ -19,6 +19,14 @@
       },
       "uniqueItems": true
     },
+    "presets": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
     "contexts": {
       "type": "array",
       "uniqueItems": true,

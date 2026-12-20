@@ -12,6 +12,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/task-result.mts',
   category: 'pullfrog',
   tags: ['pullfrog', 'task', 'result', 'smoke', 'check'],
+  mutates: false,
 }
 import { FIXTURE_PATH } from '../smoke/fixture.mts'
 

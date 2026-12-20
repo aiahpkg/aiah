@@ -11,6 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/prebake/check/runtime-image.mts',
   category: 'check',
   tags: ['prebake', 'runtime', 'docker', 'image', 'ci'],
+  mutates: false,
 }
 import { isPinnedRuntimeImage, matchingRuntimeImage } from './inputs.mts'
 

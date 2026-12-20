@@ -56,6 +56,7 @@ export const SCRIPT_META: ScriptMeta = {
   examples: ['pnpm run npm:approve', 'pnpm run npm:approve --dry-run --json'],
   npmScript: 'npm:approve',
   json: 'native',
+  mutates: true,
 }
 
 export function journalPathFor(root = REPO_ROOT): string {

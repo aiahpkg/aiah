@@ -12,6 +12,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/pullfrog/check/differential.mts <report.json>',
   category: 'pullfrog',
   tags: ['pullfrog', 'differential', 'check', 'review'],
+  mutates: false,
 }
 
 export interface DifferentialCase {

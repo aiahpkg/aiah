@@ -9,6 +9,7 @@ export const SCRIPT_META: ScriptMeta = {
   help: 'Usage: node scripts/ship/rehearse.mts',
   category: 'ship',
   tags: ['ship', 'rehearse', 'branch-protection', 'dry-run'],
+  mutates: false,
 }
 import { confirmedProtection, controlFromEnv, ghJson } from './control.mts'
 import type { BranchProtection, ShipControl } from './control.mts'
