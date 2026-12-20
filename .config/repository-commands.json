@@ -45,8 +45,24 @@
           ".cts",
           ".tsx"
         ],
-        "check": ["pnpm", "exec", "oxlint", "--deny-warnings", "--", "{files}"],
-        "fix": ["pnpm", "exec", "oxlint", "--fix", "--", "{files}"]
+        "check": [
+          "pnpm",
+          "exec",
+          "oxlint",
+          "--deny-warnings",
+          "--no-error-on-unmatched-pattern",
+          "--",
+          "{files}"
+        ],
+        "fix": [
+          "pnpm",
+          "exec",
+          "oxlint",
+          "--fix",
+          "--no-error-on-unmatched-pattern",
+          "--",
+          "{files}"
+        ]
       }
     ],
     "format": [
@@ -70,8 +86,23 @@
           ".css",
           ".html"
         ],
-        "check": ["pnpm", "exec", "oxfmt", "--check", "--", "{files}"],
-        "fix": ["pnpm", "exec", "oxfmt", "--", "{files}"]
+        "check": [
+          "pnpm",
+          "exec",
+          "oxfmt",
+          "--check",
+          "--no-error-on-unmatched-pattern",
+          "--",
+          "{files}"
+        ],
+        "fix": [
+          "pnpm",
+          "exec",
+          "oxfmt",
+          "--no-error-on-unmatched-pattern",
+          "--",
+          "{files}"
+        ]
       }
     ]
   },

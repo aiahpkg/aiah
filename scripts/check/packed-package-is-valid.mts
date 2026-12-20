@@ -17,7 +17,7 @@ import path from 'node:path'
 import os from 'node:os'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-// oxlint-disable-next-line eslint/no-restricted-imports -- browser-global smoke test in Node
+// oxlint-disable-next-line eslint/no-restricted-imports, vowen/no-dynamic-codegen -- browser-global smoke test in Node
 import { runInNewContext } from 'node:vm'
 
 import { safeDelete } from '../_shared/fs-safe.mts'
@@ -244,6 +244,7 @@ export async function checkBrowserPackage(consumerRoot: string): Promise<void> {
     if (entry?.type !== 'chunk') {
       throw new Error('Browser consumer build emitted no entry chunk.')
     }
+    // oxlint-disable-next-line vowen/no-dynamic-codegen -- browser-global smoke test in Node
     const passed: unknown = await runInNewContext(
       `${entry.code}\naiahConsumer.runBrowserSmoke()`,
       {
