@@ -27,7 +27,8 @@ const REQUEST_BODY = {
     json_schema: { name: 'result', strict: true, schema: SCHEMA },
   },
   temperature: 0,
-  max_tokens: 48,
+  // Must exceed the server's --reasoning-budget 256 so Qwen3.5 finishes </think> before emitting JSON.
+  max_tokens: 512,
 }
 
 function isExpectedPortResponse(value: unknown): boolean {
@@ -46,7 +47,7 @@ export async function checkGemmaResponse(
   endpoint: string,
   options: { timeoutMs?: number; fetchImpl?: typeof fetch } = {},
 ): Promise<void> {
-  const timeoutMs = options.timeoutMs ?? 60_000
+  const timeoutMs = options.timeoutMs ?? 120_000
   const fetchImpl = options.fetchImpl ?? fetch
   const response = await fetchImpl(`${endpoint}/chat/completions`, {
     method: 'POST',
@@ -63,10 +64,18 @@ export async function checkGemmaResponse(
     choices?: Array<{ message?: { content?: string } }>
   }
   const raw = payload.choices?.[0]?.message?.content
-  if (typeof raw !== 'string') {
+  if (typeof raw !== 'string' || raw.trim().length === 0) {
     throw new Error(`Unexpected model response: ${JSON.stringify(payload)}`)
   }
-  const value: unknown = JSON.parse(raw)
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(
+      `Unexpected model response (${detail}): ${JSON.stringify(payload)}`,
+    )
+  }
   if (!isExpectedPortResponse(value)) {
     throw new Error(`Unexpected model response: ${JSON.stringify(value)}`)
   }

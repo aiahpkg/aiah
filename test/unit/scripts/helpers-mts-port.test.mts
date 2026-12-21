@@ -264,18 +264,22 @@ describe('scripts/smolmaxxing/extract-includes.mts', () => {
 })
 
 describe('test/scripts/gemma-response.mts', () => {
-  it('accepts exact { port: 8081 } JSON response and rejects mismatches', async () => {
+  it('accepts exact { port: 8081 } JSON response, budgets headroom above reasoning, and rejects mismatches', async () => {
+    let sentBody: { max_tokens?: number } | undefined
     await expect(
       checkGemmaResponse('http://127.0.0.1:8080/v1', {
-        fetchImpl: async () =>
-          new Response(
+        fetchImpl: async (_url, init) => {
+          sentBody = JSON.parse(String(init?.body)) as { max_tokens?: number }
+          return new Response(
             JSON.stringify({
               choices: [{ message: { content: '{"port":8081}' } }],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
-          ),
+          )
+        },
       }),
     ).resolves.toBeUndefined()
+    expect(sentBody?.max_tokens).toBeGreaterThanOrEqual(384)
 
     await expect(
       checkGemmaResponse('http://127.0.0.1:8080/v1', {
@@ -283,6 +287,35 @@ describe('test/scripts/gemma-response.mts', () => {
           new Response(
             JSON.stringify({
               choices: [{ message: { content: '{"port":8081,"extra":1}' } }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      }),
+    ).rejects.toThrow(/Unexpected model response/)
+
+    await expect(
+      checkGemmaResponse('http://127.0.0.1:8080/v1', {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { content: '', reasoning_content: 'thinking...' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      }),
+    ).rejects.toThrow(/Unexpected model response.*"finish_reason":"length"/)
+
+    await expect(
+      checkGemmaResponse('http://127.0.0.1:8080/v1', {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: '{"port":' } }],
             }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           ),

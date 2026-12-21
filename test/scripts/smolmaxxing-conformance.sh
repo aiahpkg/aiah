@@ -28,7 +28,10 @@ for ((i=0; i<90; i++)); do
   if curl --max-time 1 -fs "http://127.0.0.1:$port/health" >/dev/null; then break; fi
   sleep 1
 done
-node "$root/test/scripts/gemma-response.mts" "http://127.0.0.1:$port/v1"
+  if ! node "$root/test/scripts/gemma-response.mts" "http://127.0.0.1:$port/v1"; then
+    tail -n 50 "$tmp/server.log" >&2 || true
+    exit 1
+  fi
   kill "$pid"
   wait "$pid" || true
   pid=''
