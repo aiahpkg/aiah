@@ -13,7 +13,8 @@
     "patches/**",
     ".config/**",
     ".vowen/**",
-    "src/schemas/generated/**"
+    "src/schemas/generated/**",
+    "upstream/**"
   ],
   "useTabs": false,
   "tabWidth": 2,

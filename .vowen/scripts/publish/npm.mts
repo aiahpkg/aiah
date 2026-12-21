@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // max-file-lines: cli-orchestrator: cohesive OIDC staged npm publish orchestrator and CLI runner.
 /**
- * Single-command OIDC staged npm publish orchestrator: bump -> local checks ->
+ * Single-command OIDC staged npm publish orchestrator: preflight + static
+ * checks -> transactional bump (with rollback) -> post-bump checks -> commit ->
  * push -> CI wait -> publish-npm.yml -> stage approve -> npm verify -> git tag
  * -> release-github.yml.
  */
@@ -258,50 +259,336 @@ export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
   }
 }
 
-function updatePackageJsonVersions(
+interface ManifestWritePlan {
+  path: string
+  original: string
+  next: string
+}
+
+interface ReleaseMutationState {
+  preBumpHead: string
+  originals: Map<string, string>
+  updatedPaths: string[]
+  stagedInGit: boolean
+  committed: boolean
+}
+
+const MAX_TRANSIENT_POLL_ERRORS = 3
+const MAX_REGISTRY_VERIFY_ATTEMPTS = 5
+const REPO_SLUG_RE = /^[^/\s]+\/[^/\s]+$/
+
+function detectJsonIndent(raw: string): string | number {
+  const match = /\r?\n([ \t]+)"/.exec(raw)
+  return match?.[1] ?? 2
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function extractStreamText(field: unknown): string {
+  if (typeof field === 'string') {
+    return field.trim()
+  }
+  if (Buffer.isBuffer(field)) {
+    return field.toString('utf8').trim()
+  }
+  return ''
+}
+
+export function formatErrorMessage(error: unknown): string {
+  const base = error instanceof Error ? error.message : String(error)
+  if (!error || typeof error !== 'object') {
+    return base
+  }
+  const rec = error as { stderr?: unknown; stdout?: unknown }
+  const details: string[] = []
+  for (const field of [rec.stderr, rec.stdout]) {
+    const text = extractStreamText(field)
+    if (text && !base.includes(text)) {
+      details.push(text)
+    }
+  }
+  return details.length > 0 ? `${base}\n${details.join('\n')}` : base
+}
+
+function readOptionalText(
+  deps: PublishNpmDeps,
+  filePath: string,
+): string | undefined {
+  try {
+    const content = deps.readText(filePath)
+    return typeof content === 'string' && content.trim().length > 0
+      ? content
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function planManifestUpdates(
   deps: PublishNpmDeps,
   packages: Array<{ path: string; name: string }>,
   nextVersion: string,
-): string[] {
+): ManifestWritePlan[] {
   const packageNames = new Set(packages.map(p => p.name))
-  const updatedPaths: string[] = []
+  const plans: ManifestWritePlan[] = []
   for (const { path: pkgPath } of packages) {
-    const pkg = JSON.parse(deps.readText(pkgPath)) as {
+    const original = deps.readText(pkgPath)
+    const parsed: unknown = JSON.parse(original)
+    assert(
+      isPlainRecord(parsed),
+      `Invalid ${pkgPath}: expected a JSON object.`,
+    )
+    const pkg = parsed as {
       version: string
       dependencies?: Record<string, string>
     }
+    let changed = pkg.version !== nextVersion
     pkg.version = nextVersion
     if (pkg.dependencies) {
       for (const depName of Object.keys(pkg.dependencies)) {
-        if (packageNames.has(depName)) {
+        const range = pkg.dependencies[depName]
+        if (
+          packageNames.has(depName) &&
+          typeof range === 'string' &&
+          !range.startsWith('workspace:') &&
+          range !== nextVersion
+        ) {
           pkg.dependencies[depName] = nextVersion
+          changed = true
         }
       }
     }
-    deps.writeText(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`)
-    updatedPaths.push(pkgPath)
-  }
-  try {
-    const rawRelease = deps.readText('.config/release.json')
-    if (typeof rawRelease === 'string' && rawRelease.trim().length > 0) {
-      const releaseCfg = JSON.parse(rawRelease) as {
-        tag?: string
-        [key: string]: unknown
-      }
-      const nextTag = `v${nextVersion}`
-      if (releaseCfg.tag !== nextTag) {
-        releaseCfg.tag = nextTag
-        deps.writeText(
-          '.config/release.json',
-          `${JSON.stringify(releaseCfg, null, 2)}\n`,
-        )
-        updatedPaths.push('.config/release.json')
-      }
+    if (changed) {
+      const next = `${JSON.stringify(pkg, null, detectJsonIndent(original))}\n`
+      plans.push({ path: pkgPath, original, next })
     }
-  } catch {
-    // Ignore when .config/release.json is absent in a repository or fixture.
+  }
+  const rawRelease = readOptionalText(deps, '.config/release.json')
+  if (rawRelease !== undefined) {
+    const parsedRelease: unknown = JSON.parse(rawRelease)
+    assert(
+      isPlainRecord(parsedRelease),
+      'Invalid .config/release.json: expected a JSON object.',
+    )
+    const releaseCfg = parsedRelease as {
+      tag?: string
+      [key: string]: unknown
+    }
+    const nextTag = `v${nextVersion}`
+    if (releaseCfg.tag !== nextTag) {
+      releaseCfg.tag = nextTag
+      plans.push({
+        path: '.config/release.json',
+        original: rawRelease,
+        next: `${JSON.stringify(releaseCfg, null, detectJsonIndent(rawRelease))}\n`,
+      })
+    }
+  }
+  return plans
+}
+
+function applyManifestPlans(
+  deps: PublishNpmDeps,
+  plans: readonly ManifestWritePlan[],
+  originals: Map<string, string>,
+): string[] {
+  const updatedPaths: string[] = []
+  for (const plan of plans) {
+    if (!originals.has(plan.path)) {
+      originals.set(plan.path, plan.original)
+    }
+    deps.writeText(plan.path, plan.next)
+    updatedPaths.push(plan.path)
   }
   return updatedPaths
+}
+
+function assertLocalGitGuards(
+  args: PublishNpmArgs,
+  deps: PublishNpmDeps,
+): void {
+  assert(
+    REPO_SLUG_RE.test(args.repo),
+    `Could not resolve GitHub repository slug (expected "owner/repo", got "${args.repo}").`,
+  )
+  assert(
+    args.ref.trim().length > 0,
+    'Release git ref must be a non-empty branch name.',
+  )
+  const dirtyStatus = deps.run('git', ['status', '--porcelain']).trim()
+  assert(
+    dirtyStatus.length === 0,
+    `Refusing to start npm publish with a dirty git working tree:\n${dirtyStatus}\nCommit, stash, or discard changes before running publish:npm.`,
+  )
+  const currentBranch = deps.run('git', ['branch', '--show-current']).trim()
+  if (currentBranch.length > 0) {
+    assert(
+      currentBranch === args.ref,
+      `Refusing to start npm publish from branch "${currentBranch}"; expected "${args.ref}".`,
+    )
+    return
+  }
+  try {
+    deps.run('git', ['symbolic-ref', '--quiet', 'HEAD'])
+  } catch {
+    throw new Error(
+      `Refusing to start npm publish from a detached HEAD; check out "${args.ref}" first.`,
+    )
+  }
+}
+
+async function assertRegistryAvailable(
+  deps: PublishNpmDeps,
+  packages: Array<{ path: string; name: string }>,
+  targetVersion: string,
+): Promise<void> {
+  for (const { name } of packages) {
+    const alreadyLive = await deps.verifyRegistry(name, targetVersion)
+    assert(
+      !alreadyLive,
+      `${name}@${targetVersion} is already published on npm; choose a newer version.`,
+    )
+  }
+}
+
+function runPreBumpChecks(deps: PublishNpmDeps): void {
+  deps.run('./node_modules/.bin/oxfmt', ['--check', '.'])
+  deps.run('./node_modules/.bin/oxlint', ['--deny-warnings', '.'])
+  deps.run('./node_modules/.bin/tsc', [
+    '--project',
+    'tsconfig.json',
+    '--noEmit',
+  ])
+}
+
+function runPostBumpChecks(
+  deps: PublishNpmDeps,
+  updatedPaths: readonly string[],
+): void {
+  if (updatedPaths.length > 0) {
+    deps.run('./node_modules/.bin/oxfmt', ['--check', ...updatedPaths])
+  }
+  deps.run('node', ['.vowen/scripts/repository/commands.mts', 'check:publish'])
+  deps.run('node', ['scripts/build.mts'])
+  deps.run('node', ['scripts/check/packed-package-is-valid.mts'])
+  deps.run('node', ['.vowen/scripts/repository/commands.mts', 'check:release'])
+}
+
+function headMovedPastPreBump(
+  deps: PublishNpmDeps,
+  preBumpHead: string,
+): boolean {
+  if (!preBumpHead) {
+    return false
+  }
+  try {
+    const currentHead = deps.run('git', ['rev-parse', 'HEAD']).trim()
+    return currentHead.length > 0 && currentHead !== preBumpHead
+  } catch {
+    return false
+  }
+}
+
+function rollbackGitState(
+  deps: PublishNpmDeps,
+  state: ReleaseMutationState,
+  rollbackErrors: string[],
+): void {
+  if (state.committed || headMovedPastPreBump(deps, state.preBumpHead)) {
+    try {
+      deps.run('git', ['reset', '--mixed', state.preBumpHead || 'HEAD~1'])
+    } catch (rollbackError) {
+      rollbackErrors.push(
+        `git reset --mixed failed: ${formatErrorMessage(rollbackError)}`,
+      )
+    }
+    return
+  }
+  if (state.stagedInGit && state.updatedPaths.length > 0) {
+    try {
+      deps.run('git', ['reset', 'HEAD', '--', ...state.updatedPaths])
+    } catch (rollbackError) {
+      rollbackErrors.push(
+        `git reset HEAD failed: ${formatErrorMessage(rollbackError)}`,
+      )
+    }
+  }
+}
+
+function rollbackReleaseMutation(
+  deps: PublishNpmDeps,
+  state: ReleaseMutationState,
+  targetVersion: string,
+  originalError: unknown,
+): never {
+  const rollbackErrors: string[] = []
+  rollbackGitState(deps, state, rollbackErrors)
+  for (const [filePath, originalContent] of state.originals) {
+    try {
+      deps.writeText(filePath, originalContent)
+    } catch (rollbackError) {
+      rollbackErrors.push(
+        `restore ${filePath} failed: ${formatErrorMessage(rollbackError)}`,
+      )
+    }
+  }
+  if (rollbackErrors.length === 0) {
+    deps.log(
+      `Rolled back local release changes for v${targetVersion} after failure.`,
+    )
+    throw originalError
+  }
+  const combined = [
+    formatErrorMessage(originalError),
+    `Rollback for v${targetVersion} was incomplete (inspect git status):`,
+    ...rollbackErrors.map(item => `  - ${item}`),
+  ].join('\n')
+  deps.log(combined)
+  throw new Error(combined, { cause: originalError })
+}
+
+function bumpCheckCommitAndPush(
+  args: PublishNpmArgs,
+  deps: PublishNpmDeps,
+  plans: readonly ManifestWritePlan[],
+  targetVersion: string,
+): void {
+  const state: ReleaseMutationState = {
+    preBumpHead: deps.run('git', ['rev-parse', 'HEAD']).trim(),
+    originals: new Map<string, string>(),
+    updatedPaths: [],
+    stagedInGit: false,
+    committed: false,
+  }
+  let pushed = false
+  try {
+    state.updatedPaths = applyManifestPlans(deps, plans, state.originals)
+    assert(
+      state.updatedPaths.length > 0,
+      `Version bump to v${targetVersion} produced no manifest changes.`,
+    )
+    runPostBumpChecks(deps, state.updatedPaths)
+    state.stagedInGit = true
+    deps.run('git', ['add', '--', ...state.updatedPaths])
+    deps.run('git', [
+      'commit',
+      '--only',
+      '-m',
+      `chore(release): v${targetVersion}`,
+      '--',
+      ...state.updatedPaths,
+    ])
+    state.committed = true
+    deps.run('git', ['push', 'origin', args.ref])
+    pushed = true
+  } catch (error) {
+    if (!pushed) {
+      rollbackReleaseMutation(deps, state, targetVersion, error)
+    }
+    throw error
+  }
 }
 
 async function waitForWorkflowRun(
@@ -313,27 +600,42 @@ async function waitForWorkflowRun(
   branch?: string,
 ): Promise<number> {
   const branchFlag = branch ? ['--branch', branch] : []
+  let consecutiveErrors = 0
   for (let attempt = 0; attempt < 60; attempt++) {
-    const raw = deps.run('gh', [
-      'run',
-      'list',
-      '--repo',
-      repo,
-      '--workflow',
-      workflow,
-      ...branchFlag,
-      '--limit',
-      '5',
-      '--json',
-      'databaseId,headSha,headBranch,status,conclusion',
-    ])
-    const runs = JSON.parse(raw) as Array<{
+    let runs: Array<{
       databaseId: number
       headSha: string
       headBranch: string
       status: string
       conclusion: string
     }>
+    try {
+      const raw = deps.run('gh', [
+        'run',
+        'list',
+        '--repo',
+        repo,
+        '--workflow',
+        workflow,
+        ...branchFlag,
+        '--limit',
+        '5',
+        '--json',
+        'databaseId,headSha,headBranch,status,conclusion',
+      ])
+      runs = JSON.parse(raw) as typeof runs
+      consecutiveErrors = 0
+    } catch (error) {
+      consecutiveErrors += 1
+      if (consecutiveErrors >= MAX_TRANSIENT_POLL_ERRORS) {
+        throw error
+      }
+      deps.log(
+        `Transient error polling ${workflow} (${consecutiveErrors}/${MAX_TRANSIENT_POLL_ERRORS}): ${formatErrorMessage(error)}`,
+      )
+      await deps.sleep(10_000)
+      continue
+    }
     const match = runs.find(r =>
       isTag ? r.headBranch === target : r.headSha === target,
     )
@@ -347,6 +649,37 @@ async function waitForWorkflowRun(
     await deps.sleep(10_000)
   }
   throw new Error(`Timed out waiting for ${workflow} (${target})`)
+}
+
+async function fetchPublishRunLog(
+  deps: PublishNpmDeps,
+  repo: string,
+  publishRunId: number,
+): Promise<string> {
+  for (let attempt = 1; attempt <= MAX_TRANSIENT_POLL_ERRORS; attempt++) {
+    try {
+      const logText = deps.run('gh', [
+        'run',
+        'view',
+        String(publishRunId),
+        '--repo',
+        repo,
+        '--log',
+      ])
+      if (logText.trim().length > 0 || attempt === MAX_TRANSIENT_POLL_ERRORS) {
+        return logText
+      }
+    } catch (error) {
+      if (attempt === MAX_TRANSIENT_POLL_ERRORS) {
+        throw error
+      }
+      deps.log(
+        `Transient error fetching publish-npm.yml log (${attempt}/${MAX_TRANSIENT_POLL_ERRORS}): ${formatErrorMessage(error)}`,
+      )
+    }
+    await deps.sleep(5000)
+  }
+  return ''
 }
 
 function buildDryRunResult(
@@ -374,8 +707,9 @@ function buildDryRunResult(
         `Tag v${targetVersion} and run release-github.yml`,
       ]
     : [
-        `Bump ${packages.length} package manifest(s) + .config/release.json from ${currentVersion} -> ${targetVersion} (dist-tag=${distTag})`,
-        'Run local oxfmt, oxlint, tsc, build, check:package, check:publish, check:release',
+        `Verify clean git working tree on ${args.ref}, registry availability, and pre-bump checks (oxfmt, oxlint, tsc)`,
+        `Bump ${packages.length} package manifest(s) + .config/release.json from ${currentVersion} -> ${targetVersion} (dist-tag=${distTag}) with automatic rollback on failure`,
+        'Run post-bump oxfmt, check:publish, build, check:package, check:release',
         `Commit chore(release): v${targetVersion} and push origin ${args.ref}`,
         `Wait for ci.yml and dispatch publish-npm.yml on ${args.repo}@${args.ref}`,
         `Approve staged packages (${pkgNames}) and verify on npm`,
@@ -439,45 +773,25 @@ function resumeExistingJournal(
   }
 }
 
-function startNewRelease(
+async function startNewRelease(
   args: PublishNpmArgs,
   deps: PublishNpmDeps,
   packages: Array<{ path: string; name: string }>,
   currentVersion: string,
-): {
+): Promise<{
   journal: PublishNpmJournal
   targetVersion: string
   releaseSha: string
   staged: StagedPackage[]
-} {
+}> {
   const targetVersion = resolveNextVersion(currentVersion, args.releaseAs)
   const distTag = resolveDistTag(targetVersion)
-  if (targetVersion !== currentVersion) {
-    const updatedPaths = updatePackageJsonVersions(
-      deps,
-      packages,
-      targetVersion,
-    )
-    deps.run('./node_modules/.bin/oxfmt', ['--check', '.'])
-    deps.run('./node_modules/.bin/oxlint', ['--deny-warnings', '.'])
-    deps.run('./node_modules/.bin/tsc', [
-      '--project',
-      'tsconfig.json',
-      '--noEmit',
-    ])
-    deps.run('node', ['scripts/build.mts'])
-    deps.run('node', ['scripts/check/packed-package-is-valid.mts'])
-    deps.run('node', [
-      '.vowen/scripts/repository/commands.mts',
-      'check:publish',
-    ])
-    deps.run('node', [
-      '.vowen/scripts/repository/commands.mts',
-      'check:release',
-    ])
-    deps.run('git', ['add', ...updatedPaths])
-    deps.run('git', ['commit', '-m', `chore(release): v${targetVersion}`])
-    deps.run('git', ['push', 'origin', args.ref])
+  assertLocalGitGuards(args, deps)
+  const plans = planManifestUpdates(deps, packages, targetVersion)
+  if (plans.length > 0) {
+    await assertRegistryAvailable(deps, packages, targetVersion)
+    runPreBumpChecks(deps)
+    bumpCheckCommitAndPush(args, deps, plans, targetVersion)
   }
   const releaseSha = deps.run('git', ['rev-parse', 'HEAD']).trim()
   const journal: PublishNpmJournal = {
@@ -542,25 +856,54 @@ async function stagePackagesInCi(
     deps.writeJournal?.(journal)
   }
 
-  const publishLog = deps.run('gh', [
-    'run',
-    'view',
-    String(publishRunId),
-    '--repo',
-    args.repo,
-    '--log',
-  ])
+  const publishLog = await fetchPublishRunLog(deps, args.repo, publishRunId)
   const staged = extractStageIds(publishLog)
   assert(
     staged.length >= packages.length && staged.length > 0,
     `Expected at least ${packages.length} staged package(s), found ${staged.length}`,
   )
+  const stagedNames = new Set(staged.map(item => item.pkg))
+  for (const pkg of packages) {
+    assert(
+      stagedNames.has(pkg.name),
+      `Expected staged package ${pkg.name}@${targetVersion} was missing from publish-npm.yml log`,
+    )
+  }
   for (const item of staged) {
+    assert(
+      item.version === targetVersion,
+      `Staged package ${item.pkg}@${item.version} does not match expected target version ${targetVersion}`,
+    )
     deps.log(`Staged ${item.pkg}@${item.version} -> ${item.stageId}`)
   }
   journal = { ...journal, staged }
   deps.writeJournal?.(journal)
   return { journal, staged }
+}
+
+async function waitForRegistryVersion(
+  deps: PublishNpmDeps,
+  pkgName: string,
+  targetVersion: string,
+): Promise<boolean> {
+  for (let attempt = 1; attempt <= MAX_REGISTRY_VERIFY_ATTEMPTS; attempt++) {
+    try {
+      if (await deps.verifyRegistry(pkgName, targetVersion)) {
+        return true
+      }
+    } catch (error) {
+      if (attempt === MAX_REGISTRY_VERIFY_ATTEMPTS) {
+        throw error
+      }
+      deps.log(
+        `Transient npm registry lookup error for ${pkgName}@${targetVersion} (${attempt}/${MAX_REGISTRY_VERIFY_ATTEMPTS}): ${formatErrorMessage(error)}`,
+      )
+    }
+    if (attempt < MAX_REGISTRY_VERIFY_ATTEMPTS) {
+      await deps.sleep(3000)
+    }
+  }
+  return false
 }
 
 async function approveAndVerifyPackages(
@@ -600,13 +943,46 @@ async function approveAndVerifyPackages(
     }
   }
   for (const pkgName of missing) {
-    const live = await deps.verifyRegistry(pkgName, targetVersion)
+    const live = await waitForRegistryVersion(deps, pkgName, targetVersion)
     assert(
       live,
       `${pkgName}@${targetVersion} is not live on npm after approval`,
     )
   }
   return { awaitingApproval: false }
+}
+
+function resolveLocalTagSha(deps: PublishNpmDeps, tag: string): string {
+  try {
+    return deps.run('git', ['rev-list', '-n', '1', `refs/tags/${tag}`]).trim()
+  } catch {
+    return ''
+  }
+}
+
+function parseRemoteTagSha(lsRemoteOutput: string, tag: string): string {
+  const directRef = `refs/tags/${tag}`
+  const peeledRef = `${directRef}^{}`
+  let directSha = ''
+  let peeledSha = ''
+  for (const rawLine of lsRemoteOutput.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) {
+      continue
+    }
+    const parts = line.split(/\s+/)
+    const sha = parts[0] ?? ''
+    const ref = parts[1] ?? ''
+    if (!/^[a-f0-9]{40}$/i.test(sha)) {
+      continue
+    }
+    if (ref === peeledRef) {
+      peeledSha = sha
+    } else if (ref === directRef) {
+      directSha = sha
+    }
+  }
+  return peeledSha || directSha
 }
 
 async function tagAndReleaseGitHub(
@@ -617,9 +993,22 @@ async function tagAndReleaseGitHub(
 ): Promise<string> {
   const tag = `v${targetVersion}`
   const remoteTag = deps
-    .run('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`])
+    .run('git', [
+      'ls-remote',
+      '--tags',
+      'origin',
+      `refs/tags/${tag}`,
+      `refs/tags/${tag}^{}`,
+    ])
     .trim()
   if (remoteTag.length > 0) {
+    const remoteTagSha = parseRemoteTagSha(remoteTag, tag)
+    if (remoteTagSha.length > 0) {
+      assert(
+        remoteTagSha === releaseSha,
+        `Remote tag ${tag} on origin already points to ${remoteTagSha}, expected ${releaseSha}; resolve the tag mismatch before retrying.`,
+      )
+    }
     deps.log(
       `Tag ${tag} already exists on origin; dispatching release-github.yml...`,
     )
@@ -646,8 +1035,17 @@ async function tagAndReleaseGitHub(
     )
     return tag
   }
-  deps.log(`Tagging and releasing ${tag} at ${releaseSha}...`)
-  deps.run('git', ['tag', '-a', tag, releaseSha, '-m', tag])
+  const localTagSha = resolveLocalTagSha(deps, tag)
+  if (localTagSha.length > 0) {
+    assert(
+      localTagSha === releaseSha,
+      `Local tag ${tag} already exists at ${localTagSha}, expected ${releaseSha}; delete or resolve it before retrying.`,
+    )
+    deps.log(`Reusing existing local tag ${tag} at ${releaseSha}...`)
+  } else {
+    deps.log(`Tagging and releasing ${tag} at ${releaseSha}...`)
+    deps.run('git', ['tag', '-a', tag, releaseSha, '-m', tag])
+  }
   deps.run('git', ['push', 'origin', tag])
   await waitForWorkflowRun(deps, args.repo, 'release-github.yml', tag, true)
   return tag
@@ -669,7 +1067,7 @@ export async function runPublishNpm(
 
   const state = existing
     ? resumeExistingJournal(args, deps, existing)
-    : startNewRelease(args, deps, packages, rootPkg.version)
+    : await startNewRelease(args, deps, packages, rootPkg.version)
 
   let { journal, staged } = state
   const { targetVersion, releaseSha } = state
@@ -774,7 +1172,10 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
       const res = await fetch(
         `https://registry.npmjs.org/${encodeURIComponent(pkg)}`,
         {
-          headers: { accept: 'application/json' },
+          headers: {
+            accept: 'application/json',
+            'cache-control': 'no-cache',
+          },
           signal: AbortSignal.timeout(30_000),
         },
       )
@@ -810,7 +1211,7 @@ if (
   try {
     await main()
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
+    const message = formatErrorMessage(error)
     if (process.argv.slice(2).includes('--json')) {
       process.stdout.write(
         `${JSON.stringify({ ok: false, error: message }, null, 2)}\n`,

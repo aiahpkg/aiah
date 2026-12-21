@@ -232,6 +232,8 @@ describe('scripts/check/codify.mts repository codify checks', () => {
         fileTools: { format: [{ extensions: ['.ts', '.mts', '.json'] }] },
       }),
     )
+    expect(REQUIRED_OXFMT_IGNORES).toContain('upstream/**')
+    expect(REQUIRED_OXLINT_IGNORES).toContain('upstream/**')
     expect(checkFormatterGuards(dir).ok).toBe(true)
 
     // Drop *.inc from .oxfmtrc.json and add .inc to format extensions -> rejected.

@@ -1,10 +1,19 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   archivePublishNpmJournal,
   extractStageIds,
+  formatErrorMessage,
   isStageApprovalAuthError,
   npmPublishJournalPath,
   parsePublishNpmArgs,
@@ -444,7 +453,7 @@ describe('publish-npm orchestrator', () => {
       readText: () => JSON.stringify({ name: '@aiah/core', version: '0.2.1' }),
       writeText: () => {},
       run: () => headSha,
-      verifyRegistry: async () => approved,
+      verifyRegistry: async () => false,
       sleep: async () => {},
       log: () => {},
       readJournal: () => journal,
@@ -491,5 +500,878 @@ describe('publish-npm orchestrator', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('refuses to start when git working tree is dirty, branch mismatches, or version is already on npm', async () => {
+    const baseFiles = () =>
+      new Map<string, string>([
+        [
+          'package.json',
+          JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+        ],
+        ['.config/release.json', JSON.stringify({ tag: 'v0.2.4', assets: [] })],
+      ])
+
+    let writes = 0
+    const dirtyDeps: PublishNpmDeps = {
+      readText: p => baseFiles().get(p)!,
+      writeText: () => {
+        writes += 1
+      },
+      run: (cmd, args) =>
+        cmd === 'git' && args[0] === 'status' ? ' M .oxfmtrc.json\n' : '',
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), dirtyDeps),
+    ).rejects.toThrow('dirty git working tree')
+    expect(writes).toBe(0)
+
+    const wrongBranchDeps: PublishNpmDeps = {
+      readText: p => baseFiles().get(p)!,
+      writeText: () => {
+        writes += 1
+      },
+      run: (cmd, args) =>
+        cmd === 'git' && args[0] === 'branch' ? 'feat/experiment\n' : '',
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        wrongBranchDeps,
+      ),
+    ).rejects.toThrow('from branch "feat/experiment"; expected "main"')
+    expect(writes).toBe(0)
+
+    const alreadyLiveDeps: PublishNpmDeps = {
+      readText: p => baseFiles().get(p)!,
+      writeText: () => {
+        writes += 1
+      },
+      run: () => '',
+      verifyRegistry: async (_pkg, version) => version === '0.3.0',
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        alreadyLiveDeps,
+      ),
+    ).rejects.toThrow('@aiah/core@0.3.0 is already published on npm')
+    expect(writes).toBe(0)
+  })
+
+  it('runs oxfmt, oxlint, and tsc before bumping manifests so a failure never leaves dirty versions or double-bumps', async () => {
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+      ['.config/release.json', JSON.stringify({ tag: 'v0.2.4', assets: [] })],
+    ])
+    const events: string[] = []
+    let failOxfmt = true
+    let writes = 0
+
+    const deps: PublishNpmDeps = {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => {
+        writes += 1
+        events.push(`write:${p}`)
+        files.set(p, c)
+      },
+      run: (cmd, args) => {
+        events.push(`run:${cmd} ${args.join(' ')}`)
+        if (cmd.endsWith('oxfmt') && args.includes('.') && failOxfmt) {
+          throw Object.assign(new Error('Command failed: oxfmt'), {
+            stderr: 'upstream/foo.ts is not formatted',
+          })
+        }
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'a'.repeat(40)
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([
+            {
+              databaseId: 101,
+              headSha: 'a'.repeat(40),
+              headBranch: 'main',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ])
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          return '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+        }
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          throw new Error('401 Unauthorized')
+        }
+        return ''
+      },
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+
+    await expect(
+      runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+    ).rejects.toThrow('Command failed: oxfmt')
+    expect(writes).toBe(0)
+    expect(JSON.parse(files.get('package.json')!).version).toBe('0.2.4')
+    expect(JSON.parse(files.get('.config/release.json')!).tag).toBe('v0.2.4')
+
+    // Fixing oxfmt and retrying bumps cleanly to 0.3.0 (not 0.4.0).
+    failOxfmt = false
+    events.length = 0
+    const res = await runPublishNpm(
+      parsePublishNpmArgs(['--release-as', 'minor']),
+      deps,
+    )
+    expect(res.version).toBe('0.3.0')
+    const oxfmtIdx = events.findIndex(e => e.includes('oxfmt --check .'))
+    const oxlintIdx = events.findIndex(e => e.includes('oxlint'))
+    const tscIdx = events.findIndex(e => e.includes('tsc'))
+    const firstWriteIdx = events.findIndex(e => e.startsWith('write:'))
+    expect(oxfmtIdx).toBeGreaterThanOrEqual(0)
+    expect(oxlintIdx).toBeGreaterThan(oxfmtIdx)
+    expect(tscIdx).toBeGreaterThan(oxlintIdx)
+    expect(firstWriteIdx).toBeGreaterThan(tscIdx)
+  })
+
+  it('rolls back manifests, staged index, and local commit across post-bump, commit, push, and partial-write failures', async () => {
+    const makeFixture = () =>
+      new Map<string, string>([
+        [
+          'package.json',
+          `${JSON.stringify({ name: '@aiah/core', version: '0.2.4' }, null, 2)}\n`,
+        ],
+        [
+          'packages/node/package.json',
+          `${JSON.stringify({ name: '@aiah/node', version: '0.2.4' }, null, 2)}\n`,
+        ],
+        [
+          '.config/release.json',
+          `${JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 2)}\n`,
+        ],
+      ])
+
+    // 1. Post-bump build failure restores exact original bytes and never commits.
+    {
+      const files = makeFixture()
+      const snapshot = new Map(files)
+      const commands: string[] = []
+      const deps: PublishNpmDeps = {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          commands.push(`${cmd} ${args.join(' ')}`)
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return '1'.repeat(40)
+          }
+          if (cmd === 'node' && args[0] === 'scripts/build.mts') {
+            throw new Error('build exploded')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+      ).rejects.toThrow('build exploded')
+      expect([...files.entries()]).toEqual([...snapshot.entries()])
+      expect(commands.some(c => c.startsWith('git commit'))).toBe(false)
+    }
+
+    // 2. git commit failure unstages updatedPaths and restores original files.
+    {
+      const files = makeFixture()
+      const snapshot = new Map(files)
+      const commands: string[] = []
+      const deps: PublishNpmDeps = {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          commands.push(`${cmd} ${args.join(' ')}`)
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return '2'.repeat(40)
+          }
+          if (cmd === 'git' && args[0] === 'commit') {
+            throw new Error('pre-commit hook rejected')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+      ).rejects.toThrow('pre-commit hook rejected')
+      expect([...files.entries()]).toEqual([...snapshot.entries()])
+      expect(
+        commands.some(
+          c =>
+            c.startsWith('git reset HEAD -- ') &&
+            c.includes('package.json') &&
+            c.includes('.config/release.json'),
+        ),
+      ).toBe(true)
+      expect(commands.some(c => c.startsWith('git push'))).toBe(false)
+    }
+
+    // 3. git push failure resets HEAD back to preBumpHead and restores files.
+    {
+      const files = makeFixture()
+      const snapshot = new Map(files)
+      const commands: string[] = []
+      const deps: PublishNpmDeps = {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          commands.push(`${cmd} ${args.join(' ')}`)
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return '3'.repeat(40)
+          }
+          if (cmd === 'git' && args[0] === 'push') {
+            throw new Error('non-fast-forward push rejected')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+      ).rejects.toThrow('non-fast-forward push rejected')
+      expect([...files.entries()]).toEqual([...snapshot.entries()])
+      expect(commands).toContain(`git reset --mixed ${'3'.repeat(40)}`)
+    }
+
+    // 4. Write failure on file #2 restores file #1 cleanly.
+    {
+      const files = makeFixture()
+      const snapshot = new Map(files)
+      let failOnce = true
+      const deps: PublishNpmDeps = {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => {
+          if (p === 'packages/node/package.json' && failOnce) {
+            failOnce = false
+            throw new Error('ENOSPC writing packages/node/package.json')
+          }
+          files.set(p, c)
+        },
+        run: (cmd, args) =>
+          cmd === 'git' && args[0] === 'rev-parse' ? '4'.repeat(40) : '',
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+      ).rejects.toThrow('ENOSPC')
+      expect([...files.entries()]).toEqual([...snapshot.entries()])
+    }
+
+    // 5. Partial rollback failure still restores other files and surfaces both errors.
+    {
+      const files = makeFixture()
+      const snapshot = new Map(files)
+      const deps: PublishNpmDeps = {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return ''
+          }
+          if (cmd === 'git' && args[0] === 'push') {
+            throw new Error('network down on push')
+          }
+          if (cmd === 'git' && args[0] === 'reset') {
+            throw new Error('index.lock held')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), deps),
+      ).rejects.toThrow(
+        /network down on push[\s\S]*Rollback for v0\.3\.0 was incomplete[\s\S]*index\.lock held/,
+      )
+      expect([...files.entries()]).toEqual([...snapshot.entries()])
+    }
+  })
+
+  it('survives transient gh poll/log errors, rejects mismatched stage versions, and formats stderr/stdout', async () => {
+    expect(
+      formatErrorMessage(
+        Object.assign(new Error('Command failed'), {
+          stderr: Buffer.from('bad format in foo.ts\n'),
+          stdout: 'details here',
+        }),
+      ),
+    ).toBe('Command failed\nbad format in foo.ts\ndetails here')
+
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+    ])
+    let listCalls = 0
+    let viewCalls = 0
+    const deps: PublishNpmDeps = {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => files.set(p, c),
+      run: (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'a'.repeat(40)
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          listCalls += 1
+          if (listCalls <= 2) {
+            throw new Error('502 Bad Gateway')
+          }
+          return JSON.stringify([
+            {
+              databaseId: 303,
+              headSha: 'a'.repeat(40),
+              headBranch: 'main',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ])
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          viewCalls += 1
+          if (viewCalls === 1) {
+            throw new Error('log not ready yet')
+          }
+          return '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+        }
+        if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+          throw new Error('401 Unauthorized')
+        }
+        return ''
+      },
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+
+    const paused = await runPublishNpm(
+      parsePublishNpmArgs(['--release-as', 'minor']),
+      deps,
+    )
+    expect(paused.verdict).toBe('awaiting-approval')
+    expect(paused.version).toBe('0.3.0')
+    expect(listCalls).toBeGreaterThanOrEqual(3)
+    expect(viewCalls).toBe(2)
+
+    // Mismatched staged version in CI log is rejected before approval.
+    const mismatchFiles = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+    ])
+    const mismatchDeps: PublishNpmDeps = {
+      readText: p => mismatchFiles.get(p)!,
+      writeText: (p, c) => mismatchFiles.set(p, c),
+      run: (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'b'.repeat(40)
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([
+            {
+              databaseId: 404,
+              headSha: 'b'.repeat(40),
+              headBranch: 'main',
+              status: 'completed',
+              conclusion: 'success',
+            },
+          ])
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+          return '+ @aiah/core@0.4.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+        }
+        return ''
+      },
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        mismatchDeps,
+      ),
+    ).rejects.toThrow('does not match expected target version 0.3.0')
+
+    // Corrupt .config/release.json fails before touching any package.json.
+    const corruptFiles = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+      ['.config/release.json', '{not valid json'],
+    ])
+    let corruptWrites = 0
+    const corruptDeps: PublishNpmDeps = {
+      readText: p => corruptFiles.get(p)!,
+      writeText: (p, c) => {
+        corruptWrites += 1
+        corruptFiles.set(p, c)
+      },
+      run: () => '',
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        corruptDeps,
+      ),
+    ).rejects.toThrow()
+    expect(corruptWrites).toBe(0)
+
+    // 3 consecutive gh run list failures propagate the error.
+    let persistentFails = 0
+    const persistentFailFiles = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+    ])
+    const persistentFailDeps: PublishNpmDeps = {
+      readText: p => persistentFailFiles.get(p)!,
+      writeText: (p, c) => persistentFailFiles.set(p, c),
+      run: (cmd, args) => {
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return 'c'.repeat(40)
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          persistentFails += 1
+          throw new Error('gh api unavailable')
+        }
+        return ''
+      },
+      verifyRegistry: async () => false,
+      sleep: async () => {},
+      log: () => {},
+    }
+    await expect(
+      runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        persistentFailDeps,
+      ),
+    ).rejects.toThrow('gh api unavailable')
+    expect(persistentFails).toBe(3)
+  })
+
+  it('rolls back real git index and local release commits cleanly on commit/push failures', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-publish-rollback-'))
+    const runGit = (gitArgs: readonly string[]) =>
+      execFileSync('git', [...gitArgs], {
+        cwd: dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+    try {
+      runGit(['init', '-b', 'main'])
+      runGit(['config', 'user.email', 'test@example.com'])
+      runGit(['config', 'user.name', 'Test User'])
+      runGit(['config', 'commit.gpgsign', 'false'])
+      mkdirSync(join(dir, '.config'), { recursive: true })
+      writeFileSync(
+        join(dir, 'package.json'),
+        `${JSON.stringify({ name: '@aiah/core', version: '0.2.4' }, null, 2)}\n`,
+        'utf8',
+      )
+      writeFileSync(
+        join(dir, '.config/release.json'),
+        `${JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 2)}\n`,
+        'utf8',
+      )
+      runGit(['add', 'package.json', '.config/release.json'])
+      runGit(['commit', '-m', 'chore: initial'])
+      const initialHead = runGit(['rev-parse', 'HEAD']).trim()
+
+      const makeRealGitDeps = (failOn: 'commit' | 'push'): PublishNpmDeps => ({
+        readText: p => readFileSync(join(dir, p), 'utf8'),
+        writeText: (p, c) => writeFileSync(join(dir, p), c, 'utf8'),
+        run: (cmd, args) => {
+          if (cmd === 'git') {
+            if (args[0] === failOn) {
+              throw new Error(`simulated git ${failOn} failure`)
+            }
+            return runGit(args)
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      })
+
+      // Fail at git commit after real `git add -- ...`: index and files must be clean.
+      await expect(
+        runPublishNpm(
+          parsePublishNpmArgs(['--release-as', 'minor']),
+          makeRealGitDeps('commit'),
+        ),
+      ).rejects.toThrow('simulated git commit failure')
+      expect(runGit(['rev-parse', 'HEAD']).trim()).toBe(initialHead)
+      expect(runGit(['status', '--porcelain']).trim()).toBe('')
+      expect(
+        JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version,
+      ).toBe('0.2.4')
+      expect(
+        JSON.parse(readFileSync(join(dir, '.config/release.json'), 'utf8')).tag,
+      ).toBe('v0.2.4')
+
+      // Fail at git push after real `git commit`: HEAD, index, and files must all roll back.
+      await expect(
+        runPublishNpm(
+          parsePublishNpmArgs(['--release-as', 'minor']),
+          makeRealGitDeps('push'),
+        ),
+      ).rejects.toThrow('simulated git push failure')
+      expect(runGit(['rev-parse', 'HEAD']).trim()).toBe(initialHead)
+      expect(runGit(['status', '--porcelain']).trim()).toBe('')
+      expect(
+        JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version,
+      ).toBe('0.2.4')
+      expect(
+        JSON.parse(readFileSync(join(dir, '.config/release.json'), 'utf8')).tag,
+      ).toBe('v0.2.4')
+
+      // Fail after git commit already moved HEAD (e.g. post-commit wrapper error):
+      // headMovedPastPreBump still detects HEAD movement and rolls back cleanly.
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), {
+          readText: p => readFileSync(join(dir, p), 'utf8'),
+          writeText: (p, c) => writeFileSync(join(dir, p), c, 'utf8'),
+          run: (cmd, args) => {
+            if (cmd === 'git') {
+              if (args[0] === 'commit') {
+                runGit(args)
+                throw new Error('post-commit wrapper failure')
+              }
+              return runGit(args)
+            }
+            return ''
+          },
+          verifyRegistry: async () => false,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow('post-commit wrapper failure')
+      expect(runGit(['rev-parse', 'HEAD']).trim()).toBe(initialHead)
+      expect(runGit(['status', '--porcelain']).trim()).toBe('')
+      expect(
+        JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')).version,
+      ).toBe('0.2.4')
+
+      // Detached HEAD must be rejected before any checks or manifest writes.
+      runGit(['checkout', '--detach', 'HEAD'])
+      let detachedWrites = 0
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), {
+          readText: p => readFileSync(join(dir, p), 'utf8'),
+          writeText: (p, c) => {
+            detachedWrites += 1
+            writeFileSync(join(dir, p), c, 'utf8')
+          },
+          run: (cmd, args) => (cmd === 'git' ? runGit(args) : ''),
+          verifyRegistry: async () => false,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow('detached HEAD')
+      expect(detachedWrites).toBe(0)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('validates repo slug, non-object release.json, workspace ranges, JSON indent, post-bump order, registry lag, missing staged pkg, and local tag idempotency', async () => {
+    // 1. Invalid/empty repo slug fails before any writes or commands.
+    let commandsRun = 0
+    await expect(
+      runPublishNpm(
+        {
+          releaseAs: 'minor',
+          dryRun: false,
+          json: true,
+          repo: '',
+          ref: 'main',
+        },
+        {
+          readText: () =>
+            JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+          writeText: () => {
+            throw new Error('must not write')
+          },
+          run: () => {
+            commandsRun += 1
+            return ''
+          },
+          verifyRegistry: async () => false,
+          sleep: async () => {},
+          log: () => {},
+        },
+      ),
+    ).rejects.toThrow('Could not resolve GitHub repository slug')
+    expect(commandsRun).toBe(0)
+
+    // 2. Non-object .config/release.json ([] or null) fails before static checks or writes.
+    for (const badRelease of ['[]', 'null']) {
+      let badWrites = 0
+      let staticChecks = 0
+      const files = new Map<string, string>([
+        [
+          'package.json',
+          JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+        ],
+        ['.config/release.json', badRelease],
+      ])
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), {
+          readText: p => files.get(p)!,
+          writeText: () => {
+            badWrites += 1
+          },
+          run: (cmd, args) => {
+            if (cmd.includes('oxfmt') || cmd.includes('oxlint')) {
+              staticChecks += 1
+            }
+            return cmd === 'git' && args[0] === 'branch' ? 'main\n' : ''
+          },
+          verifyRegistry: async () => false,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow('Invalid .config/release.json: expected a JSON object')
+      expect(badWrites).toBe(0)
+      expect(staticChecks).toBe(0)
+    }
+
+    // 3. Preserves workspace:* protocol + 4-space JSON indentation, runs check:publish
+    // before scripts/build.mts, retries post-approval registry lag, and reuses local tag.
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        `${JSON.stringify({ name: '@aiah/core', version: '0.2.4' }, null, 4)}\n`,
+      ],
+      [
+        'packages/node/package.json',
+        `${JSON.stringify(
+          {
+            name: '@aiah/node',
+            version: '0.2.4',
+            dependencies: { '@aiah/core': 'workspace:*' },
+          },
+          null,
+          4,
+        )}\n`,
+      ],
+      [
+        'packages/browser/package.json',
+        `${JSON.stringify(
+          {
+            name: '@aiah/browser',
+            version: '0.2.4',
+            dependencies: { '@aiah/core': '0.2.4' },
+          },
+          null,
+          4,
+        )}\n`,
+      ],
+      [
+        '.config/release.json',
+        `${JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 4)}\n`,
+      ],
+    ])
+    const commands: string[] = []
+    let approved = false
+    let postApprovePolls = 0
+    const res = await runPublishNpm(
+      parsePublishNpmArgs(['--release-as', 'minor']),
+      {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          commands.push(`${cmd} ${args.join(' ')}`)
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return 'e'.repeat(40)
+          }
+          if (cmd === 'git' && args[0] === 'rev-list') {
+            return `${'e'.repeat(40)}\n`
+          }
+          if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+            approved = true
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            const isTag = args.includes('release-github.yml')
+            return JSON.stringify([
+              {
+                databaseId: 505,
+                headSha: 'e'.repeat(40),
+                headBranch: isTag ? 'v0.3.0' : 'main',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ])
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+            return [
+              '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)',
+              '+ @aiah/node@0.3.0 (staged with id 22222222-2222-2222-2222-222222222222)',
+              '+ @aiah/browser@0.3.0 (staged with id 33333333-3333-3333-3333-333333333333)',
+            ].join('\n')
+          }
+          return ''
+        },
+        verifyRegistry: async pkg => {
+          if (!approved) {
+            return false
+          }
+          if (pkg === '@aiah/core') {
+            postApprovePolls += 1
+            if (postApprovePolls === 1) {
+              throw new Error('HTTP 503')
+            }
+            return postApprovePolls >= 3
+          }
+          return true
+        },
+        sleep: async () => {},
+        log: () => {},
+      },
+    )
+    expect(res.verdict).toBe('published')
+    expect(files.get('package.json')).toContain('    "version": "0.3.0"')
+    expect(
+      JSON.parse(files.get('packages/node/package.json')!).dependencies[
+        '@aiah/core'
+      ],
+    ).toBe('workspace:*')
+    expect(
+      JSON.parse(files.get('packages/browser/package.json')!).dependencies[
+        '@aiah/core'
+      ],
+    ).toBe('0.3.0')
+    expect(postApprovePolls).toBe(3)
+    const checkPublishIdx = commands.findIndex(c => c.includes('check:publish'))
+    const buildIdx = commands.findIndex(c => c.includes('scripts/build.mts'))
+    const checkReleaseIdx = commands.findIndex(c => c.includes('check:release'))
+    expect(checkPublishIdx).toBeGreaterThan(-1)
+    expect(buildIdx).toBeGreaterThan(checkPublishIdx)
+    expect(checkReleaseIdx).toBeGreaterThan(buildIdx)
+    // Local tag already pointed to releaseSha -> skipped `git tag -a` and still pushed.
+    expect(commands.some(c => c.startsWith('git tag'))).toBe(false)
+    expect(commands).toContain('git push origin v0.3.0')
+
+    // 4. Local tag pointing to a different SHA is rejected before pushing tag.
+    const badTagFiles = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.3.0' }),
+      ],
+    ])
+    await expect(
+      runPublishNpm(parsePublishNpmArgs(['--release-as', '0.3.0']), {
+        readText: p => badTagFiles.get(p)!,
+        writeText: () => {},
+        run: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return 'a'.repeat(40)
+          }
+          if (cmd === 'git' && args[0] === 'rev-list') {
+            return `${'f'.repeat(40)}\n`
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 606,
+                headSha: 'a'.repeat(40),
+                headBranch: 'main',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ])
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+            return '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+          }
+          return ''
+        },
+        verifyRegistry: async () => true,
+        sleep: async () => {},
+        log: () => {},
+      }),
+    ).rejects.toThrow('Local tag v0.3.0 already exists at')
+
+    // 5. Missing expected package in publish-npm.yml log is rejected before approval.
+    const missingPkgFiles = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.2.4' }),
+      ],
+      [
+        'packages/node/package.json',
+        JSON.stringify({ name: '@aiah/node', version: '0.2.4' }),
+      ],
+    ])
+    await expect(
+      runPublishNpm(parsePublishNpmArgs(['--release-as', 'minor']), {
+        readText: p => missingPkgFiles.get(p)!,
+        writeText: (p, c) => missingPkgFiles.set(p, c),
+        run: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return 'd'.repeat(40)
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 707,
+                headSha: 'd'.repeat(40),
+                headBranch: 'main',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ])
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+            return [
+              '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)',
+              '+ @aiah/other@0.3.0 (staged with id 22222222-2222-2222-2222-222222222222)',
+            ].join('\n')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      }),
+    ).rejects.toThrow(
+      'Expected staged package @aiah/node@0.3.0 was missing from publish-npm.yml log',
+    )
   })
 })

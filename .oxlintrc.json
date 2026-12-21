@@ -125,6 +125,7 @@
     ".config/**",
     ".vowen/**",
     "patches/**",
-    "src/schemas/generated/**"
+    "src/schemas/generated/**",
+    "upstream/**"
   ]
 }

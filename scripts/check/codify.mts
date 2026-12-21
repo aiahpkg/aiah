@@ -15,7 +15,10 @@ import {
   parseDocument,
 } from 'yaml'
 
-import { releaseChecks } from '../../.vowen/scripts/repository/checks.mts'
+import {
+  checkNpmPackage,
+  releaseChecks,
+} from '../../.vowen/scripts/repository/checks.mts'
 import { isMainModule, runMain } from '../_shared/cli.mts'
 import type { ScriptMeta } from '../_shared/cli.mts'
 import {
@@ -124,12 +127,14 @@ export const REQUIRED_OXFMT_IGNORES = [
   'patches/**',
   '.config/**',
   '.vowen/**',
+  'upstream/**',
 ] as const
 
 export const REQUIRED_OXLINT_IGNORES = [
   '.config/**',
   '.vowen/**',
   'patches/**',
+  'upstream/**',
 ] as const
 
 const FORBIDDEN_FORMAT_EXTENSIONS = new Set([
@@ -306,8 +311,195 @@ function checkWorkspacePackageVersions(
   return errors
 }
 
+function checkWorkspacePublishPackages(root: string): string[] {
+  if (!existsSync(path.resolve(root, '.config/publish.json'))) {
+    return []
+  }
+  const errors: string[] = [...releaseChecks(root, 'publish')]
+  const packagesDir = path.resolve(root, 'packages')
+  if (!existsSync(packagesDir)) {
+    return errors
+  }
+  for (const entry of readdirSync(packagesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) {
+      continue
+    }
+    const rel = `packages/${entry.name}/package.json`
+    const full = path.resolve(root, rel)
+    if (!existsSync(full)) {
+      continue
+    }
+    const pkg = readJsonFile<{ private?: boolean }>(full)
+    if (pkg.private === true) {
+      continue
+    }
+    for (const msg of checkNpmPackage(root, rel)) {
+      errors.push(`${rel}: ${msg}`)
+    }
+  }
+  return errors
+}
+
+function extractFunctionSlice(source: string, fnName: string): string {
+  const start = source.indexOf(`function ${fnName}(`)
+  if (start < 0) {
+    return ''
+  }
+  const nextFn = source.indexOf('\nfunction ', start + 1)
+  const nextAsyncFn = source.indexOf('\nasync function ', start + 1)
+  const nextExportFn = source.indexOf('\nexport ', start + 1)
+  const ends = [nextFn, nextAsyncFn, nextExportFn].filter(idx => idx > start)
+  const end = ends.length > 0 ? Math.min(...ends) : source.length
+  return source.slice(start, end)
+}
+
+function checkOrderedSubstrings(
+  slice: string,
+  orderedTokens: readonly string[],
+  label: string,
+  errors: string[],
+): void {
+  let prevIdx = -1
+  let prevToken = ''
+  for (const token of orderedTokens) {
+    const idx = slice.indexOf(token)
+    if (idx < 0) {
+      errors.push(
+        `${label} is missing required step "${token}" (publish-orchestrator resilience invariant).`,
+      )
+      return
+    }
+    if (idx < prevIdx) {
+      errors.push(
+        `${label} executes "${token}" before "${prevToken}" (violates pre-bump ordering invariant).`,
+      )
+      return
+    }
+    prevIdx = idx
+    prevToken = token
+  }
+}
+
+function checkPublishWrapper(root: string, errors: string[]): void {
+  const wrapperPath = path.resolve(root, 'scripts/publish-npm.mts')
+  if (
+    existsSync(wrapperPath) &&
+    !readFileSync(wrapperPath, 'utf8').includes(
+      '../.vowen/scripts/publish/npm.mts',
+    )
+  ) {
+    errors.push(
+      'scripts/publish-npm.mts must re-export from ../.vowen/scripts/publish/npm.mts.',
+    )
+  }
+}
+
+function checkOrchestratorPreBumpAndOrdering(
+  cleaned: string,
+  orchestratorRel: string,
+  errors: string[],
+): void {
+  const guardsBody = extractFunctionSlice(cleaned, 'assertLocalGitGuards')
+  for (const req of [
+    "'--porcelain'",
+    "'--show-current'",
+    "'symbolic-ref'",
+  ] as const) {
+    if (!guardsBody.includes(req)) {
+      errors.push(
+        `${orchestratorRel} assertLocalGitGuards must check ${req} before mutating manifests.`,
+      )
+    }
+  }
+
+  const startBody = extractFunctionSlice(cleaned, 'startNewRelease')
+  checkOrderedSubstrings(
+    startBody,
+    [
+      'assertLocalGitGuards(',
+      'planManifestUpdates(',
+      'assertRegistryAvailable(',
+      'runPreBumpChecks(',
+      'bumpCheckCommitAndPush(',
+    ],
+    `${orchestratorRel} startNewRelease`,
+    errors,
+  )
+
+  const preBumpBody = extractFunctionSlice(cleaned, 'runPreBumpChecks')
+  for (const tool of ['oxfmt', 'oxlint', 'tsc'] as const) {
+    if (!preBumpBody.includes(tool)) {
+      errors.push(
+        `${orchestratorRel} runPreBumpChecks must run ${tool} before bumping manifests.`,
+      )
+    }
+  }
+}
+
+function checkOrchestratorCommitRollbackAndTags(
+  cleaned: string,
+  orchestratorRel: string,
+  errors: string[],
+): void {
+  const bumpBody = extractFunctionSlice(cleaned, 'bumpCheckCommitAndPush')
+  if (!bumpBody.includes('rollbackReleaseMutation(')) {
+    errors.push(
+      `${orchestratorRel} bumpCheckCommitAndPush must invoke rollbackReleaseMutation on failure.`,
+    )
+  }
+  if (
+    !bumpBody.includes("'--only'") ||
+    !bumpBody.includes('...state.updatedPaths')
+  ) {
+    errors.push(
+      `${orchestratorRel} bumpCheckCommitAndPush must scope git commit with "--only" and "...state.updatedPaths" so unrelated files never leak into release commits.`,
+    )
+  }
+
+  const rollbackBody =
+    extractFunctionSlice(cleaned, 'rollbackGitState') +
+    extractFunctionSlice(cleaned, 'rollbackReleaseMutation')
+  if (
+    !rollbackBody.includes("'--mixed'") ||
+    !rollbackBody.includes("'reset'") ||
+    !rollbackBody.includes('deps.writeText(')
+  ) {
+    errors.push(
+      `${orchestratorRel} rollback logic must reset git commits (--mixed), unstage index, and restore original manifests.`,
+    )
+  }
+
+  const tagBody = extractFunctionSlice(cleaned, 'tagAndReleaseGitHub')
+  if (
+    !tagBody.includes('localTagSha === releaseSha') ||
+    !tagBody.includes('remoteTagSha === releaseSha')
+  ) {
+    errors.push(
+      `${orchestratorRel} tagAndReleaseGitHub must verify both local and remote tag SHAs match releaseSha.`,
+    )
+  }
+}
+
+export function checkPublishOrchestratorInvariants(root = REPO_ROOT): string[] {
+  const orchestratorRel = '.vowen/scripts/publish/npm.mts'
+  const orchestratorPath = path.resolve(root, orchestratorRel)
+  if (!existsSync(orchestratorPath)) {
+    return []
+  }
+  const errors: string[] = []
+  const cleaned = stripJsComments(readFileSync(orchestratorPath, 'utf8'))
+  checkOrchestratorPreBumpAndOrdering(cleaned, orchestratorRel, errors)
+  checkOrchestratorCommitRollbackAndTags(cleaned, orchestratorRel, errors)
+  checkPublishWrapper(root, errors)
+  return errors
+}
+
 export function checkReleaseSync(root = REPO_ROOT): CodifyCheckResult {
-  const errors: string[] = [...releaseChecks(root, 'release')]
+  const errors: string[] = [
+    ...releaseChecks(root, 'release'),
+    ...checkWorkspacePublishPackages(root),
+    ...checkPublishOrchestratorInvariants(root),
+  ]
   const pkgPath = path.resolve(root, 'package.json')
   const releasePath = path.resolve(root, '.config/release.json')
 
@@ -347,26 +539,108 @@ export function checkReleaseSync(root = REPO_ROOT): CodifyCheckResult {
   }
 }
 
+export function extractGitmodulePaths(raw: string): string[] {
+  const seen = new Set<string>()
+  const paths: string[] = []
+  for (const line of raw.split(/\r?\n/)) {
+    const match = /^\s*path\s*=\s*(.+?)\s*$/.exec(line)
+    if (!match) {
+      continue
+    }
+    const unquoted = match[1]!.replace(/^(['"])(.*)\1$/, '$2')
+    const normalized = unquoted
+      .replaceAll('\\', '/')
+      .replace(/^\.\//, '')
+      .replace(/\/+$/, '')
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized)
+      paths.push(normalized)
+    }
+  }
+  return paths
+}
+
+export function patternCoversSubmodule(
+  pattern: string,
+  subPath: string,
+): boolean {
+  const norm = pattern
+    .replaceAll('\\', '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '')
+  if (
+    norm === subPath ||
+    norm === `${subPath}/**` ||
+    norm === `**/${subPath}` ||
+    norm === `**/${subPath}/**`
+  ) {
+    return true
+  }
+  const parts = subPath.split('/')
+  for (let i = 1; i < parts.length; i += 1) {
+    const prefix = parts.slice(0, i).join('/')
+    if (norm === `${prefix}/**` || norm === `**/${prefix}/**`) {
+      return true
+    }
+  }
+  return false
+}
+
+function recommendedSubmoduleIgnore(subPath: string): string {
+  return subPath.includes('/') ? `${subPath.split('/')[0]}/**` : `${subPath}/**`
+}
+
+export function computeMissingSubmoduleIgnores(
+  root: string,
+  existingPatterns: readonly string[],
+): string[] {
+  const gitmodulesPath = path.resolve(root, '.gitmodules')
+  if (!existsSync(gitmodulesPath)) {
+    return []
+  }
+  const subPaths = extractGitmodulePaths(readFileSync(gitmodulesPath, 'utf8'))
+  const missing: string[] = []
+  const seen = new Set<string>()
+  for (const subPath of subPaths) {
+    if (!existingPatterns.some(p => patternCoversSubmodule(p, subPath))) {
+      const rec = recommendedSubmoduleIgnore(subPath)
+      if (!seen.has(rec)) {
+        seen.add(rec)
+        missing.push(rec)
+      }
+    }
+  }
+  return missing
+}
+
 function checkIgnorePatternsFile(
   filePath: string,
   label: string,
   requiredPatterns: readonly string[],
+  submodulePaths: readonly string[],
 ): string[] {
   if (!existsSync(filePath)) {
     return [`Missing ${label}.`]
   }
   const cfg = readJsonFile<{ ignorePatterns?: unknown }>(filePath)
-  const patterns = new Set(
-    Array.isArray(cfg.ignorePatterns)
-      ? cfg.ignorePatterns.filter((p): p is string => typeof p === 'string')
-      : [],
-  )
-  return requiredPatterns
+  const patternList = Array.isArray(cfg.ignorePatterns)
+    ? cfg.ignorePatterns.filter((p): p is string => typeof p === 'string')
+    : []
+  const patterns = new Set(patternList)
+  const errors = requiredPatterns
     .filter(required => !patterns.has(required))
     .map(
       required =>
         `${label} ignorePatterns is missing required guard "${required}".`,
     )
+  for (const subPath of submodulePaths) {
+    if (!patternList.some(p => patternCoversSubmodule(p, subPath))) {
+      errors.push(
+        `${label} ignorePatterns does not ignore submodule "${subPath}" from .gitmodules (add "${recommendedSubmoduleIgnore(subPath)}").`,
+      )
+    }
+  }
+  return errors
 }
 
 function checkRepoCommandsFormatExtensions(repoCmdPath: string): string[] {
@@ -390,16 +664,22 @@ function checkRepoCommandsFormatExtensions(repoCmdPath: string): string[] {
 }
 
 export function checkFormatterGuards(root = REPO_ROOT): CodifyCheckResult {
+  const gitmodulesPath = path.resolve(root, '.gitmodules')
+  const submodulePaths = existsSync(gitmodulesPath)
+    ? extractGitmodulePaths(readFileSync(gitmodulesPath, 'utf8'))
+    : []
   const errors: string[] = [
     ...checkIgnorePatternsFile(
       path.resolve(root, '.oxfmtrc.json'),
       '.oxfmtrc.json',
       REQUIRED_OXFMT_IGNORES,
+      submodulePaths,
     ),
     ...checkIgnorePatternsFile(
       path.resolve(root, '.oxlintrc.json'),
       '.oxlintrc.json',
       REQUIRED_OXLINT_IGNORES,
+      submodulePaths,
     ),
     ...checkRepoCommandsFormatExtensions(
       path.resolve(root, '.config/repository-commands.json'),
@@ -411,7 +691,7 @@ export function checkFormatterGuards(root = REPO_ROOT): CodifyCheckResult {
     ok: errors.length === 0,
     summary:
       errors.length === 0
-        ? '.oxfmtrc.json and .oxlintrc.json native/patch ignore guards are intact.'
+        ? '.oxfmtrc.json and .oxlintrc.json native/patch/submodule ignore guards are intact.'
         : `${errors.length} formatter/linter guard violation(s).`,
     errors,
   }
@@ -1361,6 +1641,7 @@ const CORE_MANIFEST_EXACT = new Set([
   'README.md',
   'docs/api.md',
   'assets/coverage.svg',
+  '.gitmodules',
   '.oxfmtrc.json',
   '.oxlintrc.json',
 ])
@@ -1571,8 +1852,8 @@ export const SCRIPT_META: ScriptMeta = {
     '',
     'Checks:',
     '  pin-coupling          Verify model.pin + mtp.pin + guest.pin coupling',
-    '  release-sync          Verify .config/release.json and workspace versions match package.json',
-    '  formatter-guards      Verify .oxfmtrc.json / .oxlintrc.json protect C/C++/asm/.inc/patches',
+    '  release-sync          Verify .config/release.json, .config/publish.json, workspace versions, and publish-npm orchestrator invariants',
+    '  formatter-guards      Verify .oxfmtrc.json / .oxlintrc.json protect C/C++/asm/.inc/patches and .gitmodules submodules',
     '  lockfile-sync         Verify package.json, pnpm-workspace.yaml catalog, and pnpm-lock.yaml match',
     '  api-sync              Verify bidirectional src/ <-> docs/api.md sync, Aiah env naming, and staged/PR diff coupling',
     '  actions-sha-pin       Verify all external GitHub Actions are pinned to 40-char commit SHAs',

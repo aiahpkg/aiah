@@ -13,7 +13,11 @@ import { syncCatalogDocs } from '../catalog.mts'
 import { syncApiDocs } from '../docs-api.mts'
 import { REPO_ROOT } from '../paths/root.mts'
 import type { CodifyCheckId, CodifyReport } from './codify.mts'
-import { REQUIRED_OXFMT_IGNORES, REQUIRED_OXLINT_IGNORES } from './codify.mts'
+import {
+  computeMissingSubmoduleIgnores,
+  REQUIRED_OXFMT_IGNORES,
+  REQUIRED_OXLINT_IGNORES,
+} from './codify.mts'
 
 export interface CodifyFixAction {
   readonly id: CodifyCheckId
@@ -47,7 +51,12 @@ function fixFormatterGuards(root: string, dryRun: boolean): CodifyFixAction {
       [k: string]: unknown
     }
     const existing = Array.isArray(cfg.ignorePatterns) ? cfg.ignorePatterns : []
-    const missing = required.filter(p => !existing.includes(p))
+    const missingStatic = required.filter(p => !existing.includes(p))
+    const missingSubmodules = computeMissingSubmoduleIgnores(root, [
+      ...existing,
+      ...missingStatic,
+    ])
+    const missing = [...missingStatic, ...missingSubmodules]
     if (missing.length > 0) {
       changed.push(rel)
       if (!dryRun) {

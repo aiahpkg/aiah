@@ -2,6 +2,7 @@ export {
   archivePublishNpmJournal,
   discoverPublishablePackages,
   extractStageIds,
+  formatErrorMessage,
   isStageApprovalAuthError,
   npmPublishJournalPath,
   parsePublishNpmArgs,

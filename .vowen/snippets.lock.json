@@ -32,7 +32,7 @@
     },
     "workflow/publish-npm": {
       "packages/ship/github/workflows/publish-npm.yml": "b77fdc64db600f9ae13915e1ffc7dbaebc36da9ff52cb2af6e55df33c7a28843",
-      "packages/ship/scripts/publish-npm.mts": "1f6ea0e64eeef71c53111162149269ba7efcf7462332c7be1426918d61aaed6d",
+      "packages/ship/scripts/publish-npm.mts": "793ef8e5e435deafdc1e1802110545b120885055c5fccdfe37780c082ad1bbf4",
       "packages/ship/scripts/publish-npm-journal.mts": "ed02dc400281361f5a6f079a95dfc9fde59feb795eeebc48cac28052a2888c49"
     },
     "workflow/release-github": {
