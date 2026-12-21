@@ -198,7 +198,7 @@ export function mergeReceipts(
 
 export function coverageFailures(
   total: Record<string, { covered: number; total: number }>,
-  threshold = 98,
+  threshold = 99,
 ): string[] {
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 100)
     throw new Error('Invalid coverage threshold')
@@ -313,7 +313,7 @@ export function coverageBadge(label: string, percent: number): string {
   )
     throw new Error('Invalid badge data')
   const color =
-    percent >= 98 ? '#238636' : percent >= 90 ? '#9e6a03' : '#cf222e'
+    percent >= 99 ? '#238636' : percent >= 90 ? '#9e6a03' : '#cf222e'
   return renderBadge(label, `${percent.toFixed(2)}%`, color)
 }
 

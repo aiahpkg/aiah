@@ -9,7 +9,7 @@ import {
   type CoverageReceipt,
 } from './accumulate.mts'
 
-export function gateCoverage(root: string, planPath: string, threshold = 98) {
+export function gateCoverage(root: string, planPath: string, threshold = 99) {
   const plan = JSON.parse(readFileSync(planPath, 'utf8')) as {
     receipts: string[]
     expected: string[]

@@ -2,7 +2,7 @@
 
 Collect unit, integration and E2E suites as separate receipts. Merge successful runs and shards for the **same platform, architecture, Node version and source snapshot**, then enforce the threshold. Repeated execution contributes hits to the same source locations, never additional denominator lines. A strong platform cannot compensate for another platform.
 
-Pin development dependencies `c8@12.0.0` and `istanbul-lib-coverage@3.2.2`. Configure `.config/coverage.json` with `include`, `exclude`, `platformExclude` and `threshold` (98). Exclude only non-executable declarations, generated files, and code exclusive to other platforms; never exclude error handling to meet a target.
+Pin development dependencies `c8@12.0.0` and `istanbul-lib-coverage@3.2.2`. Configure `.config/coverage.json` with `include`, `exclude`, `platformExclude` and `threshold` (99). Exclude only non-executable declarations, generated files, and code exclusive to other platforms; never exclude error handling to meet a target.
 
 ```sh
 node .config/coverage/collect.mts --run=attempt-1 --suite=unit --shard=1 -- node --test test/unit/*.test.mts
