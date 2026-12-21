@@ -4,7 +4,7 @@
  *   channel (`publish-brew.yml`).
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync,
@@ -25,6 +25,46 @@ import type { ScriptMeta } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
 
 export const PERRY_VERSION = 'v0.5.1665'
+export const MAX_SEA_BINARY_BYTES = 35 * 1024 * 1024
+
+export interface SeaSmokeCheck {
+  readonly id: 'exists' | 'size' | 'help' | 'backends' | 'invalid-command'
+  readonly ok: boolean
+  readonly detail: string
+}
+
+export interface SeaSmokeOptions {
+  readonly binaryPath?: string | undefined
+  readonly name?: string | undefined
+  readonly outDir?: string | undefined
+  readonly platform?: NodeJS.Platform | undefined
+  readonly arch?: string | undefined
+  readonly maxBytes?: number | undefined
+  readonly dryRun?: boolean | undefined
+  readonly root?: string | undefined
+}
+
+export interface SeaSmokeReport {
+  readonly ok: boolean
+  readonly verdict: 'pass' | 'fail' | 'dry-run'
+  readonly dryRun: boolean
+  readonly binaryPath: string
+  readonly bytes?: number | undefined
+  readonly maxBytes: number
+  readonly checks: readonly SeaSmokeCheck[]
+  readonly errors: readonly string[]
+}
+
+export interface SeaSmokeDeps {
+  readonly execBin?:
+    | ((
+        binPath: string,
+        args: readonly string[],
+      ) => { exitCode: number; stdout: string; stderr: string })
+    | undefined
+  readonly fileExists?: ((filePath: string) => boolean) | undefined
+  readonly fileSize?: ((filePath: string) => number) | undefined
+}
 
 export type SeaOs = 'macos' | 'linux'
 export type SeaArch = 'arm64' | 'x86_64'
@@ -256,36 +296,215 @@ export async function buildSeaBinary(
   }
 }
 
+function defaultExecSmokeBin(
+  binPath: string,
+  args: readonly string[],
+): { exitCode: number; stdout: string; stderr: string } {
+  const res = spawnSync(binPath, [...args], {
+    cwd: os.tmpdir(),
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 15_000,
+  })
+  if (res.error) {
+    return { exitCode: 1, stdout: '', stderr: res.error.message }
+  }
+  return {
+    exitCode: res.status ?? 1,
+    stdout: res.stdout ?? '',
+    stderr: res.stderr ?? '',
+  }
+}
+
+function runSeaSmokeChecks(
+  binaryPath: string,
+  maxBytes: number,
+  bytes: number,
+  execBin: NonNullable<SeaSmokeDeps['execBin']>,
+): SeaSmokeCheck[] {
+  const sizeOk = bytes > 0 && bytes < maxBytes
+  const sizeDetail =
+    bytes <= 0
+      ? `Binary at ${binaryPath} is empty (0 bytes).`
+      : sizeOk
+        ? `Binary size ${bytes} bytes is within < ${maxBytes} bytes (${Math.round(maxBytes / (1024 * 1024))} MiB) budget.`
+        : `Binary size ${bytes} bytes exceeds ${maxBytes} bytes (${Math.round(maxBytes / (1024 * 1024))} MiB) budget.`
+  const checks: SeaSmokeCheck[] = [
+    { id: 'exists', ok: true, detail: `Binary exists at ${binaryPath}.` },
+    {
+      id: 'size',
+      ok: sizeOk,
+      detail: sizeDetail,
+    },
+  ]
+
+  const helpRes = execBin(binaryPath, ['--help'])
+  const helpOk =
+    helpRes.exitCode === 0 &&
+    (helpRes.stdout.includes('Usage:') || helpRes.stdout.includes('aiah'))
+  checks.push({
+    id: 'help',
+    ok: helpOk,
+    detail: helpOk
+      ? '`--help` exited 0 with expected usage output.'
+      : `\`--help\` failed (exit ${helpRes.exitCode}).`,
+  })
+
+  const backendsRes = execBin(binaryPath, ['backends'])
+  let backendsOk = false
+  if (backendsRes.exitCode === 0) {
+    try {
+      const parsed = JSON.parse(backendsRes.stdout.trim()) as {
+        backends?: unknown
+      }
+      backendsOk = Array.isArray(parsed.backends)
+    } catch {
+      backendsOk = false
+    }
+  }
+  checks.push({
+    id: 'backends',
+    ok: backendsOk,
+    detail: backendsOk
+      ? '`backends` exited 0 with valid JSON backend list.'
+      : `\`backends\` failed (exit ${backendsRes.exitCode}).`,
+  })
+
+  const invalidRes = execBin(binaryPath, ['__invalid_sea_smoke_cmd__'])
+  const invalidOk = invalidRes.exitCode === 2
+  checks.push({
+    id: 'invalid-command',
+    ok: invalidOk,
+    detail: invalidOk
+      ? 'Invalid command exited with usage error code 2.'
+      : `Invalid command exited with ${invalidRes.exitCode} (expected 2).`,
+  })
+
+  return checks
+}
+
+function resolveSmokeBinaryPath(options: SeaSmokeOptions): string {
+  const root = options.root ?? REPO_ROOT
+  if (options.binaryPath) {
+    return path.resolve(root, options.binaryPath)
+  }
+  const name = options.name ?? 'aiah'
+  return path.join(
+    path.resolve(root, options.outDir ?? 'dist/sea'),
+    resolveSeaTarget(name, options.platform, options.arch).assetName,
+  )
+}
+
+export function smokeTestSeaBinary(
+  options: SeaSmokeOptions = {},
+  deps: SeaSmokeDeps = {},
+): SeaSmokeReport {
+  const maxBytes = options.maxBytes ?? MAX_SEA_BINARY_BYTES
+  if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
+    throw new Error(
+      `Invalid --max-bytes budget "${String(maxBytes)}": expected a positive integer.`,
+    )
+  }
+  const binaryPath = resolveSmokeBinaryPath(options)
+
+  if (options.dryRun) {
+    return {
+      ok: true,
+      verdict: 'dry-run',
+      dryRun: true,
+      binaryPath,
+      maxBytes,
+      checks: [],
+      errors: [],
+    }
+  }
+
+  const fileExists = deps.fileExists ?? existsSync
+  const fileSize = deps.fileSize ?? (p => statSync(p).size)
+  const execBin = deps.execBin ?? defaultExecSmokeBin
+
+  if (!fileExists(binaryPath)) {
+    const detail = `Standalone SEA binary not found at ${binaryPath}; build it first with \`pnpm run build:sea\`.`
+    return {
+      ok: false,
+      verdict: 'fail',
+      dryRun: false,
+      binaryPath,
+      maxBytes,
+      checks: [{ id: 'exists', ok: false, detail }],
+      errors: [detail],
+    }
+  }
+
+  const bytes = fileSize(binaryPath)
+  const checks = runSeaSmokeChecks(binaryPath, maxBytes, bytes, execBin)
+  const errors = checks.filter(c => !c.ok).map(c => `[${c.id}] ${c.detail}`)
+  return {
+    ok: errors.length === 0,
+    verdict: errors.length === 0 ? 'pass' : 'fail',
+    dryRun: false,
+    binaryPath,
+    bytes,
+    maxBytes,
+    checks,
+    errors,
+  }
+}
+
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Build a standalone native binary (aiah-<os>-<arch>) via Perry v0.5.1665 for GitHub Releases and Homebrew.',
+    'Build or smoke-test a standalone native binary (aiah-<os>-<arch>) via Perry v0.5.1665 for GitHub Releases and Homebrew.',
   help: [
-    'Usage: node scripts/build-sea.mts [--out-dir <dir>] [--name <bin>] [--perry <path>] [--no-verify] [--dry-run] [--json]',
+    'Usage: node scripts/build-sea.mts [--smoke] [--binary <path>] [--max-bytes <n>] [--out-dir <dir>] [--name <bin>] [--perry <path>] [--no-verify] [--dry-run] [--json]',
     '',
     'Options:',
+    '  --smoke          Smoke-test an existing binary (size < 35 MiB, exit 0 on --help/backends, exit 2 on invalid cmd)',
+    '  --binary <path>  Explicit binary path for --smoke (default: dist/sea/aiah-<os>-<arch>)',
+    '  --max-bytes <n>  Maximum binary size budget in bytes for --smoke (default: 36700160 / 35 MiB)',
     '  --out-dir <dir>  Output directory (default: dist/sea)',
     '  --name <bin>     Binary base name (default: aiah)',
     '  --perry <path>   Explicit path to Perry compiler binary (default: PERRY_BIN or .cache/perry)',
-    '  --no-verify      Skip running `<binary> --help` smoke check',
-    '  --dry-run        Print planned target and output path without building',
+    '  --no-verify      Skip running `<binary> --help` smoke check during build',
+    '  --dry-run        Print planned target and output path without building or executing',
     '  --json           Emit machine-readable JSON output',
   ].join('\n'),
   category: 'release',
-  tags: ['perry', 'sea', 'binary', 'homebrew', 'release', 'build'],
+  tags: ['perry', 'sea', 'binary', 'homebrew', 'release', 'build', 'smoke'],
   examples: [
     'pnpm run build:sea -- --dry-run --json',
+    'pnpm run sea:smoke -- --json',
     'node scripts/build-sea.mts --out-dir dist/sea --json',
   ],
   json: 'native',
   mutates: true,
 }
 
-async function main(): Promise<void> {
-  const rawArgs = process.argv.slice(2)
-  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+function parsePositiveByteBudget(raw: string | undefined): number | undefined {
+  if (raw === undefined) {
+    return undefined
+  }
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error(
+      `Flag --max-bytes must be a positive integer (got "${raw}").`,
+    )
+  }
+  const n = Number.parseInt(raw.trim(), 10)
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    throw new Error(
+      `Flag --max-bytes must be a positive integer (got "${raw}").`,
+    )
+  }
+  return n
+}
+
+async function main(): Promise<number> {
+  const args = process.argv.slice(2).filter(arg => arg !== '--')
   const { values } = parseArgs({
     args,
     options: {
+      smoke: { type: 'boolean', default: false },
+      binary: { type: 'string' },
+      'max-bytes': { type: 'string' },
       'out-dir': { type: 'string' },
       name: { type: 'string' },
       perry: { type: 'string' },
@@ -296,6 +515,34 @@ async function main(): Promise<void> {
     strict: true,
     allowPositionals: false,
   })
+
+  if (values.smoke) {
+    const maxBytes = parsePositiveByteBudget(values['max-bytes'])
+    const report = smokeTestSeaBinary({
+      binaryPath: values.binary,
+      outDir: values['out-dir'],
+      name: values.name,
+      maxBytes,
+      dryRun: values['dry-run'],
+    })
+    if (values.json) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
+      return report.ok ? 0 : 1
+    }
+    if (report.dryRun) {
+      process.stdout.write(
+        `Dry-run: would smoke-test ${report.binaryPath} (maxBytes=${report.maxBytes})\n`,
+      )
+      return 0
+    }
+    for (const check of report.checks) {
+      process.stdout.write(
+        `${check.ok ? '✓' : '✗'} [${check.id}] ${check.detail}\n`,
+      )
+    }
+    return report.ok ? 0 : 1
+  }
+
   const result = await buildSeaBinary({
     outDir: values['out-dir'],
     name: values.name,
@@ -305,17 +552,18 @@ async function main(): Promise<void> {
   })
   if (values.json) {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
-    return
+    return 0
   }
   if (result.dryRun) {
     process.stdout.write(
       `Dry-run: would build ${result.target.assetName} at ${result.outputPath}\n`,
     )
-    return
+    return 0
   }
   process.stdout.write(
     `Built ${result.target.assetName} (${String(result.bytes)} bytes, sha256=${result.sha256 ?? ''}) -> ${result.outputPath}\n`,
   )
+  return 0
 }
 
 if (isMainModule(import.meta.url)) {

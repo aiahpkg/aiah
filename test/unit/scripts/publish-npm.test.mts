@@ -1374,4 +1374,217 @@ describe('publish-npm orchestrator', () => {
       'Expected staged package @aiah/node@0.3.0 was missing from publish-npm.yml log',
     )
   })
+
+  it('scopes release commits with --only, repairs partial manifest drift, and verifies remote tag SHAs', async () => {
+    // 1. Real git: `git commit --only -- ...updatedPaths` prevents unrelated staged files
+    // from leaking into `chore(release): vX.Y.Z` even if a post-bump step dirties the index.
+    const dir = mkdtempSync(join(tmpdir(), 'aiah-publish-scoped-commit-'))
+    const runGit = (gitArgs: readonly string[]) =>
+      execFileSync('git', [...gitArgs], {
+        cwd: dir,
+        encoding: 'utf8',
+        stdio: 'pipe',
+      })
+    try {
+      runGit(['init', '-b', 'main'])
+      runGit(['config', 'user.email', 'test@example.com'])
+      runGit(['config', 'user.name', 'Test User'])
+      runGit(['config', 'commit.gpgsign', 'false'])
+      mkdirSync(join(dir, '.config'), { recursive: true })
+      writeFileSync(
+        join(dir, 'package.json'),
+        `${JSON.stringify({ name: '@aiah/core', version: '0.2.4' }, null, 2)}\n`,
+        'utf8',
+      )
+      writeFileSync(
+        join(dir, '.config/release.json'),
+        `${JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 2)}\n`,
+        'utf8',
+      )
+      writeFileSync(join(dir, '.oxfmtrc.json'), '{"ignorePatterns":[]}\n')
+      runGit(['add', '.'])
+      runGit(['commit', '-m', 'chore: initial'])
+
+      let releaseHead = ''
+      const res = await runPublishNpm(
+        parsePublishNpmArgs(['--release-as', 'minor']),
+        {
+          readText: p => readFileSync(join(dir, p), 'utf8'),
+          writeText: (p, c) => writeFileSync(join(dir, p), c, 'utf8'),
+          run: (cmd, args) => {
+            // Simulate a post-bump script unexpectedly modifying and staging an unrelated file.
+            if (cmd === 'node' && args[0] === 'scripts/build.mts') {
+              writeFileSync(
+                join(dir, '.oxfmtrc.json'),
+                '{"ignorePatterns":["upstream/**"]}\n',
+              )
+              runGit(['add', '.oxfmtrc.json'])
+              return ''
+            }
+            if (cmd === 'git') {
+              if (args[0] === 'push') {
+                releaseHead = runGit(['rev-parse', 'HEAD']).trim()
+                return ''
+              }
+              if (args[0] === 'ls-remote') {
+                return `${'9'.repeat(40)}\trefs/tags/v0.3.0\n${releaseHead}\trefs/tags/v0.3.0^{}\n`
+              }
+              return runGit(args)
+            }
+            if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+              return JSON.stringify([
+                {
+                  databaseId: 808,
+                  headSha: releaseHead,
+                  headBranch: 'main',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ])
+            }
+            if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+              return '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+            }
+            return ''
+          },
+          verifyRegistry: async (_pkg, _ver) => releaseHead.length > 0,
+          sleep: async () => {},
+          log: () => {},
+        },
+      )
+      expect(res.verdict).toBe('published')
+      const committedFiles = runGit([
+        'diff-tree',
+        '--no-commit-id',
+        '--name-only',
+        '-r',
+        'HEAD',
+      ])
+        .trim()
+        .split('\n')
+        .toSorted()
+      expect(committedFiles).toEqual(['.config/release.json', 'package.json'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // 2. Partial drift when root package.json already matches targetVersion repairs
+    // drifted workspace package + .config/release.json instead of silently skipping.
+    const driftedFiles = new Map<string, string>([
+      [
+        'package.json',
+        `${JSON.stringify({ name: '@aiah/core', version: '0.3.0' }, null, 2)}\n`,
+      ],
+      [
+        'packages/node/package.json',
+        `${JSON.stringify({ name: '@aiah/node', version: '0.2.4' }, null, 2)}\n`,
+      ],
+      [
+        '.config/release.json',
+        `${JSON.stringify({ tag: 'v0.2.4', assets: [] }, null, 2)}\n`,
+      ],
+    ])
+    const driftCommands: string[] = []
+    const driftRes = await runPublishNpm(
+      parsePublishNpmArgs(['--release-as', '0.3.0']),
+      {
+        readText: p => driftedFiles.get(p)!,
+        writeText: (p, c) => driftedFiles.set(p, c),
+        run: (cmd, args) => {
+          driftCommands.push(`${cmd} ${args.join(' ')}`)
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return 'a'.repeat(40)
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 809,
+                headSha: 'a'.repeat(40),
+                headBranch: 'main',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ])
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+            return [
+              '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)',
+              '+ @aiah/node@0.3.0 (staged with id 22222222-2222-2222-2222-222222222222)',
+            ].join('\n')
+          }
+          if (cmd === 'pnpm' && args[0] === 'stage' && args[1] === 'approve') {
+            throw new Error('401 Unauthorized')
+          }
+          return ''
+        },
+        verifyRegistry: async () => false,
+        sleep: async () => {},
+        log: () => {},
+      },
+    )
+    expect(driftRes.verdict).toBe('awaiting-approval')
+    expect(
+      JSON.parse(driftedFiles.get('packages/node/package.json')!).version,
+    ).toBe('0.3.0')
+    expect(JSON.parse(driftedFiles.get('.config/release.json')!).tag).toBe(
+      'v0.3.0',
+    )
+    expect(
+      driftCommands.some(c =>
+        c.startsWith('git commit --only -m chore(release): v0.3.0 -- '),
+      ),
+    ).toBe(true)
+
+    // 3. Mismatched remote tag SHA (both lightweight and peeled annotated) is rejected
+    // before dispatching release-github.yml.
+    for (const remoteTagOutput of [
+      `${'f'.repeat(40)}\trefs/tags/v0.3.0\n`,
+      `${'1'.repeat(40)}\trefs/tags/v0.3.0\n${'f'.repeat(40)}\trefs/tags/v0.3.0^{}\n`,
+    ]) {
+      const dispatched: string[] = []
+      await expect(
+        runPublishNpm(parsePublishNpmArgs(['--release-as', '0.3.0']), {
+          readText: p =>
+            p === 'package.json'
+              ? JSON.stringify({ name: '@aiah/core', version: '0.3.0' })
+              : '',
+          writeText: () => {
+            throw new Error('minified matching package must not rewrite')
+          },
+          run: (cmd, args) => {
+            if (cmd === 'gh' && args[0] === 'workflow') {
+              dispatched.push(args.join(' '))
+            }
+            if (cmd === 'git' && args[0] === 'rev-parse') {
+              return 'a'.repeat(40)
+            }
+            if (cmd === 'git' && args[0] === 'ls-remote') {
+              return remoteTagOutput
+            }
+            if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+              return JSON.stringify([
+                {
+                  databaseId: 810,
+                  headSha: 'a'.repeat(40),
+                  headBranch: 'main',
+                  status: 'completed',
+                  conclusion: 'success',
+                },
+              ])
+            }
+            if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+              return '+ @aiah/core@0.3.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+            }
+            return ''
+          },
+          verifyRegistry: async () => true,
+          sleep: async () => {},
+          log: () => {},
+        }),
+      ).rejects.toThrow(
+        `Remote tag v0.3.0 on origin already points to ${'f'.repeat(40)}, expected ${'a'.repeat(40)}`,
+      )
+      expect(dispatched.some(d => d.includes('release-github.yml'))).toBe(false)
+    }
+  })
 })

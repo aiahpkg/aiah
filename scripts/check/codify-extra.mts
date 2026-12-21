@@ -18,7 +18,7 @@ import {
   isMutatingContractEntry,
 } from '../catalog.mts'
 import { REPO_ROOT } from '../paths/root.mts'
-import type { CodifyCheckResult } from './codify.mts'
+import type { CodifyCheckResult } from './codify/types.mts'
 
 export const MAX_WORKFLOW_RUN_STEP_LINES = 3
 
@@ -182,6 +182,7 @@ const REGEX_PRECEDING_CHARS = new Set([
   '~',
   '<',
   '>',
+  '}',
 ])
 
 const REGEX_PRECEDING_KEYWORDS = new Set([
@@ -200,7 +201,7 @@ const REGEX_PRECEDING_KEYWORDS = new Set([
   'do',
 ])
 
-function skipJsRegex(source: string, start: number): number | undefined {
+export function skipJsRegex(source: string, start: number): number | undefined {
   let inClass = false
   let i = start + 1
   while (i < source.length) {
@@ -209,6 +210,13 @@ function skipJsRegex(source: string, start: number): number | undefined {
       return undefined
     }
     if (ch === '\\') {
+      if (
+        i + 1 >= source.length ||
+        source[i + 1] === '\n' ||
+        source[i + 1] === '\r'
+      ) {
+        return undefined
+      }
       i += 2
       continue
     }
@@ -236,7 +244,7 @@ function readPrevIdentifier(source: string, endIdx: number): string {
   return source.slice(idx + 1, endIdx + 1)
 }
 
-function canStartRegex(
+export function canStartRegex(
   source: string,
   lastSig: string,
   lastSigIdx: number,

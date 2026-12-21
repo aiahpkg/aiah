@@ -11,6 +11,7 @@ import process from 'node:process'
 
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptMeta } from './_shared/cli.mts'
+import { syncSnippetsLock } from './check/codify/snippets-lock-sync.mts'
 import { REPO_ROOT } from './paths/root.mts'
 
 export interface VowenDiffReport {
@@ -377,6 +378,20 @@ function handleDiffMode(dryRun: boolean, json: boolean): number {
   return report.ok ? 0 : 1
 }
 
+function syncSnippetsLockAfterApply(
+  exitCode: number,
+  subcommand: string,
+  forwardedArgs: readonly string[],
+): void {
+  if (
+    exitCode === 0 &&
+    subcommand === 'inline' &&
+    forwardedArgs.includes('--apply')
+  ) {
+    syncSnippetsLock(REPO_ROOT, false)
+  }
+}
+
 function main(): number {
   const { vowenCli } = resolveVowenPaths(REPO_ROOT)
   const normalized = process.argv.slice(2).filter(arg => arg !== '--')
@@ -437,6 +452,7 @@ function main(): number {
     return 1
   }
   const exitCode = result.status ?? 1
+  syncSnippetsLockAfterApply(exitCode, subcommand, forwardedArgs)
   if (json) {
     emitSpawnOutcome(
       exitCode,

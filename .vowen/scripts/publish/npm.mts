@@ -104,6 +104,7 @@ export const SCRIPT_META = {
     '  -h, --help             Show usage and options',
   ].join('\n'),
   category: 'release',
+  mutates: true,
   tags: ['publish', 'npm', 'release', 'oidc', 'journal'],
   examples: [
     'pnpm run publish:npm',
@@ -971,9 +972,9 @@ function parseRemoteTagSha(lsRemoteOutput: string, tag: string): string {
       continue
     }
     const parts = line.split(/\s+/)
-    const sha = parts[0] ?? ''
+    const sha = (parts[0] ?? '').toLowerCase()
     const ref = parts[1] ?? ''
-    if (!/^[a-f0-9]{40}$/i.test(sha)) {
+    if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) {
       continue
     }
     if (ref === peeledRef) {
@@ -1003,12 +1004,14 @@ async function tagAndReleaseGitHub(
     .trim()
   if (remoteTag.length > 0) {
     const remoteTagSha = parseRemoteTagSha(remoteTag, tag)
-    if (remoteTagSha.length > 0) {
-      assert(
-        remoteTagSha === releaseSha,
-        `Remote tag ${tag} on origin already points to ${remoteTagSha}, expected ${releaseSha}; resolve the tag mismatch before retrying.`,
-      )
-    }
+    assert(
+      remoteTagSha.length > 0,
+      `Unable to parse commit SHA for remote tag ${tag} on origin from ls-remote output: ${remoteTag}`,
+    )
+    assert(
+      remoteTagSha === releaseSha.toLowerCase(),
+      `Remote tag ${tag} on origin already points to ${remoteTagSha}, expected ${releaseSha}; resolve the tag mismatch before retrying.`,
+    )
     deps.log(
       `Tag ${tag} already exists on origin; dispatching release-github.yml...`,
     )

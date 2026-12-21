@@ -22,6 +22,7 @@ import {
 import {
   ALL_CODIFY_IDS,
   API_UNDOCUMENTED_ALLOWLIST_PATH,
+  applyCodifyFixes,
   checkActionsShaPins,
   checkApiSync,
   checkBotConfigSync,
@@ -30,12 +31,15 @@ import {
   checkHooksIntegrity,
   checkLockfileSync,
   checkPinCoupling,
+  checkPublishOrchestratorInvariants,
   checkReleaseSync,
   checkScriptMetaCoverage,
   checkSiblingIsaParity,
   checkStagedCodifyFiles,
   checkThinWorkflows,
+  extractGitmodulePaths,
   getDiffBaseFiles,
+  patternCoversSubmodule,
   REQUIRED_OXFMT_IGNORES,
   REQUIRED_OXLINT_IGNORES,
   runCodifyChecks,
@@ -64,9 +68,9 @@ afterEach(() => {
 })
 
 describe('scripts/check/codify.mts repository codify checks', () => {
-  it('passes all 15 codify checks on the live repository', () => {
+  it('passes all 17 codify checks on the live repository', () => {
     const report = runCodifyChecks({ root: REPO_ROOT })
-    expect(ALL_CODIFY_IDS).toHaveLength(15)
+    expect(ALL_CODIFY_IDS).toHaveLength(17)
     expect(report.checks.map(c => c.id)).toEqual(ALL_CODIFY_IDS)
     for (const check of report.checks) {
       expect(check.errors, `Codify check ${check.id} failed`).toEqual([])
@@ -1176,5 +1180,240 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     const live = checkSiblingIsaParity(REPO_ROOT)
     expect(live.ok).toBe(true)
     expect(live.summary).toContain('129 AVX2 <-> AVX-512')
+  })
+
+  it('enforces and auto-fixes dynamic .gitmodules submodule ignores and staged .gitmodules edits', () => {
+    expect(
+      extractGitmodulePaths(
+        [
+          '[submodule "upstream/a"]',
+          '\tpath = upstream/a',
+          '[submodule "vendor/dep"]',
+          '\tpath = "vendor/dep/"',
+          '[submodule "dup"]',
+          '\tpath = ./vendor/dep',
+        ].join('\n'),
+      ),
+    ).toEqual(['upstream/a', 'vendor/dep'])
+    expect(patternCoversSubmodule('vendor/**', 'vendor/dep')).toBe(true)
+    expect(patternCoversSubmodule('**/vendor/**', 'vendor/dep/sub')).toBe(true)
+    expect(patternCoversSubmodule('vendor/dep', 'vendor/dep')).toBe(true)
+    expect(patternCoversSubmodule('vendor/*', 'vendor/dep')).toBe(false)
+
+    const dir = makeTempDir()
+    writeFixture(
+      dir,
+      '.gitmodules',
+      [
+        '[submodule "upstream/smolmaxxing"]',
+        '\tpath = upstream/smolmaxxing',
+        '[submodule "vendor/dep"]',
+        '\tpath = "vendor/dep"',
+        '[submodule "third_party/nested/lib"]',
+        '\tpath = third_party/nested/lib',
+      ].join('\n'),
+    )
+    writeFixture(
+      dir,
+      '.oxfmtrc.json',
+      JSON.stringify({ ignorePatterns: [...REQUIRED_OXFMT_IGNORES] }),
+    )
+    writeFixture(
+      dir,
+      '.oxlintrc.json',
+      JSON.stringify({ ignorePatterns: [...REQUIRED_OXLINT_IGNORES] }),
+    )
+
+    const before = runCodifyChecks({ root: dir, only: ['formatter-guards'] })
+    expect(before.ok).toBe(false)
+    expect(
+      before.checks[0]!.errors.some(e =>
+        e.includes(
+          '.oxfmtrc.json ignorePatterns does not ignore submodule "vendor/dep"',
+        ),
+      ),
+    ).toBe(true)
+    expect(
+      before.checks[0]!.errors.some(e =>
+        e.includes(
+          '.oxlintrc.json ignorePatterns does not ignore submodule "third_party/nested/lib"',
+        ),
+      ),
+    ).toBe(true)
+
+    // Dry-run fix previews both files without writing.
+    const dryFix = applyCodifyFixes(
+      before,
+      () => runCodifyChecks({ root: dir, only: ['formatter-guards'] }),
+      { root: dir, dryRun: true },
+    )
+    expect(dryFix.fixed[0]?.changedFiles).toEqual([
+      '.oxfmtrc.json',
+      '.oxlintrc.json',
+    ])
+    expect(checkFormatterGuards(dir).ok).toBe(false)
+
+    // Real fix adds vendor/** and third_party/** to both configs.
+    const applied = applyCodifyFixes(
+      before,
+      () => runCodifyChecks({ root: dir, only: ['formatter-guards'] }),
+      { root: dir, dryRun: false },
+    )
+    expect(applied.ok).toBe(true)
+    expect(checkFormatterGuards(dir).ok).toBe(true)
+    const oxfmtCfg = JSON.parse(
+      readFileSync(path.join(dir, '.oxfmtrc.json'), 'utf8'),
+    ) as { ignorePatterns: string[] }
+    expect(oxfmtCfg.ignorePatterns).toContain('vendor/**')
+    expect(oxfmtCfg.ignorePatterns).toContain('third_party/**')
+
+    // Unstaged .gitmodules edit is caught in --staged mode.
+    spawnSync('git', ['init', '-q'], { cwd: dir })
+    spawnSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir })
+    spawnSync('git', ['config', 'user.name', 'Test'], { cwd: dir })
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'x', version: '1.0.0' }),
+    )
+    spawnSync('git', ['add', '.'], { cwd: dir })
+    spawnSync(
+      'git',
+      [
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '--no-verify',
+        '-q',
+        '-m',
+        'init',
+      ],
+      { cwd: dir },
+    )
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({ name: 'x', version: '1.0.1' }),
+    )
+    spawnSync('git', ['add', 'package.json'], { cwd: dir })
+    writeFixture(
+      dir,
+      '.gitmodules',
+      '[submodule "extra/a"]\n\tpath = extra/a\n',
+    )
+    const stagedCheck = checkStagedCodifyFiles(dir)
+    expect(stagedCheck.ok).toBe(false)
+    expect(stagedCheck.errors[0]).toContain('.gitmodules')
+  })
+
+  it('enforces publish.json workspace allowlists and publish-npm orchestrator resilience invariants', () => {
+    expect(checkPublishOrchestratorInvariants(REPO_ROOT)).toEqual([])
+
+    const dir = makeTempDir()
+    writeFixture(
+      dir,
+      'package.json',
+      JSON.stringify({
+        name: '@aiah/core',
+        version: '0.3.0',
+        files: ['dist/**/*'],
+      }),
+    )
+    writeFixture(
+      dir,
+      '.config/release.json',
+      JSON.stringify({ tag: 'v0.3.0', assets: [] }),
+    )
+    writeFixture(
+      dir,
+      '.config/publish.json',
+      JSON.stringify({ registry: 'npm', manifest: 'package.json' }),
+    )
+    writeFixture(
+      dir,
+      'packages/node/package.json',
+      JSON.stringify({ name: '@aiah/node', version: '0.3.0' }),
+    )
+    // Missing files allowlist on publishable workspace package -> rejected.
+    const missingFiles = checkReleaseSync(dir)
+    expect(missingFiles.ok).toBe(false)
+    expect(
+      missingFiles.errors.some(e =>
+        e.includes(
+          'packages/node/package.json: Package needs an explicit files allowlist.',
+        ),
+      ),
+    ).toBe(true)
+
+    writeFixture(
+      dir,
+      'packages/node/package.json',
+      JSON.stringify({
+        name: '@aiah/node',
+        version: '0.3.0',
+        files: ['dist/**/*'],
+      }),
+    )
+    expect(checkReleaseSync(dir).ok).toBe(true)
+
+    // Copy real orchestrator into temp repo and verify each regression is caught.
+    const realOrchestrator = readFileSync(
+      path.join(REPO_ROOT, '.vowen/scripts/publish/npm.mts'),
+      'utf8',
+    )
+    writeFixture(dir, '.vowen/scripts/publish/npm.mts', realOrchestrator)
+    writeFixture(
+      dir,
+      'scripts/publish-npm.mts',
+      "export * from '../.vowen/scripts/publish/npm.mts'\n",
+    )
+    expect(checkReleaseSync(dir).ok).toBe(true)
+
+    // 1. Reorder bumpCheckCommitAndPush before runPreBumpChecks -> caught.
+    writeFixture(
+      dir,
+      '.vowen/scripts/publish/npm.mts',
+      realOrchestrator.replace(
+        '    runPreBumpChecks(deps)\n    bumpCheckCommitAndPush(args, deps, plans, targetVersion)',
+        '    bumpCheckCommitAndPush(args, deps, plans, targetVersion)\n    runPreBumpChecks(deps)',
+      ),
+    )
+    expect(
+      checkPublishOrchestratorInvariants(dir).some(e =>
+        e.includes('violates pre-bump ordering invariant'),
+      ),
+    ).toBe(true)
+
+    // 2. Drop --only scoped commit (even if mentioned in a comment!) -> caught.
+    writeFixture(
+      dir,
+      '.vowen/scripts/publish/npm.mts',
+      realOrchestrator.replace("'--only',", "// '--only'"),
+    )
+    expect(
+      checkPublishOrchestratorInvariants(dir).some(e =>
+        e.includes('scope git commit with "--only"'),
+      ),
+    ).toBe(true)
+
+    // 3. Drop clean-tree check, rollback, and remote tag SHA check -> all caught.
+    writeFixture(
+      dir,
+      '.vowen/scripts/publish/npm.mts',
+      realOrchestrator
+        .replace("'--porcelain'", "'--short'")
+        .replaceAll('rollbackReleaseMutation(', 'noopRollback(')
+        .replace('remoteTagSha === releaseSha', 'true'),
+    )
+    const multiViolations = checkPublishOrchestratorInvariants(dir)
+    expect(multiViolations.some(e => e.includes("'--porcelain'"))).toBe(true)
+    expect(
+      multiViolations.some(e => e.includes('rollbackReleaseMutation')),
+    ).toBe(true)
+    expect(
+      multiViolations.some(e =>
+        e.includes('both local and remote tag SHAs match releaseSha'),
+      ),
+    ).toBe(true)
   })
 })

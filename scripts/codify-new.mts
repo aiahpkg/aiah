@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
@@ -21,6 +21,7 @@ export interface ScaffoldCodifyResult {
   readonly dryRun: boolean
   readonly id: string
   readonly functionName: string
+  readonly modulePath: string
   readonly touchedFiles: readonly string[]
 }
 
@@ -46,42 +47,32 @@ function escapeSingleQuoted(value: string): string {
 }
 
 function hasExistingCodifyId(source: string, id: string): boolean {
+  const escaped = id.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const unionStart = source.indexOf('export type CodifyCheckId')
   const unionEnd = source.indexOf('\nexport interface CodifyCheckResult')
-  const scope =
-    unionStart >= 0 && unionEnd > unionStart
-      ? source.slice(unionStart, unionEnd)
-      : source
-  const escaped = id.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  return new RegExp(`'${escaped}'`).test(scope)
+  if (unionStart >= 0 && unionEnd > unionStart) {
+    return new RegExp(`'${escaped}'`).test(source.slice(unionStart, unionEnd))
+  }
+  const allStart = source.indexOf(
+    'export const ALL_CODIFY_IDS: readonly CodifyCheckId[] = [',
+  )
+  const allEnd = allStart >= 0 ? source.indexOf('\n]', allStart) : -1
+  if (allStart >= 0 && allEnd > allStart) {
+    return new RegExp(`'${escaped}'`).test(source.slice(allStart, allEnd))
+  }
+  return false
 }
 
-export function patchCodifySource(
-  source: string,
+export function renderCodifyRuleModule(
   id: string,
   fnName: string,
   summary: string,
 ): string {
-  if (hasExistingCodifyId(source, id)) {
-    throw new Error(`Codify check "${id}" already exists in codify.mts.`)
-  }
-
-  let updated = source
-
-  const unionAnchor = '\nexport interface CodifyCheckResult'
-  const unionIdx = updated.indexOf(unionAnchor)
-  if (unionIdx < 0) {
-    throw new Error(
-      'Unable to locate CodifyCheckId union anchor in scripts/check/codify.mts.',
-    )
-  }
-  updated =
-    updated.slice(0, unionIdx).trimEnd() +
-    `\n  | '${id}'\n` +
-    updated.slice(unionIdx)
-
   const escapedSummary = escapeSingleQuoted(summary)
-  const stubFn = [
+  return [
+    "import { REPO_ROOT } from '../../paths/root.mts'",
+    "import type { CodifyCheckResult } from './types.mts'",
+    '',
     `export function ${fnName}(root = REPO_ROOT): CodifyCheckResult {`,
     '  const errors: string[] = []',
     '  // TODO: implement invariant validation against `root`.',
@@ -98,6 +89,38 @@ export function patchCodifySource(
     '}',
     '',
   ].join('\n')
+}
+
+export function patchCodifyTypesSource(source: string, id: string): string {
+  if (hasExistingCodifyId(source, id)) {
+    throw new Error(`Codify check "${id}" already exists in codify/types.mts.`)
+  }
+  const unionAnchor = '\nexport interface CodifyCheckResult'
+  const unionIdx = source.indexOf(unionAnchor)
+  if (unionIdx < 0) {
+    throw new Error(
+      'Unable to locate CodifyCheckId union anchor in scripts/check/codify/types.mts.',
+    )
+  }
+  return `${source.slice(0, unionIdx).trimEnd()}\n  | '${id}'\n${source.slice(unionIdx)}`
+}
+
+export function patchCodifySource(
+  source: string,
+  id: string,
+  fnName: string,
+  summary: string,
+  modular = true,
+): string {
+  if (hasExistingCodifyId(source, id)) {
+    throw new Error(`Codify check "${id}" already exists in codify.mts.`)
+  }
+
+  let updated = source
+  const hasInlineUnion = updated.includes('export type CodifyCheckId')
+  if (hasInlineUnion) {
+    updated = patchCodifyTypesSource(updated, id)
+  }
 
   const allIdsAnchor =
     'export const ALL_CODIFY_IDS: readonly CodifyCheckId[] = ['
@@ -107,8 +130,50 @@ export function patchCodifySource(
       'Unable to locate ALL_CODIFY_IDS in scripts/check/codify.mts.',
     )
   }
-  updated =
-    updated.slice(0, allIdsIdx) + `${stubFn}\n` + updated.slice(allIdsIdx)
+
+  if (modular && !hasInlineUnion) {
+    const typesImportAnchor = 'import type {\n  CodifyCheckId,'
+    const typesImportIdx = updated.indexOf(typesImportAnchor)
+    if (typesImportIdx >= 0) {
+      updated =
+        updated.slice(0, typesImportIdx) +
+        `import { ${fnName} } from './codify/${id}.mts'\n` +
+        updated.slice(typesImportIdx)
+    }
+    const exportBlockStart = updated.indexOf('\nexport {\n')
+    const exportBlockEnd =
+      exportBlockStart >= 0 ? updated.indexOf('\n}\n', exportBlockStart) : -1
+    if (exportBlockStart >= 0 && exportBlockEnd > exportBlockStart) {
+      updated =
+        updated.slice(0, exportBlockEnd) +
+        `\n  ${fnName},` +
+        updated.slice(exportBlockEnd)
+    }
+  } else {
+    const escapedSummary = escapeSingleQuoted(summary)
+    const stubFn = [
+      `export function ${fnName}(root = REPO_ROOT): CodifyCheckResult {`,
+      '  const errors: string[] = []',
+      '  // TODO: implement invariant validation against `root`.',
+      '  void root',
+      '  return {',
+      `    id: '${id}',`,
+      '    ok: errors.length === 0,',
+      '    summary:',
+      '      errors.length === 0',
+      `        ? '${escapedSummary}'`,
+      `        : \`\${errors.length} ${id} violation(s).\`,`,
+      '    errors,',
+      '  }',
+      '}',
+      '',
+    ].join('\n')
+    const nextAllIdsIdx = updated.indexOf(allIdsAnchor)
+    updated =
+      updated.slice(0, nextAllIdsIdx) +
+      `${stubFn}\n` +
+      updated.slice(nextAllIdsIdx)
+  }
 
   const allIdsStart = updated.indexOf(allIdsAnchor)
   const allIdsEnd = updated.indexOf('\n]', allIdsStart)
@@ -135,7 +200,7 @@ export function patchCodifySource(
     const padded = id.padEnd(20)
     updated =
       updated.slice(0, helpEndIdx) +
-      `    '  ${padded} ${summary.replaceAll("'", "\\'")}',\n` +
+      `    '  ${padded} ${escapeSingleQuoted(summary)}',\n` +
       updated.slice(helpEndIdx)
   }
 
@@ -185,19 +250,43 @@ export function scaffoldCodifyCheck(
   const summary =
     options.summary ?? `Verify ${options.id} repository invariant.`
   const codifyPath = path.join(root, 'scripts/check/codify.mts')
+  const typesPath = path.join(root, 'scripts/check/codify/types.mts')
+  const moduleRel = `scripts/check/codify/${options.id}.mts`
+  const modulePath = path.join(root, moduleRel)
   const testPath = path.join(root, 'test/unit/scripts/codify.test.mts')
 
   if (!existsSync(codifyPath)) {
     throw new Error(`Missing ${codifyPath}`)
   }
 
+  const codifyRaw = readFileSync(codifyPath, 'utf8')
+  const isModular = !codifyRaw.includes('export type CodifyCheckId')
+  const touchedFiles: string[] = []
+
+  let nextTypes: string | undefined
+  if (isModular && existsSync(typesPath)) {
+    nextTypes = patchCodifyTypesSource(
+      readFileSync(typesPath, 'utf8'),
+      options.id,
+    )
+    touchedFiles.push('scripts/check/codify/types.mts')
+  }
+
+  const nextModule = isModular
+    ? renderCodifyRuleModule(options.id, fnName, summary)
+    : undefined
+  if (nextModule !== undefined) {
+    touchedFiles.push(moduleRel)
+  }
+
   const nextCodify = patchCodifySource(
-    readFileSync(codifyPath, 'utf8'),
+    codifyRaw,
     options.id,
     fnName,
     summary,
+    isModular,
   )
-  const touchedFiles = ['scripts/check/codify.mts']
+  touchedFiles.push('scripts/check/codify.mts')
 
   let nextTest: string | undefined
   if (existsSync(testPath)) {
@@ -210,6 +299,13 @@ export function scaffoldCodifyCheck(
   }
 
   if (!options.dryRun) {
+    if (nextTypes !== undefined) {
+      writeFileSync(typesPath, nextTypes, 'utf8')
+    }
+    if (nextModule !== undefined) {
+      mkdirSync(path.dirname(modulePath), { recursive: true })
+      writeFileSync(modulePath, nextModule, 'utf8')
+    }
     writeFileSync(codifyPath, nextCodify, 'utf8')
     if (nextTest !== undefined) {
       writeFileSync(testPath, nextTest, 'utf8')
@@ -221,13 +317,14 @@ export function scaffoldCodifyCheck(
     dryRun: Boolean(options.dryRun),
     id: options.id,
     functionName: fnName,
+    modulePath: isModular ? moduleRel : 'scripts/check/codify.mts',
     touchedFiles,
   }
 }
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Scaffold a new check:codify guardrail rule and matching unit test stub in one command.',
+    'Scaffold a new check:codify guardrail rule module under scripts/check/codify/ and matching unit test stub in one command.',
   help: [
     'Usage: pnpm run codify:new -- --id <check-id> [--summary "<desc>"] [--dry-run] [--json]',
     '',

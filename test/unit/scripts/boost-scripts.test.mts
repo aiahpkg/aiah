@@ -363,6 +363,14 @@ describe('scripts/codify-new.mts', () => {
     )
     writeFixture(
       dir,
+      'scripts/check/codify/types.mts',
+      readFileSync(
+        path.join(REPO_ROOT, 'scripts/check/codify/types.mts'),
+        'utf8',
+      ),
+    )
+    writeFixture(
+      dir,
       'test/unit/scripts/codify.test.mts',
       readFileSync(
         path.join(REPO_ROOT, 'test/unit/scripts/codify.test.mts'),
@@ -377,6 +385,7 @@ describe('scripts/codify-new.mts', () => {
     })
     expect(dry.ok).toBe(true)
     expect(dry.functionName).toBe('checkLicenseHeaders')
+    expect(dry.modulePath).toBe('scripts/check/codify/license-headers.mts')
 
     const applied = scaffoldCodifyCheck({
       id: 'license-headers',
@@ -384,12 +393,23 @@ describe('scripts/codify-new.mts', () => {
       root: dir,
     })
     expect(applied.ok).toBe(true)
+    const typesSrc = readFileSync(
+      path.join(dir, 'scripts/check/codify/types.mts'),
+      'utf8',
+    )
+    expect(typesSrc).toContain("| 'license-headers'")
+    const moduleSrc = readFileSync(
+      path.join(dir, 'scripts/check/codify/license-headers.mts'),
+      'utf8',
+    )
+    expect(moduleSrc).toContain('export function checkLicenseHeaders(')
     const codifySrc = readFileSync(
       path.join(dir, 'scripts/check/codify.mts'),
       'utf8',
     )
-    expect(codifySrc).toContain("| 'license-headers'")
-    expect(codifySrc).toContain('export function checkLicenseHeaders(')
+    expect(codifySrc).toContain(
+      "import { checkLicenseHeaders } from './codify/license-headers.mts'",
+    )
     expect(codifySrc).toContain(
       "'license-headers': root => checkLicenseHeaders(root),",
     )
@@ -981,6 +1001,14 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
     )
     writeFixture(
       scaffoldDir,
+      'scripts/check/codify/types.mts',
+      readFileSync(
+        path.join(REPO_ROOT, 'scripts/check/codify/types.mts'),
+        'utf8',
+      ),
+    )
+    writeFixture(
+      scaffoldDir,
       'test/unit/scripts/codify.test.mts',
       readFileSync(
         path.join(REPO_ROOT, 'test/unit/scripts/codify.test.mts'),
@@ -989,16 +1017,16 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
     )
     const scaffolded = scaffoldCodifyCheck({ id: 'api', root: scaffoldDir })
     expect(scaffolded.ok).toBe(true)
-    const patchedCodify = readFileSync(
-      path.join(scaffoldDir, 'scripts/check/codify.mts'),
+    const patchedModule = readFileSync(
+      path.join(scaffoldDir, 'scripts/check/codify/api.mts'),
       'utf8',
     )
     const patchedTest = readFileSync(
       path.join(scaffoldDir, 'test/unit/scripts/codify.test.mts'),
       'utf8',
     )
-    expect(patchedCodify).toContain("? 'Verify api repository invariant.'")
-    expect(patchedTest).toContain('expect(ALL_CODIFY_IDS).toHaveLength(16)')
+    expect(patchedModule).toContain("? 'Verify api repository invariant.'")
+    expect(patchedTest).toContain('expect(ALL_CODIFY_IDS).toHaveLength(18)')
 
     // 7. bot:e2e recognizes compact 0-ULP proof badges.
     const badgeCheck = assertBotReplyComments(

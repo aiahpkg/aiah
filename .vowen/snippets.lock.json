@@ -78,10 +78,10 @@
       "sha256": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5"
     },
     ".oxlintrc.json": {
-      "sha256": "c2efcf330ecc7e1b2834b899be58bd41c0b58b4fe26501bc1cbac6b358a8064b"
+      "sha256": "127153ab01fc0d106a21ffbc13646cc16ccd1a0494bf511ba61a22960081afad"
     },
     ".oxfmtrc.json": {
-      "sha256": "b7e9861a019e39c03686cb434daf2b00bc6cf81da06fc501fc4c2b81ed500832"
+      "sha256": "cfe917fb0ee06ac05d58a6690161d93d6843773a7e719a31f293e453c46330e1"
     },
     ".editorconfig": {
       "sha256": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
@@ -105,13 +105,13 @@
       "sha256": "4a73253bb8b5ff2869454de88eeef189a315d1dd3af9573259813cf93d05fc3f"
     },
     ".github/workflows/publish-npm.yml": {
-      "sha256": "b77fdc64db600f9ae13915e1ffc7dbaebc36da9ff52cb2af6e55df33c7a28843"
+      "sha256": "b389448ccea3e888a7684d72524f45137aa42381c3fcfa40aa38afb26de5f527"
     },
     ".vowen/scripts/publish/npm.mts": {
-      "sha256": "1f6ea0e64eeef71c53111162149269ba7efcf7462332c7be1426918d61aaed6d"
+      "sha256": "4fe8e195302d14805313dfad9bee6c63606f669b93262b5bbe94b71b9a6a97ab"
     },
     ".github/workflows/release-github.yml": {
-      "sha256": "63a39bada0cf7cf09d0709294cc1b6e5731a465a040cd49b69173da36d96aa3b"
+      "sha256": "d7f170944b5b1f8d49a69dbe517c6a2fe3f01f2be37d4cab8637ab6d9728537f"
     },
     ".vowen/scripts/release/github.mts": {
       "sha256": "5b22bd4ae34ed234afd3afbacbb68b8f3eaf8464ff34505e59e55316d3103b04"

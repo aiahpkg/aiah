@@ -267,9 +267,14 @@
           "note": "Configure local git core.hooksPath to .git-hooks"
         },
         {
+          "scriptId": "doctor",
+          "command": "pnpm run doctor -- --json",
+          "note": "Verify local node, pnpm, gh/npm auth, git hooks, and sibling ../vowen checkout"
+        },
+        {
           "scriptId": "check:codify",
           "command": "pnpm run check:codify -- --json",
-          "note": "Verify hooks-integrity and all 15 codify guardrails"
+          "note": "Verify hooks-integrity and all 17 codify guardrails"
         }
       ]
     },
@@ -467,7 +472,120 @@
         {
           "scriptId": "check:codify",
           "command": "pnpm run check:codify -- --only pin-coupling --json",
-          "note": "Verify model.pin, mtp.pin, and guest.pin remain coupled"
+          "note": "Verify model.pin, mtp.pin, guest.pin, and smolmaxxing pins remain coupled"
+        }
+      ]
+    },
+    {
+      "id": "prune-metal-artifacts",
+      "title": "Prune stale GHCR versions & metal tokenizer caches",
+      "description": "Preview and prune untagged unpinned GHCR aiah-llama versions and stale aiah-metal-tok* Actions caches while preserving active pins.",
+      "intents": [
+        "prune metal artifacts",
+        "clean ghcr versions",
+        "prune metal caches",
+        "cleanup aiah-llama"
+      ],
+      "steps": [
+        {
+          "scriptId": "metal:prune",
+          "command": "pnpm run metal:prune -- --dry-run --json",
+          "note": "Preview untagged GHCR versions and stale tokenizer caches eligible for pruning"
+        },
+        {
+          "scriptId": "metal:prune",
+          "command": "pnpm run metal:prune",
+          "note": "Delete untagged unpinned GHCR versions and stale tokenizer caches"
+        }
+      ]
+    },
+    {
+      "id": "abort-staged-npm-release",
+      "title": "Reject pending staged npm releases",
+      "description": "Inspect pending staged npm releases, reject them interactively, and archive the local publish journal.",
+      "intents": [
+        "reject staged npm",
+        "abort npm release",
+        "cancel staged publish",
+        "clear publish journal"
+      ],
+      "steps": [
+        {
+          "scriptId": "npm:staged",
+          "command": "pnpm run npm:staged -- --json",
+          "note": "Inspect pending staged npm releases"
+        },
+        {
+          "scriptId": "npm:reject",
+          "command": "pnpm run npm:reject",
+          "note": "Reject pending staged npm releases and archive journal.json"
+        }
+      ]
+    },
+    {
+      "id": "verify-compiled-schemas",
+      "title": "Verify compiled JSON Schema validators",
+      "description": "Verify 1:1 `schemas/*.json` <-> `src/schemas/generated/*.compiled.{mjs,d.mts}` parity, run ata verify, and assert zero dynamic codegen.",
+      "intents": [
+        "verify schemas",
+        "check compiled schemas",
+        "ata verify",
+        "schemas sync"
+      ],
+      "steps": [
+        {
+          "scriptId": "schemas:verify",
+          "command": "pnpm run schemas:verify -- --json",
+          "note": "Run 1:1 parity, dynamic codegen audit, and ata verify"
+        },
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only schemas-sync --json",
+          "note": "Verify schemas-sync codify guardrail"
+        }
+      ]
+    },
+    {
+      "id": "verify-smolmaxxing-runtime",
+      "title": "Verify smolmaxxing runtime patch & pins",
+      "description": "Verify upstream/smolmaxxing gitlink, runtime.pin, and aiah.patch coupling and validate runtime patch reconstruction.",
+      "intents": [
+        "verify smolmaxxing",
+        "check smolmaxxing patch",
+        "prebake smolmaxxing"
+      ],
+      "steps": [
+        {
+          "scriptId": "check:codify",
+          "command": "pnpm run check:codify -- --only pin-coupling --json",
+          "note": "Verify upstream/smolmaxxing gitlink === runtime.pin line 4 === aiah.patch line 3"
+        },
+        {
+          "scriptId": "smolmaxxing:check",
+          "command": "pnpm run smolmaxxing:check -- --dry-run --json",
+          "note": "Preview smolmaxxing runtime.sh check command"
+        }
+      ]
+    },
+    {
+      "id": "smoke-test-sea-binary",
+      "title": "Build & smoke-test standalone Perry SEA binary",
+      "description": "Build the standalone Perry aiah binary and assert size < 35 MiB, exit 0 on --help/backends, and exit 2 on invalid commands.",
+      "intents": [
+        "smoke test sea binary",
+        "build and verify sea",
+        "test perry binary"
+      ],
+      "steps": [
+        {
+          "scriptId": "build:sea",
+          "command": "pnpm run build:sea -- --json",
+          "note": "Compile standalone aiah-<os>-<arch> binary via Perry"
+        },
+        {
+          "scriptId": "sea:smoke",
+          "command": "pnpm run sea:smoke -- --json",
+          "note": "Verify binary size < 35 MiB, --help/backends exit 0, and invalid command exit 2"
         }
       ]
     }

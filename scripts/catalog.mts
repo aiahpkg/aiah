@@ -251,7 +251,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'check',
     action: 'Enforce codify checks',
     description:
-      'Enforce all 15 Aiah codify guardrails (weight pins, release, formatter, lockfile, API, Actions SHA, badges, catalog, script-meta, bot config, thin workflows/actions, hooks, ISA parity, shell script hygiene, and patch contracts).',
+      'Enforce all 17 Aiah codify guardrails (weight & runtime pins, release, formatter, lockfile, API, Actions SHA, badges, catalog, script-meta, bot config, thin workflows/actions, hooks, ISA parity, shell script hygiene, patch contracts, compiled schemas, and snippets lock).',
     tags: [
       'codify',
       'code-is-law',
@@ -268,6 +268,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'coverage',
       'badge',
       'catalog',
+      'schemas',
+      'snippets',
       'zero-drift',
     ],
     supportsJson: true,
@@ -369,6 +371,14 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     supportsJson: true,
     mutates: true,
   },
+  doctor: {
+    category: 'setup',
+    action: 'Verify local dev environment',
+    description:
+      'Read-only preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../vowen checkout.',
+    tags: ['doctor', 'preflight', 'env', 'node', 'pnpm', 'gh', 'npm', 'hooks'],
+    supportsJson: true,
+  },
   fix: {
     category: 'check',
     action: 'Auto-format & lint fix',
@@ -434,6 +444,15 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['metal', 'audit', 'elf', 'bss', 'objdump', 'spills', 'parity'],
     supportsJson: true,
   },
+  'metal:prune': {
+    category: 'metal',
+    action: 'Prune stale GHCR & metal caches',
+    description:
+      'Prune untagged unpinned GHCR aiah-llama versions and stale aiah-metal-tok* Actions caches while preserving pinned digests and active caches.',
+    tags: ['metal', 'prune', 'ghcr', 'caches', 'cleanup', 'tokenizer'],
+    supportsJson: true,
+    mutates: true,
+  },
   'metal:publish': {
     category: 'metal',
     action: 'Publish metal guest & pin',
@@ -459,6 +478,15 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
       'Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.',
     tags: ['npm', 'approve', 'stage', 'publish', '2fa', 'journal'],
     supportsJson: true,
+  },
+  'npm:reject': {
+    category: 'release',
+    action: 'Reject staged npm releases',
+    description:
+      'Reject pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive stdio, clean 401 guidance, and journal archiving/clearing.',
+    tags: ['npm', 'reject', 'stage', 'publish', 'abort', 'journal'],
+    supportsJson: true,
+    mutates: true,
   },
   'npm:staged': {
     category: 'release',
@@ -519,6 +547,15 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     supportsJson: true,
     mutates: true,
   },
+  'release:cut': {
+    category: 'release',
+    action: 'Cut a new release',
+    description:
+      'Execute the cut-release recipe (release:status, check, check:package, check:release, check:publish, publish:npm).',
+    tags: ['release', 'cut', 'recipe', 'publish', 'npm'],
+    supportsJson: true,
+    mutates: true,
+  },
   'release:finish': {
     category: 'release',
     action: 'Finish staged release (2FA)',
@@ -545,12 +582,28 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     tags: ['release', 'status', 'npm', 'version', 'bump', 'journal'],
     supportsJson: true,
   },
+  'schemas:verify': {
+    category: 'check',
+    action: 'Verify compiled schemas',
+    description:
+      'Verify 1:1 `schemas/*.json` <-> `src/schemas/generated/*.compiled.{mjs,d.mts}` parity, run ata verify, and assert zero dynamic codegen.',
+    tags: ['schemas', 'ata', 'verify', 'validators', 'codegen', 'aot'],
+    supportsJson: true,
+  },
   scripts: {
     category: 'catalog',
     action: 'Discover & search scripts',
     description:
       'List all repository scripts, search by intent (--find), run recipes (--run), emit JSON (--json), or sync AGENTS.md (--sync-docs).',
     tags: ['scripts', 'catalog', 'discover', 'find', 'run', 'recipes', 'docs'],
+    supportsJson: true,
+  },
+  'sea:smoke': {
+    category: 'build',
+    action: 'Smoke-test SEA binary',
+    description:
+      'Assert Perry standalone binary size < 35 MiB, exit 0 on --help/backends, and exit 2 on invalid command.',
+    tags: ['sea', 'smoke', 'perry', 'binary', 'homebrew', 'check'],
     supportsJson: true,
   },
   'setup:actions': {
@@ -583,6 +636,23 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     description:
       'Configure git core.hooksPath to .git-hooks (pre-commit and pre-push codify guards).',
     tags: ['hooks', 'git', 'pre-commit', 'pre-push', 'setup', 'codify', 'law'],
+    supportsJson: true,
+    mutates: true,
+  },
+  'smolmaxxing:check': {
+    category: 'metal',
+    action: 'Verify smolmaxxing patch',
+    description:
+      'Verify combined patches/smolmaxxing/aiah.patch and includes against pinned upstream inputs via runtime.sh check.',
+    tags: ['smolmaxxing', 'check', 'runtime', 'patch', 'pin'],
+    supportsJson: true,
+  },
+  'smolmaxxing:prebake': {
+    category: 'metal',
+    action: 'Dispatch smolmaxxing prebake',
+    description:
+      'Dispatch the smolmaxxing-prebake.yml workflow to rebuild and verify the prebaked aiah-llama runtime image.',
+    tags: ['smolmaxxing', 'prebake', 'workflow', 'dispatch', 'llama'],
     supportsJson: true,
     mutates: true,
   },
@@ -2270,7 +2340,19 @@ function runCatalogRecipeMode(
   dryRun: boolean,
   json: boolean,
 ): number {
-  const report = runScriptRecipe(recipeId, { root, dryRun, json })
+  let report: RecipeRunReport
+  try {
+    report = runScriptRecipe(recipeId, { root, dryRun, json })
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    if (json) {
+      process.stdout.write(
+        `${JSON.stringify({ ok: false, recipeId, dryRun, errors: [message] }, null, 2)}\n`,
+      )
+      return 1
+    }
+    throw error
+  }
   if (json) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`)
     return report.ok ? 0 : 1
@@ -2291,8 +2373,7 @@ function runCatalogRecipeMode(
 }
 
 async function main(): Promise<number> {
-  const rawArgs = process.argv.slice(2)
-  const args = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+  const args = process.argv.slice(2).filter(arg => arg !== '--')
   const { values } = parseArgs({
     args,
     options: {

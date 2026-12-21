@@ -9,15 +9,31 @@ import {
 } from 'node:fs'
 import path from 'node:path'
 
+import {
+  BADGE_PLACEHOLDER,
+  coverageBadgeRef,
+  coverageBadgeSvg,
+  findCoverageBadgeReferences,
+  isPublishedPackage,
+  parseBadgeSvgValue,
+  repoGitHubSlug,
+  updateReadmeCoverageBadge,
+} from '../_shared/coverage-badge.mts'
 import { syncCatalogDocs } from '../catalog.mts'
 import { syncApiDocs } from '../docs-api.mts'
 import { REPO_ROOT } from '../paths/root.mts'
-import type { CodifyCheckId, CodifyReport } from './codify.mts'
+import { discoverCoverageBadgeTargets } from './codify/coverage-badges.mts'
 import {
   computeMissingSubmoduleIgnores,
   REQUIRED_OXFMT_IGNORES,
   REQUIRED_OXLINT_IGNORES,
-} from './codify.mts'
+} from './codify/formatter-guards.mts'
+import { rebuildGeneratedSchemas } from './codify/schemas-sync.mts'
+import {
+  SNIPPETS_LOCK_PATH,
+  syncSnippetsLock,
+} from './codify/snippets-lock-sync.mts'
+import type { CodifyCheckId, CodifyReport } from './codify/types.mts'
 
 export interface CodifyFixAction {
   readonly id: CodifyCheckId
@@ -79,7 +95,6 @@ function fixFormatterGuards(root: string, dryRun: boolean): CodifyFixAction {
 
 function syncWorkspacePackageVersionsFix(
   root: string,
-  rootName: string | undefined,
   rootVersion: string,
   dryRun: boolean,
   changed: string[],
@@ -100,29 +115,15 @@ function syncWorkspacePackageVersionsFix(
     const pkg = JSON.parse(readFileSync(full, 'utf8')) as {
       private?: boolean
       version?: string
-      dependencies?: Record<string, string>
       [k: string]: unknown
     }
     if (pkg.private === true) {
       continue
     }
-    let dirty = false
     if (pkg.version !== rootVersion) {
-      pkg.version = rootVersion
-      dirty = true
-    }
-    if (
-      rootName &&
-      pkg.dependencies &&
-      Object.hasOwn(pkg.dependencies, rootName) &&
-      pkg.dependencies[rootName] !== rootVersion
-    ) {
-      pkg.dependencies[rootName] = rootVersion
-      dirty = true
-    }
-    if (dirty) {
       changed.push(rel)
       if (!dryRun) {
+        pkg.version = rootVersion
         writeFileSync(full, `${JSON.stringify(pkg, null, 2)}\n`, 'utf8')
       }
     }
@@ -141,7 +142,6 @@ function fixReleaseSync(root: string, dryRun: boolean): CodifyFixAction {
     }
   }
   const rootPkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
-    name?: string
     version?: string
   }
   if (!rootPkg.version) {
@@ -173,13 +173,7 @@ function fixReleaseSync(root: string, dryRun: boolean): CodifyFixAction {
       }
     }
   }
-  syncWorkspacePackageVersionsFix(
-    root,
-    rootPkg.name,
-    rootPkg.version,
-    dryRun,
-    changed,
-  )
+  syncWorkspacePackageVersionsFix(root, rootPkg.version, dryRun, changed)
   return {
     id: 'release-sync',
     applied: changed.length > 0 && !dryRun,
@@ -274,6 +268,141 @@ function fixApiSync(root: string, dryRun: boolean): CodifyFixAction {
   }
 }
 
+function canonicalizeBadgeSvg(svg: string): string | undefined {
+  const value = parseBadgeSvgValue(svg)
+  if (value === undefined) {
+    return undefined
+  }
+  if (value === BADGE_PLACEHOLDER) {
+    return coverageBadgeSvg(undefined)
+  }
+  const pct = Number.parseInt(value, 10)
+  return Number.isInteger(pct) && pct >= 0 && pct <= 100
+    ? coverageBadgeSvg(pct)
+    : undefined
+}
+
+function replaceReadmeBadgeSingle(readme: string, expectedRef: string): string {
+  const refs = findCoverageBadgeReferences(readme)
+  if (refs.length === 1 && refs[0] === expectedRef) {
+    return readme
+  }
+  if (refs.length <= 1) {
+    return updateReadmeCoverageBadge(readme, expectedRef)
+  }
+  let updated = updateReadmeCoverageBadge(readme, expectedRef)
+  for (let i = 1; i < refs.length; i += 1) {
+    const extra = refs[i]!
+    const idx = updated.lastIndexOf(extra)
+    if (idx > updated.indexOf(expectedRef)) {
+      updated = `${updated.slice(0, idx)}${updated.slice(idx + extra.length)}`
+    }
+  }
+  return updated
+}
+
+function fixSingleCoverageBadgeTarget(
+  root: string,
+  target: { readonly badgeRelPath: string; readonly readmeRelPath: string },
+  slug: string | undefined,
+  dryRun: boolean,
+  changed: string[],
+): void {
+  const svgPath = path.resolve(root, target.badgeRelPath)
+  if (!existsSync(svgPath)) {
+    return
+  }
+  const rawSvg = readFileSync(svgPath, 'utf8')
+  const canonical = canonicalizeBadgeSvg(rawSvg)
+  const effectiveSvg = canonical ?? rawSvg
+  if (canonical !== undefined && rawSvg !== canonical) {
+    changed.push(target.badgeRelPath)
+    if (!dryRun) {
+      writeFileSync(svgPath, canonical, 'utf8')
+    }
+  }
+  const readmePath = path.resolve(root, target.readmeRelPath)
+  if (!existsSync(readmePath)) {
+    return
+  }
+  const readme = readFileSync(readmePath, 'utf8')
+  const expectedRef = coverageBadgeRef(
+    slug,
+    effectiveSvg,
+    target.badgeRelPath,
+    target.readmeRelPath,
+  )
+  try {
+    const nextReadme = replaceReadmeBadgeSingle(readme, expectedRef)
+    if (nextReadme !== readme) {
+      changed.push(target.readmeRelPath)
+      if (!dryRun) {
+        writeFileSync(readmePath, nextReadme, 'utf8')
+      }
+    }
+  } catch {
+    // Skip READMEs without a heading or badge anchor.
+  }
+}
+
+function fixCoverageBadges(root: string, dryRun: boolean): CodifyFixAction {
+  const targets = discoverCoverageBadgeTargets(root)
+  const published = isPublishedPackage(root)
+  const slug = published ? repoGitHubSlug(root) : undefined
+  if (published && slug === undefined) {
+    return {
+      id: 'coverage-badges',
+      applied: false,
+      dryRun,
+      summary:
+        'Cannot auto-fix coverage badges: package.json is missing a GitHub repository slug.',
+      changedFiles: [],
+    }
+  }
+  const changed: string[] = []
+  for (const target of targets) {
+    fixSingleCoverageBadgeTarget(root, target, slug, dryRun, changed)
+  }
+  return {
+    id: 'coverage-badges',
+    applied: changed.length > 0 && !dryRun,
+    dryRun,
+    summary:
+      changed.length > 0
+        ? `${dryRun ? 'Would align' : 'Aligned'} coverage badge SVG/README markup in ${changed.join(', ')}.`
+        : 'Coverage badges and README references already aligned.',
+    changedFiles: changed,
+  }
+}
+
+function fixSchemasSync(root: string, dryRun: boolean): CodifyFixAction {
+  const res = rebuildGeneratedSchemas(root, dryRun)
+  return {
+    id: 'schemas-sync',
+    applied: res.changedFiles.length > 0 && !dryRun,
+    dryRun,
+    summary: dryRun
+      ? `Would rebuild compiled schemas via ata build${res.removedOrphans.length > 0 ? ` and remove ${res.removedOrphans.length} orphan(s)` : ''}.`
+      : `Rebuilt compiled schemas via ata build${res.removedOrphans.length > 0 ? ` and removed ${res.removedOrphans.length} orphan(s)` : ''}.`,
+    changedFiles: res.changedFiles,
+  }
+}
+
+function fixSnippetsLockSync(root: string, dryRun: boolean): CodifyFixAction {
+  const res = syncSnippetsLock(root, dryRun)
+  const changed = res.updatedFiles.length > 0 ? [SNIPPETS_LOCK_PATH] : []
+  return {
+    id: 'snippets-lock-sync',
+    applied: changed.length > 0 && !dryRun,
+    dryRun,
+    summary:
+      res.updatedFiles.length > 0
+        ? `${dryRun ? 'Would update' : 'Updated'} ${res.updatedFiles.length} SHA-256 hash(es) in ${SNIPPETS_LOCK_PATH} (${res.updatedFiles.join(', ')}).`
+        : `${SNIPPETS_LOCK_PATH} hashes already match disk.`,
+    changedFiles: changed,
+  }
+}
+
 const FIXERS: Partial<
   Record<CodifyCheckId, (root: string, dryRun: boolean) => CodifyFixAction>
 > = {
@@ -282,6 +411,9 @@ const FIXERS: Partial<
   'formatter-guards': fixFormatterGuards,
   'release-sync': fixReleaseSync,
   'hooks-integrity': fixHooksIntegrity,
+  'coverage-badges': fixCoverageBadges,
+  'schemas-sync': fixSchemasSync,
+  'snippets-lock-sync': fixSnippetsLockSync,
 }
 
 export function applyCodifyFixes(
