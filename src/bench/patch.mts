@@ -11,7 +11,7 @@ export function applyOraclePatch(
 ): string | undefined {
   const normalized = patch.endsWith('\n') ? patch : `${patch}\n`
   const lines = normalized.split(/\r?\n/)
-  const header = lines[1] ?? ''
+  const header = lines[1]!
   if (
     !header.startsWith('+++ b/') ||
     !isLockstepPatch(header.slice(6), normalized)

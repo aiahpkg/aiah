@@ -104,7 +104,7 @@ export const SCRIPT_META = {
   help: [
     'Usage:',
     '  pnpm run publish:brew [--tag <vX.Y.Z>] [--name <formula>] [--tap <owner/repo>] [--mode <pr|push>] [--dry-run] [--json]',
-    '  node .vowen/scripts/publish/brew.mts --name <formula> --tag <vX.Y.Z> --release-repo <owner/repo> --sha <platform>=<hex> [--out <file>] [--tap <owner/repo>] [--pr] [--apply]',
+    '  node packages/ship/scripts/publish-brew.mts --name <formula> --tag <vX.Y.Z> --release-repo <owner/repo> --sha <platform>=<hex> [--out <file>] [--tap <owner/repo>] [--pr] [--apply]',
     '',
     'Options:',
     '  --name <formula>        Formula and binary name (default: first package.json bin key)',
@@ -123,6 +123,7 @@ export const SCRIPT_META = {
     '  -h, --help              Show usage and options',
   ].join('\n'),
   category: 'release',
+  mutates: true,
   tags: ['publish', 'brew', 'homebrew', 'formula', 'tap', 'release'],
   examples: [
     'pnpm run publish:brew --dry-run --json',
@@ -135,6 +136,15 @@ export const SCRIPT_META = {
     'publish brew formula',
     'render homebrew formula',
     'update homebrew tap',
+  ],
+  replaces: ['brew bump-formula-pr'],
+  recipes: [
+    {
+      intent: 'preview homebrew formula publish dry run',
+      args: ['--dry-run', '--json'],
+      mutates: false,
+      describe: 'Preview Homebrew formula dispatch without mutating tap',
+    },
   ],
 } as const
 

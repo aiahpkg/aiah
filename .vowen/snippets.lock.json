@@ -114,7 +114,7 @@
       "sha256": "d7f170944b5b1f8d49a69dbe517c6a2fe3f01f2be37d4cab8637ab6d9728537f"
     },
     ".vowen/scripts/release/github.mts": {
-      "sha256": "5b22bd4ae34ed234afd3afbacbb68b8f3eaf8464ff34505e59e55316d3103b04"
+      "sha256": "dee86417c6a1e411c986c052ea5d374f08c7d11c13a180a8649d4bec8cc2276a"
     },
     ".vowen/scripts/publish/publish-npm-journal.mts": {
       "sha256": "ed02dc400281361f5a6f079a95dfc9fde59feb795eeebc48cac28052a2888c49"

@@ -71,4 +71,23 @@ describe('buildSseFrames', () => {
       .join('')
     expect(JSON.parse(joined)).toEqual({ command: 'pwd' })
   })
+
+  it('resumes a live stream without repeating message_start or already-emitted text', () => {
+    const message = replyToMessage('hello world', baseRequest(), 5)
+    message.content.push({ text: 'second block', type: 'text' })
+    const frames = buildSseFrames(message, { emittedText: 6 })
+    expect(frames.map(frame => frame.event)).toEqual([
+      'content_block_delta',
+      'content_block_stop',
+      'content_block_start',
+      'content_block_delta',
+      'content_block_stop',
+      'message_delta',
+      'message_stop',
+    ])
+    const firstDelta = JSON.parse(frames[0]!.data) as {
+      delta: { text: string }
+    }
+    expect(firstDelta.delta.text).toBe('world')
+  })
 })

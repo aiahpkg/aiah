@@ -448,7 +448,7 @@ export function createWebGpuBackend(
     async languageModel(): Promise<LanguageModelLike> {
       const check = await probeWebGpuAvailability(options.gpu)
       if (!check.available) {
-        throw new Error(check.reason ?? 'WebGPU backend is unavailable.')
+        throw new Error(check.reason)
       }
       return {
         async availability() {

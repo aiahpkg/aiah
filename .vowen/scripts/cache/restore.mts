@@ -128,7 +128,12 @@ const SCRIPT_META: ScriptMeta = {
   --key <key>            primary cache key (required)
   --restore-key <prefix> fallback key prefix (repeatable)
   --fail-on-miss         exit 1 on a cache miss (mirrors fail-on-cache-miss: true)`,
+  intents: [
+    'cache restore',
+    'restore paths from the github actions cache service, mirroring actions/cache/restore outputs',
+  ],
   json: 'result',
+  mutates: false,
 }
 
 /* c8 ignore start - entrypoint guard; exercised via subprocess */

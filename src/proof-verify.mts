@@ -5,6 +5,8 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto'
 
+import { errorMessage } from './_vowen/errors/message.mts'
+
 import {
   formatProofBadge,
   formatProofHeader,
@@ -451,10 +453,7 @@ function verifyHeaderWithInput(
     computed = computeInferenceReceipt(rawInput)
   } catch (error) {
     return {
-      error:
-        error instanceof Error
-          ? error.message
-          : 'Invalid receipt input fields.',
+      error: errorMessage(error),
       mode: 'header-input',
       ok: false,
       parsed,
@@ -559,19 +558,12 @@ export function verifyProofPayload(
     }
   }
   if (trimmed.startsWith('{')) {
-    let parsed: unknown
+    let parsed: Record<string, unknown>
     try {
-      parsed = JSON.parse(trimmed)
+      parsed = JSON.parse(trimmed) as Record<string, unknown>
     } catch {
       return {
         error: 'Input looks like JSON but failed to parse.',
-        mode: 'invalid',
-        ok: false,
-      }
-    }
-    if (!isRecord(parsed)) {
-      return {
-        error: 'Expected a JSON object for Proof-of-Inference verification.',
         mode: 'invalid',
         ok: false,
       }

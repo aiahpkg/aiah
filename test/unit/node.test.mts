@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createMockModel, createMockSession } from '../../src/node.mts'
+import { isPlainObject } from '../../src/_vowen/objects/predicates.mts'
 import type { Message } from '../../src/types.mts'
 
 describe('createMockModel', () => {
@@ -50,5 +51,15 @@ describe('createMockSession', () => {
       chunks.push(chunk)
     }
     expect(chunks).toEqual(['one-shot'])
+  })
+})
+
+describe('isPlainObject', () => {
+  it('accepts plain and null-prototype objects and rejects class instances', () => {
+    expect(isPlainObject({})).toBe(true)
+    expect(isPlainObject(Object.create(null))).toBe(true)
+    expect(isPlainObject(new Date())).toBe(false)
+    expect(isPlainObject([])).toBe(false)
+    expect(isPlainObject(null)).toBe(false)
   })
 })

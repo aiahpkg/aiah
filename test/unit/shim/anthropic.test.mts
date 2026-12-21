@@ -164,6 +164,29 @@ describe('flattenContent edge cases', () => {
       '{"tool_call":{"input":{},"name":"Bash"}}',
     )
   })
+
+  it('skips non-object blocks, non-string text, and missing ids/names gracefully', () => {
+    expect(
+      flattenContent([
+        null,
+        42,
+        { text: 123, type: 'text' },
+        { content: 'ok', type: 'tool_result' },
+        { input: {}, type: 'tool_use' },
+      ]),
+    ).toBe('[tool_result id=unknown]\nok\n{"tool_call":{"input":{},"name":""}}')
+  })
+
+  it('keeps full text when no stop_sequence appears in the reply', () => {
+    const message = replyToMessage(
+      'unstopped reply',
+      baseRequest({ stop_sequences: ['NEVER'] }),
+      5,
+    )
+    expect(message.stop_reason).toBe('end_turn')
+    expect(message.stop_sequence).toBeNull()
+    expect(message.content).toEqual([{ text: 'unstopped reply', type: 'text' }])
+  })
 })
 
 it('preserves an inline system turn between user and assistant messages', () => {

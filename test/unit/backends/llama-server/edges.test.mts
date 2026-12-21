@@ -1,10 +1,18 @@
 import { afterEach, expect, test, vi } from 'vitest'
 
 import {
+  assertLlamaFinishReason,
   assertLoopbackUrl,
+  buildRequestBody,
   createLlamaServerBackend,
+  createLlamaSession,
+  LlamaCompletionError,
+  normalizeUrl,
+  parseSseLine,
   postChat,
   readErrorDetail,
+  readLlamaChoice,
+  readLlamaContent,
   streamChat,
 } from '../../../../src/backends/llama-server.mts'
 
@@ -372,4 +380,138 @@ test('ignores malformed SSE x_aiah_proof and tolerates body/reader cancel reject
   resolveLate({ body: { cancel: lateCancel }, ok: true, status: 200 })
   await new Promise(resolve => setTimeout(resolve, 10))
   expect(lateCancel).toHaveBeenCalledTimes(1)
+})
+
+test('covers llama-server helpers, error classes, native passthrough, and stream tail/cancel edges', async () => {
+  expect(() => assertLoopbackUrl('not a valid url')).toThrow(
+    'is not a valid URL',
+  )
+  expect(normalizeUrl('http://127.0.0.1:8080/')).toBe('http://127.0.0.1:8080')
+  expect(normalizeUrl('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080')
+
+  const defaultErr = new LlamaCompletionError('length')
+  expect(defaultErr.finishReason).toBe('length')
+  expect(defaultErr.partialContent).toBe('')
+
+  const bodyWithInitial = JSON.parse(
+    buildRequestBody(
+      { ...config, model: 'gemma-4' },
+      { initialPrompts: [{ content: 'init', role: 'system' }] },
+      [{ content: 'hi', role: 'user' }],
+      { stream: false },
+    ),
+  ) as { messages: Array<{ content: string; role: string }>; model?: string }
+  expect(bodyWithInitial.model).toBe('gemma-4')
+  expect(bodyWithInitial.messages[0]).toEqual({
+    content: 'init',
+    role: 'system',
+  })
+
+  const bodyWithSystem = JSON.parse(
+    buildRequestBody(
+      config,
+      { systemPrompt: 'sys' },
+      [{ content: 'hi', role: 'user' }],
+      { stream: false },
+    ),
+  ) as { messages: Array<{ content: string; role: string }> }
+  expect(bodyWithSystem.messages[0]).toEqual({
+    content: 'sys',
+    role: 'system',
+  })
+
+  const bodyWithExistingSystem = JSON.parse(
+    buildRequestBody(
+      config,
+      { systemPrompt: 'ignored' },
+      [
+        { content: 'existing', role: 'system' },
+        { content: 'hi', role: 'user' },
+      ],
+      { stream: false },
+    ),
+  ) as { messages: Array<{ content: string; role: string }> }
+  expect(bodyWithExistingSystem.messages[0]).toEqual({
+    content: 'existing',
+    role: 'system',
+  })
+
+  expect(parseSseLine(': keep-alive')).toBeUndefined()
+  expect(() => parseSseLine('data: {bad')).toThrow('malformed SSE JSON')
+  expect(() => readLlamaChoice(null, 'stream')).toThrow('invalid SSE payload')
+  expect(readLlamaContent({ content: null })).toBeUndefined()
+  expect(() => assertLlamaFinishReason(42)).toThrow('malformed finish_reason')
+  expect(() => assertLlamaFinishReason('length')).toThrow(LlamaCompletionError)
+  expect(() => assertLlamaFinishReason('length', 'partial')).toThrow(
+    LlamaCompletionError,
+  )
+
+  // nativeChatCompletion passthrough
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response('{"ok":true}', { status: 200 })),
+  )
+  const backend = createLlamaServerBackend({ env: {}, url: config.url })
+  const nativeRes = await backend.nativeChatCompletion!('{"messages":[]}')
+  expect(await nativeRes.text()).toBe('{"ok":true}')
+
+  // Non-string content in completion response
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ finish_reason: 'stop', message: { content: null } }],
+        }),
+        { headers: { 'content-type': 'application/json' }, status: 200 },
+      ),
+    ),
+  )
+  const session = createLlamaSession(config, {})
+  await expect(
+    session.prompt([{ content: 'hello', role: 'user' }]),
+  ).rejects.toThrow('returned no choices[0].message.content')
+
+  // Stream with trailing delta in final tail (no trailing blank line)
+  const tailStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(
+        new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"tail-only"},"finish_reason":"stop"}]}',
+        ),
+      )
+      controller.close()
+    },
+  })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(tailStream)))
+  const tailChunks: string[] = []
+  for await (const chunk of streamChat(config, {}, [])) {
+    tailChunks.push(chunk)
+  }
+  expect(tailChunks).toEqual(['tail-only'])
+
+  // Unclosed stream whose reader.cancel() rejects on early return
+  const unclosedCancel = vi.fn(() =>
+    Promise.reject(new Error('unclosed cancel failure')),
+  )
+  const unclosedStream = new ReadableStream<Uint8Array>({
+    cancel: unclosedCancel,
+    start(controller) {
+      controller.enqueue(
+        new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\n',
+        ),
+      )
+    },
+  })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(new Response(unclosedStream)),
+  )
+  const unclosedChunks: string[] = []
+  for await (const chunk of streamChat(config, {}, [])) {
+    unclosedChunks.push(chunk)
+  }
+  expect(unclosedChunks).toEqual(['done'])
+  expect(unclosedCancel).toHaveBeenCalledTimes(1)
 })

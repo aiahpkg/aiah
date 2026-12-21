@@ -88,7 +88,7 @@ export function formatReport(report: EvalReport): string {
 export async function runEval(options: EvalRunOptions): Promise<EvalReport> {
   const opts = { __proto__: null, ...options } as typeof options
   const scenarios = opts.scenarios ?? allScenarios
-  const results: ScenarioResult[] = []
+  const results: Array<ScenarioResult & { durationMs: number }> = []
   for (const scenario of scenarios) {
     results.push(await runScenario(scenario, opts))
   }
@@ -105,7 +105,7 @@ export async function runEval(options: EvalRunOptions): Promise<EvalReport> {
       actionId: result.intent.actionId,
       validOutput: result.intent.validOutput,
       baselineActionId: opts.intentBaseline?.get(result.intent.caseId),
-      totalDurationMs: result.durationMs ?? 0,
+      totalDurationMs: result.durationMs,
     })
   }
   const evidence = opts.evidence ?? 'unverified'
@@ -141,7 +141,7 @@ export async function runEval(options: EvalRunOptions): Promise<EvalReport> {
 async function runScenario(
   scenario: Scenario,
   opts: EvalRunOptions,
-): Promise<ScenarioResult> {
+): Promise<ScenarioResult & { durationMs: number }> {
   const startedAt = performance.now()
   let partial: ScenarioResult
   try {

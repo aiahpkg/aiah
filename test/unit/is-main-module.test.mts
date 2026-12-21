@@ -24,4 +24,8 @@ describe('isMainModule', () => {
     const ghost = pathToFileURL('/no/such/module.mts').href
     expect(isMainModule(ghost, '/no/such/other.mts')).toBe(false)
   })
+
+  it('defaults entryPath to process.argv[1] when omitted', () => {
+    expect(isMainModule(import.meta.url)).toBe(false)
+  })
 })

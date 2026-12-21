@@ -176,7 +176,7 @@ function preflightScriptArgv(
     return { done: true, json: false }
   }
   const json = isJsonRequested(argv)
-  if (json && !meta?.json) {
+  if (json && (!meta?.json || meta.json === 'none')) {
     logger.log(
       renderScriptResult({
         exitCode: 1,

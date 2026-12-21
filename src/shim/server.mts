@@ -434,7 +434,7 @@ export function isOpenCodeMissingEnvelope(
       : typeof errorRecord?.['message'] === 'string'
         ? errorRecord['message']
         : content || ''
-  const firstParagraph = text.trim().split(/\n\s*\n/, 1)[0] ?? ''
+  const firstParagraph = text.trim().split(/\n\s*\n/, 1)[0]!
   return (
     path !== undefined &&
     firstParagraph === `File not found: ${path}` &&
@@ -1756,7 +1756,7 @@ export async function streamNativeAnthropicCompletion(
     throw new Error('llama-server native streaming response had no body.')
   }
   const reader = body.getReader()
-  const streamState: NativeStreamState = {
+  const streamState: NativeStreamState & { rawText: string } = {
     firstOutput: false,
     rawOutput: '',
     rawText: '',
@@ -1817,7 +1817,7 @@ export async function streamNativeAnthropicCompletion(
       finishReason: streamState.finishReason,
       id,
       rawOutput: streamState.rawOutput,
-      rawText: streamState.rawText ?? '',
+      rawText: streamState.rawText,
       request,
       toolCalls: streamState.toolCalls,
     })
@@ -1993,7 +1993,7 @@ export async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
 ): Promise<void> {
-  const pathname = (request.url ?? '').split('?')[0] ?? ''
+  const pathname = (request.url ?? '').split('?')[0]!
   const format = errorFormatFor(pathname)
   try {
     if (
@@ -2730,9 +2730,7 @@ export async function startShimServer(
     await closeable.close?.().catch(() => undefined)
     throw error
   }
-  const address = server.address()
-  const port =
-    address !== null && typeof address === 'object' ? address.port : 0
+  const { port } = server.address() as { port: number }
   const urlHost = hostname.includes(':') ? `[${hostname}]` : hostname
   const url = `http://${urlHost}:${port}`
   let closing: Promise<void> | undefined

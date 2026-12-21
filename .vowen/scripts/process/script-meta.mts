@@ -38,6 +38,13 @@ export function bareDoubleDashMessage(scriptName: string): string {
  * with a `Usage:` line naming the sanctioned invocation and lists the flags
  * `main()` actually parses.
  */
+export interface ScriptRecipe {
+  readonly intent: string
+  readonly args: readonly string[]
+  readonly mutates?: boolean | undefined
+  readonly describe?: string | undefined
+}
+
 export interface ScriptMeta {
   readonly commandBoundary?: '--exec' | 'exec' | undefined
   readonly heavyJob?: 'test' | 'coverage' | 'build' | 'type' | undefined
@@ -46,11 +53,13 @@ export interface ScriptMeta {
    * handled here.
    */
   readonly passthroughArgs?: boolean | undefined
-  readonly json?: 'native' | 'result' | undefined
+  readonly json?: 'native' | 'result' | 'none' | undefined
+  readonly mutates?: boolean | undefined
   readonly describe: string
   readonly help: string
   readonly intents?: readonly string[] | undefined
   readonly replaces?: readonly string[] | undefined
+  readonly recipes?: readonly ScriptRecipe[] | undefined
 }
 
 /**

@@ -24,6 +24,16 @@ export const SCRIPT_META = {
     'setup brew publishing',
     'configure homebrew tap',
   ],
+  mutates: true,
+  replaces: ['brew tap-new'],
+  recipes: [
+    {
+      intent: 'preview homebrew tap setup dry run',
+      args: ['--dry-run', '--json'],
+      mutates: false,
+      describe: 'Inspect Homebrew tap setup state and planned actions without mutating',
+    },
+  ],
 } as const
 
 export interface BrewSetupArgs {
@@ -715,7 +725,20 @@ export function setupBrewPublish(
 }
 
 export async function main(argv = process.argv.slice(2)): Promise<void> {
-  const args = parseBrewSetupArgs(argv)
+  const normalized = argv[0] === '--' ? argv.slice(1) : argv
+  if (normalized.includes('--describe')) {
+    if (normalized.includes('--json')) {
+      console.log(JSON.stringify(SCRIPT_META))
+    } else {
+      console.log(SCRIPT_META.describe)
+    }
+    return
+  }
+  if (normalized.includes('--help') || normalized.includes('-h')) {
+    console.log(`${SCRIPT_META.describe}\n\n${SCRIPT_META.help}`)
+    return
+  }
+  const args = parseBrewSetupArgs(normalized)
   const deps: BrewSetupDeps = {
     run: (cmd, cmdArgs, input) =>
       execFileSync(cmd, [...cmdArgs], {

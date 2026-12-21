@@ -119,3 +119,21 @@ it('propagates input I/O failure before backend selection', async () => {
   expect(stdout).not.toHaveBeenCalled()
   expect(stderr).not.toHaveBeenCalled()
 })
+
+it('exits with code 69 when serve cannot select a usable backend', async () => {
+  boundary.selectBackend.mockRejectedValue(new Error('no local engine'))
+  const stdout = vi.fn()
+  const stderr = vi.fn()
+  await expect(
+    runCli(['serve'], {
+      env: {},
+      stdout,
+      stderr,
+    }),
+  ).resolves.toBe(69)
+  expect(stdout).not.toHaveBeenCalled()
+  expect(stderr).toHaveBeenCalledTimes(2)
+  expect(stderr.mock.calls[0]?.[0]).toContain(
+    'aiah serve: no usable backend — no local engine',
+  )
+})

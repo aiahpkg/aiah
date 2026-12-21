@@ -138,7 +138,12 @@ const SCRIPT_META: ScriptMeta = {
   --name <name>  the artifact name to upload under (required)
   --path <path>  a file or directory to include (repeatable)
   --retention-days <days>  expires after 1 through 400 days, capped by repository policy`,
+  intents: [
+    'artifact upload',
+    'upload the given paths as one named github actions artifact',
+  ],
   json: 'result',
+  mutates: false,
 }
 
 /* c8 ignore start - entrypoint guard; exercised via subprocess */

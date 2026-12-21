@@ -114,7 +114,12 @@ const SCRIPT_META: ScriptMeta = {
 
   --name <name>  the artifact name to download; omit for every artifact
   --path <dir>   the directory to write the entries under (required)`,
+  intents: [
+    'artifact download',
+    'download one named github actions artifact into a directory',
+  ],
   json: 'result',
+  mutates: false,
 }
 
 /* c8 ignore start - entrypoint guard; exercised via subprocess */

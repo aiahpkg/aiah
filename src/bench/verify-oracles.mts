@@ -102,7 +102,7 @@ export function isTemplateLiteralPatch(
 export function isStandaloneTemplateLiteralPatch(source: string): boolean {
   const patch = source.endsWith('\n') ? source : `${source}\n`
   const lines = patch.split(/\r?\n/)
-  const newHeader = lines[1] ?? ''
+  const newHeader = lines[1]!
   if (
     !newHeader.startsWith('+++ b/') ||
     !isLockstepPatch(newHeader.slice(6), patch)
@@ -451,13 +451,13 @@ export function isValidJavaScript(code: string): boolean {
 }
 
 export function parseOracleNodes(code: string): OracleNode[] | undefined {
-  let root: unknown
+  let root: OracleNode
   try {
-    root = parse(code, { ecmaVersion: 'latest', sourceType: 'module' })
+    root = parse(code, {
+      ecmaVersion: 'latest',
+      sourceType: 'module',
+    }) as unknown as OracleNode
   } catch {
-    return undefined
-  }
-  if (!isOracleNode(root)) {
     return undefined
   }
   const nodes: OracleNode[] = []
@@ -576,10 +576,7 @@ export function repairPreservesBehavior(
       ) {
         continue
       }
-      const item = normalize(child, applyRepair)
-      if (item !== OMIT_NODE) {
-        normalized[key] = item
-      }
+      normalized[key] = normalize(child, applyRepair)
     }
     return normalized
   }
@@ -596,10 +593,7 @@ const OMIT_NODE = Symbol('omit normalized AST node')
 export function unusedImportSymbols(lintErrors: string): string[] {
   const symbols: string[] = []
   for (const match of lintErrors.matchAll(/'([^']+)'[^\n]*never used/g)) {
-    const symbol = match[1]
-    if (symbol !== undefined) {
-      symbols.push(symbol)
-    }
+    symbols.push(match[1]!)
   }
   return symbols
 }

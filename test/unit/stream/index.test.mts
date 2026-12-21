@@ -384,6 +384,30 @@ describe('stream', () => {
     response.resolve('late result')
     expect(await pending).toMatchObject({ aborted: true, raw: '' })
   })
+
+  it('attaches lastProof when falling back to non-streaming prompt()', async () => {
+    const capturedProof = {
+      elfPrefix: '111111111111',
+      isa: 'avx512-vnni',
+      modelPrefix: '222222222222',
+      rawHeader:
+        'v=1;receipt=4d050775c1eee8c220196125baa6c317ca6bedd826a5ce38002904da6d42da81;model=222222222222;elf=111111111111;isa=avx512-vnni;ulp=0',
+      receiptSha256:
+        '4d050775c1eee8c220196125baa6c317ca6bedd826a5ce38002904da6d42da81',
+      version: 1 as const,
+      zeroUlp: true,
+    }
+    const session = {
+      lastProof: () => capturedProof,
+      prompt: vi.fn(async () => 'plain reply'),
+    } as unknown as SessionLike
+    expect(await streamPrompt(session, [])).toMatchObject({
+      aborted: false,
+      proof: capturedProof,
+      raw: 'plain reply',
+      stale: false,
+    })
+  })
 })
 
 describe('isReadableStream', () => {

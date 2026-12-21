@@ -150,6 +150,19 @@ it('reports absent identity when session creation fails', async () => {
   expect(baseFixture.destroy).not.toHaveBeenCalled()
 })
 
+it('reports absent identity and destroys probe when identity prompt rejects', async () => {
+  const baseFixture = makeSessionFixture()
+  const probeFixture = makeSessionFixture()
+  probeFixture.prompt.mockRejectedValue(new Error('probe failed'))
+  const result = await detectSessionModelName(
+    { cloneCapable: false, namespace: 'modern', session: baseFixture.session },
+    async () => probeFixture.session,
+  )
+  expect(result).toBeUndefined()
+  expect(probeFixture.destroy).toHaveBeenCalledTimes(1)
+  expect(baseFixture.destroy).not.toHaveBeenCalled()
+})
+
 it('disposes the model base if cancellation interrupts identity detection', async () => {
   vi.useFakeTimers()
   const controller = new AbortController()

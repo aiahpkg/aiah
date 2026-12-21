@@ -201,6 +201,13 @@ describe('_vowen node helpers', () => {
     expect(ok.code).toBe(0)
     expect(ok.stdout).toBe('hello\n')
 
+    const ignored = await spawn(process.execPath, ['-e', ''], {
+      stdio: 'ignore',
+    })
+    expect(ignored.code).toBe(0)
+    expect(ignored.stdout).toBe('')
+    expect(ignored.stderr).toBe('')
+
     const buf = await spawn(
       process.execPath,
       ['-e', 'process.stderr.write("err")'],

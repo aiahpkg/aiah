@@ -2,32 +2,58 @@ import process from 'node:process'
 import type { StdioOptions } from 'node:child_process'
 
 interface ScriptLogger {
-  info(message: string): void
-  log(message: string): void
-  success(message: string): void
-  warn(message: string): void
+  debug(message: string): void
   error(message: string): void
   fail(message: string): void
+  group(label?: string): void
+  groupEnd(): void
+  info(message: string): void
+  log(message: string): void
+  step(message: string): void
+  substep(message: string): void
+  success(message: string): void
+  warn(message: string): void
   write(chunk: string): void
 }
 
-const stdoutMessage = (message: string) => process.stdout.write(`${message}\n`)
-const stderrMessage = (message: string) => process.stderr.write(`${message}\n`)
-const stdoutWrite = (chunk: string) => {
-  process.stdout.write(chunk)
-}
-const stderrWrite = (chunk: string) => {
-  process.stderr.write(chunk)
-}
-
-const logger: ScriptLogger = {
-  info: stdoutMessage,
-  log: stdoutMessage,
-  success: stdoutMessage,
-  warn: stderrMessage,
-  error: stderrMessage,
-  fail: stderrMessage,
-  write: stdoutWrite,
+function createScriptLogger(jsonMode: boolean): ScriptLogger {
+  let indentDepth = 0
+  const prefix = () => '  '.repeat(indentDepth)
+  const writeOut = (message: string) => {
+    const stream = jsonMode ? process.stderr : process.stdout
+    stream.write(`${prefix()}${message}\n`)
+  }
+  const writeErr = (message: string) => {
+    process.stderr.write(`${prefix()}${message}\n`)
+  }
+  return {
+    debug: writeErr,
+    error: writeErr,
+    fail: writeErr,
+    group(label?: string) {
+      if (label !== undefined) {
+        writeOut(label)
+      }
+      indentDepth += 1
+    },
+    groupEnd() {
+      if (indentDepth > 0) {
+        indentDepth -= 1
+      }
+    },
+    info: writeOut,
+    log: writeOut,
+    step: writeOut,
+    substep(message: string) {
+      writeOut(`  ${message}`)
+    },
+    success: writeOut,
+    warn: writeErr,
+    write(chunk: string) {
+      const stream = jsonMode ? process.stderr : process.stdout
+      stream.write(chunk)
+    },
+  }
 }
 
 export function getScriptArgs(
@@ -41,17 +67,7 @@ export function getScriptLogger(
   options: { argv?: readonly string[] | undefined } = {},
 ): ScriptLogger {
   const argv = options.argv ?? process.argv.slice(2)
-  return argv.includes('--json')
-    ? {
-        info: stderrMessage,
-        log: stderrMessage,
-        success: stderrMessage,
-        warn: stderrMessage,
-        error: stderrMessage,
-        fail: stderrMessage,
-        write: stderrWrite,
-      }
-    : logger
+  return createScriptLogger(argv.includes('--json'))
 }
 
 export function scriptStdio(

@@ -53,7 +53,7 @@ export function parseDecision(
       throw new TypeError('Kev choice must match one requested option.')
     }
     const highestProbability = keys.reduce((best, key) =>
-      (probabilities[key] ?? 0) > (probabilities[best] ?? 0) ? key : best,
+      probabilities[key]! > probabilities[best]! ? key : best,
     )
     if (choice !== highestProbability) {
       throw new TypeError('Kev choice does not match its highest probability.')
@@ -75,7 +75,7 @@ export function parseDecision(
     Math.abs(
       value['score'] -
         keys.reduce(
-          (total, key, index) => total + index * (probabilities[key] ?? 0),
+          (total, key, index) => total + index * probabilities[key]!,
           0,
         ),
     ) >= 0.02

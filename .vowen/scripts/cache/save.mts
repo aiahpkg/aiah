@@ -98,7 +98,12 @@ const SCRIPT_META: ScriptMeta = {
 
   --path <path>  a path to cache (repeatable; a value may be a newline-separated list)
   --key <key>    the cache key to save under`,
+  intents: [
+    'cache save',
+    'saves the given paths to the github actions cache under one key',
+  ],
   json: 'result',
+  mutates: false,
 }
 
 /* c8 ignore start - entrypoint guard; exercised via subprocess */

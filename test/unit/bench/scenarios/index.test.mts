@@ -10,6 +10,7 @@ import {
   sbomAnomalyScenario,
   scoreTaskResult,
 } from '../../../../src/bench/scenarios.mts'
+import { aiahGithubActionsSetupScenario } from '../../../../src/bench/github-actions-scenarios.mts'
 import {
   vowenGuidedSetupScenario,
   vowenSettingsMigrationScenario,
@@ -182,6 +183,7 @@ it('reports a migration with incorrect field lists and an unsafe overwrite', asy
 
 it('rejects malformed and schema-invalid raw setup and migration answers', async () => {
   for (const [scenario, raw] of [
+    [aiahGithubActionsSetupScenario, '{'],
     [vowenGuidedSetupScenario, '{'],
     [vowenSettingsMigrationScenario, '{}'],
   ] as const) {

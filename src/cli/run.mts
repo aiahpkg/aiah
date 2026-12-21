@@ -304,7 +304,7 @@ export async function runVerifyProofCommand(
   const result = verifyProofPayload(input)
   stdout(JSON.stringify(result))
   if (!result.ok) {
-    stderr(`aiah verify-proof: ${result.error ?? 'verification failed'}`)
+    stderr(`aiah verify-proof: ${result.error!}`)
     return EXIT_TASK_FAILURE
   }
   return EXIT_OK
@@ -373,7 +373,7 @@ export async function runConfiguredTask(
       return EXIT_OK
     }
     stderr(
-      `aiah ${command}: the ${backend.name} reply failed validation — ${result.error ?? 'no parse error recorded'}`,
+      `aiah ${command}: the ${backend.name} reply failed validation — ${result.error!}`,
     )
     stderr(`raw reply: ${truncateForLog(result.raw)}`)
     return EXIT_TASK_FAILURE

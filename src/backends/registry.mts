@@ -13,7 +13,7 @@ import { createAppleFmBackend } from './apple-fm/index.mts'
 import { createLlamaServerBackend } from './llama-server.mts'
 import { createSimulatorBackend } from './simulator.mts'
 import { createWindowsPhiSilicaBackend } from './windows-phi-silica.mts'
-import type { BackendName, AiahBackend } from './types.mts'
+import type { AiahBackend, BackendAvailability, BackendName } from './types.mts'
 
 export const AIAH_BACKEND_ENV_VAR = 'AIAH_BACKEND'
 
@@ -89,6 +89,10 @@ export function readEnvBackend(
   return value
 }
 
+function unavailableReason(availability: BackendAvailability): string {
+  return availability.reason ?? 'no reason given'
+}
+
 export async function requireAvailable(
   backend: AiahBackend,
   source: string,
@@ -105,7 +109,7 @@ export async function requireAvailable(
   }
   throw new Error(
     `Backend "${backend.name}" (selected via ${source}) is unavailable: ` +
-      (availability.reason ?? 'no reason given'),
+      unavailableReason(availability),
   )
 }
 
@@ -152,7 +156,7 @@ export async function selectBackend(
     if (availability.available) {
       return backend
     }
-    reasons.push(`${name}: ${availability.reason ?? 'no reason given'}`)
+    reasons.push(`${name}: ${unavailableReason(availability)}`)
   }
   throw new Error(
     `No aiah backend is available. Probed in order — ${reasons.join(' | ')}. ` +

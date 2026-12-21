@@ -305,13 +305,15 @@ export async function isExecutable(filePath: string): Promise<boolean> {
 export function spawnShim(command: ShimCommand): ShimHandle {
   const spawned = spawn(command.command, command.args, { stdio: 'pipe' })
   const { process: child } = spawned
-  const pending: PendingReply[] = []
+  const pending = new Set<PendingReply>()
   let buffered = ''
   let stderrTail = ''
   let exited = false
 
   const failAll = (error: Error): void => {
-    for (const entry of pending.splice(0)) {
+    const entries = [...pending]
+    pending.clear()
+    for (const entry of entries) {
       clearTimeout(entry.timer)
       entry.reject(error)
     }
@@ -337,8 +339,9 @@ export function spawnShim(command: ShimCommand): ShimHandle {
       const line = buffered.slice(0, newline)
       buffered = buffered.slice(newline + 1)
       newline = buffered.indexOf('\n')
-      const entry = pending.shift()
+      const entry = pending.values().next().value
       if (entry !== undefined) {
+        pending.delete(entry)
         clearTimeout(entry.timer)
         try {
           entry.resolve(JSON.parse(line) as ShimReply)
@@ -392,27 +395,21 @@ export function spawnShim(command: ShimCommand): ShimHandle {
           reject,
           resolve,
           timer: setTimeout(() => {
-            const index = pending.indexOf(entry)
-            if (index !== -1) {
-              pending.splice(index, 1)
-            }
+            pending.delete(entry)
             child.kill()
             reject(new Error(`shim request timed out after ${timeoutMs}ms`))
           }, timeoutMs),
         }
-        pending.push(entry)
+        pending.add(entry)
         if (child.stdin === null) {
           clearTimeout(entry.timer)
-          pending.pop()
+          pending.delete(entry)
           reject(new Error('shim has no stdin pipe'))
           return
         }
         child.stdin.write(`${JSON.stringify(payload)}\n`, error => {
           if (error) {
-            const index = pending.indexOf(entry)
-            if (index !== -1) {
-              pending.splice(index, 1)
-            }
+            pending.delete(entry)
             clearTimeout(entry.timer)
             reject(new Error(`shim write failed: ${errorMessage(error)}`))
           }

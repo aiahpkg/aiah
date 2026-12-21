@@ -319,6 +319,65 @@ describe('buildChatCompletionChunks', () => {
     expect(usageFrame['choices']).toEqual([])
     expect(usageFrame['usage']).toEqual(completion.usage)
   })
+
+  it('handles null content, non-object parts, required tool_choice, tool-only assistant turns, and unmatched stop sequences', () => {
+    expect(flattenOpenAiContent([null, 99, { text: 123, type: 'text' }])).toBe(
+      '',
+    )
+
+    const msgs = openAiToBackendMessages(
+      baseRequest({
+        messages: [
+          { content: 'hi', role: 'user' },
+          {
+            content: '',
+            role: 'assistant',
+            tool_calls: [
+              {
+                function: { arguments: '{"zone":"UTC"}', name: 'get_time' },
+                id: 'call_1',
+                type: 'function',
+              },
+            ],
+          },
+          { content: 'done', role: 'assistant' },
+        ],
+        tool_choice: 'required',
+        tools: TOOLS,
+      }),
+    )
+    expect(msgs[0]?.content).toContain(
+      'For this turn, call one of the listed tools.',
+    )
+    expect(msgs[2]).toEqual({
+      content: '{"tool_call":{"input":{"zone":"UTC"},"name":"get_time"}}',
+      role: 'assistant',
+    })
+    expect(msgs[3]).toEqual({ content: 'done', role: 'assistant' })
+
+    const noStop = replyToChatCompletion(
+      'complete text',
+      baseRequest({ stop: 'NEVER' }),
+      {
+        createdAt: CREATED_AT,
+        fingerprint: FINGERPRINT,
+        promptTokens: 4,
+      },
+    )
+    expect(noStop.choices[0]?.message.content).toBe('complete text')
+
+    const nullContentFrames = buildChatCompletionChunks({
+      ...noStop,
+      choices: [
+        {
+          finish_reason: 'stop',
+          index: 0,
+          message: { content: null, role: 'assistant' },
+        },
+      ],
+    })
+    expect(nullContentFrames).toHaveLength(2)
+  })
 })
 
 describe('toModelList', () => {

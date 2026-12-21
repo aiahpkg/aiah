@@ -411,6 +411,36 @@ describe('nativeCompletionToAnthropicMessage', () => {
     expect(stopped.stop_reason).toBe('stop_sequence')
     expect(stopped.stop_sequence).toBe('STOP')
     expect(stopped.content).toEqual([{ text: 'keep ', type: 'text' }])
+
+    // Non-string message content (e.g. null on tool-call completion) falls back to empty text.
+    const toolOnly = nativeCompletionToAnthropicMessage(
+      {
+        choices: [
+          {
+            finish_reason: 'tool_calls',
+            index: 0,
+            message: {
+              content: null,
+              role: 'assistant',
+              tool_calls: [
+                {
+                  function: { arguments: '{}', name: 'ping' },
+                  id: 'call_null_content',
+                  type: 'function',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      baseRequest(),
+      { finishReason: 'tool_calls', outputTokens: 3 },
+      20,
+    )
+    expect(toolOnly.stop_reason).toBe('tool_use')
+    expect(toolOnly.content).toEqual([
+      { id: 'call_null_content', input: {}, name: 'ping', type: 'tool_use' },
+    ])
   })
 })
 
@@ -452,6 +482,18 @@ describe('applyAnthropicStopSequences and nativeStreamCallsToAnthropicMessage', 
         output_tokens: 12,
       },
     })
+
+    const estimated = nativeStreamCallsToAnthropicMessage({
+      completionTokens: undefined,
+      fallbackInputTokens: 10,
+      finishReason: 'stop',
+      id: 'msg_est',
+      rawOutput: 'estimated output text',
+      rawText: 'estimated output text',
+      request: baseRequest(),
+      toolCalls: new Map(),
+    })
+    expect(estimated.usage.output_tokens).toBeGreaterThan(0)
   })
 
   it('defensively normalizes malformed blocks, missing ids/inputs, assistant images, non-array content, and omitted max_tokens', () => {

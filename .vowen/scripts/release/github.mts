@@ -94,6 +94,7 @@ export const SCRIPT_META = {
     '  -h, --help      Show usage and options',
   ].join('\n'),
   category: 'release',
+  mutates: true,
   tags: ['release', 'github', 'provenance', 'tag', 'dispatch'],
   examples: [
     'pnpm run release:github --dry-run --json',
@@ -106,7 +107,20 @@ export const SCRIPT_META = {
     'create github release',
     'dispatch github release',
   ],
-  replaces: ['gh release create'],
+  replaces: [
+    'gh release create',
+    'gh release edit',
+    'gh release upload',
+    'gh release',
+  ],
+  recipes: [
+    {
+      intent: 'preview github release dispatch dry run',
+      args: ['--dry-run', '--json'],
+      mutates: false,
+      describe: 'Preview planned GitHub release workflow dispatch without calling GitHub',
+    },
+  ],
 } as const
 
 const shaPattern = /^[a-f0-9]{40}$/

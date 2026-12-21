@@ -18,6 +18,24 @@ export interface WindowsPhiSilicaBackendOptions {
   platform?: string | undefined
 }
 
+function windowsPhiSilicaUnavailableReason(
+  opts: WindowsPhiSilicaBackendOptions,
+): string {
+  const platform =
+    opts.platform ??
+    (typeof process === 'undefined' ? 'browser' : process.platform)
+  if (platform !== 'win32') {
+    return (
+      'Phi Silica (Copilot+) needs Windows 11 on Copilot+ hardware; ' +
+      `this host is ${platform}.`
+    )
+  }
+  return (
+    'Phi Silica (Copilot+) needs a Copilot+ NPU — hosted CI VMs are ' +
+    'ineligible, and the session bridge awaits real Copilot+ hardware.'
+  )
+}
+
 export function createWindowsPhiSilicaBackend(
   options?: WindowsPhiSilicaBackendOptions | undefined,
 ): AiahBackend {
@@ -27,9 +45,9 @@ export function createWindowsPhiSilicaBackend(
       return probeWindowsPhiSilica(opts)
     },
     async languageModel(): Promise<LanguageModelLike> {
-      const probe = probeWindowsPhiSilica(opts)
+      const reason = windowsPhiSilicaUnavailableReason(opts)
       throw new Error(
-        `Phi Silica (Copilot+) has no session bridge yet: ${probe.reason ?? 'declared provider only'}`,
+        `Phi Silica (Copilot+) has no session bridge yet: ${reason}`,
       )
     },
     name: 'windows-phi-silica',
@@ -40,21 +58,8 @@ export function probeWindowsPhiSilica(
   options?: WindowsPhiSilicaBackendOptions | undefined,
 ): BackendAvailability {
   const opts = { __proto__: null, ...options } as WindowsPhiSilicaBackendOptions
-  const platform =
-    opts.platform ??
-    (typeof process === 'undefined' ? 'browser' : process.platform)
-  if (platform !== 'win32') {
-    return {
-      available: false,
-      reason:
-        'Phi Silica (Copilot+) needs Windows 11 on Copilot+ hardware; ' +
-        `this host is ${platform}.`,
-    }
-  }
   return {
     available: false,
-    reason:
-      'Phi Silica (Copilot+) needs a Copilot+ NPU — hosted CI VMs are ' +
-      'ineligible, and the session bridge awaits real Copilot+ hardware.',
+    reason: windowsPhiSilicaUnavailableReason(opts),
   }
 }
