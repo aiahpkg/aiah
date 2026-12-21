@@ -90,7 +90,7 @@
       "sha256": "93311efd491f1b484e62b47e9d9118ec29fb1a2ac02a746dc5b892ab590babfb"
     },
     ".vowen/scripts/coverage/badge.mts": {
-      "sha256": "1b1d8f63de11fca26217d1fe5317e8e67dba8a21a9878ce0be48e1484565bc47"
+      "sha256": "3bde91dd065136196c5a18478af42984d0edf5f4cd8917d39e718712e164208d"
     },
     ".vowen/scripts/repository/deopt.mts": {
       "sha256": "46926741b4085bd650b16087a87b1bcdc982aa664a42ef90e2d366db4d5a5fe9"
@@ -108,7 +108,7 @@
       "sha256": "b389448ccea3e888a7684d72524f45137aa42381c3fcfa40aa38afb26de5f527"
     },
     ".vowen/scripts/publish/npm.mts": {
-      "sha256": "4fe8e195302d14805313dfad9bee6c63606f669b93262b5bbe94b71b9a6a97ab"
+      "sha256": "38ea4ef76c0f98bd6d632c462a2659679f1fd22e087c3b9fd496464bfb445055"
     },
     ".github/workflows/release-github.yml": {
       "sha256": "d7f170944b5b1f8d49a69dbe517c6a2fe3f01f2be37d4cab8637ab6d9728537f"
@@ -117,7 +117,7 @@
       "sha256": "dee86417c6a1e411c986c052ea5d374f08c7d11c13a180a8649d4bec8cc2276a"
     },
     ".vowen/scripts/publish/publish-npm-journal.mts": {
-      "sha256": "ed02dc400281361f5a6f079a95dfc9fde59feb795eeebc48cac28052a2888c49"
+      "sha256": "9775f1cb9c376e5b41251a32df7ccae2133653a2e9c9cf1ecd5ee36183f499ba"
     },
     ".vowen/scripts/lint/oxlint-plugin.generated.mjs": {
       "sha256": "22890d2aa0b96ad75c47d56873245b6961407e3f994ef8b442cf5e26a4658023"

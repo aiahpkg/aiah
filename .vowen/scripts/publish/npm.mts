@@ -10,54 +10,63 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  writeFileSync,
-} from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
-import { parseArgs } from 'node:util'
 
 import {
+  applyManifestPlans,
   archivePublishNpmJournal,
+  discoverPublishablePackages,
   extractStageIds,
+  formatErrorMessage,
   isStageApprovalAuthError,
   npmPublishJournalPath,
+  parsePublishNpmArgs,
+  planManifestUpdates,
   readPublishNpmJournal,
+  resolveDefaultRepo,
   resolveDistTag,
   resolveNextVersion,
   writePublishNpmJournal,
 } from './publish-npm-journal.mts'
 import type {
+  ManifestWritePlan,
+  PublishNpmArgs,
   PublishNpmJournal,
   StagedPackage,
 } from './publish-npm-journal.mts'
 
 export {
   archivePublishNpmJournal,
+  discoverPublishablePackages,
   extractStageIds,
+  formatErrorMessage,
   isStageApprovalAuthError,
   npmPublishJournalPath,
+  parsePublishNpmArgs,
   readPublishNpmJournal,
+  resolveDefaultRepo,
   resolveDistTag,
   resolveNextVersion,
   writePublishNpmJournal,
 }
-export type { PublishNpmJournal, StagedPackage }
-
-export interface PublishNpmArgs {
-  releaseAs?: string | undefined
-  dryRun: boolean
-  json: boolean
-  repo: string
-  ref: string
-}
+export type { PublishNpmArgs, PublishNpmJournal, StagedPackage }
 
 export type PublishNpmVerdict = 'published' | 'dry-run' | 'awaiting-approval'
+
+interface ReleaseMutationState {
+  preBumpHead: string
+  originals: Map<string, string>
+  updatedPaths: string[]
+  stagedInGit: boolean
+  committed: boolean
+}
+
+const MAX_TRANSIENT_POLL_ERRORS = 3
+const MAX_REGISTRY_VERIFY_ATTEMPTS = 5
+const REPO_SLUG_RE = /^[^/\s]+\/[^/\s]+$/
 
 export interface PublishNpmResult {
   ok: boolean
@@ -167,243 +176,6 @@ function handleMetaArgs(
     return true
   }
   return false
-}
-
-export function resolveDefaultRepo(root = process.cwd()): string {
-  try {
-    const pkgPath = join(root, 'package.json')
-    if (existsSync(pkgPath)) {
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
-        repository?: string | { url?: string }
-      }
-      const rawUrl =
-        typeof pkg.repository === 'string'
-          ? pkg.repository
-          : pkg.repository?.url
-      if (rawUrl) {
-        const match = rawUrl.match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?$/)
-        if (match?.[1]) {
-          return match[1]
-        }
-      }
-    }
-  } catch {
-    // Fall back to git remote
-  }
-  try {
-    const url = execFileSync('git', ['config', '--get', 'remote.origin.url'], {
-      cwd: root,
-      encoding: 'utf8',
-    }).trim()
-    const match = url.match(/github\.com[:/]([^/]+\/[^/.]+)(?:\.git)?$/)
-    if (match?.[1]) {
-      return match[1]
-    }
-  } catch {
-    // Ignore
-  }
-  return ''
-}
-
-export function discoverPublishablePackages(
-  readText: (filePath: string) => string,
-  root = process.cwd(),
-): Array<{ path: string; name: string }> {
-  const candidates = ['package.json']
-  const packagesDir = join(root, 'packages')
-  if (existsSync(packagesDir)) {
-    for (const entry of readdirSync(packagesDir, {
-      withFileTypes: true,
-    }).toSorted((a, b) => a.name.localeCompare(b.name))) {
-      if (entry.isDirectory()) {
-        candidates.push(`packages/${entry.name}/package.json`)
-      }
-    }
-  }
-  const found: Array<{ path: string; name: string }> = []
-  for (const pkgPath of candidates) {
-    try {
-      const parsed = JSON.parse(readText(pkgPath)) as {
-        name?: string
-        private?: boolean
-      }
-      if (parsed.name && !parsed.private) {
-        found.push({ path: pkgPath, name: parsed.name })
-      }
-    } catch {
-      // Ignore missing or unreadable package.json
-    }
-  }
-  return found
-}
-
-export function parsePublishNpmArgs(argv: readonly string[]): PublishNpmArgs {
-  const args = argv.filter(arg => arg !== '--')
-  const { values } = parseArgs({
-    args,
-    options: {
-      'release-as': { type: 'string' },
-      'dry-run': { type: 'boolean', default: false },
-      json: { type: 'boolean', default: false },
-    },
-    allowPositionals: false,
-    strict: true,
-  })
-  return {
-    ...(values['release-as'] !== undefined
-      ? { releaseAs: values['release-as'] }
-      : {}),
-    dryRun: values['dry-run'],
-    json: values.json,
-    repo: resolveDefaultRepo(),
-    ref: 'main',
-  }
-}
-
-interface ManifestWritePlan {
-  path: string
-  original: string
-  next: string
-}
-
-interface ReleaseMutationState {
-  preBumpHead: string
-  originals: Map<string, string>
-  updatedPaths: string[]
-  stagedInGit: boolean
-  committed: boolean
-}
-
-const MAX_TRANSIENT_POLL_ERRORS = 3
-const MAX_REGISTRY_VERIFY_ATTEMPTS = 5
-const REPO_SLUG_RE = /^[^/\s]+\/[^/\s]+$/
-
-function detectJsonIndent(raw: string): string | number {
-  const match = /\r?\n([ \t]+)"/.exec(raw)
-  return match?.[1] ?? 2
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
-function extractStreamText(field: unknown): string {
-  if (typeof field === 'string') {
-    return field.trim()
-  }
-  if (Buffer.isBuffer(field)) {
-    return field.toString('utf8').trim()
-  }
-  return ''
-}
-
-export function formatErrorMessage(error: unknown): string {
-  const base = error instanceof Error ? error.message : String(error)
-  if (!error || typeof error !== 'object') {
-    return base
-  }
-  const rec = error as { stderr?: unknown; stdout?: unknown }
-  const details: string[] = []
-  for (const field of [rec.stderr, rec.stdout]) {
-    const text = extractStreamText(field)
-    if (text && !base.includes(text)) {
-      details.push(text)
-    }
-  }
-  return details.length > 0 ? `${base}\n${details.join('\n')}` : base
-}
-
-function readOptionalText(
-  deps: PublishNpmDeps,
-  filePath: string,
-): string | undefined {
-  try {
-    const content = deps.readText(filePath)
-    return typeof content === 'string' && content.trim().length > 0
-      ? content
-      : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function planManifestUpdates(
-  deps: PublishNpmDeps,
-  packages: Array<{ path: string; name: string }>,
-  nextVersion: string,
-): ManifestWritePlan[] {
-  const packageNames = new Set(packages.map(p => p.name))
-  const plans: ManifestWritePlan[] = []
-  for (const { path: pkgPath } of packages) {
-    const original = deps.readText(pkgPath)
-    const parsed: unknown = JSON.parse(original)
-    assert(
-      isPlainRecord(parsed),
-      `Invalid ${pkgPath}: expected a JSON object.`,
-    )
-    const pkg = parsed as {
-      version: string
-      dependencies?: Record<string, string>
-    }
-    let changed = pkg.version !== nextVersion
-    pkg.version = nextVersion
-    if (pkg.dependencies) {
-      for (const depName of Object.keys(pkg.dependencies)) {
-        const range = pkg.dependencies[depName]
-        if (
-          packageNames.has(depName) &&
-          typeof range === 'string' &&
-          !range.startsWith('workspace:') &&
-          range !== nextVersion
-        ) {
-          pkg.dependencies[depName] = nextVersion
-          changed = true
-        }
-      }
-    }
-    if (changed) {
-      const next = `${JSON.stringify(pkg, null, detectJsonIndent(original))}\n`
-      plans.push({ path: pkgPath, original, next })
-    }
-  }
-  const rawRelease = readOptionalText(deps, '.config/release.json')
-  if (rawRelease !== undefined) {
-    const parsedRelease: unknown = JSON.parse(rawRelease)
-    assert(
-      isPlainRecord(parsedRelease),
-      'Invalid .config/release.json: expected a JSON object.',
-    )
-    const releaseCfg = parsedRelease as {
-      tag?: string
-      [key: string]: unknown
-    }
-    const nextTag = `v${nextVersion}`
-    if (releaseCfg.tag !== nextTag) {
-      releaseCfg.tag = nextTag
-      plans.push({
-        path: '.config/release.json',
-        original: rawRelease,
-        next: `${JSON.stringify(releaseCfg, null, detectJsonIndent(rawRelease))}\n`,
-      })
-    }
-  }
-  return plans
-}
-
-function applyManifestPlans(
-  deps: PublishNpmDeps,
-  plans: readonly ManifestWritePlan[],
-  originals: Map<string, string>,
-): string[] {
-  const updatedPaths: string[] = []
-  for (const plan of plans) {
-    if (!originals.has(plan.path)) {
-      originals.set(plan.path, plan.original)
-    }
-    deps.writeText(plan.path, plan.next)
-    updatedPaths.push(plan.path)
-  }
-  return updatedPaths
 }
 
 function assertLocalGitGuards(

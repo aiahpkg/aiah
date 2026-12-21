@@ -1,14 +1,36 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import {
+interface CoverageBadgeAccumulate {
+  readonly BADGE_ASSET_PATH: string
+  readonly coverageBadgeRef: (
+    slug: string | undefined,
+    svg: string,
+    assetPath: string,
+    readmePath: string,
+  ) => string
+  readonly coverageBadgeSvg: (pct: number) => string
+  readonly resolveCoverageBadgeSlug: (root: string) => string | undefined
+  readonly updateReadmeCoverageBadge: (
+    readme: string,
+    picture: string,
+  ) => string
+}
+
+const accumulateSpecifier: string = existsSync(
+  new URL('./accumulate.mts', import.meta.url),
+)
+  ? './accumulate.mts'
+  : '../../../.config/coverage/accumulate.mts'
+
+const {
   BADGE_ASSET_PATH,
   coverageBadgeRef,
   coverageBadgeSvg,
   resolveCoverageBadgeSlug,
   updateReadmeCoverageBadge,
-} from '../../../.config/coverage/accumulate.mts'
+} = (await import(accumulateSpecifier)) as CoverageBadgeAccumulate
 
 export const SCRIPT_META = {
   describe: 'Generate or update the repository coverage SVG badge.',
