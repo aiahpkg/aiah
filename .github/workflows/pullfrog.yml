@@ -75,12 +75,12 @@ jobs:
         run: |
           curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA" | tar -xz --strip-components=1
           node scripts/ci/pullfrog-task.mts prepare-task
-      - if: inputs.review != ''
+      - if: inputs.review != '' || env.PULLFROG_CANARY == 'true'
         uses: ./.github/actions/setup-project
         with:
           mode: full
           pnpm: 'false'
-      - if: inputs.review == ''
+      - if: inputs.review == '' && env.PULLFROG_CANARY != 'true'
         uses: ./.github/actions/vowen/expose-actions-runtime
       - name: Prepare focused review context
         if: inputs.review != '' && (env.REVIEW_DIAGNOSTICS == 'true' || inputs.smoke || inputs.tool_smoke || env.PULLFROG_CANARY == 'true')

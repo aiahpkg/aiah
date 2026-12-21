@@ -1,3 +1,8 @@
+import { spawnSync } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { expect, it } from 'vitest'
 
 import {
@@ -423,5 +428,72 @@ it('accepts only string operations with literal patterns and arguments', () => {
     'value.replace(/x/g, "$&")',
   ]) {
     expect(accepts(expression)).toBe(false)
+  }
+})
+
+it('surfaces parser load errors instead of silently abstaining when rolldown/parseAst is missing or malformed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aiah-pullfrog-no-nm-'))
+  try {
+    const reviewDir = fileURLToPath(
+      new URL('../../../scripts/pullfrog/review', import.meta.url),
+    )
+    cpSync(reviewDir, join(dir, 'review'), { recursive: true })
+    const assertionUrl = pathToFileURL(
+      join(dir, 'review', 'assertion.mts'),
+    ).href
+    const verifyUrl = pathToFileURL(join(dir, 'review', 'verify.mts')).href
+    const env = { ...process.env }
+    delete env.NODE_PATH
+    const parseRun = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { parse } from ${JSON.stringify(assertionUrl)}; parse('export const x = 1', 'x.mjs')`,
+      ],
+      { cwd: dir, encoding: 'utf8', env },
+    )
+    expect(parseRun.status).not.toBe(0)
+    expect(parseRun.stderr).toContain('rolldown/parseAst')
+    expect(parseRun.stderr).toMatch(/MODULE_NOT_FOUND|Cannot find module/)
+
+    const verifyRun = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { jsResult } from ${JSON.stringify(verifyUrl)}; jsResult('value ?? 30', { value: 0 })`,
+      ],
+      { cwd: dir, encoding: 'utf8', env },
+    )
+    expect(verifyRun.status).not.toBe(0)
+    expect(verifyRun.stderr).toContain('rolldown/parseAst')
+    expect(verifyRun.stderr).toMatch(/MODULE_NOT_FOUND|Cannot find module/)
+
+    const brokenPkgDir = join(dir, 'node_modules', 'rolldown')
+    mkdirSync(brokenPkgDir, { recursive: true })
+    writeFileSync(
+      join(brokenPkgDir, 'package.json'),
+      JSON.stringify({
+        name: 'rolldown',
+        exports: { './parseAst': './parseAst.cjs' },
+      }),
+    )
+    writeFileSync(join(brokenPkgDir, 'parseAst.cjs'), 'module.exports = {}\n')
+    const malformedRun = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import { parse } from ${JSON.stringify(assertionUrl)}; parse('export const x = 1', 'x.mjs')`,
+      ],
+      { cwd: dir, encoding: 'utf8', env },
+    )
+    expect(malformedRun.status).not.toBe(0)
+    expect(malformedRun.stderr).toContain(
+      'Expected "rolldown/parseAst" to export a parseAst function.',
+    )
+  } finally {
+    rmSync(dir, { force: true, recursive: true })
   }
 })

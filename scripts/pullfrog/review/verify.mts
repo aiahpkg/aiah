@@ -11,8 +11,8 @@ import {
   fromString,
   identifier,
   literal,
+  loadParseAst,
   numericOperation,
-  parseAstLazy,
   singleSpreadOperand,
   spreadOperand,
 } from './assertion.mts'
@@ -507,8 +507,9 @@ export function evaluate(
 }
 
 export function jsResult(source: string, bindings: object): unknown {
+  const parseAst = loadParseAst()
   try {
-    const program = parseAstLazy('(' + source + '\n)')
+    const program = parseAst('(' + source + '\n)')
     const statement = program.body[0]
     if (
       program.body.length === 1 &&

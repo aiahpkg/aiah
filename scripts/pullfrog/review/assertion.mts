@@ -2,19 +2,26 @@ import { createRequire } from 'node:module'
 import { posix } from 'node:path'
 import type { parseAst as ParseAst } from 'rolldown/parseAst'
 
-let cachedParseAst: typeof ParseAst | undefined
-export function parseAstLazy(...args: Parameters<typeof ParseAst>) {
-  if (!cachedParseAst) {
-    cachedParseAst = (
-      createRequire(import.meta.url)('rolldown/parseAst') as {
-        parseAst: typeof ParseAst
-      }
-    ).parseAst
-  }
-  return cachedParseAst(...args)
-}
 import { arrayOperation } from './array-operation.mts'
 import { literalInteger, stringOperation } from './string-operation.mts'
+
+let cachedParseAst: typeof ParseAst | undefined
+export function loadParseAst(): typeof ParseAst {
+  if (!cachedParseAst) {
+    const loaded = (
+      createRequire(import.meta.url)('rolldown/parseAst') as {
+        parseAst?: unknown
+      }
+    )?.parseAst
+    if (typeof loaded !== 'function') {
+      throw new TypeError(
+        'Expected "rolldown/parseAst" to export a parseAst function.',
+      )
+    }
+    cachedParseAst = loaded as typeof ParseAst
+  }
+  return cachedParseAst
+}
 
 type AstNode = { type: string; [key: string]: unknown }
 type Program = ReturnType<typeof ParseAst>
@@ -237,6 +244,7 @@ export function safeExpression(
 }
 
 export function parse(source: string, filename: string): Program | undefined {
+  const parseAst = loadParseAst()
   const lang = filename.endsWith('.tsx')
     ? 'tsx'
     : filename.endsWith('.jsx')
@@ -245,7 +253,7 @@ export function parse(source: string, filename: string): Program | undefined {
         ? 'ts'
         : 'js'
   try {
-    return parseAstLazy(source, { lang }, filename)
+    return parseAst(source, { lang }, filename)
   } catch {
     return undefined
   }

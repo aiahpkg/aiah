@@ -97,6 +97,48 @@ it('keeps arbitrary task text out of the dispatch input and denies PR writes', (
   }
 })
 
+it('installs full project dependencies for Pullfrog canary runs as well as focused reviews', () => {
+  const workflow = parse(
+    readFileSync(
+      new URL('../../../../.github/workflows/pullfrog.yml', import.meta.url),
+      'utf8',
+    ),
+  )
+  const steps = workflow.jobs.pullfrog.steps as Array<{
+    name?: string
+    uses?: string
+    if?: string
+    with?: Record<string, string>
+  }>
+  const fetchSnapshotIndex = steps.findIndex(
+    step => step.name === 'Fetch repository snapshot and prepare task',
+  )
+  const setupProjectIndex = steps.findIndex(
+    step => step.uses === './.github/actions/setup-project',
+  )
+  const reviewCanaryIndex = steps.findIndex(
+    step => step.name === 'Verify synthetic review canary',
+  )
+  expect(fetchSnapshotIndex).toBeGreaterThan(-1)
+  expect(setupProjectIndex).toBeGreaterThan(fetchSnapshotIndex)
+  expect(reviewCanaryIndex).toBeGreaterThan(setupProjectIndex)
+
+  const setupProject = steps[setupProjectIndex]
+  expect(setupProject?.if).toBe(
+    "inputs.review != '' || env.PULLFROG_CANARY == 'true'",
+  )
+  expect(setupProject?.with).toEqual(
+    expect.objectContaining({ mode: 'full', pnpm: 'false' }),
+  )
+
+  const exposeRuntime = steps.find(
+    step => step.uses === './.github/actions/vowen/expose-actions-runtime',
+  )
+  expect(exposeRuntime?.if).toBe(
+    "inputs.review == '' && env.PULLFROG_CANARY != 'true'",
+  )
+})
+
 it('runs the actual review workflow and shows only the committed regression in its summary', async () => {
   const cwd = mkdtempSync(join(tmpdir(), 'aiah-review-boundary-'))
   const requested: string[] = []
