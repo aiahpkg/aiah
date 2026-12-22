@@ -13,7 +13,7 @@ export {
   renderFormula,
   SCRIPT_META,
   verifyPublishedRelease,
-} from '../.vowen/scripts/publish/brew.mts'
+} from '../.pulk/scripts/publish/brew.mts'
 export type {
   DispatchPublishBrewDeps,
   DispatchPublishBrewOptions,
@@ -27,4 +27,4 @@ export type {
   PublishedReleaseInfo,
   TapImmutabilityInput,
   TapImmutabilityVerdict,
-} from '../.vowen/scripts/publish/brew.mts'
+} from '../.pulk/scripts/publish/brew.mts'

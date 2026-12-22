@@ -11,7 +11,7 @@ import path from 'node:path'
 import { REPO_ROOT } from '../../paths/root.mts'
 import type { CodifyCheckResult } from './types.mts'
 
-export const SNIPPETS_LOCK_PATH = '.vowen/snippets.lock.json'
+export const SNIPPETS_LOCK_PATH = '.pulk/snippets.lock.json'
 const SHA256_RE = /^[0-9a-f]{64}$/
 
 interface SnippetsLockFile {
@@ -124,15 +124,15 @@ function verifySnippetsLockEntries(
 export function checkSnippetsLockSync(root = REPO_ROOT): CodifyCheckResult {
   const lockPath = path.resolve(root, SNIPPETS_LOCK_PATH)
   if (!existsSync(lockPath)) {
-    const hasVowenScripts = existsSync(path.resolve(root, '.vowen/scripts'))
+    const hasPulkScripts = existsSync(path.resolve(root, '.pulk/scripts'))
     return {
       id: 'snippets-lock-sync',
-      ok: !hasVowenScripts,
-      summary: hasVowenScripts
+      ok: !hasPulkScripts,
+      summary: hasPulkScripts
         ? `Missing ${SNIPPETS_LOCK_PATH}.`
-        : 'No .vowen/snippets.lock.json present; skipped.',
-      errors: hasVowenScripts
-        ? [`Missing ${SNIPPETS_LOCK_PATH} while .vowen/scripts/ is present.`]
+        : 'No .pulk/snippets.lock.json present; skipped.',
+      errors: hasPulkScripts
+        ? [`Missing ${SNIPPETS_LOCK_PATH} while .pulk/scripts/ is present.`]
         : [],
     }
   }

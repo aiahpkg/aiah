@@ -17,7 +17,7 @@ const CORE_MANIFEST_EXACT = new Set([
   '.gitmodules',
   '.oxfmtrc.json',
   '.oxlintrc.json',
-  '.vowen/snippets.lock.json',
+  '.pulk/snippets.lock.json',
 ])
 
 const CORE_MANIFEST_PREFIXES = [
@@ -57,7 +57,7 @@ export function isCodifyGovernedFile(relPath: string): boolean {
       normalized.endsWith('.mts')) ||
     (normalized.startsWith('scripts/') && normalized.endsWith('.mts')) ||
     (normalized.startsWith('test/scripts/') && normalized.endsWith('.mts')) ||
-    (normalized.startsWith('.vowen/scripts/') && normalized.endsWith('.mts')) ||
+    (normalized.startsWith('.pulk/scripts/') && normalized.endsWith('.mts')) ||
     normalized.startsWith('scripts/boot/metal/kernel/')
   )
 }

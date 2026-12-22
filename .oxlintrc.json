@@ -2,7 +2,7 @@
   "plugins": ["typescript", "unicorn", "import"],
   "jsPlugins": [
     "oxlint-plugin-slimdeer",
-    "./.vowen/scripts/lint/oxlint-plugin.generated.mjs"
+    "./.pulk/scripts/lint/oxlint-plugin.generated.mjs"
   ],
   "categories": {
     "correctness": "error",
@@ -119,11 +119,11 @@
     "unicorn/numeric-separators-style": "error",
     "unicorn/prefer-node-protocol": "error",
     "unicorn/prefer-spread": "off",
-    "vowen/no-dynamic-codegen": "error"
+    "pulk/no-dynamic-codegen": "error"
   },
   "ignorePatterns": [
     ".config/**",
-    ".vowen/**",
+    ".pulk/**",
     "patches/**",
     "src/schemas/generated/**",
     "upstream/**"

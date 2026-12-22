@@ -10,7 +10,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { parseArgs, promisify } from 'node:util'
 
-import { scriptAliasProblems } from '../.vowen/scripts/repository/aliases.mts'
+import { scriptAliasProblems } from '../.pulk/scripts/repository/aliases.mts'
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptCategory, ScriptMeta } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
@@ -169,7 +169,7 @@ const VALID_CATEGORIES = new Set<ScriptCategory>([
   'ship',
   'test',
   'util',
-  'vowen',
+  'pulk',
 ])
 
 const CATEGORY_ORDER: readonly ScriptCategory[] = [
@@ -179,7 +179,7 @@ const CATEGORY_ORDER: readonly ScriptCategory[] = [
   'bench',
   'perf',
   'release',
-  'vowen',
+  'pulk',
   'setup',
   'catalog',
   'bot',
@@ -196,7 +196,7 @@ const CATEGORY_LABELS: Record<ScriptCategory, string> = {
   bench: 'Benchmark',
   perf: 'Performance',
   release: 'Release & Publish',
-  vowen: 'Vowen',
+  pulk: 'Pulk',
   setup: 'Setup & Hooks',
   catalog: 'Script Catalog',
   bot: 'Bot Automation',
@@ -302,7 +302,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'release',
     action: 'Preflight npm publish',
     description:
-      'Run Vowen local npm publish preflight against .config/publish.json and package.json.',
+      'Run Pulk local npm publish preflight against .config/publish.json and package.json.',
     tags: ['publish', 'npm', 'preflight', 'check'],
     supportsJson: true,
   },
@@ -375,7 +375,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'setup',
     action: 'Verify local dev environment',
     description:
-      'Read-only preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../vowen checkout.',
+      'Read-only preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../pulk checkout.',
     tags: ['doctor', 'preflight', 'env', 'node', 'pnpm', 'gh', 'npm', 'hooks'],
     supportsJson: true,
   },
@@ -407,8 +407,8 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
   },
   fuzz: {
     category: 'test',
-    action: 'Run Vowen fuzz lane',
-    description: 'Run the configured coverage-guided fuzz suite via Vowen.',
+    action: 'Run Pulk fuzz lane',
+    description: 'Run the configured coverage-guided fuzz suite via Pulk.',
     tags: ['fuzz', 'vitiate', 'property'],
     supportsJson: true,
   },
@@ -475,7 +475,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'release',
     action: 'Approve staged npm releases',
     description:
-      'Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.',
+      'Approve pending staged npm releases from .cache/pulk/npm-publish/journal.json with interactive 2FA stdio.',
     tags: ['npm', 'approve', 'stage', 'publish', '2fa', 'journal'],
     supportsJson: true,
   },
@@ -483,7 +483,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'release',
     action: 'Reject staged npm releases',
     description:
-      'Reject pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive stdio, clean 401 guidance, and journal archiving/clearing.',
+      'Reject pending staged npm releases from .cache/pulk/npm-publish/journal.json with interactive stdio, clean 401 guidance, and journal archiving/clearing.',
     tags: ['npm', 'reject', 'stage', 'publish', 'abort', 'journal'],
     supportsJson: true,
     mutates: true,
@@ -692,16 +692,16 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     supportsJson: true,
   },
   update: {
-    category: 'vowen',
+    category: 'pulk',
     action: 'Run gated update stages',
     description:
-      'Run gated dependency and Vowen update stages (supports --dry-run and --json).',
-    tags: ['update', 'vowen', 'dependencies', 'upgrade'],
+      'Run gated dependency and Pulk update stages (supports --dry-run and --json).',
+    tags: ['update', 'pulk', 'dependencies', 'upgrade'],
     supportsJson: true,
     mutates: true,
   },
   'update:pins': {
-    category: 'vowen',
+    category: 'pulk',
     action: 'Check/update submodule pins',
     description:
       'Check, update, or initialize pinned upstream reference submodules.',
@@ -709,28 +709,28 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     supportsJson: true,
     mutates: true,
   },
-  'vowen:diff': {
-    category: 'vowen',
-    action: 'Check Vowen script drift',
+  'pulk:diff': {
+    category: 'pulk',
+    action: 'Check Pulk script drift',
     description:
-      'Diff local .vowen/scripts against the adjacent Vowen checkout to detect drift.',
-    tags: ['vowen', 'diff', 'drift', 'sync', 'check'],
+      'Diff local .pulk/scripts against the adjacent Pulk checkout to detect drift.',
+    tags: ['pulk', 'diff', 'drift', 'sync', 'check'],
     supportsJson: true,
   },
-  'vowen:plan': {
-    category: 'vowen',
-    action: 'Preview Vowen sync plan',
+  'pulk:plan': {
+    category: 'pulk',
+    action: 'Preview Pulk sync plan',
     description:
-      'Preview pending Vowen repository command updates without modifying files.',
-    tags: ['vowen', 'plan', 'sync', 'preview'],
+      'Preview pending Pulk repository command updates without modifying files.',
+    tags: ['pulk', 'plan', 'sync', 'preview'],
     supportsJson: true,
   },
-  'vowen:sync': {
-    category: 'vowen',
-    action: 'Apply Vowen command sync',
+  'pulk:sync': {
+    category: 'pulk',
+    action: 'Apply Pulk command sync',
     description:
-      'Apply reviewed Vowen repository/commands updates into the repository.',
-    tags: ['vowen', 'sync', 'inline', 'apply'],
+      'Apply reviewed Pulk repository/commands updates into the repository.',
+    tags: ['pulk', 'sync', 'inline', 'apply'],
     supportsJson: true,
     mutates: true,
   },
@@ -965,8 +965,8 @@ const NAME_CATEGORY_PREFIXES: ReadonlyArray<readonly [string, ScriptCategory]> =
     ['test', 'test'],
     ['fuzz', 'test'],
     ['coverage', 'test'],
-    ['vowen', 'vowen'],
-    ['update', 'vowen'],
+    ['pulk', 'pulk'],
+    ['update', 'pulk'],
     ['publish', 'release'],
     ['release', 'release'],
     ['npm:', 'release'],
@@ -1922,7 +1922,7 @@ function verifyPackageScriptTargets(
     if (
       target.startsWith('scripts/') ||
       target.startsWith('test/scripts/') ||
-      target.startsWith('.vowen/scripts/')
+      target.startsWith('.pulk/scripts/')
     ) {
       const meta = extractStaticScriptMeta(readFileSync(fullTarget, 'utf8'))
       if (!meta?.describe) {
@@ -2199,7 +2199,7 @@ export const SCRIPT_META: ScriptMeta = {
     '  --find <query>      Rank recipes and scripts matching a natural-language intent or keyword',
     '  --run <recipe-id>   Execute a recipe from .config/script-recipes.json step-by-step (fail-fast)',
     '  --dry-run           With --run, print the ordered recipe steps without executing them',
-    '  --category <name>   Filter scripts by category (check, test, build, release, vowen, setup, bot, metal, ...)',
+    '  --category <name>   Filter scripts by category (check, test, build, release, pulk, setup, bot, metal, ...)',
     '  --json              Emit machine-readable JSON catalog (schemaVersion 2) or search/run/check results',
     '  --check             Run subprocess --describe --json smoke tests across every self-describing script',
     '  --sync-docs         Regenerate AGENTS.md lookup table and .config/scripts-catalog.md',

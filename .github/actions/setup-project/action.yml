@@ -10,7 +10,7 @@ inputs:
     required: false
     default: 'true'
   extra-cache-key:
-    description: Optional extra Vowen cache key to restore in parallel with Node and node_modules
+    description: Optional extra Pulk cache key to restore in parallel with Node and node_modules
     required: false
     default: ''
   extra-cache-paths:
@@ -24,7 +24,7 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: ./.github/actions/vowen/expose-actions-runtime
+    - uses: ./.github/actions/pulk/expose-actions-runtime
     - id: caches
       shell: bash
       env:

@@ -448,7 +448,7 @@ function inspectJournal(root: string): {
   const journalPath = path.join(
     root,
     '.cache',
-    'vowen',
+    'pulk',
     'npm-publish',
     'journal.json',
   )

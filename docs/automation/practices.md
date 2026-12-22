@@ -38,4 +38,4 @@ The verified run reported 5 passing cases, 75 expected failures, and no unexpect
 | Lockstep assistance                      | Validate evidence, restrict edits, construct patches, and reject invalid proposals.       | Bounded proposal generation.                           |
 | Conversation comparisons                 | Alternate retained and replay sessions with identical history and validate each response. | Live generation, with failures retained in the report. |
 
-Vowen manages shared repository commands and quality configuration. Project-specific workflows remain in this repository.
+Pulk manages shared repository commands and quality configuration. Project-specific workflows remain in this repository.

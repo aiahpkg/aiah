@@ -19,7 +19,7 @@ export type ScriptCategory =
   | 'ship'
   | 'test'
   | 'util'
-  | 'vowen'
+  | 'pulk'
 
 export interface ScriptMeta {
   readonly name?: string | undefined

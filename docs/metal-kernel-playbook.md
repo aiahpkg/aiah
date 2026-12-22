@@ -2,7 +2,7 @@
 
 ## Mission & North Star
 
-**Goal:** Minimize end-to-end CI turnaround time and runner cost for real user workflows — **Pullfrog PR reviews, automated dependency updates, and Vowen repository automation** — using **Aiah** on **default, free-tier Linux CI runners** (`ubuntu-24.04`, 4 vCPUs, no GPUs, no custom runners, no paid API keys).
+**Goal:** Minimize end-to-end CI turnaround time and runner cost for real user workflows — **Pullfrog PR reviews, automated dependency updates, and Pulk repository automation** — using **Aiah** on **default, free-tier Linux CI runners** (`ubuntu-24.04`, 4 vCPUs, no GPUs, no custom runners, no paid API keys).
 
 Every optimization in this playbook exists to serve that user path:
 

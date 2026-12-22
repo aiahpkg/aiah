@@ -54,7 +54,7 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/prepare-gemma' '*/.vowen' '*/scripts' '*/src' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/prepare-gemma' '*/.pulk' '*/scripts' '*/src' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
       - id: gemma
         uses: ./.github/actions/prepare-gemma
@@ -97,9 +97,9 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/scripts' '*/src' '*/.vowen' '*/.github/actions/vowen' '*/package.json'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/scripts' '*/src' '*/.pulk' '*/.github/actions/pulk' '*/package.json'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Fetch, build KVM, fuzz ELF loader, and run the pinned metal guest
         env:
           AIAH_GHCR_TOKEN: ${{ github.token }}
@@ -133,9 +133,9 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/test/integration/metal' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/pulk' '*/.pulk' '*/scripts' '*/patches' '*/src' '*/test/integration/metal' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
           bash scripts/boot/metal/ci/steps/prewarm-node.sh </dev/null >/dev/null 2>&1 &
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Prepare virtualization, caches, release guest, and optional reference server
         if: inputs.sweep == 'publish-metal'
         env:
@@ -221,8 +221,8 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/pulk' '*/.pulk' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Build aiah-kvm, MoE guest ELF, extract llama-server, and fetch OLMoE-1B-7B GGUF
         env:
           TOKEN: ${{ github.token }}
@@ -253,8 +253,8 @@ jobs:
           GITHUB_REPO_PRIVATE: ${{ github.event.repository.private }}
         shell: bash
         run: |
-          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/vowen' '*/.vowen' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+          if [[ ${GITHUB_REPO_PRIVATE:-false} == true ]]; then curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; else curl -fsSL "https://codeload.github.com/$GITHUB_REPOSITORY/tar.gz/$GITHUB_SHA" 2>/dev/null || curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY/tarball/$GITHUB_SHA"; fi | tar -xz --strip-components=1 --wildcards '*/.github/actions/pulk' '*/.pulk' '*/scripts' '*/patches' '*/src' '*/LICENSE' '*/package.json' '*/pnpm-lock.yaml' '*/pnpm-workspace.yaml'
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Build aiah-kvm, Gemma 4 guest ELF, extract llama-server, and fetch Gemma 4 E2B GGUF
         env:
           TOKEN: ${{ github.token }}

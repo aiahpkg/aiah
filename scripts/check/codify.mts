@@ -203,7 +203,7 @@ function parseOnlyIds(raw: string | undefined): CodifyCheckId[] | undefined {
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Enforce all 17 Aiah codify guardrails (weight & runtime pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows/actions, hooks integrity, sibling ISA parity, shell script hygiene, patch contracts, compiled schemas, and Vowen snippets lock).',
+    'Enforce all 17 Aiah codify guardrails (weight & runtime pins, release sync, formatter guards, lockfile sync, API sync, Actions SHA pins, coverage badges, catalog, script-meta, bot config, thin workflows/actions, hooks integrity, sibling ISA parity, shell script hygiene, patch contracts, compiled schemas, and Pulk snippets lock).',
   help: [
     'Usage: pnpm run check:codify [--only <id[,id...]>] [--fix [--dry-run]] [--staged] [--diff-base <ref>] [--list|--list-checks] [--json]',
     '',
@@ -218,7 +218,7 @@ export const SCRIPT_META: ScriptMeta = {
     '  lockfile-sync         Verify package.json, pnpm-workspace.yaml catalog, and pnpm-lock.yaml match',
     '  api-sync              Verify bidirectional src/ <-> docs/api.md sync, Aiah env naming, and staged/PR diff coupling',
     '  actions-sha-pin       Verify all external GitHub Actions are pinned to 40-char commit SHAs',
-    '  coverage-badges       Verify Vowen-aligned coverage SVG badges and README raw-GitHub markup',
+    '  coverage-badges       Verify Pulk-aligned coverage SVG badges and README raw-GitHub markup',
     '  catalog-sync          Verify package.json scripts, SCRIPT_META, AGENTS.md, and .config/scripts-catalog.md',
     '  script-meta-coverage  Verify all runnable CLI entrypoints under scripts/ use runMain, define static SCRIPT_META + mutates, and have valid relative imports',
     '  bot-config-sync       Validate .config/aiah-bot.json against schema and package.json scripts',
@@ -228,7 +228,7 @@ export const SCRIPT_META: ScriptMeta = {
     '  shell-scripts-audit   Audit shell scripts for shebangs, strict error policy, LF endings, and bash -n syntax',
     '  patch-contracts       Audit pnpm-workspace.yaml patchedDependencies comments, unified diff integrity, and zero orphaned patches',
     '  schemas-sync          Verify 1:1 schemas/*.json <-> src/schemas/generated/*.compiled.{mjs,d.mts} parity, ata verify, and zero dynamic codegen',
-    '  snippets-lock-sync    Verify every SHA-256 hash in .vowen/snippets.lock.json matches its file on disk',
+    '  snippets-lock-sync    Verify every SHA-256 hash in .pulk/snippets.lock.json matches its file on disk',
   ].join('\n'),
   category: 'check',
   tags: [

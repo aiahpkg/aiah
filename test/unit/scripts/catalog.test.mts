@@ -211,8 +211,8 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     for (const expected of [
       'check:codify',
       'scripts',
-      'vowen:plan',
-      'vowen:sync',
+      'pulk:plan',
+      'pulk:sync',
       'npm:approve',
       'npm:staged',
       'publish:npm:minor',
@@ -242,8 +242,8 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       'check:release',
       'typecheck',
       'typecheck:scripts',
-      'vowen:plan',
-      'vowen:sync',
+      'pulk:plan',
+      'pulk:sync',
       'setup:hooks',
       'update',
     ]) {
@@ -259,7 +259,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
 
     for (const mutatingId of [
       'update',
-      'vowen:sync',
+      'pulk:sync',
       'codify:new',
       'build:sea',
       'coverage:badge',
@@ -283,7 +283,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       'check:codify',
       'lint',
       'format:check',
-      'vowen:plan',
+      'pulk:plan',
       'release:status',
       'npm:staged',
       'metal:audit',
@@ -315,7 +315,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       ['push and watch ci', 'push-and-watch-ci'],
       ['verify bot live', 'verify-bot-live'],
       ['update metal weights', 'update-metal-weights'],
-      ['sync vowen', 'sync-vowen'],
+      ['sync pulk', 'sync-pulk'],
     ]
     for (const [intent, expectedId] of cases) {
       const matched = findScriptRecipes(recipes, intent)
@@ -394,10 +394,10 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     ).toBe(true)
   })
 
-  it('enforces first-class --json and --dry-run --json contracts across commands.mts, vowen.mts, setup-hooks.mts, and brew.mts', () => {
+  it('enforces first-class --json and --dry-run --json contracts across commands.mts, pulk.mts, setup-hooks.mts, and brew.mts', () => {
     const commandsScript = path.join(
       REPO_ROOT,
-      '.vowen/scripts/repository/commands.mts',
+      '.pulk/scripts/repository/commands.mts',
     )
     for (const [task, extraArgs, expectedVerdict] of [
       ['check:publish', ['--json'], 'pass'],
@@ -426,11 +426,11 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       expect(parsed.errors).toEqual([])
     }
 
-    // vowen:sync --dry-run --json returns structured dry-run payload.
-    const vowenRes = spawnSync(
+    // pulk:sync --dry-run --json returns structured dry-run payload.
+    const pulkRes = spawnSync(
       process.execPath,
       [
-        path.join(REPO_ROOT, 'scripts/vowen.mts'),
+        path.join(REPO_ROOT, 'scripts/pulk.mts'),
         'inline',
         'repository/commands',
         '--apply',
@@ -439,8 +439,8 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
-    expect(vowenRes.status).toBe(0)
-    expect(JSON.parse(vowenRes.stdout)).toMatchObject({
+    expect(pulkRes.status).toBe(0)
+    expect(JSON.parse(pulkRes.stdout)).toMatchObject({
       ok: true,
       verdict: 'dry-run',
       dryRun: true,
@@ -470,12 +470,12 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
 
     // brew.mts setup subcommand delegates to the installed ./setup-brew.mts helper and fails gracefully with structured JSON on invalid args.
     expect(
-      existsSync(path.join(REPO_ROOT, '.vowen/scripts/publish/setup-brew.mts')),
+      existsSync(path.join(REPO_ROOT, '.pulk/scripts/publish/setup-brew.mts')),
     ).toBe(true)
     const brewSetup = spawnSync(
       process.execPath,
       [
-        path.join(REPO_ROOT, '.vowen/scripts/publish/brew.mts'),
+        path.join(REPO_ROOT, '.pulk/scripts/publish/brew.mts'),
         'setup',
         '--mode',
         'invalid',
@@ -504,8 +504,8 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     const lawAliasMatches = findCatalogEntries(entries, 'weight pin law')
     expect(lawAliasMatches[0]?.entry.id).toBe('check:codify')
 
-    const vowenMatches = findCatalogEntries(entries, 'vowen sync')
-    expect(vowenMatches[0]?.entry.id).toBe('vowen:sync')
+    const pulkMatches = findCatalogEntries(entries, 'pulk sync')
+    expect(pulkMatches[0]?.entry.id).toBe('pulk:sync')
 
     const stagedMatches = findCatalogEntries(entries, 'staged npm')
     expect(stagedMatches[0]?.entry.id).toBe('npm:staged')
@@ -611,11 +611,11 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     ).toBe(true)
   })
 
-  it('spawns catalog.mts, codify.mts, vowen.mts, and setup-actions.mts CLI entrypoints cleanly', () => {
+  it('spawns catalog.mts, codify.mts, pulk.mts, and setup-actions.mts CLI entrypoints cleanly', () => {
     for (const rel of [
       'scripts/catalog.mts',
       'scripts/check/codify.mts',
-      'scripts/vowen.mts',
+      'scripts/pulk.mts',
       'scripts/setup-actions.mts',
     ]) {
       const res = spawnSync(
@@ -692,7 +692,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     )
   })
 
-  it('handles pnpm "--" separators and structured --json error envelopes across setup, vowen, badge, and commands wrappers', () => {
+  it('handles pnpm "--" separators and structured --json error envelopes across setup, pulk, badge, and commands wrappers', () => {
     // 1. setup-hooks.mts invoked the exact way `pnpm run setup:hooks -- --dry-run --json` calls it.
     const hooksRes = spawnSync(
       process.execPath,
@@ -716,11 +716,11 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     expect(hooksJson.verdict).toBe('dry-run')
     expect(hooksJson.hooksPath).toBe('.git-hooks')
 
-    // 2. vowen.mts invoked the exact way `pnpm run vowen:sync -- --dry-run --json` calls it -> no stray '--'.
-    const vowenRes = spawnSync(
+    // 2. pulk.mts invoked the exact way `pnpm run pulk:sync -- --dry-run --json` calls it -> no stray '--'.
+    const pulkRes = spawnSync(
       process.execPath,
       [
-        path.join(REPO_ROOT, 'scripts/vowen.mts'),
+        path.join(REPO_ROOT, 'scripts/pulk.mts'),
         'inline',
         'repository/commands',
         '--apply',
@@ -730,19 +730,19 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
       ],
       { cwd: REPO_ROOT, encoding: 'utf8' },
     )
-    expect(vowenRes.status, vowenRes.stderr).toBe(0)
-    const vowenJson = JSON.parse(vowenRes.stdout) as {
+    expect(pulkRes.status, pulkRes.stderr).toBe(0)
+    const pulkJson = JSON.parse(pulkRes.stdout) as {
       ok: boolean
       plannedCommand: string[]
     }
-    expect(vowenJson.ok).toBe(true)
-    expect(vowenJson.plannedCommand).not.toContain('--')
+    expect(pulkJson.ok).toBe(true)
+    expect(pulkJson.plannedCommand).not.toContain('--')
 
     // 3. coverage/badge.mts --json failure emits valid JSON instead of uncaught stack trace.
     const badgeFail = spawnSync(
       process.execPath,
       [
-        path.join(REPO_ROOT, '.vowen/scripts/coverage/badge.mts'),
+        path.join(REPO_ROOT, '.pulk/scripts/coverage/badge.mts'),
         '--',
         '/nonexistent-coverage-summary.json',
         '--json',
@@ -806,7 +806,7 @@ describe('scripts/catalog.mts repository script catalog and completeness', () =>
     )
     const commandsScript = path.join(
       REPO_ROOT,
-      '.vowen/scripts/repository/commands.mts',
+      '.pulk/scripts/repository/commands.mts',
     )
     const updateRes = spawnSync(
       process.execPath,

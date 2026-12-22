@@ -37,7 +37,7 @@
         {
           "scriptId": "check:publish",
           "command": "pnpm run check:publish -- --json",
-          "note": "Run Vowen local npm publish preflight"
+          "note": "Run Pulk local npm publish preflight"
         },
         {
           "scriptId": "publish:npm",
@@ -187,26 +187,26 @@
       ]
     },
     {
-      "id": "sync-vowen",
-      "title": "Sync Vowen repository commands",
-      "description": "Preview pending Vowen updates, apply repository command sync, and verify all codify + repo checks pass.",
+      "id": "sync-pulk",
+      "title": "Sync Pulk repository commands",
+      "description": "Preview pending Pulk updates, apply repository command sync, and verify all codify + repo checks pass.",
       "intents": [
-        "sync vowen",
-        "update vowen commands",
-        "vowen plan and sync",
-        "upgrade vowen",
-        "vowen update"
+        "sync pulk",
+        "update pulk commands",
+        "pulk plan and sync",
+        "upgrade pulk",
+        "pulk update"
       ],
       "steps": [
         {
-          "scriptId": "vowen:plan",
-          "command": "pnpm run vowen:plan -- --json",
-          "note": "Preview pending Vowen repository command updates without writing"
+          "scriptId": "pulk:plan",
+          "command": "pnpm run pulk:plan -- --json",
+          "note": "Preview pending Pulk repository command updates without writing"
         },
         {
-          "scriptId": "vowen:sync",
-          "command": "pnpm run vowen:sync",
-          "note": "Apply reviewed Vowen repository/commands updates"
+          "scriptId": "pulk:sync",
+          "command": "pnpm run pulk:sync",
+          "note": "Apply reviewed Pulk repository/commands updates"
         },
         {
           "scriptId": "check:codify",
@@ -269,7 +269,7 @@
         {
           "scriptId": "doctor",
           "command": "pnpm run doctor -- --json",
-          "note": "Verify local node, pnpm, gh/npm auth, git hooks, and sibling ../vowen checkout"
+          "note": "Verify local node, pnpm, gh/npm auth, git hooks, and sibling ../pulk checkout"
         },
         {
           "scriptId": "check:codify",
@@ -423,29 +423,29 @@
         {
           "scriptId": "check:codify",
           "command": "pnpm run check:codify -- --only coverage-badges --json",
-          "note": "Verify Vowen-aligned SVG badges and README hashes"
+          "note": "Verify Pulk-aligned SVG badges and README hashes"
         }
       ]
     },
     {
-      "id": "check-vowen-drift",
-      "title": "Check Vowen script drift & preview sync",
-      "description": "Diff local .vowen/scripts against the adjacent Vowen checkout and preview any pending command updates.",
+      "id": "check-pulk-drift",
+      "title": "Check Pulk script drift & preview sync",
+      "description": "Diff local .pulk/scripts against the adjacent Pulk checkout and preview any pending command updates.",
       "intents": [
-        "check vowen drift",
-        "vowen diff",
-        "compare vowen scripts"
+        "check pulk drift",
+        "pulk diff",
+        "compare pulk scripts"
       ],
       "steps": [
         {
-          "scriptId": "vowen:diff",
-          "command": "pnpm run vowen:diff -- --json",
-          "note": "Compare local .vowen/scripts/**/*.mts against ../vowen"
+          "scriptId": "pulk:diff",
+          "command": "pnpm run pulk:diff -- --json",
+          "note": "Compare local .pulk/scripts/**/*.mts against ../pulk"
         },
         {
-          "scriptId": "vowen:plan",
-          "command": "pnpm run vowen:plan -- --json",
-          "note": "Preview pending Vowen repository command sync plan"
+          "scriptId": "pulk:plan",
+          "command": "pnpm run pulk:plan -- --json",
+          "note": "Preview pending Pulk repository command sync plan"
         }
       ]
     },

@@ -153,7 +153,7 @@ caches_restore_pid=$!
             },
           });
         })().catch(err => { console.error(err); process.exit(1); });
-      ' && chmod 0755 dist/metal-serve.mjs && node .vowen/scripts/cache/save.mts --key "$serve_bundle_key" --path dist || true
+      ' && chmod 0755 dist/metal-serve.mjs && node .pulk/scripts/cache/save.mts --key "$serve_bundle_key" --path dist || true
     fi
     rm -rf -- "$rd_tmp"
   fi
@@ -206,7 +206,7 @@ kvm_pid=$!
     mkdir -p "$tok_dir"
     fast_built=false
     libs_out=$(mktemp)
-    GITHUB_OUTPUT="$libs_out" node .vowen/scripts/cache/restore.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true
+    GITHUB_OUTPUT="$libs_out" node .pulk/scripts/cache/restore.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true
     libs_hit=$(awk -F= '$1 == "cache-hit" { print $2 }' "$libs_out" | tail -n 1)
     rm -f "$libs_out"
     if [[ "${libs_hit:-false}" == "true" && -f "$llama_libs_dir/build-main.sh" && -f "$llama_libs_dir/LICENSE-llama" ]]; then
@@ -251,16 +251,16 @@ kvm_pid=$!
         writeFileSync(process.env.OUT_SCRIPT, "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$LLAMA_BUILD\"\nmkdir -p CMakeFiles/aiah-metal-codec.dir \"$(dirname \"$OUT_BIN\")\"\n" + rewrite(compileCmd) + "\n" + rewrite(linkCmd) + "\n", { mode: 0o755 });
       ' || rm -f -- "$llama_libs_dir/build-main.sh"
       if [[ -f "$llama_libs_dir/build-main.sh" ]]; then
-        (node .vowen/scripts/cache/save.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true) &
+        (node .pulk/scripts/cache/save.mts --key "$llama_libs_key" --path "$llama_libs_dir" || true) &
         libs_save_pid=$!
       else
         libs_save_pid=''
       fi
-      node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+      node .pulk/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
       if [[ -n "$libs_save_pid" ]]; then wait "$libs_save_pid" || true; fi
       rm -rf -- "$llama_src" "$llama_build"
     else
-      node .vowen/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
+      node .pulk/scripts/cache/save.mts --key "$tok_key" --path "$tok_dir" || true
     fi
     rm -rf -- "$llama_libs_dir"
   fi

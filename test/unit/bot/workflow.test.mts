@@ -402,9 +402,9 @@ describe('aiah-bot GitHub Actions workflow', () => {
     }
   })
 
-  it('uploads flat tar names via vowen multi-path artifact client and preserves pnpm-tool symlinks across tar round-trip', async () => {
+  it('uploads flat tar names via pulk multi-path artifact client and preserves pnpm-tool symlinks across tar round-trip', async () => {
     const artifactClient = (await import(
-      pathToFileURL(path.join(repoRoot, '.vowen/scripts/artifact/client.mts'))
+      pathToFileURL(path.join(repoRoot, '.pulk/scripts/artifact/client.mts'))
         .href
     )) as {
       collectZipEntries(paths: readonly string[]): Array<{ name: string }>
@@ -433,7 +433,7 @@ describe('aiah-bot GitHub Actions workflow', () => {
       expect(tarCreate.status).toBe(0)
       writeFileSync(nmTar, 'placeholder-node-modules-tar', 'utf8')
 
-      // Verify vowen/upload-artifact multi-path collectZipEntries places both tars at flat root names.
+      // Verify pulk/upload-artifact multi-path collectZipEntries places both tars at flat root names.
       const zipEntries = artifactClient.collectZipEntries([nmTar, pnpmTar])
       expect(zipEntries.map(e => e.name).toSorted()).toEqual([
         'aiah-bot-node-modules.tar',

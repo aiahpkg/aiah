@@ -23,7 +23,7 @@ interface ComparedFile {
 }
 
 export function isCiControlPath(path: string): boolean {
-  return /^(?:\.github\/|\.vowen\/|scripts\/|test\/scripts\/|\.config\/repository-commands\.|(?:vitest|vite)\.config\.|tsconfig(?:\.[^/]+)?\.json$|package\.json$|pnpm-(?:lock|workspace)\.yaml$|\.(?:npmrc|pnpmfile\.cjs|node-version|gitmodules|gitattributes)$|\.ox(?:lint|fmt)rc\.)/.test(
+  return /^(?:\.github\/|\.pulk\/|scripts\/|test\/scripts\/|\.config\/repository-commands\.|(?:vitest|vite)\.config\.|tsconfig(?:\.[^/]+)?\.json$|package\.json$|pnpm-(?:lock|workspace)\.yaml$|\.(?:npmrc|pnpmfile\.cjs|node-version|gitmodules|gitattributes)$|\.ox(?:lint|fmt)rc\.)/.test(
     path,
   )
 }

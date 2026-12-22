@@ -1,6 +1,6 @@
 import path from 'node:path'
 
-import { spawn } from '../../../src/_vowen/process/spawn.mts'
+import { spawn } from '../../../src/_pulk/process/spawn.mts'
 import { expect, test } from 'vitest'
 
 import packageJson from '../../../package.json' with { type: 'json' }

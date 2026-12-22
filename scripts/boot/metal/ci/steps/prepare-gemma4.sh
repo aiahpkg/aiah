@@ -27,7 +27,7 @@ rm -f "$kvm_hit_file" "$kvm_ready"
     bash scripts/boot/metal/setup-kvm.sh --udev-only
   else
     nice -n 19 bash scripts/boot/metal/setup-kvm.sh "$kvm_dir/aiah-kvm"
-    node .vowen/scripts/cache/save.mts --key "$kvm_key" --path "$kvm_dir" || true
+    node .pulk/scripts/cache/save.mts --key "$kvm_key" --path "$kvm_dir" || true
   fi
 ) &
 kvm_pid=$!

@@ -134,7 +134,7 @@ JSON with the reason for every unavailable engine.
 
 `aiah lockstep` analyzes one lockstep row with full or sparse materialization.
 It validates cited evidence and proposed patches before returning a result.
-Vowen checks changes with the repository's configured commands.
+Pulk checks changes with the repository's configured commands.
 See [lockstep assistance](docs/lockstep/practices.md) for preparation, verification, and model evaluation.
 
 Use the [conversation API](docs/conversation/practices.md) when requests need shared context.

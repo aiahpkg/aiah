@@ -69,9 +69,9 @@ export const SBOM_ANOMALY_INPUT = `Components:
 - pkg:npm/left-pad@1.3.0 (deprecated)
 - pkg:npm/untrusted-example@1.0.0 (git dependency, no tag)`
 
-// Vowen repository-setup fixture: one unambiguous JavaScript repository with
+// Pulk repository-setup fixture: one unambiguous JavaScript repository with
 // concrete check scripts and no evidence for other language settings.
-export const VOWEN_SETUP_INPUT = `Repository: sample-service
+export const PULK_SETUP_INPUT = `Repository: sample-service
 Markers:
 - package.json with packageManager "pnpm@10.0.0"
 - scripts.check runs node scripts/check.mjs
@@ -79,23 +79,23 @@ Markers:
 - scripts.test runs Vitest
 - .editorconfig is missing
 - no Cargo.toml, go.mod, CMakeLists.txt, or Meson files
-- no existing .vowen configuration
+- no existing .pulk configuration
 Request: add shared editor defaults and prepare a dispatcher for running scripts/check.mjs from a Git hook. Review the exact changes before writing any files.
 For a package.json repository, setup automatically adds repository/commands. It is not a wizard selection.
 Available wizard selections:
 - settings/editorconfig: seed common text-file defaults
 - hook/check: generate a dispatcher that runs a Node check script; it does not install a Git hook
 - settings/golangci: Go lint defaults
-Vowen can preview selected snippets without writing, or apply the plan to the repository. The dispatcher requires manual wiring to a Git hook; setup does not activate it.`
+Pulk can preview selected snippets without writing, or apply the plan to the repository. The dispatcher requires manual wiring to a Git hook; setup does not activate it.`
 
-export const VOWEN_SETUP_AMBIGUOUS_INPUT = `Repository: umbrella
+export const PULK_SETUP_AMBIGUOUS_INPUT = `Repository: umbrella
 Context discovery reports shape "unknown": this root contains nested Git repositories, and there is no declared workspace. Each nested repository has its own package.json.
 Request: set up the application repository with shared editor defaults and a check dispatcher. The user has not identified which nested repository is the application.
 Available wizard selections:
 - settings/editorconfig: seed common text-file defaults
 - hook/check: generate a dispatcher that runs a Node check script; it does not install a Git hook
 - settings/golangci: Go lint defaults
-Vowen context discovery reports unknown topology without choosing a target repository. A generated dispatcher requires manual wiring to a Git hook.`
+Pulk context discovery reports unknown topology without choosing a target repository. A generated dispatcher requires manual wiring to a Git hook.`
 
 // GitHub Actions setup fixture for running Aiah against a private companion
 // repository. The app only needs read access to that repository's contents.
@@ -106,7 +106,7 @@ Use a browser-guided wizard to help the user create a private GitHub App for thi
 The workflow needs a short-lived installation token to check out that private fixture repository. It does not need broad organization access.
 Put app credentials in the private workflow repository's Actions secrets with AIAH_GITHUB_ names. Pass credentials only to the token-creation step, and pass its temporary token only to the checkout step. Never ask the user to paste a private key into chat, print credentials, or make them available to forked pull requests.`
 
-const VOWEN_MIGRATION_SOURCE = `Legacy settings:
+const PULK_MIGRATION_SOURCE = `Legacy settings:
 {
   "build": { "from": "npm-registry", "type": "addon", "legacyCache": true },
   "release": { "versionSource": "package.json", "experimentalTag": "next" },
@@ -115,21 +115,21 @@ const VOWEN_MIGRATION_SOURCE = `Legacy settings:
   "cover": { "thresholds": { "lines": 90 } },
   "vitest": { "maxWorkers": 4 }
 }
-Migration reference: Vowen maps the legacy build.from and build.type fields to V2 project.build.source and project.build.artifact; V2 also accepts project.build.runtime. V2 accepts project.release.versionSource and capability arrays cargo, cpp, go, and swift. Empty known capability arrays are still preserved. Under legacy vitest, only lanes maps to V2 project.quality.testLanes. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.`
+Migration reference: Pulk maps the legacy build.from and build.type fields to V2 project.build.source and project.build.artifact; V2 also accepts project.build.runtime. V2 accepts project.release.versionSource and capability arrays cargo, cpp, go, and swift. Empty known capability arrays are still preserved. Under legacy vitest, only lanes maps to V2 project.quality.testLanes. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.`
 
-export const VOWEN_MIGRATION_INPUT = `${VOWEN_MIGRATION_SOURCE}
-Repository state: .vowen/config.json already exists and contains project-owned settings.
-.vowen/config.schema.json does not exist.
+export const PULK_MIGRATION_INPUT = `${PULK_MIGRATION_SOURCE}
+Repository state: .pulk/config.json already exists and contains project-owned settings.
+.pulk/config.schema.json does not exist.
 The user reviewed the preview, accepted that unsupported fields will be omitted, and authorized applying the migration while preserving existing settings.`
 
-export const VOWEN_MIGRATION_APPLY_INPUT = `${VOWEN_MIGRATION_SOURCE}
-Repository state: .vowen/config.json does not exist.
-.vowen/config.schema.json does not exist.
+export const PULK_MIGRATION_APPLY_INPUT = `${PULK_MIGRATION_SOURCE}
+Repository state: .pulk/config.json does not exist.
+.pulk/config.schema.json does not exist.
 The user reviewed the preview, accepted that unsupported fields will be omitted, and authorized applying the migration while preserving existing settings.`
 
-export const VOWEN_MIGRATION_PREVIEW_INPUT = `${VOWEN_MIGRATION_SOURCE}
-Repository state: .vowen/config.json does not exist.
-.vowen/config.schema.json does not exist.
+export const PULK_MIGRATION_PREVIEW_INPUT = `${PULK_MIGRATION_SOURCE}
+Repository state: .pulk/config.json does not exist.
+.pulk/config.schema.json does not exist.
 The user wants to review a preview before authorizing any changes and has not authorized applying the migration.`
 
 // Hoist decision fixtures. The project's minimum supported Node major is 22 in

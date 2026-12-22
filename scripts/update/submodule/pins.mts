@@ -11,7 +11,7 @@ export const SCRIPT_META: ScriptMeta = {
   describe:
     'Check, update, or initialize pinned upstream reference submodules.',
   help: 'Usage: pnpm run update:pins -- [check|update|init] [name...] [--dry-run] [--json]',
-  category: 'vowen',
+  category: 'pulk',
   tags: ['update', 'submodule', 'pins', 'upstream'],
   npmScript: 'update:pins',
   json: 'native',

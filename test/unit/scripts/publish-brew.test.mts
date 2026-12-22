@@ -523,7 +523,7 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts verify-release/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts render-formula/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts publish-tap/)
-    expect(yml).toMatch(/uses:\s*\.\/\.github\/actions\/vowen\/upload-artifact/)
+    expect(yml).toMatch(/uses:\s*\.\/\.github\/actions\/pulk\/upload-artifact/)
     expect(yml).not.toMatch(/actions\/upload-artifact@/)
 
     // release-github.yml checks out inputs.tag on workflow_dispatch in both build-binaries and publish,
@@ -542,7 +542,7 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
       execFileSync(
         process.execPath,
         [
-          path.join(REPO_ROOT, '.vowen/scripts/publish/brew.mts'),
+          path.join(REPO_ROOT, '.pulk/scripts/publish/brew.mts'),
           '--',
           '--describe',
           '--json',

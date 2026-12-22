@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
 import { createMockModel, createMockSession } from '../../src/node.mts'
-import { isPlainObject } from '../../src/_vowen/objects/predicates.mts'
+import { isPlainObject } from '../../src/_pulk/objects/predicates.mts'
 import type { Message } from '../../src/types.mts'
 
 describe('createMockModel', () => {

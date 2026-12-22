@@ -4,7 +4,7 @@
  *   text-generation backend in aiah's LanguageModel chain.
  */
 
-import { errorMessage } from './_vowen/errors/message.mts'
+import { errorMessage } from './_pulk/errors/message.mts'
 
 import {
   parseKevResponse,

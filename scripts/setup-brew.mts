@@ -47,20 +47,20 @@ const REQUIRED_LOCAL_FILES = [
   '.github/workflows/publish-brew.yml',
   'scripts/build-sea.mts',
   'scripts/ci/publish-brew.mts',
-  '.vowen/scripts/publish/brew.mts',
+  '.pulk/scripts/publish/brew.mts',
 ] as const
 
 const APP_SECRET_NAMES = [
-  'VOWEN_PR_APP_PRIVATE_KEY',
+  'PULK_PR_APP_PRIVATE_KEY',
   'AIAH_PR_BOT_PRIVATE_KEY',
-  'VOWEN_RELEASE_APP_PRIVATE_KEY',
+  'PULK_RELEASE_APP_PRIVATE_KEY',
   'AIAH_RELEASE_BOT_PRIVATE_KEY',
 ] as const
 
 const APP_ID_NAMES = [
-  'VOWEN_PR_CLIENT_ID',
+  'PULK_PR_CLIENT_ID',
   'AIAH_PR_BOT_APP_ID',
-  'VOWEN_RELEASE_CLIENT_ID',
+  'PULK_RELEASE_CLIENT_ID',
   'AIAH_RELEASE_BOT_APP_ID',
 ] as const
 

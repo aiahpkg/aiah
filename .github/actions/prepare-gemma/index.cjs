@@ -1,5 +1,5 @@
 const indexStartMs = Date.now()
-// Use the runner's Node 24 and runtime credentials for Vowen's cache client.
+// Use the runner's Node 24 and runtime credentials for Pulk's cache client.
 const { spawnSync } = require('node:child_process')
 const path = require('node:path')
 const result = spawnSync(

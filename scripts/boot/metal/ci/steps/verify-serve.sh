@@ -75,14 +75,14 @@ if [[ "${PREFIX_RUNNER_TEMP:-}" == /dev/shm/* ]]; then mkdir -p "$PREFIX_RUNNER_
 if [[ -d "$PREFIX_CACHE_DIR" ]]; then
   post_sig=$(find "$PREFIX_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
   if [[ -n "$post_sig" && "$post_sig" != "$pre_sig" ]]; then
-    (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true) &
+    (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .pulk/scripts/cache/save.mts --key "$PREFIX_KEY" --path "$PREFIX_CACHE_DIR" || true) &
     save_pids+=($!)
   fi
 fi
 if [[ -f "$PREFIX_SLOTS_CACHE_DIR/prefix-cache-slots.json" ]]; then
   post_slots_sig=$(find "$PREFIX_SLOTS_CACHE_DIR" -type f -printf '%P %s %T@\n' 2>/dev/null | sort | sha256sum | awk '{print $1}')
   if [[ -n "$post_slots_sig" && "$post_slots_sig" != "$pre_slots_sig" ]]; then
-    (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .vowen/scripts/cache/save.mts --key "$PREFIX_SLOTS_KEY" --path "$PREFIX_SLOTS_CACHE_DIR" || true) &
+    (RUNNER_TEMP="${PREFIX_RUNNER_TEMP:-$RUNNER_TEMP}" node .pulk/scripts/cache/save.mts --key "$PREFIX_SLOTS_KEY" --path "$PREFIX_SLOTS_CACHE_DIR" || true) &
     save_pids+=($!)
   fi
 fi
@@ -92,15 +92,15 @@ if [[ -x "$TOK_DIR/aiah-metal-codec" ]]; then
   tok_bin_sha=$(sha256sum "$TOK_DIR/aiah-metal-codec" | awk '{print $1}')
   mkdir -p "$tok_stage_dir"
   cp -f "$TOK_DIR/aiah-metal-codec" "$tok_stage_dir/aiah-metal-codec"
-  (node .vowen/scripts/cache/save.mts --key "aiah-metal-tok-v1-${tok_bin_sha}" --path "$tok_stage_dir" || true) &
+  (node .pulk/scripts/cache/save.mts --key "aiah-metal-tok-v1-${tok_bin_sha}" --path "$tok_stage_dir" || true) &
   save_pids+=($!)
 fi
 if [[ "${ORACLE_HIT:-false}" != "true" && -f "$ORACLE_DIR/oracle.json" ]]; then
-  (node .vowen/scripts/cache/save.mts --key "$ORACLE_KEY" --path "$ORACLE_DIR" || true) &
+  (node .pulk/scripts/cache/save.mts --key "$ORACLE_KEY" --path "$ORACLE_DIR" || true) &
   save_pids+=($!)
 fi
 if [[ "${KVM_HIT:-false}" != "true" && -x "$KVM_DIR/aiah-kvm" ]]; then
-  (node .vowen/scripts/cache/save.mts --key "$KVM_KEY" --path "$KVM_DIR" || true) &
+  (node .pulk/scripts/cache/save.mts --key "$KVM_KEY" --path "$KVM_DIR" || true) &
   save_pids+=($!)
 fi
 for spid in "${save_pids[@]+"${save_pids[@]}"}"; do

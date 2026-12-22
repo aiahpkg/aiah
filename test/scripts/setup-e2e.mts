@@ -3,8 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 
-import { getDefaultLogger } from '../../src/_vowen/logger/default.mts'
-import { spawn } from '../../src/_vowen/process/spawn.mts'
+import { getDefaultLogger } from '../../src/_pulk/logger/default.mts'
+import { spawn } from '../../src/_pulk/process/spawn.mts'
 
 import { isMainModule, runMain } from '../../scripts/_shared/cli.mts'
 import { REPO_ROOT } from '../../scripts/paths/root.mts'

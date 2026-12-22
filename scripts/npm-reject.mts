@@ -71,7 +71,7 @@ const AUTH_ERROR_RE =
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Reject pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive stdio, clean 401 guidance, and journal archiving/clearing.',
+    'Reject pending staged npm releases from .cache/pulk/npm-publish/journal.json with interactive stdio, clean 401 guidance, and journal archiving/clearing.',
   help: [
     'Usage: pnpm run npm:reject [--clear-journal] [--keep-journal] [--dry-run] [--json]',
     '',

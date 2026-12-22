@@ -11,7 +11,7 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 
-import { spawn } from '../../src/_vowen/process/spawn.mts'
+import { spawn } from '../../src/_pulk/process/spawn.mts'
 import { describe, expect, it } from 'vitest'
 import { REPO_ROOT } from '../../scripts/paths/root.mts'
 

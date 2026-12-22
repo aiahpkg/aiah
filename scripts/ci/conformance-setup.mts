@@ -102,7 +102,7 @@ export function runConformanceSetup(
       execFileSync(
         process.execPath,
         [
-          '.vowen/scripts/cache/save.mts',
+          '.pulk/scripts/cache/save.mts',
           '--key',
           cacheKey,
           '--path',

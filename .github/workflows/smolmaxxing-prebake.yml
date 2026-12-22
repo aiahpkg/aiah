@@ -74,12 +74,12 @@ jobs:
         env:
           INPUTS: ${{ hashFiles('.gitmodules', 'LICENSE', 'patches/smolmaxxing/**', '!patches/smolmaxxing/README.md', 'scripts/smolmaxxing/runtime.pin', 'scripts/smolmaxxing/runtime.sh', 'scripts/smolmaxxing/extract-includes.mts', 'scripts/prebake/smolmaxxing.sh') }}
         run: node scripts/ci/prebake-workflow.mts compute-build-key
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Restore prior recovery package
         id: recovery
         env:
           CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}-recovery-probe-${{ github.run_id }}-${{ github.run_attempt }}
-        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-runtime-v2-${{ steps.build.outputs.key }}-recovery-" --path prebake
+        run: node .pulk/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-runtime-v2-${{ steps.build.outputs.key }}-recovery-" --path prebake
       - name: Verify prior recovery package
         id: recovery-check
         env:
@@ -90,7 +90,7 @@ jobs:
         id: runtime
         env:
           CACHE_KEY: aiah-runtime-v2-${{ steps.build.outputs.key }}
-        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path prebake
+        run: node .pulk/scripts/cache/restore.mts --key "$CACHE_KEY" --path prebake
       - name: Verify restored runtime before reuse
         id: runtime-check
         if: steps.recovery-check.outputs.usable != 'true'
@@ -114,7 +114,7 @@ jobs:
         id: verified-recovery
         env:
           CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}-recovery-probe-${{ github.run_id }}-${{ github.run_attempt }}
-        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-verified-v2-${{ steps.validation.outputs.key }}-recovery-" --path verified-prebake
+        run: node .pulk/scripts/cache/restore.mts --key "$CACHE_KEY" --restore-key "aiah-verified-v2-${{ steps.validation.outputs.key }}-recovery-" --path verified-prebake
       - name: Verify prior validation recovery
         id: verified-recovery-check
         env:
@@ -126,7 +126,7 @@ jobs:
         id: verified
         env:
           CACHE_KEY: aiah-verified-v2-${{ steps.validation.outputs.key }}
-        run: node .vowen/scripts/cache/restore.mts --key "$CACHE_KEY" --path verified-prebake
+        run: node .pulk/scripts/cache/restore.mts --key "$CACHE_KEY" --path verified-prebake
       - name: Verify cached validation record
         id: verified-check
         if: steps.verified-recovery-check.outputs.usable != 'true'
@@ -150,14 +150,14 @@ jobs:
         if: steps.recovery-check.outputs.usable != 'true' && steps.runtime-check.outputs.usable != 'true'
         env:
           CACHE_KEY: ${{ steps.runtime-check.outputs.key }}
-        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path prebake
+        run: node .pulk/scripts/cache/save.mts --key "$CACHE_KEY" --path prebake
       - name: Save successful validation
         if: steps.verified-recovery-check.outputs.usable != 'true' && steps.verified-check.outputs.usable != 'true'
         env:
           CACHE_KEY: ${{ steps.verified-check.outputs.key }}
-        run: node .vowen/scripts/cache/save.mts --key "$CACHE_KEY" --path verified-prebake
+        run: node .pulk/scripts/cache/save.mts --key "$CACHE_KEY" --path verified-prebake
       - name: Upload the short-lived runtime handoff
-        run: node .vowen/scripts/artifact/upload.mts --name llama-server-smolmaxxing-linux-x64 --path prebake --retention-days 3
+        run: node .pulk/scripts/artifact/upload.mts --name llama-server-smolmaxxing-linux-x64 --path prebake --retention-days 3
 
   publish-aiah-llama:
     needs: [check-prebake-inputs, prebake-aiah-llama]
@@ -173,7 +173,7 @@ jobs:
       runtime: ${{ steps.publish.outputs.runtime }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-      - uses: ./.github/actions/vowen/download-artifact
+      - uses: ./.github/actions/pulk/download-artifact
         if: env.REUSED_RUNTIME == ''
         with:
           name: llama-server-smolmaxxing-linux-x64

@@ -45,11 +45,11 @@
 !/.git-hooks/pre-commit
 !/.git-hooks/pre-push
 
-!/.vowen/
-!/.vowen/**/
-!/.vowen/**/*.json
-!/.vowen/**/*.mjs
-!/.vowen/**/*.mts
+!/.pulk/
+!/.pulk/**/
+!/.pulk/**/*.json
+!/.pulk/**/*.mjs
+!/.pulk/**/*.mts
 
 !/agents/
 !/agents/**/
@@ -124,7 +124,7 @@ node_modules/
 dist/
 coverage/
 !/.config/coverage/
-!/.vowen/scripts/coverage/
+!/.pulk/scripts/coverage/
 .nyc_output/
 .cache/
 .swc/

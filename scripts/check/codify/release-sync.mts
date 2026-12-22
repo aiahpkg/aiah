@@ -4,7 +4,7 @@ import path from 'node:path'
 import {
   checkNpmPackage,
   releaseChecks,
-} from '../../../.vowen/scripts/repository/checks.mts'
+} from '../../../.pulk/scripts/repository/checks.mts'
 import { REPO_ROOT } from '../../paths/root.mts'
 import type { CodifyCheckResult } from './types.mts'
 import { readJsonFile, stripJsComments } from './utils.mts'
@@ -147,11 +147,11 @@ function checkPublishWrapper(root: string, errors: string[]): void {
   if (
     existsSync(wrapperPath) &&
     !readFileSync(wrapperPath, 'utf8').includes(
-      '../.vowen/scripts/publish/npm.mts',
+      '../.pulk/scripts/publish/npm.mts',
     )
   ) {
     errors.push(
-      'scripts/publish-npm.mts must re-export from ../.vowen/scripts/publish/npm.mts.',
+      'scripts/publish-npm.mts must re-export from ../.pulk/scripts/publish/npm.mts.',
     )
   }
 }
@@ -243,7 +243,7 @@ function checkOrchestratorCommitRollbackAndTags(
 }
 
 export function checkPublishOrchestratorInvariants(root = REPO_ROOT): string[] {
-  const orchestratorRel = '.vowen/scripts/publish/npm.mts'
+  const orchestratorRel = '.pulk/scripts/publish/npm.mts'
   const orchestratorPath = path.resolve(root, orchestratorRel)
   if (!existsSync(orchestratorPath)) {
     return []

@@ -69,7 +69,7 @@ async function restoreCacheAsync(
   const tempDir = mkdtempSync(path.join(os.tmpdir(), 'aiah-setup-cache-'))
   const outFile = path.join(tempDir, 'output')
   const args = [
-    path.join(root, '.vowen/scripts/cache/restore.mts'),
+    path.join(root, '.pulk/scripts/cache/restore.mts'),
     '--key',
     key,
     ...paths.flatMap(p => ['--path', p]),
@@ -221,7 +221,7 @@ export function runInstallNodeCache(
       spawnSync(
         process.execPath,
         [
-          path.join(workspace, '.vowen/scripts/cache/save.mts'),
+          path.join(workspace, '.pulk/scripts/cache/save.mts'),
           '--key',
           nodeKey,
           '--path',
@@ -255,7 +255,7 @@ export function runInstallDeps(
     spawnSync(
       process.execPath,
       [
-        path.join(root, '.vowen/scripts/cache/save.mts'),
+        path.join(root, '.pulk/scripts/cache/save.mts'),
         '--key',
         nmKey,
         '--path',

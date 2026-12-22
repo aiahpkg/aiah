@@ -129,7 +129,7 @@ jobs:
         if: steps.patch.outputs.changes == 'true'
         run: node scripts/ci/automation-review.mts check-updates
       - if: steps.patch.outputs.changes == 'true'
-        uses: ./.github/actions/vowen/upload-artifact
+        uses: ./.github/actions/pulk/upload-artifact
         with:
           name: fuzz-tested-dependency-updates
           path: dependency-updates.patch
@@ -153,7 +153,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - uses: ./.github/actions/vowen/download-artifact
+      - uses: ./.github/actions/pulk/download-artifact
         with:
           name: fuzz-tested-dependency-updates
           path: ${{ runner.temp }}/candidate

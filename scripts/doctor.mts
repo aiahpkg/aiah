@@ -9,7 +9,7 @@ import semver from 'semver'
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptMeta } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'
-import { resolveVowenPaths } from './vowen.mts'
+import { resolvePulkPaths } from './pulk.mts'
 
 export type DoctorCheckStatus = 'ok' | 'warn' | 'fail'
 
@@ -20,7 +20,7 @@ export interface DoctorCheckItem {
     | 'git-hooks'
     | 'gh-auth'
     | 'npm-auth'
-    | 'vowen-checkout'
+    | 'pulk-checkout'
   readonly status: DoctorCheckStatus
   readonly ok: boolean
   readonly required: boolean
@@ -57,12 +57,12 @@ export interface DoctorReport {
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Read-only developer environment preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../vowen checkout.',
+    'Read-only developer environment preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../pulk checkout.',
   help: [
     'Usage: pnpm run doctor [--strict] [--json]',
     '',
     'Options:',
-    '  --strict    Treat advisory checks (gh auth, npm auth, ../vowen checkout) as required failures',
+    '  --strict    Treat advisory checks (gh auth, npm auth, ../pulk checkout) as required failures',
     '  --json      Emit machine-readable JSON preflight report',
     '  --describe  Print script description (combine with --json for metadata)',
     '  -h, --help  Show usage and options',
@@ -77,7 +77,7 @@ export const SCRIPT_META: ScriptMeta = {
     'gh',
     'npm',
     'hooks',
-    'vowen',
+    'pulk',
   ],
   examples: [
     'pnpm run doctor',
@@ -267,29 +267,29 @@ function checkNpmAuth(
   }
 }
 
-function checkVowenCheckout(
+function checkPulkCheckout(
   root: string,
   strict: boolean,
   fileExists: (p: string) => boolean,
 ): DoctorCheckItem {
-  const { vowenRoot, vowenCli } = resolveVowenPaths(root)
-  const dirPresent = fileExists(vowenRoot)
-  const cliPresent = fileExists(vowenCli)
+  const { pulkRoot, pulkCli } = resolvePulkPaths(root)
+  const dirPresent = fileExists(pulkRoot)
+  const cliPresent = fileExists(pulkCli)
   const ok = dirPresent && cliPresent
   return {
-    id: 'vowen-checkout',
+    id: 'pulk-checkout',
     status: ok ? 'ok' : strict ? 'fail' : 'warn',
     ok,
     required: strict,
     detail: ok
-      ? `Adjacent Vowen checkout found at ${vowenRoot} (${path.basename(vowenCli)}).`
+      ? `Adjacent Pulk checkout found at ${pulkRoot} (${path.basename(pulkCli)}).`
       : dirPresent
-        ? `Adjacent Vowen directory exists at ${vowenRoot} but CLI is missing (${vowenCli}).`
-        : `Adjacent Vowen checkout not found at ${vowenRoot}.`,
+        ? `Adjacent Pulk directory exists at ${pulkRoot} but CLI is missing (${pulkCli}).`
+        : `Adjacent Pulk checkout not found at ${pulkRoot}.`,
     ...(!ok
       ? {
           remediation:
-            'Clone/build sibling ../vowen checkout to enable `pnpm run vowen:plan` and `pnpm run vowen:sync`.',
+            'Clone/build sibling ../pulk checkout to enable `pnpm run pulk:plan` and `pnpm run pulk:sync`.',
         }
       : {}),
   }
@@ -313,7 +313,7 @@ export function runDoctor(
     checkGitHooksPath(root, fileExists, runCmd),
     checkGhAuth(root, strict, runCmd),
     checkNpmAuth(root, strict, runCmd),
-    checkVowenCheckout(root, strict, fileExists),
+    checkPulkCheckout(root, strict, fileExists),
   ]
 
   const errors = checks

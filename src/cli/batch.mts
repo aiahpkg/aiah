@@ -4,8 +4,8 @@
  *   tests exercise every path without a real backend.
  */
 
-import { joinOr } from '../_vowen/arrays/join.mts'
-import { errorMessage } from '../_vowen/errors/message.mts'
+import { joinOr } from '../_pulk/arrays/join.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
 
 import { CliUsageError } from './args.mts'
 import { TASK_NAMES } from './commands.mts'

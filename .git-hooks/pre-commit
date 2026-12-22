@@ -7,5 +7,5 @@ echo "[pre-commit] Running Aiah codify guardrails..."
 node scripts/check/codify.mts --staged
 
 echo "[pre-commit] Checking staged formatting and lint..."
-node .vowen/scripts/repository/commands.mts format:check --staged
-node .vowen/scripts/repository/commands.mts lint --staged
+node .pulk/scripts/repository/commands.mts format:check --staged
+node .pulk/scripts/repository/commands.mts lint --staged

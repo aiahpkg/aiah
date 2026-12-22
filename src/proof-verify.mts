@@ -5,7 +5,7 @@
 
 import { createHash, timingSafeEqual } from 'node:crypto'
 
-import { errorMessage } from './_vowen/errors/message.mts'
+import { errorMessage } from './_pulk/errors/message.mts'
 
 import {
   formatProofBadge,

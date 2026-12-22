@@ -1,5 +1,5 @@
 /**
- * @file Vowen copypasta: safe recursive deletion helper for scripts/tests.
+ * @file Pulk copypasta: safe recursive deletion helper for scripts/tests.
  */
 
 import { rm } from 'node:fs/promises'

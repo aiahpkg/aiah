@@ -41,7 +41,7 @@ export interface NpmApproveDeps {
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Approve pending staged npm releases from .cache/vowen/npm-publish/journal.json with interactive 2FA stdio.',
+    'Approve pending staged npm releases from .cache/pulk/npm-publish/journal.json with interactive 2FA stdio.',
   help: [
     'Usage: pnpm run npm:approve [--dry-run] [--json]',
     '',
@@ -60,7 +60,7 @@ export const SCRIPT_META: ScriptMeta = {
 }
 
 export function journalPathFor(root = REPO_ROOT): string {
-  return join(root, '.cache', 'vowen', 'npm-publish', 'journal.json')
+  return join(root, '.cache', 'pulk', 'npm-publish', 'journal.json')
 }
 
 function defaultRunInteractive(

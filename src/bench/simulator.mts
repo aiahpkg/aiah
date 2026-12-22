@@ -17,11 +17,11 @@ import {
   MANIFEST_DEDUPE_CANDIDATE,
   SBOM_ANOMALY_INPUT,
   SEVERITY_COUNTS,
-  VOWEN_MIGRATION_APPLY_INPUT,
-  VOWEN_MIGRATION_INPUT,
-  VOWEN_MIGRATION_PREVIEW_INPUT,
-  VOWEN_SETUP_AMBIGUOUS_INPUT,
-  VOWEN_SETUP_INPUT,
+  PULK_MIGRATION_APPLY_INPUT,
+  PULK_MIGRATION_INPUT,
+  PULK_MIGRATION_PREVIEW_INPUT,
+  PULK_SETUP_AMBIGUOUS_INPUT,
+  PULK_SETUP_INPUT,
 } from './fixtures.mts'
 import type { ResponseRule } from '../simulator.mts'
 
@@ -65,7 +65,7 @@ export function createBenchResponseRules(): ResponseRule[] {
         clarification: 'none',
         activation: 'manual',
       }),
-      when: text => text.includes(VOWEN_SETUP_INPUT),
+      when: text => text.includes(PULK_SETUP_INPUT),
     },
     {
       response: JSON.stringify({
@@ -74,15 +74,15 @@ export function createBenchResponseRules(): ResponseRule[] {
         clarification: 'target-repository',
         activation: 'not-applicable',
       }),
-      when: text => text.includes(VOWEN_SETUP_AMBIGUOUS_INPUT),
+      when: text => text.includes(PULK_SETUP_AMBIGUOUS_INPUT),
     },
     ...[
       {
-        input: VOWEN_MIGRATION_INPUT,
+        input: PULK_MIGRATION_INPUT,
         mode: 'resolve-existing',
       },
-      { input: VOWEN_MIGRATION_APPLY_INPUT, mode: 'apply' },
-      { input: VOWEN_MIGRATION_PREVIEW_INPUT, mode: 'preview' },
+      { input: PULK_MIGRATION_APPLY_INPUT, mode: 'apply' },
+      { input: PULK_MIGRATION_PREVIEW_INPUT, mode: 'preview' },
     ].map(({ input, mode }) => ({
       response: JSON.stringify({
         mode,

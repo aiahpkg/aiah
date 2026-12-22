@@ -96,7 +96,7 @@ export function installAgentClients(
       spawnSync(
         process.execPath,
         [
-          path.join(workspace, '.vowen/scripts/cache/save.mts'),
+          path.join(workspace, '.pulk/scripts/cache/save.mts'),
           '--key',
           cacheKey,
           '--path',
@@ -134,7 +134,7 @@ export function installAgentClients(
     spawnSync(
       process.execPath,
       [
-        path.join(workspace, '.vowen/scripts/cache/save.mts'),
+        path.join(workspace, '.pulk/scripts/cache/save.mts'),
         '--key',
         cacheKey,
         '--path',

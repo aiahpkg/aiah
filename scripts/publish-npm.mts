@@ -13,7 +13,7 @@ export {
   runPublishNpm,
   SCRIPT_META,
   writePublishNpmJournal,
-} from '../.vowen/scripts/publish/npm.mts'
+} from '../.pulk/scripts/publish/npm.mts'
 export type {
   PublishNpmArgs,
   PublishNpmDeps,
@@ -21,4 +21,4 @@ export type {
   PublishNpmResult,
   PublishNpmVerdict,
   StagedPackage,
-} from '../.vowen/scripts/publish/npm.mts'
+} from '../.pulk/scripts/publish/npm.mts'

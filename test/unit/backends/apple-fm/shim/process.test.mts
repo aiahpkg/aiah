@@ -6,7 +6,7 @@ import { afterEach, expect, test, vi } from 'vitest'
 import { spawnShim } from '../../../../../src/backends/apple-fm/shim.mts'
 
 const fixtures = vi.hoisted(() => ({ spawn: vi.fn() }))
-vi.mock(import('../../../../../src/_vowen/process/spawn.mts'), () => ({
+vi.mock(import('../../../../../src/_pulk/process/spawn.mts'), () => ({
   spawn: fixtures.spawn,
 }))
 

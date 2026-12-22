@@ -70,7 +70,7 @@ jobs:
 
       - uses: ./.github/actions/setup-project
 
-      - name: Run Vowen fuzz target
+      - name: Run Pulk fuzz target
         if: github.event_name == 'schedule' || inputs.fuzz
         run: pnpm run fuzz
       - name: Run static checks, shard 1/4 tests, and build

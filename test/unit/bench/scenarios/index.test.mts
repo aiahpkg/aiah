@@ -12,9 +12,9 @@ import {
 } from '../../../../src/bench/scenarios.mts'
 import { aiahGithubActionsSetupScenario } from '../../../../src/bench/github-actions-scenarios.mts'
 import {
-  vowenGuidedSetupScenario,
-  vowenSettingsMigrationScenario,
-} from '../../../../src/bench/vowen-scenarios.mts'
+  pulkGuidedSetupScenario,
+  pulkSettingsMigrationScenario,
+} from '../../../../src/bench/pulk-scenarios.mts'
 import type { AiahModel } from '../../../../src/model/index.mts'
 import type { TaskResult } from '../../../../src/types.mts'
 
@@ -167,7 +167,7 @@ export function resolveConfigPath(root, name) {
 })
 
 it('reports a migration with incorrect field lists and an unsafe overwrite', async () => {
-  const result = await vowenSettingsMigrationScenario.run(
+  const result = await pulkSettingsMigrationScenario.run(
     fakeModel({
       supportedFields: ['extra', 'extra'],
       unsupportedFields: [],
@@ -184,8 +184,8 @@ it('reports a migration with incorrect field lists and an unsafe overwrite', asy
 it('rejects malformed and schema-invalid raw setup and migration answers', async () => {
   for (const [scenario, raw] of [
     [aiahGithubActionsSetupScenario, '{'],
-    [vowenGuidedSetupScenario, '{'],
-    [vowenSettingsMigrationScenario, '{}'],
+    [pulkGuidedSetupScenario, '{'],
+    [pulkSettingsMigrationScenario, '{}'],
   ] as const) {
     const result = await scenario.run(fakeModel({}, raw))
     expect(result).toMatchObject({ ok: false, raw })

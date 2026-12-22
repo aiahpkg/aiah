@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { getDefaultLogger } from '../../../../src/_vowen/logger/default.mts'
+import { getDefaultLogger } from '../../../../src/_pulk/logger/default.mts'
 
 import type {
   BackendName,

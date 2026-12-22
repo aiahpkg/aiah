@@ -12,7 +12,7 @@
     "*.S",
     "patches/**",
     ".config/**",
-    ".vowen/**",
+    ".pulk/**",
     "src/schemas/generated/**",
     "upstream/**"
   ],

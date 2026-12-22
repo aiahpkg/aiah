@@ -9,7 +9,7 @@ import { coverageBadge } from '../../.config/coverage/accumulate.mts'
 import {
   sourceLinePercent,
   updateCoverageBadge,
-} from '../../.vowen/scripts/coverage/badge.mts'
+} from '../../.pulk/scripts/coverage/badge.mts'
 import {
   coverageBadgePercentage,
   coverageBadgeRef,
@@ -41,7 +41,7 @@ it('counts only source lines and weights each file by its executable lines', () 
   ).toThrow('executable files under src/')
 })
 
-it('renders Vowen-aligned SVG badges, colors, percentages, and slugs', () => {
+it('renders Pulk-aligned SVG badges, colors, percentages, and slugs', () => {
   expect(coverageBadgePercentage(99.61)).toBe(99)
   expect(coverageBadgePercentage(99.99)).toBe(99)
   expect(coverageBadgePercentage(100)).toBe(100)
@@ -113,7 +113,7 @@ it('renders Vowen-aligned SVG badges, colors, percentages, and slugs', () => {
   }
 })
 
-it('adds and migrates Vowen-aligned coverage badges for both published and private packages', () => {
+it('adds and migrates Pulk-aligned coverage badges for both published and private packages', () => {
   const root = mkdtempSync(join(tmpdir(), 'aiah-coverage-badge-'))
   try {
     const readme = join(root, 'README.md')

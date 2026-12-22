@@ -149,7 +149,7 @@ function validateSingleCoverageBadge(
   const value = parseBadgeSvgValue(svg)
   if (value === undefined) {
     errors.push(
-      `${target.badgeRelPath} is not a Vowen-aligned coverage badge (expected aria-label="Coverage: <N>%").`,
+      `${target.badgeRelPath} is not a Pulk-aligned coverage badge (expected aria-label="Coverage: <N>%").`,
     )
     return errors
   }
@@ -168,7 +168,7 @@ function validateSingleCoverageBadge(
   }
   if (svg !== expectedSvg) {
     errors.push(
-      `${target.badgeRelPath} does not match canonical Vowen coverage badge SVG formatting.`,
+      `${target.badgeRelPath} does not match canonical Pulk coverage badge SVG formatting.`,
     )
   }
 
@@ -208,7 +208,7 @@ export function checkCoverageBadges(root = REPO_ROOT): CodifyCheckResult {
     ok: errors.length === 0,
     summary:
       errors.length === 0
-        ? `${targets.length} Vowen-aligned coverage badge(s) and README reference(s) verified.`
+        ? `${targets.length} Pulk-aligned coverage badge(s) and README reference(s) verified.`
         : `${errors.length} coverage badge alignment violation(s).`,
     errors,
   }

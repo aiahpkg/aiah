@@ -32,7 +32,7 @@ jobs:
 
       - uses: ./.github/actions/setup-project
 
-      - name: Run Vowen checks
+      - name: Run Pulk checks
         run: pnpm run check
 
       - name: Check packed packages

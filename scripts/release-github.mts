@@ -9,10 +9,10 @@ import {
   type ReleaseApi,
   type ReleaseOptions,
   verifyNpmPublished,
-  verifyRelease as vowenVerifyRelease,
-  verifyReleaseCi as vowenVerifyReleaseCi,
+  verifyRelease as pulkVerifyRelease,
+  verifyReleaseCi as pulkVerifyReleaseCi,
   verifyTag,
-} from '../.vowen/scripts/release/github.mts'
+} from '../.pulk/scripts/release/github.mts'
 import { ciChecks } from './ship/control.mts'
 
 export type {
@@ -38,7 +38,7 @@ export {
 }
 
 export function verifyReleaseCi(options: ReleaseOptions): Promise<void> {
-  return vowenVerifyReleaseCi({
+  return pulkVerifyReleaseCi({
     ciChecks,
     ...options,
   })
@@ -47,7 +47,7 @@ export function verifyReleaseCi(options: ReleaseOptions): Promise<void> {
 export function verifyRelease(
   options: ReleaseOptions,
 ): Promise<{ existing: boolean }> {
-  return vowenVerifyRelease({
+  return pulkVerifyRelease({
     ciChecks,
     packages: releasePackages,
     ...options,

@@ -7,7 +7,7 @@ echo "[pre-push] Running full Aiah codify checks..."
 node scripts/check/codify.mts
 
 echo "[pre-push] Running format:check, lint, and typecheck..."
-node .vowen/scripts/repository/commands.mts format:check --all
-node .vowen/scripts/repository/commands.mts lint --all
+node .pulk/scripts/repository/commands.mts format:check --all
+node .pulk/scripts/repository/commands.mts lint --all
 pnpm run typecheck
 pnpm run typecheck:scripts

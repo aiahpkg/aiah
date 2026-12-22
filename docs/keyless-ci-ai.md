@@ -23,7 +23,7 @@ covers image selection, parallel downloads, and model caching.
 
 ## CI checks
 
-Repository validation is managed by Vowen. Run `pnpm run check` for the
+Repository validation is managed by Pulk. Run `pnpm run check` for the
 configured format, lint, typecheck, test, and build steps. Keep model inference
 as a separate job from ordinary checks so backend availability does not hide a
 code or test failure.
@@ -64,7 +64,7 @@ and choose **Only on this account**. During installation, select **Only select
 repositories** and choose the repository that runs the workflow.
 [GitHub App registration guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
 
-Use Vowen’s `setting-up-private-github-apps/scripts/prepare-badge.mts`
+Use Pulk’s `setting-up-private-github-apps/scripts/prepare-badge.mts`
 with `--owner OWNER --out bot-avatar.png`. It resolves the GitHub avatar and
 renders the shared robot SVG at 112 px on a 200 px badge with a 6 px white
 silhouette contour. The contour sits 8 px from the right and 4 px from the

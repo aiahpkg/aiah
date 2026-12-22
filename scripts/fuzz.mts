@@ -22,7 +22,7 @@ import path from 'node:path'
 import process from 'node:process'
 
 import { spawnSync } from 'node:child_process'
-import { getDefaultLogger } from '../src/_vowen/logger/default.mts'
+import { getDefaultLogger } from '../src/_pulk/logger/default.mts'
 
 import { isMainModule, runMain } from './_shared/cli.mts'
 import type { ScriptMeta } from './_shared/cli.mts'

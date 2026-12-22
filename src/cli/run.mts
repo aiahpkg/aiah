@@ -10,8 +10,8 @@
  *   unresponsive engine can never hang a CI job.
  */
 
-import { errorMessage } from '../_vowen/errors/message.mts'
-import { getDefaultLogger } from '../_vowen/logger/default.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
+import { getDefaultLogger } from '../_pulk/logger/default.mts'
 
 import {
   backendNames,

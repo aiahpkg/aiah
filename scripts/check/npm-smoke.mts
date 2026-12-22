@@ -17,7 +17,7 @@ import { REPO_ROOT } from '../paths/root.mts'
 
 /**
  * EX_UNAVAILABLE (sysexits.h): freshly published package quarantined by
- * VOWEN_PURL_GUARD_URL / registry soak guard (HTTP 403 Forbidden).
+ * PULK_PURL_GUARD_URL / registry soak guard (HTTP 403 Forbidden).
  */
 export const NPM_SMOKE_QUARANTINED_EXIT_CODE = 69
 
@@ -83,7 +83,7 @@ export function isRegistryQuarantineError(
   if (QUARANTINE_ERROR_RE.test(text)) {
     return true
   }
-  return Boolean(env.VOWEN_PURL_GUARD_URL) && /\b403\b/i.test(text)
+  return Boolean(env.PULK_PURL_GUARD_URL) && /\b403\b/i.test(text)
 }
 
 function defaultRunCmd(
@@ -259,9 +259,7 @@ function formatInstallFailureDetail(
   env: NodeJS.ProcessEnv,
 ): string {
   if (quarantined) {
-    const guard = env.VOWEN_PURL_GUARD_URL
-      ? ` (${env.VOWEN_PURL_GUARD_URL})`
-      : ''
+    const guard = env.PULK_PURL_GUARD_URL ? ` (${env.PULK_PURL_GUARD_URL})` : ''
     return `Registry install blocked by quarantine/403 guard${guard} for v${version} (exit ${NPM_SMOKE_QUARANTINED_EXIT_CODE}).`
   }
   return error instanceof Error ? error.message : String(error)

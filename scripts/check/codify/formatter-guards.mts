@@ -18,13 +18,13 @@ export const REQUIRED_OXFMT_IGNORES = [
   '*.S',
   'patches/**',
   '.config/**',
-  '.vowen/**',
+  '.pulk/**',
   'upstream/**',
 ] as const
 
 export const REQUIRED_OXLINT_IGNORES = [
   '.config/**',
-  '.vowen/**',
+  '.pulk/**',
   'patches/**',
   'upstream/**',
 ] as const

@@ -178,7 +178,7 @@ describe('scripts/release-status.mts', () => {
     // Active journal takes precedence.
     writeFixture(
       dir,
-      '.cache/vowen/npm-publish/journal.json',
+      '.cache/pulk/npm-publish/journal.json',
       JSON.stringify({ targetVersion: '0.2.2', staged: [] }),
     )
     const journalActive = await collectReleaseStatus(
@@ -186,7 +186,7 @@ describe('scripts/release-status.mts', () => {
       { fetchRegistryVersion: async () => '0.2.2', runGit: gitClean },
     )
     expect(journalActive.verdict).toBe('journal-in-progress')
-    rmSync(path.join(dir, '.cache/vowen/npm-publish/journal.json'))
+    rmSync(path.join(dir, '.cache/pulk/npm-publish/journal.json'))
 
     // Release tag drift -> version-drift + ok=false.
     writeFixture(dir, '.config/release.json', JSON.stringify({ tag: 'v0.2.1' }))
@@ -1128,14 +1128,14 @@ describe('scripts/check/webgpu-smoke.mts & scripts/ci/* helpers', () => {
         Object.assign(new Error('npm install failed'), {
           stderr: 'npm error code E403\n403 Forbidden',
         }),
-        { VOWEN_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
+        { PULK_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
       ),
     ).toBe(true)
 
     const quarantined = await runNpmSmoke(
       { version: '0.2.4' },
       {
-        env: { VOWEN_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
+        env: { PULK_PURL_GUARD_URL: 'http://127.0.0.1:9999' },
         runCmd: () => {
           throw Object.assign(new Error('npm install failed'), {
             stderr: 'npm error 403 Forbidden - quarantined by purl-guard',

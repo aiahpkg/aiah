@@ -1,5 +1,5 @@
 /**
- * @file Vowen copypasta: plain ASCII three-way string comparison.
+ * @file Pulk copypasta: plain ASCII three-way string comparison.
  */
 
 export function compareStr(a: string, b: string): number {

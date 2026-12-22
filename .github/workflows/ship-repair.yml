@@ -114,7 +114,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHIP_FILE: ${{ runner.temp }}/repair.json
         run: node scripts/ci/ship-repair-submit.mts
-      - uses: ./.github/actions/vowen/upload-artifact
+      - uses: ./.github/actions/pulk/upload-artifact
         with:
           name: aiah-repair-proposal-${{ github.run_attempt }}
           path: ${{ runner.temp }}/repair.json
@@ -140,7 +140,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-project
-      - uses: ./.github/actions/vowen/download-artifact
+      - uses: ./.github/actions/pulk/download-artifact
         with:
           name: aiah-repair-proposal-${{ needs.propose.outputs.attempt }}
           path: ${{ runner.temp }}/candidate
@@ -149,7 +149,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHIP_FILE: ${{ runner.temp }}/candidate/repair.json
         run: node scripts/ship/repair/index.mts validate
-      - uses: ./.github/actions/vowen/upload-artifact
+      - uses: ./.github/actions/pulk/upload-artifact
         with:
           name: aiah-repair-verified-${{ github.run_attempt }}
           path: ${{ runner.temp }}/candidate/repair.json
@@ -175,7 +175,7 @@ jobs:
           SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
         run: node scripts/ship/control.mts
       - if: steps.control.outputs.enabled == 'true'
-        uses: ./.github/actions/vowen/download-artifact
+        uses: ./.github/actions/pulk/download-artifact
         with:
           name: aiah-repair-verified-${{ needs.validate.outputs.attempt }}
           path: ${{ runner.temp }}/verified

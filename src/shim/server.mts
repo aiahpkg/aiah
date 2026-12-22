@@ -16,7 +16,7 @@ import { once } from 'node:events'
 import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 
-import { errorMessage } from '../_vowen/errors/message.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
 
 import { readEnvBackend, selectBackend } from '../backends/registry.mts'
 import { awaitCancellable } from '../cancellation.mts'

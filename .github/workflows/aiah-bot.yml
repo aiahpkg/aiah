@@ -190,7 +190,7 @@ jobs:
           pnpm install --frozen-lockfile
           tar -cf "$RUNNER_TEMP/aiah-bot-node-modules.tar" node_modules
       - name: Upload shared install artifact
-        uses: ./.github/actions/vowen/upload-artifact
+        uses: ./.github/actions/pulk/upload-artifact
         with:
           name: aiah-bot-deps-${{ github.run_id }}
           path: |
@@ -229,7 +229,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Download shared install artifact
-        uses: ./.github/actions/vowen/download-artifact
+        uses: ./.github/actions/pulk/download-artifact
         with:
           name: aiah-bot-deps-${{ github.run_id }}
           path: ${{ runner.temp }}/deps
@@ -257,7 +257,7 @@ jobs:
           CHECK_INDEX: ${{ strategy.job-index }}
         run: node "$GITHUB_WORKSPACE/scripts/ci/bot-workflow.mts" run-check
       - name: Upload check result artifact
-        uses: ./.github/actions/vowen/upload-artifact
+        uses: ./.github/actions/pulk/upload-artifact
         with:
           name: aiah-bot-check-${{ strategy.job-index }}-${{ github.run_id }}
           path: ${{ runner.temp }}/check-result-${{ strategy.job-index }}.json
@@ -296,7 +296,7 @@ jobs:
           BASE_SHA: ${{ needs.gate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
         run: node scripts/ci/bot-fetch-pr.mts
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Download initial check result artifacts
         run: node scripts/ci/bot-workflow.mts download-results
       - id: gemma
@@ -348,7 +348,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Download shared install artifact
-        uses: ./.github/actions/vowen/download-artifact
+        uses: ./.github/actions/pulk/download-artifact
         with:
           name: aiah-bot-deps-${{ github.run_id }}
           path: ${{ runner.temp }}/deps
@@ -376,7 +376,7 @@ jobs:
           CHECK_OUT_NAME: check-result-followup.json
         run: node "$GITHUB_WORKSPACE/scripts/ci/bot-workflow.mts" run-check
       - name: Upload follow-up check result artifact
-        uses: ./.github/actions/vowen/upload-artifact
+        uses: ./.github/actions/pulk/upload-artifact
         with:
           name: aiah-bot-check-followup-${{ github.run_id }}
           path: ${{ runner.temp }}/check-result-followup.json
@@ -412,7 +412,7 @@ jobs:
           BASE_SHA: ${{ needs.gate.outputs.base_sha }}
           HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
         run: node scripts/ci/bot-fetch-pr.mts
-      - uses: ./.github/actions/vowen/expose-actions-runtime
+      - uses: ./.github/actions/pulk/expose-actions-runtime
         if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'
       - name: Download check result artifacts when checks ran
         if: needs.checks.result != 'skipped' || needs.followup-check.result != 'skipped'

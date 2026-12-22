@@ -132,7 +132,7 @@ it('installs full project dependencies for Pullfrog canary runs as well as focus
   )
 
   const exposeRuntime = steps.find(
-    step => step.uses === './.github/actions/vowen/expose-actions-runtime',
+    step => step.uses === './.github/actions/pulk/expose-actions-runtime',
   )
   expect(exposeRuntime?.if).toBe(
     "inputs.review == '' && env.PULLFROG_CANARY != 'true'",

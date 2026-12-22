@@ -1,4 +1,4 @@
-import { isPlainObject } from '../_vowen/objects/predicates.mts'
+import { isPlainObject } from '../_pulk/objects/predicates.mts'
 
 import type {
   KevDecision,

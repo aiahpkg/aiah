@@ -108,12 +108,12 @@
   },
   "updateStages": [
     {
-      "name": "vowen",
-      "gate": [["node", "scripts/vowen.mts", "plan"]],
+      "name": "pulk",
+      "gate": [["node", "scripts/pulk.mts", "plan"]],
       "apply": [
         [
           "node",
-          "scripts/vowen.mts",
+          "scripts/pulk.mts",
           "inline",
           "repository/commands",
           "--apply"

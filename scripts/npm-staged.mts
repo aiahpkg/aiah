@@ -284,7 +284,7 @@ export function collectNpmStaged(
   const journalPath = join(
     root,
     '.cache',
-    'vowen',
+    'pulk',
     'npm-publish',
     'journal.json',
   )

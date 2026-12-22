@@ -72,7 +72,7 @@ export function downloadBotCheckResults(
   const slots = includeFollowup
     ? ['0', '1', '2', '3', '4', 'followup']
     : ['0', '1', '2', '3', '4']
-  const downloader = path.join(root, '.vowen/scripts/artifact/download.mts')
+  const downloader = path.join(root, '.pulk/scripts/artifact/download.mts')
   for (const idx of slots) {
     spawnSync(
       process.execPath,

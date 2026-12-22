@@ -53,11 +53,11 @@ if [[ "${AIAH_METAL_QUANT_PROFILE:-q6_k}" == "q6_k" ]]; then
 fi
 save_pids=()
 if [[ "$(cat "$bin_hit_file" 2>/dev/null || echo false)" != "true" ]]; then
-  (node .vowen/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true) &
+  (node .pulk/scripts/cache/save.mts --key "$bin_key" --path "$metal_bin_dir" || true) &
   save_pids+=($!)
 fi
 if [[ "$(cat "$kvm_hit_file" 2>/dev/null || echo false)" != "true" && -x "$metal_kvm_dir/aiah-kvm" ]]; then
-  (node .vowen/scripts/cache/save.mts --key "$kvm_key" --path "$metal_kvm_dir" || true) &
+  (node .pulk/scripts/cache/save.mts --key "$kvm_key" --path "$metal_kvm_dir" || true) &
   save_pids+=($!)
 fi
 for spid in "${save_pids[@]+"${save_pids[@]}"}"; do

@@ -11,7 +11,7 @@ import {
 import {
   MigrationSchema,
   SetupSchema,
-} from '../../../src/bench/vowen-scenarios.mts'
+} from '../../../src/bench/pulk-scenarios.mts'
 import {
   LockstepAnalysisSchema,
   LockstepInputSchema,
@@ -48,8 +48,8 @@ const INLINE_SCHEMAS: ReadonlyArray<
     GithubActionsSetupSchema,
     'bench-github-actions-setup.json',
   ],
-  ['SetupSchema', SetupSchema, 'bench-vowen-setup.json'],
-  ['MigrationSchema', MigrationSchema, 'bench-vowen-migration.json'],
+  ['SetupSchema', SetupSchema, 'bench-pulk-setup.json'],
+  ['MigrationSchema', MigrationSchema, 'bench-pulk-migration.json'],
   [
     'AlertSummarySchemaObject',
     AlertSummarySchemaObject,
@@ -218,10 +218,10 @@ describe('createCompiledSchemaLike', () => {
 
     const expectedSites = [
       'src/bench/github-actions-scenarios.mts -> GithubActionsSetupSchema',
+      'src/bench/pulk-scenarios.mts -> MigrationSchema',
+      'src/bench/pulk-scenarios.mts -> SetupSchema',
       'src/bench/scenarios.mts -> AlertSummarySchemaObject',
       'src/bench/scenarios.mts -> SafeAlternativeSchemaObject',
-      'src/bench/vowen-scenarios.mts -> MigrationSchema',
-      'src/bench/vowen-scenarios.mts -> SetupSchema',
       'src/tasks/classify/intent.mts -> responseConstraint',
       'src/tasks/hoist.mts -> HoistExtractionSchema',
       'src/tasks/lockstep.mts -> LockstepProposalSchema',

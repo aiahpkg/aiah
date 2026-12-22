@@ -1,6 +1,6 @@
 /**
  * @file CI helper for `.github/workflows/publish-brew.yml`. Keeps workflow
- *   steps thin (`<= 10` lines per run block) while enforcing Vowen's
+ *   steps thin (`<= 10` lines per run block) while enforcing Pulk's
  *   immutable-release, fail-closed, and attested-formula invariants.
  */
 
@@ -315,7 +315,7 @@ export function renderFormulaStep(
   exec(
     process.execPath,
     [
-      '.vowen/scripts/publish/brew.mts',
+      '.pulk/scripts/publish/brew.mts',
       '--name',
       name,
       '--tag',
@@ -342,14 +342,14 @@ function configureBotGitAuth(
   token: string,
   env: NodeJS.ProcessEnv,
 ): void {
-  exec('git', ['config', '--global', 'user.name', 'vowen-bot[bot]'], { env })
+  exec('git', ['config', '--global', 'user.name', 'pulk-bot[bot]'], { env })
   exec(
     'git',
     [
       'config',
       '--global',
       'user.email',
-      'vowen-bot[bot]@users.noreply.github.com',
+      'pulk-bot[bot]@users.noreply.github.com',
     ],
     { env },
   )
@@ -459,7 +459,7 @@ export function publishTapStep(
   exec(
     process.execPath,
     [
-      '.vowen/scripts/publish/brew.mts',
+      '.pulk/scripts/publish/brew.mts',
       '--name',
       cfg.name,
       '--tag',

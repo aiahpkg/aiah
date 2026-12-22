@@ -1,6 +1,6 @@
 import process from 'node:process'
 
-import { spawn } from '../src/_vowen/process/spawn.mts'
+import { spawn } from '../src/_pulk/process/spawn.mts'
 
 import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'

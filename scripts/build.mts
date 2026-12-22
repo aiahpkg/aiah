@@ -8,8 +8,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { safeDelete } from './_shared/fs-safe.mts'
-import { getDefaultLogger } from '../src/_vowen/logger/default.mts'
-import { spawn } from '../src/_vowen/process/spawn.mts'
+import { getDefaultLogger } from '../src/_pulk/logger/default.mts'
+import { spawn } from '../src/_pulk/process/spawn.mts'
 
 import { handleDryRunFlag, isMainModule, runMain } from './_shared/cli.mts'
 import { REPO_ROOT } from './paths/root.mts'

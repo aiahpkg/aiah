@@ -543,7 +543,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     )
   })
 
-  it('enforces Vowen-aligned coverage SVG badges and README raw-GitHub markup', () => {
+  it('enforces Pulk-aligned coverage SVG badges and README raw-GitHub markup', () => {
     const dir = makeTempDir()
     const svg = coverageBadgeSvg(99)
     const ref = coverageBadgeRef('aiahpkg/aiah', svg, 'assets/coverage.svg')
@@ -584,7 +584,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     )
     const legacySvg = checkCoverageBadges(dir)
     expect(legacySvg.ok).toBe(false)
-    expect(legacySvg.errors[0]).toContain('not a Vowen-aligned coverage badge')
+    expect(legacySvg.errors[0]).toContain('not a Pulk-aligned coverage badge')
 
     // SVG XSS attempt -> rejected.
     writeFixture(
@@ -832,7 +832,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
       './three.mts',
     ])
 
-    // Verify package.json .vowen/scripts/** --describe --json and mutating --dry-run/--json contract checks.
+    // Verify package.json .pulk/scripts/** --describe --json and mutating --dry-run/--json contract checks.
     const pkgDir = makeTempDir()
     writeFixture(
       pkgDir,
@@ -841,13 +841,13 @@ describe('scripts/check/codify.mts repository codify checks', () => {
         name: 'fixture',
         version: '1.0.0',
         scripts: {
-          'publish:npm': 'node .vowen/scripts/publish/npm.mts',
+          'publish:npm': 'node .pulk/scripts/publish/npm.mts',
         },
       }),
     )
     writeFixture(
       pkgDir,
-      '.vowen/scripts/publish/npm.mts',
+      '.pulk/scripts/publish/npm.mts',
       'export const SCRIPT_META = { describe: "Publish.", mutates: true }\nconsole.log("not json")\n',
     )
     const missingContract = checkScriptMetaCoverage(pkgDir)
@@ -1358,21 +1358,21 @@ describe('scripts/check/codify.mts repository codify checks', () => {
 
     // Copy real orchestrator into temp repo and verify each regression is caught.
     const realOrchestrator = readFileSync(
-      path.join(REPO_ROOT, '.vowen/scripts/publish/npm.mts'),
+      path.join(REPO_ROOT, '.pulk/scripts/publish/npm.mts'),
       'utf8',
     )
-    writeFixture(dir, '.vowen/scripts/publish/npm.mts', realOrchestrator)
+    writeFixture(dir, '.pulk/scripts/publish/npm.mts', realOrchestrator)
     writeFixture(
       dir,
       'scripts/publish-npm.mts',
-      "export * from '../.vowen/scripts/publish/npm.mts'\n",
+      "export * from '../.pulk/scripts/publish/npm.mts'\n",
     )
     expect(checkReleaseSync(dir).ok).toBe(true)
 
     // 1. Reorder bumpCheckCommitAndPush before runPreBumpChecks -> caught.
     writeFixture(
       dir,
-      '.vowen/scripts/publish/npm.mts',
+      '.pulk/scripts/publish/npm.mts',
       realOrchestrator.replace(
         '    runPreBumpChecks(deps)\n    bumpCheckCommitAndPush(args, deps, plans, targetVersion)',
         '    bumpCheckCommitAndPush(args, deps, plans, targetVersion)\n    runPreBumpChecks(deps)',
@@ -1387,7 +1387,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     // 2. Drop --only scoped commit (even if mentioned in a comment!) -> caught.
     writeFixture(
       dir,
-      '.vowen/scripts/publish/npm.mts',
+      '.pulk/scripts/publish/npm.mts',
       realOrchestrator.replace("'--only',", "// '--only'"),
     )
     expect(
@@ -1399,7 +1399,7 @@ describe('scripts/check/codify.mts repository codify checks', () => {
     // 3. Drop clean-tree check, rollback, and remote tag SHA check -> all caught.
     writeFixture(
       dir,
-      '.vowen/scripts/publish/npm.mts',
+      '.pulk/scripts/publish/npm.mts',
       realOrchestrator
         .replace("'--porcelain'", "'--short'")
         .replaceAll('rollbackReleaseMutation(', 'noopRollback(')

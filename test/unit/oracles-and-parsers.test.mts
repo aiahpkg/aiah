@@ -26,9 +26,9 @@ import {
   repairPreservesBehavior,
 } from '../../src/bench/verify-oracles.mts'
 import {
-  vowenGuidedSetupScenario,
-  vowenSettingsMigrationScenario,
-} from '../../src/bench/vowen-scenarios.mts'
+  pulkGuidedSetupScenario,
+  pulkSettingsMigrationScenario,
+} from '../../src/bench/pulk-scenarios.mts'
 import { awaitCancellable } from '../../src/cancellation.mts'
 import { fetchChangelog } from '../../src/changelog.mts'
 import { createAiahConversation } from '../../src/conversation/aiah.mts'
@@ -436,11 +436,11 @@ describe('bench scenario evaluation and reporting', () => {
     expect(mismatch.assertion).toContain('expected read-only contents')
   })
 
-  it('covers vowen setup and migration scenario fallback error and mismatch assertions', async () => {
+  it('covers pulk setup and migration scenario fallback error and mismatch assertions', async () => {
     const failedModel = createMockModel(
       vi.fn().mockResolvedValue({ ok: false, raw: '' }),
     )
-    const setupFailed = await vowenGuidedSetupScenario.run(failedModel)
+    const setupFailed = await pulkGuidedSetupScenario.run(failedModel)
     expect(setupFailed.ok).toBe(false)
     expect(setupFailed.assertion).toBe('task failed')
 
@@ -457,12 +457,11 @@ describe('bench scenario evaluation and reporting', () => {
         raw: JSON.stringify(wrongSetup),
       }),
     )
-    const setupMismatch = await vowenGuidedSetupScenario.run(mismatchModel)
+    const setupMismatch = await pulkGuidedSetupScenario.run(mismatchModel)
     expect(setupMismatch.ok).toBe(false)
     expect(setupMismatch.assertion).toContain('expected ')
 
-    const migrationFailed =
-      await vowenSettingsMigrationScenario.run(failedModel)
+    const migrationFailed = await pulkSettingsMigrationScenario.run(failedModel)
     expect(migrationFailed.ok).toBe(false)
     expect(migrationFailed.assertion).toBe('task failed')
   })

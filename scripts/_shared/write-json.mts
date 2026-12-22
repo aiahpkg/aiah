@@ -1,5 +1,5 @@
 /**
- * @file Vowen copypasta: JSON stringify and atomic-style file writer.
+ * @file Pulk copypasta: JSON stringify and atomic-style file writer.
  */
 
 import { writeFile } from 'node:fs/promises'

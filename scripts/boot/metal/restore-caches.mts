@@ -3,7 +3,7 @@ import type { ScriptMeta } from '../../_shared/cli.mts'
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Restore multiple GitHub Actions / Vowen bare-metal build and model caches in parallel.',
+    'Restore multiple GitHub Actions / Pulk bare-metal build and model caches in parallel.',
   help: 'Usage: node scripts/boot/metal/restore-caches.mts --job <key=path> [...] [--dry-run] [--json]',
   category: 'metal',
   tags: ['metal', 'cache', 'restore', 'ci'],
@@ -56,8 +56,8 @@ import {
   restoreCache,
   validateCacheKeySet,
   validateCachePaths,
-} from './vowen-cache-client.mjs'
-import type { CacheCompressionMethod } from './vowen-cache-client.mjs'
+} from './pulk-cache-client.mjs'
+import type { CacheCompressionMethod } from './pulk-cache-client.mjs'
 
 const execFileAsync = promisify(execFile)
 

@@ -11,7 +11,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { httpRequest } from './_vowen/http-request.mts'
+import { httpRequest } from './_pulk/http-request.mts'
 
 export type ChangelogSource = 'local-changelog' | 'none' | 'registry-readme'
 

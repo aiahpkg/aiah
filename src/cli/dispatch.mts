@@ -7,7 +7,7 @@
  *   stay independently testable.
  */
 
-import { joinOr } from '../_vowen/arrays/join.mts'
+import { joinOr } from '../_pulk/arrays/join.mts'
 
 import { analyzeLockstep } from '../tasks/lockstep.mts'
 import { parseLockstepInput } from '../lockstep/validate.mts'

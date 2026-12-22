@@ -9,7 +9,7 @@
  *   complete JSON reply.
  */
 
-import { errorMessage } from '../_vowen/errors/message.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
 
 import { awaitCancellable } from '../cancellation.mts'
 import { readJsonResponse, readTextResponse } from '../json/response.mts'

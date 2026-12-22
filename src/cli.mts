@@ -2,7 +2,7 @@
  * @file Aiah CLI entry point.
  */
 
-import { getDefaultLogger } from './_vowen/logger/default.mts'
+import { getDefaultLogger } from './_pulk/logger/default.mts'
 import { runCli } from './cli/run.mts'
 
 /* c8 ignore start - bin entrypoint; exercised via subprocess */

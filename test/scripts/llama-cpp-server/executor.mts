@@ -10,7 +10,7 @@
 import { mkdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 
-import { spawn } from '../../../src/_vowen/process/spawn.mts'
+import { spawn } from '../../../src/_pulk/process/spawn.mts'
 
 import { startShimServer } from '../../../src/shim/server.mts'
 import type { BackendName } from '../../../src/backends/types.mts'

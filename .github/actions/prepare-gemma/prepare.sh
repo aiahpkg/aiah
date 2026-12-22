@@ -21,7 +21,7 @@ fi
 cached="${AIAH_MODEL_CACHE_DIR:-$HOME/.cache/aiah/models}/$digest.gguf"
 key="aiah-gguf-v1-$digest"
 cache() {
-  "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/$1.mts" --key "$key" --path "$cached"
+  "$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/$1.mts" --key "$key" --path "$cached"
 }
 if [[ ${1:-} == save ]]; then
   if [[ -n ${STATE_metal_pidfile:-} || -n ${STATE_metal_pid:-} ]]; then
@@ -93,15 +93,15 @@ if [[ ${1:-} == save ]]; then
   trap 'if [[ -n ${shm_tmp:-} ]]; then rm -rf -- "$shm_tmp" 2>/dev/null || true; fi' EXIT
   save_pids=()
   if [[ -n ${STATE_metal_bin_save_dir:-} && -n ${STATE_metal_bin_key:-} && -d ${STATE_metal_bin_save_dir:-} ]]; then
-    ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_bin_key" --path "$STATE_metal_bin_save_dir" || true) &
+    ("$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/save.mts" --key "$STATE_metal_bin_key" --path "$STATE_metal_bin_save_dir" || true) &
     save_pids+=($!)
   fi
   if [[ -n ${STATE_metal_kvm_save_dir:-} && -n ${STATE_metal_kvm_key:-} && -d ${STATE_metal_kvm_save_dir:-} ]]; then
-    ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_kvm_key" --path "$STATE_metal_kvm_save_dir" || true) &
+    ("$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/save.mts" --key "$STATE_metal_kvm_key" --path "$STATE_metal_kvm_save_dir" || true) &
     save_pids+=($!)
   fi
   if [[ -n ${STATE_metal_snapshot_save_dir:-} && -n ${STATE_metal_snapshot_key:-} && -s "$STATE_metal_snapshot_save_dir/warm.snap" ]]; then
-    ("$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_snapshot_key" --path "$STATE_metal_snapshot_save_dir" || true) &
+    ("$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/save.mts" --key "$STATE_metal_snapshot_key" --path "$STATE_metal_snapshot_save_dir" || true) &
     save_pids+=($!)
   fi
   prefix_save_runner_temp="$RUNNER_TEMP"
@@ -130,7 +130,7 @@ if [[ ${1:-} == save ]]; then
       read -r pre_sig < "$STATE_metal_prefix_sig_file" 2>/dev/null || true
     fi
     if [[ -n $post_sig && $post_sig != "$pre_sig" ]]; then
-      (RUNNER_TEMP="$prefix_save_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_prefix_key" --path "$STATE_metal_prefix_cache" || true) &
+      (RUNNER_TEMP="$prefix_save_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/save.mts" --key "$STATE_metal_prefix_key" --path "$STATE_metal_prefix_cache" || true) &
       save_pids+=($!)
     fi
   fi
@@ -141,7 +141,7 @@ if [[ ${1:-} == save ]]; then
       read -r pre_slots_sig < "$STATE_metal_prefix_slots_sig_file" 2>/dev/null || true
     fi
     if [[ -n $post_slots_sig && $post_slots_sig != "$pre_slots_sig" ]]; then
-      (RUNNER_TEMP="$prefix_save_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/.vowen/scripts/cache/save.mts" --key "$STATE_metal_prefix_slots_key" --path "$STATE_metal_prefix_slots_cache" || true) &
+      (RUNNER_TEMP="$prefix_save_runner_temp" "$AIAH_NODE" "$AIAH_ROOT/.pulk/scripts/cache/save.mts" --key "$STATE_metal_prefix_slots_key" --path "$STATE_metal_prefix_slots_cache" || true) &
       save_pids+=($!)
     fi
   fi

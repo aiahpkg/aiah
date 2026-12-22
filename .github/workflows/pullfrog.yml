@@ -81,7 +81,7 @@ jobs:
           mode: full
           pnpm: 'false'
       - if: inputs.review == '' && env.PULLFROG_CANARY != 'true'
-        uses: ./.github/actions/vowen/expose-actions-runtime
+        uses: ./.github/actions/pulk/expose-actions-runtime
       - name: Prepare focused review context
         if: inputs.review != '' && (env.REVIEW_DIAGNOSTICS == 'true' || inputs.smoke || inputs.tool_smoke || env.PULLFROG_CANARY == 'true')
         env:

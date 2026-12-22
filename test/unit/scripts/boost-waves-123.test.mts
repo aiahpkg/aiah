@@ -314,7 +314,7 @@ describe('Wave 1.2: scripts/boot/metal/prune.mts', () => {
 describe('Wave 1.3: scripts/npm-reject.mts', () => {
   it('handles dry-run, interactive reject + archive, clear-journal, and 401 guidance without touching live journal', () => {
     const dir = makeTempDir()
-    const journalRel = '.cache/vowen/npm-publish/journal.json'
+    const journalRel = '.cache/pulk/npm-publish/journal.json'
 
     // Missing journal -> nothing-to-reject.
     expect(runNpmReject({ root: dir }).verdict).toBe('nothing-to-reject')
@@ -431,7 +431,7 @@ describe('Wave 1.3: scripts/npm-reject.mts', () => {
 })
 
 describe('Wave 1.4: scripts/doctor.mts', () => {
-  it('verifies node/pnpm engines, git hooksPath, gh auth, npm auth, and ../vowen checkout', () => {
+  it('verifies node/pnpm engines, git hooksPath, gh auth, npm auth, and ../pulk checkout', () => {
     const dir = makeTempDir()
     writeFixture(
       dir,
@@ -447,7 +447,7 @@ describe('Wave 1.4: scripts/doctor.mts', () => {
         fileExists: p =>
           p.includes('package.json') ||
           p.includes('.git') ||
-          p.includes('vowen'),
+          p.includes('pulk'),
         runCmd: (cmd, args) => {
           if (cmd === 'pnpm') {
             return { ok: true, stdout: '12.31.0', stderr: '' }
@@ -489,7 +489,7 @@ describe('Wave 1.4: scripts/doctor.mts', () => {
     expect(broken.errors.some(e => e.includes('[git-hooks]'))).toBe(true)
     expect(broken.errors.some(e => e.includes('[gh-auth]'))).toBe(true)
     expect(broken.errors.some(e => e.includes('[npm-auth]'))).toBe(true)
-    expect(broken.errors.some(e => e.includes('[vowen-checkout]'))).toBe(true)
+    expect(broken.errors.some(e => e.includes('[pulk-checkout]'))).toBe(true)
   })
 })
 
@@ -651,7 +651,7 @@ describe('Wave 1.5 + Wave 2.1 + Wave 2.2: codify-fix, schemas-sync, snippets-loc
     writeFixture(dir, '.oxfmtrc.json', '{"semi":false}\n')
     const lockPath = writeFixture(
       dir,
-      '.vowen/snippets.lock.json',
+      '.pulk/snippets.lock.json',
       JSON.stringify(
         {
           schemaVersion: 1,

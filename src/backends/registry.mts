@@ -7,7 +7,7 @@
 
 import { awaitCancellable } from '../cancellation.mts'
 
-import { joinOr } from '../_vowen/arrays/join.mts'
+import { joinOr } from '../_pulk/arrays/join.mts'
 
 import { createAppleFmBackend } from './apple-fm/index.mts'
 import { createLlamaServerBackend } from './llama-server.mts'

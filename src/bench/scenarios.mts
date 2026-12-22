@@ -10,12 +10,12 @@ import { intentScenarios } from './intent/scenarios.mts'
 import { lockstepScenarios } from './lockstep/scenarios.mts'
 import { aiahGithubActionsSetupScenario } from './github-actions-scenarios.mts'
 import {
-  vowenAmbiguousSetupScenario,
-  vowenGuidedSetupScenario,
-  vowenSettingsMigrationApplyScenario,
-  vowenSettingsMigrationPreviewScenario,
-  vowenSettingsMigrationScenario,
-} from './vowen-scenarios.mts'
+  pulkAmbiguousSetupScenario,
+  pulkGuidedSetupScenario,
+  pulkSettingsMigrationApplyScenario,
+  pulkSettingsMigrationPreviewScenario,
+  pulkSettingsMigrationScenario,
+} from './pulk-scenarios.mts'
 import { validate as validateAlertSummary } from '../schemas/generated/bench-alert-summary.compiled.mjs'
 import { validate as validateCodeRepair } from '../schemas/generated/bench-code-repair.compiled.mjs'
 import { validate as validateSafeAlternative } from '../schemas/generated/bench-safe-alternative.compiled.mjs'
@@ -446,11 +446,11 @@ export const sbomAnomalyScenario: Scenario = {
 
 export const allScenarios: Scenario[] = [
   aiahGithubActionsSetupScenario,
-  vowenGuidedSetupScenario,
-  vowenAmbiguousSetupScenario,
-  vowenSettingsMigrationPreviewScenario,
-  vowenSettingsMigrationApplyScenario,
-  vowenSettingsMigrationScenario,
+  pulkGuidedSetupScenario,
+  pulkAmbiguousSetupScenario,
+  pulkSettingsMigrationPreviewScenario,
+  pulkSettingsMigrationApplyScenario,
+  pulkSettingsMigrationScenario,
   ...lockstepScenarios,
   alertSummaryScenario,
   ...intentScenarios,

@@ -26,7 +26,7 @@ Reports with missing sources/shards, mismatched source hashes, failed tests, dup
 
 ## Inline GitHub Actions
 
-Adopt `workflow/native-coverage` with `vowen inline workflow/native-coverage --apply`. It installs a repository-owned `.github/workflows/ci.yml` and the coverage collector/gate. Review an existing workflow before replacing it; Vowen reports conflicts rather than overwriting local work.
+Adopt `workflow/native-coverage` with `pulk inline workflow/native-coverage --apply`. It installs a repository-owned `.github/workflows/ci.yml` and the coverage collector/gate. Review an existing workflow before replacing it; Pulk reports conflicts rather than overwriting local work.
 
 The workflow uses only inline `run` steps, Git, the runner's existing Node bootstrap, and the repository's pinned toolchain. It has no `uses:` actions or additional package dependencies. Node archives are checked against official SHA-256 manifests. Checkout credentials are scoped to the fetch process, not saved in Git configuration. The tested commit is verified after checkout.
 

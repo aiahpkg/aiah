@@ -10,7 +10,7 @@
  *   home. Prompting is single-shot; streaming yields one chunk in v1.
  */
 
-import { errorMessage } from '../../_vowen/errors/message.mts'
+import { errorMessage } from '../../_pulk/errors/message.mts'
 import os from 'node:os'
 import path from 'node:path'
 

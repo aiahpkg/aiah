@@ -1,4 +1,4 @@
-import { errorMessage } from '../_vowen/errors/message.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
 
 import { startShimServer } from '../shim/server.mts'
 import type { ShimServerHandle } from '../shim/server.mts'

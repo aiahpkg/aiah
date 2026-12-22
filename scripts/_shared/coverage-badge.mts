@@ -1,7 +1,7 @@
 /**
- * @file Shared Vowen-aligned coverage badge renderer, GitHub raw asset URL
- *   builder, and README badge updater. Matches Vowen's
- *   `.vowen/scripts/lib/coverage-badge.mts`, `percent-badge.mts`, and
+ * @file Shared Pulk-aligned coverage badge renderer, GitHub raw asset URL
+ *   builder, and README badge updater. Matches Pulk's
+ *   `.pulk/scripts/lib/coverage-badge.mts`, `percent-badge.mts`, and
  *   `github/raw-url.mts` byte-for-byte.
  */
 
@@ -61,7 +61,7 @@ export type BadgeForm =
   | 'shields'
 
 /**
- * Colors used by Vowen's package score badges: green at 80, orange at 60,
+ * Colors used by Pulk's package score badges: green at 80, orange at 60,
  * and red below 60.
  */
 export function percentBadgeColor(pct: number): string {
@@ -75,7 +75,7 @@ export function percentBadgeColor(pct: number): string {
 }
 
 /**
- * Rounded integer badge percentage matching Vowen: values strictly below 100
+ * Rounded integer badge percentage matching Pulk: values strictly below 100
  * cap at 99 so 99.61% never rounds up to a misleading 100%.
  */
 export function coverageBadgePercentage(pct: number): number {
@@ -106,7 +106,7 @@ function textWidth(text: string): number {
 }
 
 /**
- * Render a deterministic, SVGO-fixpoint two-segment badge SVG matching Vowen.
+ * Render a deterministic, SVGO-fixpoint two-segment badge SVG matching Pulk.
  */
 export function renderBadge(
   badgeLabel: string,
@@ -239,7 +239,7 @@ export function isPublishedPackage(repoRoot: string): boolean {
   }
   const parsed = readJsonRecord(path.join(repoRoot, 'package.json'))
   if (!parsed) {
-    // Match Vowen's raw-url.mts: an absent or unreadable manifest is not
+    // Match Pulk's raw-url.mts: an absent or unreadable manifest is not
     // evidence of a private package, so keep callers on the absolute-URL path
     // where a missing slug is a hard stop instead of shipping broken npm images.
     return true

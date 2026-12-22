@@ -45,7 +45,7 @@ import {
   extractPatchedPackageName,
   verifyInstalledPatchContracts,
 } from '../../../scripts/update/check-brace-expansion.mts'
-import { findUpstreamVowenFile, runVowenDiff } from '../../../scripts/vowen.mts'
+import { findUpstreamPulkFile, runPulkDiff } from '../../../scripts/pulk.mts'
 
 const tempDirs: string[] = []
 
@@ -282,10 +282,10 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
             return ''
           }
           if (joined.startsWith('secret list')) {
-            return JSON.stringify([{ name: 'VOWEN_PR_APP_PRIVATE_KEY' }])
+            return JSON.stringify([{ name: 'PULK_PR_APP_PRIVATE_KEY' }])
           }
           if (joined.startsWith('variable list')) {
-            return JSON.stringify([{ name: 'VOWEN_PR_CLIENT_ID' }])
+            return JSON.stringify([{ name: 'PULK_PR_CLIENT_ID' }])
           }
           return '[]'
         },
@@ -434,107 +434,107 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(calls.some(c => c.startsWith('pr comment'))).toBe(false)
   })
 
-  it('detects Vowen script drift via runVowenDiff and verifies patch contracts', async () => {
-    const tmp = makeTempDir('aiah-vowen-diff-')
+  it('detects Pulk script drift via runPulkDiff and verifies patch contracts', async () => {
+    const tmp = makeTempDir('aiah-pulk-diff-')
     const repo = path.join(tmp, 'repo')
-    const vowen = path.join(tmp, 'vowen')
-    mkdirSync(path.join(repo, '.vowen/scripts/foo'), { recursive: true })
-    mkdirSync(path.join(vowen, 'scripts/foo'), { recursive: true })
+    const pulk = path.join(tmp, 'pulk')
+    mkdirSync(path.join(repo, '.pulk/scripts/foo'), { recursive: true })
+    mkdirSync(path.join(pulk, 'scripts/foo'), { recursive: true })
     writeFileSync(
-      path.join(repo, '.vowen/scripts/foo/bar.mts'),
+      path.join(repo, '.pulk/scripts/foo/bar.mts'),
       'export const x = 1\n',
     )
     writeFileSync(
-      path.join(vowen, 'scripts/foo/bar.mts'),
+      path.join(pulk, 'scripts/foo/bar.mts'),
       'export const x = 2\n',
     )
 
-    const drifted = runVowenDiff({ root: repo, vowenRoot: vowen })
+    const drifted = runPulkDiff({ root: repo, pulkRoot: pulk })
     expect(drifted.ok).toBe(false)
     expect(drifted.verdict).toBe('drifted')
     expect(drifted.comparedFiles).toBe(1)
-    expect(drifted.driftedFiles).toEqual(['.vowen/scripts/foo/bar.mts'])
+    expect(drifted.driftedFiles).toEqual(['.pulk/scripts/foo/bar.mts'])
 
-    // Catalog manifest.json + packages/ fallback + direct .vowen/scripts/ mirror mapping.
+    // Catalog manifest.json + packages/ fallback + direct .pulk/scripts/ mirror mapping.
     const pkgRepo = path.join(tmp, 'pkg-repo')
-    const pkgVowen = path.join(tmp, 'pkg-vowen')
-    mkdirSync(path.join(pkgRepo, '.vowen/scripts/repository'), {
+    const pkgPulk = path.join(tmp, 'pkg-pulk')
+    mkdirSync(path.join(pkgRepo, '.pulk/scripts/repository'), {
       recursive: true,
     })
-    mkdirSync(path.join(pkgRepo, '.vowen/scripts/coverage'), {
+    mkdirSync(path.join(pkgRepo, '.pulk/scripts/coverage'), {
       recursive: true,
     })
-    mkdirSync(path.join(pkgRepo, '.vowen/scripts/publish'), {
+    mkdirSync(path.join(pkgRepo, '.pulk/scripts/publish'), {
       recursive: true,
     })
-    mkdirSync(path.join(pkgRepo, '.vowen/scripts/cache'), { recursive: true })
-    mkdirSync(path.join(pkgVowen, 'src/vowen/catalog'), { recursive: true })
-    mkdirSync(path.join(pkgVowen, 'packages/check/repo'), { recursive: true })
-    mkdirSync(path.join(pkgVowen, 'packages/check/coverage'), {
+    mkdirSync(path.join(pkgRepo, '.pulk/scripts/cache'), { recursive: true })
+    mkdirSync(path.join(pkgPulk, 'src/pulk/catalog'), { recursive: true })
+    mkdirSync(path.join(pkgPulk, 'packages/check/repo'), { recursive: true })
+    mkdirSync(path.join(pkgPulk, 'packages/check/coverage'), {
       recursive: true,
     })
-    mkdirSync(path.join(pkgVowen, 'packages/ship/scripts'), {
+    mkdirSync(path.join(pkgPulk, 'packages/ship/scripts'), {
       recursive: true,
     })
-    mkdirSync(path.join(pkgVowen, '.vowen/scripts/cache'), { recursive: true })
+    mkdirSync(path.join(pkgPulk, '.pulk/scripts/cache'), { recursive: true })
     writeFileSync(
-      path.join(pkgVowen, 'src/vowen/catalog/manifest.json'),
+      path.join(pkgPulk, 'src/pulk/catalog/manifest.json'),
       JSON.stringify({
         entries: [
           {
             files: {
               'packages/check/repo/commands.mts':
-                '.vowen/scripts/repository/commands.mts',
+                '.pulk/scripts/repository/commands.mts',
             },
           },
         ],
       }),
     )
     writeFileSync(
-      path.join(pkgRepo, '.vowen/scripts/repository/commands.mts'),
+      path.join(pkgRepo, '.pulk/scripts/repository/commands.mts'),
       'export const a = 1\n',
     )
     writeFileSync(
-      path.join(pkgVowen, 'packages/check/repo/commands.mts'),
+      path.join(pkgPulk, 'packages/check/repo/commands.mts'),
       'export const a = 1\n',
     )
     writeFileSync(
-      path.join(pkgRepo, '.vowen/scripts/coverage/badge.mts'),
+      path.join(pkgRepo, '.pulk/scripts/coverage/badge.mts'),
       'export const b = 1\n',
     )
     writeFileSync(
-      path.join(pkgVowen, 'packages/check/coverage/badge.mts'),
+      path.join(pkgPulk, 'packages/check/coverage/badge.mts'),
       'export const b = 1\n',
     )
     writeFileSync(
-      path.join(pkgRepo, '.vowen/scripts/publish/npm.mts'),
+      path.join(pkgRepo, '.pulk/scripts/publish/npm.mts'),
       'export const c = 1\n',
     )
     writeFileSync(
-      path.join(pkgVowen, 'packages/ship/scripts/publish-npm.mts'),
+      path.join(pkgPulk, 'packages/ship/scripts/publish-npm.mts'),
       'export const c = 2\n',
     )
     writeFileSync(
-      path.join(pkgRepo, '.vowen/scripts/cache/client.mts'),
+      path.join(pkgRepo, '.pulk/scripts/cache/client.mts'),
       'export const d = 1\n',
     )
     writeFileSync(
-      path.join(pkgVowen, '.vowen/scripts/cache/client.mts'),
+      path.join(pkgPulk, '.pulk/scripts/cache/client.mts'),
       'export const d = 1\n',
     )
 
-    const mapped = runVowenDiff({ root: pkgRepo, vowenRoot: pkgVowen })
+    const mapped = runPulkDiff({ root: pkgRepo, pulkRoot: pkgPulk })
     expect(mapped.ok).toBe(false)
     expect(mapped.verdict).toBe('drifted')
     expect(mapped.checkedFiles).toBe(4)
     expect(mapped.comparedFiles).toBe(4)
     expect(mapped.missingUpstreamFiles).toEqual([])
-    expect(mapped.driftedFiles).toEqual(['.vowen/scripts/publish/npm.mts'])
+    expect(mapped.driftedFiles).toEqual(['.pulk/scripts/publish/npm.mts'])
 
     // Unmatched/empty upstream directory must report unavailable, never false-green in-sync.
-    const emptyUpstream = path.join(tmp, 'empty-vowen')
+    const emptyUpstream = path.join(tmp, 'empty-pulk')
     mkdirSync(emptyUpstream, { recursive: true })
-    const unavailable = runVowenDiff({ root: repo, vowenRoot: emptyUpstream })
+    const unavailable = runPulkDiff({ root: repo, pulkRoot: emptyUpstream })
     expect(unavailable.verdict).toBe('unavailable')
     expect(unavailable.comparedFiles).toBe(0)
 
@@ -575,33 +575,33 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(brokenReport.errors[0]).toContain('CJS default export missing')
   })
 
-  it('handles Windows separators, corrupt primary manifests, traversal guards, and ship/codify fallbacks in vowen:diff', () => {
-    const tmp = makeTempDir('aiah-vowen-edge-')
+  it('handles Windows separators, corrupt primary manifests, traversal guards, and ship/codify fallbacks in pulk:diff', () => {
+    const tmp = makeTempDir('aiah-pulk-edge-')
     const repo = path.join(tmp, 'repo')
-    const vowen = path.join(tmp, 'vowen')
+    const pulk = path.join(tmp, 'pulk')
     const outsideSecret = path.join(tmp, 'outside.mts')
     writeFileSync(outsideSecret, 'export const leaked = true\n')
 
-    mkdirSync(path.join(repo, '.vowen/scripts/repository'), { recursive: true })
-    mkdirSync(path.join(repo, '.vowen/scripts/publish'), { recursive: true })
-    mkdirSync(path.join(repo, '.vowen/scripts/code-is-law'), {
+    mkdirSync(path.join(repo, '.pulk/scripts/repository'), { recursive: true })
+    mkdirSync(path.join(repo, '.pulk/scripts/publish'), { recursive: true })
+    mkdirSync(path.join(repo, '.pulk/scripts/code-is-law'), {
       recursive: true,
     })
-    mkdirSync(path.join(repo, '.vowen/scripts/escape'), { recursive: true })
+    mkdirSync(path.join(repo, '.pulk/scripts/escape'), { recursive: true })
 
-    mkdirSync(path.join(vowen, 'src/vowen/catalog'), { recursive: true })
-    mkdirSync(path.join(vowen, 'dist/src/vowen/catalog'), { recursive: true })
-    mkdirSync(path.join(vowen, 'packages/custom'), { recursive: true })
-    mkdirSync(path.join(vowen, 'packages/ship/scripts'), { recursive: true })
-    mkdirSync(path.join(vowen, 'packages/check/codify'), { recursive: true })
+    mkdirSync(path.join(pulk, 'src/pulk/catalog'), { recursive: true })
+    mkdirSync(path.join(pulk, 'dist/src/pulk/catalog'), { recursive: true })
+    mkdirSync(path.join(pulk, 'packages/custom'), { recursive: true })
+    mkdirSync(path.join(pulk, 'packages/ship/scripts'), { recursive: true })
+    mkdirSync(path.join(pulk, 'packages/check/codify'), { recursive: true })
 
     // Corrupt primary manifest must fall back to dist manifest.
     writeFileSync(
-      path.join(vowen, 'src/vowen/catalog/manifest.json'),
+      path.join(pulk, 'src/pulk/catalog/manifest.json'),
       '{ not valid json',
     )
     writeFileSync(
-      path.join(vowen, 'dist/src/vowen/catalog/manifest.json'),
+      path.join(pulk, 'dist/src/pulk/catalog/manifest.json'),
       JSON.stringify({
         entries: [
           null,
@@ -609,8 +609,8 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
           {
             files: {
               'packages\\custom\\commands.mts':
-                '.vowen\\scripts\\repository\\commands.mts',
-              '../outside.mts': '.vowen/scripts/escape/secret.mts',
+                '.pulk\\scripts\\repository\\commands.mts',
+              '../outside.mts': '.pulk/scripts/escape/secret.mts',
             },
           },
         ],
@@ -618,88 +618,83 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     )
 
     writeFileSync(
-      path.join(repo, '.vowen/scripts/repository/commands.mts'),
+      path.join(repo, '.pulk/scripts/repository/commands.mts'),
       'export const ok = 1\n',
     )
     writeFileSync(
-      path.join(vowen, 'packages/custom/commands.mts'),
+      path.join(pulk, 'packages/custom/commands.mts'),
       'export const ok = 1\n',
     )
     writeFileSync(
-      path.join(repo, '.vowen/scripts/publish/publish-brew-dispatch.mts'),
+      path.join(repo, '.pulk/scripts/publish/publish-brew-dispatch.mts'),
       'export const d = 1\n',
     )
     writeFileSync(
-      path.join(vowen, 'packages/ship/scripts/publish-brew-dispatch.mts'),
+      path.join(pulk, 'packages/ship/scripts/publish-brew-dispatch.mts'),
       'export const d = 1\n',
     )
     writeFileSync(
-      path.join(repo, '.vowen/scripts/code-is-law/check.mts'),
+      path.join(repo, '.pulk/scripts/code-is-law/check.mts'),
       'export const c = 1\n',
     )
     writeFileSync(
-      path.join(vowen, 'packages/check/codify/check.mts'),
+      path.join(pulk, 'packages/check/codify/check.mts'),
       'export const c = 2\n',
     )
     writeFileSync(
-      path.join(repo, '.vowen/scripts/escape/secret.mts'),
+      path.join(repo, '.pulk/scripts/escape/secret.mts'),
       'export const leaked = true\n',
     )
 
-    const report = runVowenDiff({ root: repo, vowenRoot: vowen })
+    const report = runPulkDiff({ root: repo, pulkRoot: pulk })
     expect(report.ok).toBe(false)
     expect(report.verdict).toBe('drifted')
     expect(report.checkedFiles).toBe(4)
     expect(report.comparedFiles).toBe(3)
-    expect(report.driftedFiles).toEqual([
-      '.vowen/scripts/code-is-law/check.mts',
-    ])
+    expect(report.driftedFiles).toEqual(['.pulk/scripts/code-is-law/check.mts'])
     expect(report.missingUpstreamFiles).toEqual([
-      '.vowen/scripts/escape/secret.mts',
+      '.pulk/scripts/escape/secret.mts',
     ])
 
-    // Direct findUpstreamVowenFile calls normalize Windows separators and reject traversal.
+    // Direct findUpstreamPulkFile calls normalize Windows separators and reject traversal.
     const map = new Map<string, string>([
-      [
-        '.vowen/scripts/repository/commands.mts',
-        'packages/custom/commands.mts',
-      ],
-      ['.vowen/scripts/escape/secret.mts', '../outside.mts'],
+      ['.pulk/scripts/repository/commands.mts', 'packages/custom/commands.mts'],
+      ['.pulk/scripts/escape/secret.mts', '../outside.mts'],
     ])
     expect(
-      findUpstreamVowenFile(
-        vowen,
-        '.vowen\\scripts\\repository\\commands.mts',
+      findUpstreamPulkFile(
+        pulk,
+        '.pulk\\scripts\\repository\\commands.mts',
         map,
       ),
-    ).toBe(path.join(vowen, 'packages/custom/commands.mts'))
+    ).toBe(path.join(pulk, 'packages/custom/commands.mts'))
     expect(
-      findUpstreamVowenFile(vowen, '.vowen\\scripts\\escape\\secret.mts', map),
+      findUpstreamPulkFile(pulk, '.pulk\\scripts\\escape\\secret.mts', map),
     ).toBeUndefined()
   })
 
-  it('keeps vowen-cache-client.mjs in runtime parity with .vowen/scripts/cache/client.mts and removes legacy download.mts barrel', async () => {
+  it('keeps pulk-cache-client.mjs in runtime parity with .pulk/scripts/cache/client.mts and removes legacy download.mts barrel', async () => {
     expect(
       existsSync(
-        path.join(REPO_ROOT, '.vowen/scripts/http-request/download.mts'),
+        path.join(REPO_ROOT, '.pulk/scripts/http-request/download.mts'),
       ),
     ).toBe(false)
     expect(
       existsSync(
         path.join(
           REPO_ROOT,
-          '.vowen/scripts/http-request/download/download.mts',
+          '.pulk/scripts/http-request/download/download.mts',
         ),
       ),
     ).toBe(true)
 
     const shim =
-      (await import('../../../scripts/boot/metal/vowen-cache-client.mjs')) as Record<
+      (await import('../../../scripts/boot/metal/pulk-cache-client.mjs')) as Record<
         string,
         unknown
       >
     const client =
-      (await import('../../../.vowen/scripts/cache/client.mts')) as Record<
+      (await import('../../../.pulk/scripts/cache/client.mts')) as Record<
         string,
         unknown
       >
@@ -710,7 +705,7 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     }
 
     const dtsSource = readFileSync(
-      path.join(REPO_ROOT, 'scripts/boot/metal/vowen-cache-client.d.mts'),
+      path.join(REPO_ROOT, 'scripts/boot/metal/pulk-cache-client.d.mts'),
       'utf8',
     )
     const declaredValues = [
@@ -723,7 +718,7 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
 
   it('exercises synced deopt.mts verbose trace/vendored filtering and setup-brew.mts dry-run reporting', async () => {
     const { parseV8TraceDeopt, isLineInVendoredBundleSection } =
-      await import('../../../.vowen/scripts/repository/deopt.mts')
+      await import('../../../.pulk/scripts/repository/deopt.mts')
     const sampleTrace = [
       '[bailout (kind: deopt-eager, reason: wrong map): begin. deoptimizing 0x123 <JSFunction foo> (opt #1), bytecode offset 42]',
       `  ;;; deoptimize at <${REPO_ROOT}/dist/index.mjs:123:45>`,
@@ -760,7 +755,7 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     ).toBe(false)
 
     const { parseBrewSetupArgs, setupBrewPublish } =
-      await import('../../../.vowen/scripts/publish/setup-brew.mts')
+      await import('../../../.pulk/scripts/publish/setup-brew.mts')
     const parsedDry = parseBrewSetupArgs([
       '--repo',
       'aiahpkg/aiah',

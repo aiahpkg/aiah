@@ -11,7 +11,7 @@ import type {
   StructuredPromptOptions,
   TaskResult,
 } from '../types.mts'
-import { errorMessage } from '../_vowen/errors/message.mts'
+import { errorMessage } from '../_pulk/errors/message.mts'
 
 export function buildPrefixedMessages(
   userContent: string,

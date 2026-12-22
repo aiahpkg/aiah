@@ -1,6 +1,6 @@
 /**
  * @file Build a standalone native binary for the `aiah` CLI named
- *   `aiah-<os>-<arch>` using Perry (`v0.5.1665`) for Vowen's Homebrew formula
+ *   `aiah-<os>-<arch>` using Perry (`v0.5.1665`) for Pulk's Homebrew formula
  *   channel (`publish-brew.yml`).
  */
 

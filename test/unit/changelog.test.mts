@@ -8,7 +8,7 @@ import { safeDelete } from '../../scripts/_shared/fs-safe.mts'
 import { fetchChangelog } from '../../src/changelog.mts'
 
 const httpRequestMock = vi.hoisted(() => vi.fn())
-vi.mock(import('../../src/_vowen/http-request.mts'), () => ({
+vi.mock(import('../../src/_pulk/http-request.mts'), () => ({
   httpRequest: httpRequestMock,
 }))
 

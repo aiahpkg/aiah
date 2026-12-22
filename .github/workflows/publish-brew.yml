@@ -77,7 +77,7 @@ jobs:
         run: node scripts/ci/publish-brew.mts render-formula
 
       - name: Upload rendered formula artifact
-        uses: ./.github/actions/vowen/upload-artifact
+        uses: ./.github/actions/pulk/upload-artifact
         with:
           name: brew-formula-${{ inputs.name }}-${{ inputs.tag }}
           path: /tmp/brew-assets/${{ inputs.name }}.rb
@@ -101,8 +101,8 @@ jobs:
         if: inputs.dry_run != true && inputs.tap != '' && inputs.mode == 'pr'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ secrets.VOWEN_PR_CLIENT_ID || vars.VOWEN_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID || secrets.VOWEN_RELEASE_CLIENT_ID || vars.VOWEN_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID }}
-          private-key: ${{ secrets.VOWEN_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY || secrets.VOWEN_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
+          client-id: ${{ secrets.PULK_PR_CLIENT_ID || vars.PULK_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID || secrets.PULK_RELEASE_CLIENT_ID || vars.PULK_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID }}
+          private-key: ${{ secrets.PULK_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY || secrets.PULK_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY }}
           owner: ${{ steps.tap_coords.outputs.owner }}
           repositories: ${{ steps.tap_coords.outputs.repo }}
           permission-contents: write
@@ -113,8 +113,8 @@ jobs:
         if: inputs.dry_run != true && inputs.tap != '' && inputs.mode == 'push'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ secrets.VOWEN_RELEASE_CLIENT_ID || vars.VOWEN_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID || secrets.VOWEN_PR_CLIENT_ID || vars.VOWEN_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID }}
-          private-key: ${{ secrets.VOWEN_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY || secrets.VOWEN_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY }}
+          client-id: ${{ secrets.PULK_RELEASE_CLIENT_ID || vars.PULK_RELEASE_CLIENT_ID || vars.AIAH_RELEASE_BOT_APP_ID || secrets.PULK_PR_CLIENT_ID || vars.PULK_PR_CLIENT_ID || vars.AIAH_PR_BOT_APP_ID }}
+          private-key: ${{ secrets.PULK_RELEASE_APP_PRIVATE_KEY || secrets.AIAH_RELEASE_BOT_PRIVATE_KEY || secrets.PULK_PR_APP_PRIVATE_KEY || secrets.AIAH_PR_BOT_PRIVATE_KEY }}
           owner: ${{ steps.tap_coords.outputs.owner }}
           repositories: ${{ steps.tap_coords.outputs.repo }}
           permission-contents: write
