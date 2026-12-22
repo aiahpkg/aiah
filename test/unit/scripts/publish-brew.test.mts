@@ -526,6 +526,14 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(yml).toMatch(/uses:\s*\.\/\.github\/actions\/pulk\/upload-artifact/)
     expect(yml).not.toMatch(/actions\/upload-artifact@/)
 
+    // Least-privilege: release bot in push mode must request only contents:write, not pull-requests:write.
+    const releaseAppBlock = yml.slice(
+      yml.indexOf('id: tap_release_app'),
+      yml.indexOf('Publish formula to Homebrew tap'),
+    )
+    expect(releaseAppBlock).toContain('permission-contents: write')
+    expect(releaseAppBlock).not.toContain('permission-pull-requests: write')
+
     // release-github.yml checks out inputs.tag on workflow_dispatch in both build-binaries and publish,
     // and disables pnpm's global virtual store in build-binaries.
     const releaseYml = readFileSync(

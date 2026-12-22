@@ -82,11 +82,21 @@ it.each([
   },
 )
 
-it('refuses a public target and retired cache arguments', async () => {
+it('refuses a public target by default, allows it with --allow-public, and rejects retired cache arguments', async () => {
   repository('User', 'public')
   await expect(wizard(['--preview'])).rejects.toThrow('must be private')
   await expect(wizard(['--cache', 'sample/cache'])).rejects.toThrow('--cache')
   expect(execute).toHaveBeenCalledTimes(1)
+
+  repository('Organization', 'public')
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {})
+  await wizard(['--allow-public', '--preview'])
+  const steps = log.mock.calls.map(([line]) => line)
+  expect(steps).toHaveLength(10)
+  expect(steps[0]).toContain(
+    'https://github.com/organizations/sample/settings/apps/new',
+  )
+  expect(execute).toHaveBeenCalledTimes(2)
 })
 
 it('quits before opening a page', async () => {

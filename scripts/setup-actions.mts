@@ -8,7 +8,7 @@ import type { ScriptMeta } from './_shared/cli.mts'
 export const SCRIPT_META: ScriptMeta = {
   describe:
     'Walk through least-privilege GitHub App bot setup for an Actions repository.',
-  help: 'Usage: pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview] [--json]',
+  help: 'Usage: pnpm run setup:actions --workflow OWNER/REPO [--bots] [--allow-public] [--browser system|agent-browser] [--preview] [--json]',
   category: 'setup',
   tags: ['setup', 'actions', 'github', 'apps', 'bots'],
   npmScript: 'setup:actions',
@@ -19,7 +19,7 @@ export const SCRIPT_META: ScriptMeta = {
 const cliArgs = process.argv.slice(2).filter(arg => arg !== '--')
 const wantsJson = cliArgs.includes('--json')
 const usage =
-  'pnpm run setup:actions --workflow OWNER/REPO [--bots] [--browser system|agent-browser] [--preview]'
+  'pnpm run setup:actions --workflow OWNER/REPO [--bots] [--allow-public] [--browser system|agent-browser] [--preview]'
 
 function failSetupActions(message: string): never | void {
   if (wantsJson) {
@@ -42,6 +42,7 @@ function failSetupActions(message: string): never | void {
 let values: {
   workflow?: string | undefined
   bots?: boolean | undefined
+  'allow-public'?: boolean | undefined
   browser: string
   preview?: boolean | undefined
   describe?: boolean | undefined
@@ -54,6 +55,7 @@ try {
     options: {
       workflow: { type: 'string' },
       bots: { type: 'boolean' },
+      'allow-public': { type: 'boolean' },
       browser: { type: 'string', default: 'system' },
       preview: { type: 'boolean' },
       describe: { type: 'boolean' },
@@ -92,7 +94,7 @@ function metadata(name: string) {
   const data = JSON.parse(
     execFileSync('gh', ['api', 'repos/' + name], { encoding: 'utf8' }),
   )
-  if (data.visibility !== 'private') {
+  if (data.visibility !== 'private' && !values['allow-public']) {
     failSetupActions(name + ' must be private.')
     throw new Error(name + ' must be private.')
   }

@@ -118,7 +118,6 @@ jobs:
           owner: ${{ steps.tap_coords.outputs.owner }}
           repositories: ${{ steps.tap_coords.outputs.repo }}
           permission-contents: write
-          permission-pull-requests: write
 
       - name: Publish formula to Homebrew tap
         if: inputs.dry_run != true && inputs.tap != ''
