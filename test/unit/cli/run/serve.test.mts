@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 
 import { createSimulatorBackend } from '../../../../src/backends/simulator.mts'
 import { runCli } from '../../../../src/cli/run.mts'
+import { formatServeError } from '../../../../src/cli/serve.mts'
 import type { AiahBackend } from '../../../../src/backends/types.mts'
 
 interface Capture {
@@ -165,5 +166,36 @@ describe('aiah serve', () => {
         )
       })
     }
+  })
+
+  it('formats Error instances, plain { code, message } objects, and fallback values', () => {
+    expect(formatServeError(new Error('listen EADDRINUSE'))).toBe(
+      'listen EADDRINUSE',
+    )
+    expect(
+      formatServeError({
+        code: 'EADDRINUSE',
+        message: 'Address already in use',
+      }),
+    ).toBe('EADDRINUSE: Address already in use')
+    expect(
+      formatServeError({
+        code: 'EADDRINUSE',
+        message: 'listen EADDRINUSE: address already in use',
+      }),
+    ).toBe('listen EADDRINUSE: address already in use')
+    expect(formatServeError({ message: 'failed to bind' })).toBe(
+      'failed to bind',
+    )
+    expect(formatServeError({ code: 'EACCES' })).toBe('EACCES')
+    expect(formatServeError({ errno: -48, syscall: 'listen' })).toBe(
+      '{"errno":-48,"syscall":"listen"}',
+    )
+    expect(formatServeError({})).toBe('Unknown error')
+    const cyclic: Record<string, unknown> = {}
+    cyclic['self'] = cyclic
+    expect(formatServeError(cyclic)).toBe('Unknown error')
+    expect(formatServeError(null)).toBe('Unknown error')
+    expect(formatServeError('raw bind failure')).toBe('raw bind failure')
   })
 })

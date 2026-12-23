@@ -2681,13 +2681,20 @@ export async function readBody(request: IncomingMessage): Promise<string> {
     const chunks: Buffer[] = []
     const progress = { rejected: false, total: 0 }
     const onData = (chunk: Buffer | string): void => {
+      if (progress.rejected) {
+        return
+      }
       const buffer =
         typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       progress.total += buffer.length
       if (progress.total > DEFAULT_MAX_BODY_BYTES) {
         progress.rejected = true
-        request.pause()
-        request.removeListener('data', onData)
+        if (typeof request.pause === 'function') {
+          request.pause()
+        }
+        if (typeof request.removeListener === 'function') {
+          request.removeListener('data', onData)
+        }
         reject(sizeError())
         return
       }
@@ -2700,6 +2707,40 @@ export async function readBody(request: IncomingMessage): Promise<string> {
       }
     })
     request.on('error', reject)
+  })
+}
+
+export function listenShimServer(
+  server: Pick<Server, 'listen' | 'on'> & {
+    removeListener?: Server['removeListener'] | undefined
+  },
+  port: number,
+  hostname: string,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false
+    const detachError = (): void => {
+      if (typeof server.removeListener === 'function') {
+        server.removeListener('error', onError)
+      }
+    }
+    const onError = (error: unknown): void => {
+      if (settled) {
+        return
+      }
+      settled = true
+      detachError()
+      reject(error)
+    }
+    server.on('error', onError)
+    server.listen(port, hostname, () => {
+      if (settled) {
+        return
+      }
+      settled = true
+      detachError()
+      resolve()
+    })
   })
 }
 
@@ -2733,17 +2774,7 @@ export async function startShimServer(
     void handleRequest(state, request, response)
   })
   try {
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => {
-        server.removeListener('error', onError)
-        reject(error)
-      }
-      server.on('error', onError)
-      server.listen(opts.port ?? 0, hostname, () => {
-        server.removeListener('error', onError)
-        resolve()
-      })
-    })
+    await listenShimServer(server, opts.port ?? 0, hostname)
   } catch (error) {
     const closeable = backend as AiahBackend & {
       close?: (() => Promise<void>) | undefined

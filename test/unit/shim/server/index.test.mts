@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createReadinessProbe,
   handleMessages,
+  listenShimServer,
   parseMessagesRequest,
   parseChatCompletionsRequest,
   readBody,
@@ -1448,5 +1449,73 @@ describe('readBody', () => {
       headers: {},
     }) as unknown as IncomingMessage
     await expect(readBody(incoming)).rejects.toThrow('stream boom')
+  })
+
+  it('guards missing pause and removeListener on oversized streams and ignores trailing chunks', async () => {
+    const emitter = new EventEmitter()
+    const request = {
+      headers: {},
+      on: emitter.on.bind(emitter),
+    } as unknown as IncomingMessage
+    const promise = readBody(request)
+    const oversized = Buffer.alloc(33 * 1024 * 1024)
+    emitter.emit('data', oversized)
+    emitter.emit('data', Buffer.from('trailing'))
+    emitter.emit('end')
+    await expect(promise).rejects.toBeInstanceOf(ShimRequestError)
+  })
+})
+
+describe('listenShimServer', () => {
+  it('resolves when removeListener is absent and ignores late errors', async () => {
+    const emitter = new EventEmitter()
+    let listenCallback: (() => void) | undefined
+    const server = {
+      listen: (_port: number, _host: string, cb?: () => void) => {
+        listenCallback = cb
+        return server
+      },
+      on: emitter.on.bind(emitter),
+    } as unknown as Parameters<typeof listenShimServer>[0]
+    const listening = listenShimServer(server, 0, '127.0.0.1')
+    listenCallback?.()
+    await expect(listening).resolves.toBeUndefined()
+    // Late error after settling must be ignored without unhandled throws.
+    emitter.emit('error', { code: 'EPIPE', message: 'late error' })
+  })
+
+  it('rejects with plain error objects when removeListener is absent and ignores late listen callbacks', async () => {
+    const emitter = new EventEmitter()
+    let listenCallback: (() => void) | undefined
+    const server = {
+      listen: (_port: number, _host: string, cb?: () => void) => {
+        listenCallback = cb
+        return server
+      },
+      on: emitter.on.bind(emitter),
+    } as unknown as Parameters<typeof listenShimServer>[0]
+    const plainError = { code: 'EADDRINUSE', message: 'Address already in use' }
+    const listening = listenShimServer(server, 8080, '127.0.0.1')
+    emitter.emit('error', plainError)
+    listenCallback?.()
+    await expect(listening).rejects.toBe(plainError)
+  })
+
+  it('detaches the error listener via removeListener when present', async () => {
+    const emitter = new EventEmitter()
+    const removeSpy = vi.spyOn(emitter, 'removeListener')
+    const server = {
+      listen: (_port: number, _host: string, cb?: () => void) => {
+        cb?.()
+        return server
+      },
+      on: emitter.on.bind(emitter),
+      removeListener: emitter.removeListener.bind(emitter),
+    } as unknown as Parameters<typeof listenShimServer>[0]
+    await expect(
+      listenShimServer(server, 0, '127.0.0.1'),
+    ).resolves.toBeUndefined()
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(emitter.listenerCount('error')).toBe(0)
   })
 })
