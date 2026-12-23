@@ -1,6 +1,6 @@
 {
   "name": "@aiah/browser",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": false,
   "description": "Browser-safe local on-device AI library for Aiah",
   "homepage": "https://github.com/aiahpkg/aiah",
