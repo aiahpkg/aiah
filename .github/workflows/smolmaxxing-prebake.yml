@@ -165,6 +165,7 @@ jobs:
     env:
       REUSED_RUNTIME: ${{ needs.check-prebake-inputs.outputs.runtime }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -188,6 +189,7 @@ jobs:
     needs: [check-prebake-inputs, publish-aiah-llama]
     if: ${{ !cancelled() && needs.publish-aiah-llama.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
       packages: read
@@ -209,6 +211,7 @@ jobs:
     needs: [check-prebake-inputs, publish-aiah-llama, smoke-image]
     if: ${{ !cancelled() && needs.check-prebake-inputs.result == 'success' && needs.publish-aiah-llama.result == 'success' && needs.smoke-image.result == 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       packages: write
     steps:

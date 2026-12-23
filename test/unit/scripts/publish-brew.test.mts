@@ -541,13 +541,12 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
       'utf8',
     )
     expect(releaseYml.match(/inputs\.tag \|\| github\.ref/g)).toHaveLength(2)
-    expect(releaseYml).toContain(
-      "pnpm_config_enable_global_virtual_store: 'false'",
-    )
-    expect(releaseYml).toContain('runner: macos-26')
+    expect(releaseYml).not.toContain('pnpm install')
+    expect(releaseYml).toContain('runner: macos-latest')
+    expect(releaseYml).toContain('runner: ubuntu-latest')
     expect(releaseYml).not.toContain('runner: macos-14')
-    expect(releaseYml).toMatch(/timeout-minutes:\s*30/)
-    expect(releaseYml).toMatch(/fail-fast:\s*false/)
+    expect(releaseYml).toMatch(/timeout-minutes:\s*10/)
+    expect(releaseYml).toMatch(/fail-fast:\s*true/)
 
     // CLI contract smoke check including pnpm-forwarded leading `--`.
     const meta = JSON.parse(

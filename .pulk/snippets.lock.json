@@ -107,13 +107,13 @@
       "sha256": "eeceb238e6e36700b9ddf54404600e79ae0109f656705b23adca9fd133e243f0"
     },
     ".github/workflows/publish-npm.yml": {
-      "sha256": "a5d8f3d8dd4410c12621ddf3cb09889ef76aba09f62e769c0d26fbd0f724330a"
+      "sha256": "8dd0a2921bae12f1573fe575a4b2c494945a35a913778a0d1b79e871cdb44edd"
     },
     ".pulk/scripts/publish/npm.mts": {
       "sha256": "9d462aea41b2e1cce488afec44a8f1963515b041c08998fe82b7afd83bfad269"
     },
     ".github/workflows/release-github.yml": {
-      "sha256": "0c1e2c060f570c08be0f489ca1e369dd0d9d1048afb56c527981ebb1027f9531"
+      "sha256": "b7e2e374ac46f54f497b9a9c5d973a3219595772dadd8465ec451128f6308b55"
     },
     ".pulk/scripts/release/github.mts": {
       "sha256": "c434d7ccb0859ec0ec31435525047d90cbd5fa9c68969f74759da39391753143"
