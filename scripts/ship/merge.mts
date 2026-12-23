@@ -150,7 +150,7 @@ function preflight(config: MergeConfig, cwd: string): MergeSnapshot {
     config.enabled === 'true',
     'Workflow dispatch did not carry the enabled switch',
   )
-  assert(config.controlToken, 'Missing read/control token')
+  assert(config.controlToken, 'Missing read-only check App token')
   assert(
     writeEnabled(
       {
@@ -276,7 +276,7 @@ function configFromEnv(env = process.env): MergeConfig {
     branch: env.SHIP_DEFAULT_BRANCH,
     pr: env.SHIP_PR ?? '',
     head: env.SHIP_HEAD ?? '',
-    controlToken: env.SHIP_CONTROL_TOKEN ?? '',
+    controlToken: env.SHIP_CHECK_TOKEN ?? '',
     ...(env.GH_TOKEN ? { readToken: env.GH_TOKEN } : {}),
     ...(env.GITHUB_APP_TOKEN ? { appToken: env.GITHUB_APP_TOKEN } : {}),
     ...(env.SHIP_ENABLED ? { enabled: env.SHIP_ENABLED } : {}),

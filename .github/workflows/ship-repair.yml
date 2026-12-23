@@ -169,10 +169,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-project
+      - name: Mint read-only check App token
+        id: check-app
+        if: vars.AIAH_CHECK_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.AIAH_CHECK_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_CHECK_BOT_PRIVATE_KEY }}
+          permission-administration: read
+          permission-actions-variables: read
       - id: control
         name: Verify live branch protections and the stop switch
         env:
-          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_CHECK_TOKEN: ${{ steps.check-app.outputs.token }}
         run: node scripts/ship/control.mts
       - if: steps.control.outputs.enabled == 'true'
         uses: ./.github/actions/pulk/download-artifact
@@ -192,7 +201,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHIP_PR_APP_TOKEN: ${{ steps.app.outputs.token }}
-          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_CHECK_TOKEN: ${{ steps.check-app.outputs.token }}
           SHIP_FILE: ${{ runner.temp }}/verified/repair.json
           SHIP_VALIDATED_ATTEMPT: ${{ needs.validate.outputs.attempt }}
         run: node scripts/ship/repair/index.mts publish

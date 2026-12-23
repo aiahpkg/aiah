@@ -277,7 +277,7 @@ export function controlFromEnv(env = process.env): ShipControl {
   const {
     GITHUB_REPOSITORY = '',
     SHIP_DEFAULT_BRANCH = '',
-    SHIP_CONTROL_TOKEN,
+    SHIP_CHECK_TOKEN,
     SHIP_ENABLED,
   } = env
   assert(
@@ -287,7 +287,7 @@ export function controlFromEnv(env = process.env): ShipControl {
   return {
     repo: GITHUB_REPOSITORY,
     branch: SHIP_DEFAULT_BRANCH,
-    ...(SHIP_CONTROL_TOKEN ? { token: SHIP_CONTROL_TOKEN } : {}),
+    ...(SHIP_CHECK_TOKEN ? { token: SHIP_CHECK_TOKEN } : {}),
     ...(SHIP_ENABLED ? { enabled: SHIP_ENABLED } : {}),
   }
 }

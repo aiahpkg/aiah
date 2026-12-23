@@ -62,13 +62,16 @@ it.each([
     await wizard(['--preview'])
     const steps = log.mock.calls.map(([line]) => line)
     expect(steps.join('\n')).toMatchSnapshot()
-    expect(steps).toHaveLength(10)
+    expect(steps).toHaveLength(15)
     expect(steps[0]).toContain('Contents and Pull requests read and write.')
     expect(steps[5]).toContain('Contents read and write.')
     expect(steps[5]).not.toContain('Pull requests')
+    expect(steps[10]).toContain('Administration and Variables read-only.')
+    expect(steps[10]).not.toContain('read and write')
     for (const [index, role] of [
       [0, 'PR'],
       [5, 'RELEASE'],
+      [10, 'CHECK'],
     ] as const) {
       expect(steps[index]).toContain(url)
       expect(steps[index + 1]).toContain(
@@ -92,7 +95,7 @@ it('refuses a public target by default, allows it with --allow-public, and rejec
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
   await wizard(['--allow-public', '--preview'])
   const steps = log.mock.calls.map(([line]) => line)
-  expect(steps).toHaveLength(10)
+  expect(steps).toHaveLength(15)
   expect(steps[0]).toContain(
     'https://github.com/organizations/sample/settings/apps/new',
   )
@@ -130,7 +133,7 @@ it('captures the interactive bot walkthrough and routes private steps to the sys
   try {
     await wizard()
     const pages = execute.mock.calls.slice(1)
-    expect(pages).toHaveLength(10)
+    expect(pages).toHaveLength(15)
     expect(pages.map(([bin]) => bin === 'agent-browser')).toEqual([
       true,
       true,
@@ -142,13 +145,21 @@ it('captures the interactive bot walkthrough and routes private steps to the sys
       false,
       false,
       true,
+      true,
+      true,
+      false,
+      false,
+      true,
     ])
-    expect(frames).toHaveLength(10)
+    expect(frames).toHaveLength(15)
     await expect(frames[0]!.svg).toMatchFileSnapshot(
       '../snapshots/termless/pr-bot.svg',
     )
     await expect(frames[5]!.svg).toMatchFileSnapshot(
       '../snapshots/termless/release-bot.svg',
+    )
+    await expect(frames[10]!.svg).toMatchFileSnapshot(
+      '../snapshots/termless/check-bot.svg',
     )
     // Termless 0.11 embeds a font in the animation and separates CSS keyframes
     // with semicolons. Use the system font and valid keyframe separators.

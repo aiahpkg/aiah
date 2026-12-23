@@ -2,6 +2,7 @@ import { expect, it } from 'vitest'
 import {
   confirmedProtection,
   confirmedRulesetProtection,
+  controlFromEnv,
   ciChecks,
   verifyBranchProtection,
   writeEnabled,
@@ -254,4 +255,52 @@ it('normalizes redacted harness feedback into a stable same-repository issue dra
   expect(() => feedbackIssue({ ...input, raw: 'unexpected log' })).toThrow(
     'categorized',
   )
+})
+
+it('reads only SHIP_CHECK_TOKEN in controlFromEnv and verifies ship workflows use read-only check-bot minting', async () => {
+  expect(
+    controlFromEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      SHIP_DEFAULT_BRANCH: 'main',
+      SHIP_CHECK_TOKEN: 'check-bot-token',
+      SHIP_ENABLED: 'true',
+    }),
+  ).toEqual({
+    repo: 'aiahpkg/aiah',
+    branch: 'main',
+    token: 'check-bot-token',
+    enabled: 'true',
+  })
+
+  // Retired static PAT env var is ignored.
+  expect(
+    controlFromEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      SHIP_DEFAULT_BRANCH: 'main',
+      SHIP_CONTROL_TOKEN: 'legacy-pat',
+      SHIP_ENABLED: 'true',
+    }),
+  ).toEqual({
+    repo: 'aiahpkg/aiah',
+    branch: 'main',
+    enabled: 'true',
+  })
+
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  for (const name of [
+    'automation-review.yml',
+    'ship-merge.yml',
+    'ship-rehearsal.yml',
+    'ship-repair.yml',
+  ]) {
+    const content = readFileSync(resolve('.github/workflows', name), 'utf8')
+    expect(content).not.toContain('AIAH_SHIP_CONTROL_TOKEN')
+    expect(content).not.toContain('SHIP_CONTROL_TOKEN')
+    expect(content).toContain('vars.AIAH_CHECK_BOT_APP_ID')
+    expect(content).toContain('secrets.AIAH_CHECK_BOT_PRIVATE_KEY')
+    expect(content).toContain('permission-administration: read')
+    expect(content).toContain('permission-actions-variables: read')
+    expect(content).toContain('SHIP_CHECK_TOKEN:')
+  }
 })
