@@ -2710,6 +2710,47 @@ export async function readBody(request: IncomingMessage): Promise<string> {
   })
 }
 
+/**
+ * Format errors thrown while starting the loopback shim, including plain or
+ * null-prototype `{ code, message }` objects emitted by native runtimes (such
+ * as Perry's HTTP server) that are not `Error` instances.
+ */
+export function formatServeError(error: unknown): string {
+  let base = 'Unknown error'
+  try {
+    base = errorMessage(error)
+  } catch {
+    // Null-prototype objects and throwing toString() getters fail String(value).
+  }
+  if (base !== 'Unknown error') {
+    return base
+  }
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { code?: unknown; message?: unknown }
+    const code = typeof record.code === 'string' ? record.code.trim() : ''
+    const message =
+      typeof record.message === 'string' ? record.message.trim() : ''
+    if (code.length > 0 && message.length > 0) {
+      return message.includes(code) ? message : `${code}: ${message}`
+    }
+    if (message.length > 0) {
+      return message
+    }
+    if (code.length > 0) {
+      return code
+    }
+    try {
+      const serialized = JSON.stringify(error)
+      if (serialized !== undefined && serialized !== '{}') {
+        return serialized
+      }
+    } catch {
+      // Fall through to generic Unknown error.
+    }
+  }
+  return base
+}
+
 export function listenShimServer(
   server: Pick<Server, 'listen' | 'on'> & {
     removeListener?: Server['removeListener'] | undefined
@@ -2733,14 +2774,18 @@ export function listenShimServer(
       reject(error)
     }
     server.on('error', onError)
-    server.listen(port, hostname, () => {
-      if (settled) {
-        return
-      }
-      settled = true
-      detachError()
-      resolve()
-    })
+    try {
+      server.listen(port, hostname, () => {
+        if (settled) {
+          return
+        }
+        settled = true
+        detachError()
+        resolve()
+      })
+    } catch (error) {
+      onError(error)
+    }
   })
 }
 

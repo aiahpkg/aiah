@@ -197,5 +197,23 @@ describe('aiah serve', () => {
     expect(formatServeError(cyclic)).toBe('Unknown error')
     expect(formatServeError(null)).toBe('Unknown error')
     expect(formatServeError('raw bind failure')).toBe('raw bind failure')
+    expect(
+      formatServeError(
+        Object.assign(Object.create(null) as Record<string, unknown>, {
+          code: 'EADDRINUSE',
+          message: 'Address already in use',
+        }),
+      ),
+    ).toBe('EADDRINUSE: Address already in use')
+    expect(formatServeError(Object.create(null))).toBe('Unknown error')
+    expect(
+      formatServeError({
+        code: 'EACCES',
+        message: 'permission denied',
+        toString() {
+          throw new Error('cannot stringify')
+        },
+      }),
+    ).toBe('EACCES: permission denied')
   })
 })

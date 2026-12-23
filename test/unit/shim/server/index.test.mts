@@ -1518,4 +1518,22 @@ describe('listenShimServer', () => {
     expect(removeSpy).toHaveBeenCalledTimes(1)
     expect(emitter.listenerCount('error')).toBe(0)
   })
+
+  it('detaches the error listener and settles when listen throws synchronously', async () => {
+    const emitter = new EventEmitter()
+    const removeSpy = vi.spyOn(emitter, 'removeListener')
+    const syncError = new RangeError('bad port')
+    const server = {
+      listen: () => {
+        throw syncError
+      },
+      on: emitter.on.bind(emitter),
+      removeListener: emitter.removeListener.bind(emitter),
+    } as unknown as Parameters<typeof listenShimServer>[0]
+    await expect(listenShimServer(server, -1, '127.0.0.1')).rejects.toBe(
+      syncError,
+    )
+    expect(removeSpy).toHaveBeenCalledTimes(1)
+    expect(emitter.listenerCount('error')).toBe(0)
+  })
 })

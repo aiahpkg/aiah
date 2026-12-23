@@ -547,6 +547,7 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(releaseYml).toContain('runner: macos-15')
     expect(releaseYml).not.toContain('runner: macos-14')
     expect(releaseYml).toMatch(/timeout-minutes:\s*30/)
+    expect(releaseYml).toMatch(/fail-fast:\s*false/)
 
     // CLI contract smoke check including pnpm-forwarded leading `--`.
     const meta = JSON.parse(

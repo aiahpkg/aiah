@@ -40,7 +40,7 @@ jobs:
     needs: release
     if: github.event_name == 'push' || inputs.release == true
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: macos-15

@@ -9,12 +9,11 @@
  *   placeholder key.
  */
 
-import { errorMessage } from '../_pulk/errors/message.mts'
 import { getDefaultLogger } from '../_pulk/logger/default.mts'
 
 import { isBackendName } from '../backends/registry.mts'
 import { isMainModule } from '../is-main-module.mts'
-import { startShimServer } from './server.mts'
+import { formatServeError, startShimServer } from './server.mts'
 import type { BackendName } from '../backends/types.mts'
 
 const DEFAULT_PORT = 8402
@@ -75,7 +74,7 @@ async function main(): Promise<void> {
 
 if (isMainModule(import.meta.url)) {
   main().catch((error: unknown) => {
-    logger.error(errorMessage(error))
+    logger.error(formatServeError(error))
     process.exitCode = 1
   })
 }

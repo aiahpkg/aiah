@@ -1,10 +1,10 @@
-import { errorMessage } from '../_pulk/errors/message.mts'
-
-import { startShimServer } from '../shim/server.mts'
+import { formatServeError, startShimServer } from '../shim/server.mts'
 import type { ShimServerHandle } from '../shim/server.mts'
 import type { AiahBackend } from '../backends/types.mts'
 import { closeBackend, EXIT_OK, EXIT_TASK_FAILURE } from './runtime.mts'
 import type { LineWriter } from './runtime.mts'
+
+export { formatServeError }
 
 export interface RunServeCommandOptions {
   /**
@@ -16,42 +16,6 @@ export interface RunServeCommandOptions {
    * Resolves when the server should shut down. Defaults to SIGINT/SIGTERM.
    */
   stop?: Promise<void> | undefined
-}
-
-/**
- * Format errors thrown while starting the loopback shim, including plain
- * `{ code, message }` objects emitted by native runtimes (such as Perry's
- * HTTP server) that are not `Error` instances.
- */
-export function formatServeError(error: unknown): string {
-  const base = errorMessage(error)
-  if (base !== 'Unknown error') {
-    return base
-  }
-  if (typeof error === 'object' && error !== null) {
-    const record = error as { code?: unknown; message?: unknown }
-    const code = typeof record.code === 'string' ? record.code.trim() : ''
-    const message =
-      typeof record.message === 'string' ? record.message.trim() : ''
-    if (code.length > 0 && message.length > 0) {
-      return message.includes(code) ? message : `${code}: ${message}`
-    }
-    if (message.length > 0) {
-      return message
-    }
-    if (code.length > 0) {
-      return code
-    }
-    try {
-      const serialized = JSON.stringify(error)
-      if (serialized !== undefined && serialized !== '{}') {
-        return serialized
-      }
-    } catch {
-      // Fall through to generic Unknown error.
-    }
-  }
-  return base
 }
 
 /**
