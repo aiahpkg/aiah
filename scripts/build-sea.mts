@@ -333,27 +333,27 @@ const child = spawn(binPath, ['serve', '--backend', 'simulator', '--port', '0'],
   cwd: process.cwd(),
   stdio: ['ignore', 'pipe', 'pipe'],
 })
-let stderr = ''
-const baseUrl = await new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error('serve startup timed out: ' + stderr.trim())), 10000)
-  child.stderr.on('data', chunk => {
-    stderr += chunk.toString('utf8')
-    const match = /ANTHROPIC_BASE_URL=(http:\\/\\/\\S+)/.exec(stderr)
-    if (match) {
-      clearTimeout(timer)
-      resolve(match[1])
-    }
-  })
-  child.on('error', error => {
-    clearTimeout(timer)
-    reject(error)
-  })
-  child.on('exit', code => {
-    clearTimeout(timer)
-    reject(new Error('serve exited before binding (code ' + String(code) + '): ' + stderr.trim()))
-  })
-})
 try {
+  let stderr = ''
+  const baseUrl = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('serve startup timed out: ' + stderr.trim())), 10000)
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString('utf8')
+      const match = /ANTHROPIC_BASE_URL=(http:\\/\\/\\S+)/.exec(stderr)
+      if (match) {
+        clearTimeout(timer)
+        resolve(match[1])
+      }
+    })
+    child.on('error', error => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    child.on('exit', code => {
+      clearTimeout(timer)
+      reject(new Error('serve exited before binding (code ' + String(code) + '): ' + stderr.trim()))
+    })
+  })
   const healthRes = await fetch(baseUrl + '/health')
   const healthBody = await healthRes.json()
   if (healthRes.status !== 200 || healthBody?.status !== 'ok') {
@@ -366,6 +366,15 @@ try {
   })
   if (chatRes.status !== 200) {
     throw new Error('POST /v1/chat/completions returned ' + String(chatRes.status) + ': ' + (await chatRes.text()).slice(0, 200))
+  }
+  const msgRes = await fetch(baseUrl + '/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': 'smoke', 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: 'simulator', max_tokens: 64, stream: true, messages: [{ role: 'user', content: 'ping' }] }),
+  })
+  const msgBody = await msgRes.text()
+  if (msgRes.status !== 200 || !msgBody.includes('event: message_start')) {
+    throw new Error('POST /v1/messages stream returned ' + String(msgRes.status) + ': ' + msgBody.slice(0, 200))
   }
   const exitCode = await new Promise(resolve => {
     const killTimer = setTimeout(() => {
@@ -381,7 +390,7 @@ try {
   if (exitCode !== 0) {
     throw new Error('serve exited with ' + String(exitCode) + ' after SIGTERM')
   }
-  process.stdout.write(JSON.stringify({ ok: true, detail: 'Live serve bound ' + baseUrl + ', passed /health and /v1/chat/completions, and exited 0 on SIGTERM.' }))
+  process.stdout.write(JSON.stringify({ ok: true, detail: 'Live serve bound ' + baseUrl + ', passed /health, /v1/chat/completions, and streaming /v1/messages, and exited 0 on SIGTERM.' }))
 } catch (error) {
   child.kill('SIGKILL')
   process.stdout.write(JSON.stringify({ ok: false, detail: error instanceof Error ? error.message : String(error) }))

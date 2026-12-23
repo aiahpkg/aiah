@@ -963,6 +963,20 @@ describe('Wave 3.2: scripts/build-sea.mts --smoke', () => {
     expect(liveSmoke.ok).toBe(true)
     expect(liveSmoke.checks.every(c => c.ok)).toBe(true)
 
+    // Verify serve-health catches early startup exit cleanly inside try/catch.
+    const badServePath = path.join(binDir, 'aiah-bad-serve')
+    writeFileSync(
+      badServePath,
+      '#!/usr/bin/env bash\necho "boom on start" >&2\nexit 1\n',
+      'utf8',
+    )
+    chmodSync(badServePath, 0o755)
+    const badServeSmoke = smokeTestSeaBinary({ binaryPath: badServePath })
+    expect(badServeSmoke.ok).toBe(false)
+    expect(
+      badServeSmoke.checks.find(c => c.id === 'serve-health')?.detail,
+    ).toContain('serve exited before binding')
+
     const schemasCli = spawnSync(
       process.execPath,
       [
