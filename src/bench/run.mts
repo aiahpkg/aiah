@@ -39,8 +39,9 @@ export interface RunArgs {
 }
 
 export function parseArgs(argv: string[]): RunArgs {
+  const args = argv[0] === '--' ? argv.slice(1) : argv
   const { values } = parseNodeArgs({
-    args: argv,
+    args,
     options: {
       backend: { type: 'string' },
       describe: { type: 'boolean' },

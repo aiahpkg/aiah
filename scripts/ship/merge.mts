@@ -98,7 +98,11 @@ function snapshot(config: MergeConfig, cwd: string): MergeSnapshot {
     token,
     cwd,
   )
-  const repo = ghJson<Repository>(`repos/${config.repo}`, token, cwd)
+  const repo = ghJson<Repository>(
+    `repos/${config.repo}`,
+    config.controlToken,
+    cwd,
+  )
   assert(pull.number === Number(config.pr), 'GitHub returned a different PR')
   assert(
     pull.state === 'open' && pull.draft !== true,

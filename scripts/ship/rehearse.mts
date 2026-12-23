@@ -18,7 +18,7 @@ import { budgetAllows } from './budget.mts'
 export interface RepositoryInfo {
   full_name: string
   default_branch: string
-  allow_auto_merge: boolean
+  allow_auto_merge?: boolean
 }
 
 export type Read<T> = (path: string) => T
@@ -167,11 +167,16 @@ export function rehearse(
     report.writes = rehearsedWrites(control.repo, read, report.details)
     report.autoMerge = report.writes
   }
-  if (repo.allow_auto_merge !== true) {
+  if (repo.allow_auto_merge === false) {
     report.autoMerge = 'blocked'
     report.details.push(
       'GitHub native auto-merge is disabled for this repository.',
     )
+  } else if (repo.allow_auto_merge !== true) {
+    if (report.autoMerge !== 'blocked') {
+      report.autoMerge = 'unknown'
+    }
+    report.details.push('GitHub native auto-merge setting could not be read.')
   }
   return report
 }

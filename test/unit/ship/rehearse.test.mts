@@ -192,4 +192,40 @@ describe('ship rehearsal', () => {
       'Classic branch protection and repository rulesets could not be read.',
     )
   })
+
+  it('reports unknown (not falsely blocked) when github.token reads /rules/branches but gets 403 on /rulesets/{id} and omits allow_auto_merge', () => {
+    const report = rehearse(control, apiPath => {
+      if (apiPath === 'repos/aiahpkg/aiah') {
+        return { full_name: 'aiahpkg/aiah', default_branch: 'main' }
+      }
+      if (apiPath === 'repos/aiahpkg/aiah/branches/main') {
+        return { name: 'main', protected: true }
+      }
+      if (apiPath.endsWith('/protection')) {
+        throw new Error('403 Forbidden')
+      }
+      if (apiPath.endsWith('/rules/branches/main')) {
+        return [{ type: 'non_fast_forward', ruleset_id: 30_367_648 }]
+      }
+      if (apiPath.endsWith('/rulesets/30367648')) {
+        throw new Error('403 Forbidden')
+      }
+      throw new Error(`403 Forbidden: ${apiPath}`)
+    })
+    expect(report).toMatchObject({
+      repository: 'verified',
+      protection: 'unknown',
+      writes: 'unknown',
+      autoMerge: 'unknown',
+    })
+    const formatted = formatReport(report)
+    expect(formatted).toContain(
+      'Classic branch protection and repository rulesets could not be read.',
+    )
+    expect(formatted).toContain(
+      'GitHub native auto-merge setting could not be read.',
+    )
+    expect(formatted).not.toContain('missing one or more required CI checks')
+    expect(formatted).not.toContain('native auto-merge is disabled')
+  })
 })

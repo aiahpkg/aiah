@@ -137,7 +137,8 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
     ),
   ).toBe(true)
 
-  // Fails closed if the backing ruleset cannot be fetched to verify bypass_actors.
+  // Fails closed and reports readable=false if the backing ruleset cannot be
+  // fetched to verify bypass_actors (e.g. github.token lacks administration:read).
   const verification = verifyBranchProtection(
     'example/aiah',
     'main',
@@ -151,7 +152,7 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
   expect(verification).toEqual({
     protected: false,
     source: 'none',
-    readable: true,
+    readable: false,
   })
 
   // Resolves Organization-level rulesets via /orgs/{org}/rulesets/{id}.

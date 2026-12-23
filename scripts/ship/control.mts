@@ -226,13 +226,13 @@ export function verifyBranchProtection(
       `repos/${repo}/rules/branches/${encodeURIComponent(branch)}`,
     )
     if (Array.isArray(rules)) {
-      readable = true
-      const rulesets = readVerifiedRulesets(
-        collectRulesetTargets(repo, rules),
-        read,
-      )
+      const targets = collectRulesetTargets(repo, rules)
+      const rulesets = readVerifiedRulesets(targets, read)
       if (confirmedRulesetProtection(rules, rulesets)) {
         return { protected: true, source: 'ruleset', readable: true }
+      }
+      if (targets.size === 0 || rulesets.size === targets.size) {
+        readable = true
       }
     }
   } catch {
