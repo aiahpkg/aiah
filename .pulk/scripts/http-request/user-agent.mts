@@ -59,8 +59,8 @@ export function buildUserAgent(
  * is collapsed so re-proxying doesn't stutter the same hop twice.
  *
  * @example
- *   chainUserAgents(['pulk-purl-guard/0.1.0', 'vlt/1.2.3'])
- *   // 'pulk-purl-guard/0.1.0 vlt/1.2.3'
+ *   chainUserAgents(['pulk-guard/0.1.0', 'vlt/1.2.3'])
+ *   // 'pulk-guard/0.1.0 vlt/1.2.3'
  */
 export function chainUserAgents(
   parts: ReadonlyArray<string | undefined>,

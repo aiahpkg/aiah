@@ -37,6 +37,22 @@ describe('parseCliArgs', () => {
     expect(args.raw).toBe(true)
   })
 
+  it('parses multiple consecutive space-separated value flags', () => {
+    const args = parseCliArgs([
+      'summarize',
+      '--backend',
+      'apple-fm',
+      '--input',
+      'notes.txt',
+      '--timeout',
+      '5000',
+    ])
+    expect(args.command).toBe('summarize')
+    expect(args.backend).toBe('apple-fm')
+    expect(args.input).toBe('notes.txt')
+    expect(args.timeoutMs).toBe(5000)
+  })
+
   it('parses patch with an instruction', () => {
     const args = parseCliArgs([
       'patch',

@@ -46,6 +46,14 @@ export class CliUsageError extends Error {}
 
 const MAX_PORT = 65_535
 
+const VALUE_FLAGS = new Set([
+  '--backend',
+  '--input',
+  '--instruction',
+  '--port',
+  '--timeout',
+])
+
 export function assignCliArgument(
   args: CliArgs,
   token: string,
@@ -120,10 +128,13 @@ export function parseCliArgs(argv: string[]): CliArgs {
     timeoutMs: undefined,
   }
   for (let i = 0, { length } = argv; i < length; i += 1) {
-    assignCliArgument(args, argv[i]!, () => {
+    const token = argv[i]!
+    const takesNext = !token.includes('=') && VALUE_FLAGS.has(token)
+    if (takesNext) {
       i += 1
-      return argv[i]
-    })
+    }
+    const nextValue = takesNext ? argv[i] : undefined
+    assignCliArgument(args, token, () => nextValue)
   }
   validateCliArgs(args)
   return args

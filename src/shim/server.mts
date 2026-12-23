@@ -2675,18 +2675,32 @@ export async function readBody(request: IncomingMessage): Promise<string> {
   if (Number(request.headers['content-length']) > DEFAULT_MAX_BODY_BYTES) {
     throw sizeError()
   }
-  const chunks: Buffer[] = []
-  let total = 0
-  // Leave the socket writable so the client can receive the rejection.
-  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
-    const buffer = chunk as Buffer
-    total += buffer.length
-    if (total > DEFAULT_MAX_BODY_BYTES) {
-      throw sizeError()
+  // Read via stream events instead of request.iterator() for Perry SEA
+  // compatibility while leaving the socket writable on 413 rejection.
+  return await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    const progress = { rejected: false, total: 0 }
+    const onData = (chunk: Buffer | string): void => {
+      const buffer =
+        typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      progress.total += buffer.length
+      if (progress.total > DEFAULT_MAX_BODY_BYTES) {
+        progress.rejected = true
+        request.pause()
+        request.removeListener('data', onData)
+        reject(sizeError())
+        return
+      }
+      chunks.push(buffer)
     }
-    chunks.push(buffer)
-  }
-  return Buffer.concat(chunks).toString('utf8')
+    request.on('data', onData)
+    request.on('end', () => {
+      if (!progress.rejected) {
+        resolve(Buffer.concat(chunks).toString('utf8'))
+      }
+    })
+    request.on('error', reject)
+  })
 }
 
 export async function startShimServer(
@@ -2720,8 +2734,15 @@ export async function startShimServer(
   })
   try {
     await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(opts.port ?? 0, hostname, resolve)
+      const onError = (error: Error): void => {
+        server.removeListener('error', onError)
+        reject(error)
+      }
+      server.on('error', onError)
+      server.listen(opts.port ?? 0, hostname, () => {
+        server.removeListener('error', onError)
+        resolve()
+      })
     })
   } catch (error) {
     const closeable = backend as AiahBackend & {

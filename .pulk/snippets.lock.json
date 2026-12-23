@@ -2,42 +2,44 @@
   "schemaVersion": 1,
   "sources": {
     "pulk-config-schema": {
-      "config.schema.json": "87239ebdcf66ea0bcf08ad1d6849e375681c4435f2fa9804ac9c1b0e249210db"
+      "config.schema.json": "aaba5aee91e58cd305b095abcefdcd851e74b252d521a1e32325d1ba182ce38a"
     },
     "coverage/accumulate": {
-      "packages/check/coverage/accumulate.mts": "60d69a9ee6f29046a11b9ce729812b8c215a04823ee36a839fa9f51b3d5576f6",
+      "packages/check/coverage/accumulate.mts": "415437f1010df3481ca2eaa7754e9465663b203a0c3570e6ca5f096cf84d4092",
       "packages/check/coverage/collect.mts": "9b8b1f3f3565b2b4f49d81179e281831b41404d7a2df471827a72bb8947ebe7d",
-      "packages/check/coverage/gate.mts": "1b130759569cdaec9fa99f00c068494f218079381d352de39d4e571d881fadcc",
-      "packages/check/coverage/README.md": "8e347efd532d3193c831985aa65208260d66870676d83688448924c759a578a4"
+      "packages/check/coverage/gate.mts": "ec72d6a61c239ed725877a13e46f2950f17230401fdcfc0142c074a56df3932c",
+      "packages/check/coverage/README.md": "5a7d0529c468d51e3f0033082bffe5c2af9cabe5bfa576de24f31778d88f0c67"
     },
     "coverage/badge": {
-      "packages/check/coverage/badge.mts": "1b1d8f63de11fca26217d1fe5317e8e67dba8a21a9878ce0be48e1484565bc47"
+      "packages/check/coverage/badge.mts": "e58d8c909e254818bfdf5f588c958eee8fa8ab94fd1c9a534d5fb0369977b4fe"
     },
     "repository/commands": {
-      "packages/check/repo/commands.mts": "65dde10b713a3e2aec33db8477d482245a9c6e0e30b581a2ed48b191b5d02b1d",
-      "packages/check/repo/README.md": "54f434f0111b02fb436de48e609b0c6160c564da0f0d73eb6f4f4fc961302799",
+      "packages/check/repo/commands.mts": "e62ea2bf0a02d74a80abf8e49ccd2b729c32db30f7445c814a70c5f7cacc6125",
+      "packages/check/repo/README.md": "9629a0eab106e8af1bb6fb5f968ea8c035202daaac4b748968af4da334d628e2",
       "packages/check/repo/update.mts": "a5bc44b3951d1b9892994a7b1d9f780208b8d6ec20436e48e7236f69ac596a8c",
-      "packages/check/repo/scope.mts": "34dae1bd240f046dea3acc1b1aa9169131187dbadbd05d2432103b3608bbeeda",
+      "packages/check/repo/scope.mts": "af991db1f6c4f037a6169aaad6fe92c17c5c738938703664bd8dc343f78ded01",
       "packages/check/repo/checks.mts": "0c80e0bf5bae5a8097114321d9d7e483939df1e082104922607b381a5120be73",
-      "packages/check/repo/deopt.mts": "46926741b4085bd650b16087a87b1bcdc982aa664a42ef90e2d366db4d5a5fe9",
+      "packages/check/repo/deopt.mts": "a02fe1f8cc9b32525b3f56277be09f5445430feafd28582cd8a503c641950e5a",
       "packages/check/repo/aliases.mts": "d18b88fa07a98b72c0c40f781996a93332b48c7561f96ca8a79f2921382547f5",
-      "packages/check/repo/docs.mts": "60519c4d099ea18b0570c7c04d4c18b538775405334b90c351ca1b8b23c7e812",
-      "packages/check/repo/lockstep.mts": "3d497cb9e917d9ac5fe4374cd57e8d7f9d5a908e229ad816084ab45c14c7355f",
-      "packages/check/repo/lockstep-report.mts": "4a73253bb8b5ff2869454de88eeef189a315d1dd3af9573259813cf93d05fc3f"
+      "packages/check/repo/docs.mts": "35da586960736075adf0d556ebb2bfb877e6a468b54f86d1e455cf9b8a411c9e",
+      "packages/check/repo/lockstep.mts": "736336cd15ab7a99c4d9da856ea92dd0958d646eac0644e06f5cb3af856dc549",
+      "packages/check/repo/lockstep-report.mts": "eeceb238e6e36700b9ddf54404600e79ae0109f656705b23adca9fd133e243f0"
     },
     "settings/quality": {
-      "packages/lint/settings/oxlintrc.json": "c2efcf330ecc7e1b2834b899be58bd41c0b58b4fe26501bc1cbac6b358a8064b",
-      "packages/fmt/settings/oxfmtrc.json": "b7e9861a019e39c03686cb434daf2b00bc6cf81da06fc501fc4c2b81ed500832",
-      "packages/lint/settings/oxlint-plugin.generated.mjs": "22890d2aa0b96ad75c47d56873245b6961407e3f994ef8b442cf5e26a4658023"
+      "packages/lint/settings/oxlintrc.json": "df84ff7a69009a30d0390ab2a34b24434df83105dffcb74798a9e38b1004beed",
+      "packages/lint/settings/oxlint-plugin.generated.mjs": "5288d4106e21d1ebe4f5f6e351ad392b54dc2fce714afce3d47eed9883486589",
+      "packages/fmt/settings/oxfmtrc.json": "ec7b72691ab1dd3d629fd4f3cdd7477c43f8fc123757edf0a69f66d1187c57dd"
     },
     "workflow/publish-npm": {
-      "packages/ship/github/workflows/publish-npm.yml": "b77fdc64db600f9ae13915e1ffc7dbaebc36da9ff52cb2af6e55df33c7a28843",
-      "packages/ship/scripts/publish-npm.mts": "793ef8e5e435deafdc1e1802110545b120885055c5fccdfe37780c082ad1bbf4",
-      "packages/ship/scripts/publish-npm-journal.mts": "ed02dc400281361f5a6f079a95dfc9fde59feb795eeebc48cac28052a2888c49"
+      "packages/ship/github/workflows/publish-npm.yml": "9af8a90d680b2757bcf73bc566b0b624c26deb0def01ed5731736d96201bf9ab",
+      "packages/ship/scripts/publish-npm.mts": "9d462aea41b2e1cce488afec44a8f1963515b041c08998fe82b7afd83bfad269",
+      "packages/ship/scripts/publish-npm-journal.mts": "3f3f90695895af7e50de5b694c8e9764200790537bdd4ad3f92c21a7b0aa8703",
+      "packages/ship/scripts/publish-npm-steps.mts": "73a6f0d143a1cdadc13f183dd59de0613ffa40f5c77638d690fb7a82fc1de87b"
     },
     "workflow/release-github": {
-      "packages/ship/github/workflows/release-github.yml": "63a39bada0cf7cf09d0709294cc1b6e5731a465a040cd49b69173da36d96aa3b",
-      "packages/ship/scripts/release-github.mts": "5b22bd4ae34ed234afd3afbacbb68b8f3eaf8464ff34505e59e55316d3103b04"
+      "packages/ship/github/workflows/release-github.yml": "21fe8e25bd0f62a79953c12ff004ca027dd7800bc9326b51fd1eb7939fe54c58",
+      "packages/ship/scripts/release-github.mts": "c434d7ccb0859ec0ec31435525047d90cbd5fa9c68969f74759da39391753143",
+      "packages/ship/scripts/release-github-steps.mts": "b66d65c028cfc8e23447a654d0c211b5afbf3826e442a50c0aa9e43475b2785c"
     },
     "repository-context": {
       ".:packages/fmt/settings/editorconfig": "a6b98ea7cb6d61ed8d430dd0dffa46c87012b5cf859d4ce7207898954951fdcd"
@@ -111,7 +113,7 @@
       "sha256": "9d462aea41b2e1cce488afec44a8f1963515b041c08998fe82b7afd83bfad269"
     },
     ".github/workflows/release-github.yml": {
-      "sha256": "bbc860901039d6ab3d640d2d24ba78f5f68d934d54cc3ad02ea8b1f6d843b789"
+      "sha256": "03944bce49ee4a2b0727a06e686ca3ed653e0bc624cd443717baf123e9687b7e"
     },
     ".pulk/scripts/release/github.mts": {
       "sha256": "c434d7ccb0859ec0ec31435525047d90cbd5fa9c68969f74759da39391753143"
@@ -121,6 +123,12 @@
     },
     ".pulk/scripts/lint/oxlint-plugin.generated.mjs": {
       "sha256": "5288d4106e21d1ebe4f5f6e351ad392b54dc2fce714afce3d47eed9883486589"
+    },
+    ".pulk/scripts/publish/npm-steps.mts": {
+      "sha256": "73a6f0d143a1cdadc13f183dd59de0613ffa40f5c77638d690fb7a82fc1de87b"
+    },
+    ".pulk/scripts/release/github-steps.mts": {
+      "sha256": "b66d65c028cfc8e23447a654d0c211b5afbf3826e442a50c0aa9e43475b2785c"
     }
   }
 }

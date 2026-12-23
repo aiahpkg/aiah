@@ -864,14 +864,32 @@ describe('Wave 3.2: scripts/build-sea.mts --smoke', () => {
               stderr: '',
             }
           }
+          if (args[0] === 'serve' && args[1] === '--port') {
+            return {
+              exitCode: 2,
+              stdout: '',
+              stderr: `aiah: --port ${args[2] ?? ''} is not a valid port`,
+            }
+          }
+          if (args[0] === 'triage' && args[1] === '--backend') {
+            return {
+              exitCode: 2,
+              stdout: '',
+              stderr: `aiah: --backend ${args[2] ?? ''} is not a declared backend`,
+            }
+          }
           return { exitCode: 2, stdout: '', stderr: 'unknown command' }
         },
+        checkServe: () => ({
+          ok: true,
+          detail: 'Live serve passed /health and /v1/chat/completions.',
+        }),
       },
     )
     expect(pass.ok).toBe(true)
-    expect(pass.checks).toHaveLength(5)
+    expect(pass.checks).toHaveLength(7)
 
-    // Oversized binary + wrong exit code on invalid command fail.
+    // Oversized binary + wrong exit code on invalid command + spaced-flags + serve-health fail.
     const fail = smokeTestSeaBinary(
       { binaryPath: '/tmp/aiah-macos-arm64' },
       {
@@ -886,11 +904,14 @@ describe('Wave 3.2: scripts/build-sea.mts --smoke', () => {
           }
           return { exitCode: 1, stdout: '', stderr: 'wrong exit' }
         },
+        checkServe: () => ({ ok: false, detail: 'serve failed to bind' }),
       },
     )
     expect(fail.ok).toBe(false)
     expect(fail.errors.some(e => e.includes('[size]'))).toBe(true)
     expect(fail.errors.some(e => e.includes('[invalid-command]'))).toBe(true)
+    expect(fail.errors.some(e => e.includes('[spaced-flags]'))).toBe(true)
+    expect(fail.errors.some(e => e.includes('[serve-health]'))).toBe(true)
 
     // Empty 0-byte binary reports empty message and invalid --max-bytes throws.
     const emptyBin = smokeTestSeaBinary(
@@ -899,6 +920,7 @@ describe('Wave 3.2: scripts/build-sea.mts --smoke', () => {
         fileExists: () => true,
         fileSize: () => 0,
         execBin: () => ({ exitCode: 2, stdout: '', stderr: '' }),
+        checkServe: () => ({ ok: false, detail: 'empty binary' }),
       },
     )
     expect(emptyBin.ok).toBe(false)

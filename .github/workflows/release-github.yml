@@ -76,6 +76,9 @@ jobs:
       - name: Build and verify standalone binary
         run: node scripts/build-sea.mts --out-dir dist/sea --json
 
+      - name: Smoke-test standalone binary
+        run: node scripts/build-sea.mts --smoke --binary dist/sea/${{ matrix.asset }} --json
+
       - name: Upload standalone SEA binary artifact
         uses: ./.github/actions/pulk/upload-artifact
         with:

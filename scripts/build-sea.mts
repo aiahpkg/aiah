@@ -28,7 +28,14 @@ export const PERRY_VERSION = 'v0.5.1665'
 export const MAX_SEA_BINARY_BYTES = 35 * 1024 * 1024
 
 export interface SeaSmokeCheck {
-  readonly id: 'exists' | 'size' | 'help' | 'backends' | 'invalid-command'
+  readonly id:
+    | 'exists'
+    | 'size'
+    | 'help'
+    | 'backends'
+    | 'invalid-command'
+    | 'spaced-flags'
+    | 'serve-health'
   readonly ok: boolean
   readonly detail: string
 }
@@ -61,6 +68,9 @@ export interface SeaSmokeDeps {
         binPath: string,
         args: readonly string[],
       ) => { exitCode: number; stdout: string; stderr: string })
+    | undefined
+  readonly checkServe?:
+    | ((binPath: string) => { ok: boolean; detail: string })
     | undefined
   readonly fileExists?: ((filePath: string) => boolean) | undefined
   readonly fileSize?: ((filePath: string) => number) | undefined
@@ -316,11 +326,132 @@ function defaultExecSmokeBin(
   }
 }
 
+const SERVE_SMOKE_PROBE = `
+import { spawn } from 'node:child_process'
+const binPath = process.argv[1]
+const child = spawn(binPath, ['serve', '--backend', 'simulator', '--port', '0'], {
+  cwd: process.cwd(),
+  stdio: ['ignore', 'pipe', 'pipe'],
+})
+let stderr = ''
+const baseUrl = await new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error('serve startup timed out: ' + stderr.trim())), 10000)
+  child.stderr.on('data', chunk => {
+    stderr += chunk.toString('utf8')
+    const match = /ANTHROPIC_BASE_URL=(http:\\/\\/\\S+)/.exec(stderr)
+    if (match) {
+      clearTimeout(timer)
+      resolve(match[1])
+    }
+  })
+  child.on('error', error => {
+    clearTimeout(timer)
+    reject(error)
+  })
+  child.on('exit', code => {
+    clearTimeout(timer)
+    reject(new Error('serve exited before binding (code ' + String(code) + '): ' + stderr.trim()))
+  })
+})
+try {
+  const healthRes = await fetch(baseUrl + '/health')
+  const healthBody = await healthRes.json()
+  if (healthRes.status !== 200 || healthBody?.status !== 'ok') {
+    throw new Error('GET /health returned ' + String(healthRes.status) + ': ' + JSON.stringify(healthBody))
+  }
+  const chatRes = await fetch(baseUrl + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer smoke' },
+    body: JSON.stringify({ model: 'simulator', messages: [{ role: 'user', content: 'ping' }] }),
+  })
+  if (chatRes.status !== 200) {
+    throw new Error('POST /v1/chat/completions returned ' + String(chatRes.status) + ': ' + (await chatRes.text()).slice(0, 200))
+  }
+  const exitCode = await new Promise(resolve => {
+    const killTimer = setTimeout(() => {
+      child.kill('SIGKILL')
+      resolve(-1)
+    }, 5000)
+    child.on('exit', code => {
+      clearTimeout(killTimer)
+      resolve(code ?? 0)
+    })
+    child.kill('SIGTERM')
+  })
+  if (exitCode !== 0) {
+    throw new Error('serve exited with ' + String(exitCode) + ' after SIGTERM')
+  }
+  process.stdout.write(JSON.stringify({ ok: true, detail: 'Live serve bound ' + baseUrl + ', passed /health and /v1/chat/completions, and exited 0 on SIGTERM.' }))
+} catch (error) {
+  child.kill('SIGKILL')
+  process.stdout.write(JSON.stringify({ ok: false, detail: error instanceof Error ? error.message : String(error) }))
+  process.exitCode = 1
+}
+`
+
+function defaultCheckServeBin(binPath: string): {
+  ok: boolean
+  detail: string
+} {
+  const res = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', SERVE_SMOKE_PROBE, binPath],
+    {
+      cwd: os.tmpdir(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 20_000,
+    },
+  )
+  const raw = (res.stdout ?? '').trim()
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as { ok?: unknown; detail?: unknown }
+      if (typeof parsed.ok === 'boolean' && typeof parsed.detail === 'string') {
+        return { ok: parsed.ok, detail: parsed.detail }
+      }
+    } catch {
+      // Fall through to generic failure detail below.
+    }
+  }
+  const detail =
+    res.error?.message ||
+    (res.stderr ?? '').trim() ||
+    `Live serve probe failed (exit ${String(res.status ?? 1)}).`
+  return { ok: false, detail }
+}
+
+function checkSpacedFlags(
+  binaryPath: string,
+  execBin: NonNullable<SeaSmokeDeps['execBin']>,
+): SeaSmokeCheck {
+  const portRes = execBin(binaryPath, ['serve', '--port', '99999'])
+  const portOk =
+    portRes.exitCode === 2 && portRes.stderr.includes('--port 99999')
+  const backendRes = execBin(binaryPath, [
+    'triage',
+    '--backend',
+    '__invalid_sea_backend__',
+  ])
+  const backendOk =
+    backendRes.exitCode === 2 &&
+    backendRes.stderr.includes('--backend __invalid_sea_backend__')
+  const ok = portOk && backendOk
+  return {
+    id: 'spaced-flags',
+    ok,
+    detail: ok
+      ? 'Space-separated value flags (`--port <n>`, `--backend <name>`) parsed their next-token values.'
+      : `Space-separated value flag check failed (port exit=${portRes.exitCode}, backend exit=${backendRes.exitCode}).`,
+  }
+}
+
 function runSeaSmokeChecks(
   binaryPath: string,
   maxBytes: number,
   bytes: number,
   execBin: NonNullable<SeaSmokeDeps['execBin']>,
+  checkServe: NonNullable<SeaSmokeDeps['checkServe']>,
 ): SeaSmokeCheck[] {
   const sizeOk = bytes > 0 && bytes < maxBytes
   const sizeDetail =
@@ -380,6 +511,15 @@ function runSeaSmokeChecks(
       : `Invalid command exited with ${invalidRes.exitCode} (expected 2).`,
   })
 
+  checks.push(checkSpacedFlags(binaryPath, execBin))
+
+  const serveRes = checkServe(binaryPath)
+  checks.push({
+    id: 'serve-health',
+    ok: serveRes.ok,
+    detail: serveRes.detail,
+  })
+
   return checks
 }
 
@@ -422,6 +562,7 @@ export function smokeTestSeaBinary(
   const fileExists = deps.fileExists ?? existsSync
   const fileSize = deps.fileSize ?? (p => statSync(p).size)
   const execBin = deps.execBin ?? defaultExecSmokeBin
+  const checkServe = deps.checkServe ?? defaultCheckServeBin
 
   if (!fileExists(binaryPath)) {
     const detail = `Standalone SEA binary not found at ${binaryPath}; build it first with \`pnpm run build:sea\`.`
@@ -437,7 +578,13 @@ export function smokeTestSeaBinary(
   }
 
   const bytes = fileSize(binaryPath)
-  const checks = runSeaSmokeChecks(binaryPath, maxBytes, bytes, execBin)
+  const checks = runSeaSmokeChecks(
+    binaryPath,
+    maxBytes,
+    bytes,
+    execBin,
+    checkServe,
+  )
   const errors = checks.filter(c => !c.ok).map(c => `[${c.id}] ${c.detail}`)
   return {
     ok: errors.length === 0,

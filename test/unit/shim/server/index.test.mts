@@ -1419,22 +1419,34 @@ describe('parseChatCompletionsRequest nested validation', () => {
 })
 
 describe('readBody', () => {
-  it('concatenates request chunks into a string', async () => {
-    const request = Readable.from([Buffer.from('{"a":'), Buffer.from('1}')])
+  it('concatenates Buffer and string request chunks into a string', async () => {
+    const request = Readable.from([Buffer.from('{"a":'), '1}'])
     const incoming = Object.assign(request, {
       headers: {},
     }) as unknown as IncomingMessage
     expect(await readBody(incoming)).toBe('{"a":1}')
   })
 
-  it('rejects a body that exceeds the size limit', async () => {
+  it('rejects a body that exceeds the size limit without destroying the stream', async () => {
     const oversized = Buffer.alloc(33 * 1024 * 1024)
-    const request = Readable.from([oversized])
+    const request = Readable.from([oversized, Buffer.from('trailing')])
     const incoming = Object.assign(request, {
       headers: {},
     }) as unknown as IncomingMessage
     await expect(readBody(incoming)).rejects.toBeInstanceOf(ShimRequestError)
     expect(request.destroyed).toBe(false)
     request.destroy()
+  })
+
+  it('propagates stream errors from the request', async () => {
+    const request = new Readable({
+      read() {
+        this.destroy(new Error('stream boom'))
+      },
+    })
+    const incoming = Object.assign(request, {
+      headers: {},
+    }) as unknown as IncomingMessage
+    await expect(readBody(incoming)).rejects.toThrow('stream boom')
   })
 })
