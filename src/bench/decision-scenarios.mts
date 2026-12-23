@@ -3,20 +3,21 @@
  *   cross-major hoist safety, Dependabot security-fix selection, and the weekly
  *   soak-gated update plan — pairs a fenced, data-only fixture with a task
  *   function and a rubric that scores the model's verdict. The shared rubric
- *   (`scoreTaskResult`) and the `Scenario` shape live in `scenarios.mts`.
+ *   (`scoreTaskResult`) lives here and is re-exported alongside `Scenario`
+ *   from `scenarios.mts`.
  */
 
 import { assessHoistSafety } from '../tasks/hoist.mts'
 import { assessSecurityFix } from '../tasks/security-fix.mts'
 import { planWeeklyUpdate } from '../tasks/weekly-update.mts'
-import { scoreTaskResult } from './scenarios.mts'
+import type { TaskResult } from '../types.mts'
 import type { HoistVerdict } from '../prompts/hoist.mts'
 import type {
   SecurityFixInput,
   SecurityFixVerdict,
 } from '../prompts/security-fix.mts'
 import type { WeeklyUpdateInput } from '../prompts/weekly-update.mts'
-import type { Scenario } from './scenarios.mts'
+import type { Scenario, ScenarioResult } from './scenarios.mts'
 import {
   HOIST_AMBIGUOUS_CHANGELOG,
   HOIST_MIN_NODE_MAJOR,
@@ -31,7 +32,35 @@ import {
   WEEKLY_UPDATE_PAST_SOAK_INPUT,
 } from './fixtures.mts'
 
-export const DECISION_SAMPLES = 5
+// Bench executes under greedy decoding (`temperature: 0, topK: 1`), where
+// identical repeated prompts are deterministic no-ops. Keep the default sample
+// count at 1 so greedy runs do not pay a 5x latency multiplier for identical
+// generations; callers enabling stochastic sampling can pass `{ samples: N }`.
+export const DECISION_SAMPLES = 1
+
+export function scoreTaskResult<T>(
+  result: TaskResult<T>,
+  assert: (value: T) => { assertion: string; ok: boolean },
+): ScenarioResult {
+  if (!result.ok || result.data === undefined) {
+    return {
+      __proto__: null,
+      assertion: result.error ?? 'task failed',
+      name: '',
+      ok: false,
+      raw: result.raw,
+      score: 0,
+    } as ScenarioResult
+  }
+  const verdict = assert(result.data)
+  return {
+    assertion: verdict.assertion,
+    name: '',
+    ok: verdict.ok,
+    raw: result.raw,
+    score: verdict.ok ? 1 : 0,
+  }
+}
 
 export function hoistScenario(
   name: string,

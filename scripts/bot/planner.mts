@@ -56,40 +56,74 @@ export function validatePlannedChecks(
   return out
 }
 
+const CODIFY_TRIGGER_FILES = new Set([
+  'package.json',
+  'pnpm-lock.yaml',
+  'pnpm-workspace.yaml',
+  'docs/api.md',
+  'AGENTS.md',
+  '.oxfmtrc.json',
+  '.oxlintrc.json',
+  '.gitmodules',
+])
+
+const CODIFY_TRIGGER_PREFIXES = [
+  '.github/',
+  '.config/',
+  '.git-hooks/',
+  '.pulk/',
+  'patches/',
+  'schemas/',
+  'src/schemas/generated/',
+  'scripts/check/codify',
+  'scripts/boot/metal/kernel/',
+]
+
+function isCodifyTriggerFile(file: string): boolean {
+  return (
+    CODIFY_TRIGGER_FILES.has(file) ||
+    file.endsWith('.pin') ||
+    CODIFY_TRIGGER_PREFIXES.some(prefix => file.startsWith(prefix))
+  )
+}
+
+const HEURISTIC_CHECK_MATCHERS: Record<
+  string,
+  (changedFiles: readonly string[], lowerQ: string) => boolean
+> = {
+  typecheck: (changedFiles, lowerQ) =>
+    changedFiles.some(f => f.startsWith('src/')) ||
+    lowerQ.includes('type') ||
+    lowerQ.includes('tsc'),
+  'typecheck:scripts': (changedFiles, lowerQ) =>
+    changedFiles.some(
+      f => f.startsWith('scripts/') && /\.(?:mts|ts)$/.test(f),
+    ) ||
+    lowerQ.includes('typecheck:scripts') ||
+    (lowerQ.includes('script') &&
+      (lowerQ.includes('type') || lowerQ.includes('tsc'))),
+  'check:codify': (changedFiles, lowerQ) =>
+    changedFiles.some(isCodifyTriggerFile) ||
+    ['codify', 'guardrail', 'schema', 'pin'].some(kw => lowerQ.includes(kw)),
+  lint: (changedFiles, lowerQ) =>
+    changedFiles.some(f => /\.(?:mts|mjs|ts|js)$/.test(f)) ||
+    lowerQ.includes('lint'),
+  format: (changedFiles, lowerQ) =>
+    changedFiles.some(f => /\.(?:md|mdx|json|yml|yaml)$/.test(f)) ||
+    lowerQ.includes('format'),
+  'check:package': (changedFiles, lowerQ) =>
+    changedFiles.some(f => f === 'package.json' || f === 'scripts/build.mts') ||
+    lowerQ.includes('package') ||
+    lowerQ.includes('export'),
+}
+
 function matchesHeuristicCheck(
   name: string,
   changedFiles: readonly string[],
   lowerQ: string,
 ): boolean {
-  if (name === 'typecheck') {
-    return (
-      changedFiles.some(f => f.startsWith('src/')) ||
-      lowerQ.includes('type') ||
-      lowerQ.includes('tsc')
-    )
-  }
-  if (name === 'lint') {
-    return (
-      changedFiles.some(f => /\.(?:mts|mjs|ts|js)$/.test(f)) ||
-      lowerQ.includes('lint')
-    )
-  }
-  if (name === 'format') {
-    return (
-      changedFiles.some(f => /\.(?:md|mdx|json|yml|yaml)$/.test(f)) ||
-      lowerQ.includes('format')
-    )
-  }
-  if (name === 'check:package') {
-    return (
-      changedFiles.some(
-        f => f === 'package.json' || f === 'scripts/build.mts',
-      ) ||
-      lowerQ.includes('package') ||
-      lowerQ.includes('export')
-    )
-  }
-  return false
+  const matcher = HEURISTIC_CHECK_MATCHERS[name]
+  return matcher !== undefined ? matcher(changedFiles, lowerQ) : false
 }
 
 export function heuristicAutoChecks(
@@ -108,7 +142,14 @@ export function heuristicAutoChecks(
       : []
     candidates.push({ name: 'test', file: changedTest, flags })
   }
-  for (const name of ['typecheck', 'lint', 'check:package', 'format']) {
+  for (const name of [
+    'typecheck',
+    'typecheck:scripts',
+    'check:codify',
+    'lint',
+    'check:package',
+    'format',
+  ]) {
     if (
       allowed[name] !== undefined &&
       matchesHeuristicCheck(name, changedFiles, lowerQ)

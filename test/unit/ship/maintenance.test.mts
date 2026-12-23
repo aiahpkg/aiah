@@ -1,8 +1,14 @@
 import { expect, it } from 'vitest'
 import {
   confirmedProtection,
+  confirmedRulesetProtection,
   ciChecks,
+  verifyBranchProtection,
   writeEnabled,
+} from '../../../scripts/ship/control.mts'
+import type {
+  BranchRule,
+  RepositoryRuleset,
 } from '../../../scripts/ship/control.mts'
 import { nextWork } from '../../../scripts/ship/manager.mts'
 import { budgetAllows, jobMinutes } from '../../../scripts/ship/budget.mts'
@@ -49,6 +55,133 @@ it('requires no bypass, no force pushes, fresh independent review, and Actions-s
   expect(
     writeEnabled({ repo: 'example/aiah', branch: 'main', enabled: 'true' }),
   ).toBe(false)
+})
+
+it('verifies active zero-bypass Repository Rulesets and falls back when classic branch protection returns 404', () => {
+  const rules: BranchRule[] = [
+    { type: 'non_fast_forward', ruleset_id: 10 },
+    {
+      type: 'pull_request',
+      ruleset_id: 10,
+      parameters: {
+        dismiss_stale_reviews_on_push: true,
+        require_last_push_approval: true,
+        require_code_owner_review: true,
+        required_approving_review_count: 1,
+      },
+    },
+    {
+      type: 'required_status_checks',
+      ruleset_id: 10,
+      parameters: {
+        strict_required_status_checks_policy: true,
+        required_status_checks: ciChecks.map(context => ({
+          context,
+          integration_id: 15_368,
+        })),
+      },
+    },
+  ]
+  const activeZeroBypass = new Map<number, RepositoryRuleset>([
+    [10, { id: 10, enforcement: 'active', bypass_actors: [] }],
+  ])
+  expect(confirmedRulesetProtection(rules, activeZeroBypass)).toBe(true)
+
+  // Rejects ruleset with any bypass actor or evaluate-only enforcement.
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          { id: 10, enforcement: 'active', bypass_actors: [{ actor_id: 1 }] },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([[10, { id: 10, enforcement: 'evaluate', bypass_actors: [] }]]),
+    ),
+  ).toBe(false)
+  // Rejects rules without non_fast_forward or with wrong integration_id.
+  expect(
+    confirmedRulesetProtection(
+      rules.filter(r => r.type !== 'non_fast_forward'),
+      activeZeroBypass,
+    ),
+  ).toBe(false)
+
+  // writeEnabled falls back to Repository Rulesets when classic /protection throws 404.
+  const readRulesets = <T,>(apiPath: string): T => {
+    if (apiPath.endsWith('/variables/AIAH_SHIP_ENABLED')) {
+      return { value: 'true' } as T
+    }
+    if (apiPath.endsWith('/protection')) {
+      throw new Error('404 Branch not protected')
+    }
+    if (apiPath.endsWith('/rules/branches/main')) {
+      return rules as T
+    }
+    if (apiPath.endsWith('/rulesets/10')) {
+      return { id: 10, enforcement: 'active', bypass_actors: [] } as T
+    }
+    throw new Error(`Unexpected path: ${apiPath}`)
+  }
+  expect(
+    writeEnabled(
+      { repo: 'example/aiah', branch: 'main', enabled: 'true', token: 'tok' },
+      process.cwd(),
+      readRulesets,
+    ),
+  ).toBe(true)
+
+  // Fails closed if the backing ruleset cannot be fetched to verify bypass_actors.
+  const verification = verifyBranchProtection(
+    'example/aiah',
+    'main',
+    <T,>(apiPath: string): T => {
+      if (apiPath.endsWith('/rules/branches/main')) {
+        return rules as T
+      }
+      throw new Error('403 Forbidden')
+    },
+  )
+  expect(verification).toEqual({
+    protected: false,
+    source: 'none',
+    readable: true,
+  })
+
+  // Resolves Organization-level rulesets via /orgs/{org}/rulesets/{id}.
+  const orgRules: BranchRule[] = rules.map(rule => ({
+    ...rule,
+    ruleset_id: 42,
+    ruleset_source_type: 'Organization',
+    ruleset_source: 'aiahpkg',
+  }))
+  const orgVerification = verifyBranchProtection(
+    'aiahpkg/aiah',
+    'main',
+    <T,>(apiPath: string): T => {
+      if (apiPath.endsWith('/protection')) {
+        throw new Error('404 Branch not protected')
+      }
+      if (apiPath.endsWith('/rules/branches/main')) {
+        return orgRules as T
+      }
+      if (apiPath === 'orgs/aiahpkg/rulesets/42') {
+        return { id: 42, enforcement: 'active', bypass_actors: [] } as T
+      }
+      throw new Error(`Unexpected path: ${apiPath}`)
+    },
+  )
+  expect(orgVerification).toEqual({
+    protected: true,
+    source: 'ruleset',
+    readable: true,
+  })
 })
 
 it('prioritizes the oldest active bot PR and charges running jobs against the budget', () => {

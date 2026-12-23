@@ -1,0 +1,32 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["failingChecks"],
+  "properties": {
+    "failingChecks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "actions-sha-pin",
+          "api-sync",
+          "bot-config-sync",
+          "catalog-sync",
+          "coverage-badges",
+          "formatter-guards",
+          "hooks-integrity",
+          "lockfile-sync",
+          "patch-contracts",
+          "pin-coupling",
+          "release-sync",
+          "schemas-sync",
+          "script-meta-coverage",
+          "shell-scripts-audit",
+          "sibling-isa-parity",
+          "snippets-lock-sync",
+          "thin-workflows"
+        ]
+      }
+    }
+  }
+}

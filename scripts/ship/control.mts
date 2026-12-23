@@ -51,6 +51,36 @@ export interface BranchProtection {
   }
 }
 
+export interface BranchRule {
+  type: string
+  ruleset_source_type?: string
+  ruleset_source?: string
+  ruleset_id?: number
+  parameters?: {
+    dismiss_stale_reviews_on_push?: boolean
+    require_last_push_approval?: boolean
+    require_code_owner_review?: boolean
+    required_approving_review_count?: number
+    strict_required_status_checks_policy?: boolean
+    required_status_checks?: Array<{
+      context: string
+      integration_id?: number | null
+    }>
+  }
+}
+
+export interface RepositoryRuleset {
+  id: number
+  enforcement?: string
+  bypass_actors?: unknown[]
+}
+
+export interface BranchProtectionVerification {
+  protected: boolean
+  source: 'classic' | 'ruleset' | 'none'
+  readable: boolean
+}
+
 export function confirmedProtection(value: BranchProtection): boolean {
   const review = value.required_pull_request_reviews
   const status = value.required_status_checks
@@ -73,6 +103,144 @@ export function confirmedProtection(value: BranchProtection): boolean {
   )
 }
 
+export function confirmedRulesetProtection(
+  rules: readonly BranchRule[],
+  rulesets: ReadonlyMap<number, RepositoryRuleset>,
+): boolean {
+  const enforced = rules.filter(rule => {
+    if (typeof rule.ruleset_id !== 'number') {
+      return false
+    }
+    const ruleset = rulesets.get(rule.ruleset_id)
+    return (
+      ruleset?.enforcement === 'active' &&
+      Array.isArray(ruleset.bypass_actors) &&
+      ruleset.bypass_actors.length === 0
+    )
+  })
+  const blocksForcePush = enforced.some(
+    rule => rule.type === 'non_fast_forward',
+  )
+  const prRules = enforced.filter(rule => rule.type === 'pull_request')
+  const dismissStale = prRules.some(
+    rule => rule.parameters?.dismiss_stale_reviews_on_push === true,
+  )
+  const lastPushApproval = prRules.some(
+    rule => rule.parameters?.require_last_push_approval === true,
+  )
+  const codeOwnerReview = prRules.some(
+    rule => rule.parameters?.require_code_owner_review === true,
+  )
+  const approvingReviewCount = prRules.some(
+    rule => (rule.parameters?.required_approving_review_count ?? 0) > 0,
+  )
+  const statusRules = enforced.filter(
+    rule => rule.type === 'required_status_checks',
+  )
+  const strictStatus = statusRules.some(
+    rule => rule.parameters?.strict_required_status_checks_policy === true,
+  )
+  const checks = statusRules.flatMap(
+    rule => rule.parameters?.required_status_checks ?? [],
+  )
+  const allChecks = ciChecks.every(context =>
+    checks.some(
+      check => check.context === context && check.integration_id === 15_368,
+    ),
+  )
+  return (
+    blocksForcePush &&
+    dismissStale &&
+    lastPushApproval &&
+    codeOwnerReview &&
+    approvingReviewCount &&
+    strictStatus &&
+    allChecks
+  )
+}
+
+function collectRulesetTargets(
+  repo: string,
+  rules: readonly BranchRule[],
+): Map<number, string> {
+  const targets = new Map<number, string>()
+  for (const rule of rules) {
+    if (typeof rule.ruleset_id !== 'number') {
+      continue
+    }
+    if (
+      rule.ruleset_source_type === 'Organization' &&
+      typeof rule.ruleset_source === 'string' &&
+      /^[\w.-]+$/.test(rule.ruleset_source)
+    ) {
+      targets.set(
+        rule.ruleset_id,
+        `orgs/${rule.ruleset_source}/rulesets/${rule.ruleset_id}`,
+      )
+    } else if (!targets.has(rule.ruleset_id)) {
+      targets.set(rule.ruleset_id, `repos/${repo}/rulesets/${rule.ruleset_id}`)
+    }
+  }
+  return targets
+}
+
+function readVerifiedRulesets(
+  targets: ReadonlyMap<number, string>,
+  read: <T>(path: string) => T,
+): Map<number, RepositoryRuleset> {
+  const rulesets = new Map<number, RepositoryRuleset>()
+  for (const [id, rulesetPath] of targets) {
+    try {
+      const ruleset = read<RepositoryRuleset>(rulesetPath)
+      if (ruleset && typeof ruleset.id === 'number' && ruleset.id === id) {
+        rulesets.set(ruleset.id, ruleset)
+      }
+    } catch {
+      // Unreadable rulesets fail closed (excluded from active zero-bypass set).
+    }
+  }
+  return rulesets
+}
+
+export function verifyBranchProtection(
+  repo: string,
+  branch: string,
+  read: <T>(path: string) => T,
+): BranchProtectionVerification {
+  let readable = false
+  try {
+    const protection = read<BranchProtection>(
+      `repos/${repo}/branches/${encodeURIComponent(branch)}/protection`,
+    )
+    if (protection && typeof protection === 'object') {
+      readable = true
+      if (confirmedProtection(protection)) {
+        return { protected: true, source: 'classic', readable: true }
+      }
+    }
+  } catch {
+    // Classic branch protection may be 404 when the repository uses Rulesets.
+  }
+  try {
+    const rules = read<BranchRule[]>(
+      `repos/${repo}/rules/branches/${encodeURIComponent(branch)}`,
+    )
+    if (Array.isArray(rules)) {
+      readable = true
+      const rulesets = readVerifiedRulesets(
+        collectRulesetTargets(repo, rules),
+        read,
+      )
+      if (confirmedRulesetProtection(rules, rulesets)) {
+        return { protected: true, source: 'ruleset', readable: true }
+      }
+    }
+  } catch {
+    // Repository rulesets endpoint could not be read.
+  }
+  return { protected: false, source: 'none', readable }
+}
+
 export interface ShipControl {
   enabled?: string
   repo: string
@@ -83,26 +251,23 @@ export interface ShipControl {
 export function writeEnabled(
   control: ShipControl,
   cwd = process.cwd(),
+  read?: <T>(path: string) => T,
 ): boolean {
   if (control.enabled !== 'true' || !control.token) {
     return false
   }
+  const fetchJson =
+    read ?? (<T,>(path: string) => ghJson<T>(path, control.token!, cwd))
   try {
     // Read the switch at the write boundary, since workflow variables are a dispatch snapshot.
-    const current = ghJson<{ value?: string }>(
+    const current = fetchJson<{ value?: string }>(
       `repos/${control.repo}/actions/variables/AIAH_SHIP_ENABLED`,
-      control.token,
-      cwd,
     )
     if (current.value !== 'true') {
       return false
     }
-    const protection = ghJson<BranchProtection>(
-      `repos/${control.repo}/branches/${encodeURIComponent(control.branch)}/protection`,
-      control.token,
-      cwd,
-    )
-    return confirmedProtection(protection)
+    return verifyBranchProtection(control.repo, control.branch, fetchJson)
+      .protected
   } catch {
     return false
   }

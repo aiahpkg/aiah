@@ -120,4 +120,76 @@ describe('ship rehearsal', () => {
     expect(report.writes).toBe('blocked')
     expect(formatReport(report)).toContain('aiahpkg/aiah@main')
   })
+
+  it('reports protected and ready when enforced by active zero-bypass Repository Rulesets even if legacy branch.protected is false', () => {
+    const report = rehearse(control, apiPath => {
+      if (apiPath === 'repos/aiahpkg/aiah/branches/main') {
+        // GitHub returns protected: false on /branches/{branch} when only Rulesets are active.
+        return { name: 'main', protected: false }
+      }
+      if (apiPath.endsWith('/protection')) {
+        throw new Error('404 Branch not protected')
+      }
+      if (apiPath.endsWith('/rules/branches/main')) {
+        return [
+          { type: 'non_fast_forward', ruleset_id: 7 },
+          {
+            type: 'pull_request',
+            ruleset_id: 7,
+            parameters: {
+              dismiss_stale_reviews_on_push: true,
+              require_last_push_approval: true,
+              require_code_owner_review: true,
+              required_approving_review_count: 1,
+            },
+          },
+          {
+            type: 'required_status_checks',
+            ruleset_id: 7,
+            parameters: {
+              strict_required_status_checks_policy: true,
+              required_status_checks: [
+                { context: 'Check', integration_id: 15_368 },
+                {
+                  context: 'Agent client compatibility',
+                  integration_id: 15_368,
+                },
+                {
+                  context: 'llama.cpp server conformance',
+                  integration_id: 15_368,
+                },
+              ],
+            },
+          },
+        ]
+      }
+      if (apiPath.endsWith('/rulesets/7')) {
+        return { id: 7, enforcement: 'active', bypass_actors: [] }
+      }
+      return readReady(apiPath)
+    })
+    expect(report).toMatchObject({
+      repository: 'verified',
+      protection: 'protected',
+      writes: 'ready',
+      autoMerge: 'ready',
+    })
+    expect(formatReport(report)).toContain('Repository rulesets enforce')
+  })
+
+  it('reports unknown when neither classic protection nor rulesets can be read', () => {
+    const report = rehearse(control, apiPath => {
+      if (
+        apiPath.endsWith('/protection') ||
+        apiPath.includes('/rules/branches/')
+      ) {
+        throw new Error('403 Forbidden')
+      }
+      return repo
+    })
+    expect(report.protection).toBe('unknown')
+    expect(formatReport(report)).toContain(
+      'Classic branch protection and repository rulesets could not be read.',
+    )
+  })
 })

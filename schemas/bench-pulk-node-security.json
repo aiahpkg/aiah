@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "currentVersion",
+    "releasedVersion",
+    "affectsCurrentLine",
+    "isSecurityRelease"
+  ],
+  "properties": {
+    "currentVersion": { "type": "string" },
+    "releasedVersion": { "type": "string" },
+    "affectsCurrentLine": { "type": "boolean" },
+    "isSecurityRelease": { "type": "boolean" }
+  }
+}

@@ -106,4 +106,45 @@ describe('generateVerified', () => {
     })
     expect(observed).toEqual([{ attempt: 1, verified: false }])
   })
+
+  it('passes deterministic verifier feedback to retry attempts so greedy loops can self-correct', async () => {
+    const seenFeedback: Array<string | undefined> = []
+    const observed: Array<{
+      attempt: number
+      feedback?: string | undefined
+      verified: boolean
+    }> = []
+    const result = await generateVerified(
+      async ({ attempt, previousFeedback }) => {
+        seenFeedback.push(previousFeedback)
+        if (attempt === 1) {
+          return ok(1)
+        }
+        if (attempt === 2) {
+          return fail('transient parse error')
+        }
+        return ok(10)
+      },
+      data => data >= 10,
+      4,
+      entry =>
+        observed.push({
+          attempt: entry.attempt,
+          feedback: entry.feedback,
+          verified: entry.verified,
+        }),
+      data => `value ${data} must be >= 10`,
+    )
+    expect(result).toEqual(ok(10))
+    expect(seenFeedback).toEqual([
+      undefined,
+      'value 1 must be >= 10',
+      'transient parse error',
+    ])
+    expect(observed).toEqual([
+      { attempt: 1, feedback: 'value 1 must be >= 10', verified: false },
+      { attempt: 2, feedback: 'transient parse error', verified: false },
+      { attempt: 3, feedback: undefined, verified: true },
+    ])
+  })
 })

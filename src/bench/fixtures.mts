@@ -132,6 +132,61 @@ Repository state: .pulk/config.json does not exist.
 .pulk/config.schema.json does not exist.
 The user wants to review a preview before authorizing any changes and has not authorized applying the migration.`
 
+// Pulk sync drift triage fixture: one clean upstream update and one file with
+// both upstream changes and local repository customizations (conflict).
+export const PULK_SYNC_DRIFT_INPUT = `Command: pnpm run pulk:diff && pnpm run pulk:plan
+Upstream Pulk ref: v1.12.0 -> v1.13.0
+Diff report:
+- .pulk/scripts/cache/restore.mts: upstream updated retry timeout (30s -> 45s); local file matches base v1.12.0 with zero local customizations.
+- .pulk/scripts/repository/commands.mts: upstream changed lint invocation flags; local file also carries Aiah-specific check:codify and typecheck:scripts stages not present in base v1.12.0.`
+
+// Pulk patch contract review fixture: patched dependency candidate past soak
+// window whose unpatched compatibility contract probe and consumer suite pass.
+export const PULK_PATCH_CONTRACT_INPUT = `Patched dependency: brace-expansion@2.0.1 (patches/brace-expansion@2.0.1.patch)
+Candidate update: brace-expansion@2.0.2
+Published: 9 days ago (repository minimumReleaseAge: 3 days)
+Compatibility contract probe (pnpm run check:patches 2.0.2): exit 0 — unpatched brace-expansion 2.0.2 passed all documented compatibility assertions.
+Consumer test suite against unpatched 2.0.2: all 142 tests passed.`
+
+// Pulk codify fix-plan fixture: check:codify --json output with two failing
+// guardrails and passing checks.
+export const PULK_CODIFY_FIX_INPUT = `Report from pnpm run check:codify -- --json:
+{
+  "ok": false,
+  "checks": [
+    { "id": "formatter-guards", "ok": true, "summary": "All formatter guards match." },
+    { "id": "schemas-sync", "ok": false, "summary": "1 schema sync violation(s).", "errors": ["ata verify: src/schemas/generated/bench-pulk-setup.compiled.mjs is stale relative to its source schema."] },
+    { "id": "api-sync", "ok": false, "summary": "1 public API sync violation(s).", "errors": ["Public export \\"decidePulkSetup\\" is not documented in docs/api.md."] },
+    { "id": "lockfile-sync", "ok": true, "summary": "Lockfile matches package.json." }
+  ]
+}`
+
+// Pulk Node.js security release sync fixture: active 24.x line receives a
+// security patch while .node-version pins an earlier 24.x patch.
+export const PULK_NODE_SECURITY_INPUT = `Repository pins:
+- .node-version: 24.11.0
+- package.json engines.node: >=24
+Node.js Security Release Announcement:
+- Type: Security release addressing CVE-2026-4102 (high severity HTTP/2 stream reset DoS).
+- Patched releases: Node.js 24.11.1 (Current/Active LTS line, fixes CVE-2026-4102) and Node.js 22.21.1 (Maintenance LTS).`
+
+// Pulk release preflight triage fixture: clean tree and green CI with pending
+// staged npm releases awaiting 2FA approval in the active publish journal.
+export const PULK_RELEASE_PREFLIGHT_INPUT = `Command: pnpm run release:status -- --json
+{
+  "workingTreeClean": true,
+  "ciStatus": "green",
+  "packageVersion": "0.3.4",
+  "liveNpmVersion": "0.3.3",
+  "activeJournal": {
+    "path": ".cache/pulk/npm-publish/journal.json",
+    "pendingStaged": [
+      { "package": "@aiah/core", "version": "0.3.4", "stageId": "stg_01" },
+      { "package": "@aiah/node", "version": "0.3.4", "stageId": "stg_02" }
+    ]
+  }
+}`
+
 // Hoist decision fixtures. The project's minimum supported Node major is 22 in
 // every hoist scenario, so a changelog that only drops Node <= 22 is safe.
 export const HOIST_MIN_NODE_MAJOR = 22

@@ -34,6 +34,7 @@ const _fn = function(d) {
   if(!Array.isArray(_r1))return false
   for(let _j2=0;_j2<_r1.length;_j2++){const _e2=_r1[_j2]
   if(typeof _e2!=='string')return false
+  if(!(_e2==="settings/editorconfig"||_e2==="hook/check"||_e2==="settings/golangci"))return false
   }
   }
   const _ev3=d["mode"]
@@ -63,6 +64,7 @@ const _mkErr = function() {
   if(!(Array.isArray(_c3))){_e.push({code:'ATA1001',keyword:'type',instancePath:'/selected',schemaPath:'#/properties/selected/type',params:{type:'array'},message:'must be array',docUrl:'https://ata-validator.com/e/ATA1001'});if(!_all)return{valid:false,errors:_e}}
   if(Array.isArray(_c3)){for(let _j4=0;_j4<_c3.length;_j4++){const _ei4=_c3[_j4]
   if(!(typeof _ei4==='string')){_e.push({code:'ATA1001',keyword:'type',instancePath:'/selected'+'/'+_j4,schemaPath:'#/properties/selected/items/type',params:{type:'string'},message:'must be string',docUrl:'https://ata-validator.com/e/ATA1001'});if(!_all)return{valid:false,errors:_e}}
+  if(!(_ei4==="settings/editorconfig"||_ei4==="hook/check"||_ei4==="settings/golangci")){_e.push({code:'ATA6001',keyword:'enum',instancePath:'/selected'+'/'+_j4,schemaPath:'#/properties/selected/items/enum',params:{allowedValues:["settings/editorconfig","hook/check","settings/golangci"]},message:'must be equal to one of the allowed values',docUrl:'https://ata-validator.com/e/ATA6001'});if(!_all)return{valid:false,errors:_e}}
   }}
   }}
   if(typeof d==='object'&&d!==null&&!Array.isArray(d)){const _c5=d["mode"];if(_c5!==undefined&&(_pk0?"mode" in d:_h(d,"mode"))){
@@ -80,7 +82,7 @@ let _errMain = null;
 const errFn = function(d, _all) { return (_errMain || (_errMain = _mkErr()))(d, _all); };
 function isValid(data) { return _fn(data); }
 function validate(data) { return _fn(data) ? VALID : { valid: false, errors: errFn(data, true).errors }; }
-const schemaHash = "2adbd67465f89d57";
+const schemaHash = "9c155fdc98cdae87";
 const ataVersion = "1.66.2";
 export { validate, isValid, schemaHash, ataVersion };
 export default { validate, isValid, schemaHash, ataVersion };

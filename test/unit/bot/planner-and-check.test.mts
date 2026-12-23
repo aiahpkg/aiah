@@ -209,6 +209,33 @@ describe('aiah-bot auto planner and follow-up planner', () => {
       flags: [],
     })
 
+    // Heuristic planner selects typecheck:scripts for scripts/*.mts and check:codify for workflows/schemas/configs.
+    const scriptsHeuristic = heuristicAutoChecks(
+      ['scripts/bot/planner.mts'],
+      '',
+      config,
+    )
+    expect(scriptsHeuristic.map(c => c.name)).toContain('typecheck:scripts')
+    expect(scriptsHeuristic.map(c => c.name)).toContain('lint')
+
+    const codifyHeuristic = heuristicAutoChecks(
+      ['.github/workflows/aiah-bot.yml', 'schemas/bench-pulk-setup.json'],
+      'verify codify guardrails',
+      config,
+    )
+    expect(codifyHeuristic.map(c => c.name)).toContain('check:codify')
+
+    for (const governedFile of [
+      'pnpm-workspace.yaml',
+      '.oxfmtrc.json',
+      '.pulk/snippets.lock.json',
+      'patches/brace-expansion.patch',
+    ]) {
+      expect(
+        heuristicAutoChecks([governedFile], '', config).map(c => c.name),
+      ).toContain('check:codify')
+    }
+
     // loadCheckResultsFromPath skips invalid JSON and sorts deterministically.
     const tmp = mkdtempSync(path.join(os.tmpdir(), 'aiah-results-'))
     try {

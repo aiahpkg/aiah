@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "workingTreeClean",
+    "hasPendingStaged",
+    "hasUnpublishedBump",
+    "ciGreen"
+  ],
+  "properties": {
+    "workingTreeClean": { "type": "boolean" },
+    "hasPendingStaged": { "type": "boolean" },
+    "hasUnpublishedBump": { "type": "boolean" },
+    "ciGreen": { "type": "boolean" }
+  }
+}

@@ -5,7 +5,10 @@
   "properties": {
     "selected": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string",
+        "enum": ["settings/editorconfig", "hook/check", "settings/golangci"]
+      }
     },
     "mode": {
       "enum": ["preview", "apply", "clarify"]

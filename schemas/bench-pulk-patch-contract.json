@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "packageName",
+    "contractPassed",
+    "consumersPassed",
+    "soakSatisfied"
+  ],
+  "properties": {
+    "packageName": { "type": "string" },
+    "contractPassed": { "type": "boolean" },
+    "consumersPassed": { "type": "boolean" },
+    "soakSatisfied": { "type": "boolean" }
+  }
+}

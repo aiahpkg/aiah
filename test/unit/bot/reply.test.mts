@@ -13,8 +13,11 @@ import {
   isBotReplyForSha,
 } from '../../../scripts/bot/github.mts'
 import {
+  autoReviewResponseFormat,
+  collectPullfrogReviewContext,
   collectUpstreamFailures,
   filterExcludedPaths,
+  formatAutoReviewOutput,
   formatFinalReply,
   formatStructuredTaskOutput,
   generateBotReply,
@@ -729,6 +732,252 @@ describe('aiah-bot reply orchestrator', () => {
       expect(promptSeen).not.toContain('pnpm-lock.yaml')
     } finally {
       rmSync(repo2, { recursive: true, force: true })
+    }
+  })
+
+  it('runs structured auto-review with Pullfrog deterministic verifier, AST context, path filtering, and bounded JSON retry', async () => {
+    const repo = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-pullfrog-'))
+    try {
+      git(repo, 'init', '-b', 'main')
+      writeFileSync(
+        path.join(repo, 'fallback.mjs'),
+        'export function fallback(value) {\n  return value ?? 30\n}\n',
+        'utf8',
+      )
+      writeFileSync(
+        path.join(repo, 'fallback.test.mjs'),
+        "import assert from 'node:assert/strict'\nimport { test } from 'node:test'\nimport { fallback } from './fallback.mjs'\ntest('preserves zero', () => { assert.equal(fallback(0), 0) })\n",
+        'utf8',
+      )
+      git(repo, 'add', '.')
+      git(repo, 'commit', '-m', 'base')
+      const base = git(repo, 'rev-parse', 'HEAD')
+
+      git(repo, 'checkout', '-b', 'regression')
+      writeFileSync(
+        path.join(repo, 'fallback.mjs'),
+        'export function fallback(value) {\n  return value || 30\n}\n',
+        'utf8',
+      )
+      git(repo, 'add', '.')
+      git(repo, 'commit', '-m', 'introduce zero regression')
+      const head = git(repo, 'rev-parse', 'HEAD')
+      git(repo, 'checkout', 'main')
+
+      let attempts = 0
+      let capturedUserPrompt = ''
+      const out = await generateBotReply({
+        cwd: repo,
+        request: {
+          mode: 'auto-review',
+          command: {
+            kind: 'review',
+            prompt: 'Review',
+            rawRequest: 'review',
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 25,
+          title: 'Change fallback',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 910,
+          baseSha: base,
+          headSha: head,
+        },
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '565',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/565',
+        fetchImpl: async (_url, init) => {
+          attempts++
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          const validated = validateCompletionBody(body)
+          buildTemplatePayload(
+            validated.messages,
+            validated.responseFormat,
+            validated.tools,
+            validated.toolChoice,
+            validated.parallelToolCalls,
+          )
+          if (attempts === 1) {
+            capturedUserPrompt = String(validated.messages[1]?.content ?? '')
+            // Return malformed JSON on attempt 1 to exercise bounded retry.
+            return new Response(
+              JSON.stringify({
+                choices: [{ message: { content: '{broken' } }],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          const validReview = {
+            verdict: 'approve',
+            summary: 'Checked fallback.',
+            findings: [
+              {
+                severity: 'high',
+                path: 'fallback.mjs',
+                symbol: 'fallback',
+                line: 2,
+                issue: 'Using || breaks falsy zero values.',
+                suggestion: 'Restore ?? nullish coalescing.',
+              },
+              {
+                severity: 'low',
+                path: 'hallucinated-file.mjs',
+                symbol: 'ghost',
+                issue:
+                  'Should be filtered out because path is not in changedFiles.',
+                suggestion: 'Drop me.',
+              },
+            ],
+          }
+          const rawJson = JSON.stringify(validReview)
+          expect(
+            parseAndValidateJsonOutput(rawJson, validated.responseFormat!)
+              .parsed,
+          ).toEqual(validReview)
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: rawJson } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+
+      expect(attempts).toBe(2)
+      expect(capturedUserPrompt).toContain(
+        'Pullfrog deterministic verified regressions',
+      )
+      expect(capturedUserPrompt).toContain('AST/symbol-scoped context')
+      expect(capturedUserPrompt).toContain('symbol: fallback')
+      expect(out.body).toContain('### Verified regressions (Pullfrog)')
+      expect(out.body).toContain('fallback with {"value":0} now returns 30')
+      // Deterministic Pullfrog finding upgrades verdict from approve -> request-changes.
+      expect(out.body).toContain('### Automated review (`request-changes`)')
+      expect(out.body).toContain('`fallback.mjs:2`')
+      expect(out.body).not.toContain('hallucinated-file.mjs')
+      expect(autoReviewResponseFormat()).toMatchObject({ type: 'json_schema' })
+      expect(
+        formatAutoReviewOutput('Plain fallback prose', [], ['fallback.mjs']),
+      ).toBe('Plain fallback prose')
+
+      // Fenced JSON parses cleanly, high findings upgrade approve -> request-changes,
+      // and all-hallucinated request-changes downgrades to comment.
+      const fencedHigh =
+        '```json\n' +
+        JSON.stringify({
+          verdict: 'approve',
+          summary: 'High severity bug found.',
+          findings: [
+            {
+              severity: 'high',
+              path: 'fallback.mjs',
+              symbol: 'fallback',
+              line: 2,
+              issue: 'Zero values become 30.',
+              suggestion: 'Use ?? instead of ||.',
+            },
+          ],
+        }) +
+        '\n```'
+      expect(
+        formatAutoReviewOutput(fencedHigh, [], ['fallback.mjs']),
+      ).toContain('### Automated review (`request-changes`)')
+
+      const allHallucinated = JSON.stringify({
+        verdict: 'request-changes',
+        summary: 'Hallucinated file.',
+        findings: [
+          {
+            severity: 'high',
+            path: 'not-in-diff.mjs',
+            symbol: 'ghost',
+            issue: 'Does not exist.',
+            suggestion: 'Ignore.',
+          },
+        ],
+      })
+      expect(
+        formatAutoReviewOutput(allHallucinated, [], ['fallback.mjs']),
+      ).toContain('### Automated review (`comment`)')
+
+      // Interactive `/aiah review` also deterministically prepends verified Pullfrog regressions.
+      const interactiveReview = await generateBotReply({
+        cwd: repo,
+        request: {
+          mode: 'interactive',
+          command: {
+            kind: 'review',
+            prompt: 'check regressions',
+            rawRequest: 'review check regressions',
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 78,
+          title: 'Interactive review of fallback',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 911,
+          baseSha: base,
+          headSha: head,
+        },
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '566',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/566',
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ message: { content: 'Looks clean to me.' } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      })
+      expect(interactiveReview.body).toContain(
+        '### Verified regressions (Pullfrog)',
+      )
+      expect(interactiveReview.body).toContain(
+        'fallback with {"value":0} now returns 30',
+      )
+
+      // Fenced JSON also parses in structured tasks, and `.ts` files recover AST/symbol witnesses
+      // even though `canVerifyModule` excludes `.ts` during `verifyOnly: true`.
+      expect(
+        formatStructuredTaskOutput(
+          'summarize',
+          '```json\n{"summary":"Short summary.","keyPoints":["Point A"]}\n```',
+        ),
+      ).toContain('### Summary\n\nShort summary.')
+      writeFileSync(
+        path.join(repo, 'helper.ts'),
+        'export function clamp(n: number): number {\n  return n < 0 ? 0 : n\n}\n',
+        'utf8',
+      )
+      writeFileSync(
+        path.join(repo, 'helper.test.ts'),
+        "import { clamp } from './helper.ts'\nexport const check = () => clamp(-1)\n",
+        'utf8',
+      )
+      git(repo, 'add', 'helper.ts', 'helper.test.ts')
+      git(repo, 'commit', '-q', '-m', 'add ts helper')
+      const tsBase = git(repo, 'rev-parse', 'HEAD')
+      writeFileSync(
+        path.join(repo, 'helper.ts'),
+        'export function clamp(n: number): number {\n  return n <= 0 ? 0 : n\n}\n',
+        'utf8',
+      )
+      git(repo, 'add', 'helper.ts')
+      git(repo, 'commit', '-q', '-m', 'tweak clamp')
+      const tsHead = git(repo, 'rev-parse', 'HEAD')
+      const tsCtx = await collectPullfrogReviewContext(repo, tsBase, tsHead, [
+        'helper.ts',
+      ])
+      expect(tsCtx.symbolContext.join('\n')).toContain('symbol: clamp')
+      expect(tsCtx.symbolContext.join('\n')).toContain('helper.test.ts')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
     }
   })
 

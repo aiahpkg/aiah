@@ -14,11 +14,17 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   dependencyItems,
   escapeHtml,
+  filterAndFormatProseFindings,
   main as reviewMain,
   patchedPackageNames,
+  PROSE_REVIEW_RESPONSE_FORMAT,
   proseItems,
   reviewItems,
 } from '../../../scripts/automation/review.mts'
+import {
+  parseAndValidateJsonOutput,
+  validateCompletionBody,
+} from '../../../scripts/boot/metal/serve/schema.mts'
 import { extractIncludes } from '../../../scripts/smolmaxxing/extract-includes.mts'
 import { checkGemmaResponse } from '../../scripts/gemma-response.mts'
 
@@ -182,6 +188,89 @@ describe('scripts/automation/review.mts', () => {
     expect(readFileSync(summaryFile, 'utf8')).toContain(
       '<h3>docs/a.md</h3>\n<pre>Looks &lt;good&gt;.</pre>\n',
     )
+
+    // Structured prose review extracts JSON findings and deterministically drops hallucinated quotes and no-ops.
+    const sourceProse = 'Run pnpm run check befor pushing to main.'
+    const structuredJson = JSON.stringify({
+      findings: [
+        {
+          category: 'typo',
+          quote: 'befor pushing',
+          correction: 'before pushing',
+          reason: 'Fix spelling of before.',
+        },
+        {
+          category: 'typo',
+          quote: 'nonexistent hallucinated phrase',
+          correction: 'something else',
+          reason: 'Must be dropped because quote is absent from source.',
+        },
+        {
+          category: 'clarity',
+          quote: 'pnpm run check',
+          correction: 'pnpm run check',
+          reason: 'No-op must be dropped.',
+        },
+      ],
+    })
+    const validatedReq = validateCompletionBody({
+      model: 'llama-server',
+      messages: [{ role: 'user', content: sourceProse }],
+      temperature: 0,
+      top_k: 1,
+      max_tokens: 400,
+      response_format: PROSE_REVIEW_RESPONSE_FORMAT,
+    })
+    expect(
+      parseAndValidateJsonOutput(structuredJson, validatedReq.responseFormat!)
+        .parsed,
+    ).toBeDefined()
+
+    const filtered = filterAndFormatProseFindings(structuredJson, sourceProse)
+    expect(filtered).toContain('[typo] "befor pushing" -> "before pushing"')
+    expect(filtered).not.toContain('nonexistent hallucinated phrase')
+    expect(filtered).not.toContain('No-op')
+
+    // Markdown-fenced JSON, whitespace-only no-ops, and duplicate findings are normalized deterministically.
+    const fencedAndDuped =
+      '```json\n' +
+      JSON.stringify({
+        findings: [
+          {
+            category: 'typo',
+            quote: 'befor pushing',
+            correction: 'before pushing',
+            reason: 'Fix spelling.',
+          },
+          {
+            category: 'typo',
+            quote: 'befor   pushing',
+            correction: 'before pushing',
+            reason: 'Duplicate entry.',
+          },
+          {
+            category: 'clarity',
+            quote: 'pnpm run check',
+            correction: 'pnpm  run  check',
+            reason: 'Whitespace-only no-op.',
+          },
+        ],
+      }) +
+      '\n```'
+    const normalizedFiltered = filterAndFormatProseFindings(
+      fencedAndDuped,
+      sourceProse,
+    )
+    expect(normalizedFiltered.split('\n')).toHaveLength(1)
+    expect(normalizedFiltered).toContain(
+      '[typo] "befor pushing" -> "before pushing"',
+    )
+    expect(
+      filterAndFormatProseFindings(
+        JSON.stringify({ findings: [] }),
+        sourceProse,
+      ),
+    ).toBe('No concrete prose corrections needed.')
   })
 })
 

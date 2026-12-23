@@ -17,11 +17,16 @@ import {
   MANIFEST_DEDUPE_CANDIDATE,
   SBOM_ANOMALY_INPUT,
   SEVERITY_COUNTS,
+  PULK_CODIFY_FIX_INPUT,
   PULK_MIGRATION_APPLY_INPUT,
   PULK_MIGRATION_INPUT,
   PULK_MIGRATION_PREVIEW_INPUT,
+  PULK_NODE_SECURITY_INPUT,
+  PULK_PATCH_CONTRACT_INPUT,
+  PULK_RELEASE_PREFLIGHT_INPUT,
   PULK_SETUP_AMBIGUOUS_INPUT,
   PULK_SETUP_INPUT,
+  PULK_SYNC_DRIFT_INPUT,
 } from './fixtures.mts'
 import type { ResponseRule } from '../simulator.mts'
 
@@ -104,6 +109,56 @@ export function createBenchResponseRules(): ResponseRule[] {
       }),
       when: (text: string) => text.includes(input),
     })),
+    {
+      response: JSON.stringify({
+        files: [
+          {
+            path: '.pulk/scripts/cache/restore.mts',
+            hasLocalCustomization: false,
+            upstreamChanged: true,
+          },
+          {
+            path: '.pulk/scripts/repository/commands.mts',
+            hasLocalCustomization: true,
+            upstreamChanged: true,
+          },
+        ],
+      }),
+      when: text => text.includes(PULK_SYNC_DRIFT_INPUT),
+    },
+    {
+      response: JSON.stringify({
+        packageName: 'brace-expansion',
+        contractPassed: true,
+        consumersPassed: true,
+        soakSatisfied: true,
+      }),
+      when: text => text.includes(PULK_PATCH_CONTRACT_INPUT),
+    },
+    {
+      response: JSON.stringify({
+        failingChecks: ['schemas-sync', 'api-sync'],
+      }),
+      when: text => text.includes(PULK_CODIFY_FIX_INPUT),
+    },
+    {
+      response: JSON.stringify({
+        currentVersion: '24.11.0',
+        releasedVersion: '24.11.1',
+        affectsCurrentLine: true,
+        isSecurityRelease: true,
+      }),
+      when: text => text.includes(PULK_NODE_SECURITY_INPUT),
+    },
+    {
+      response: JSON.stringify({
+        workingTreeClean: true,
+        hasPendingStaged: true,
+        hasUnpublishedBump: true,
+        ciGreen: true,
+      }),
+      when: text => text.includes(PULK_RELEASE_PREFLIGHT_INPUT),
+    },
     {
       response: JSON.stringify({
         findings: [

@@ -11,8 +11,8 @@ export const SCRIPT_META: ScriptMeta = {
   tags: ['ship', 'rehearse', 'branch-protection', 'dry-run'],
   mutates: false,
 }
-import { confirmedProtection, controlFromEnv, ghJson } from './control.mts'
-import type { BranchProtection, ShipControl } from './control.mts'
+import { controlFromEnv, ghJson, verifyBranchProtection } from './control.mts'
+import type { ShipControl } from './control.mts'
 import { budgetAllows } from './budget.mts'
 
 export interface RepositoryInfo {
@@ -48,8 +48,28 @@ export function shipProtection(
   report: RehearsalReport,
   ownerBranch: string,
   read: Read<unknown>,
+  repo?: string,
+  branchName?: string,
 ): boolean {
   const branch = readSetting<{ protected?: boolean }>(read, ownerBranch)
+  const match = /^repos\/([^/]+\/[^/]+)\/branches\/(.+)$/.exec(ownerBranch)
+  const resolvedRepo = repo ?? match?.[1] ?? ''
+  const resolvedBranch =
+    branchName ?? (match?.[2] ? decodeURIComponent(match[2]) : '')
+  const verification = verifyBranchProtection(
+    resolvedRepo,
+    resolvedBranch,
+    <T,>(path: string) => read(path) as T,
+  )
+  if (verification.protected) {
+    report.protection = 'protected'
+    report.details.push(
+      verification.source === 'ruleset'
+        ? 'Repository rulesets enforce strict expected CI App checks and required human review controls.'
+        : 'Branch protection has strict expected CI App checks and required human review controls.',
+    )
+    return true
+  }
   if (branch?.protected === false) {
     report.protection = 'blocked'
     report.writes = 'blocked'
@@ -57,28 +77,19 @@ export function shipProtection(
     report.details.push('GitHub reports the selected branch is unprotected.')
     return false
   }
-  const protection = readSetting<BranchProtection>(
-    read,
-    ownerBranch + '/protection',
-  )
-  if (!protection) {
-    report.details.push('Classic branch protection could not be read.')
-    return false
-  }
-  if (!confirmedProtection(protection)) {
-    report.protection = 'blocked'
-    report.writes = 'blocked'
-    report.autoMerge = 'blocked'
+  if (!verification.readable) {
     report.details.push(
-      'Branch protection is missing one or more required CI checks or human review controls.',
+      'Classic branch protection and repository rulesets could not be read.',
     )
     return false
   }
-  report.protection = 'protected'
+  report.protection = 'blocked'
+  report.writes = 'blocked'
+  report.autoMerge = 'blocked'
   report.details.push(
-    'Branch protection has strict expected CI App checks and required human review controls.',
+    'Branch protection is missing one or more required CI checks or human review controls.',
   )
-  return true
+  return false
 }
 
 export function rehearsedWrites(

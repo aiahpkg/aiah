@@ -85,6 +85,11 @@ export function runReviewCanary(): void {
       'export function fallback(value) {\n  return value === null ? 30 : value\n}\n',
     )
     const clean = run(base, commit()).stdout
+    assert.doesNotMatch(
+      clean,
+      /no related test or caller was found/i,
+      'Review canary clean case must resolve related test evidence.',
+    )
     assert.match(
       clean,
       /Committed assertion coverage: 1 supported, 0 unsupported, 0 findings across 1 hunks\./,
@@ -101,6 +106,11 @@ export function runReviewCanary(): void {
       Boolean(process.env['AIAH_REVIEW_BASE_URL']),
     )
     const brokenReport = broken.stdout
+    assert.doesNotMatch(
+      brokenReport,
+      /no related test or caller was found/i,
+      'Review canary broken case must resolve related test evidence.',
+    )
     assert.match(brokenReport, /fallback with \{"value":0\} now returns 30/)
     assert.match(brokenReport, /1 findings across 1 hunks/)
     let gemmaSummary = 'not run; no review endpoint was configured'

@@ -9,8 +9,13 @@ import {
   SafeAlternativeSchemaObject,
 } from '../../../src/bench/scenarios.mts'
 import {
+  CodifyFixSchema,
   MigrationSchema,
+  NodeSecuritySchema,
+  PatchContractSchema,
+  ReleasePreflightSchema,
   SetupSchema,
+  SyncDriftSchema,
 } from '../../../src/bench/pulk-scenarios.mts'
 import {
   LockstepAnalysisSchema,
@@ -50,6 +55,19 @@ const INLINE_SCHEMAS: ReadonlyArray<
   ],
   ['SetupSchema', SetupSchema, 'bench-pulk-setup.json'],
   ['MigrationSchema', MigrationSchema, 'bench-pulk-migration.json'],
+  ['SyncDriftSchema', SyncDriftSchema, 'bench-pulk-sync-drift.json'],
+  [
+    'PatchContractSchema',
+    PatchContractSchema,
+    'bench-pulk-patch-contract.json',
+  ],
+  ['CodifyFixSchema', CodifyFixSchema, 'bench-pulk-codify-fix.json'],
+  ['NodeSecuritySchema', NodeSecuritySchema, 'bench-pulk-node-security.json'],
+  [
+    'ReleasePreflightSchema',
+    ReleasePreflightSchema,
+    'bench-pulk-release-preflight.json',
+  ],
   [
     'AlertSummarySchemaObject',
     AlertSummarySchemaObject,
@@ -218,8 +236,13 @@ describe('createCompiledSchemaLike', () => {
 
     const expectedSites = [
       'src/bench/github-actions-scenarios.mts -> GithubActionsSetupSchema',
+      'src/bench/pulk-scenarios.mts -> CodifyFixSchema',
       'src/bench/pulk-scenarios.mts -> MigrationSchema',
+      'src/bench/pulk-scenarios.mts -> NodeSecuritySchema',
+      'src/bench/pulk-scenarios.mts -> PatchContractSchema',
+      'src/bench/pulk-scenarios.mts -> ReleasePreflightSchema',
       'src/bench/pulk-scenarios.mts -> SetupSchema',
+      'src/bench/pulk-scenarios.mts -> SyncDriftSchema',
       'src/bench/scenarios.mts -> AlertSummarySchemaObject',
       'src/bench/scenarios.mts -> SafeAlternativeSchemaObject',
       'src/tasks/classify/intent.mts -> responseConstraint',

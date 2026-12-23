@@ -323,6 +323,14 @@ describe('aiah-bot GitHub Actions workflow', () => {
         }
       }
     }
+    // Reply job restores trusted default-branch tools via setup-project for Pullfrog verification on PR reviews.
+    const replySetupProject = doc.jobs['reply']!.steps.find(
+      s => s.uses === './.github/actions/setup-project',
+    )
+    expect(replySetupProject).toMatchObject({
+      with: { mode: 'full', pnpm: 'false' },
+    })
+    expect(replySetupProject!.if).toContain("mode == 'auto-review'")
 
     const requiredBlankedEnv = [
       'GITHUB_TOKEN',

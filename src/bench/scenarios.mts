@@ -11,10 +11,15 @@ import { lockstepScenarios } from './lockstep/scenarios.mts'
 import { aiahGithubActionsSetupScenario } from './github-actions-scenarios.mts'
 import {
   pulkAmbiguousSetupScenario,
+  pulkCodifyFixPlanScenario,
   pulkGuidedSetupScenario,
+  pulkNodeSecuritySyncScenario,
+  pulkPatchContractReviewScenario,
+  pulkReleasePreflightTriageScenario,
   pulkSettingsMigrationApplyScenario,
   pulkSettingsMigrationPreviewScenario,
   pulkSettingsMigrationScenario,
+  pulkSyncDriftTriageScenario,
 } from './pulk-scenarios.mts'
 import { validate as validateAlertSummary } from '../schemas/generated/bench-alert-summary.compiled.mjs'
 import { validate as validateCodeRepair } from '../schemas/generated/bench-code-repair.compiled.mjs'
@@ -28,13 +33,13 @@ import { findSbomAnomalies } from '../sbom-scan.mts'
 import { dedupeDependencies } from '../tasks/dedupe.mts'
 import { generateCodePatch } from '../tasks/patch.mts'
 import type { AiahModel } from '../model/index.mts'
-import type { TaskResult } from '../types.mts'
 import {
   DECISION_SAMPLES,
   hoistAmbiguousScenario,
   hoistNodeAboveMinScenario,
   hoistNodeOnlyScenario,
   hoistRealBreakingScenario,
+  scoreTaskResult,
   securityFixMinimalScenario,
   securityFixNoSafeScenario,
   securityFixSkipVulnerableScenario,
@@ -53,6 +58,7 @@ import {
   SBOM_ANOMALY_INPUT,
   SEVERITY_COUNTS,
 } from './fixtures.mts'
+import { applyOraclePatch } from './patch.mts'
 import {
   callsSymbol,
   hasStrictEquality,
@@ -64,6 +70,7 @@ import {
 
 export {
   hoistScenario,
+  scoreTaskResult,
   securityFixScenario,
   weeklyUpdateScenario,
 } from './decision-scenarios.mts'
@@ -101,30 +108,6 @@ export interface Scenario {
   task?: 'patch' | 'lockstep' | undefined
   name: string
   run(model: AiahModel): Promise<ScenarioResult>
-}
-
-export function scoreTaskResult<T>(
-  result: TaskResult<T>,
-  assert: (value: T) => { assertion: string; ok: boolean },
-): ScenarioResult {
-  if (!result.ok || result.data === undefined) {
-    return {
-      __proto__: null,
-      assertion: result.error ?? 'task failed',
-      name: '',
-      ok: false,
-      raw: result.raw,
-      score: 0,
-    } as ScenarioResult
-  }
-  const verdict = assert(result.data)
-  return {
-    assertion: verdict.assertion,
-    name: '',
-    ok: verdict.ok,
-    raw: result.raw,
-    score: verdict.ok ? 1 : 0,
-  }
 }
 
 interface AlertSummaryResult {
@@ -229,8 +212,14 @@ export const codePatchScenario: Scenario = {
     let firstAttemptPassed = false
     let passedOnAttempt: number | undefined
     const result = await generateVerified(
-      () =>
-        generateCodePatch(model, CODE_PATCH_INPUT, 'use a template literal'),
+      ({ previousFeedback }) =>
+        generateCodePatch(
+          model,
+          CODE_PATCH_INPUT,
+          previousFeedback
+            ? `use a template literal (fix previous attempt: ${previousFeedback})`
+            : 'use a template literal',
+        ),
       value => isTemplateLiteralPatch(value, CODE_PATCH_INPUT),
       5,
       observation => {
@@ -242,6 +231,10 @@ export const codePatchScenario: Scenario = {
           passedOnAttempt = observation.attempt
         }
       },
+      candidate =>
+        applyOraclePatch(CODE_PATCH_INPUT, candidate.patch) === undefined
+          ? 'unified diff did not apply cleanly to the original file'
+          : 'patched code must replace string concatenation with an equivalent template literal without altering other lines',
     )
     return {
       ...scoreTaskResult(result, () => ({
@@ -255,10 +248,34 @@ export const codePatchScenario: Scenario = {
   task: 'patch',
 }
 
+function diagnoseCodeRepairFailures(candidate: { fixed: string }): string[] {
+  const failures: string[] = []
+  if (!hasStrictEquality(candidate.fixed)) {
+    failures.push('eqeqeq not fixed')
+  }
+  if (importsSymbol(candidate.fixed, 'deepEqual')) {
+    failures.push('unused deepEqual import not removed')
+  }
+  if (!callsSymbol(candidate.fixed, 'join')) {
+    failures.push('original join logic not preserved')
+  }
+  if (
+    repairResolvesLintErrors(candidate, CODE_REPAIR_LINT_ERRORS) &&
+    !repairPreservesBehavior(
+      candidate.fixed,
+      CODE_REPAIR_INPUT,
+      CODE_REPAIR_LINT_ERRORS,
+    )
+  ) {
+    failures.push('behavior changed beyond the requested lint fixes')
+  }
+  return failures
+}
+
 export const codeRepairScenario: Scenario = {
   name: 'code-repair-lint-errors',
   async run(model) {
-    const prompt = [
+    const basePrompt = [
       'Fix every reported lint error in this file.',
       'Respond with compact JSON: { "fixed": string, "explanation": string }.',
       '"fixed" is the complete corrected file with no other changes.',
@@ -272,13 +289,18 @@ export const codeRepairScenario: Scenario = {
     let passedOnAttempt: number | undefined
     let lastCandidate: { fixed: string } | undefined
     const result = await generateVerified(
-      () =>
-        model.promptStructured(prompt, {
-          prefill: '{"fixed":"',
-          schema: CodeRepairSchema,
-          systemPrompt:
-            'You are a code-repair assistant. Output valid JSON only.',
-        }),
+      ({ previousFeedback }) =>
+        model.promptStructured(
+          previousFeedback
+            ? `${basePrompt}\nPrevious attempt failed verification: ${previousFeedback}. Fix these exact issues without changing unrelated code.`
+            : basePrompt,
+          {
+            prefill: '{"fixed":"',
+            schema: CodeRepairSchema,
+            systemPrompt:
+              'You are a code-repair assistant. Output valid JSON only.',
+          },
+        ),
       value =>
         repairResolvesLintErrors(value, CODE_REPAIR_LINT_ERRORS) &&
         repairPreservesBehavior(
@@ -297,6 +319,10 @@ export const codeRepairScenario: Scenario = {
           passedOnAttempt = observation.attempt
         }
       },
+      candidate => {
+        const failures = diagnoseCodeRepairFailures(candidate)
+        return failures.length > 0 ? failures.join('; ') : undefined
+      },
     )
     const scored = scoreTaskResult(result, () => {
       return {
@@ -306,26 +332,7 @@ export const codeRepairScenario: Scenario = {
       }
     })
     if (!result.ok && lastCandidate !== undefined) {
-      const failures: string[] = []
-      if (!hasStrictEquality(lastCandidate.fixed)) {
-        failures.push('eqeqeq not fixed')
-      }
-      if (importsSymbol(lastCandidate.fixed, 'deepEqual')) {
-        failures.push('unused deepEqual import not removed')
-      }
-      if (!callsSymbol(lastCandidate.fixed, 'join')) {
-        failures.push('original join logic not preserved')
-      }
-      if (
-        repairResolvesLintErrors(lastCandidate, CODE_REPAIR_LINT_ERRORS) &&
-        !repairPreservesBehavior(
-          lastCandidate.fixed,
-          CODE_REPAIR_INPUT,
-          CODE_REPAIR_LINT_ERRORS,
-        )
-      ) {
-        failures.push('behavior changed beyond the requested lint fixes')
-      }
+      const failures = diagnoseCodeRepairFailures(lastCandidate)
       scored.assertion = `repair rejected: ${failures.join('; ')}`
     }
     return {
@@ -451,6 +458,11 @@ export const allScenarios: Scenario[] = [
   pulkSettingsMigrationPreviewScenario,
   pulkSettingsMigrationApplyScenario,
   pulkSettingsMigrationScenario,
+  pulkSyncDriftTriageScenario,
+  pulkPatchContractReviewScenario,
+  pulkCodifyFixPlanScenario,
+  pulkNodeSecuritySyncScenario,
+  pulkReleasePreflightTriageScenario,
   ...lockstepScenarios,
   alertSummaryScenario,
   ...intentScenarios,
