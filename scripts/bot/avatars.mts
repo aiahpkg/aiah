@@ -361,13 +361,14 @@ interface ParsedAvatarArgs {
 }
 
 function parseAvatarArgs(argv: readonly string[]): ParsedAvatarArgs {
+  const args = argv[0] === '--' ? argv.slice(1) : argv
   let outDir = DEFAULT_OUT_DIR
   let check = false
   let dryRun = false
   let json = false
 
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i]
     if (arg === '--check') {
       check = true
     } else if (arg === '--dry-run') {
@@ -375,14 +376,18 @@ function parseAvatarArgs(argv: readonly string[]): ParsedAvatarArgs {
     } else if (arg === '--json') {
       json = true
     } else if (arg === '--out-dir') {
-      const next = argv[i + 1]
-      if (!next) {
+      const next = args[i + 1]
+      if (!next || !next.trim() || next.startsWith('-')) {
         throw new Error('--out-dir requires a directory path')
       }
       outDir = next
       i += 1
     } else if (arg?.startsWith('--out-dir=')) {
-      outDir = arg.slice('--out-dir='.length)
+      const value = arg.slice('--out-dir='.length)
+      if (!value.trim()) {
+        throw new Error('--out-dir requires a directory path')
+      }
+      outDir = value
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }

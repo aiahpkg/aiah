@@ -1044,7 +1044,8 @@ globalThis.fetch = async (input, init) => {
     }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/999')) {
-    patches.push(JSON.parse(String(init?.body ?? '{}')));
+    const auth = init?.headers && typeof init.headers === 'object' ? init.headers.authorization : undefined;
+    patches.push({ ...JSON.parse(String(init?.body ?? '{}')), auth });
     writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(patches), 'utf8');
     return new Response(JSON.stringify({ id: 999 }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
@@ -1076,6 +1077,7 @@ globalThis.fetch = async (input, init) => {
             GITHUB_RUN_ID: '888',
             GITHUB_SERVER_URL: 'https://github.com',
             GITHUB_API_URL: 'https://api.github.test',
+            AIAH_BOT_TOKEN: 'aiah-bot-app-token',
             GH_TOKEN: 'test-token',
           },
         },
@@ -1083,7 +1085,9 @@ globalThis.fetch = async (input, init) => {
       expect(normalOut).toContain('updated comment #999')
       const patchedNormal = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
         body: string
+        auth?: string
       }>
+      expect(patchedNormal[0]?.auth).toBe('Bearer aiah-bot-app-token')
       expect(patchedNormal[0]?.body).toContain(
         'Defined in handler.ts as handleError.',
       )
@@ -1114,6 +1118,7 @@ globalThis.fetch = async (input, init) => {
             GITHUB_RUN_ID: '888',
             GITHUB_SERVER_URL: 'https://github.com',
             GITHUB_API_URL: 'https://api.github.test',
+            AIAH_BOT_TOKEN: 'aiah-bot-app-token',
             GH_TOKEN: 'test-token',
           },
         },
@@ -1121,7 +1126,9 @@ globalThis.fetch = async (input, init) => {
       expect(failOut).toContain('failure status')
       const patchedFail = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
         body: string
+        auth?: string
       }>
+      expect(patchedFail[0]?.auth).toBe('Bearer aiah-bot-app-token')
       expect(patchedFail[0]?.body).toContain('Model server crashed.')
       expect(patchedFail[0]?.body).toContain(
         `<!-- aiah-bot-reply:run=888:sha=${headSha}:mode=failed -->`,

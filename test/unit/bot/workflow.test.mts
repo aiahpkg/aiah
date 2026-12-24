@@ -395,6 +395,7 @@ describe('aiah-bot GitHub Actions workflow', () => {
         'private-key': '${{ secrets.AIAH_BOT_PRIVATE_KEY }}',
         'permission-contents': 'read',
         'permission-issues': 'write',
+        'permission-metadata': 'read',
         'permission-pull-requests': 'write',
       })
       if (jobName === 'reply') {

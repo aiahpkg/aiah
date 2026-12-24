@@ -119,6 +119,7 @@ The schema is defined in [`.config/aiah-bot.schema.json`](../.config/aiah-bot.sc
 ## Trust, Isolation, and Execution Flow
 
 1. **Gate (`gate` job, trusted default branch)**:
+   - When `vars.AIAH_BOT_APP_ID` and `secrets.AIAH_BOT_PRIVATE_KEY` are configured (on same-repo events, never on fork `pull_request` events), mints a scoped `aiah-bot[bot]` installation token (`metadata: read`, `contents: read`, `issues: write`, `pull-requests: write`; plus `actions: read` in `reply`) and passes it via `AIAH_BOT_TOKEN`, falling back to `github.token` when unset.
    - Verifies live human actor permission (`write`, `maintain`, or `admin`), blocks bots, and fetches the PR to confirm a same-repo source.
    - Pins `base_sha` and `head_sha`, enforces the rolling 1-hour per-thread reply limit, and posts one progress comment with a workflow run link.
    - Per-issue/PR concurrency (`aiah-bot-<number>`, `cancel-in-progress: false`) keeps one active reply per thread at a time.

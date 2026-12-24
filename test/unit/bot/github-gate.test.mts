@@ -683,7 +683,8 @@ globalThis.fetch = async (input, init) => {
   const url = new URL(String(input));
   const method = init?.method ?? 'GET';
   const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
-  calls.push({ method, path: url.pathname + url.search, body });
+  const auth = init?.headers && typeof init.headers === 'object' ? init.headers.authorization : undefined;
+  calls.push({ method, path: url.pathname + url.search, body, auth });
   writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(calls), 'utf8');
   if (url.pathname.endsWith('/collaborators/alice/permission')) {
     return new Response(JSON.stringify({ permission: 'write' }), { status: 200 });
@@ -722,6 +723,7 @@ globalThis.fetch = async (input, init) => {
             GITHUB_SERVER_URL: 'https://github.com',
             GITHUB_API_URL: 'https://api.github.test',
             GITHUB_OUTPUT: outPath,
+            AIAH_BOT_TOKEN: 'aiah-bot-app-token',
             GH_TOKEN: 'test-token',
           },
         },
@@ -737,7 +739,12 @@ globalThis.fetch = async (input, init) => {
         method: string
         path: string
         body?: { body?: string }
+        auth?: string
       }>
+      expect(recorded.length).toBeGreaterThan(0)
+      for (const call of recorded) {
+        expect(call.auth).toBe('Bearer aiah-bot-app-token')
+      }
       const posted = recorded.find(c => c.method === 'POST')
       expect(posted?.path).toBe('/repos/aiahpkg/aiah/issues/42/comments')
       expect(posted?.body?.body).toContain(

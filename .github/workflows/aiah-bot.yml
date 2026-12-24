@@ -66,6 +66,7 @@ jobs:
           private-key: ${{ secrets.AIAH_BOT_PRIVATE_KEY }}
           permission-contents: read
           permission-issues: write
+          permission-metadata: read
           permission-pull-requests: write
       - name: Evaluate trigger, access, rate limit, and pin SHAs
         id: gate
@@ -421,6 +422,7 @@ jobs:
           permission-actions: read
           permission-contents: read
           permission-issues: write
+          permission-metadata: read
           permission-pull-requests: write
       - name: Restore trusted workspace tools for Pullfrog verification
         if: needs.gate.outputs.is_pr == 'true' && (needs.gate.outputs.mode == 'auto-review' || needs.gate.outputs.command_kind == 'review')

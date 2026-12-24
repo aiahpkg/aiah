@@ -71,6 +71,7 @@ describe('bot SVG avatars generator', () => {
       const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
       try {
         const code = await avatarsMain([
+          '--',
           '--out-dir',
           tmpDir,
           '--check',
@@ -88,6 +89,12 @@ describe('bot SVG avatars generator', () => {
       }
 
       await expect(avatarsMain(['--out-dir'])).rejects.toThrow(
+        '--out-dir requires a directory path',
+      )
+      await expect(avatarsMain(['--out-dir='])).rejects.toThrow(
+        '--out-dir requires a directory path',
+      )
+      await expect(avatarsMain(['--out-dir', '--json'])).rejects.toThrow(
         '--out-dir requires a directory path',
       )
       await expect(avatarsMain(['--bogus'])).rejects.toThrow(
