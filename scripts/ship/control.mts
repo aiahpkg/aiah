@@ -69,10 +69,30 @@ export interface BranchRule {
   }
 }
 
+export interface RulesetBypassActor {
+  actor_id?: number | null
+  actor_type?: string
+  bypass_mode?: string
+}
+
 export interface RepositoryRuleset {
   id: number
   enforcement?: string
-  bypass_actors?: unknown[]
+  bypass_actors?: RulesetBypassActor[]
+}
+
+const REPO_ADMIN_ROLE_ID = 5
+
+function isAllowedRulesetBypassActor(actor: unknown): boolean {
+  if (actor === null || typeof actor !== 'object') {
+    return false
+  }
+  const candidate = actor as RulesetBypassActor
+  return (
+    candidate.actor_type === 'RepositoryRole' &&
+    candidate.actor_id === REPO_ADMIN_ROLE_ID &&
+    candidate.bypass_mode === 'pull_request'
+  )
 }
 
 export interface BranchProtectionVerification {
@@ -115,7 +135,7 @@ export function confirmedRulesetProtection(
     return (
       ruleset?.enforcement === 'active' &&
       Array.isArray(ruleset.bypass_actors) &&
-      ruleset.bypass_actors.length === 0
+      ruleset.bypass_actors.every(isAllowedRulesetBypassActor)
     )
   })
   const blocksForcePush = enforced.some(

@@ -88,7 +88,73 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
   ])
   expect(confirmedRulesetProtection(rules, activeZeroBypass)).toBe(true)
 
-  // Rejects ruleset with any bypass actor or evaluate-only enforcement.
+  // Allows Repository Admin pull_request-only bypass (still blocks direct pushes
+  // and all bots), while rejecting always-bypass, Integration/App, or non-admin actors.
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 5,
+                actor_type: 'RepositoryRole',
+                bypass_mode: 'pull_request',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(true)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 5,
+                actor_type: 'RepositoryRole',
+                bypass_mode: 'always',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 6_351_934,
+                actor_type: 'Integration',
+                bypass_mode: 'pull_request',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+
+  // Rejects ruleset with any other bypass actor or evaluate-only enforcement.
   expect(
     confirmedRulesetProtection(
       rules,
