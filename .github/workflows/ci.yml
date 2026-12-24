@@ -133,15 +133,15 @@ jobs:
       - id: setup
         uses: ./.github/actions/setup-project
         with:
-          extra-cache-key: aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.330
+          extra-cache-key: aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.358
           extra-cache-paths: ${{ runner.temp }}/agent-clients-v1
       - name: Install pinned OpenCode v1 and Claude Code binaries
         if: steps.setup.outputs.extra-cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         env:
           OPENCODE_V1_PKG: opencode-linux-x64@1.19.6
-          CLAUDE_CODE_PKG: '@anthropic-ai/claude-code-linux-x64@2.1.330'
-          EXTRA_CACHE_KEY: aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.330
+          CLAUDE_CODE_PKG: '@anthropic-ai/claude-code-linux-x64@2.1.358'
+          EXTRA_CACHE_KEY: aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.358
         run: node "${{ github.workspace }}/scripts/ci/check-step.mts" install-agent-v1
       - name: Test OpenCode v1 and Claude Code against Aiah
         env:
@@ -160,14 +160,14 @@ jobs:
       - id: setup
         uses: ./.github/actions/setup-project
         with:
-          extra-cache-key: aiah-agent-opencode-v1-2.3.2
+          extra-cache-key: aiah-agent-opencode-v1-2.6.7
           extra-cache-paths: ${{ runner.temp }}/agent-clients-v2
       - name: Install pinned OpenCode v2 binary
         if: steps.setup.outputs.extra-cache-hit != 'true'
         working-directory: ${{ runner.temp }}
         env:
-          OPENCODE_V2_PKG: '@opencode/cli-linux-x64@2.3.2'
-          EXTRA_CACHE_KEY: aiah-agent-opencode-v1-2.3.2
+          OPENCODE_V2_PKG: '@opencode/cli-linux-x64@2.6.7'
+          EXTRA_CACHE_KEY: aiah-agent-opencode-v1-2.6.7
         run: node "${{ github.workspace }}/scripts/ci/check-step.mts" install-agent-v2
       - name: Test OpenCode v2 against Aiah
         env:

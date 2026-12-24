@@ -1,7 +1,7 @@
 // Upstream OpenCode provider tests use mock transports. This suite exercises
 // the same protocol through each released CLI against a real Aiah HTTP server.
 // https://github.com/anomalyco/opencode/blob/f4e363c8295fa90a03dddc451882fffe8fbce357/packages/llm/test/provider/openai-compatible-chat.test.ts
-// https://github.com/anomalyco/opencode/blob/c0ad18b402eb2827fc1ee71c171b1177b3fc02d1/packages/ai/test/provider/openai-compatible-chat.test.ts
+// https://github.com/anomalyco/opencode/blob/e78283a2217c8c7501c5b45a4687ab1781f8e8c2/packages/ai/test/provider/openai-compatible-chat.test.ts
 // https://code.claude.com/docs/en/llm-gateway
 import { execFile } from 'node:child_process'
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'

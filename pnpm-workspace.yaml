@@ -31,16 +31,16 @@ catalog:
   # to local src/.
   '@socketregistry/packageurl-js-stable': 'npm:@socketregistry/packageurl-js@1.6.0'
   '@types/mdast': 4.0.4
-  '@types/node': 26.6.7
+  '@types/node': 26.6.12
   '@types/semver': 7.8.0
   '@types/shell-quote': 1.7.5
   'compromise': 14.19.0
   # fast-check — property-based testing for pure repository scripts (pin
   # derivation, version compare, config validation). Runs standalone in vitest.
   # published: 2026-07-08 (past 7-day soak). See the test suite for usage.
-  'fast-check': 4.10.2
-  'magic-string': 1.4.3
-  'markdownlint-cli2': 0.24.0
+  'fast-check': 4.10.3
+  'magic-string': 1.4.5
+  'markdownlint-cli2': 0.24.2
   'mdast-util-from-markdown': 2.1.0
   # GFM pair for render-faithful markdown parsing (tables, footnotes,
   # strikethrough, autolinks) — mdast-util-from-markdown must always be
@@ -48,7 +48,7 @@ catalog:
   'mdast-util-gfm': 3.1.0
   # The serializer half, for tools that legitimately EMIT markdown; edits to
   # existing documents stay position-based (never a whole-doc round-trip).
-  'mdast-util-to-markdown': 2.2.0
+  'mdast-util-to-markdown': 2.2.6
   'micromark': 4.0.3
   'micromark-extension-gfm': 3.0.0
   'minimatch': 10.2.6
@@ -67,7 +67,7 @@ catalog:
   'npm-high-impact': 1.13.0
   'oxfmt': 0.82.0
   'oxlint': 1.97.0
-  'oxlint-tsgolint': 7.0.2004
+  'oxlint-tsgolint': 7.0.2009
   # parse5 — the HTML parser half of the markdown story. mdast hands raw HTML
   # back as an opaque `html` node (README `<picture>`/`<img>` blocks), so
   # attribute-level edits need parse5's per-attribute source locations to land
@@ -110,7 +110,7 @@ catalog:
   # platform-binary optionalDependencies, despite the monorepo's internal
   # workspace layout. dtu-github-actions is its GitHub-Actions parser, pinned
   # explicitly (not left transitive) so its version is uniform across the workspace.
-  '@anthropic-ai/claude-code': 2.1.294
+  '@anthropic-ai/claude-code': 2.1.352
   # comptime 0.1.0 — Zig-inspired build-time evaluation for Rolldown/Vite.
   # Wraps comptime(() => expr) calls; the Rolldown plugin evaluates them at
   # build time and replaces the call site with the serialized literal result.
@@ -119,7 +119,7 @@ catalog:
   'comptime': 0.1.0
   'rolldown-plugin-dts': 0.28.8
   'svgo': 4.1.0
-  'vite': 8.4.2
+  'vite': 8.4.4
   'vitiate': 0.3.1
   '@vitiate/core': 0.3.1
 
@@ -141,21 +141,21 @@ overrides:
   '@polka/url': '1.0.0-next.29'
   '@socketregistry/packageurl-js': 'catalog:'
   'mcp-tada>typescript:peer': '7.1.2'
-  '@swc/core': '1.16.1'
+  '@swc/core': '1.16.31'
   '@vitiate/core@0.3.1>@swc/core': '1.15.41'
   'brace-expansion@>=4': '5.0.12'
-  'es-define-property': 'npm:@socketregistry/es-define-property@1.0.7'
+  'es-define-property': 'npm:@socketregistry/es-define-property@1.0.8'
   'glob': '13.0.6'
   'iconv-lite': '0.7.3'
   'isexe@>=3': '4.0.0'
-  'js-yaml@>=5.0.0 <5.2.2': '5.4.2'
-  'lru-cache@>=10': '11.5.3'
-  'magic-string': '1.4.3'
+  'js-yaml@>=5.0.0 <5.2.2': '5.4.3'
+  'lru-cache@>=10': '11.5.4'
+  'magic-string': '1.4.5'
   'mime-db': '1.54.0'
   'mime-types@>=3': '3.0.2'
   'minimatch@>=3': '10.2.6'
   'minipass@>=4': '7.1.3'
-  'postcss@>=8': '8.5.28'
+  'postcss@>=8': '8.5.35'
   'safe-buffer': 'npm:@socketregistry/safe-buffer@1.0.9'
   'safer-buffer': 'npm:@socketregistry/safer-buffer@1.0.10'
   'semver@>=5.0.0 <7.6.0': '7.8.6'
@@ -208,7 +208,7 @@ overrides:
   # to 3.2.1.
   'css-tree': '3.2.1'
   # Dependabot transitive-advisory pin (soaked, semver-compatible).
-  'markdown-it': '14.3.2'
+  'markdown-it': '14.3.4'
   # Dedup: picomatch 2 (micromatch, via fast-glob -> globby ->
   # markdownlint-cli2) vs 4 (fdir/tinyglobby, via vite/vitest). micromatch's
   # `picomatch(glob, options, returnState)` call and its

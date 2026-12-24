@@ -6,7 +6,7 @@
  *   tool protocol, tool-call detection, token estimate, and id generator are
  *   protocol-neutral and live in `protocol.mts`.
  *
- * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/3edf5ebe90b1b40a5ed3b065139b3c7727c88b01/src/resources/messages/messages.ts
+ * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/36669d1d1fb1e2fc17c687b97b3cf6291d5ee919/src/resources/messages/messages.ts
  */
 
 import {
