@@ -110,10 +110,10 @@
       "sha256": "8dd0a2921bae12f1573fe575a4b2c494945a35a913778a0d1b79e871cdb44edd"
     },
     ".pulk/scripts/publish/npm.mts": {
-      "sha256": "9d462aea41b2e1cce488afec44a8f1963515b041c08998fe82b7afd83bfad269"
+      "sha256": "77672d167fec59d9135c9f83e3871519621b05bb82d5fd1615b76ce9000f265f"
     },
     ".github/workflows/release-github.yml": {
-      "sha256": "b7e2e374ac46f54f497b9a9c5d973a3219595772dadd8465ec451128f6308b55"
+      "sha256": "a5e1135aa661b6f1faccac3a871f3056f885ba8a18aff2fa777f392655f685d1"
     },
     ".pulk/scripts/release/github.mts": {
       "sha256": "c434d7ccb0859ec0ec31435525047d90cbd5fa9c68969f74759da39391753143"

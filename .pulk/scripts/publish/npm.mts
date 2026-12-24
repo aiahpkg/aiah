@@ -66,6 +66,10 @@ interface ReleaseMutationState {
 
 const MAX_TRANSIENT_POLL_ERRORS = 3
 const MAX_REGISTRY_VERIFY_ATTEMPTS = 5
+const DEFAULT_WORKFLOW_POLL_ATTEMPTS = 60
+const RELEASE_WORKFLOW_POLL_ATTEMPTS = 240
+const WORKFLOW_POLL_INTERVAL_MS = 10_000
+const WORKFLOW_PROGRESS_LOG_EVERY = 6
 const REPO_SLUG_RE = /^[^/\s]+\/[^/\s]+$/
 
 export interface PublishNpmResult {
@@ -364,6 +368,37 @@ function bumpCheckCommitAndPush(
   }
 }
 
+interface WorkflowRunSummary {
+  databaseId: number
+  headSha: string
+  headBranch: string
+  status: string
+  conclusion: string
+}
+
+function listWorkflowRuns(
+  deps: PublishNpmDeps,
+  repo: string,
+  workflow: string,
+  branch?: string,
+): WorkflowRunSummary[] {
+  const branchFlag = branch ? ['--branch', branch] : []
+  const raw = deps.run('gh', [
+    'run',
+    'list',
+    '--repo',
+    repo,
+    '--workflow',
+    workflow,
+    ...branchFlag,
+    '--limit',
+    '5',
+    '--json',
+    'databaseId,headSha,headBranch,status,conclusion',
+  ])
+  return JSON.parse(raw) as WorkflowRunSummary[]
+}
+
 async function waitForWorkflowRun(
   deps: PublishNpmDeps,
   repo: string,
@@ -371,32 +406,15 @@ async function waitForWorkflowRun(
   target: string,
   isTag = false,
   branch?: string,
+  maxAttempts = DEFAULT_WORKFLOW_POLL_ATTEMPTS,
 ): Promise<number> {
-  const branchFlag = branch ? ['--branch', branch] : []
   let consecutiveErrors = 0
-  for (let attempt = 0; attempt < 60; attempt++) {
-    let runs: Array<{
-      databaseId: number
-      headSha: string
-      headBranch: string
-      status: string
-      conclusion: string
-    }>
+  let lastStatus = ''
+  let lastRunId = 0
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let runs: WorkflowRunSummary[]
     try {
-      const raw = deps.run('gh', [
-        'run',
-        'list',
-        '--repo',
-        repo,
-        '--workflow',
-        workflow,
-        ...branchFlag,
-        '--limit',
-        '5',
-        '--json',
-        'databaseId,headSha,headBranch,status,conclusion',
-      ])
-      runs = JSON.parse(raw) as typeof runs
+      runs = listWorkflowRuns(deps, repo, workflow, branch)
       consecutiveErrors = 0
     } catch (error) {
       consecutiveErrors += 1
@@ -406,22 +424,63 @@ async function waitForWorkflowRun(
       deps.log(
         `Transient error polling ${workflow} (${consecutiveErrors}/${MAX_TRANSIENT_POLL_ERRORS}): ${formatErrorMessage(error)}`,
       )
-      await deps.sleep(10_000)
+      await deps.sleep(WORKFLOW_POLL_INTERVAL_MS)
       continue
     }
     const match = runs.find(r =>
       isTag ? r.headBranch === target : r.headSha === target,
     )
-    if (match && match.status === 'completed') {
-      assert(
-        match.conclusion === 'success',
-        `${workflow} run ${match.databaseId} failed with conclusion=${match.conclusion}`,
-      )
-      return match.databaseId
+    if (match) {
+      lastRunId = match.databaseId
+      if (match.status === 'completed') {
+        assert(
+          match.conclusion === 'success',
+          `${workflow} run ${match.databaseId} failed with conclusion=${match.conclusion}`,
+        )
+        return match.databaseId
+      }
+      if (
+        match.status !== lastStatus ||
+        (attempt > 0 && attempt % WORKFLOW_PROGRESS_LOG_EVERY === 0)
+      ) {
+        lastStatus = match.status
+        const elapsedSec = Math.round(
+          (attempt * WORKFLOW_POLL_INTERVAL_MS) / 1000,
+        )
+        deps.log(
+          `Waiting for ${workflow} run ${match.databaseId} (status=${match.status || 'unknown'}, elapsed=${elapsedSec}s)...`,
+        )
+      }
     }
-    await deps.sleep(10_000)
+    await deps.sleep(WORKFLOW_POLL_INTERVAL_MS)
   }
-  throw new Error(`Timed out waiting for ${workflow} (${target})`)
+  const totalMinutes = Math.round(
+    (maxAttempts * WORKFLOW_POLL_INTERVAL_MS) / 60_000,
+  )
+  const detail = lastRunId
+    ? `; last seen run ${lastRunId} status=${lastStatus || 'unknown'}`
+    : '; no matching run observed'
+  throw new Error(
+    `Timed out after ${totalMinutes}m waiting for ${workflow} (${target}${detail})`,
+  )
+}
+
+function findActiveReleaseRun(
+  deps: PublishNpmDeps,
+  repo: string,
+  tag: string,
+  releaseSha: string,
+): WorkflowRunSummary | undefined {
+  try {
+    const runs = listWorkflowRuns(deps, repo, 'release-github.yml')
+    const active = runs.filter(r => r.status !== 'completed')
+    return (
+      active.find(r => r.headBranch === tag) ??
+      active.find(r => r.headSha === releaseSha)
+    )
+  } catch {
+    return undefined
+  }
 }
 
 async function fetchPublishRunLog(
@@ -784,6 +843,23 @@ async function tagAndReleaseGitHub(
       remoteTagSha === releaseSha.toLowerCase(),
       `Remote tag ${tag} on origin already points to ${remoteTagSha}, expected ${releaseSha}; resolve the tag mismatch before retrying.`,
     )
+    const activeRun = findActiveReleaseRun(deps, args.repo, tag, releaseSha)
+    if (activeRun) {
+      deps.log(
+        `Tag ${tag} already exists on origin and release-github.yml run ${activeRun.databaseId} is already ${activeRun.status}; waiting for it to finish...`,
+      )
+      const isTagRun = activeRun.headBranch === tag
+      await waitForWorkflowRun(
+        deps,
+        args.repo,
+        'release-github.yml',
+        isTagRun ? tag : releaseSha,
+        isTagRun,
+        isTagRun ? undefined : activeRun.headBranch || args.ref,
+        RELEASE_WORKFLOW_POLL_ATTEMPTS,
+      )
+      return tag
+    }
     deps.log(
       `Tag ${tag} already exists on origin; dispatching release-github.yml...`,
     )
@@ -807,6 +883,7 @@ async function tagAndReleaseGitHub(
       releaseSha,
       false,
       args.ref,
+      RELEASE_WORKFLOW_POLL_ATTEMPTS,
     )
     return tag
   }
@@ -822,7 +899,15 @@ async function tagAndReleaseGitHub(
     deps.run('git', ['tag', '-a', tag, releaseSha, '-m', tag])
   }
   deps.run('git', ['push', 'origin', tag])
-  await waitForWorkflowRun(deps, args.repo, 'release-github.yml', tag, true)
+  await waitForWorkflowRun(
+    deps,
+    args.repo,
+    'release-github.yml',
+    tag,
+    true,
+    undefined,
+    RELEASE_WORKFLOW_POLL_ATTEMPTS,
+  )
   return tag
 }
 

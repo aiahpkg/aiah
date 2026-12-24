@@ -64,14 +64,15 @@ afterEach(() => {
 })
 
 describe('Wave A: executable recipes, operational scripts, and orphan wiring', () => {
-  it('places publish:npm between npm:approve and release:github in finish-release-after-2fa and runs recipes safely', () => {
+  it('places publish:npm between npm:approve and publish:brew without duplicating release:github in finish-release-after-2fa', () => {
     const recipes = loadScriptRecipes(REPO_ROOT)
     const finish = recipes.find(r => r.id === 'finish-release-after-2fa')
     expect(finish).toBeDefined()
     const ids = finish!.steps.map(s => s.scriptId)
     expect(ids.indexOf('npm:approve')).toBeGreaterThanOrEqual(0)
     expect(ids.indexOf('publish:npm')).toBe(ids.indexOf('npm:approve') + 1)
-    expect(ids.indexOf('release:github')).toBe(ids.indexOf('publish:npm') + 1)
+    expect(ids).not.toContain('release:github')
+    expect(ids.indexOf('publish:brew')).toBe(ids.indexOf('publish:npm') + 1)
 
     const dryReport = runScriptRecipe('finish-release-after-2fa', {
       root: REPO_ROOT,
@@ -206,14 +207,13 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
     expect(detachedArgs[0]).toContain('--commit')
   })
 
-  it('orchestrates release:finish with skip flags and fail-fast handling', () => {
+  it('orchestrates release:finish with skip flags and fail-fast handling without duplicating release:github', () => {
     const dry = runReleaseFinish({ dryRun: true, tag: 'v0.2.4' })
     expect(dry.ok).toBe(true)
     expect(dry.steps.map(s => s.id)).toEqual([
       'npm:staged',
       'npm:approve',
       'publish:npm',
-      'release:github',
       'publish:brew',
       'check:npm-smoke',
     ])
@@ -229,12 +229,7 @@ describe('Wave A: executable recipes, operational scripts, and orphan wiring', (
       },
     )
     expect(partial.ok).toBe(true)
-    expect(ran).toEqual([
-      'npm:staged',
-      'publish:npm',
-      'release:github',
-      'check:npm-smoke',
-    ])
+    expect(ran).toEqual(['npm:staged', 'publish:npm', 'check:npm-smoke'])
 
     const failed = runReleaseFinish(
       { tag: 'v0.2.4', skipApprove: true },

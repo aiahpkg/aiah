@@ -1587,4 +1587,234 @@ describe('publish-npm orchestrator', () => {
       expect(dispatched.some(d => d.includes('release-github.yml'))).toBe(false)
     }
   })
+
+  it('survives >10m queued release-github.yml runs and reuses an in-flight release run on resume', async () => {
+    const sha = 'a'.repeat(40)
+    const files = new Map<string, string>([
+      [
+        'package.json',
+        JSON.stringify({ name: '@aiah/core', version: '0.4.0' }),
+      ],
+    ])
+    const logs: string[] = []
+    let releasePolls = 0
+    const res = await runPublishNpm(
+      parsePublishNpmArgs(['--release-as', '0.4.0']),
+      {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return sha
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            if (args.includes('release-github.yml')) {
+              releasePolls += 1
+              return JSON.stringify([
+                {
+                  databaseId: 901,
+                  headSha: sha,
+                  headBranch: 'v0.4.0',
+                  status: releasePolls <= 75 ? 'queued' : 'completed',
+                  conclusion: releasePolls <= 75 ? '' : 'success',
+                },
+              ])
+            }
+            return JSON.stringify([
+              {
+                databaseId: 900,
+                headSha: sha,
+                headBranch: 'main',
+                status: 'completed',
+                conclusion: 'success',
+              },
+            ])
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'view') {
+            return '+ @aiah/core@0.4.0 (staged with id 11111111-1111-1111-1111-111111111111)\n'
+          }
+          return ''
+        },
+        verifyRegistry: async () => true,
+        sleep: async () => {},
+        log: msg => logs.push(msg),
+      },
+    )
+    expect(res.verdict).toBe('published')
+    expect(releasePolls).toBe(76)
+    expect(
+      logs.some(
+        line =>
+          line.includes('Waiting for release-github.yml run 901') &&
+          line.includes('status=queued'),
+      ),
+    ).toBe(true)
+
+    // Resuming when remote tag exists and a release-github.yml run is already queued
+    // attaches to the existing run instead of dispatching a duplicate workflow run.
+    const resumeCommands: string[] = []
+    let resumePolls = 0
+    const resumed = await runPublishNpm(parsePublishNpmArgs([]), {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => files.set(p, c),
+      run: (cmd, args) => {
+        resumeCommands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return sha
+        }
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          return `${sha}\trefs/tags/v0.4.0\n`
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          resumePolls += 1
+          return JSON.stringify([
+            {
+              databaseId: 902,
+              headSha: sha,
+              headBranch: 'v0.4.0',
+              status: resumePolls <= 2 ? 'queued' : 'completed',
+              conclusion: resumePolls <= 2 ? '' : 'success',
+            },
+          ])
+        }
+        return ''
+      },
+      verifyRegistry: async () => true,
+      sleep: async () => {},
+      log: () => {},
+      readJournal: () => ({
+        schemaVersion: 1,
+        coordinatorId: '11111111-1111-1111-1111-111111111111',
+        repository: 'aiahpkg/aiah',
+        ref: 'main',
+        distTag: 'latest',
+        targetVersion: '0.4.0',
+        releaseSha: sha,
+        staged: [
+          {
+            pkg: '@aiah/core',
+            version: '0.4.0',
+            stageId: '11111111-1111-1111-1111-111111111111',
+          },
+        ],
+      }),
+    })
+    expect(resumed.verdict).toBe('published')
+    expect(
+      resumeCommands.some(c => c.startsWith('gh workflow run release-github')),
+    ).toBe(false)
+    expect(resumePolls).toBe(3)
+
+    // Resuming when an active workflow_dispatch release run exists on another ref
+    // polls that run's headBranch without dispatching a duplicate.
+    const dispatchResumeCommands: string[] = []
+    let dispatchResumePolls = 0
+    const dispatchResumed = await runPublishNpm(parsePublishNpmArgs([]), {
+      readText: p => files.get(p)!,
+      writeText: (p, c) => files.set(p, c),
+      run: (cmd, args) => {
+        dispatchResumeCommands.push(`${cmd} ${args.join(' ')}`)
+        if (cmd === 'git' && args[0] === 'rev-parse') {
+          return sha
+        }
+        if (cmd === 'git' && args[0] === 'ls-remote') {
+          return `${sha}\trefs/tags/v0.4.0\n`
+        }
+        if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+          dispatchResumePolls += 1
+          return JSON.stringify([
+            {
+              databaseId: 903,
+              headSha: sha,
+              headBranch: 'release/0.4',
+              status: dispatchResumePolls <= 2 ? 'in_progress' : 'completed',
+              conclusion: dispatchResumePolls <= 2 ? '' : 'success',
+            },
+          ])
+        }
+        return ''
+      },
+      verifyRegistry: async () => true,
+      sleep: async () => {},
+      log: () => {},
+      readJournal: () => ({
+        schemaVersion: 1,
+        coordinatorId: '11111111-1111-1111-1111-111111111111',
+        repository: 'aiahpkg/aiah',
+        ref: 'main',
+        distTag: 'latest',
+        targetVersion: '0.4.0',
+        releaseSha: sha,
+        staged: [
+          {
+            pkg: '@aiah/core',
+            version: '0.4.0',
+            stageId: '11111111-1111-1111-1111-111111111111',
+          },
+        ],
+      }),
+    })
+    expect(dispatchResumed.verdict).toBe('published')
+    expect(
+      dispatchResumeCommands.some(c =>
+        c.startsWith('gh workflow run release-github'),
+      ),
+    ).toBe(false)
+    expect(
+      dispatchResumeCommands.some(
+        c =>
+          c.includes('--workflow release-github.yml') &&
+          c.includes('--branch release/0.4'),
+      ),
+    ).toBe(true)
+
+    // Timing out after 40m (240 polls) reports elapsed minutes and last observed run state.
+    await expect(
+      runPublishNpm(parsePublishNpmArgs([]), {
+        readText: p => files.get(p)!,
+        writeText: (p, c) => files.set(p, c),
+        run: (cmd, args) => {
+          if (cmd === 'git' && args[0] === 'rev-parse') {
+            return sha
+          }
+          if (cmd === 'git' && args[0] === 'ls-remote') {
+            return `${sha}\trefs/tags/v0.4.0\n`
+          }
+          if (cmd === 'gh' && args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([
+              {
+                databaseId: 904,
+                headSha: sha,
+                headBranch: 'v0.4.0',
+                status: 'queued',
+                conclusion: '',
+              },
+            ])
+          }
+          return ''
+        },
+        verifyRegistry: async () => true,
+        sleep: async () => {},
+        log: () => {},
+        readJournal: () => ({
+          schemaVersion: 1,
+          coordinatorId: '11111111-1111-1111-1111-111111111111',
+          repository: 'aiahpkg/aiah',
+          ref: 'main',
+          distTag: 'latest',
+          targetVersion: '0.4.0',
+          releaseSha: sha,
+          staged: [
+            {
+              pkg: '@aiah/core',
+              version: '0.4.0',
+              stageId: '11111111-1111-1111-1111-111111111111',
+            },
+          ],
+        }),
+      }),
+    ).rejects.toThrow(
+      'Timed out after 40m waiting for release-github.yml (v0.4.0; last seen run 904 status=queued)',
+    )
+  })
 })
