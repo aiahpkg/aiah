@@ -1,6 +1,7 @@
 # Aiah repository guidance
 
 - [Pulk sync](agents/pulk-sync.md) — Preview and apply Pulk repository command updates.
+- [Pull requests](agents/pull-requests.md) — Keep every open PR to one commit (amend/squash and push with `--force-with-lease`).
 - [API and naming](agents/api-and-naming.md) — Sync `src/`, `docs/`, and `test/`, and keep Aiah public naming.
 - [Dependencies and patches](agents/dependencies.md) — Review `patchedDependencies` on updates and verify compatibility contracts.
 - [Benchmarking and iteration](agents/benchmarking.md) — Enforce the `> 3%` regression ceiling, skip re-testing reverted states, and port wins across sibling targets.
