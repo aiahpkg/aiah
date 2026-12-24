@@ -24,6 +24,7 @@ import type { BotReplyMode, BotThreadKind, GitHubClient } from './github.mts'
 import {
   formatReplyMarker,
   GitHubClient as GitHubRestClient,
+  resolveBotGitHubToken,
 } from './github.mts'
 import type { GateRequestPayload } from './gate.mts'
 import { loadCheckResultsFromPath } from './planner.mts'
@@ -1416,7 +1417,11 @@ Options:
   --endpoint <url>       Local OpenAI-compatible server URL (or AIAH_BOT_ENDPOINT env)
   --results <path>       Directory or file containing check result JSON artifacts
   --fail                 Update the progress comment with a failure notice
-  --reason <text>        Custom failure reason when using --fail`,
+  --reason <text>        Custom failure reason when using --fail
+
+Environment:
+  AIAH_BOT_TOKEN         Preferred GitHub App token (posts as aiah-bot[bot])
+  GH_TOKEN/GITHUB_TOKEN  Fallback GitHub token when AIAH_BOT_TOKEN is unset`,
   mutates: false,
 }
 
@@ -1439,18 +1444,18 @@ function loadGateRequestFromCli(argv: readonly string[]): GateRequestPayload {
   return JSON.parse(requestJson) as GateRequestPayload
 }
 
-function readReplyCliEnv(): {
+export function readReplyCliEnv(env: NodeJS.ProcessEnv = process.env): {
   repository: string
   token: string
   runId: string
   runUrl: string
   apiBaseUrl: string | undefined
 } {
-  const repository = process.env['GITHUB_REPOSITORY'] ?? ''
-  const token = process.env['GH_TOKEN'] ?? process.env['GITHUB_TOKEN'] ?? ''
-  const runId = process.env['GITHUB_RUN_ID'] ?? 'local'
-  const serverUrl = process.env['GITHUB_SERVER_URL'] ?? 'https://github.com'
-  const apiBaseUrl = process.env['GITHUB_API_URL'] || undefined
+  const repository = env['GITHUB_REPOSITORY'] ?? ''
+  const token = resolveBotGitHubToken(env)
+  const runId = env['GITHUB_RUN_ID'] ?? 'local'
+  const serverUrl = env['GITHUB_SERVER_URL'] ?? 'https://github.com'
+  const apiBaseUrl = env['GITHUB_API_URL'] || undefined
   return {
     repository,
     token,

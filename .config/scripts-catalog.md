@@ -74,6 +74,7 @@
 | ---------------------------- | ----------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------- |
 | Build bundles & types        | `pnpm run build`                                | `--json` | Build the runtime bundles and their declaration dependencies.                                           |
 | Smoke-test SEA binary        | `pnpm run sea:smoke`                            | `--json` | Assert Perry standalone binary size < 35 MiB, exit 0 on --help/backends, and exit 2 on invalid command. |
+| Bot avatars                  | `node scripts/bot/avatars.mts`                  | `--json` | Generate and SVGO-optimize the Aiah bot SVG avatars and full mark into assets/.                         |
 | Smolmaxxing extract includes | `node scripts/smolmaxxing/extract-includes.mts` | `--json` | Extract upstream smolmaxxing source files into build-time include fragments.                            |
 
 ## Benchmark

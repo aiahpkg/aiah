@@ -11,6 +11,7 @@ import {
   GitHubClient,
   isBotReplyBody,
   isBotReplyForSha,
+  resolveBotGitHubToken,
 } from '../../../scripts/bot/github.mts'
 import {
   autoReviewResponseFormat,
@@ -21,6 +22,7 @@ import {
   formatFinalReply,
   formatStructuredTaskOutput,
   generateBotReply,
+  readReplyCliEnv,
 } from '../../../scripts/bot/reply.mts'
 import type { CheckRunResult } from '../../../scripts/bot/run-check.mts'
 import {
@@ -1042,7 +1044,8 @@ globalThis.fetch = async (input, init) => {
     }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
   if (method === 'PATCH' && url.pathname.endsWith('/issues/comments/999')) {
-    patches.push(JSON.parse(String(init?.body ?? '{}')));
+    const auth = init?.headers && typeof init.headers === 'object' ? init.headers.authorization : undefined;
+    patches.push({ ...JSON.parse(String(init?.body ?? '{}')), auth });
     writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(patches), 'utf8');
     return new Response(JSON.stringify({ id: 999 }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
@@ -1074,6 +1077,7 @@ globalThis.fetch = async (input, init) => {
             GITHUB_RUN_ID: '888',
             GITHUB_SERVER_URL: 'https://github.com',
             GITHUB_API_URL: 'https://api.github.test',
+            AIAH_BOT_TOKEN: 'aiah-bot-app-token',
             GH_TOKEN: 'test-token',
           },
         },
@@ -1081,7 +1085,9 @@ globalThis.fetch = async (input, init) => {
       expect(normalOut).toContain('updated comment #999')
       const patchedNormal = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
         body: string
+        auth?: string
       }>
+      expect(patchedNormal[0]?.auth).toBe('Bearer aiah-bot-app-token')
       expect(patchedNormal[0]?.body).toContain(
         'Defined in handler.ts as handleError.',
       )
@@ -1112,6 +1118,7 @@ globalThis.fetch = async (input, init) => {
             GITHUB_RUN_ID: '888',
             GITHUB_SERVER_URL: 'https://github.com',
             GITHUB_API_URL: 'https://api.github.test',
+            AIAH_BOT_TOKEN: 'aiah-bot-app-token',
             GH_TOKEN: 'test-token',
           },
         },
@@ -1119,7 +1126,9 @@ globalThis.fetch = async (input, init) => {
       expect(failOut).toContain('failure status')
       const patchedFail = JSON.parse(readFileSync(logPath, 'utf8')) as Array<{
         body: string
+        auth?: string
       }>
+      expect(patchedFail[0]?.auth).toBe('Bearer aiah-bot-app-token')
       expect(patchedFail[0]?.body).toContain('Model server crashed.')
       expect(patchedFail[0]?.body).toContain(
         `<!-- aiah-bot-reply:run=888:sha=${headSha}:mode=failed -->`,
@@ -1131,5 +1140,41 @@ globalThis.fetch = async (input, init) => {
     } finally {
       rmSync(cliTmp, { recursive: true, force: true })
     }
+  })
+
+  it('prefers AIAH_BOT_TOKEN over GH_TOKEN and GITHUB_TOKEN in reply/gate token resolution', () => {
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '  app-installation-token  ',
+        GH_TOKEN: 'gh-fallback',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('app-installation-token')
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '   ',
+        GH_TOKEN: 'gh-fallback',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('gh-fallback')
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '',
+        GH_TOKEN: '',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('actions-fallback')
+    expect(resolveBotGitHubToken({})).toBe('')
+
+    const cliEnv = readReplyCliEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      AIAH_BOT_TOKEN: 'aiah-bot-app-token',
+      GH_TOKEN: 'github-actions-token',
+      GITHUB_RUN_ID: '42',
+    })
+    expect(cliEnv.token).toBe('aiah-bot-app-token')
+    expect(cliEnv.runUrl).toBe(
+      'https://github.com/aiahpkg/aiah/actions/runs/42',
+    )
   })
 })
