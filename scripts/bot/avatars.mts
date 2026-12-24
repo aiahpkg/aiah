@@ -50,8 +50,8 @@ export const AVATAR_VARIANTS: readonly AvatarVariantSpec[] = [
     file: 'aiah-pr-bot-avatar.svg',
     kind: 'head',
     label: 'aiah-pr-bot avatar',
-    bgTop: '#2dd4bf',
-    bgBottom: '#0d9488',
+    bgTop: '#38bdf8',
+    bgBottom: '#2563eb',
   },
   {
     id: 'aiah-release',
