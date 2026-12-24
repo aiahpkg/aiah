@@ -1177,4 +1177,154 @@ globalThis.fetch = async (input, init) => {
       'https://github.com/aiahpkg/aiah/actions/runs/42',
     )
   })
+
+  it('surfaces HTTP 502 error details and retries once on retryable structured output truncation', async () => {
+    const summarizeReq: GateRequestPayload = {
+      mode: 'interactive',
+      command: {
+        kind: 'task',
+        task: 'summarize',
+        prompt: 'Summarize this PR',
+        rawRequest: 'summarize',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 44,
+      title: 'Structured retry test',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 990,
+      baseSha,
+      headSha,
+    }
+
+    const seenSystems: string[] = []
+    let taskCalls = 0
+    const taskResult = await generateBotReply({
+      cwd: tmpDir,
+      request: summarizeReq,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '701',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/701',
+      fetchImpl: async (_url, init) => {
+        taskCalls++
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+          messages: Array<{ role: string; content: string }>
+        }
+        seenSystems.push(parsed.messages[0]?.content ?? '')
+        if (taskCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'Guest did not produce a complete JSON object',
+                type: 'invalid_model_output',
+              },
+            }),
+            { status: 502, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    summary: 'Recovered cleanly on concise retry.',
+                    keyPoints: ['Added bounded retry'],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(taskCalls).toBe(2)
+    expect(seenSystems[1]).toContain('very concise')
+    expect(taskResult.body).toContain('Recovered cleanly on concise retry.')
+
+    const autoReq: GateRequestPayload = {
+      ...summarizeReq,
+      mode: 'auto-review',
+      command: {
+        kind: 'review',
+        prompt: '',
+        rawRequest: 'review',
+        truncated: false,
+        agentPrefixed: false,
+      },
+    }
+    let autoCalls = 0
+    const autoResult = await generateBotReply({
+      cwd: tmpDir,
+      request: autoReq,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '702',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/702',
+      fetchImpl: async () => {
+        autoCalls++
+        if (autoCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'Guest reached its output limit before a stop token',
+                type: 'incomplete_completion',
+              },
+            }),
+            { status: 502, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'approve',
+                    summary: 'Clean change after concise retry.',
+                    findings: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(autoCalls).toBe(2)
+    expect(autoResult.body).toContain('Clean change after concise retry.')
+
+    // Non-retryable 502 (e.g. guest_error) fails fast and includes detailed server message.
+    let failCalls = 0
+    await expect(
+      generateBotReply({
+        cwd: tmpDir,
+        request: summarizeReq,
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '703',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/703',
+        fetchImpl: async () => {
+          failCalls++
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'Persistent metal guest failed to boot',
+                type: 'guest_error',
+              },
+            }),
+            { status: 502, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      }),
+    ).rejects.toThrow(
+      'Local model endpoint returned HTTP 502 (guest_error): Persistent metal guest failed to boot',
+    )
+    expect(failCalls).toBe(1)
+  })
 })

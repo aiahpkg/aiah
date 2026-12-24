@@ -272,6 +272,74 @@ describe('scripts/automation/review.mts', () => {
       ),
     ).toBe('No concrete prose corrections needed.')
   })
+
+  it('requests 1024 max_tokens for prose review and retries once on HTTP 502 invalid_model_output', async () => {
+    const dir = makeTempDir('aiah-prose-retry-')
+    const summaryPath = join(dir, 'summary.md')
+    const seenBodies: Array<{
+      max_tokens: number
+      messages: Array<{ role: string; content: string }>
+    }> = []
+    let calls = 0
+
+    await reviewItems(
+      [['docs/guide.md', 'Run pnpm run check befor pushing.']],
+      'http://127.0.0.1:8080/v1',
+      summaryPath,
+      'prose',
+      {
+        fetchImpl: async (_url, init) => {
+          calls++
+          seenBodies.push(
+            JSON.parse(String(init?.body ?? '{}')) as {
+              max_tokens: number
+              messages: Array<{ role: string; content: string }>
+            },
+          )
+          if (calls === 1) {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  message: 'Guest did not produce a complete JSON object',
+                  type: 'invalid_model_output',
+                },
+              }),
+              { status: 502, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      findings: [
+                        {
+                          category: 'typo',
+                          quote: 'befor pushing',
+                          correction: 'before pushing',
+                          reason: 'Spelling.',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      },
+    )
+
+    expect(calls).toBe(2)
+    expect(seenBodies[0]?.max_tokens).toBe(1024)
+    expect(seenBodies[1]?.max_tokens).toBe(1024)
+    expect(seenBodies[1]?.messages[0]?.content).toContain('very concise')
+    expect(readFileSync(summaryPath, 'utf8')).toContain(
+      '&quot;befor pushing&quot; -&gt; &quot;before pushing&quot;',
+    )
+  })
 })
 
 describe('scripts/smolmaxxing/extract-includes.mts', () => {

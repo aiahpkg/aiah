@@ -37,7 +37,81 @@ import {
 } from './tools.mts'
 
 const MAX_MODEL_RESPONSE_BYTES = 512 * 1024
+const MAX_MODEL_ERROR_CHARS = 512
 const MAX_TOOL_CALLS_PER_STEP = 4
+
+class LocalChatHttpError extends Error {
+  readonly status: number
+  readonly errorType: string | undefined
+  readonly errorMessage: string | undefined
+  readonly retryableStructuredOutput: boolean
+
+  constructor(
+    status: number,
+    errorType: string | undefined,
+    errorMessage: string | undefined,
+    rawSnippet: string | undefined,
+  ) {
+    const typeLabel = errorType ? ` (${errorType})` : ''
+    const detail = errorMessage || rawSnippet || ''
+    super(
+      detail
+        ? `Local model endpoint returned HTTP ${status}${typeLabel}: ${detail}`
+        : `Local model endpoint returned HTTP ${status}`,
+    )
+    this.name = 'LocalChatHttpError'
+    this.status = status
+    this.errorType = errorType
+    this.errorMessage = errorMessage
+    this.retryableStructuredOutput =
+      status === 502 &&
+      (errorType === 'invalid_model_output' ||
+        errorType === 'incomplete_completion')
+  }
+}
+
+async function readLocalChatHttpError(
+  response: Response,
+): Promise<LocalChatHttpError> {
+  let raw = ''
+  try {
+    raw = (await response.text()).slice(0, MAX_MODEL_ERROR_CHARS * 4).trim()
+  } catch {
+    void response.body?.cancel().catch(() => undefined)
+  }
+  let errorType: string | undefined
+  let errorMessage: string | undefined
+  if (raw.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(raw) as {
+        error?: { type?: unknown; message?: unknown }
+      }
+      if (typeof parsed.error?.type === 'string') {
+        errorType = parsed.error.type.trim() || undefined
+      }
+      if (typeof parsed.error?.message === 'string') {
+        errorMessage =
+          parsed.error.message.trim().slice(0, MAX_MODEL_ERROR_CHARS) ||
+          undefined
+      }
+    } catch {
+      // Fall back to raw text snippet below.
+    }
+  }
+  const snippet = raw
+    ? raw.replace(/\s+/g, ' ').slice(0, MAX_MODEL_ERROR_CHARS)
+    : undefined
+  return new LocalChatHttpError(
+    response.status,
+    errorType,
+    errorMessage,
+    snippet,
+  )
+}
+
+function isRetryableStructuredOutputError(error: unknown): boolean {
+  return error instanceof LocalChatHttpError && error.retryableStructuredOutput
+}
 
 interface ChatMessage {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
@@ -203,8 +277,7 @@ async function callLocalChat(
     },
   )
   if (!response.ok) {
-    void response.body?.cancel().catch(() => undefined)
-    throw new Error(`Local model endpoint returned HTTP ${response.status}`)
+    throw await readLocalChatHttpError(response)
   }
   const body = (await readJsonResponse(response, signal, {
     bytes: MAX_MODEL_RESPONSE_BYTES,
@@ -989,13 +1062,33 @@ async function runAutoReviewTurn(params: {
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userContent },
   ]
-  let turn = await callLocalChat(messages, params.config, {
+  const callOptions = {
     endpoint: params.endpoint,
     outputTokens: params.outputTokens,
     timeoutMs: params.timeoutMs,
     responseFormat,
     fetchImpl: params.fetchImpl,
-  })
+  }
+  let turn: CompletionTurn
+  try {
+    turn = await callLocalChat(messages, params.config, callOptions)
+  } catch (error) {
+    if (!isRetryableStructuredOutputError(error)) {
+      throw error
+    }
+    // Bounded single retry with tighter conciseness guidance when structured JSON truncated at max_tokens.
+    turn = await callLocalChat(
+      [
+        {
+          role: 'system',
+          content: `${systemPrompt}\nKeep the JSON response very concise (brief summary, at most 3 highest-priority findings) so it finishes well within the token budget.`,
+        },
+        { role: 'user', content: userContent },
+      ],
+      params.config,
+      callOptions,
+    )
+  }
   const trimmed = turn.content.trim()
   if (
     parseAutoReviewOutput(trimmed) === undefined &&
@@ -1013,13 +1106,7 @@ async function runAutoReviewTurn(params: {
         },
       ],
       params.config,
-      {
-        endpoint: params.endpoint,
-        outputTokens: params.outputTokens,
-        timeoutMs: params.timeoutMs,
-        responseFormat,
-        fetchImpl: params.fetchImpl,
-      },
+      callOptions,
     )
   }
   return {
@@ -1053,20 +1140,40 @@ async function runStructuredTaskTurn(params: {
     .filter(Boolean)
     .join('\n\n')
     .slice(0, params.config.budgets.maxContextChars)
-  const turn = await callLocalChat(
-    [
-      { role: 'system', content: taskSpec.system },
-      { role: 'user', content: userContent },
-    ],
-    params.config,
-    {
-      endpoint: params.endpoint,
-      outputTokens: params.outputTokens,
-      timeoutMs: params.timeoutMs,
-      responseFormat: taskSpec.responseFormat,
-      fetchImpl: params.fetchImpl,
-    },
-  )
+  const callOptions = {
+    endpoint: params.endpoint,
+    outputTokens: params.outputTokens,
+    timeoutMs: params.timeoutMs,
+    responseFormat: taskSpec.responseFormat,
+    fetchImpl: params.fetchImpl,
+  }
+  let turn: CompletionTurn
+  try {
+    turn = await callLocalChat(
+      [
+        { role: 'system', content: taskSpec.system },
+        { role: 'user', content: userContent },
+      ],
+      params.config,
+      callOptions,
+    )
+  } catch (error) {
+    if (!isRetryableStructuredOutputError(error)) {
+      throw error
+    }
+    // Bounded single retry with tighter conciseness guidance when structured JSON truncated at max_tokens.
+    turn = await callLocalChat(
+      [
+        {
+          role: 'system',
+          content: `${taskSpec.system} Keep the JSON response very concise (at most 3 short items) so it finishes well within the token budget.`,
+        },
+        { role: 'user', content: userContent },
+      ],
+      params.config,
+      callOptions,
+    )
+  }
   return {
     answer: formatStructuredTaskOutput(params.task, turn.content),
     ...(turn.proof !== undefined ? { proof: turn.proof } : {}),
