@@ -56,10 +56,10 @@ export function installAgentClients(
     if (bundle === 'v1') {
       const opencodePkg = env.OPENCODE_V1_PKG ?? 'opencode-linux-x64@1.19.6'
       const claudePkg =
-        env.CLAUDE_CODE_PKG ?? '@anthropic-ai/claude-code-linux-x64@2.1.330'
+        env.CLAUDE_CODE_PKG ?? '@anthropic-ai/claude-code-linux-x64@2.1.358'
       const cacheKey =
         env.EXTRA_CACHE_KEY ??
-        'aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.330'
+        'aiah-agent-v1-claude-v1-opencode-1.19.6-claude-2.1.358'
       execFileSync(
         'npm',
         [
@@ -107,8 +107,8 @@ export function installAgentClients(
       return
     }
 
-    const opencodeV2Pkg = env.OPENCODE_V2_PKG ?? '@opencode/cli-linux-x64@2.3.2'
-    const cacheKey = env.EXTRA_CACHE_KEY ?? 'aiah-agent-opencode-v1-2.3.2'
+    const opencodeV2Pkg = env.OPENCODE_V2_PKG ?? '@opencode/cli-linux-x64@2.6.7'
+    const cacheKey = env.EXTRA_CACHE_KEY ?? 'aiah-agent-opencode-v1-2.6.7'
     execFileSync(
       'npm',
       [

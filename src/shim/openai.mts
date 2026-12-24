@@ -8,8 +8,8 @@
  *   OpenAI client's `tools` and a Messages client's `tools` reach the backend
  *   identically and come back in their own wire shape.
  *
- * @see https://github.com/openai/openai-node/blob/02e2995540d35d92d7f6e814ee40009cc9c8c83d/src/resources/chat/completions/completions.ts
- * @see https://github.com/openai/openai-node/blob/02e2995540d35d92d7f6e814ee40009cc9c8c83d/src/lib/ChatCompletionStream.ts
+ * @see https://github.com/openai/openai-node/blob/bad04b40315e0c387335a8749224e4f3243eeaa7/src/resources/chat/completions/completions.ts
+ * @see https://github.com/openai/openai-node/blob/bad04b40315e0c387335a8749224e4f3243eeaa7/src/lib/ChatCompletionStream.ts
  */
 
 import {

@@ -102,7 +102,7 @@ jobs:
         run: printf '%s' "$PROPOSAL" > "$RUNNER_TEMP/repair.json"
       - name: Install pinned OpenCode v2 client
         if: env.REPAIR_RUNTIME == 'metal'
-        run: npm install --prefix "$RUNNER_TEMP/agent-clients" --ignore-scripts --no-audit --no-fund @opencode/cli-linux-x64@2.3.2
+        run: npm install --prefix "$RUNNER_TEMP/agent-clients" --ignore-scripts --no-audit --no-fund @opencode/cli-linux-x64@2.6.7
       - name: Configure scoped repair agent
         if: env.REPAIR_RUNTIME == 'metal'
         env:

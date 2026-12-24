@@ -185,6 +185,7 @@ function runSubmodulePins(argv: readonly string[]): void {
       'test/integration/agent-clients.test.mts',
       '.github/workflows/ci.yml',
       '.github/workflows/ship-repair.yml',
+      'scripts/ci/check-step.mts',
     ]) {
       const before = readFileSync(file, 'utf8')
       let after = before
@@ -197,6 +198,7 @@ function runSubmodulePins(argv: readonly string[]): void {
             : link,
         )
       }
+      const version = tag.slice(prefix.length)
       const pkg = (
         {
           'opencode-v1': 'opencode-linux-x64',
@@ -204,11 +206,27 @@ function runSubmodulePins(argv: readonly string[]): void {
           'claude-code': '@anthropic-ai/claude-code-linux-x64',
         } as Record<string, string>
       )[name]
-      if (pkg && file.endsWith('.yml')) {
-        after = after.replace(
-          new RegExp(pkg + '@[0-9.]+'),
-          pkg + '@' + tag.slice(prefix.length),
+      if (
+        pkg &&
+        (file.endsWith('.yml') || file === 'scripts/ci/check-step.mts')
+      ) {
+        after = after.replaceAll(
+          new RegExp(pkg + '@[0-9.]+', 'g'),
+          pkg + '@' + version,
         )
+        const cachePrefix = (
+          {
+            'opencode-v1': 'aiah-agent-v1-claude-v1-opencode-',
+            'opencode-v2': 'aiah-agent-opencode-v1-',
+            'claude-code': '-claude-',
+          } as Record<string, string>
+        )[name]
+        if (cachePrefix) {
+          after = after.replaceAll(
+            new RegExp(cachePrefix + '[0-9.]+', 'g'),
+            cachePrefix + version,
+          )
+        }
       }
       if (after !== before) {
         writeFileSync(file, after)

@@ -1,7 +1,7 @@
 /**
  * @file SSE encoding for Anthropic text and tool-use blocks.
  *
- * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/3edf5ebe90b1b40a5ed3b065139b3c7727c88b01/src/lib/MessageStream.ts
+ * @see https://github.com/anthropics/anthropic-sdk-typescript/blob/36669d1d1fb1e2fc17c687b97b3cf6291d5ee919/src/lib/MessageStream.ts
  * @see https://platform.claude.com/docs/en/build-with-claude/streaming
  */
 
