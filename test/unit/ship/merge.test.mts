@@ -234,3 +234,25 @@ it('reads repository allow_auto_merge using controlToken even when readToken omi
       .decision,
   ).toBe('enabled')
 })
+
+it('falls back to GraphQL autoMergeAllowed when REST omits allow_auto_merge for read-only check-bot token', () => {
+  mockPreflight()
+  const original = execute.getMockImplementation()
+  execute.mockImplementation(
+    (command: string, args: string[], options: unknown) => {
+      if (args[1] === `repos/${repo}`) {
+        return JSON.stringify({ default_branch: 'main' })
+      }
+      if (
+        args[1] === 'graphql' &&
+        args.some(value => value.includes('autoMergeAllowed'))
+      ) {
+        return JSON.stringify({
+          data: { repository: { autoMergeAllowed: true } },
+        })
+      }
+      return original?.(command, args, options)
+    },
+  )
+  expect(requestAutoMerge(config, '/repo').decision).toBe('enabled')
+})

@@ -154,6 +154,45 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
     ),
   ).toBe(false)
 
+  // Accepts active ruleset when GitHub REST omits bypass_actors for read-only
+  // `administration: read` tokens, only if current_user_can_bypass is 'never'.
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            current_user_can_bypass: 'never',
+          },
+        ],
+      ]),
+    ),
+  ).toBe(true)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            current_user_can_bypass: 'always',
+          },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([[10, { id: 10, enforcement: 'active' }]]),
+    ),
+  ).toBe(false)
+
   // Rejects ruleset with any other bypass actor or evaluate-only enforcement.
   expect(
     confirmedRulesetProtection(
