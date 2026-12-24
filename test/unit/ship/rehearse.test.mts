@@ -228,4 +228,69 @@ describe('ship rehearsal', () => {
     expect(formatted).not.toContain('missing one or more required CI checks')
     expect(formatted).not.toContain('native auto-merge is disabled')
   })
+
+  it('uses readAutoMerge GraphQL fallback and read-only ruleset verification when REST omits allow_auto_merge and bypass_actors', () => {
+    const report = rehearse(
+      control,
+      apiPath => {
+        if (apiPath === 'repos/aiahpkg/aiah') {
+          return { full_name: 'aiahpkg/aiah', default_branch: 'main' }
+        }
+        if (apiPath === 'repos/aiahpkg/aiah/branches/main') {
+          return { name: 'main', protected: true }
+        }
+        if (apiPath.endsWith('/protection')) {
+          throw new Error('404 Branch not protected')
+        }
+        if (apiPath.endsWith('/rules/branches/main')) {
+          return [
+            { type: 'non_fast_forward', ruleset_id: 30_367_648 },
+            {
+              type: 'pull_request',
+              ruleset_id: 30_367_648,
+              parameters: {
+                dismiss_stale_reviews_on_push: true,
+                require_last_push_approval: true,
+                require_code_owner_review: true,
+                required_approving_review_count: 1,
+              },
+            },
+            {
+              type: 'required_status_checks',
+              ruleset_id: 30_367_648,
+              parameters: {
+                strict_required_status_checks_policy: true,
+                required_status_checks: [
+                  { context: 'Check', integration_id: 15_368 },
+                  {
+                    context: 'Agent client compatibility',
+                    integration_id: 15_368,
+                  },
+                  {
+                    context: 'llama.cpp server conformance',
+                    integration_id: 15_368,
+                  },
+                ],
+              },
+            },
+          ]
+        }
+        if (apiPath.endsWith('/rulesets/30367648')) {
+          return {
+            id: 30_367_648,
+            enforcement: 'active',
+            current_user_can_bypass: 'never',
+          }
+        }
+        return readReady(apiPath)
+      },
+      repoSlug => repoSlug === 'aiahpkg/aiah',
+    )
+    expect(report).toMatchObject({
+      repository: 'verified',
+      protection: 'protected',
+      writes: 'ready',
+      autoMerge: 'ready',
+    })
+  })
 })

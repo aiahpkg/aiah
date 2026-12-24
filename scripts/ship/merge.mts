@@ -17,7 +17,7 @@ export const SCRIPT_META: ScriptMeta = {
 }
 import { readApproval } from './approval.mts'
 import { shipCi } from './ci.mts'
-import { ghJson, writeEnabled } from './control.mts'
+import { ghJson, readAutoMergeAllowed, writeEnabled } from './control.mts'
 
 const sha = /^[0-9a-f]{40}$/i
 const mutation = `mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
@@ -124,10 +124,11 @@ function snapshot(config: MergeConfig, cwd: string): MergeSnapshot {
     pull.base.repo?.full_name?.toLowerCase() === config.repo.toLowerCase(),
     'PR base repository mismatch',
   )
-  assert(
-    repo.allow_auto_merge === true,
-    'Repository native auto-merge is not enabled',
-  )
+  const allowAutoMerge =
+    typeof repo.allow_auto_merge === 'boolean'
+      ? repo.allow_auto_merge
+      : readAutoMergeAllowed(config.repo, config.controlToken, cwd)
+  assert(allowAutoMerge === true, 'Repository native auto-merge is not enabled')
   const node = graphql<{ data: { node: MergeSnapshot['node'] | null } }>(
     inspection,
     [`-F`, `id=${pull.node_id}`],

@@ -35,6 +35,51 @@ export function ghJson<T>(path: string, token: string, cwd = process.cwd()): T {
   ) as T
 }
 
+const AUTO_MERGE_QUERY = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { autoMergeAllowed }
+}`
+
+export function readAutoMergeAllowed(
+  repo: string,
+  token: string,
+  cwd = process.cwd(),
+): boolean | undefined {
+  const slash = repo.indexOf('/')
+  if (slash <= 0 || slash === repo.length - 1) {
+    return undefined
+  }
+  const owner = repo.slice(0, slash)
+  const name = repo.slice(slash + 1)
+  try {
+    const parsed = JSON.parse(
+      execFileSync(
+        'gh',
+        [
+          'api',
+          'graphql',
+          '-f',
+          `query=${AUTO_MERGE_QUERY}`,
+          '-f',
+          `owner=${owner}`,
+          '-f',
+          `name=${name}`,
+        ],
+        {
+          cwd,
+          env: { ...process.env, GH_TOKEN: token },
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+          timeout: 30_000,
+        },
+      ),
+    ) as { data?: { repository?: { autoMergeAllowed?: unknown } | null } }
+    const allowed = parsed.data?.repository?.autoMergeAllowed
+    return typeof allowed === 'boolean' ? allowed : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export interface BranchProtection {
   enforce_admins?: { enabled?: boolean }
   allow_force_pushes?: { enabled?: boolean }
@@ -79,6 +124,7 @@ export interface RepositoryRuleset {
   id: number
   enforcement?: string
   bypass_actors?: RulesetBypassActor[]
+  current_user_can_bypass?: string
 }
 
 const REPO_ADMIN_ROLE_ID = 5
@@ -92,6 +138,23 @@ function isAllowedRulesetBypassActor(actor: unknown): boolean {
     candidate.actor_type === 'RepositoryRole' &&
     candidate.actor_id === REPO_ADMIN_ROLE_ID &&
     candidate.bypass_mode === 'pull_request'
+  )
+}
+
+function hasAllowedRulesetBypass(
+  ruleset: RepositoryRuleset | undefined,
+): boolean {
+  if (ruleset?.enforcement !== 'active') {
+    return false
+  }
+  if (Array.isArray(ruleset.bypass_actors)) {
+    return ruleset.bypass_actors.every(isAllowedRulesetBypassActor)
+  }
+  // GitHub REST omits `bypass_actors` on GET /rulesets/{id} for read-only
+  // `administration: read` tokens; require explicit `current_user_can_bypass: 'never'`.
+  return (
+    ruleset.bypass_actors === undefined &&
+    ruleset.current_user_can_bypass === 'never'
   )
 }
 
@@ -132,11 +195,7 @@ export function confirmedRulesetProtection(
       return false
     }
     const ruleset = rulesets.get(rule.ruleset_id)
-    return (
-      ruleset?.enforcement === 'active' &&
-      Array.isArray(ruleset.bypass_actors) &&
-      ruleset.bypass_actors.every(isAllowedRulesetBypassActor)
-    )
+    return hasAllowedRulesetBypass(ruleset)
   })
   const blocksForcePush = enforced.some(
     rule => rule.type === 'non_fast_forward',

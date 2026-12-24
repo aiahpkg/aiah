@@ -11,7 +11,12 @@ export const SCRIPT_META: ScriptMeta = {
   tags: ['ship', 'rehearse', 'branch-protection', 'dry-run'],
   mutates: false,
 }
-import { controlFromEnv, ghJson, verifyBranchProtection } from './control.mts'
+import {
+  controlFromEnv,
+  ghJson,
+  readAutoMergeAllowed,
+  verifyBranchProtection,
+} from './control.mts'
 import type { ShipControl } from './control.mts'
 import { budgetAllows } from './budget.mts'
 
@@ -126,6 +131,7 @@ export function rehearsedWrites(
 export function rehearse(
   control: ShipControl,
   read: Read<unknown>,
+  readAutoMerge?: (repo: string) => boolean | undefined,
 ): RehearsalReport {
   const report: RehearsalReport = {
     target: `${control.repo}@${control.branch}`,
@@ -167,12 +173,16 @@ export function rehearse(
     report.writes = rehearsedWrites(control.repo, read, report.details)
     report.autoMerge = report.writes
   }
-  if (repo.allow_auto_merge === false) {
+  const allowAutoMerge =
+    typeof repo.allow_auto_merge === 'boolean'
+      ? repo.allow_auto_merge
+      : readAutoMerge?.(control.repo)
+  if (allowAutoMerge === false) {
     report.autoMerge = 'blocked'
     report.details.push(
       'GitHub native auto-merge is disabled for this repository.',
     )
-  } else if (repo.allow_auto_merge !== true) {
+  } else if (allowAutoMerge !== true) {
     if (report.autoMerge !== 'blocked') {
       report.autoMerge = 'unknown'
     }
@@ -196,7 +206,11 @@ if (isMainModule(import.meta.url)) {
   void runMain(() => {
     const control = controlFromEnv()
     const summary = formatReport(
-      rehearse(control, path => ghJson(path, control.token!)),
+      rehearse(
+        control,
+        path => ghJson(path, control.token!),
+        repoSlug => readAutoMergeAllowed(repoSlug, control.token!),
+      ),
     )
     console.log(summary)
     if (process.env.GITHUB_STEP_SUMMARY) {
