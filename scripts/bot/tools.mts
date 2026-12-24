@@ -135,6 +135,28 @@ function runGitDiffRange(
   return runGit(cwd, [...baseArgs, `${baseSha}..${headSha}`, ...tailArgs])
 }
 
+export function countPullRequestCommits(
+  cwd: string,
+  baseSha: string,
+  headSha: string,
+): number | undefined {
+  assertCommitSha(baseSha, 'base')
+  assertCommitSha(headSha, 'head')
+  if (baseSha === headSha) {
+    return 0
+  }
+  const res = runGit(cwd, ['rev-list', '--count', `${baseSha}..${headSha}`])
+  if (res.status !== 0) {
+    return undefined
+  }
+  const raw = res.stdout.trim()
+  if (!/^\d+$/.test(raw)) {
+    return undefined
+  }
+  const parsed = Number.parseInt(raw, 10)
+  return Number.isSafeInteger(parsed) ? parsed : undefined
+}
+
 export function getChangedFiles(
   cwd: string,
   baseSha: string,

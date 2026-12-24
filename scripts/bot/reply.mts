@@ -32,6 +32,7 @@ import type { CheckRunResult } from './run-check.mts'
 import type { BotToolContext } from './tools.mts'
 import {
   botToolDefinitions,
+  countPullRequestCommits,
   executeBotTool,
   getChangedFiles,
 } from './tools.mts'
@@ -933,20 +934,16 @@ export function collectUpstreamFailures(
   return failures
 }
 
-export function formatFinalReply(params: {
+function buildFinalReplyHeaderParts(params: {
   runId: string
-  runUrl: string
   headSha: string
   mode?: BotReplyMode | undefined
   movedToHeadSha?: string | undefined
+  prCommitCount?: number | undefined
   skippedChecksReason?: string | undefined
   upstreamFailures?: readonly string[] | undefined
   checkResults?: readonly CheckRunResult[] | undefined
-  answer: string
-  proof?: InferenceProof | undefined
-  showProofBadge: boolean
-  maxReplyChars: number
-}): string {
+}): string[] {
   const headerParts: string[] = [
     formatReplyMarker(params.runId, params.headSha, params.mode),
   ]
@@ -956,6 +953,15 @@ export function formatFinalReply(params: {
   ) {
     headerParts.push(
       `> Checked pinned commit \`${params.headSha.slice(0, 12)}\` (new push arrived: PR head is now \`${params.movedToHeadSha.slice(0, 12)}\`).`,
+    )
+  }
+  if (
+    typeof params.prCommitCount === 'number' &&
+    Number.isInteger(params.prCommitCount) &&
+    params.prCommitCount > 1
+  ) {
+    headerParts.push(
+      `> **Note:** This PR has ${params.prCommitCount} commits. Keep open PRs to 1 commit (amend or squash and push with \`--force-with-lease\`).`,
     )
   }
   if (params.skippedChecksReason !== undefined) {
@@ -968,6 +974,25 @@ export function formatFinalReply(params: {
   if (table) {
     headerParts.push(table)
   }
+  return headerParts
+}
+
+export function formatFinalReply(params: {
+  runId: string
+  runUrl: string
+  headSha: string
+  mode?: BotReplyMode | undefined
+  movedToHeadSha?: string | undefined
+  prCommitCount?: number | undefined
+  skippedChecksReason?: string | undefined
+  upstreamFailures?: readonly string[] | undefined
+  checkResults?: readonly CheckRunResult[] | undefined
+  answer: string
+  proof?: InferenceProof | undefined
+  showProofBadge: boolean
+  maxReplyChars: number
+}): string {
+  const headerParts = buildFinalReplyHeaderParts(params)
   const footerParts: string[] = []
   if (params.showProofBadge && params.proof !== undefined) {
     footerParts.push(formatProofCommentBadge(params.proof))
@@ -1403,6 +1428,20 @@ async function executeReplyTurn(params: {
   return loopResult
 }
 
+function resolveReviewCommitCount(
+  cwd: string,
+  request: GateRequestPayload,
+  isAuto: boolean,
+): number | undefined {
+  if (
+    !request.isPullRequest ||
+    (!isAuto && request.command.kind !== 'review')
+  ) {
+    return undefined
+  }
+  return countPullRequestCommits(cwd, request.baseSha, request.headSha)
+}
+
 export async function generateBotReply(
   options: ReplyExecutionOptions,
 ): Promise<ReplyExecutionOutput> {
@@ -1467,6 +1506,7 @@ export async function generateBotReply(
     fetchImpl,
   })
 
+  const prCommitCount = resolveReviewCommitCount(cwd, request, isAuto)
   const movedToHeadSha = await checkIfHeadMoved(request, github)
   const body = formatFinalReply({
     runId,
@@ -1474,6 +1514,7 @@ export async function generateBotReply(
     headSha: request.headSha,
     mode: request.mode,
     movedToHeadSha,
+    prCommitCount,
     skippedChecksReason: request.skippedChecksReason,
     upstreamFailures,
     checkResults,

@@ -24,6 +24,7 @@ import {
   generateBotReply,
   readReplyCliEnv,
 } from '../../../scripts/bot/reply.mts'
+import { countPullRequestCommits } from '../../../scripts/bot/tools.mts'
 import type { CheckRunResult } from '../../../scripts/bot/run-check.mts'
 import {
   buildTemplatePayload,
@@ -1326,5 +1327,113 @@ globalThis.fetch = async (input, init) => {
       'Local model endpoint returned HTTP 502 (guest_error): Persistent metal guest failed to boot',
     )
     expect(failCalls).toBe(1)
+  })
+
+  it('notes multi-commit PRs during review and stays silent for single-commit PRs', async () => {
+    expect(countPullRequestCommits(tmpDir, baseSha, baseSha)).toBe(0)
+    expect(countPullRequestCommits(tmpDir, baseSha, headSha)).toBe(1)
+    expect(countPullRequestCommits(tmpDir, baseSha, '0'.repeat(40))).toBe(
+      undefined,
+    )
+    expect(
+      formatFinalReply({
+        runId: '704a',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/704a',
+        headSha,
+        prCommitCount: undefined,
+        answer: 'LGTM',
+        showProofBadge: false,
+        maxReplyChars: 4000,
+      }),
+    ).not.toContain('Keep open PRs to 1 commit')
+
+    git(tmpDir, 'checkout', '-b', 'multi-commit', headSha)
+    writeFileSync(
+      path.join(tmpDir, 'handler.ts'),
+      'export function handleError(err: Error) { return err.message.trim() }\n',
+      'utf8',
+    )
+    git(tmpDir, 'add', '.')
+    git(tmpDir, 'commit', '-m', 'fix: trim error message')
+    const twoCommitHead = git(tmpDir, 'rev-parse', 'HEAD')
+    git(tmpDir, 'checkout', 'main')
+
+    expect(countPullRequestCommits(tmpDir, baseSha, twoCommitHead)).toBe(2)
+
+    const okReviewFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  verdict: 'approve',
+                  summary: 'Looks good.',
+                  findings: [],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+
+    const singleCommitReply = await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        mode: 'auto-review',
+        command: {
+          kind: 'review',
+          prompt: '',
+          rawRequest: 'review',
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 51,
+        title: 'Single commit PR',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 991,
+        baseSha,
+        headSha,
+      },
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '704',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/704',
+      fetchImpl: okReviewFetch,
+    })
+    expect(singleCommitReply.body).not.toContain('Keep open PRs to 1 commit')
+
+    const multiCommitReply = await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        mode: 'auto-review',
+        command: {
+          kind: 'review',
+          prompt: '',
+          rawRequest: 'review',
+          truncated: false,
+          agentPrefixed: false,
+        },
+        isPullRequest: true,
+        number: 52,
+        title: 'Multi commit PR',
+        actorLogin: 'alice',
+        threadKind: 'issue-comment',
+        replyCommentId: 992,
+        baseSha,
+        headSha: twoCommitHead,
+      },
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '705',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/705',
+      fetchImpl: okReviewFetch,
+    })
+    expect(multiCommitReply.body).toContain(
+      'This PR has 2 commits. Keep open PRs to 1 commit',
+    )
   })
 })

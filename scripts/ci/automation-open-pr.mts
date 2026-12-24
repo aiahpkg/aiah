@@ -28,6 +28,29 @@ function assertLiveWriteAndHead(
   }
 }
 
+export function assertSingleCommitAhead(
+  baseSha: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+): void {
+  const raw = execFileSync('git', ['rev-list', '--count', `${baseSha}..HEAD`], {
+    cwd,
+    env,
+    encoding: 'utf8',
+  }).trim()
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Unexpected git rev-list commit count "${raw}" ahead of ${baseSha}.`,
+    )
+  }
+  const count = Number.parseInt(raw, 10)
+  if (count !== 1) {
+    throw new Error(
+      `Expected exactly 1 commit ahead of ${baseSha}, found ${count}. Keep bot PRs to one commit.`,
+    )
+  }
+}
+
 export function openDependencyPullRequest(
   env: NodeJS.ProcessEnv = process.env,
   cwd = REPO_ROOT,
@@ -55,6 +78,7 @@ export function openDependencyPullRequest(
     { cwd, env, stdio: 'ignore' },
   )
   if (remoteCheck.status !== 0) {
+    assertSingleCommitAhead(githubSha, cwd, env)
     assertLiveWriteAndHead(repo, defaultBranch, githubSha, cwd, env)
     execFileSync(
       'git',

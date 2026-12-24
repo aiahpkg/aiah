@@ -441,6 +441,21 @@ export function assertReceipt(
   )
 }
 
+function assertSingleRepairCommit(checkout: string, baseHead: string): void {
+  const raw = git(checkout, ['rev-list', '--count', `${baseHead}..HEAD`]).trim()
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Unexpected git rev-list commit count "${raw}" ahead of ${baseHead} on repair branch.`,
+    )
+  }
+  const count = Number.parseInt(raw, 10)
+  if (count !== 1) {
+    throw new Error(
+      `Expected exactly 1 commit ahead of ${baseHead} on repair branch, found ${count}. Keep bot PRs to one commit.`,
+    )
+  }
+}
+
 export function publishRepair(
   receipt: RepairReceipt,
   plan: RepairPlan,
@@ -542,6 +557,7 @@ export function publishRepair(
         'Repair branch exists with different content',
       )
     } else {
+      assertSingleRepairCommit(checkout, plan.head)
       requireWrite()
       remoteGit(['push', `--force-with-lease=${ref}:`, 'origin', `HEAD:${ref}`])
     }
