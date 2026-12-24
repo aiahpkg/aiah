@@ -288,19 +288,42 @@ it('reads only SHIP_CHECK_TOKEN in controlFromEnv and verifies ship workflows us
 
   const { readFileSync } = await import('node:fs')
   const { resolve } = await import('node:path')
-  for (const name of [
-    'automation-review.yml',
-    'ship-merge.yml',
-    'ship-rehearsal.yml',
-    'ship-repair.yml',
-  ]) {
+  const expectedCheckSteps: ReadonlyArray<readonly [string, number]> = [
+    ['automation-review.yml', 3],
+    ['ship-merge.yml', 1],
+    ['ship-rehearsal.yml', 1],
+    ['ship-repair.yml', 1],
+  ]
+  for (const [name, expectedCount] of expectedCheckSteps) {
     const content = readFileSync(resolve('.github/workflows', name), 'utf8')
     expect(content).not.toContain('AIAH_SHIP_CONTROL_TOKEN')
     expect(content).not.toContain('SHIP_CONTROL_TOKEN')
-    expect(content).toContain('vars.AIAH_CHECK_BOT_APP_ID')
-    expect(content).toContain('secrets.AIAH_CHECK_BOT_PRIVATE_KEY')
-    expect(content).toContain('permission-administration: read')
-    expect(content).toContain('permission-actions-variables: read')
     expect(content).toContain('SHIP_CHECK_TOKEN:')
+
+    // Inspect every individual check-app mint step block to guarantee read-only
+    // least-privilege scoping and exact step coverage per workflow.
+    const stepBlocks = content
+      .split(/\n(?=\s+- )/)
+      .filter(block => /\bid:\s*check-app\b/.test(block))
+    expect(stepBlocks).toHaveLength(expectedCount)
+    for (const block of stepBlocks) {
+      expect(block).toContain("if: vars.AIAH_CHECK_BOT_APP_ID != ''")
+      expect(block).toMatch(
+        /uses:\s*actions\/create-github-app-token@[a-f0-9]{40}/,
+      )
+      expect(block).toContain('app-id: ${{ vars.AIAH_CHECK_BOT_APP_ID }}')
+      expect(block).toContain(
+        'private-key: ${{ secrets.AIAH_CHECK_BOT_PRIVATE_KEY }}',
+      )
+      const permissions = [
+        ...block.matchAll(/^\s*(permission-[a-z-]+):\s*(\S+)/gm),
+      ]
+        .map(([, key, value]) => [key, value])
+        .toSorted(([a], [b]) => a!.localeCompare(b!))
+      expect(permissions).toEqual([
+        ['permission-actions-variables', 'read'],
+        ['permission-administration', 'read'],
+      ])
+    }
   }
 })

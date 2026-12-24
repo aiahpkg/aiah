@@ -11,14 +11,15 @@ function assertLiveWriteAndHead(
   defaultBranch: string,
   expectedSha: string,
   cwd: string,
+  env: NodeJS.ProcessEnv,
 ): void {
-  if (!writeEnabled(controlFromEnv())) {
+  if (!writeEnabled(controlFromEnv(env), cwd)) {
     throw new Error('Live ship write control is disabled.')
   }
   const current = execFileSync(
     'gh',
     ['api', `repos/${repo}/branches/${defaultBranch}`, '--jq', '.commit.sha'],
-    { cwd, encoding: 'utf8' },
+    { cwd, env, encoding: 'utf8' },
   ).trim()
   if (current !== expectedSha) {
     throw new Error(
@@ -40,9 +41,10 @@ export function openDependencyPullRequest(
     )
   }
 
-  execFileSync('gh', ['auth', 'setup-git'], { cwd, stdio: 'inherit' })
+  execFileSync('gh', ['auth', 'setup-git'], { cwd, env, stdio: 'inherit' })
   const branch = execFileSync('git', ['branch', '--show-current'], {
     cwd,
+    env,
     encoding: 'utf8',
   }).trim()
   const ref = `refs/heads/${branch}`
@@ -50,14 +52,14 @@ export function openDependencyPullRequest(
   const remoteCheck = spawnSync(
     'git',
     ['ls-remote', '--exit-code', '--heads', 'origin', ref],
-    { cwd, stdio: 'ignore' },
+    { cwd, env, stdio: 'ignore' },
   )
   if (remoteCheck.status !== 0) {
-    assertLiveWriteAndHead(repo, defaultBranch, githubSha, cwd)
+    assertLiveWriteAndHead(repo, defaultBranch, githubSha, cwd, env)
     execFileSync(
       'git',
       ['push', `--force-with-lease=${ref}:`, 'origin', `HEAD:${ref}`],
-      { cwd, stdio: 'inherit' },
+      { cwd, env, stdio: 'inherit' },
     )
   }
 
@@ -77,11 +79,11 @@ export function openDependencyPullRequest(
       '--jq',
       '.[0].number // empty',
     ],
-    { cwd, encoding: 'utf8' },
+    { cwd, env, encoding: 'utf8' },
   ).trim()
 
   if (!prior) {
-    assertLiveWriteAndHead(repo, defaultBranch, githubSha, cwd)
+    assertLiveWriteAndHead(repo, defaultBranch, githubSha, cwd, env)
     execFileSync(
       'gh',
       [
@@ -97,7 +99,7 @@ export function openDependencyPullRequest(
         '--body',
         'These patch updates passed the Aiah dependency review workflow and fuzz tests. To undo, close this draft and delete its branch.',
       ],
-      { cwd, stdio: 'inherit' },
+      { cwd, env, stdio: 'inherit' },
     )
   }
 }

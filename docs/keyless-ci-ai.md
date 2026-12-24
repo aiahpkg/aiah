@@ -53,6 +53,11 @@ See [Bare-metal boot](gemma-boot.md) for local setup and verification.
 Run `pnpm run setup:actions --workflow OWNER/REPO --bots` to walk through
 creating three private GitHub Apps, installing each on the selected repository,
 and saving their separate credentials. Add `--preview` to inspect the steps.
+For 100% codified OpenCode `browse` + `gh` automation per role, run
+`node scripts/bot/pr.mts`, `node scripts/bot/release.mts`, or
+`node scripts/bot/check.mts` (defaults to `--dry-run`; pass `--apply` to
+register, install exclusively on the target repository, generate and verify a
+key, wire the variable/secret, and remove the local PEM).
 Use the numeric App ID as a repository variable and its PEM as a repository
 secret. GitHub supplies Metadata read for all three installations.
 
