@@ -1,6 +1,6 @@
 {
   "name": "@aiah/node",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "private": false,
   "description": "Node.js runtime, CLI, Kev decision client, and native backends for Aiah",
   "homepage": "https://github.com/aiahpkg/aiah",
