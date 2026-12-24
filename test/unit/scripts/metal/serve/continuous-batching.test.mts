@@ -3,6 +3,16 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 
+import {
+  MULTIREQ_OP_COMMIT_SPEC,
+  MULTIREQ_OP_RESET_SLOT,
+  MULTIREQ_OP_RUN_LOCKSTEP_SPEC,
+  MULTIREQ_STATUS_DONE,
+} from '../../../../../scripts/boot/metal/guest.mts'
+import type {
+  MultiReqWaveInput,
+  MultiReqWaveOutput,
+} from '../../../../../scripts/boot/metal/guest.mts'
 import { MetalAdapter } from '../../../../../scripts/boot/metal/serve/adapter.mts'
 import type {
   BatchCompletionRequest,
@@ -850,5 +860,579 @@ describe('MetalAdapter + HTTP server continuous batching integration', () => {
     expect(enabledAdapter.maxConcurrentRequests).toBe(4)
     expect(enabledAdapter.batchScheduler).not.toBeNull()
     expect(enabledAdapter.batchScheduler?.maxBatchSize).toBe(4)
+  })
+
+  it('passes native grammar sampler, reasoning budget, and endThinkToken on single-request batch fallback', async () => {
+    interface CapturedGenerateCall {
+      readonly count: number
+      readonly sampler: Record<string, unknown> | null | undefined
+      readonly batchTokenDrain: boolean | undefined
+      readonly pendingReasoningBudget: number
+      readonly pendingEndThinkToken: number
+    }
+    const captured: CapturedGenerateCall[] = []
+
+    class InspectFallbackMetalAdapter extends MetalAdapter {
+      override async generate(
+        _tokens: readonly number[],
+        count: number,
+        options: {
+          sampler?: Record<string, unknown> | null | undefined
+          batchTokenDrain?: boolean | undefined
+        } = {},
+      ): Promise<number[]> {
+        const internal = this as unknown as {
+          _pendingReasoningBudget: number
+          _pendingEndThinkToken: number
+        }
+        captured.push({
+          count,
+          sampler: options.sampler,
+          batchTokenDrain: options.batchTokenDrain,
+          pendingReasoningBudget: internal._pendingReasoningBudget,
+          pendingEndThinkToken: internal._pendingEndThinkToken,
+        })
+        return [101, 102, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new InspectFallbackMetalAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 0,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            return {
+              prompt: '<|im_start|>assistant\n<think>\n',
+              tokens: [1, 2, 3, 4],
+            }
+          }
+          if (op === 'tokenize') {
+            const text = String(payload['content'] ?? '')
+            if (text === '</think>') {
+              return { tokens: [248_069] }
+            }
+            return { tokens: [50, 51, 52] }
+          }
+          if (op === 'detokenize') {
+            return {
+              content:
+                'brief thought</think>\n{"summary":"All good","keyPoints":["Fixed fallback"]}',
+            }
+          }
+          return {}
+        },
+      }),
+    )
+    // Simulate warm-init endThinkTokenId discovery for Qwen3.5.
+    ;(adapter as unknown as { _endThinkTokenId: number })._endThinkTokenId =
+      248_069
+
+    const schemaFormat = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'aiah_summarize',
+        strict: true,
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['summary', 'keyPoints'],
+          properties: {
+            summary: { type: 'string' },
+            keyPoints: { type: 'array', items: { type: 'string' } },
+          },
+        },
+      },
+    }
+
+    const result1024 = await adapter.completion({
+      messages: [{ role: 'user', content: 'Summarize PR' }],
+      temperature: 0,
+      top_k: 1,
+      max_tokens: 1024,
+      response_format: schemaFormat,
+    })
+    expect(result1024.finishReason).toBe('stop')
+    expect(JSON.parse(result1024.text)).toEqual({
+      summary: 'All good',
+      keyPoints: ['Fixed fallback'],
+    })
+
+    const result200 = await adapter.completion({
+      messages: [{ role: 'user', content: 'Summarize short' }],
+      temperature: 0,
+      top_k: 1,
+      max_tokens: 200,
+      response_format: schemaFormat,
+    })
+    expect(result200.finishReason).toBe('stop')
+
+    expect(captured).toHaveLength(2)
+    expect(captured[0]).toMatchObject({
+      count: 1024,
+      batchTokenDrain: true,
+      pendingReasoningBudget: 256,
+      pendingEndThinkToken: 248_069,
+    })
+    expect(captured[0]!.sampler).toMatchObject({
+      temperature: 0,
+      top_k: 1,
+    })
+    expect(captured[1]).toMatchObject({
+      count: 200,
+      batchTokenDrain: true,
+      pendingReasoningBudget: 136,
+      pendingEndThinkToken: 248_069,
+    })
+    expect(captured[1]!.sampler).toMatchObject({
+      temperature: 0,
+      top_k: 1,
+      reasoning_budget: 136,
+    })
+  })
+
+  it('routes concurrent non-greedy or tool requests to native-sampler fallback instead of greedy multi-req lockstep', async () => {
+    let multiReqCalls = 0
+    const seenSamplers: Array<Record<string, unknown> | null | undefined> = []
+
+    class WarmFallbackCheckAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      override async runWarmMultiReqWave(): Promise<never> {
+        multiReqCalls += 1
+        throw new Error('multi-req lockstep must not run for non-greedy batch')
+      }
+
+      override async generate(
+        _tokens: readonly number[],
+        _count: number,
+        options: { sampler?: Record<string, unknown> | null | undefined } = {},
+      ): Promise<number[]> {
+        seenSamplers.push(options.sampler)
+        return [201, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new WarmFallbackCheckAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 5,
+        tokenizer: op => {
+          if (op === 'apply-template') {
+            return { prompt: 'plain prompt', tokens: [1, 2, 3, 4] }
+          }
+          if (op === 'detokenize') {
+            return { content: 'ok' }
+          }
+          return {}
+        },
+      }),
+    )
+
+    const [a, b] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'creative A' }],
+        temperature: 0.7,
+        max_tokens: 16,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'creative B' }],
+        temperature: 0.7,
+        max_tokens: 16,
+      }),
+    ])
+    expect(a.text).toBe('ok')
+    expect(b.text).toBe('ok')
+    expect(multiReqCalls).toBe(0)
+    expect(seenSamplers).toHaveLength(2)
+    expect(seenSamplers[0]).toMatchObject({ temperature: 0.7 })
+    expect(seenSamplers[1]).toMatchObject({ temperature: 0.7 })
+  })
+
+  it('drains active multi-req slots before running a newly admitted non-greedy fallback request', async () => {
+    const events: string[] = []
+    const seqBySlot = new Map<number, number[]>()
+
+    class MixedWaveDrainAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      override canUseFusedMultiReqDraftRun(): boolean {
+        return false
+      }
+
+      override canUseWarmMultiReqMtp(): boolean {
+        return false
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        if (packet.op === MULTIREQ_OP_RESET_SLOT) {
+          events.push(`multireq:reset:${packet.slotIds.join(',')}`)
+          return {
+            status: MULTIREQ_STATUS_DONE,
+            nanMask: 0,
+            argmaxOut: [],
+          }
+        }
+        if (packet.op === MULTIREQ_OP_COMMIT_SPEC) {
+          events.push(`multireq:commit:${packet.slotIds.join(',')}`)
+          return {
+            status: MULTIREQ_STATUS_DONE,
+            nanMask: 0,
+            argmaxOut: [],
+          }
+        }
+        if (packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC) {
+          events.push(`multireq:step:${packet.slotIds.join(',')}`)
+          const argmaxOut: number[] = []
+          for (let i = 0; i < packet.slotIds.length; i++) {
+            const slotId = packet.slotIds[i]!
+            const cnt = (packet.tokenCounts?.[i] ?? 1) & 0xff
+            const queue = seqBySlot.get(slotId)
+            const nextTok = queue?.shift() ?? 248_044
+            for (let k = 0; k < cnt; k++) {
+              argmaxOut.push(nextTok)
+            }
+          }
+          return {
+            status: MULTIREQ_STATUS_DONE,
+            nanMask: 0,
+            argmaxOut,
+          }
+        }
+        return {
+          status: MULTIREQ_STATUS_DONE,
+          nanMask: 0,
+          argmaxOut: [],
+        }
+      }
+
+      override async generate(
+        tokens: readonly number[],
+        _count: number,
+        options: { sampler?: Record<string, unknown> | null | undefined } = {},
+      ): Promise<number[]> {
+        events.push(
+          `fallback:generate:tok0=${tokens[0]}:temp=${String(options.sampler?.['temperature'] ?? 'none')}`,
+        )
+        return [901, 902, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new MixedWaveDrainAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 5,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{ content?: string }>
+            const content = msgs[0]?.content ?? ''
+            if (content === 'GREEDY_LONG') {
+              return { prompt: content, tokens: [10, 11] }
+            }
+            if (content === 'GREEDY_SHORT') {
+              return { prompt: content, tokens: [20, 21] }
+            }
+            return { prompt: content, tokens: [30, 31] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return {}
+        },
+      }),
+    )
+
+    // Slot 1 gets GREEDY_LONG (3 tokens -> stop), Slot 2 gets GREEDY_SHORT (1 token -> stop).
+    seqBySlot.set(1, [101, 102, 103, 248_044])
+    seqBySlot.set(2, [201, 248_044])
+
+    const [longRes, shortRes, creativeRes] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'GREEDY_LONG' }],
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'GREEDY_SHORT' }],
+        max_tokens: 1,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'CREATIVE_QUEUED' }],
+        temperature: 0.7,
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(longRes.text).toBe('101,102,103')
+    expect(shortRes.text).toBe('201')
+    expect(creativeRes.text).toBe('901,902')
+    const fallbackIdx = events.findIndex(e => e.startsWith('fallback:generate'))
+    expect(fallbackIdx).toBeGreaterThan(0)
+    // All multi-req steps must complete before fallback generate touches slot 0.
+    const lastMultiReqIdx = events.findLastIndex(e => e.startsWith('multireq:'))
+    expect(lastMultiReqIdx).toBeLessThan(fallbackIdx)
+    expect(events[fallbackIdx]).toBe('fallback:generate:tok0=30:temp=0.7')
+  })
+
+  it('isolates per-request client abort in a multi-request fallback wave without killing healthy siblings', async () => {
+    const abortA = new AbortController()
+    const generatedPrompts: number[] = []
+
+    class AbortSiblingFallbackAdapter extends MetalAdapter {
+      override async generate(
+        tokens: readonly number[],
+        _count: number,
+        options: { signal?: AbortSignal | undefined } = {},
+      ): Promise<number[]> {
+        generatedPrompts.push(tokens[0]!)
+        if (tokens[0] === 10) {
+          abortA.abort()
+          if (options.signal?.aborted) {
+            throw new AdapterError(
+              'Client disconnected',
+              499,
+              'client_cancelled',
+            )
+          }
+        }
+        return [801, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new AbortSiblingFallbackAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 5,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{ content?: string }>
+            const content = msgs[0]?.content ?? ''
+            return {
+              prompt: content,
+              tokens: content === 'REQ_A' ? [10] : [20],
+            }
+          }
+          if (op === 'detokenize') {
+            return { content: 'sibling-ok' }
+          }
+          return {}
+        },
+      }),
+    )
+
+    const [resA, resB] = await Promise.allSettled([
+      adapter.completion(
+        {
+          messages: [{ role: 'user', content: 'REQ_A' }],
+          temperature: 0.7,
+          max_tokens: 4,
+        },
+        { signal: abortA.signal },
+      ),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'REQ_B' }],
+        temperature: 0.7,
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(resA.status).toBe('rejected')
+    expect((resA as PromiseRejectedResult).reason).toMatchObject({
+      status: 499,
+      code: 'client_cancelled',
+    })
+    expect(resB.status).toBe('fulfilled')
+    expect((resB as PromiseFulfilledResult<{ text: string }>).value.text).toBe(
+      'sibling-ok',
+    )
+    expect(generatedPrompts).toEqual([10, 20])
+    expect(adapter.batchScheduler?.getTelemetry().totalCancelled).toBe(1)
+    expect(adapter.batchScheduler?.getTelemetry().totalCompleted).toBe(1)
+  })
+
+  it('stops draining an active multi-req slot immediately when its client aborts mid-drain', async () => {
+    const abortLong = new AbortController()
+    let longSlotSteps = 0
+
+    class AbortMidDrainAdapter extends MetalAdapter {
+      override canUseWarmGuest(): boolean {
+        return true
+      }
+
+      override canUseFusedMultiReqDraftRun(): boolean {
+        return false
+      }
+
+      override canUseWarmMultiReqMtp(): boolean {
+        return false
+      }
+
+      override async runWarmMultiReqWave(
+        packet: MultiReqWaveInput,
+      ): Promise<MultiReqWaveOutput> {
+        if (packet.op === MULTIREQ_OP_RUN_LOCKSTEP_SPEC) {
+          const argmaxOut: number[] = []
+          for (let i = 0; i < packet.slotIds.length; i++) {
+            const slotId = packet.slotIds[i]!
+            const cnt = (packet.tokenCounts?.[i] ?? 1) & 0xff
+            if (slotId === 1) {
+              longSlotSteps += 1
+              if (longSlotSteps === 2) {
+                abortLong.abort()
+              }
+            }
+            const nextTok = slotId === 2 ? 248_044 : 100 + longSlotSteps
+            for (let k = 0; k < cnt; k++) {
+              argmaxOut.push(nextTok)
+            }
+          }
+          return {
+            status: MULTIREQ_STATUS_DONE,
+            nanMask: 0,
+            argmaxOut,
+          }
+        }
+        return {
+          status: MULTIREQ_STATUS_DONE,
+          nanMask: 0,
+          argmaxOut: [],
+        }
+      }
+
+      override async generate(): Promise<number[]> {
+        return [777, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new AbortMidDrainAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 5,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{ content?: string }>
+            const content = msgs[0]?.content ?? ''
+            if (content === 'LONG') {
+              return { prompt: content, tokens: [10, 11] }
+            }
+            if (content === 'SHORT') {
+              return { prompt: content, tokens: [20, 21] }
+            }
+            return { prompt: content, tokens: [30, 31] }
+          }
+          if (op === 'detokenize') {
+            const toks = payload['tokens'] as readonly number[]
+            return { content: toks.join(',') }
+          }
+          return {}
+        },
+      }),
+    )
+
+    const [longRes, shortRes, creativeRes] = await Promise.allSettled([
+      adapter.completion(
+        {
+          messages: [{ role: 'user', content: 'LONG' }],
+          max_tokens: 64,
+        },
+        { signal: abortLong.signal },
+      ),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'SHORT' }],
+        max_tokens: 1,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'CREATIVE' }],
+        temperature: 0.7,
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(longRes.status).toBe('rejected')
+    expect((longRes as PromiseRejectedResult).reason).toMatchObject({
+      status: 499,
+      code: 'client_cancelled',
+    })
+    expect(shortRes.status).toBe('fulfilled')
+    expect(creativeRes.status).toBe('fulfilled')
+    expect(
+      (creativeRes as PromiseFulfilledResult<{ text: string }>).value.text,
+    ).toBe('777')
+    // Must stop right when aborted (step 2) rather than draining all 64 tokens.
+    expect(longSlotSteps).toBe(2)
+  })
+
+  it('preserves per-request cachedTokens across concurrent fallback requests in the same wave', async () => {
+    class CachedTokensFallbackAdapter extends MetalAdapter {
+      override async generate(): Promise<number[]> {
+        return [501, 248_044]
+      }
+    }
+
+    const adapter = registerAdapter(
+      new CachedTokensFallbackAdapter({
+        guestDir: 'unused',
+        env: { AIAH_METAL_BATCH_CONCURRENCY: '2' },
+        batchCoalesceWindowMs: 5,
+        tokenizer: (op, payload) => {
+          if (op === 'apply-template') {
+            const msgs = payload['messages'] as Array<{ content?: string }>
+            const content = msgs[0]?.content ?? ''
+            return {
+              prompt: content,
+              tokens: content === 'HIT' ? [10, 11, 12] : [20, 21, 22],
+            }
+          }
+          if (op === 'detokenize') {
+            return { content: 'ok' }
+          }
+          return {}
+        },
+      }),
+    )
+
+    ;(
+      adapter as unknown as {
+        _planCompletionPrefix: (
+          validated: unknown,
+          tokens: readonly number[],
+        ) => Promise<{
+          reuseCheckpoint: number
+          saveCheckpoint: number
+          prefixWaitMs: number
+        }>
+      }
+    )._planCompletionPrefix = async (_validated, tokens) => ({
+      reuseCheckpoint: tokens[0] === 10 ? 256 : 0,
+      saveCheckpoint: 0,
+      prefixWaitMs: 0,
+    })
+
+    const [hitRes, missRes] = await Promise.all([
+      adapter.completion({
+        messages: [{ role: 'user', content: 'HIT' }],
+        temperature: 0.7,
+        max_tokens: 4,
+      }),
+      adapter.completion({
+        messages: [{ role: 'user', content: 'MISS' }],
+        temperature: 0.7,
+        max_tokens: 4,
+      }),
+    ])
+
+    expect(hitRes.cachedTokens).toBe(256)
+    expect(missRes.cachedTokens).toBe(0)
   })
 })

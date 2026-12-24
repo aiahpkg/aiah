@@ -301,11 +301,13 @@ export type {
 export interface BatchCompletionRequest {
   readonly validated: ValidatedCompletionBody
   readonly tokens: readonly number[]
+  readonly promptText?: string | undefined
   readonly count: number
   readonly promptOpensThink: boolean
   readonly reuseCheckpoint: number
   readonly saveCheckpoint: number
   readonly diffTrie?: Uint8Array | null | undefined
+  readonly signal?: AbortSignal | undefined
 }
 
 export interface MetalAdapterOptions {
@@ -1341,6 +1343,23 @@ function requiresNativeSampler(validated: ValidatedCompletionBody): boolean {
   )
 }
 
+function requiresBatchFallbackForSampler(
+  validated: ValidatedCompletionBody,
+): boolean {
+  const { params, tools, toolChoice } = validated
+  if (tools.length > 0 && toolChoice !== 'none') {
+    return true
+  }
+  return (
+    params.temperature !== 0 ||
+    params.top_p !== 1 ||
+    params.top_k !== 1 ||
+    params.presence_penalty !== 0 ||
+    params.frequency_penalty !== 0 ||
+    params.seed !== null
+  )
+}
+
 function resolveDevKvmPath(options: MetalAdapterOptions): string | null {
   if (options.devKvmPath !== undefined) {
     return options.devKvmPath
@@ -2333,14 +2352,11 @@ export class MetalAdapter {
     BatchCompletionRequest,
     number
   > | null
-  private readonly _batchFallbackBuffers = new Map<
-    string,
-    { readonly tokens: readonly number[]; cursor: number }
-  >()
   private readonly _batchMultiReqSlots = new Map<
     string,
     BatchMultiReqSlotState
   >()
+  private readonly _batchRequestCachedTokens = new Map<string, number>()
   private _batchSharedPrefixTokens: readonly number[] = []
 
   private readonly _explicitDraftModel: string | null
@@ -2928,7 +2944,7 @@ export class MetalAdapter {
   async close(): Promise<void> {
     this._closing = true
     this._batchScheduler?.close()
-    this._batchFallbackBuffers.clear()
+    this._batchRequestCachedTokens.clear()
     this._sessionDiffTrie.clear()
     this._notifyPrefixWaitCeilingWaiters()
     this._cancelScheduledBackgroundHydration()
@@ -3509,13 +3525,22 @@ export class MetalAdapter {
     if (this._batchExecutor !== undefined) {
       return await this._batchExecutor.executeWave(batch)
     }
-    const canMultiReq =
-      this.canUseWarmGuest() &&
-      (batch.length > 1 ||
-        batch.some(h => this._batchMultiReqSlots.has(h.requestId))) &&
-      !batch.some(h => this._batchFallbackBuffers.has(h.requestId))
-    if (canMultiReq) {
-      return await this._executeBatchWaveMultiReq(batch)
+    const hasFallbackReq = batch.some(h =>
+      requiresBatchFallbackForSampler(h.request.validated),
+    )
+    const activeMultiReq = batch.filter(h =>
+      this._batchMultiReqSlots.has(h.requestId),
+    )
+    if (this.canUseWarmGuest()) {
+      if (!hasFallbackReq && (batch.length > 1 || activeMultiReq.length > 0)) {
+        return await this._executeBatchWaveMultiReq(batch)
+      }
+      if (hasFallbackReq && activeMultiReq.length > 0) {
+        return await this._executeMixedActiveMultiReqAndFallback(
+          batch,
+          activeMultiReq,
+        )
+      }
     }
     return await this._executeBatchWaveFallback(batch)
   }
@@ -3816,6 +3841,10 @@ export class MetalAdapter {
         perHandlePrefixLen[i]!,
       )
       this._batchMultiReqSlots.set(handle.requestId, state)
+      this._batchRequestCachedTokens.set(
+        handle.requestId,
+        perHandlePrefixLen[i]!,
+      )
       admitted.push({ handle, state, prompt })
     }
     return admitted
@@ -4650,23 +4679,261 @@ export class MetalAdapter {
     return batch.map(handle => resultsByRequestId.get(handle.requestId)!)
   }
 
+  private async _ensureActiveTokenizerTemplate(
+    validated: ValidatedCompletionBody,
+    tokens: readonly number[],
+  ): Promise<void> {
+    if (!isTokenizerClient(this._tokenizer)) {
+      return
+    }
+    const templateKey = stableStringify(
+      buildTemplatePayload(
+        validated.messages,
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.parallelToolCalls,
+      ),
+    )
+    if (templateKey !== this._activeTokenizerTemplateKey) {
+      await this._restoreTemplateState(
+        validated.messages,
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.parallelToolCalls,
+        tokens,
+      )
+    }
+  }
+
+  private async _generateBatchFallbackRequest(
+    request: BatchCompletionRequest,
+    requestId?: string,
+  ): Promise<number[]> {
+    const acquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!acquired) {
+      throw new ServerBusyError('The metal guest is busy')
+    }
+    if (this.prefixCache.isMachineInFlight()) {
+      this.invalidatePrefixCache()
+    }
+    try {
+      const { validated, tokens, count, promptOpensThink } = request
+      const mutableTokens = [...tokens]
+      const { sampler, reasoningBudget } = this._buildSamplerSetup({
+        validated,
+        tokens: mutableTokens,
+        count,
+        promptOpensThink,
+      })
+      const { reuseCheckpoint, saveCheckpoint, prefixWaitMs } =
+        await this._planCompletionPrefix(validated, tokens)
+      this.prefixCache.lastCachedTokens = reuseCheckpoint
+      if (requestId !== undefined) {
+        this._batchRequestCachedTokens.set(requestId, reuseCheckpoint)
+      }
+      if (sampler !== null || validated.tools.length > 0) {
+        await this._ensureActiveTokenizerTemplate(validated, tokens)
+      }
+      await this._prepareDraftHints(
+        validated.responseFormat,
+        validated.tools,
+        validated.toolChoice,
+        validated.messages,
+      )
+      if (this.canUseWarmGuest()) {
+        if (request.diffTrie !== undefined) {
+          this._pendingDiffTrie = request.diffTrie
+        } else {
+          await this.prepareDiffTrieForPrompt(
+            request.promptText ?? stableStringify(validated.messages),
+            validated.responseFormat,
+          )
+        }
+      }
+      this.prefixCache.machine.markStarted()
+      this._pendingReasoningBudget = reasoningBudget
+      this._pendingEndThinkToken =
+        promptOpensThink && this._endThinkTokenId !== null
+          ? this._endThinkTokenId
+          : 0
+      const generated = await this.generate(tokens, count, {
+        batchTokenDrain: true,
+        sampler,
+        signal: request.signal,
+        reuseCheckpoint,
+        saveCheckpoint,
+        prefixWaitMs,
+      })
+      this.prefixCache.machine.markSaved()
+      if (this.prefixCache.isMachineInFlight()) {
+        await this.prefixCache.commitPrefixCache()
+      }
+      return generated
+    } catch (error: unknown) {
+      await this._handleCompletionError(error)
+      throw error
+    } finally {
+      this.transactionLock.release()
+      this._scheduleBackgroundRamSlotHydration()
+    }
+  }
+
+  private _pruneAbortedDrainHandles(
+    handles: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+    finishReasons: Map<string, string>,
+  ): Array<BatchSlotHandle<BatchCompletionRequest>> {
+    const live: Array<BatchSlotHandle<BatchCompletionRequest>> = []
+    for (const handle of handles) {
+      if (handle.request.signal?.aborted) {
+        finishReasons.set(handle.requestId, 'cancelled')
+        this._batchMultiReqSlots.delete(handle.requestId)
+      } else {
+        live.push(handle)
+      }
+    }
+    return live
+  }
+
+  private _recordDrainWaveStep(
+    remaining: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+    stepResults: ReadonlyArray<BatchStepResult<number>>,
+    accumulated: Map<string, number[]>,
+    finishReasons: Map<string, string>,
+  ): Array<BatchSlotHandle<BatchCompletionRequest>> {
+    const nextRemaining: Array<BatchSlotHandle<BatchCompletionRequest>> = []
+    for (let i = 0; i < remaining.length; i++) {
+      const handle = remaining[i]!
+      const step = stepResults[i]!
+      const acc = accumulated.get(handle.requestId) ?? []
+      const waveTokens = step.tokens?.length ? step.tokens : [step.token]
+      acc.push(...waveTokens)
+      accumulated.set(handle.requestId, acc)
+      const reachedBudget =
+        handle.tokensGenerated + acc.length >= handle.request.count
+      if (handle.request.signal?.aborted) {
+        finishReasons.set(handle.requestId, 'cancelled')
+        this._batchMultiReqSlots.delete(handle.requestId)
+      } else if (step.done || reachedBudget) {
+        finishReasons.set(
+          handle.requestId,
+          step.finishReason ?? (reachedBudget ? 'length' : 'stop'),
+        )
+        this._batchMultiReqSlots.delete(handle.requestId)
+      } else {
+        nextRemaining.push(handle)
+      }
+    }
+    return nextRemaining
+  }
+
+  private async _drainActiveMultiReqSlots(
+    activeMultiReq: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<Map<string, BatchStepResult<number>>> {
+    const accumulated = new Map<string, number[]>()
+    const finishReasons = new Map<string, string>()
+    let remaining: Array<BatchSlotHandle<BatchCompletionRequest>> = [
+      ...activeMultiReq,
+    ]
+    let stepDelta = 0
+    while (remaining.length > 0) {
+      remaining = this._pruneAbortedDrainHandles(remaining, finishReasons)
+      if (remaining.length === 0) {
+        break
+      }
+      const stepHandles = remaining.map(handle => {
+        const added = accumulated.get(handle.requestId)?.length ?? 0
+        return {
+          ...handle,
+          pos: handle.pos + added,
+          tokensGenerated: handle.tokensGenerated + added,
+          stepIndex: handle.stepIndex + stepDelta,
+        }
+      })
+      const stepResults = await this._executeBatchWaveMultiReq(stepHandles)
+      stepDelta += 1
+      remaining = this._recordDrainWaveStep(
+        remaining,
+        stepResults,
+        accumulated,
+        finishReasons,
+      )
+    }
+    if (this._batchMultiReqSlots.size === 0) {
+      this._batchSharedPrefixTokens = []
+    }
+    const results = new Map<string, BatchStepResult<number>>()
+    for (const handle of activeMultiReq) {
+      const tokens = accumulated.get(handle.requestId) ?? []
+      const finishReason = finishReasons.get(handle.requestId) ?? 'stop'
+      results.set(
+        handle.requestId,
+        tokens.length === 0
+          ? { token: this._endoftextTokenId, done: true, finishReason }
+          : { token: tokens[0]!, tokens, done: true, finishReason },
+      )
+    }
+    return results
+  }
+
+  private async _executeMixedActiveMultiReqAndFallback(
+    batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+    activeMultiReq: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
+  ): Promise<ReadonlyArray<BatchStepResult<number>>> {
+    const resultsByRequestId =
+      await this._drainActiveMultiReqSlots(activeMultiReq)
+    const fallbackHandles = batch.filter(
+      handle => !resultsByRequestId.has(handle.requestId),
+    )
+    if (fallbackHandles.length > 0) {
+      const fallbackResults =
+        await this._executeBatchWaveFallback(fallbackHandles)
+      for (let i = 0; i < fallbackHandles.length; i++) {
+        resultsByRequestId.set(
+          fallbackHandles[i]!.requestId,
+          fallbackResults[i]!,
+        )
+      }
+    }
+    return batch.map(handle => resultsByRequestId.get(handle.requestId)!)
+  }
+
   private async _executeBatchWaveFallback(
     batch: ReadonlyArray<BatchSlotHandle<BatchCompletionRequest>>,
   ): Promise<ReadonlyArray<BatchStepResult<number>>> {
     const results: Array<BatchStepResult<number>> = []
     for (const handle of batch) {
-      let state = this._batchFallbackBuffers.get(handle.requestId)
-      if (state === undefined) {
-        const generated = await this.generate(
-          handle.request.tokens,
-          handle.request.count,
-          {},
-        )
-        state = { tokens: generated, cursor: 0 }
-        this._batchFallbackBuffers.set(handle.requestId, state)
+      if (handle.request.signal?.aborted) {
+        results.push({
+          token: this._endoftextTokenId,
+          done: true,
+          finishReason: 'cancelled',
+        })
+        continue
       }
-      const idx = state.cursor
-      if (idx >= state.tokens.length) {
+      let generated: number[]
+      try {
+        generated = await this._generateBatchFallbackRequest(
+          handle.request,
+          handle.requestId,
+        )
+      } catch (error: unknown) {
+        if (
+          error instanceof AdapterError &&
+          error.code === 'client_cancelled' &&
+          handle.request.signal?.aborted
+        ) {
+          results.push({
+            token: this._endoftextTokenId,
+            done: true,
+            finishReason: 'cancelled',
+          })
+          continue
+        }
+        throw error
+      }
+      if (generated.length === 0) {
         results.push({
           token: this._endoftextTokenId,
           done: true,
@@ -4674,16 +4941,15 @@ export class MetalAdapter {
         })
         continue
       }
-      const token = state.tokens[idx]!
-      state.cursor = idx + 1
-      const isStop = this._stopTokenIds.has(token)
-      const isLast = state.cursor >= state.tokens.length
+      const lastToken = generated[generated.length - 1]!
+      const isStop = this._stopTokenIds.has(lastToken)
       results.push({
-        token,
-        done: isStop || isLast,
+        token: generated[0]!,
+        tokens: generated,
+        done: true,
         finishReason: isStop
           ? 'stop'
-          : isLast && state.tokens.length >= handle.request.count
+          : generated.length >= handle.request.count
             ? 'length'
             : 'stop',
       })
@@ -4695,8 +4961,10 @@ export class MetalAdapter {
     handle: BatchSlotHandle<BatchCompletionRequest>,
     reason: 'completed' | 'cancelled' | 'error',
   ): Promise<void> {
-    this._batchFallbackBuffers.delete(handle.requestId)
     this._batchMultiReqSlots.delete(handle.requestId)
+    if (reason !== 'completed') {
+      this._batchRequestCachedTokens.delete(handle.requestId)
+    }
     if (this._batchMultiReqSlots.size === 0) {
       this._batchSharedPrefixTokens = []
     }
@@ -4752,13 +5020,14 @@ export class MetalAdapter {
     const scheduler = this._batchScheduler!
     const startedAt = performance.now()
     const rooflineSeqBefore = this._rooflineSeq
+    const signal = callbacks?.signal
     const validated = validateCompletionBody(body, this._vocabSize)
-    if (callbacks?.signal?.aborted) {
+    if (signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
     }
     const { tokens, promptText, promptOpensThink, diffTrie } =
       await this._tokenizePromptSerialized(validated)
-    if (callbacks?.signal?.aborted) {
+    if (signal?.aborted) {
       throw new AdapterError('Client disconnected', 499, 'client_cancelled')
     }
     const count = resolveCompletionBudget(
@@ -4780,7 +5049,7 @@ export class MetalAdapter {
       isBatched: true,
       onText: callbacks?.onText,
       onTool: callbacks?.onTool,
-      signal: callbacks?.signal,
+      signal,
     }
     const tracker = new CompletionStreamTracker(this, req)
     const inspectEachToken =
@@ -4793,16 +5062,18 @@ export class MetalAdapter {
     const batchReq: BatchCompletionRequest = {
       validated,
       tokens,
+      promptText,
       count,
       promptOpensThink,
       reuseCheckpoint: 0,
       saveCheckpoint: 0,
       diffTrie,
+      signal,
     }
     const runResult = await scheduler.submit(batchReq, {
       startPos: tokens.length,
       maxTokens: count,
-      signal: callbacks?.signal,
+      signal,
       onToken: async token => {
         emittedTokens.push(token)
         if (this._stopTokenIds.has(token)) {
@@ -4815,7 +5086,38 @@ export class MetalAdapter {
         return true
       },
     })
-    return await this._assembleCompletionResult(req, tracker, runResult.tokens)
+    const cachedTokens =
+      this._batchRequestCachedTokens.get(runResult.requestId) ?? 0
+    this._batchRequestCachedTokens.delete(runResult.requestId)
+    const assembledReq: CompletionRequestContext =
+      cachedTokens !== req.reuseCheckpoint
+        ? { ...req, reuseCheckpoint: cachedTokens }
+        : req
+    return await this._assembleBatchedCompletionResult(
+      assembledReq,
+      tracker,
+      runResult.tokens,
+    )
+  }
+
+  private async _assembleBatchedCompletionResult(
+    req: CompletionRequestContext,
+    tracker: CompletionStreamTracker,
+    outputTokens: readonly number[],
+  ): Promise<CompletionResult> {
+    if (req.validated.tools.length === 0) {
+      return await this._assembleCompletionResult(req, tracker, outputTokens)
+    }
+    const parseAcquired = await this.transactionLock.acquire(this.lockTimeoutMs)
+    if (!parseAcquired) {
+      throw new ServerBusyError('The metal guest is busy')
+    }
+    try {
+      await this._ensureActiveTokenizerTemplate(req.validated, req.tokens)
+      return await this._assembleCompletionResult(req, tracker, outputTokens)
+    } finally {
+      this.transactionLock.release()
+    }
   }
 
   private _resolveKvmBin(): string | null {
@@ -7337,7 +7639,12 @@ export class MetalAdapter {
     }
   }
 
-  private _buildSamplerSetup(req: CompletionRequestContext): {
+  private _buildSamplerSetup(
+    req: Pick<
+      CompletionRequestContext,
+      'validated' | 'tokens' | 'count' | 'promptOpensThink'
+    >,
+  ): {
     readonly sampler: Record<string, unknown> | null
     readonly reasoningBudget: number
   } {
@@ -7636,7 +7943,10 @@ export class MetalAdapter {
         : null
     this._pushRooflineRecord({
       inputTokens: req.tokens.length,
-      reusedPrefixTokens: this.prefixCache.lastCachedTokens,
+      reusedPrefixTokens:
+        req.isBatched === true
+          ? req.reuseCheckpoint
+          : this.prefixCache.lastCachedTokens,
       outputTokens: outputTokenCount,
       totalMs,
       ...(decodeTokS !== undefined ? { decodeTokS } : {}),
@@ -7710,7 +8020,10 @@ export class MetalAdapter {
       parsed,
       finishReason,
       toolCalls,
-      cachedTokens: this.prefixCache.lastCachedTokens,
+      cachedTokens:
+        req.isBatched === true
+          ? req.reuseCheckpoint
+          : this.prefixCache.lastCachedTokens,
       ...(proof !== undefined ? { proof } : {}),
     }
   }
