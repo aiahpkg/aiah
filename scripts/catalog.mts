@@ -560,7 +560,7 @@ const BUILTIN_PACKAGE_SCRIPTS: Record<string, BuiltinScriptInfo> = {
     category: 'release',
     action: 'Finish staged release (2FA)',
     description:
-      'Complete a staged release after 2FA: npm:staged, npm:approve, publish:npm resume, release:github, publish:brew, and check:npm-smoke.',
+      'Complete a staged release after 2FA: npm:staged, npm:approve, publish:npm resume (npm + tag + GitHub Release), publish:brew, and check:npm-smoke.',
     tags: ['release', 'finish', '2fa', 'approve', 'npm', 'github', 'brew'],
     supportsJson: true,
     mutates: true,

@@ -87,22 +87,13 @@ export function buildReleaseFinishPlan(
       note: 'Approve pending staged npm releases with interactive 2FA',
     })
   }
-  steps.push(
-    {
-      id: 'publish:npm',
-      command: ['pnpm', 'run', 'publish:npm'],
-      display: 'pnpm run publish:npm',
-      interactive: false,
-      note: 'Resume staged publish journal to finalize npm publish and auto-tag',
-    },
-    {
-      id: 'release:github',
-      command: ['pnpm', 'run', 'release:github', '--', '--tag', tag],
-      display: `pnpm run release:github -- --tag ${tag}`,
-      interactive: false,
-      note: `Dispatch release-github.yml to create immutable GitHub Release ${tag}`,
-    },
-  )
+  steps.push({
+    id: 'publish:npm',
+    command: ['pnpm', 'run', 'publish:npm'],
+    display: 'pnpm run publish:npm',
+    interactive: false,
+    note: `Resume staged publish journal to finalize npm publish, auto-tag ${tag}, and cut the GitHub Release`,
+  })
   if (!options.skipBrew) {
     steps.push({
       id: 'publish:brew',
@@ -219,7 +210,7 @@ export function runReleaseFinish(
 
 export const SCRIPT_META: ScriptMeta = {
   describe:
-    'Complete a staged release after 2FA: check staged releases, approve with 2FA, resume publish:npm, dispatch GitHub Release & Homebrew publish, and run live npm smoke.',
+    'Complete a staged release after 2FA: check staged releases, approve with 2FA, resume publish:npm (npm publish, auto-tag, and GitHub Release), dispatch Homebrew publish, and run live npm smoke.',
   help: [
     'Usage: pnpm run release:finish [--tag <vX.Y.Z>] [--skip-approve] [--skip-brew] [--skip-smoke] [--dry-run] [--json]',
     '',

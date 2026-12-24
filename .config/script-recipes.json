@@ -49,7 +49,7 @@
     {
       "id": "finish-release-after-2fa",
       "title": "Finish release after 2FA",
-      "description": "List and approve pending staged npm packages, resume publish:npm to finalize and auto-tag, dispatch the GitHub Release and Homebrew formula update, and run live npm smoke (or run `pnpm run release:finish`).",
+      "description": "List and approve pending staged npm packages, resume publish:npm (finalize npm, auto-tag, and cut GitHub Release), dispatch the Homebrew formula update, and run live npm smoke (or run `pnpm run release:finish`).",
       "intents": [
         "finish release after 2fa",
         "approve staged npm",
@@ -72,12 +72,7 @@
         {
           "scriptId": "publish:npm",
           "command": "pnpm run publish:npm",
-          "note": "Resume staged publish journal to finalize npm publish and auto-tag release"
-        },
-        {
-          "scriptId": "release:github",
-          "command": "pnpm run release:github",
-          "note": "Dispatch release-github.yml to create the immutable GitHub Release"
+          "note": "Resume staged publish journal to finalize npm publish, auto-tag, and cut the GitHub Release"
         },
         {
           "scriptId": "publish:brew",
