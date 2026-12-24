@@ -31,8 +31,7 @@ export const BOT_ROLE_SPECS: Readonly<Record<BotRole, BotRoleSpec>> = {
     role: 'check',
     slugSuffix: 'check-bot',
     label: 'Check bot',
-    description:
-      'Read-only pre-flight check GitHub App (Administration: Read-only, Variables: Read-only, zero write permissions).',
+    description: 'Checks repo rules before a release.',
     queryPermissions: {
       administration: 'read',
       actions_variables: 'read',
@@ -48,8 +47,7 @@ export const BOT_ROLE_SPECS: Readonly<Record<BotRole, BotRoleSpec>> = {
     role: 'pr',
     slugSuffix: 'pr-bot',
     label: 'PR bot',
-    description:
-      'Least-privilege PR automation GitHub App (Contents: Read and write, Pull requests: Read and write).',
+    description: 'Opens and merges bot pull requests.',
     queryPermissions: {
       contents: 'write',
       pull_requests: 'write',
@@ -65,8 +63,7 @@ export const BOT_ROLE_SPECS: Readonly<Record<BotRole, BotRoleSpec>> = {
     role: 'release',
     slugSuffix: 'release-bot',
     label: 'Release bot',
-    description:
-      'Least-privilege release publishing GitHub App (Contents: Read and write).',
+    description: 'Ships tags, releases, and Homebrew.',
     queryPermissions: {
       contents: 'write',
     },
