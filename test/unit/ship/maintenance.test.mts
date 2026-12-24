@@ -2,6 +2,7 @@ import { expect, it } from 'vitest'
 import {
   confirmedProtection,
   confirmedRulesetProtection,
+  controlFromEnv,
   ciChecks,
   verifyBranchProtection,
   writeEnabled,
@@ -87,7 +88,73 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
   ])
   expect(confirmedRulesetProtection(rules, activeZeroBypass)).toBe(true)
 
-  // Rejects ruleset with any bypass actor or evaluate-only enforcement.
+  // Allows Repository Admin pull_request-only bypass (still blocks direct pushes
+  // and all bots), while rejecting always-bypass, Integration/App, or non-admin actors.
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 5,
+                actor_type: 'RepositoryRole',
+                bypass_mode: 'pull_request',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(true)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 5,
+                actor_type: 'RepositoryRole',
+                bypass_mode: 'always',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+  expect(
+    confirmedRulesetProtection(
+      rules,
+      new Map([
+        [
+          10,
+          {
+            id: 10,
+            enforcement: 'active',
+            bypass_actors: [
+              {
+                actor_id: 6_351_934,
+                actor_type: 'Integration',
+                bypass_mode: 'pull_request',
+              },
+            ],
+          },
+        ],
+      ]),
+    ),
+  ).toBe(false)
+
+  // Rejects ruleset with any other bypass actor or evaluate-only enforcement.
   expect(
     confirmedRulesetProtection(
       rules,
@@ -137,7 +204,8 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
     ),
   ).toBe(true)
 
-  // Fails closed if the backing ruleset cannot be fetched to verify bypass_actors.
+  // Fails closed and reports readable=false if the backing ruleset cannot be
+  // fetched to verify bypass_actors (e.g. github.token lacks administration:read).
   const verification = verifyBranchProtection(
     'example/aiah',
     'main',
@@ -151,7 +219,7 @@ it('verifies active zero-bypass Repository Rulesets and falls back when classic 
   expect(verification).toEqual({
     protected: false,
     source: 'none',
-    readable: true,
+    readable: false,
   })
 
   // Resolves Organization-level rulesets via /orgs/{org}/rulesets/{id}.
@@ -253,4 +321,75 @@ it('normalizes redacted harness feedback into a stable same-repository issue dra
   expect(() => feedbackIssue({ ...input, raw: 'unexpected log' })).toThrow(
     'categorized',
   )
+})
+
+it('reads only SHIP_CHECK_TOKEN in controlFromEnv and verifies ship workflows use read-only check-bot minting', async () => {
+  expect(
+    controlFromEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      SHIP_DEFAULT_BRANCH: 'main',
+      SHIP_CHECK_TOKEN: 'check-bot-token',
+      SHIP_ENABLED: 'true',
+    }),
+  ).toEqual({
+    repo: 'aiahpkg/aiah',
+    branch: 'main',
+    token: 'check-bot-token',
+    enabled: 'true',
+  })
+
+  // Retired static PAT env var is ignored.
+  expect(
+    controlFromEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      SHIP_DEFAULT_BRANCH: 'main',
+      SHIP_CONTROL_TOKEN: 'legacy-pat',
+      SHIP_ENABLED: 'true',
+    }),
+  ).toEqual({
+    repo: 'aiahpkg/aiah',
+    branch: 'main',
+    enabled: 'true',
+  })
+
+  const { readFileSync } = await import('node:fs')
+  const { resolve } = await import('node:path')
+  const expectedCheckSteps: ReadonlyArray<readonly [string, number]> = [
+    ['automation-review.yml', 3],
+    ['ship-merge.yml', 1],
+    ['ship-rehearsal.yml', 1],
+    ['ship-repair.yml', 1],
+  ]
+  for (const [name, expectedCount] of expectedCheckSteps) {
+    const content = readFileSync(resolve('.github/workflows', name), 'utf8')
+    expect(content).not.toContain('AIAH_SHIP_CONTROL_TOKEN')
+    expect(content).not.toContain('SHIP_CONTROL_TOKEN')
+    expect(content).toContain('SHIP_CHECK_TOKEN:')
+
+    // Inspect every individual check-app mint step block to guarantee read-only
+    // least-privilege scoping and exact step coverage per workflow.
+    const stepBlocks = content
+      .split(/\n(?=\s+- )/)
+      .filter(block => /\bid:\s*check-app\b/.test(block))
+    expect(stepBlocks).toHaveLength(expectedCount)
+    for (const block of stepBlocks) {
+      expect(block).toContain("if: vars.AIAH_CHECK_BOT_APP_ID != ''")
+      expect(block).toMatch(
+        /uses:\s*actions\/create-github-app-token@[a-f0-9]{40}/,
+      )
+      expect(block).toContain('app-id: ${{ vars.AIAH_CHECK_BOT_APP_ID }}')
+      expect(block).toContain(
+        'private-key: ${{ secrets.AIAH_CHECK_BOT_PRIVATE_KEY }}',
+      )
+      const permissions = [
+        ...block.matchAll(/^\s*(permission-[a-z-]+):\s*(\S+)/gm),
+      ]
+        .map(([, key, value]) => [key, value])
+        .toSorted(([a], [b]) => a!.localeCompare(b!))
+      expect(permissions).toEqual([
+        ['permission-actions-variables', 'read'],
+        ['permission-administration', 'read'],
+      ])
+    }
+  }
 })

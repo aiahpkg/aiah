@@ -237,7 +237,7 @@ fi
     const env = {
       GH_TOKEN: 'read',
       SHIP_PR_APP_TOKEN: 'bot',
-      SHIP_CONTROL_TOKEN: 'control',
+      SHIP_CHECK_TOKEN: 'control',
       SHIP_ENABLED: 'true',
       SHIP_DEFAULT_BRANCH: 'main',
       GITHUB_REPOSITORY: 'example/aiah',
@@ -361,7 +361,7 @@ esac
       join(bin, 'pnpm'),
       `#!/bin/sh
 set -eu
-test -z "\${GH_TOKEN:-}\${SHIP_PR_APP_TOKEN:-}\${SHIP_CONTROL_TOKEN:-}"
+test -z "\${GH_TOKEN:-}\${SHIP_PR_APP_TOKEN:-}\${SHIP_CHECK_TOKEN:-}"
 case "$*" in
   'install --frozen-lockfile --ignore-scripts') exit 0 ;;
   'run check') exec node --test fallback.test.mts ;;
@@ -376,7 +376,7 @@ esac
       PATH: `${bin}:${process.env.PATH}`,
       GH_TOKEN: 'fixture-read',
       SHIP_PR_APP_TOKEN: 'fixture-write',
-      SHIP_CONTROL_TOKEN: 'fixture-control',
+      SHIP_CHECK_TOKEN: 'fixture-control',
       GITHUB_RUN_ID: '7',
       GITHUB_RUN_ATTEMPT: '1',
     }
@@ -546,7 +546,7 @@ esac
       ...process.env,
       GH_TOKEN: 'fixture-read',
       SHIP_PR_APP_TOKEN: 'fixture-bot',
-      SHIP_CONTROL_TOKEN: 'fixture-control',
+      SHIP_CHECK_TOKEN: 'fixture-control',
       SHIP_ENABLED: 'true',
       SHIP_DEFAULT_BRANCH: 'main',
       GITHUB_REPOSITORY: repo,

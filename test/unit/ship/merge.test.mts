@@ -208,3 +208,29 @@ it('fails closed when GitHub rejects the expected-head guarded mutation', () => 
     ),
   ).toBe(false)
 })
+
+it('reads repository allow_auto_merge using controlToken even when readToken omits admin settings', () => {
+  mockPreflight()
+  const original = execute.getMockImplementation()
+  execute.mockImplementation(
+    (
+      command: string,
+      args: string[],
+      options?: { env?: Record<string, string> },
+    ) => {
+      if (args[1] === `repos/${repo}`) {
+        const ghToken = options?.env?.['GH_TOKEN']
+        return JSON.stringify(
+          ghToken === 'control'
+            ? { default_branch: 'main', allow_auto_merge: true }
+            : { default_branch: 'main' },
+        )
+      }
+      return original?.(command, args)
+    },
+  )
+  expect(
+    requestAutoMerge({ ...config, readToken: 'github-token' }, '/repo')
+      .decision,
+  ).toBe('enabled')
+})

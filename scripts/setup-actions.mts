@@ -108,15 +108,20 @@ const apps =
   target.owner.type === 'Organization'
     ? base + 'organizations/' + target.owner.login + '/settings/apps'
     : base + 'settings/apps'
-for (const role of ['PR', 'RELEASE']) {
+for (const role of ['PR', 'RELEASE', 'CHECK'] as const) {
   const prefix = 'AIAH_' + role + '_BOT'
-  const permissions = role === 'PR' ? 'Contents and Pull requests' : 'Contents'
+  const permissions =
+    role === 'PR'
+      ? 'Contents and Pull requests read and write.'
+      : role === 'RELEASE'
+        ? 'Contents read and write.'
+        : 'Administration and Variables read-only.'
   steps.push(
     [
       apps + '/new',
       `Create @${target.owner.login}/${role.toLowerCase()}-bot. Use the repository URL as homepage, disable webhooks, and choose Only on this account. Grant repository ` +
         permissions +
-        ' read and write. Leave other optional permissions disabled.',
+        ' Leave other optional permissions disabled.',
     ],
     [
       apps,

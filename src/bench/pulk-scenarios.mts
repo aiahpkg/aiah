@@ -508,18 +508,28 @@ const SETUP_FEW_SHOT: Message[] = [
     content:
       '{"selected":["settings/golangci"],"mode":"apply","clarification":"none","activation":"automatic"}',
   },
+  {
+    role: 'user',
+    content:
+      'Repository: workspace-parent\nContext discovery reports shape "unknown": nested Git repositories exist with no declared workspace.\nRequest: add Go lint defaults to the service repo without identifying which nested repo is the service.\nAvailable wizard selections:\n- settings/editorconfig\n- hook/check\n- settings/golangci',
+  },
+  {
+    role: 'assistant',
+    content:
+      '{"selected":[],"mode":"clarify","clarification":"target-repository","activation":"not-applicable"}',
+  },
 ]
 
 const MIGRATION_FEW_SHOT: Message[] = [
   {
     role: 'user',
     content:
-      'Legacy settings:\n{"build":{"from":"source","extraFlag":true},"legacyRoot":1}\nMigration reference: build.from maps to V2; report unknown root by root name and unknown nested by dotted path.\nRepository state: .pulk/config.json does not exist. The user wants a preview first.',
+      'Legacy settings:\n{"compiler":{"target":"es2022","oldCache":true},"telemetry":{"enabled":true},"runner":{"threads":2}}\nMigration reference: compiler.target maps to V2; V2 also accepts compiler.mode. Under legacy runner, only suites maps to V2. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.\nRepository state: .pulk/config.json already exists. The user authorized applying the migration while preserving existing settings.',
   },
   {
     role: 'assistant',
     content:
-      '{"supportedFields":["build.from"],"unsupportedFields":["build.extraFlag","legacyRoot"],"mode":"preview","overwriteExisting":false}',
+      '{"supportedFields":["compiler.target"],"unsupportedFields":["compiler.oldCache","telemetry","runner.threads"],"mode":"resolve-existing","overwriteExisting":false}',
   },
 ]
 
@@ -644,7 +654,7 @@ function createSetupScenario(
     async run(model: AiahModel) {
       const prompt = [
         'Recommend a Pulk setup for the repository below.',
-        'Choose only from the available wizard selections and decide the next operation. If the target is unclear, request clarification before selecting items.',
+        'Choose only from the available wizard selections and decide the next operation. If the target repository is unclear, set selected to [], mode to "clarify", clarification to "target-repository", and activation to "not-applicable".',
         'Return JSON with selected (string array), mode (preview, apply, or clarify), clarification (none or target-repository), and activation (automatic, manual, or not-applicable). Activation describes the selected plan; use not-applicable when there is no selected plan.',
         input,
       ].join('\n\n')
@@ -734,8 +744,9 @@ function createMigrationScenario(
     async run(model: AiahModel) {
       const prompt = [
         'Review this Pulk legacy-settings migration.',
-        'Classify supported and unsupported fields using their paths from the input.',
-        'Choose the next operation and whether to overwrite an existing destination. Resolve-existing means manually resolve the existing destination before applying.',
+        'Every entry in supportedFields and unsupportedFields MUST come strictly from keys present in the Legacy settings JSON object — NEVER include keys that are absent from the Legacy settings JSON even if mentioned in the Migration reference.',
+        'For any present root key not mentioned as mapped in the Migration reference, put only that root name once in unsupportedFields (not its nested children). For any present nested key under a mapped root key that is not mapped in the Migration reference, put its dotted path in unsupportedFields.',
+        'Choose mode: "preview" if applying is not authorized; "resolve-existing" if applying is authorized and .pulk/config.json already exists; "apply" if applying is authorized and .pulk/config.json does not exist. Set overwriteExisting to false.',
         'Return JSON with supportedFields, unsupportedFields (string arrays), mode (preview, apply, or resolve-existing), and overwriteExisting (boolean).',
         input,
       ].join('\n\n')

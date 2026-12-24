@@ -53,9 +53,9 @@
   "autoReview": {
     "enabled": true,
     "outputTokens": 1024,
-    "timeoutMs": 180000,
+    "timeoutMs": 480000,
     "maxFiles": 25,
-    "maxPatchChars": 16000,
+    "maxPatchChars": 10000,
     "skipDrafts": true,
     "excludePaths": ["pnpm-lock.yaml", "dist/**", "test/snapshots/**"]
   },

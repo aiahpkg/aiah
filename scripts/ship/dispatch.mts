@@ -229,7 +229,7 @@ export function runDispatch(
     repo,
     branch,
     token,
-    controlToken: env.SHIP_CONTROL_TOKEN ?? '',
+    controlToken: env.SHIP_CHECK_TOKEN ?? '',
     enabled: env.SHIP_ENABLED,
     weeklyLimit: env.SHIP_WEEKLY_MINUTES,
     reservedMinutes: Number(env.SHIP_RESERVED_MINUTES ?? 40),

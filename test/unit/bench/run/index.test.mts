@@ -39,6 +39,14 @@ describe('benchmark arguments', () => {
     expect(parseArgs(['--mock']).mock).toBe(true)
     expect(parseArgs(['--help']).help).toBe(true)
   })
+  it('strips a leading pnpm -- argument separator', () => {
+    expect(
+      parseArgs(['--', '--backend', 'llama-server', '--scenario', 'pulk']),
+    ).toMatchObject({
+      backend: 'llama-server',
+      scenario: 'pulk',
+    })
+  })
 })
 
 describe('benchmark evidence', () => {

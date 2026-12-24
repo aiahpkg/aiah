@@ -30,13 +30,22 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-project
+      - name: Mint read-only check App token
+        id: check-app
+        if: vars.AIAH_CHECK_BOT_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.AIAH_CHECK_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_CHECK_BOT_PRIVATE_KEY }}
+          permission-administration: read
+          permission-actions-variables: read
       - name: Preflight exact PR and branch safeguards
         id: preflight
         env:
           GITHUB_REPOSITORY: ${{ github.repository }}
           SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
-          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_CHECK_TOKEN: ${{ steps.check-app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           SHIP_PR: ${{ inputs.pr }}
           SHIP_HEAD: ${{ inputs.head }}
@@ -56,7 +65,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           SHIP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SHIP_ENABLED: ${{ vars.AIAH_SHIP_ENABLED }}
-          SHIP_CONTROL_TOKEN: ${{ secrets.AIAH_SHIP_CONTROL_TOKEN }}
+          SHIP_CHECK_TOKEN: ${{ steps.check-app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           GITHUB_APP_TOKEN: ${{ steps.app-token.outputs.token }}
           SHIP_PR: ${{ inputs.pr }}

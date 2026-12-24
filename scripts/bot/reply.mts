@@ -649,8 +649,14 @@ export async function collectPullfrogReviewContext(
         formatted: reviewMod.formatVerifiedFinding(f),
       }),
     )
+    const maxWitnessChars = 600
+    const maxSymbolContextChars = 3000
+    let symbolContextChars = 0
     const symbolContext: string[] = []
     for (const unit of scopedUnits.slice(0, 6)) {
+      if (symbolContextChars >= maxSymbolContextChars) {
+        break
+      }
       const revision = unit.side === 'base' ? changes.base : changes.head
       const symbol = evidenceMod.changedSymbol(
         cwd,
@@ -675,10 +681,21 @@ export async function collectPullfrogReviewContext(
       const header = symbol
         ? `${unit.path}:${unit.line} (symbol: ${symbol})`
         : `${unit.path}:${unit.line}`
-      const excerpts = witnesses.map(
-        w => `  - related ${w.kind} ${w.path}:${w.line}:\n${w.text}`,
-      )
-      symbolContext.push([header, ...excerpts].join('\n'))
+      const excerpts = witnesses.map(w => {
+        const text =
+          w.text.length > maxWitnessChars
+            ? w.text.slice(0, maxWitnessChars) + '\n... [excerpt trimmed]'
+            : w.text
+        return `  - related ${w.kind} ${w.path}:${w.line}:\n${text}`
+      })
+      const entry = [header, ...excerpts].join('\n')
+      const remaining = maxSymbolContextChars - symbolContextChars
+      const bounded =
+        entry.length > remaining
+          ? entry.slice(0, remaining) + '\n... [symbol context trimmed]'
+          : entry
+      symbolContext.push(bounded)
+      symbolContextChars += bounded.length
     }
     return { verifiedFindings, symbolContext }
   } catch {

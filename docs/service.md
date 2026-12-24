@@ -489,9 +489,12 @@ approval of the latest push, human code-owner review, dismissal of stale
 reviews, and the `Check`,
 `Agent client compatibility`, and `llama.cpp server conformance` jobs from
 GitHub Actions. Apply the rules to administrators, disallow force pushes, and
-give the PR bot no bypass. The live gate reads classic branch protection with
-a dedicated read-only `AIAH_SHIP_CONTROL_TOKEN` that can read repository
-administration and Actions variables. Set `AIAH_SHIP_WEEKLY_MINUTES` to the
+give the PR bot no bypass. The live gate reads classic branch protection and
+active zero-bypass repository rulesets by minting a short-lived read-only token
+from the dedicated check bot (`AIAH_CHECK_BOT_APP_ID` /
+`AIAH_CHECK_BOT_PRIVATE_KEY`) scoped only to repository administration
+(`read`) and Actions variables (`read`), with zero write permissions and no
+static PAT. Set `AIAH_SHIP_WEEKLY_MINUTES` to the
 weekly Actions budget and enable the switch after verifying the rules and
 stop behavior in a test repository. Missing or unreadable protection and
 budget data keep writes paused. Set the switch back to false to stop new

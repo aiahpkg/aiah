@@ -124,16 +124,19 @@
 
 ## Setup & Hooks
 
-| Action                       | Command                                 | JSON     | Description                                                                                                                                           |
-| ---------------------------- | --------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Verify local dev environment | `pnpm run doctor`                       | `--json` | Read-only developer environment preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../pulk checkout. |
-| Set up GitHub App bots       | `pnpm run setup:actions`                | `--json` | Walk through least-privilege GitHub App bot setup for an Actions repository.                                                                          |
-| Verify/setup Homebrew tap    | `pnpm run setup:brew`                   | `--json` | Verify or bootstrap Homebrew tap publishing prerequisites (local workflow/scripts, tap repo, publish-brew environment, and GitHub App credentials).   |
-| Set up E2E fixtures          | `pnpm run setup:e2e`                    | `--json` | Provisions the pinned llama.cpp conformance prerequisites.                                                                                            |
-| Enable repo Git hooks        | `pnpm run setup:hooks`                  | `--json` | Configure git core.hooksPath to .git-hooks (pre-commit and pre-push codify guards).                                                                   |
-| Ci conformance setup         | `node scripts/ci/conformance-setup.mts` | `--json` | CI helper for ci.yml llama-cpp-conformance: stage uv, setup e2e fixtures, normalize cache symlinks, and save cache.                                   |
-| Ci setup project             | `node scripts/ci/setup-project.mts`     | `--json` | Composite action helper for .github/actions/setup-project: restore parallel caches, cache pinned Node/pnpm, and install frozen dependencies.          |
-| Clone sparse llama.cpp       | `node scripts/submodule.mts`            | `--json` | Initialize the sparse upstream llama.cpp test submodule.                                                                                              |
+| Action                       | Command                                 | JSON     | Description                                                                                                                                                   |
+| ---------------------------- | --------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Verify local dev environment | `pnpm run doctor`                       | `--json` | Read-only developer environment preflight verifying local node, pnpm vs engines, gh auth, npm auth, git core.hooksPath, and sibling ../pulk checkout.         |
+| Set up GitHub App bots       | `pnpm run setup:actions`                | `--json` | Walk through least-privilege GitHub App bot setup for an Actions repository.                                                                                  |
+| Verify/setup Homebrew tap    | `pnpm run setup:brew`                   | `--json` | Verify or bootstrap Homebrew tap publishing prerequisites (local workflow/scripts, tap repo, publish-brew environment, and GitHub App credentials).           |
+| Set up E2E fixtures          | `pnpm run setup:e2e`                    | `--json` | Provisions the pinned llama.cpp conformance prerequisites.                                                                                                    |
+| Enable repo Git hooks        | `pnpm run setup:hooks`                  | `--json` | Configure git core.hooksPath to .git-hooks (pre-commit and pre-push codify guards).                                                                           |
+| Bot check                    | `node scripts/bot/check.mts`            | `--json` | Register, install, key-generate, and wire the read-only check-bot GitHub App (Administration: Read-only, Variables: Read-only) via OpenCode browse and gh.    |
+| Bot pr                       | `node scripts/bot/pr.mts`               | `--json` | Register, install, key-generate, and wire the least-privilege pr-bot GitHub App (Contents: Read/write, Pull requests: Read/write) via OpenCode browse and gh. |
+| Bot release                  | `node scripts/bot/release.mts`          | `--json` | Register, install, key-generate, and wire the least-privilege release-bot GitHub App (Contents: Read/write) via OpenCode browse and gh.                       |
+| Ci conformance setup         | `node scripts/ci/conformance-setup.mts` | `--json` | CI helper for ci.yml llama-cpp-conformance: stage uv, setup e2e fixtures, normalize cache symlinks, and save cache.                                           |
+| Ci setup project             | `node scripts/ci/setup-project.mts`     | `--json` | Composite action helper for .github/actions/setup-project: restore parallel caches, cache pinned Node/pnpm, and install frozen dependencies.                  |
+| Clone sparse llama.cpp       | `node scripts/submodule.mts`            | `--json` | Initialize the sparse upstream llama.cpp test submodule.                                                                                                      |
 
 ## Script Catalog
 
