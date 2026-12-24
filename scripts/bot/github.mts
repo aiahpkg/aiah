@@ -84,6 +84,20 @@ export interface PostedReplyComment {
   readonly threadKind: BotThreadKind
 }
 
+export interface PullRequestReviewCommentInput {
+  readonly path: string
+  readonly line: number
+  readonly side: 'RIGHT'
+  readonly start_line?: number | undefined
+  readonly start_side?: 'RIGHT' | undefined
+  readonly body: string
+}
+
+export interface CreatedPullRequestReview {
+  readonly id: number
+  readonly htmlUrl?: string | undefined
+}
+
 export interface CiJobSummary {
   readonly id: number
   readonly name: string
@@ -106,6 +120,17 @@ export function formatReplyMarker(
 
 export function isBotReplyBody(body: unknown): boolean {
   return typeof body === 'string' && body.includes(REPLY_MARKER_PREFIX)
+}
+
+export function isBotReplyForMode(
+  body: unknown,
+  mode: Exclude<BotReplyMode, 'interactive'>,
+): boolean {
+  return (
+    typeof body === 'string' &&
+    body.includes(REPLY_MARKER_PREFIX) &&
+    body.includes(`:mode=${mode} -->`)
+  )
 }
 
 export function isBotReplyForSha(
@@ -703,6 +728,44 @@ export class GitHubClient {
     return found
   }
 
+  async findAutoReviewComment(
+    target: ReplyCommentTarget,
+    headSha: string,
+  ): Promise<{
+    alreadyReviewedSha: boolean
+    existingCommentId?: number | undefined
+  }> {
+    let alreadyReviewedSha = false
+    let existingCommentId: number | undefined
+    await this.#scanThreadComments(
+      target,
+      { preferNewestPages: true },
+      comment => {
+        if (
+          SHA_RE.test(headSha) &&
+          isBotReplyForSha(comment.body, headSha, 'auto-review')
+        ) {
+          alreadyReviewedSha = true
+          return true
+        }
+        if (isBotReplyForMode(comment.body, 'auto-review')) {
+          const id = asNum(comment.id)
+          if (
+            id !== undefined &&
+            (existingCommentId === undefined || id > existingCommentId)
+          ) {
+            existingCommentId = id
+          }
+        }
+        return false
+      },
+    )
+    return {
+      alreadyReviewedSha,
+      ...(existingCommentId !== undefined ? { existingCommentId } : {}),
+    }
+  }
+
   #buildCommentsEndpoint(
     target: ReplyCommentTarget,
     options: { sinceIso?: string; preferNewestPages: boolean },
@@ -859,6 +922,31 @@ export class GitHubClient {
     }
   }
 
+  async upsertProgressComment(
+    target: ReplyCommentTarget,
+    body: string,
+    existingCommentId?: number | undefined,
+  ): Promise<PostedReplyComment> {
+    if (existingCommentId !== undefined) {
+      try {
+        await this.updateReplyComment(
+          target.threadKind,
+          existingCommentId,
+          body,
+        )
+        return {
+          id: existingCommentId,
+          threadKind: target.threadKind,
+        }
+      } catch (error) {
+        if (!(error as Error).message.includes('HTTP 404')) {
+          throw error
+        }
+      }
+    }
+    return this.postProgressComment(target, body)
+  }
+
   async updateReplyComment(
     threadKind: BotThreadKind,
     commentId: number,
@@ -869,6 +957,71 @@ export class GitHubClient {
         ? `/repos/${this.repository}/pulls/comments/${commentId}`
         : `/repos/${this.repository}/issues/comments/${commentId}`
     await this.requestJson(apiPath, 'PATCH', { body })
+  }
+
+  async createPullRequestReview(params: {
+    readonly pullNumber: number
+    readonly commitId: string
+    readonly body: string
+    readonly event?: 'COMMENT' | undefined
+    readonly comments: readonly PullRequestReviewCommentInput[]
+  }): Promise<CreatedPullRequestReview> {
+    if (!Number.isSafeInteger(params.pullNumber) || params.pullNumber <= 0) {
+      throw new Error(`Invalid pull request number "${params.pullNumber}"`)
+    }
+    if (!SHA_RE.test(params.commitId)) {
+      throw new Error(`Invalid commit SHA "${params.commitId}" for PR review`)
+    }
+    if (params.comments.length === 0) {
+      throw new Error('Expected at least one inline comment for PR review')
+    }
+    const sanitizedComments = params.comments.map(comment => {
+      if (
+        !comment.path ||
+        !Number.isInteger(comment.line) ||
+        comment.line < 1 ||
+        !comment.body.trim()
+      ) {
+        throw new Error(
+          `Invalid inline review comment for "${comment.path}:${comment.line}"`,
+        )
+      }
+      const hasStart =
+        typeof comment.start_line === 'number' &&
+        Number.isInteger(comment.start_line) &&
+        comment.start_line >= 1 &&
+        comment.start_line < comment.line
+      return {
+        path: comment.path,
+        line: comment.line,
+        side: comment.side,
+        ...(hasStart
+          ? {
+              start_line: comment.start_line,
+              start_side: comment.start_side ?? 'RIGHT',
+            }
+          : {}),
+        body: comment.body,
+      }
+    })
+    const created = await this.requestJson<{
+      id?: unknown
+      html_url?: unknown
+    }>(`/repos/${this.repository}/pulls/${params.pullNumber}/reviews`, 'POST', {
+      commit_id: params.commitId,
+      event: params.event ?? 'COMMENT',
+      body: params.body,
+      comments: sanitizedComments,
+    })
+    const id = asNum(created?.id)
+    if (id === undefined) {
+      throw new Error('GitHub API did not return a pull request review ID')
+    }
+    const htmlUrl = asStr(created?.html_url) || undefined
+    return {
+      id,
+      ...(htmlUrl !== undefined ? { htmlUrl } : {}),
+    }
   }
 
   async listCiJobsForCommit(headSha: string): Promise<CiJobSummary[]> {

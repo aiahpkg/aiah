@@ -41,25 +41,253 @@ export function readGit(
   return result.status === 0 ? result.stdout : undefined
 }
 
-export type ReviewGit = (
+export type ReviewGit = ((
   args: string[],
   maxBuffer: number,
   timeout?: number,
-) => string | undefined
+) => string | undefined) & {
+  readBlobs?: (
+    specs: readonly string[],
+    maxBytes: number,
+    timeout?: number,
+  ) => Map<string, string | undefined> | undefined
+  primeTrees?: (
+    revision: string,
+    paths: readonly string[],
+  ) => Map<string, string> | undefined
+  seedBlobAlias?: (
+    spec: string,
+    content: string | undefined,
+    maxBytes: number,
+    timeout?: number,
+  ) => void
+}
+
+const MAX_REVIEW_GIT_CACHE = 1024
+
+function cacheEntryKey(
+  args: string[],
+  maxBuffer: number,
+  timeout: number,
+): string {
+  return JSON.stringify([maxBuffer, timeout, args])
+}
+
+function selectEligibleBlobSpecs(
+  cwd: string,
+  validSpecs: readonly string[],
+  maxBytes: number,
+  timeout: number,
+): { eligible: string[]; estimatedBytes: number } | undefined {
+  const check = spawnSync(
+    'git',
+    [
+      '--no-replace-objects',
+      'cat-file',
+      '--batch-check=%(objecttype)\t%(objectsize)',
+    ],
+    {
+      cwd,
+      input: validSpecs.join('\n') + '\n',
+      encoding: 'utf8',
+      timeout,
+      maxBuffer: Math.max(256 * 1024, validSpecs.length * 1024),
+      stdio: ['pipe', 'pipe', 'ignore'],
+    },
+  )
+  if (check.status !== 0 || typeof check.stdout !== 'string') {
+    return undefined
+  }
+  const checkLines = check.stdout.endsWith('\n')
+    ? check.stdout.slice(0, -1).split('\n')
+    : check.stdout.split('\n')
+  if (checkLines.length !== validSpecs.length) {
+    return undefined
+  }
+  const eligible: string[] = []
+  let estimatedBytes = 0
+  for (let i = 0; i < validSpecs.length; i++) {
+    const match = /^blob\t(\d+)$/.exec(checkLines[i] ?? '')
+    const size = match ? Number(match[1]) : -1
+    if (Number.isSafeInteger(size) && size >= 0 && size <= maxBytes) {
+      eligible.push(validSpecs[i]!)
+      estimatedBytes += size + 128
+    }
+  }
+  return { eligible, estimatedBytes }
+}
+
+function decodeGitBatchBlobs(
+  buf: Buffer,
+  eligible: readonly string[],
+  maxBytes: number,
+  results: Map<string, string | undefined>,
+): boolean {
+  let offset = 0
+  for (const spec of eligible) {
+    const nl = buf.indexOf(0x0a, offset)
+    if (nl === -1) {
+      return false
+    }
+    const header = buf.subarray(offset, nl).toString('utf8')
+    const match = /^[0-9a-f]+ blob (\d+)$/i.exec(header)
+    const size = match ? Number(match[1]) : -1
+    const start = nl + 1
+    const end = start + size
+    if (
+      !Number.isSafeInteger(size) ||
+      size < 0 ||
+      size > maxBytes ||
+      end > buf.length
+    ) {
+      return false
+    }
+    results.set(spec, buf.subarray(start, end).toString('utf8'))
+    offset = end + 1
+  }
+  return true
+}
+
+export function readGitBlobs(
+  cwd: string,
+  specs: readonly string[],
+  maxBytes: number,
+  timeout = 2000,
+): Map<string, string | undefined> | undefined {
+  const results = new Map<string, string | undefined>()
+  const validSpecs: string[] = []
+  for (const spec of specs) {
+    if (results.has(spec)) {
+      continue
+    }
+    results.set(spec, undefined)
+    if (spec && !/[\r\n\0]/.test(spec)) {
+      validSpecs.push(spec)
+    }
+  }
+  if (validSpecs.length === 0) {
+    return results
+  }
+  const selected = selectEligibleBlobSpecs(cwd, validSpecs, maxBytes, timeout)
+  if (!selected) {
+    return undefined
+  }
+  if (selected.eligible.length === 0) {
+    return results
+  }
+  const batch = spawnSync(
+    'git',
+    ['--no-replace-objects', 'cat-file', '--batch'],
+    {
+      cwd,
+      input: selected.eligible.join('\n') + '\n',
+      timeout: Math.max(timeout, 5000),
+      maxBuffer: Math.max(256 * 1024, selected.estimatedBytes + 64 * 1024),
+      stdio: ['pipe', 'pipe', 'ignore'],
+    },
+  )
+  if (batch.status !== 0 || !Buffer.isBuffer(batch.stdout)) {
+    return undefined
+  }
+  return decodeGitBatchBlobs(batch.stdout, selected.eligible, maxBytes, results)
+    ? results
+    : undefined
+}
 
 export function reviewGit(cwd: string): ReviewGit {
   // Review inputs are immutable revisions. Bound the cache to a single review.
   const cache = new Map<string, string | undefined>()
-  return (args, maxBuffer, timeout = 2000) => {
-    const key = JSON.stringify([maxBuffer, timeout, args])
+  const setCached = (key: string, value: string | undefined) => {
+    if (!cache.has(key) && cache.size >= MAX_REVIEW_GIT_CACHE) {
+      cache.delete(cache.keys().next().value!)
+    }
+    cache.set(key, value)
+  }
+  const read: ReviewGit = (args, maxBuffer, timeout = 2000) => {
+    const key = cacheEntryKey(args, maxBuffer, timeout)
     if (!cache.has(key)) {
-      if (cache.size >= 256) {
-        cache.delete(cache.keys().next().value!)
-      }
-      cache.set(key, readGit(cwd, args, maxBuffer, timeout))
+      setCached(key, readGit(cwd, args, maxBuffer, timeout))
     }
     return cache.get(key)
   }
+  read.readBlobs = (specs, maxBytes, timeout = 2000) => {
+    const out = new Map<string, string | undefined>()
+    const missing: string[] = []
+    for (const spec of specs) {
+      const key = cacheEntryKey(['cat-file', 'blob', spec], maxBytes, timeout)
+      if (cache.has(key)) {
+        out.set(spec, cache.get(key))
+      } else {
+        missing.push(spec)
+      }
+    }
+    if (missing.length > 0) {
+      const fetched = readGitBlobs(cwd, missing, maxBytes, timeout)
+      if (!fetched) {
+        return undefined
+      }
+      for (const [spec, content] of fetched) {
+        const key = cacheEntryKey(['cat-file', 'blob', spec], maxBytes, timeout)
+        setCached(key, content)
+        out.set(spec, content)
+      }
+    }
+    return out
+  }
+  read.primeTrees = (revision, paths) => {
+    const uniquePaths = [
+      ...new Set(paths.filter(p => p.length > 0 && !p.includes('\0'))),
+    ]
+    if (uniquePaths.length === 0) {
+      return new Map<string, string>()
+    }
+    const output = readGit(
+      cwd,
+      ['--literal-pathspecs', 'ls-tree', '-z', revision, '--', ...uniquePaths],
+      Math.max(256 * 1024, uniquePaths.length * 1024),
+      3000,
+    )
+    if (output === undefined) {
+      return undefined
+    }
+    const rawByPath = new Map<string, string>()
+    const blobIds = new Map<string, string>()
+    for (const entry of output.split('\0')) {
+      if (!entry) {
+        continue
+      }
+      const tab = entry.indexOf('\t')
+      if (tab === -1) {
+        continue
+      }
+      const entryPath = entry.slice(tab + 1)
+      rawByPath.set(entryPath, entry + '\0')
+      const blobMatch = /^100(?:644|755) blob ([a-f\d]+)$/.exec(
+        entry.slice(0, tab),
+      )
+      if (blobMatch) {
+        blobIds.set(entryPath, blobMatch[1]!)
+      }
+    }
+    for (const path of uniquePaths) {
+      const key = cacheEntryKey(
+        ['--literal-pathspecs', 'ls-tree', '-z', revision, '--', path],
+        256 * 1024,
+        3000,
+      )
+      setCached(key, rawByPath.get(path) ?? '')
+    }
+    return blobIds
+  }
+  read.seedBlobAlias = (spec, content, maxBytes, timeout = 2000) => {
+    const key = cacheEntryKey(['cat-file', 'blob', spec], maxBytes, timeout)
+    const bounded =
+      content !== undefined && Buffer.byteLength(content) <= maxBytes
+        ? content
+        : undefined
+    setCached(key, bounded)
+  }
+  return read
 }
 
 export function testPath(path: string) {
@@ -404,8 +632,15 @@ export function collectEvidence(
   module: string,
   symbol: string,
 ): Evidence[] {
+  const candidates = paths.slice(0, MAX_EVIDENCE_PATHS)
+  if (candidates.length > 1) {
+    read.readBlobs?.(
+      candidates.map(path => revision + ':' + path),
+      128 * 1024,
+    )
+  }
   const evidence: Evidence[] = []
-  for (const path of paths.slice(0, MAX_EVIDENCE_PATHS)) {
+  for (const path of candidates) {
     const site = evidenceExcerpt(read, revision, path, module, symbol)
     if (site) {
       evidence.push(site)

@@ -137,7 +137,9 @@ Rules for `run-named`:
    - Gives the model five read-only tools (`git_diff`, `git_log`, `git_grep` with `-F`, `read_file` via `git show <sha>:<path>`, and `ci_logs`). No shell or push access.
    - Re-checks the PR head before posting. If a new commit arrived mid-run, the reply shows both the checked SHA and the new head SHA.
    - Updates the single status comment with the final reply. Adds a warning if a check job failed, or an error note if `reply` fails or cancels.
-   - When `autoReview.enabled` is `true`, `gate` tracks auto reviews per `head_sha` with the `:mode=auto-review` marker. That way interactive `/aiah` replies or failed runs never block a real review.
+   - Posts inline PR review comments with GitHub ` ```suggestion ` blocks for bug fixes and `.md` spelling or proofreading fixes on changed lines so people can click **Commit suggestion**.
+   - Writes reviews, replies, and `.md` edits in a pithy style at a 3rd-grade reading level (short sentences and plain words).
+   - When `autoReview.enabled` is `true`, `gate` tracks auto reviews per `head_sha` with the `:mode=auto-review` marker so interactive `/aiah` replies or failed runs never block a real review. On new pushes, it updates that single auto-review comment in place instead of posting a new comment each time.
 
 ## Scoped GitHub Apps and Avatars
 

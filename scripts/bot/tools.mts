@@ -191,6 +191,115 @@ export function getChangedFiles(
   }
 }
 
+export function getRenameSources(
+  cwd: string,
+  baseSha: string,
+  headSha: string,
+): Map<string, string> {
+  assertCommitSha(baseSha, 'base')
+  assertCommitSha(headSha, 'head')
+  const renames = new Map<string, string>()
+  if (baseSha === headSha) {
+    return renames
+  }
+  const res = runGitDiffRange(
+    cwd,
+    ['diff', '--no-ext-diff', '-M', '--name-status', '-z'],
+    baseSha,
+    headSha,
+  )
+  if (res.status !== 0 || !res.stdout) {
+    return renames
+  }
+  const tokens = res.stdout.split('\0')
+  let i = 0
+  while (i < tokens.length) {
+    const status = tokens[i]
+    if (!status) {
+      break
+    }
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const oldPath = tokens[i + 1]
+      const newPath = tokens[i + 2]
+      if (status.startsWith('R') && oldPath && newPath) {
+        renames.set(newPath, oldPath)
+      }
+      i += 3
+    } else {
+      i += 2
+    }
+  }
+  return renames
+}
+
+function execBoundedGitDiff(
+  ctx: BotToolContext,
+  diffArgs: readonly string[],
+  tailArgs: readonly string[],
+): ToolExecutionResult {
+  const res = runGitDiffRange(
+    ctx.cwd,
+    diffArgs,
+    ctx.baseSha,
+    ctx.headSha,
+    tailArgs,
+  )
+  const hitBufferCap = res.errorCode === 'ENOBUFS' && res.stdout.length > 0
+  if (res.status !== 0 && !hitBufferCap) {
+    return {
+      ok: false,
+      output: `git diff failed: ${res.stderr.trim() || 'unknown error'}`,
+      truncated: false,
+    }
+  }
+  const limits = ctx.config.budgets.toolLimits
+  const maxChars =
+    ctx.maxDiffChars !== undefined
+      ? Math.min(limits.maxToolOutputChars, ctx.maxDiffChars)
+      : limits.maxToolOutputChars
+  const diffText =
+    res.stdout.trim() === '' ? '(empty diff)' : res.stdout.replace(/\r?\n$/, '')
+  const bounded = truncateToolOutput(
+    diffText,
+    limits.maxToolOutputLines,
+    maxChars,
+  )
+  return {
+    ok: true,
+    output: bounded.text,
+    truncated: bounded.truncated || hitBufferCap,
+  }
+}
+
+export function getReviewFileDiff(
+  ctx: BotToolContext,
+  filePath: string,
+  renameSource?: string | undefined,
+): ToolExecutionResult {
+  if (!renameSource) {
+    return runGitDiffTool(ctx, { path: filePath })
+  }
+  assertCommitSha(ctx.baseSha, 'base')
+  assertCommitSha(ctx.headSha, 'head')
+  if (!ctx.isPullRequest || ctx.baseSha === ctx.headSha) {
+    return {
+      ok: true,
+      output: 'No pull request diff is available for this thread.',
+      truncated: false,
+    }
+  }
+  const safeNew = validateSafeRepoPath(filePath.trim())
+  const safeOld = validateSafeRepoPath(renameSource.trim())
+  if (safeNew === undefined || safeOld === undefined) {
+    return { ok: false, output: 'Invalid repository path.', truncated: false }
+  }
+  return execBoundedGitDiff(
+    ctx,
+    ['diff', '--no-ext-diff', '--no-color', '-M'],
+    ['--', safeOld, safeNew],
+  )
+}
+
 function runGitDiffTool(
   ctx: BotToolContext,
   args: Record<string, unknown>,
@@ -212,36 +321,11 @@ function runGitDiffTool(
     }
     tailArgs.push('--', safePath)
   }
-  const res = runGitDiffRange(
-    ctx.cwd,
+  return execBoundedGitDiff(
+    ctx,
     ['diff', '--no-ext-diff', '--no-color'],
-    ctx.baseSha,
-    ctx.headSha,
     tailArgs,
   )
-  const hitBufferCap = res.errorCode === 'ENOBUFS' && res.stdout.length > 0
-  if (res.status !== 0 && !hitBufferCap) {
-    return {
-      ok: false,
-      output: `git diff failed: ${res.stderr.trim() || 'unknown error'}`,
-      truncated: false,
-    }
-  }
-  const limits = ctx.config.budgets.toolLimits
-  const maxChars =
-    ctx.maxDiffChars !== undefined
-      ? Math.min(limits.maxToolOutputChars, ctx.maxDiffChars)
-      : limits.maxToolOutputChars
-  const bounded = truncateToolOutput(
-    res.stdout.trimEnd() || '(empty diff)',
-    limits.maxToolOutputLines,
-    maxChars,
-  )
-  return {
-    ok: true,
-    output: bounded.text,
-    truncated: bounded.truncated || hitBufferCap,
-  }
 }
 
 function runGitLogTool(

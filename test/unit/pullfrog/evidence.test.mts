@@ -9,6 +9,8 @@ import {
   pythonRelatedLine,
   findEvidence,
   findEvidenceCandidates,
+  readGitBlobs,
+  reviewGit,
 } from '../../../scripts/pullfrog/review/evidence.mts'
 
 it('finds real tests after search hits that only mention the changed symbol', () => {
@@ -194,3 +196,44 @@ it.each([
     ).toBe(expected)
   },
 )
+
+it('batches blob reads while skipping missing, oversized, and newline-injected specs', () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'aiah-evidence-batch-'))
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+  try {
+    git('init', '-q')
+    writeFileSync(join(cwd, 'utf8.mjs'), 'export const café = "π"\n', 'utf8')
+    writeFileSync(join(cwd, 'large.mjs'), 'x'.repeat(2048), 'utf8')
+    git('add', '.')
+    const rev = git('write-tree')
+    const blobs = readGitBlobs(
+      cwd,
+      [
+        `${rev}:utf8.mjs`,
+        `${rev}:large.mjs`,
+        `${rev}:missing.mjs`,
+        `${rev}:bad\nspec`,
+      ],
+      1024,
+    )
+    expect(blobs?.get(`${rev}:utf8.mjs`)).toBe('export const café = "π"\n')
+    expect(blobs?.get(`${rev}:large.mjs`)).toBeUndefined()
+    expect(blobs?.get(`${rev}:missing.mjs`)).toBeUndefined()
+    expect(blobs?.get(`${rev}:bad\nspec`)).toBeUndefined()
+
+    const read = reviewGit(cwd)
+    const primed = read.primeTrees?.(rev, ['utf8.mjs', 'missing.mjs'])
+    expect(primed?.has('utf8.mjs')).toBe(true)
+    expect(primed?.has('missing.mjs')).toBe(false)
+    expect(
+      read(
+        ['--literal-pathspecs', 'ls-tree', '-z', rev, '--', 'missing.mjs'],
+        256 * 1024,
+        3000,
+      ),
+    ).toBe('')
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})

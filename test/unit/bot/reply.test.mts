@@ -1,5 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -7,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import packageJson from '../../../package.json' with { type: 'json' }
 import { loadBotConfig } from '../../../scripts/bot/config.mts'
 import type { GateRequestPayload } from '../../../scripts/bot/gate.mts'
+import { evaluateGate } from '../../../scripts/bot/gate.mts'
 import {
   GitHubClient,
   isBotReplyBody,
@@ -14,17 +21,32 @@ import {
   resolveBotGitHubToken,
 } from '../../../scripts/bot/github.mts'
 import {
+  annotateDiffWithLineNumbers,
   autoReviewResponseFormat,
+  BOT_INLINE_SUGGESTION_INSTRUCTION,
+  BOT_MARKDOWN_PROOFREAD_INSTRUCTION,
+  BOT_MARKDOWN_STYLE_INSTRUCTION,
+  BOT_WRITING_STYLE_INSTRUCTION,
+  buildInlineReviewComments,
   collectPullfrogReviewContext,
   collectUpstreamFailures,
   filterExcludedPaths,
   formatAutoReviewOutput,
   formatFinalReply,
   formatStructuredTaskOutput,
+  formatSuggestionFence,
   generateBotReply,
+  parseAutoReviewOutput,
+  parseSingleFileDiffHunks,
+  parseSingleFileDiffRightLines,
+  postInlineReviewIfPresent,
   readReplyCliEnv,
 } from '../../../scripts/bot/reply.mts'
-import { countPullRequestCommits } from '../../../scripts/bot/tools.mts'
+import {
+  countPullRequestCommits,
+  getRenameSources,
+  getReviewFileDiff,
+} from '../../../scripts/bot/tools.mts'
 import type { CheckRunResult } from '../../../scripts/bot/run-check.mts'
 import {
   buildTemplatePayload,
@@ -1435,5 +1457,1033 @@ globalThis.fetch = async (input, init) => {
     expect(multiCommitReply.body).toContain(
       'This PR has 2 commits. Keep open PRs to 1 commit',
     )
+  })
+
+  it('builds GitHub inline ```suggestion comments, enforces pithy 3rd-grade style prompts, and posts PR reviews cleanly', async () => {
+    // formatSuggestionFence preserves leading indentation, strips trailing newline, handles empty deletions,
+    // and widens fence length when the suggested Markdown itself contains triple backticks.
+    expect(formatSuggestionFence('  return value ?? 30\r\n')).toBe(
+      '```suggestion\n  return value ?? 30\n```',
+    )
+    expect(formatSuggestionFence('')).toBe('```suggestion\n```')
+    expect(
+      formatSuggestionFence('Run it:\n\n```sh\npnpm run check\n```\n'),
+    ).toBe('````suggestion\nRun it:\n\n```sh\npnpm run check\n```\n````')
+
+    // parseSingleFileDiffHunks tracks per-hunk RIGHT-side ranges and skips pure deletions.
+    const sampleDiff = [
+      'diff --git a/docs/guide.md b/docs/guide.md',
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@ -1,2 +1,3 @@',
+      ' # Guide',
+      '-Old long text.',
+      '+Short line.',
+      '+Second line.',
+      '@@ -20,2 +21,0 @@',
+      '-Deleted line 1',
+      '-Deleted line 2',
+      '@@ -30 +30 @@',
+      '-Old tail',
+      '+New tail',
+    ].join('\n')
+    const hunks = parseSingleFileDiffHunks(sampleDiff)
+    expect(hunks).toEqual([
+      { start: 1, end: 3 },
+      { start: 30, end: 30 },
+    ])
+
+    // buildInlineReviewComments maps valid lines, keeps same-hunk multi-line ranges,
+    // drops cross-hunk startLine safely, skips out-of-diff lines, and deduplicates.
+    const diffMap = new Map([['docs/guide.md', hunks]])
+    const built = buildInlineReviewComments(
+      [
+        {
+          severity: 'medium',
+          path: 'docs/guide.md',
+          symbol: 'Guide',
+          startLine: 2,
+          line: 3,
+          issue: 'Too wordy.',
+          suggestion: 'Use short words.',
+          suggestedCode: 'Keep it short.\nUse plain words.',
+        },
+        {
+          severity: 'low',
+          path: 'docs/guide.md',
+          symbol: 'Guide',
+          startLine: 2,
+          line: 3,
+          issue: 'Duplicate location should be skipped.',
+          suggestion: 'Skip me.',
+        },
+        {
+          severity: 'low',
+          path: 'docs/guide.md',
+          symbol: 'Tail',
+          startLine: 2,
+          line: 30,
+          issue: 'Cross-hunk startLine should collapse to line 30.',
+          suggestion: 'Keep single line.',
+          suggestedCode: 'Clean tail.',
+        },
+        {
+          severity: 'high',
+          path: 'docs/guide.md',
+          symbol: 'Unchanged',
+          line: 15,
+          issue: 'Outside diff hunk so cannot be placed inline.',
+          suggestion: 'Skip inline.',
+        },
+      ],
+      diffMap,
+    )
+    expect(built).toEqual([
+      {
+        path: 'docs/guide.md',
+        start_line: 2,
+        start_side: 'RIGHT',
+        line: 3,
+        side: 'RIGHT',
+        body: '**[medium]** Too wordy.\n\n```suggestion\nKeep it short.\nUse plain words.\n```',
+      },
+      {
+        path: 'docs/guide.md',
+        line: 30,
+        side: 'RIGHT',
+        body: '**[low]** Cross-hunk startLine should collapse to line 30.\n\n```suggestion\nClean tail.\n```',
+      },
+    ])
+
+    // End-to-end auto-review verifies Metal schema interop with startLine + suggestedCode,
+    // pithy 3rd-grade style instructions for reviews & .md changes, and inline PR review posting.
+    let capturedAutoSystem = ''
+    const autoReq: GateRequestPayload = {
+      mode: 'auto-review',
+      command: {
+        kind: 'review',
+        prompt: 'Review',
+        rawRequest: 'review',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 88,
+      title: 'Add error helper',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 988,
+      baseSha,
+      headSha,
+    }
+    const autoOut = await generateBotReply({
+      cwd: tmpDir,
+      request: autoReq,
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '710',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/710',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const validated = validateCompletionBody(body)
+        buildTemplatePayload(
+          validated.messages,
+          validated.responseFormat,
+          validated.tools,
+          validated.toolChoice,
+          validated.parallelToolCalls,
+        )
+        capturedAutoSystem = String(validated.messages[0]?.content ?? '')
+        const payload = {
+          verdict: 'comment',
+          summary: 'Small fix needed in handler.',
+          findings: [
+            {
+              severity: 'medium',
+              path: 'handler.ts',
+              symbol: 'handleError',
+              line: 1,
+              issue: 'Handle empty message.',
+              suggestion: 'Fall back to a short default.',
+              suggestedCode:
+                "export function handleError(err: Error) { return err.message || 'Unknown error' }",
+            },
+          ],
+        }
+        const rawJson = JSON.stringify(payload)
+        expect(
+          parseAndValidateJsonOutput(rawJson, validated.responseFormat!).parsed,
+        ).toEqual(payload)
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: rawJson } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+
+    expect(capturedAutoSystem).toContain(BOT_WRITING_STYLE_INSTRUCTION)
+    expect(capturedAutoSystem).toContain(BOT_MARKDOWN_PROOFREAD_INSTRUCTION)
+    expect(capturedAutoSystem).toContain(BOT_MARKDOWN_STYLE_INSTRUCTION)
+    expect(capturedAutoSystem).toContain('```suggestion')
+    expect(autoOut.body).toContain('```suggestion')
+    expect(autoOut.inlineReviewBody).toBeDefined()
+    expect(isBotReplyBody(autoOut.inlineReviewBody)).toBe(true)
+    const inlineMarker = `<!-- aiah-bot-reply:run=710:sha=${headSha}:mode=auto-review -->`
+    expect(autoOut.inlineReviewComments).toEqual([
+      {
+        path: 'handler.ts',
+        line: 1,
+        side: 'RIGHT',
+        body: `${inlineMarker}\n**[medium]** Handle empty message.\n\n\`\`\`suggestion\nexport function handleError(err: Error) { return err.message || 'Unknown error' }\n\`\`\``,
+      },
+    ])
+    expect(isBotReplyBody(autoOut.inlineReviewComments![0]!.body)).toBe(true)
+
+    // postInlineReviewIfPresent submits a COMMENT PR review with clickable suggestion blocks
+    // and degrades cleanly on GitHub API errors.
+    const postedReviews: Array<Record<string, unknown>> = []
+    const okGh = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'bot-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async (_input, init) => {
+        postedReviews.push(
+          JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        )
+        return new Response(JSON.stringify({ id: 5001 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      },
+    })
+    const createdReview = await postInlineReviewIfPresent(
+      okGh,
+      autoReq,
+      autoOut,
+    )
+    expect(createdReview?.id).toBe(5001)
+    expect(postedReviews).toHaveLength(1)
+    expect(postedReviews[0]).toMatchObject({
+      commit_id: headSha,
+      event: 'COMMENT',
+      comments: autoOut.inlineReviewComments,
+    })
+
+    const warnings: string[] = []
+    const failingGh = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'bot-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async () =>
+        new Response('Unprocessable Entity', { status: 422 }),
+    })
+    expect(
+      await postInlineReviewIfPresent(failingGh, autoReq, autoOut, msg =>
+        warnings.push(msg),
+      ),
+    ).toBeUndefined()
+    expect(warnings[0]).toContain('HTTP 422')
+
+    // Interactive PR prompts also carry the pithy 3rd-grade, .md, and ```suggestion rules.
+    let interactiveSystem = ''
+    await generateBotReply({
+      cwd: tmpDir,
+      request: {
+        ...autoReq,
+        mode: 'interactive',
+        command: {
+          kind: 'review',
+          prompt: 'review README.md',
+          rawRequest: 'review README.md',
+          truncated: false,
+          agentPrefixed: false,
+        },
+      },
+      config,
+      endpoint: 'http://127.0.0.1:8402/v1',
+      runId: '711',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/711',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body)) as {
+          messages: Array<{ content: string }>
+        }
+        interactiveSystem = body.messages[0]?.content ?? ''
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Looks clean.' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(interactiveSystem).toContain(BOT_WRITING_STYLE_INSTRUCTION)
+    expect(interactiveSystem).toContain(BOT_MARKDOWN_PROOFREAD_INSTRUCTION)
+    expect(interactiveSystem).toContain(BOT_MARKDOWN_STYLE_INSTRUCTION)
+    expect(interactiveSystem).toContain(BOT_INLINE_SUGGESTION_INSTRUCTION)
+  })
+
+  it('hardens inline PR suggestions against empty/fenced suggestedCode, webhook self-loops, line-numbered diffs, and renamed files', async () => {
+    // 1. annotateDiffWithLineNumbers prefixes RIGHT-side lines with exact line numbers
+    //    and leaves deleted/header/pure-deletion/no-newline lines unnumbered.
+    const annotated = annotateDiffWithLineNumbers(
+      [
+        'diff --git a/src/a.mts b/src/a.mts',
+        '--- a/src/a.mts',
+        '+++ b/src/a.mts',
+        '@@ -10,3 +10,4 @@ export function f() {',
+        '   const a = 1',
+        '-  const b = 2',
+        '+  const b = 3',
+        '+  const c = 4',
+        '\\ No newline at end of file',
+        '@@ -20,2 +21,0 @@',
+        '-removed 1',
+        '-removed 2',
+      ].join('\n'),
+    )
+    expect(annotated).toBe(
+      [
+        'diff --git a/src/a.mts b/src/a.mts',
+        '--- a/src/a.mts',
+        '+++ b/src/a.mts',
+        '@@ -10,3 +10,4 @@ export function f() {',
+        'L10 |   const a = 1',
+        '    |-  const b = 2',
+        'L11 |+  const b = 3',
+        'L12 |+  const c = 4',
+        '\\ No newline at end of file',
+        '@@ -20,2 +21,0 @@',
+        '-removed 1',
+        '-removed 2',
+      ].join('\n'),
+    )
+
+    // 2. Empty/whitespace suggestedCode falls back to text suggestion instead of emitting a delete block;
+    //    accidental outer ```ts / ```suggestion wrappers are unwrapped; legitimate ```sh in .md is preserved.
+    const parsed = parseAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Found a few small fixes.',
+        findings: [
+          {
+            severity: 'medium',
+            path: 'src/a.mts',
+            symbol: 'f',
+            line: 10,
+            issue: 'Null check missing.',
+            suggestion: 'Guard against null.',
+            suggestedCode: '   \n',
+          },
+          {
+            severity: 'high',
+            path: 'src/a.mts',
+            symbol: 'f',
+            line: 11,
+            issue: 'Wrong default.',
+            suggestion: 'Use nullish coalescing.',
+            suggestedCode: '```ts\n  return value ?? 30\n```',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'CLI',
+            line: 2,
+            issue: 'Fix command.',
+            suggestion: 'Use pnpm run check.',
+            suggestedCode: '```sh\npnpm run check\n```',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Intro',
+            line: 3,
+            issue: 'Keep it short.',
+            suggestion: 'Use plain words.',
+            suggestedCode:
+              '````suggestion\nRun it:\n\n```sh\npnpm test\n```\n````',
+          },
+        ],
+      }),
+    )
+    expect(parsed?.findings[0]?.suggestedCode).toBeUndefined()
+    expect(parsed?.findings[1]?.suggestedCode).toBe('  return value ?? 30')
+    expect(parsed?.findings[2]?.suggestedCode).toBe(
+      '```sh\npnpm run check\n```',
+    )
+    expect(parsed?.findings[3]?.suggestedCode).toBe(
+      'Run it:\n\n```sh\npnpm test\n```',
+    )
+
+    const hunks = new Map([
+      ['src/a.mts', [{ start: 10, end: 12 }]],
+      ['docs/guide.md', [{ start: 1, end: 5 }]],
+    ])
+    const comments = buildInlineReviewComments(parsed!.findings, hunks)
+    expect(comments).toEqual([
+      {
+        path: 'src/a.mts',
+        line: 10,
+        side: 'RIGHT',
+        body: '**[medium]** Null check missing.\n\nGuard against null.',
+      },
+      {
+        path: 'src/a.mts',
+        line: 11,
+        side: 'RIGHT',
+        body: '**[high]** Wrong default.\n\n```suggestion\n  return value ?? 30\n```',
+      },
+      {
+        path: 'docs/guide.md',
+        line: 2,
+        side: 'RIGHT',
+        body: '**[low]** Fix command.\n\n````suggestion\n```sh\npnpm run check\n```\n````',
+      },
+      {
+        path: 'docs/guide.md',
+        line: 3,
+        side: 'RIGHT',
+        body: '**[low]** Keep it short.\n\n````suggestion\nRun it:\n\n```sh\npnpm test\n```\n````',
+      },
+    ])
+
+    // Metal schema rejects empty string for optional suggestedCode (minLength: 1).
+    const validatedReq = validateCompletionBody({
+      messages: [{ role: 'user', content: 'review' }],
+      response_format: autoReviewResponseFormat(),
+    })
+    expect(() =>
+      parseAndValidateJsonOutput(
+        JSON.stringify({
+          verdict: 'comment',
+          summary: 'Check',
+          findings: [
+            {
+              severity: 'low',
+              path: 'src/a.mts',
+              symbol: 'f',
+              line: 1,
+              issue: 'Issue',
+              suggestion: 'Fix',
+              suggestedCode: '',
+            },
+          ],
+        }),
+        validatedReq.responseFormat!,
+      ),
+    ).toThrow()
+
+    // 3. Rename-aware diff + line-number annotations + self-loop guard on inline comments.
+    const renameRepo = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-rename-'))
+    try {
+      git(renameRepo, 'init', '-b', 'main')
+      const lines = Array.from(
+        { length: 30 },
+        (_, i) => `export const v${i + 1} = ${i + 1}`,
+      )
+      writeFileSync(
+        path.join(renameRepo, 'old.ts'),
+        lines.join('\n') + '\n',
+        'utf8',
+      )
+      writeFileSync(
+        path.join(renameRepo, 'plain.ts'),
+        'export const plain = 1\n',
+        'utf8',
+      )
+      git(renameRepo, 'add', '.')
+      git(renameRepo, 'commit', '-m', 'base')
+      const rBase = git(renameRepo, 'rev-parse', 'HEAD')
+
+      git(renameRepo, 'checkout', '-b', 'rename-pr')
+      unlinkSync(path.join(renameRepo, 'old.ts'))
+      unlinkSync(path.join(renameRepo, 'plain.ts'))
+      lines[15] = 'export const v16 = 999'
+      writeFileSync(
+        path.join(renameRepo, 'new.ts'),
+        lines.join('\n') + '\n',
+        'utf8',
+      )
+      writeFileSync(
+        path.join(renameRepo, 'moved.ts'),
+        'export const plain = 1\n',
+        'utf8',
+      )
+      git(renameRepo, 'add', '.')
+      git(renameRepo, 'commit', '-m', 'rename with single edit')
+      const rHead = git(renameRepo, 'rev-parse', 'HEAD')
+      git(renameRepo, 'checkout', 'main')
+
+      const renames = getRenameSources(renameRepo, rBase, rHead)
+      expect(renames.get('new.ts')).toBe('old.ts')
+      expect(renames.get('moved.ts')).toBe('plain.ts')
+
+      let capturedUser = ''
+      const out = await generateBotReply({
+        cwd: renameRepo,
+        request: {
+          mode: 'auto-review',
+          command: {
+            kind: 'review',
+            prompt: 'Review',
+            rawRequest: 'review',
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 99,
+          title: 'Rename files',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 999,
+          baseSha: rBase,
+          headSha: rHead,
+        },
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '712',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/712',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as {
+            messages: Array<{ content: string }>
+          }
+          capturedUser = body.messages[1]?.content ?? ''
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      verdict: 'comment',
+                      summary: 'Check line 16 in new.ts.',
+                      findings: [
+                        {
+                          severity: 'low',
+                          path: 'new.ts',
+                          symbol: 'v5',
+                          line: 5,
+                          issue: 'Untouched line outside GitHub rename hunk.',
+                          suggestion: 'Should be skipped inline.',
+                          suggestedCode: 'export const v5 = 5',
+                        },
+                        {
+                          severity: 'low',
+                          path: 'moved.ts',
+                          symbol: 'plain',
+                          line: 1,
+                          issue: 'Pure rename has no diff hunk.',
+                          suggestion: 'Should be skipped inline.',
+                          suggestedCode: 'export const plain = 2',
+                        },
+                        {
+                          severity: 'medium',
+                          path: 'new.ts',
+                          symbol: 'v16',
+                          line: 16,
+                          issue: 'Use /aiah review hint on magic value.',
+                          suggestion: 'Keep 16.',
+                          suggestedCode:
+                            '// /aiah review note\nexport const v16 = 16',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+
+      // Diff sent to the model carries L16 |+ and does NOT show untouched L1..L5.
+      expect(capturedUser).toContain('L16 |+export const v16 = 999')
+      expect(capturedUser).not.toContain('L5 |')
+      // Only line 16 of new.ts survives inline hunk filtering (line 5 & pure rename moved.ts skipped).
+      expect(out.inlineReviewComments).toHaveLength(1)
+      expect(out.inlineReviewComments![0]!.path).toBe('new.ts')
+      expect(out.inlineReviewComments![0]!.line).toBe(16)
+      expect(isBotReplyBody(out.inlineReviewComments![0]!.body)).toBe(true)
+
+      // Feeding the bot's own inline comment (even though its text mentions `/aiah review`)
+      // back into evaluateGate as a pull_request_review_comment webhook immediately ignores it
+      // with zero GitHub API calls.
+      let ghCalls = 0
+      const gateDecision = await evaluateGate({
+        eventName: 'pull_request_review_comment',
+        payload: {
+          action: 'created',
+          repository: { full_name: 'aiahpkg/aiah', default_branch: 'main' },
+          sender: { login: 'alice', type: 'User' },
+          pull_request: { number: 99, title: 'Rename files', draft: false },
+          comment: {
+            id: 7001,
+            path: 'new.ts',
+            line: 16,
+            body: out.inlineReviewComments![0]!.body,
+          },
+        },
+        config,
+        github: new GitHubClient({
+          repository: 'aiahpkg/aiah',
+          token: 'test-token',
+          apiBaseUrl: 'https://api.github.test',
+          fetchImpl: async () => {
+            ghCalls++
+            throw new Error('Unexpected GitHub API call on bot self-comment')
+          },
+        }),
+        runId: '713',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/713',
+      })
+      expect(gateDecision.shouldRun).toBe(false)
+      expect(gateDecision.reason).toContain(
+        'Ignored comment authored by aiah-bot',
+      )
+      expect(ghCalls).toBe(0)
+    } finally {
+      rmSync(renameRepo, { recursive: true, force: true })
+    }
+  })
+
+  it('wires Markdown (.md) spelling & proofreading inline suggestions, strips diff line-number echoes, and drops no-op suggestion blocks', async () => {
+    // 1. parseSingleFileDiffRightLines maps RIGHT-side line numbers to exact text and skips pure deletions.
+    const mdDiff = [
+      'diff --git a/docs/guide.md b/docs/guide.md',
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@ -1,2 +1,4 @@',
+      ' # Guide',
+      '-Old text.',
+      '+Run pnpm run check befor pushing.',
+      '+This line is already clean.',
+      '+First wordy line.',
+      '@@ -10,2 +12,0 @@',
+      '-Removed 1',
+      '-Removed 2',
+    ].join('\r\n')
+    const rightLines = parseSingleFileDiffRightLines(mdDiff)
+    expect([...rightLines.entries()]).toEqual([
+      [1, '# Guide'],
+      [2, 'Run pnpm run check befor pushing.'],
+      [3, 'This line is already clean.'],
+      [4, 'First wordy line.'],
+    ])
+
+    // 2. stripDiffLineNumberPrefixes cleans accidental L<num> |+ and L<num> |  echoes
+    //    (including inside ```suggestion wrappers) while leaving mismatched line prefixes untouched.
+    const parsedPrefixes = parseAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Fixed typos in docs.',
+        findings: [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            line: 2,
+            issue: 'Fix spelling of before.',
+            suggestion: 'Change befor to before.',
+            suggestedCode: 'L2 |+Run pnpm run check before pushing.',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: '',
+            startLine: 3,
+            line: 4,
+            issue: 'Shorten wording.',
+            suggestion: 'Use plain words.',
+            suggestedCode:
+              '```suggestion\nL3 | This line is already clean.\nL4 |+Keep it short.\n```',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Other',
+            line: 10,
+            issue: 'Preserve literal text when line number does not match.',
+            suggestion: 'Keep text.',
+            suggestedCode: 'L1 | keep literal',
+          },
+        ],
+      }),
+    )
+    expect(parsedPrefixes?.findings[0]?.suggestedCode).toBe(
+      'Run pnpm run check before pushing.',
+    )
+    expect(parsedPrefixes?.findings[1]?.suggestedCode).toBe(
+      'This line is already clean.\nKeep it short.',
+    )
+    expect(parsedPrefixes?.findings[2]?.suggestedCode).toBe('L1 | keep literal')
+
+    // 3. End-to-end auto-review on a `.md` PR posts clickable ```suggestion comments for
+    //    spelling/proofreading fixes and strips no-op suggestedCode identical to the diff.
+    const mdRepo = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-md-'))
+    try {
+      git(mdRepo, 'init', '-b', 'main')
+      writeFileSync(
+        path.join(mdRepo, 'docs.md'),
+        '# Docs\n\nInitial text.\n',
+        'utf8',
+      )
+      git(mdRepo, 'add', '.')
+      git(mdRepo, 'commit', '-m', 'base docs')
+      const mdBase = git(mdRepo, 'rev-parse', 'HEAD')
+
+      git(mdRepo, 'checkout', '-b', 'docs-typo')
+      writeFileSync(
+        path.join(mdRepo, 'docs.md'),
+        [
+          '# Docs',
+          '',
+          'Run `pnpm run check` befor you push.',
+          'This sentence is already fine.',
+          'In order to utilize the tool, run it.',
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+      git(mdRepo, 'add', '.')
+      git(mdRepo, 'commit', '-m', 'docs: add usage guide')
+      const mdHead = git(mdRepo, 'rev-parse', 'HEAD')
+      git(mdRepo, 'checkout', 'main')
+
+      let capturedSystem = ''
+      let capturedUser = ''
+      const out = await generateBotReply({
+        cwd: mdRepo,
+        request: {
+          mode: 'auto-review',
+          command: {
+            kind: 'review',
+            prompt:
+              'Review this pull request for bugs, regressions, edge cases, and Markdown (.md) spelling or proofreading fixes.',
+            rawRequest: 'review',
+            truncated: false,
+            agentPrefixed: false,
+          },
+          isPullRequest: true,
+          number: 105,
+          title: 'docs: add usage guide',
+          actorLogin: 'alice',
+          threadKind: 'issue-comment',
+          replyCommentId: 1005,
+          baseSha: mdBase,
+          headSha: mdHead,
+        },
+        config,
+        endpoint: 'http://127.0.0.1:8402/v1',
+        runId: '720',
+        runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/720',
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          const validated = validateCompletionBody(body)
+          buildTemplatePayload(
+            validated.messages,
+            validated.responseFormat,
+            validated.tools,
+            validated.toolChoice,
+            validated.parallelToolCalls,
+          )
+          capturedSystem = String(validated.messages[0]?.content ?? '')
+          capturedUser = String(validated.messages[1]?.content ?? '')
+          const payload = {
+            verdict: 'comment',
+            summary: 'Found one typo and one wordy line in docs.md.',
+            findings: [
+              {
+                severity: 'low',
+                path: 'docs.md',
+                symbol: 'Docs',
+                line: 3,
+                issue: 'Fix typo: "befor" should be "before".',
+                suggestion: 'Change "befor" to "before".',
+                suggestedCode: 'L3 |+Run `pnpm run check` before you push.',
+              },
+              {
+                severity: 'low',
+                path: 'docs.md',
+                symbol: 'Docs',
+                line: 4,
+                issue: 'No-op suggestion should not emit a suggestion fence.',
+                suggestion: 'Keep as is.',
+                suggestedCode: 'This sentence is already fine.',
+              },
+              {
+                severity: 'low',
+                path: 'docs.md',
+                symbol: '',
+                line: 5,
+                issue: 'Use plain words.',
+                suggestion: 'Say "To use the tool, run it."',
+                suggestedCode: 'To use the tool, run it.',
+              },
+            ],
+          }
+          const rawJson = JSON.stringify(payload)
+          expect(
+            parseAndValidateJsonOutput(rawJson, validated.responseFormat!)
+              .parsed,
+          ).toEqual(payload)
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: rawJson } }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      })
+
+      expect(capturedSystem).toContain(BOT_MARKDOWN_PROOFREAD_INSTRUCTION)
+      expect(capturedSystem).toContain(BOT_MARKDOWN_STYLE_INSTRUCTION)
+      expect(capturedUser).toContain(
+        'L3 |+Run `pnpm run check` befor you push.',
+      )
+      const marker = `<!-- aiah-bot-reply:run=720:sha=${mdHead}:mode=auto-review -->`
+      expect(out.inlineReviewComments).toEqual([
+        {
+          path: 'docs.md',
+          line: 3,
+          side: 'RIGHT',
+          body: `${marker}\n**[low]** Fix typo: "befor" should be "before".\n\n\`\`\`suggestion\nRun \`pnpm run check\` before you push.\n\`\`\``,
+        },
+        {
+          path: 'docs.md',
+          line: 4,
+          side: 'RIGHT',
+          body: `${marker}\n**[low]** No-op suggestion should not emit a suggestion fence.\n\nKeep as is.`,
+        },
+        {
+          path: 'docs.md',
+          line: 5,
+          side: 'RIGHT',
+          body: `${marker}\n**[low]** Use plain words.\n\n\`\`\`suggestion\nTo use the tool, run it.\n\`\`\``,
+        },
+      ])
+      // Top-level summary comment also strips the no-op suggestion fence while keeping real fixes.
+      expect(out.body).toContain(
+        '```suggestion\nRun `pnpm run check` before you push.\n```',
+      )
+      expect(out.body).toContain('```suggestion\nTo use the tool, run it.\n```')
+      expect(out.body).not.toContain(
+        '```suggestion\nThis sentence is already fine.\n```',
+      )
+    } finally {
+      rmSync(mdRepo, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves intentional Markdown blank lines, strips trimmed L<num> | prefixes, guards cross-hunk multi-line suggestions, and keeps trailing blank diff context lines', () => {
+    // 1. Multi-line Markdown suggestions ending with an intentional blank line are not double-stripped,
+    //    and trimmed blank context prefixes ("L2 |") are cleanly removed.
+    const parsed = parseAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Blank-line and prefix edge cases.',
+        findings: [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            startLine: 1,
+            line: 2,
+            issue: 'Keep blank line after heading (prefixed).',
+            suggestion: 'Preserve blank line.',
+            suggestedCode: 'L1 |+# Guide\nL2 |+',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            startLine: 1,
+            line: 2,
+            issue: 'Keep blank line after heading (fenced).',
+            suggestion: 'Preserve blank line.',
+            suggestedCode: '```suggestion\n# Guide\n\n```',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            startLine: 1,
+            line: 2,
+            issue: 'Keep blank line after heading (trailing newline).',
+            suggestion: 'Preserve blank line.',
+            suggestedCode: '# Guide\n\n',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            startLine: 1,
+            line: 3,
+            issue: 'Strip trimmed blank context line prefix.',
+            suggestion: 'Fix typo.',
+            suggestedCode: 'L1 |+# Guide\nL2 |\nL3 |+Fixed typo.',
+          },
+        ],
+      }),
+    )
+    expect(parsed?.findings[0]?.suggestedCode).toBe('# Guide\n')
+    expect(parsed?.findings[1]?.suggestedCode).toBe('# Guide\n')
+    expect(parsed?.findings[2]?.suggestedCode).toBe('# Guide\n')
+    expect(parsed?.findings[3]?.suggestedCode).toBe('# Guide\n\nFixed typo.')
+
+    // 2. isNoOpSuggestedCode distinguishes adding a trailing blank line vs matching an existing blank line,
+    //    and rendering preserves the trailing blank line inside the ```suggestion block.
+    const hunks = new Map([
+      [
+        'docs/guide.md',
+        [
+          { start: 1, end: 3 },
+          { start: 20, end: 20 },
+        ],
+      ],
+    ])
+    const rightLines = new Map([
+      [
+        'docs/guide.md',
+        new Map([
+          [1, '# Guide'],
+          [2, ''],
+          [3, 'Old typo.'],
+          [20, 'Tail line.'],
+        ]),
+      ],
+    ])
+    const built = buildInlineReviewComments(
+      [
+        {
+          severity: 'low',
+          path: 'docs/guide.md',
+          symbol: 'Guide',
+          line: 1,
+          issue: 'Add blank line after heading.',
+          suggestion: 'Add blank line.',
+          suggestedCode: '# Guide\n',
+        },
+        {
+          severity: 'low',
+          path: 'docs/guide.md',
+          symbol: 'Guide',
+          startLine: 1,
+          line: 2,
+          issue: 'Identical heading + blank line is a no-op.',
+          suggestion: 'Keep as is.',
+          suggestedCode: '# Guide\n',
+        },
+        {
+          severity: 'medium',
+          path: 'docs/guide.md',
+          symbol: 'Tail',
+          startLine: 2,
+          line: 20,
+          issue: 'Cross-hunk multi-line replacement must fall back to text.',
+          suggestion: 'Edit lines 2 through 20 manually.',
+          suggestedCode: 'Line 2\nLine 20',
+        },
+      ],
+      hunks,
+      rightLines,
+    )
+    expect(built).toEqual([
+      {
+        path: 'docs/guide.md',
+        line: 1,
+        side: 'RIGHT',
+        body: '**[low]** Add blank line after heading.\n\n```suggestion\n# Guide\n\n```',
+      },
+      {
+        path: 'docs/guide.md',
+        start_line: 1,
+        start_side: 'RIGHT',
+        line: 2,
+        side: 'RIGHT',
+        body: '**[low]** Identical heading + blank line is a no-op.\n\nKeep as is.',
+      },
+      {
+        path: 'docs/guide.md',
+        line: 20,
+        side: 'RIGHT',
+        body: '**[medium]** Cross-hunk multi-line replacement must fall back to text.\n\nEdit lines 2 through 20 manually.',
+      },
+    ])
+
+    // Summary output also preserves the trailing blank line and suppresses the 2-line blank no-op.
+    const summary = formatAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Blank line check.',
+        findings: [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            line: 1,
+            issue: 'Add blank line.',
+            suggestion: 'Insert blank line.',
+            suggestedCode: '# Guide\n\n',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Guide',
+            startLine: 1,
+            line: 2,
+            issue: 'Same two lines.',
+            suggestion: 'No change.',
+            suggestedCode: '# Guide\n\n',
+          },
+        ],
+      }),
+      [],
+      ['docs/guide.md'],
+      rightLines,
+    )
+    expect(summary).toContain('```suggestion\n# Guide\n\n```')
+    expect(summary.match(/```suggestion/g)).toHaveLength(1)
+
+    // 3. getReviewFileDiff preserves a trailing blank context line (" ") at the end of a diff hunk.
+    const blankRepo = mkdtempSync(path.join(os.tmpdir(), 'aiah-bot-blank-'))
+    try {
+      git(blankRepo, 'init', '-b', 'main')
+      writeFileSync(
+        path.join(blankRepo, 'note.md'),
+        '# Note\n\nOld text.\n\n',
+        'utf8',
+      )
+      git(blankRepo, 'add', '.')
+      git(blankRepo, 'commit', '-m', 'base')
+      const bBase = git(blankRepo, 'rev-parse', 'HEAD')
+      git(blankRepo, 'checkout', '-b', 'edit-note')
+      writeFileSync(
+        path.join(blankRepo, 'note.md'),
+        '# Note\n\nNew text.\n\n',
+        'utf8',
+      )
+      git(blankRepo, 'add', '.')
+      git(blankRepo, 'commit', '-m', 'edit')
+      const bHead = git(blankRepo, 'rev-parse', 'HEAD')
+      git(blankRepo, 'checkout', 'main')
+
+      const diffRes = getReviewFileDiff(
+        {
+          cwd: blankRepo,
+          baseSha: bBase,
+          headSha: bHead,
+          isPullRequest: true,
+          config,
+        },
+        'note.md',
+      )
+      expect(diffRes.ok).toBe(true)
+      const parsedLines = parseSingleFileDiffRightLines(diffRes.output)
+      expect([...parsedLines.entries()]).toEqual([
+        [1, '# Note'],
+        [2, ''],
+        [3, 'New text.'],
+        [4, ''],
+      ])
+    } finally {
+      rmSync(blankRepo, { recursive: true, force: true })
+    }
   })
 })

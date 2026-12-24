@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import {
   compareModels,
@@ -32,31 +32,44 @@ it('measures serial AB/BA lanes independently with stable identities', async () 
   expect(runs[1]!.identity).toBe(runs[2]!.identity)
 })
 
-it('scores only independently labeled assertions using the publishable review path', async () => {
-  const cwd = mkdtempSync(join(tmpdir(), 'aiah-precision-'))
-  const git = (...args: string[]) =>
-    execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
-  const commit = () => {
-    git('add', '.')
-    git(
-      '-c',
-      'user.name=Test',
-      '-c',
-      'user.email=test@example.invalid',
-      '-c',
-      'commit.gpgsign=false',
-      'commit',
-      '-qm',
-      'fixture',
-    )
-    return git('rev-parse', 'HEAD')
-  }
-  try {
-    git('init', '-q')
-    const path = 'scope.mjs',
-      test = 'scope.test.mjs'
+describe('scores only independently labeled assertions using the publishable review path', () => {
+  const path = 'scope.mjs'
+  const test = 'scope.test.mjs'
+  const regression = { path, test, line: 4, label: 'regression' as const }
+  const clean = { path, test, line: 5, label: 'clean' as const }
+  const unsupportedPath = 'utilities.ts'
+
+  let cwd = ''
+  let base = ''
+  let head = ''
+  let missedBase = ''
+  let missedHead = ''
+  let changedTestHead = ''
+  let nextHead = ''
+
+  beforeAll(() => {
+    cwd = mkdtempSync(join(tmpdir(), 'aiah-precision-'))
+    const git = (...args: string[]) =>
+      execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    const commit = () => {
+      git('add', '.')
+      git(
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.invalid',
+        '-c',
+        'commit.gpgsign=false',
+        'commit',
+        '-qm',
+        'fixture',
+      )
+      return git('rev-parse', 'HEAD')
+    }
     const write = (file: string, content: string) =>
       writeFileSync(join(cwd, file), content)
+
+    git('init', '-q')
     write(
       path,
       'export function scope(path) {\n  return path.startsWith("/docs/")\n}\n',
@@ -73,14 +86,53 @@ it('scores only independently labeled assertions using the publishable review pa
         '',
       ].join('\n'),
     )
-    const base = commit()
+    base = commit()
     write(
       path,
       'export function scope(path) {\n  return path.startsWith("/docs")\n}\n',
     )
-    const head = commit()
-    const regression = { path, test, line: 4, label: 'regression' }
-    const clean = { path, test, line: 5, label: 'clean' }
+    head = commit()
+
+    // These nearby test files mention the symbol without importing it. They
+    // consume the default discovery slots but cannot provide a proof.
+    for (let index = 0; index < 48; index++) {
+      write(`a${index}-scope.test.mjs`, '// scope\n')
+    }
+    write(
+      path,
+      'export function scope(path) {\n  return path.startsWith("/docs/")\n}\n',
+    )
+    missedBase = commit()
+    write(
+      path,
+      'export function scope(path) {\n  return path.startsWith("/doc")\n}\n',
+    )
+    missedHead = commit()
+    write(
+      test,
+      [
+        "import { test } from 'node:test'",
+        "import assert from 'node:assert/strict'",
+        "import { scope } from './scope.mjs'",
+        "test('boundary', () => { assert.strictEqual(scope('/doc-old'), false) })",
+        "test('inside', () => { assert.strictEqual(scope('/docs/a'), true) })",
+        '',
+      ].join('\n'),
+    )
+    changedTestHead = commit()
+
+    write(unsupportedPath, 'export const mode = "new"\n')
+    write(test, '// Oversized test blob\n' + ' '.repeat(256 * 1024))
+    nextHead = commit()
+  })
+
+  afterAll(() => {
+    if (cwd) {
+      rmSync(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('scores precision, recall, clean replays, and unreviewed assertions', async () => {
     expect(
       await measurePrecision(cwd, [
         { base, head, labels: [regression, { ...clean, line: 6 }] },
@@ -90,6 +142,91 @@ it('scores only independently labeled assertions using the publishable review pa
       replayedCleanLabels: 0,
       gatePassed: false,
     })
+    expect(
+      await measurePrecision(cwd, [
+        { base, head, labels: [regression, clean] },
+      ]),
+    ).toMatchObject({
+      confirmed: 1,
+      falseAlarms: 0,
+      unreviewed: 0,
+      replayedCleanLabels: 1,
+      precision: 1,
+      recall: 1,
+      gatePassed: true,
+      ranges: [
+        {
+          labelOutcomes: [
+            {
+              id: assertionKey(regression),
+              expected: 'regression',
+              replay: 'regression',
+            },
+            {
+              id: assertionKey(clean),
+              expected: 'clean',
+              replay: 'clean',
+            },
+          ],
+        },
+      ],
+    })
+    expect(
+      await measurePrecision(cwd, [
+        { base, head, labels: [regression, { ...clean, line: 9 }] },
+      ]),
+    ).toMatchObject({
+      confirmed: 1,
+      cleanLabels: 1,
+      replayedCleanLabels: 0,
+      gatePassed: false,
+    })
+    expect(
+      await measurePrecision(cwd, [
+        {
+          base,
+          head,
+          labels: [
+            { ...regression, label: 'clean' },
+            { ...clean, label: 'regression' },
+          ],
+        },
+      ]),
+    ).toMatchObject({
+      confirmed: 0,
+      falseAlarms: 1,
+      missed: 1,
+      precision: 0,
+      recall: 0,
+      gatePassed: false,
+      ranges: [
+        {
+          missed: [
+            {
+              ...clean,
+              label: 'regression',
+              testSource: 'unchanged',
+              sourceHunks: 1,
+              replayedHunks: 1,
+              sourceAbstentionReasons: [],
+            },
+          ],
+        },
+      ],
+    })
+    expect(
+      await measurePrecision(cwd, [{ base, head, labels: [] }]),
+    ).toMatchObject({
+      confirmed: 0,
+      falseAlarms: 0,
+      unreviewed: 1,
+      precision: null,
+      recall: null,
+      gatePassed: false,
+    })
+  })
+
+  it('compares unmodified and adapter model proposals and traces unlocated claims', async () => {
     const request = vi.fn<typeof fetch>(async (input, init) => {
       if (String(input).endsWith('/input_tokens')) {
         return Response.json({ input_tokens: 700 })
@@ -175,35 +312,6 @@ it('scores only independently labeled assertions using the publishable review pa
     })
     expect(
       await measurePrecision(cwd, [
-        { base, head, labels: [regression, clean] },
-      ]),
-    ).toMatchObject({
-      confirmed: 1,
-      falseAlarms: 0,
-      unreviewed: 0,
-      replayedCleanLabels: 1,
-      precision: 1,
-      recall: 1,
-      gatePassed: true,
-      ranges: [
-        {
-          labelOutcomes: [
-            {
-              id: assertionKey(regression),
-              expected: 'regression',
-              replay: 'regression',
-            },
-            {
-              id: assertionKey(clean),
-              expected: 'clean',
-              replay: 'clean',
-            },
-          ],
-        },
-      ],
-    })
-    expect(
-      await measurePrecision(cwd, [
         {
           base,
           head,
@@ -229,87 +337,9 @@ it('scores only independently labeled assertions using the publishable review pa
         },
       ],
     })
-    expect(
-      await measurePrecision(cwd, [
-        { base, head, labels: [regression, { ...clean, line: 9 }] },
-      ]),
-    ).toMatchObject({
-      confirmed: 1,
-      cleanLabels: 1,
-      replayedCleanLabels: 0,
-      gatePassed: false,
-    })
-    expect(
-      await measurePrecision(cwd, [
-        {
-          base,
-          head,
-          labels: [
-            { ...regression, label: 'clean' },
-            { ...clean, label: 'regression' },
-          ],
-        },
-      ]),
-    ).toMatchObject({
-      confirmed: 0,
-      falseAlarms: 1,
-      missed: 1,
-      precision: 0,
-      recall: 0,
-      gatePassed: false,
-      ranges: [
-        {
-          missed: [
-            {
-              ...clean,
-              label: 'regression',
-              testSource: 'unchanged',
-              sourceHunks: 1,
-              replayedHunks: 1,
-              sourceAbstentionReasons: [],
-            },
-          ],
-        },
-      ],
-    })
-    expect(
-      await measurePrecision(cwd, [{ base, head, labels: [] }]),
-    ).toMatchObject({
-      confirmed: 0,
-      falseAlarms: 0,
-      unreviewed: 1,
-      precision: null,
-      recall: null,
-      gatePassed: false,
-    })
+  })
 
-    // These nearby test files mention the symbol without importing it. They
-    // consume the default discovery slots but cannot provide a proof.
-    for (let index = 0; index < 48; index++) {
-      write(`a${index}-scope.test.mjs`, '// scope\n')
-    }
-    write(
-      path,
-      'export function scope(path) {\n  return path.startsWith("/docs/")\n}\n',
-    )
-    const missedBase = commit()
-    write(
-      path,
-      'export function scope(path) {\n  return path.startsWith("/doc")\n}\n',
-    )
-    const missedHead = commit()
-    write(
-      test,
-      [
-        "import { test } from 'node:test'",
-        "import assert from 'node:assert/strict'",
-        "import { scope } from './scope.mjs'",
-        "test('boundary', () => { assert.strictEqual(scope('/doc-old'), false) })",
-        "test('inside', () => { assert.strictEqual(scope('/docs/a'), true) })",
-        '',
-      ].join('\n'),
-    )
-    const changedTestHead = commit()
+  it('tracks replayable baseline misses across saturated discovery slots and mixed adapter claims', async () => {
     expect(
       await measurePrecision(cwd, [
         {
@@ -370,11 +400,9 @@ it('scores only independently labeled assertions using the publishable review pa
         },
       ],
     })
+  })
 
-    const unsupportedPath = 'utilities.ts'
-    write(unsupportedPath, 'export const mode = "new"\n')
-    write(test, '// Oversized test blob\n' + ' '.repeat(256 * 1024))
-    const nextHead = commit()
+  it('records abstention reasons for unsupported module formats and unavailable tests', async () => {
     expect(
       await measurePrecision(cwd, [
         {
@@ -403,9 +431,7 @@ it('scores only independently labeled assertions using the publishable review pa
         },
       ],
     })
-  } finally {
-    rmSync(cwd, { recursive: true, force: true })
-  }
+  })
 })
 
 it('accepts only a regression with a concrete assertion location', () => {

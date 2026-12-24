@@ -355,6 +355,59 @@ export function shadowInspectionHunks(
   return [...original.slice(0, limit - supplemental.length), ...supplemental]
 }
 
+function primeRevisionBlobAliases(
+  read: ReviewGit,
+  revision: string,
+  blobIdsByPath: ReadonlyMap<string, string> | undefined,
+  fetched: ReadonlyMap<string, string | undefined>,
+): void {
+  if (!blobIdsByPath) {
+    return
+  }
+  for (const [path, id] of blobIdsByPath) {
+    read.seedBlobAlias?.(`${revision}:${path}`, fetched.get(id), 128 * 1024)
+  }
+}
+
+function primeChangeBlobs(
+  read: ReviewGit,
+  base: string,
+  head: string,
+  textPaths: readonly string[],
+): void {
+  if (textPaths.length === 0) {
+    return
+  }
+  const baseBlobs = read.primeTrees?.(base, textPaths)
+  const headBlobs = read.primeTrees?.(head, textPaths)
+  const blobIds = new Set<string>([
+    ...(baseBlobs?.values() ?? []),
+    ...(headBlobs?.values() ?? []),
+  ])
+  if (blobIds.size === 0) {
+    return
+  }
+  const fetched = read.readBlobs?.([...blobIds], 256 * 1024, 3000)
+  if (!fetched) {
+    return
+  }
+  primeRevisionBlobAliases(read, head, headBlobs, fetched)
+  primeRevisionBlobAliases(read, base, baseBlobs, fetched)
+}
+
+function parseNumstatRecords(records: readonly string[]): Array<{
+  added: string
+  path: string
+}> {
+  return records.slice(0, MAX_FILES).map(record => {
+    const [, added, , path] = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record) ?? []
+    if (!path || !added) {
+      throw new Error('Unexpected Git numstat output.')
+    }
+    return { added, path }
+  })
+}
+
 export async function readChanges(cwd: string, range: Range) {
   for (const id of [range.base, range.head]) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(id)) {
@@ -378,11 +431,14 @@ export async function readChanges(cwd: string, range: Range) {
   const verificationUnits: ReviewUnit[] = []
   const gaps: string[] = []
   const read = reviewGit(cwd)
-  for (const record of records.slice(0, MAX_FILES)) {
-    const [, added, , path] = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(record) ?? []
-    if (!path) {
-      throw new Error('Unexpected Git numstat output.')
-    }
+  const parsedRecords = parseNumstatRecords(records)
+  primeChangeBlobs(
+    read,
+    base,
+    range.head,
+    parsedRecords.filter(row => row.added !== '-').map(row => row.path),
+  )
+  for (const { added, path } of parsedRecords) {
     const label = JSON.stringify(path)
     if (added === '-') {
       gaps.push(label + ' (binary change)')

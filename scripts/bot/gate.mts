@@ -182,7 +182,7 @@ function resolveCommandForEvent(
       command: {
         kind: 'review',
         prompt:
-          'Review this pull request for bugs, regressions, and edge cases.',
+          'Review this pull request for bugs, regressions, edge cases, and Markdown (.md) spelling or proofreading fixes.',
         rawRequest: 'review',
         truncated: false,
         agentPrefixed: false,
@@ -289,18 +289,16 @@ export async function evaluateGate(
       ? { replyToCommentId: event.replyToCommentId }
       : {}),
   }
+  let existingAutoReviewCommentId: number | undefined
   if (resolved.mode === 'auto-review') {
-    const alreadyReviewed = await github.hasBotReplyForSha(
-      target,
-      shas.headSha,
-      'auto-review',
-    )
-    if (alreadyReviewed) {
+    const existing = await github.findAutoReviewComment(target, shas.headSha)
+    if (existing.alreadyReviewedSha) {
       return {
         shouldRun: false,
         reason: `Skipped automatic review: commit ${shas.headSha.slice(0, 12)} was already reviewed.`,
       }
     }
+    existingAutoReviewCommentId = existing.existingCommentId
   }
 
   const rateLimit = await github.checkThreadRateLimit(
@@ -333,7 +331,7 @@ export async function evaluateGate(
     }
   }
 
-  const progress = await github.postProgressComment(
+  const progress = await github.upsertProgressComment(
     target,
     buildProgressBody(
       runId,
@@ -342,6 +340,7 @@ export async function evaluateGate(
       describeCommand(resolved.mode, resolved.command),
       resolved.mode,
     ),
+    existingAutoReviewCommentId,
   )
 
   const plan = resolveChecksPlan(event, resolved.command)

@@ -467,6 +467,111 @@ describe('aiah-bot GitHub event normalization and gate', () => {
       `<!-- aiah-bot-reply:run=202:sha=${HEAD_SHA}:mode=auto-review -->`,
     )
 
+    // Pushing a new commit updates the single existing auto-review comment in place (PATCH, no POST).
+    const olderSha = '9'.repeat(40)
+    const updateMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/55': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Auto review PR',
+        body: 'Refactors error handling.',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/auto',
+          repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/55/comments': () => [
+        {
+          id: 80,
+          body: `${formatReplyMarker('180', olderSha, 'auto-review')}\nOld auto review.`,
+          created_at: '2026-12-17T00:10:00Z',
+        },
+        {
+          id: 85,
+          body: `${formatReplyMarker('185', olderSha, 'auto-review')}\nNewer auto review.`,
+          created_at: '2026-12-17T00:30:00Z',
+        },
+        {
+          id: 88,
+          body: `${formatReplyMarker('188', olderSha)}\nInteractive reply.`,
+          created_at: '2026-12-17T00:40:00Z',
+        },
+      ],
+      'PATCH /repos/aiahpkg/aiah/issues/comments/85': () => ({ id: 85 }),
+    })
+    const syncDecision = await evaluateGate({
+      eventName: 'pull_request',
+      payload: { ...basePrPayload, action: 'synchronize' },
+      config: autoConfig,
+      github: updateMock.client,
+      runId: '205',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/205',
+    })
+    expect(syncDecision.shouldRun).toBe(true)
+    if (syncDecision.shouldRun) {
+      expect(syncDecision.request.replyCommentId).toBe(85)
+    }
+    expect(updateMock.calls.some(c => c.method === 'POST')).toBe(false)
+    const patchCall = updateMock.calls.find(c => c.method === 'PATCH')
+    expect(patchCall?.path).toBe('/repos/aiahpkg/aiah/issues/comments/85')
+    expect((patchCall?.body as { body?: string })?.body).toContain(
+      `<!-- aiah-bot-reply:run=205:sha=${HEAD_SHA}:mode=auto-review -->`,
+    )
+
+    // If the existing auto-review comment was deleted (PATCH 404), fall back to POST.
+    const fallbackMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/55': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Auto review PR',
+        body: 'Refactors error handling.',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/auto',
+          repo: { id: 1, full_name: 'aiahpkg/aiah', fork: false },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/55/comments': () => [
+        {
+          id: 85,
+          body: `${formatReplyMarker('185', olderSha, 'auto-review')}\nDeleted comment.`,
+          created_at: '2026-12-17T00:30:00Z',
+        },
+      ],
+      'POST /repos/aiahpkg/aiah/issues/55/comments': () => ({ id: 99 }),
+    })
+    const fallbackDecision = await evaluateGate({
+      eventName: 'pull_request',
+      payload: { ...basePrPayload, action: 'synchronize' },
+      config: autoConfig,
+      github: fallbackMock.client,
+      runId: '206',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/206',
+    })
+    expect(fallbackDecision.shouldRun).toBe(true)
+    if (fallbackDecision.shouldRun) {
+      expect(fallbackDecision.request.replyCommentId).toBe(99)
+    }
+    expect(fallbackMock.calls.some(c => c.method === 'PATCH')).toBe(true)
+    expect(fallbackMock.calls.some(c => c.method === 'POST')).toBe(true)
+
     // Oversized inline diff_hunk is bounded so request_json never overflows env limits (E2BIG).
     const hugeHunk = 'x'.repeat(200_000) + '\n+const tailMarker = true'
     const boundedInline = normalizeGitHubEvent('pull_request_review_comment', {
@@ -756,5 +861,121 @@ globalThis.fetch = async (input, init) => {
     } finally {
       rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('posts inline PR review comments via createPullRequestReview and validates inputs', async () => {
+    const requests: Array<{
+      url: string
+      method: string
+      body: Record<string, unknown>
+    }> = []
+    const client = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'bot-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async (input, init) => {
+        requests.push({
+          url: String(input),
+          method: init?.method ?? 'GET',
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<
+            string,
+            unknown
+          >,
+        })
+        return new Response(
+          JSON.stringify({
+            id: 4041,
+            html_url:
+              'https://github.com/aiahpkg/aiah/pull/42#pullrequestreview-4041',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+
+    const created = await client.createPullRequestReview({
+      pullNumber: 42,
+      commitId: HEAD_SHA,
+      body: 'Inline ideas from Aiah.',
+      comments: [
+        {
+          path: 'src/index.mts',
+          start_line: 10,
+          start_side: 'RIGHT',
+          line: 12,
+          side: 'RIGHT',
+          body: 'Fix zero check.\n\n```suggestion\n  return value ?? 30\n```',
+        },
+        {
+          path: 'README.md',
+          line: 3,
+          side: 'RIGHT',
+          body: 'Make this shorter.\n\n```suggestion\nRun `pnpm run check`.\n```',
+        },
+      ],
+    })
+    expect(created).toEqual({
+      id: 4041,
+      htmlUrl: 'https://github.com/aiahpkg/aiah/pull/42#pullrequestreview-4041',
+    })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.method).toBe('POST')
+    expect(requests[0]!.url).toBe(
+      'https://api.github.test/repos/aiahpkg/aiah/pulls/42/reviews',
+    )
+    expect(requests[0]!.body).toEqual({
+      commit_id: HEAD_SHA,
+      event: 'COMMENT',
+      body: 'Inline ideas from Aiah.',
+      comments: [
+        {
+          path: 'src/index.mts',
+          start_line: 10,
+          start_side: 'RIGHT',
+          line: 12,
+          side: 'RIGHT',
+          body: 'Fix zero check.\n\n```suggestion\n  return value ?? 30\n```',
+        },
+        {
+          path: 'README.md',
+          line: 3,
+          side: 'RIGHT',
+          body: 'Make this shorter.\n\n```suggestion\nRun `pnpm run check`.\n```',
+        },
+      ],
+    })
+
+    await expect(
+      client.createPullRequestReview({
+        pullNumber: 0,
+        commitId: HEAD_SHA,
+        body: 'x',
+        comments: [{ path: 'a.ts', line: 1, side: 'RIGHT', body: 'hi' }],
+      }),
+    ).rejects.toThrow(/Invalid pull request number/)
+    await expect(
+      client.createPullRequestReview({
+        pullNumber: 42,
+        commitId: 'not-a-sha',
+        body: 'x',
+        comments: [{ path: 'a.ts', line: 1, side: 'RIGHT', body: 'hi' }],
+      }),
+    ).rejects.toThrow(/Invalid commit SHA/)
+    await expect(
+      client.createPullRequestReview({
+        pullNumber: 42,
+        commitId: HEAD_SHA,
+        body: 'x',
+        comments: [],
+      }),
+    ).rejects.toThrow(/at least one inline comment/)
+    await expect(
+      client.createPullRequestReview({
+        pullNumber: 42,
+        commitId: HEAD_SHA,
+        body: 'x',
+        comments: [{ path: 'a.ts', line: 0, side: 'RIGHT', body: 'hi' }],
+      }),
+    ).rejects.toThrow(/Invalid inline review comment/)
   })
 })
