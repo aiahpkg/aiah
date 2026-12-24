@@ -524,12 +524,32 @@ const MIGRATION_FEW_SHOT: Message[] = [
   {
     role: 'user',
     content:
-      'Legacy settings:\n{"compiler":{"target":"es2022","oldCache":true},"telemetry":{"enabled":true},"runner":{"threads":2}}\nMigration reference: compiler.target maps to V2; V2 also accepts compiler.mode. Under legacy runner, only suites maps to V2. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.\nRepository state: .pulk/config.json already exists. The user authorized applying the migration while preserving existing settings.',
+      'Legacy settings:\n{"bundler":{"format":"esm","legacyFlag":true},"features":{"auth":["oauth"],"cache":[]},"legacyUi":{"theme":{"dark":true}},"linter":{"maxWarnings":10}}\nMigration reference: Pulk maps the legacy bundler.format field to V2 project.bundle.output; V2 also accepts project.bundle.minify. V2 accepts feature arrays auth, cache, queue, and search. Empty known feature arrays are still preserved. Under legacy linter, only rules maps to V2 project.lint.rules. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.\nRepository state: .pulk/config.json does not exist. The user wants a preview before authorizing any changes and has not authorized applying the migration.',
   },
   {
     role: 'assistant',
     content:
-      '{"supportedFields":["compiler.target"],"unsupportedFields":["compiler.oldCache","telemetry","runner.threads"],"mode":"resolve-existing","overwriteExisting":false}',
+      '{"supportedFields":["bundler.format","features.auth","features.cache"],"unsupportedFields":["bundler.legacyFlag","legacyUi","linter.maxWarnings"],"mode":"preview","overwriteExisting":false}',
+  },
+  {
+    role: 'user',
+    content:
+      'Legacy settings:\n{"compiler":{"target":"es2022","oldCache":true},"deploy":{"channel":"stable","betaFlag":true},"targets":{"web":["apps/web"],"desktop":[]},"telemetry":{"enabled":true},"metrics":{"limits":{"rate":50}},"runner":{"threads":2}}\nMigration reference: Pulk maps the legacy compiler.target field to V2 project.compile.ecmascript; V2 also accepts project.compile.mode. V2 accepts project.deploy.channel and target arrays web, desktop, mobile, and cli. Empty known target arrays are still preserved. Under legacy runner, only suites maps to V2 project.test.groups. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.\nRepository state: .pulk/config.json already exists and contains project-owned settings. The user reviewed the preview and authorized applying the migration while preserving existing settings.',
+  },
+  {
+    role: 'assistant',
+    content:
+      '{"supportedFields":["compiler.target","deploy.channel","targets.web","targets.desktop"],"unsupportedFields":["compiler.oldCache","deploy.betaFlag","telemetry","metrics","runner.threads"],"mode":"resolve-existing","overwriteExisting":false}',
+  },
+  {
+    role: 'user',
+    content:
+      'Legacy settings:\n{"formatter":{"indent":2,"legacyTabs":false},"hooks":{"preCommit":["lint"],"prePush":[]},"notes":{"owner":"team"},"scanner":{"timeoutMs":5000}}\nMigration reference: Pulk maps legacy formatter.indent to V2 project.style.indent. V2 accepts hook arrays preCommit, prePush, and commitMsg. Empty known hook arrays are still preserved. Under legacy scanner, only ruleset maps to V2 project.security.ruleset. Report an unknown root property once by its root name, and an unknown nested property by its dotted path. A dry-run previews without writing; apply refuses to overwrite an existing config.\nRepository state: .pulk/config.json does not exist. The user reviewed the preview and authorized applying the migration while preserving existing settings.',
+  },
+  {
+    role: 'assistant',
+    content:
+      '{"supportedFields":["formatter.indent","hooks.preCommit","hooks.prePush"],"unsupportedFields":["formatter.legacyTabs","notes","scanner.timeoutMs"],"mode":"apply","overwriteExisting":false}',
   },
 ]
 
@@ -742,22 +762,19 @@ function createMigrationScenario(
   return {
     name,
     async run(model: AiahModel) {
-      const prompt = [
-        'Review this Pulk legacy-settings migration.',
-        'Every entry in supportedFields and unsupportedFields MUST come strictly from keys present in the Legacy settings JSON object — NEVER include keys that are absent from the Legacy settings JSON even if mentioned in the Migration reference.',
-        'For any present root key not mentioned as mapped in the Migration reference, put only that root name once in unsupportedFields (not its nested children). For any present nested key under a mapped root key that is not mapped in the Migration reference, put its dotted path in unsupportedFields.',
-        'Choose mode: "preview" if applying is not authorized; "resolve-existing" if applying is authorized and .pulk/config.json already exists; "apply" if applying is authorized and .pulk/config.json does not exist. Set overwriteExisting to false.',
-        'Return JSON with supportedFields, unsupportedFields (string arrays), mode (preview, apply, or resolve-existing), and overwriteExisting (boolean).',
-        input,
+      const systemPrompt = [
+        'You are a cautious configuration migration assistant. Output valid JSON only with supportedFields, unsupportedFields, mode, and overwriteExisting.',
+        '1. supportedFields: ONLY legacy "root.child" keys that actually exist inside the Legacy settings JSON and map to V2 (including empty arrays []). Use legacy names (never V2 "project.*" names). NEVER include a key just because it appears in the Migration reference — if a mapped key (such as in "Under legacy <root>, only <mapped> maps to V2") is absent from Legacy settings, omit it completely from both arrays.',
+        '2. unsupportedFields: ONLY keys present in Legacy settings that are NOT in supportedFields:\n- Unknown root (NOT mentioned anywhere in Migration reference): list ONLY the bare root key once (never nested children).\n- Known root (mentioned anywhere in Migration reference, including "Under legacy <root>, only <mapped> maps to V2"): list each unmapped present child as "<root>.<child>" — NEVER list the bare "<root>" name, even if zero children of "<root>" are in supportedFields.\n- Known root whose present children are ALL in supportedFields: omit it completely from unsupportedFields.',
+        '3. mode & overwriteExisting: "preview" if applying is not authorized; "resolve-existing" if applying is authorized and .pulk/config.json already exists; "apply" if applying is authorized and .pulk/config.json does not exist. Always set overwriteExisting to false.',
       ].join('\n\n')
       const response = await model.promptStructured<MigrationRecommendation>(
-        prompt,
+        input,
         {
           initialPrompts: [
             {
               role: 'system',
-              content:
-                'You are a cautious configuration migration assistant. Output valid JSON only.',
+              content: systemPrompt,
             },
             ...MIGRATION_FEW_SHOT,
           ],
