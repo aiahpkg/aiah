@@ -57,9 +57,20 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
+      - name: Mint Aiah Bot App token
+        id: bot-app
+        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AIAH_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_BOT_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
       - name: Evaluate trigger, access, rate limit, and pin SHAs
         id: gate
         env:
+          AIAH_BOT_TOKEN: ${{ steps.bot-app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
         run: node scripts/bot/gate.mts
 
@@ -400,6 +411,17 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           fetch-depth: 0
+      - name: Mint Aiah Bot App token
+        id: bot-app
+        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.AIAH_BOT_APP_ID }}
+          private-key: ${{ secrets.AIAH_BOT_PRIVATE_KEY }}
+          permission-actions: read
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: write
       - name: Restore trusted workspace tools for Pullfrog verification
         if: needs.gate.outputs.is_pr == 'true' && (needs.gate.outputs.mode == 'auto-review' || needs.gate.outputs.command_kind == 'review')
         uses: ./.github/actions/setup-project
@@ -437,6 +459,7 @@ jobs:
           runtime: ${{ vars.AIAH_RUNTIME_IMAGE && 'llama-server' || needs.gate.outputs.runtime }}
       - name: Run local model and update progress comment
         env:
+          AIAH_BOT_TOKEN: ${{ steps.bot-app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           AIAH_BOT_REQUEST_JSON: ${{ needs.gate.outputs.request_json }}
           AIAH_BOT_ENDPOINT: ${{ steps.gemma.outputs.endpoint }}
@@ -449,6 +472,7 @@ jobs:
       - name: Update progress comment on failure
         if: failure() || cancelled()
         env:
+          AIAH_BOT_TOKEN: ${{ steps.bot-app.outputs.token }}
           GH_TOKEN: ${{ github.token }}
           AIAH_BOT_REQUEST_JSON: ${{ needs.gate.outputs.request_json }}
           AIAH_BOT_INSTALL_RESULT: ${{ needs.install.result }}

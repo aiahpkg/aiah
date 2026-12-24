@@ -23,6 +23,7 @@ import {
   GitHubClient as GitHubRestClient,
   isBotReplyBody,
   normalizeGitHubEvent,
+  resolveBotGitHubToken,
 } from './github.mts'
 import type { ParsedBotCommand, ValidatedCheckSpec } from './grammar.mts'
 import { parseBotCommandMatch } from './grammar.mts'
@@ -395,9 +396,9 @@ const SCRIPT_META: ScriptMeta = {
   help: `Usage: node scripts/bot/gate.mts [--config <path>]
 
 Reads GitHub Actions environment variables (GITHUB_EVENT_NAME, GITHUB_EVENT_PATH,
-GITHUB_REPOSITORY, GH_TOKEN/GITHUB_TOKEN, GITHUB_RUN_ID, GITHUB_SERVER_URL,
-GITHUB_API_URL, GITHUB_OUTPUT), posts the single progress comment, and writes
-step outputs.`,
+GITHUB_REPOSITORY, AIAH_BOT_TOKEN/GH_TOKEN/GITHUB_TOKEN, GITHUB_RUN_ID,
+GITHUB_SERVER_URL, GITHUB_API_URL, GITHUB_OUTPUT), posts the single progress
+comment, and writes step outputs.`,
   mutates: false,
 }
 
@@ -411,7 +412,7 @@ async function main(): Promise<void> {
   const eventName = process.env['GITHUB_EVENT_NAME'] ?? ''
   const eventPath = process.env['GITHUB_EVENT_PATH'] ?? ''
   const repository = process.env['GITHUB_REPOSITORY'] ?? ''
-  const token = process.env['GH_TOKEN'] ?? process.env['GITHUB_TOKEN'] ?? ''
+  const token = resolveBotGitHubToken(process.env)
   const runId = process.env['GITHUB_RUN_ID'] ?? 'local'
   const serverUrl = process.env['GITHUB_SERVER_URL'] ?? 'https://github.com'
   const apiBaseUrl = process.env['GITHUB_API_URL'] || undefined

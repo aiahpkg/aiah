@@ -416,6 +416,17 @@ export function isHumanActor(
   return actorType === 'User' && !actorLogin.toLowerCase().endsWith('[bot]')
 }
 
+export function resolveBotGitHubToken(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return (
+    env['AIAH_BOT_TOKEN']?.trim() ||
+    env['GH_TOKEN']?.trim() ||
+    env['GITHUB_TOKEN']?.trim() ||
+    ''
+  )
+}
+
 export class GitHubClient {
   readonly repository: string
   readonly #token: string

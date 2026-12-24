@@ -11,6 +11,7 @@ import {
   GitHubClient,
   isBotReplyBody,
   isBotReplyForSha,
+  resolveBotGitHubToken,
 } from '../../../scripts/bot/github.mts'
 import {
   autoReviewResponseFormat,
@@ -21,6 +22,7 @@ import {
   formatFinalReply,
   formatStructuredTaskOutput,
   generateBotReply,
+  readReplyCliEnv,
 } from '../../../scripts/bot/reply.mts'
 import type { CheckRunResult } from '../../../scripts/bot/run-check.mts'
 import {
@@ -1131,5 +1133,41 @@ globalThis.fetch = async (input, init) => {
     } finally {
       rmSync(cliTmp, { recursive: true, force: true })
     }
+  })
+
+  it('prefers AIAH_BOT_TOKEN over GH_TOKEN and GITHUB_TOKEN in reply/gate token resolution', () => {
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '  app-installation-token  ',
+        GH_TOKEN: 'gh-fallback',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('app-installation-token')
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '   ',
+        GH_TOKEN: 'gh-fallback',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('gh-fallback')
+    expect(
+      resolveBotGitHubToken({
+        AIAH_BOT_TOKEN: '',
+        GH_TOKEN: '',
+        GITHUB_TOKEN: 'actions-fallback',
+      }),
+    ).toBe('actions-fallback')
+    expect(resolveBotGitHubToken({})).toBe('')
+
+    const cliEnv = readReplyCliEnv({
+      GITHUB_REPOSITORY: 'aiahpkg/aiah',
+      AIAH_BOT_TOKEN: 'aiah-bot-app-token',
+      GH_TOKEN: 'github-actions-token',
+      GITHUB_RUN_ID: '42',
+    })
+    expect(cliEnv.token).toBe('aiah-bot-app-token')
+    expect(cliEnv.runUrl).toBe(
+      'https://github.com/aiahpkg/aiah/actions/runs/42',
+    )
   })
 })

@@ -373,6 +373,55 @@ describe('aiah-bot GitHub Actions workflow', () => {
     }
   })
 
+  it('mints the aiah-bot GitHub App token in gate and reply with fork-PR guard and fallback', () => {
+    for (const jobName of ['gate', 'reply'] as const) {
+      const steps = doc.jobs[jobName]!.steps
+      const mintIdx = steps.findIndex(s => s.id === 'bot-app')
+      expect(
+        mintIdx,
+        `${jobName} must mint aiah-bot App token`,
+      ).toBeGreaterThan(-1)
+      const mintStep = steps[mintIdx]!
+      expect(mintStep.uses).toMatch(
+        /^actions\/create-github-app-token@[a-f0-9]{40}$/,
+      )
+      expect(mintStep.if).toContain("vars.AIAH_BOT_APP_ID != ''")
+      expect(mintStep.if).toContain('github.event.pull_request == null')
+      expect(mintStep.if).toContain(
+        'github.event.pull_request.head.repo.full_name == github.repository',
+      )
+      expect(mintStep.with).toMatchObject({
+        'client-id': '${{ vars.AIAH_BOT_APP_ID }}',
+        'private-key': '${{ secrets.AIAH_BOT_PRIVATE_KEY }}',
+        'permission-contents': 'read',
+        'permission-issues': 'write',
+        'permission-pull-requests': 'write',
+      })
+      if (jobName === 'reply') {
+        expect(mintStep.with?.['permission-actions']).toBe('read')
+        const gemmaIdx = steps.findIndex(s => s.id === 'gemma')
+        expect(mintIdx).toBeLessThan(gemmaIdx)
+      }
+    }
+    const gateStep = doc.jobs['gate']!.steps.find(s => s.id === 'gate')
+    expect(gateStep?.env?.['AIAH_BOT_TOKEN']).toBe(
+      '${{ steps.bot-app.outputs.token }}',
+    )
+    expect(gateStep?.env?.['GH_TOKEN']).toBe('${{ github.token }}')
+    const replySteps = doc.jobs['reply']!.steps.filter(
+      s =>
+        s.run?.includes('bot-workflow.mts reply') ||
+        s.run?.includes('bot-workflow.mts reply-fail'),
+    )
+    expect(replySteps).toHaveLength(2)
+    for (const step of replySteps) {
+      expect(step.env?.['AIAH_BOT_TOKEN']).toBe(
+        '${{ steps.bot-app.outputs.token }}',
+      )
+      expect(step.env?.['GH_TOKEN']).toBe('${{ github.token }}')
+    }
+  })
+
   it('reuses shared pnpm tool, gives timeout margin, SHA-pins actions, and passes bash -n', () => {
     for (const jobName of ['checks', 'followup-check']) {
       const job = doc.jobs[jobName]!
