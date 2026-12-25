@@ -23,6 +23,8 @@ import {
 import {
   annotateDiffWithLineNumbers,
   autoReviewResponseFormat,
+  backtickSingleQuotedCodeIdentifiers,
+  BOT_CODE_QUOTING_INSTRUCTION,
   BOT_INLINE_SUGGESTION_INSTRUCTION,
   BOT_MARKDOWN_PROOFREAD_INSTRUCTION,
   BOT_MARKDOWN_STYLE_INSTRUCTION,
@@ -1622,6 +1624,183 @@ globalThis.fetch = async (input, init) => {
         body: '**[low]** Line 30 repeats existing text.\n\nNo change needed.',
       },
     ])
+
+    // Strips stray leading '+' diff markers from suggestedCode while preserving
+    // indentation, Markdown '+ ' bullets, '++' expressions, and no-op filtering.
+    const plusDiffMap = new Map([
+      ['docs/guide.md', [{ start: 1, end: 5 }]],
+      ['src/check.mts', [{ start: 10, end: 14 }]],
+    ])
+    const plusRightLines = new Map([
+      [
+        'docs/guide.md',
+        new Map([
+          [3, 'The CLI runs comands.'],
+          [4, 'Plain item'],
+        ]),
+      ],
+      [
+        'src/check.mts',
+        new Map([
+          [10, '    const ok = size >= 0'],
+          [11, '    const count = i'],
+          [12, '    return ok'],
+        ]),
+      ],
+    ])
+    expect(
+      buildInlineReviewComments(
+        [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Intro',
+            line: 3,
+            issue: 'Fix typo.',
+            suggestion: 'Use commands.',
+            suggestedCode: '+The CLI runs commands.',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'List',
+            line: 4,
+            issue: 'Make it a list item.',
+            suggestion: 'Use a list marker.',
+            suggestedCode: '+ Plain item',
+          },
+          {
+            severity: 'high',
+            path: 'src/check.mts',
+            symbol: 'check',
+            line: 10,
+            issue: 'No-op with stray plus.',
+            suggestion: 'Use > 0.',
+            suggestedCode: '+    const ok = size >= 0',
+          },
+          {
+            severity: 'medium',
+            path: 'src/check.mts',
+            symbol: 'check',
+            line: 11,
+            issue: 'Increment counter.',
+            suggestion: 'Use ++i.',
+            suggestedCode: '++i',
+          },
+          {
+            severity: 'high',
+            path: 'src/check.mts',
+            symbol: 'check',
+            line: 12,
+            issue: 'Return strict result.',
+            suggestion: 'Check ok.',
+            suggestedCode: '+    return Boolean(ok)',
+          },
+        ],
+        plusDiffMap,
+        plusRightLines,
+      ),
+    ).toEqual([
+      {
+        path: 'docs/guide.md',
+        line: 3,
+        side: 'RIGHT',
+        body: '**[low]** Fix typo.\n\n```suggestion\nThe CLI runs commands.\n```',
+      },
+      {
+        path: 'docs/guide.md',
+        line: 4,
+        side: 'RIGHT',
+        body: '**[low]** Make it a list item.\n\n```suggestion\n+ Plain item\n```',
+      },
+      {
+        path: 'src/check.mts',
+        line: 10,
+        side: 'RIGHT',
+        body: '**[high]** No-op with stray plus.\n\nUse > 0.',
+      },
+      {
+        path: 'src/check.mts',
+        line: 11,
+        side: 'RIGHT',
+        body: '**[medium]** Increment counter.\n\n```suggestion\n++i\n```',
+      },
+      {
+        path: 'src/check.mts',
+        line: 12,
+        side: 'RIGHT',
+        body: '**[high]** Return strict result.\n\n```suggestion\n    return Boolean(ok)\n```',
+      },
+    ])
+    const summaryWithStrayPlus = formatAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Two quick fixes.',
+        findings: [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Intro',
+            line: 3,
+            issue: 'Fix typo.',
+            suggestion: 'Use commands.',
+            suggestedCode: '+The CLI runs commands.',
+          },
+          {
+            severity: 'high',
+            path: 'src/check.mts',
+            symbol: 'check',
+            line: 10,
+            issue: 'No-op with stray plus.',
+            suggestion: 'Use > 0.',
+            suggestedCode: '+    const ok = size >= 0',
+          },
+        ],
+      }),
+      [],
+      ['docs/guide.md', 'src/check.mts'],
+      plusRightLines,
+    )
+    expect(summaryWithStrayPlus).toContain(
+      '```suggestion\nThe CLI runs commands.\n```',
+    )
+    expect(summaryWithStrayPlus).not.toContain('+The CLI runs commands.')
+    expect(summaryWithStrayPlus).not.toContain('const ok = size >= 0')
+
+    // Wraps single-quoted function names/identifiers in backticks across inline comments,
+    // summary comments, and issue/PR replies while leaving contractions and code blocks intact.
+    expect(
+      backtickSingleQuotedCodeIdentifiers(
+        "Function name uses 'isDiffPrefixedSuggestionLine' which is unclear. Consider 'isSuggestionLineWithDiffPrefix' or function 'parse' (don't change 'high' or `const s = 'keepMe'`).\n```suggestion\nconst fn = 'isDiffPrefixedSuggestionLine'\n```",
+      ),
+    ).toBe(
+      "Function name uses `isDiffPrefixedSuggestionLine` which is unclear. Consider `isSuggestionLineWithDiffPrefix` or function `parse` (don't change 'high' or `const s = 'keepMe'`).\n```suggestion\nconst fn = 'isDiffPrefixedSuggestionLine'\n```",
+    )
+    expect(
+      buildInlineReviewComments(
+        [
+          {
+            severity: 'low',
+            path: 'src/check.mts',
+            symbol: 'isDiffPrefixedSuggestionLine',
+            line: 11,
+            issue:
+              "Function name uses 'isDiffPrefixedSuggestionLine' which is unclear.",
+            suggestion: "Consider 'isSuggestionLineWithDiffPrefix'.",
+          },
+        ],
+        plusDiffMap,
+        plusRightLines,
+      ),
+    ).toEqual([
+      {
+        path: 'src/check.mts',
+        line: 11,
+        side: 'RIGHT',
+        body: '**[low]** Function name uses `isDiffPrefixedSuggestionLine` which is unclear.\n\nConsider `isSuggestionLineWithDiffPrefix`.',
+      },
+    ])
+    expect(BOT_CODE_QUOTING_INSTRUCTION).toContain('backticks')
 
     // End-to-end auto-review verifies Metal schema interop with startLine + suggestedCode,
     // pithy 3rd-grade style instructions for reviews & .md changes, and inline PR review posting.
