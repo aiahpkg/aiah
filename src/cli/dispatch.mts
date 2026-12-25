@@ -80,21 +80,21 @@ const TASK_RUNNERS: Readonly<Record<TaskCommand, TaskRunner>> = {
   'classify-deps': (model, input) => classifyDependencyChange(model, input),
   'commit-msg': (model, input) => suggestCommitMessage(model, input),
   dedupe: (model, input) => {
-    const parsed = parseJsonInput(
+    const parsed = parseJsonObjectInput<{ lockfile: string; manifest: string }>(
       input,
       'dedupe',
       '{ "manifest": "<package.json>", "lockfile": "<lock excerpt>" }',
-    ) as { lockfile: string; manifest: string }
+    )
     return dedupeDependencies(model, parsed.manifest, parsed.lockfile)
   },
   hoist: (model, input) =>
     assessHoistSafety(
       model,
-      parseJsonInput(
+      parseJsonObjectInput<HoistInput>(
         input,
         'hoist',
         '{ "changelog", "currentVersion", "targetVersion", "minNodeSupported" }',
-      ) as HoistInput,
+      ),
     ),
   lockfile: (model, input) => reasonAboutLockfile(model, input),
   lockstep: (model, input) =>
@@ -119,29 +119,29 @@ const TASK_RUNNERS: Readonly<Record<TaskCommand, TaskRunner>> = {
   pricing: (model, input) =>
     extractPrices(
       model,
-      parseJsonInput(
+      parseJsonObjectInput<PricingInput>(
         input,
         'pricing',
         '{ "models": ["<model id>"], "sourceText": "<pricing page text>" }',
-      ) as PricingInput,
+      ),
     ),
   'release-bump': (model, input) =>
     classifyReleaseBump(
       model,
-      parseJsonInput(
+      parseJsonObjectInput<ReleaseBumpInput>(
         input,
         'release-bump',
         '{ "firstRelease": boolean, "commits": ["<commit summary>"] }',
-      ) as ReleaseBumpInput,
+      ),
     ),
   'security-fix': (model, input) =>
     assessSecurityFix(
       model,
-      parseJsonInput(
+      parseJsonObjectInput<SecurityFixInput>(
         input,
         'security-fix',
         '{ "advisory", "affectedRange", "availableVersions", "currentVersion" }',
-      ) as SecurityFixInput,
+      ),
     ),
   summarize: (model, input) => summarizeText(model, input),
   triage: (model, input) => triageAlerts(model, input),
@@ -157,12 +157,12 @@ const TASK_RUNNERS: Readonly<Record<TaskCommand, TaskRunner>> = {
   'weekly-update': (model, input) =>
     planWeeklyUpdate(
       model,
-      parseJsonInput(
+      parseJsonObjectInput<WeeklyUpdateInput>(
         input,
         'weekly-update',
         '{ "outdated": "<dep list>", "soakWindowDays": 7, ' +
           '"patchedDependencies": ["<package name>"] }',
-      ) as WeeklyUpdateInput,
+      ),
     ),
 }
 

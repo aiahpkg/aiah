@@ -162,17 +162,13 @@ export const FONT_TRIAGE_SYNONYM_MAP: Record<string, string[]> = {
 }
 
 const FENCE_ESCAPE_TEST_RE = /FONT_TELEMETRY|[\u2028\u2029]/
-const FENCE_ESCAPE_REPLACE_RE =
-  /<<<FONT_TELEMETRY|FONT_TELEMETRY|[\u2028\u2029]/g
+const FENCE_ESCAPE_REPLACE_RE = /FONT_TELEMETRY|[\u2028\u2029]/g
 
 function escapeFenceMarkers(value: string): string {
   if (!FENCE_ESCAPE_TEST_RE.test(value)) {
     return value
   }
   return value.replace(FENCE_ESCAPE_REPLACE_RE, match => {
-    if (match === '<<<FONT_TELEMETRY') {
-      return '<<<FONT_TELEMETRY_ESCAPED'
-    }
     if (match === 'FONT_TELEMETRY') {
       return 'FONT_TELEMETRY_ESCAPED'
     }

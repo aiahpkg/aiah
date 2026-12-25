@@ -18,7 +18,7 @@ The `aiah` CLI runs task commands, backend tools, and a local server. Task names
 | `security-fix`  | Pick a safe package update for a security alert.   | Advisory and package info as JSON. |
 | `summarize`     | Return a short summary and key points.             | Text.                              |
 | `triage`        | Explain grouped security findings.                 | Findings JSON or text.             |
-| `triage-font`   | Triage font telemetry for security threats.        | Font telemetry JSON on stdin.      |
+| `triage-font`   | Check font telemetry JSON for threats.             | Font telemetry JSON.               |
 | `weekly-update` | Plan soak-gated dependency updates.                | JSON on stdin.                     |
 
 `src/cli/commands.mts` marks `lockstep` and `patch` as heavy tasks. See [`src/cli/dispatch.mts`](../src/cli/dispatch.mts) for command routing and input shapes.
@@ -52,7 +52,7 @@ Tasks read from stdin or `--input`. Results print as JSON unless the command sup
 | --------- | -------------------------------------------------- |
 | `0`       | Command succeeded.                                 |
 | `1`       | Model or task error, bad reply, timeout, or crash. |
-| `2`       | Bad CLI flags or invalid batch manifest.           |
+| `2`       | Bad CLI flags, invalid task JSON, or bad manifest. |
 | `69`      | No local backend is available.                     |
 
 The default timeout is `120000` ms. Change it with `--timeout <ms>` or `AIAH_TIMEOUT_MS`. In `batch` mode, the timeout applies to each task.

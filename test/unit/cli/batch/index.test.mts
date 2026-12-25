@@ -515,6 +515,21 @@ describe('runCli — batch end-to-end', () => {
     })
   })
 
+  it('exits 2 for standalone aiah triage-font given non-object JSON stdin', async () => {
+    const stdout = createCapture()
+    const stderr = createCapture()
+    const code = await runCli(['triage-font'], {
+      backend: createSimulatorBackend({ fallback: '{}' }),
+      env: {},
+      readStdin: async () => '[]',
+      stderr: stderr.write,
+      stdout: stdout.write,
+    })
+    expect(code).toBe(2)
+    expect(stderr.text()).toContain('aiah: triage-font expects a JSON object')
+    expect(stderr.text()).not.toContain('aiah triage-font: aiah:')
+  })
+
   it('exits 2 when --raw is passed with batch', async () => {
     const stderr = createCapture()
     const code = await runCli(['batch', '--raw'], {
