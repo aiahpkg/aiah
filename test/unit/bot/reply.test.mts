@@ -1802,6 +1802,44 @@ globalThis.fetch = async (input, init) => {
     ])
     expect(BOT_CODE_QUOTING_INSTRUCTION).toContain('backticks')
 
+    // Drops misaligned single-line suggestedCode copied verbatim from a different diff line.
+    const misalignedDiffMap = new Map([
+      ['test/reply.test.mts', [{ start: 10, end: 14 }]],
+    ])
+    const misalignedRightLines = new Map([
+      [
+        'test/reply.test.mts',
+        new Map([
+          [10, '    // Strips stray diff markers while keeping indentation'],
+          [13, "      ['docs/guide.md', [{ start: 1, end: 5 }]],"],
+        ]),
+      ],
+    ])
+    expect(
+      buildInlineReviewComments(
+        [
+          {
+            severity: 'low',
+            path: 'test/reply.test.mts',
+            symbol: 'test',
+            line: 10,
+            issue: 'Clarify comment.',
+            suggestion: 'Rewrite comment.',
+            suggestedCode: "['docs/guide.md', [{ start: 1, end: 5 }]],",
+          },
+        ],
+        misalignedDiffMap,
+        misalignedRightLines,
+      ),
+    ).toEqual([
+      {
+        path: 'test/reply.test.mts',
+        line: 10,
+        side: 'RIGHT',
+        body: '**[low]** Clarify comment.\n\nRewrite comment.',
+      },
+    ])
+
     // End-to-end auto-review verifies Metal schema interop with startLine + suggestedCode,
     // pithy 3rd-grade style instructions for reviews & .md changes, and inline PR review posting.
     let capturedAutoSystem = ''

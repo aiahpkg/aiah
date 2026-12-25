@@ -972,6 +972,38 @@ function formatInlineReviewCommentBody(finding: AutoReviewFinding): string {
     : `**[${finding.severity}]** ${issue}`
 }
 
+function isVerbatimOtherDiffLine(
+  finding: AutoReviewFinding,
+  line: number,
+  startLine: number | undefined,
+  diffRightLinesByPath:
+    | ReadonlyMap<string, ReadonlyMap<number, string>>
+    | undefined,
+): boolean {
+  if (
+    startLine !== undefined ||
+    finding.suggestedCode === undefined ||
+    finding.suggestedCode.includes('\n') ||
+    diffRightLinesByPath === undefined
+  ) {
+    return false
+  }
+  const candidate = finding.suggestedCode.trim()
+  if (candidate.length < 12) {
+    return false
+  }
+  const rightLines = diffRightLinesByPath.get(finding.path)
+  if (rightLines === undefined) {
+    return false
+  }
+  for (const [otherLine, otherText] of rightLines) {
+    if (otherLine !== line && otherText.trim() === candidate) {
+      return true
+    }
+  }
+  return false
+}
+
 function shouldDropInlineSuggestedCode(
   finding: AutoReviewFinding,
   line: number,
@@ -990,7 +1022,8 @@ function shouldDropInlineSuggestedCode(
     finding.suggestedCode.includes('\n')
   return (
     droppedCrossHunkMultiLine ||
-    isNoOpSuggestedCode(finding, startLine ?? line, diffRightLinesByPath)
+    isNoOpSuggestedCode(finding, startLine ?? line, diffRightLinesByPath) ||
+    isVerbatimOtherDiffLine(finding, line, startLine, diffRightLinesByPath)
   )
 }
 
@@ -1341,7 +1374,13 @@ export function formatAutoReviewOutput(
         start,
         diffRightLinesByPath,
       )
-      return isNoOpSuggestedCode(normalized, start, diffRightLinesByPath)
+      return isNoOpSuggestedCode(normalized, start, diffRightLinesByPath) ||
+        isVerbatimOtherDiffLine(
+          normalized,
+          finding.line,
+          finding.startLine,
+          diffRightLinesByPath,
+        )
         ? { ...normalized, suggestedCode: undefined }
         : normalized
     })
@@ -1978,7 +2017,7 @@ async function runAutoReviewTurn(params: {
     BOT_MARKDOWN_PROOFREAD_INSTRUCTION,
     BOT_MARKDOWN_STYLE_INSTRUCTION,
     'For Markdown (.md) findings, set "symbol" to the section heading (or "") and use "low" severity for spelling, grammar, or wording fixes (or "medium" for broken links or wrong instructions).',
-    'Diff lines on the new side are prefixed with "L<num> |+" or "L<num> | ". Always set "line" to that exact integer (and optional "startLine" for multi-line edits). Put the COMPLETE replacement line(s) in "suggestedCode" (never a partial inline snippet; preserve exact indentation; never include "L<num> |", "+", or ``` fences) so GitHub renders a clickable ```suggestion block. Omit "suggestedCode" if you do not have an exact full-line replacement.',
+    'Diff lines on the new side are prefixed with "L<num> |+" or "L<num> | ". Always set "line" to that exact integer (and optional "startLine" for multi-line edits). Put the COMPLETE replacement line(s) in "suggestedCode" (never a partial inline snippet; preserve exact indentation; never include "L<num> |", "+", or ``` fences) so GitHub renders a clickable ```suggestion block. Never suggest renaming a function or variable in a single-line "suggestedCode" unless all its callers are in the same replacement range. Omit "suggestedCode" if you do not have an exact full-line replacement.',
     'Return strict JSON matching the schema.',
   ].join('\n')
   const responseFormat = autoReviewResponseFormat()
