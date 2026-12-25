@@ -958,7 +958,7 @@ describe('Wave C: mutates honesty, codify --fix, docs:api sync, auto --json, ISA
 
     const dry = syncApiDocs(REPO_ROOT, { dryRun: true })
     expect(dry.ok).toBe(true)
-    expect(dry.totalExports).toBe(260)
+    expect(dry.totalExports).toBe(264)
     expect(dry.changedFiles).toEqual([])
   })
 
