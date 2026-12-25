@@ -30,6 +30,10 @@
       "types": "./dist/bench/index.d.mts",
       "default": "./dist/bench/index.js"
     },
+    "./title": {
+      "types": "./dist/title.d.mts",
+      "default": "./dist/title/index.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
@@ -120,6 +124,7 @@
     "ast-v8-to-istanbul": "catalog:",
     "ata-validator": "catalog:",
     "c8": "catalog:",
+    "chat-title": "catalog:",
     "fallow": "catalog:",
     "fast-check": "catalog:",
     "istanbul-lib-coverage": "3.2.2",

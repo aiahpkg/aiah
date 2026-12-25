@@ -10,6 +10,7 @@ export const PUBLIC_API_ENTRYPOINTS = [
   'src/node.mts',
   'src/browser.mts',
   'src/bench/index.mts',
+  'src/title.mts',
 ] as const
 
 export const API_UNDOCUMENTED_ALLOWLIST_PATH =

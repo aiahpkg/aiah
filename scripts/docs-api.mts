@@ -34,6 +34,7 @@ const ENTRYPOINT_SPECS = [
   { file: 'src/node.mts', label: '@aiah/node' },
   { file: 'src/browser.mts', label: '@aiah/browser' },
   { file: 'src/bench/index.mts', label: '@aiah/core/bench (`./bench`)' },
+  { file: 'src/title.mts', label: '@aiah/core/title (`./title`)' },
 ] as const
 
 function readQuoted(source: string, start: number, quote: string): number {
@@ -228,7 +229,7 @@ export function renderApiExportsBlock(root = REPO_ROOT): {
     '',
     '## Complete Public Export Index',
     '',
-    'Auto-generated from `src/index.mts`, `src/node.mts`, `src/browser.mts`, and `src/bench/index.mts` via `pnpm run docs:api -- --sync` (verified by `pnpm run check:codify`).',
+    'Auto-generated from `src/index.mts`, `src/node.mts`, `src/browser.mts`, `src/bench/index.mts`, and `src/title.mts` via `pnpm run docs:api -- --sync` (verified by `pnpm run check:codify`).',
   ]
 
   for (const spec of ENTRYPOINT_SPECS) {

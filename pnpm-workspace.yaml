@@ -34,6 +34,7 @@ catalog:
   '@types/node': 26.6.12
   '@types/semver': 7.8.0
   '@types/shell-quote': 1.7.5
+  'chat-title': 0.7.0
   'compromise': 14.19.0
   # fast-check — property-based testing for pure repository scripts (pin
   # derivation, version compare, config validation). Runs standalone in vitest.
@@ -368,6 +369,9 @@ minimumReleaseAgeExclude:
   - 'pnpm@12.12.0'
   # published: 2026-12-02 | removable: 2026-12-09
   - 'portless@0.19.0'
+  # MIT, zero-dep tiny CPU title model audited from letstri/chat-title@v0.7.0
+  # published: 2026-12-24 | removable: 2026-12-31
+  - 'chat-title@0.7.0'
   # published: 2026-12-17 | removable: 2026-12-24
   - 'typescript@7.1.2'
   # published: 2026-12-17 | removable: 2026-12-24

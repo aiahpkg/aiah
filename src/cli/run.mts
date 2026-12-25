@@ -277,10 +277,38 @@ export async function runCli(
   if (command === 'serve') {
     return await runConfiguredServe(context)
   }
+  if (command === 'title') {
+    return await runTitleCommand(context)
+  }
   if (command === 'verify-proof') {
     return await runVerifyProofCommand(context)
   }
   return await runInputCommand(context, command)
+}
+
+export async function runTitleCommand(context: CliContext): Promise<number> {
+  const { args, options, stderr, stdout } = context
+  let input: string
+  try {
+    input = await readInputText(args, options.readStdin)
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      stderr(error.message)
+      return EXIT_USAGE
+    }
+    throw error
+  }
+  if (input.trim() === '') {
+    stderr('aiah title: the input is empty.')
+    return EXIT_USAGE
+  }
+  const { suggestChatTitle } = await import('../title.mts')
+  const title = suggestChatTitle(input, {
+    maxLength: args.maxLength,
+    minLength: args.minLength,
+  })
+  stdout(args.raw ? title : JSON.stringify({ title }))
+  return EXIT_OK
 }
 
 export async function runVerifyProofCommand(

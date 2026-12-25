@@ -15,6 +15,7 @@ export const CLI_COMMANDS = [
   'batch',
   ...TASK_NAMES,
   'serve',
+  'title',
   'verify-proof',
 ].toSorted()
 
@@ -25,6 +26,7 @@ export type CliCommand =
   | 'backends'
   | 'batch'
   | 'serve'
+  | 'title'
   | 'verify-proof'
 
 export interface CliArgs {
@@ -33,6 +35,8 @@ export interface CliArgs {
   help: boolean
   input: string | undefined
   instruction: string | undefined
+  maxLength: number | undefined
+  minLength: number | undefined
   port: number | undefined
   proof: boolean
   raw: boolean
@@ -52,9 +56,37 @@ const VALUE_FLAGS = new Set([
   '--backend',
   '--input',
   '--instruction',
+  '--max-length',
+  '--min-length',
   '--port',
   '--timeout',
 ])
+
+const VALUE_FLAG_HANDLERS: Readonly<
+  Record<string, (args: CliArgs, value: string) => void>
+> = {
+  '--backend': (args, value) => {
+    args.backend = parseCliBackend(value)
+  },
+  '--input': (args, value) => {
+    args.input = value
+  },
+  '--instruction': (args, value) => {
+    args.instruction = value
+  },
+  '--max-length': (args, value) => {
+    args.maxLength = parseCliLength('--max-length', value)
+  },
+  '--min-length': (args, value) => {
+    args.minLength = parseCliLength('--min-length', value)
+  },
+  '--port': (args, value) => {
+    args.port = parseCliPort(value)
+  },
+  '--timeout': (args, value) => {
+    args.timeoutMs = parseCliTimeout(value)
+  },
+}
 
 export function assignCliArgument(
   args: CliArgs,
@@ -65,31 +97,20 @@ export function assignCliArgument(
   const hasInline = token.startsWith('--') && eq !== -1
   const flag = hasInline ? token.slice(0, eq) : token
   const inline = hasInline ? token.slice(eq + 1) : undefined
+  if (Object.hasOwn(VALUE_FLAG_HANDLERS, flag)) {
+    VALUE_FLAG_HANDLERS[flag]!(args, takeCliValue(flag, inline, next))
+    return
+  }
   switch (flag) {
-    case '--backend':
-      args.backend = parseCliBackend(takeCliValue(flag, inline, next))
-      break
     case '--help':
     case '-h':
       args.help = true
-      break
-    case '--input':
-      args.input = takeCliValue(flag, inline, next)
-      break
-    case '--instruction':
-      args.instruction = takeCliValue(flag, inline, next)
-      break
-    case '--port':
-      args.port = parseCliPort(takeCliValue(flag, inline, next))
       break
     case '--proof':
       args.proof = true
       break
     case '--raw':
       args.raw = true
-      break
-    case '--timeout':
-      args.timeoutMs = parseCliTimeout(takeCliValue(flag, inline, next))
       break
     default:
       assignCliCommand(args, token)
@@ -124,6 +145,8 @@ export function parseCliArgs(argv: string[]): CliArgs {
     help: false,
     input: undefined,
     instruction: undefined,
+    maxLength: undefined,
+    minLength: undefined,
     port: undefined,
     proof: false,
     raw: false,
@@ -149,6 +172,16 @@ export function parseCliBackend(value: string): BackendName {
     )
   }
   return value
+}
+
+export function parseCliLength(flag: string, value: string): number {
+  const parsed = Number(value)
+  if (!Number.isInteger(parsed) || parsed < 0) {
+    throw new CliUsageError(
+      `aiah: ${flag} ${value} is not a valid length; expected a non-negative integer.`,
+    )
+  }
+  return parsed
 }
 
 export function parseCliPort(value: string): number {
@@ -200,6 +233,7 @@ export function usageText(): string {
       name => `  ${name.padEnd(22)}${TASK_COMMANDS[name].description}`,
     ),
     '  serve                 listen on loopback for Anthropic Messages and OpenAI chat requests',
+    '  title                 name a chat or prompt offline on CPU (no LLM backend required)',
     '  verify-proof          verify an X-Aiah-Proof header or Proof-of-Inference receipt offline',
     '',
     'Options:',
@@ -208,6 +242,8 @@ export function usageText(): string {
     '                        otherwise try llama-server first.',
     '  --input <path>        read input from a file instead of stdin',
     '  --instruction <text>  the change patch should make; required for patch',
+    '  --max-length <n>      maximum title length in characters for title',
+    '  --min-length <n>      preferred minimum title length in characters for title',
     '  --port <n>            loopback port for serve; default 8402, 0 picks a free port',
     '  --proof               include X-Aiah-Proof receipt and badge envelope in JSON output',
     '  --raw                 print the raw model reply instead of the parsed JSON',
@@ -233,12 +269,30 @@ function validateCommandFlagConflicts(args: CliArgs): void {
     (args.command === 'backends' ||
       args.command === 'batch' ||
       args.command === 'serve' ||
+      args.command === 'title' ||
       args.command === 'verify-proof')
   ) {
     throw new CliUsageError(
       args.command === 'verify-proof'
         ? 'aiah: --proof does not apply to verify-proof — pass the receipt on stdin or via --input.'
         : `aiah: --proof only applies to task commands, not ${args.command}.`,
+    )
+  }
+  validateTitleLengthFlags(args)
+}
+
+function validateTitleLengthFlags(args: CliArgs): void {
+  if (args.command === undefined || args.command === 'title') {
+    return
+  }
+  if (args.maxLength !== undefined) {
+    throw new CliUsageError(
+      `aiah: --max-length only applies to the title command, not ${args.command}.`,
+    )
+  }
+  if (args.minLength !== undefined) {
+    throw new CliUsageError(
+      `aiah: --min-length only applies to the title command, not ${args.command}.`,
     )
   }
 }

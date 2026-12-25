@@ -35,12 +35,13 @@ For `weekly-update`, pass `patchedDependencies` with the package names from pnpm
 
 ## Backend and server commands
 
-| Command        | What it does                                          | Options                                             |
-| -------------- | ----------------------------------------------------- | --------------------------------------------------- |
-| `backends`     | Show which local backends work on this machine.       | None.                                               |
-| `serve`        | Start the local OpenAI and Anthropic server.          | `--port`, `--backend`.                              |
-| `batch`        | Run many JSONL tasks over one backend start.          | `--input`, `--timeout`; `--raw` is rejected.        |
-| `verify-proof` | Verify `X-Aiah-Proof` headers or transcripts offline. | `--input`; `--proof` is rejected; no backend needed |
+| Command        | What it does                                              | Options                                             |
+| -------------- | --------------------------------------------------------- | --------------------------------------------------- |
+| `backends`     | Show which local backends work on this machine.           | None.                                               |
+| `serve`        | Start the local OpenAI and Anthropic server.              | `--port`, `--backend`.                              |
+| `batch`        | Run many JSONL tasks over one backend start.              | `--input`, `--timeout`; `--raw` is rejected.        |
+| `title`        | Name a chat or prompt offline on CPU (no backend needed). | `--input`, `--max-length`, `--min-length`, `--raw`. |
+| `verify-proof` | Verify `X-Aiah-Proof` headers or transcripts offline.     | `--input`; `--proof` is rejected; no backend needed |
 
 `aiah serve` listens on `127.0.0.1`. Pass `--port 0` to pick any free port. See the [service reference](./service.md) for routes and payloads.
 
@@ -66,5 +67,6 @@ aiah triage-font --input font-telemetry.json
 aiah patch --input src/greet.js --instruction 'Use a template literal.'
 printf '%s\n' '{"id":"review","task":"commit-msg","input":"diff content"}' '{"id":"font","task":"triage-font","input":{"container":"woff2","hasWasmTable":false}}' | aiah batch
 aiah backends
+printf '%s\n' 'Why is this SQL query so slow?' | aiah title --max-length 30
 aiah serve --port 0
 ```

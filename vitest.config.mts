@@ -33,8 +33,9 @@ const isolatedTests = [
 const sharedResolve = {
   alias: {
     '@aiah/browser': path.join(repoRoot, 'src/browser.mts'),
-    '@aiah/core': path.join(repoRoot, 'src/index.mts'),
     '@aiah/core/bench': path.join(repoRoot, 'src/bench/index.mts'),
+    '@aiah/core/title': path.join(repoRoot, 'src/title.mts'),
+    '@aiah/core': path.join(repoRoot, 'src/index.mts'),
     '@aiah/node': path.join(repoRoot, 'src/node.mts'),
   },
 }
