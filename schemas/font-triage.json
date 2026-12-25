@@ -1,0 +1,38 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "classification",
+    "verdict",
+    "confidence",
+    "topSignals",
+    "summary"
+  ],
+  "properties": {
+    "classification": {
+      "type": "string",
+      "enum": [
+        "benign-typography",
+        "intentional-pinned-masking",
+        "embedded-program-or-highlighter",
+        "visual-redaction-or-spoofing",
+        "executable-font-malware"
+      ]
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["allow", "review", "block"]
+    },
+    "confidence": {
+      "type": "string",
+      "enum": ["high", "medium", "low"]
+    },
+    "topSignals": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "summary": {
+      "type": "string"
+    }
+  }
+}
