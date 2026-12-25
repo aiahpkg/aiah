@@ -555,7 +555,14 @@ export function autoReviewResponseFormat(): Record<string, unknown> {
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['severity', 'path', 'symbol', 'issue', 'suggestion'],
+              required: [
+                'severity',
+                'path',
+                'symbol',
+                'line',
+                'issue',
+                'suggestion',
+              ],
               properties: {
                 severity: { type: 'string', enum: ['high', 'medium', 'low'] },
                 path: { type: 'string', maxLength: 240 },
@@ -831,6 +838,24 @@ function shouldDropInlineSuggestedCode(
   )
 }
 
+function resolveInlineFindingLine(
+  finding: AutoReviewFinding,
+  hunks: readonly DiffHunkRange[] | undefined,
+): number | undefined {
+  if (finding.line !== undefined) {
+    return finding.line
+  }
+  if (hunks === undefined || hunks.length === 0) {
+    return undefined
+  }
+  const match = /\bline\s+(\d+)\b/i.exec(finding.issue)
+  if (match === null) {
+    return undefined
+  }
+  const parsed = Number.parseInt(match[1]!, 10)
+  return Number.isInteger(parsed) && parsed >= 1 ? parsed : undefined
+}
+
 function buildSingleInlineReviewComment(
   finding: AutoReviewFinding,
   diffHunksByPath: ReadonlyMap<string, readonly DiffHunkRange[]>,
@@ -838,13 +863,15 @@ function buildSingleInlineReviewComment(
     | ReadonlyMap<string, ReadonlyMap<number, string>>
     | undefined,
 ): { key: string; comment: PullRequestReviewCommentInput } | undefined {
-  if (finding.line === undefined || !finding.path || !finding.issue) {
+  if (!finding.path || !finding.issue) {
     return undefined
   }
-  const line = finding.line
-  const matchingHunk = diffHunksByPath
-    .get(finding.path)
-    ?.find(h => line >= h.start && line <= h.end)
+  const hunks = diffHunksByPath.get(finding.path)
+  const line = resolveInlineFindingLine(finding, hunks)
+  if (line === undefined) {
+    return undefined
+  }
+  const matchingHunk = hunks?.find(h => line >= h.start && line <= h.end)
   if (matchingHunk === undefined) {
     return undefined
   }
@@ -854,14 +881,15 @@ function buildSingleInlineReviewComment(
     finding.startLine >= matchingHunk.start
       ? finding.startLine
       : undefined
+  const findingWithLine = finding.line === line ? finding : { ...finding, line }
   const effectiveFinding = shouldDropInlineSuggestedCode(
-    finding,
+    findingWithLine,
     line,
     startLine,
     diffRightLinesByPath,
   )
-    ? { ...finding, suggestedCode: undefined }
-    : finding
+    ? { ...findingWithLine, suggestedCode: undefined }
+    : findingWithLine
   return {
     key: `${finding.path}:${startLine ?? line}:${line}`,
     comment: {
@@ -1780,7 +1808,7 @@ async function runAutoReviewTurn(params: {
     BOT_MARKDOWN_PROOFREAD_INSTRUCTION,
     BOT_MARKDOWN_STYLE_INSTRUCTION,
     'For Markdown (.md) findings, set "symbol" to the section heading (or "") and use "low" severity for spelling, grammar, or wording fixes (or "medium" for broken links or wrong instructions).',
-    'Diff lines on the new side are prefixed with "L<num> |+" or "L<num> | ". Use those exact numbers for "line" (and optional "startLine" for multi-line edits). Put only the raw replacement line(s) in "suggestedCode" (preserving indentation; never include "L<num> |", "+", or ``` fences) so GitHub renders a clickable ```suggestion block. Omit "suggestedCode" if you do not have an exact replacement.',
+    'Diff lines on the new side are prefixed with "L<num> |+" or "L<num> | ". Always set "line" to that exact integer (and optional "startLine" for multi-line edits). Put the COMPLETE replacement line(s) in "suggestedCode" (never a partial inline snippet; preserve exact indentation; never include "L<num> |", "+", or ``` fences) so GitHub renders a clickable ```suggestion block. Omit "suggestedCode" if you do not have an exact full-line replacement.',
     'Return strict JSON matching the schema.',
   ].join('\n')
   const responseFormat = autoReviewResponseFormat()
@@ -1828,7 +1856,7 @@ async function runAutoReviewTurn(params: {
         {
           role: 'user',
           content:
-            'Your previous response did not match the aiah_auto_review JSON schema. Return valid JSON with required keys verdict ("approve"|"comment"|"request-changes"), summary (string), and findings (array of {severity, path, symbol, issue, suggestion, optional startLine, optional line, optional suggestedCode}).',
+            'Your previous response did not match the aiah_auto_review JSON schema. Return valid JSON with required keys verdict ("approve"|"comment"|"request-changes"), summary (string), and findings (array of {severity, path, symbol, line, issue, suggestion, optional startLine, optional suggestedCode}).',
         },
       ],
       params.config,

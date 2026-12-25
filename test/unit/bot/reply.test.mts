@@ -853,6 +853,7 @@ describe('aiah-bot reply orchestrator', () => {
                 severity: 'low',
                 path: 'hallucinated-file.mjs',
                 symbol: 'ghost',
+                line: 1,
                 issue:
                   'Should be filtered out because path is not in changedFiles.',
                 suggestion: 'Drop me.',
@@ -1553,6 +1554,72 @@ globalThis.fetch = async (input, init) => {
         line: 30,
         side: 'RIGHT',
         body: '**[low]** Cross-hunk startLine should collapse to line 30.\n\n```suggestion\nClean tail.\n```',
+      },
+    ])
+
+    // Schema requires `line` on findings so structured generation always anchors inline suggestions.
+    const schema = autoReviewResponseFormat().json_schema.schema as {
+      properties: { findings: { items: { required: string[] } } }
+    }
+    expect(schema.properties.findings.items.required).toContain('line')
+
+    // Fallback: when `line` is omitted, an explicit `Line <N>` mention in `issue` resolves within hunk bounds
+    // and still applies no-op suggestion filtering against right-side diff text.
+    const rightLinesMap = new Map([
+      ['docs/guide.md', new Map([[30, 'Exact existing line.']])],
+    ])
+    expect(
+      buildInlineReviewComments(
+        [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Tail',
+            issue: 'Line 30 has a typo.',
+            suggestion: 'Fix spelling.',
+            suggestedCode: 'Fixed line.',
+          },
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Tail',
+            issue: 'Line 30 repeats existing text.',
+            suggestion: 'No change needed.',
+            suggestedCode: 'Exact existing line.',
+          },
+        ],
+        diffMap,
+        rightLinesMap,
+      ),
+    ).toEqual([
+      {
+        path: 'docs/guide.md',
+        line: 30,
+        side: 'RIGHT',
+        body: '**[low]** Line 30 has a typo.\n\n```suggestion\nFixed line.\n```',
+      },
+    ])
+    expect(
+      buildInlineReviewComments(
+        [
+          {
+            severity: 'low',
+            path: 'docs/guide.md',
+            symbol: 'Tail',
+            issue: 'Line 30 repeats existing text.',
+            suggestion: 'No change needed.',
+            suggestedCode: 'Exact existing line.',
+          },
+        ],
+        diffMap,
+        rightLinesMap,
+      ),
+    ).toEqual([
+      {
+        path: 'docs/guide.md',
+        line: 30,
+        side: 'RIGHT',
+        body: '**[low]** Line 30 repeats existing text.\n\nNo change needed.',
       },
     ])
 
