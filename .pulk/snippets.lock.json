@@ -113,7 +113,7 @@
       "sha256": "77672d167fec59d9135c9f83e3871519621b05bb82d5fd1615b76ce9000f265f"
     },
     ".github/workflows/release-github.yml": {
-      "sha256": "a5e1135aa661b6f1faccac3a871f3056f885ba8a18aff2fa777f392655f685d1"
+      "sha256": "3341cbc0d5498652c145e050713db0938820fdc6ec87bb2b4ccb88aa6961dc9c"
     },
     ".pulk/scripts/release/github.mts": {
       "sha256": "c434d7ccb0859ec0ec31435525047d90cbd5fa9c68969f74759da39391753143"

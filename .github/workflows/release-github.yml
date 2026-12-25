@@ -36,6 +36,17 @@ jobs:
       - name: Check release configuration
         run: pnpm run check:release
 
+      - name: Stage SEA compile dependencies
+        if: github.event_name == 'push' || inputs.release == true
+        run: rm -rf .cache/sea-deps && mkdir -p .cache/sea-deps && cp -RL node_modules/chat-title .cache/sea-deps/chat-title
+
+      - name: Upload SEA compile dependencies
+        if: github.event_name == 'push' || inputs.release == true
+        uses: ./.github/actions/pulk/upload-artifact
+        with:
+          name: sea-deps
+          path: .cache/sea-deps
+
   build-binaries:
     name: Build standalone binary (${{ matrix.asset }})
     needs: release
@@ -66,6 +77,12 @@ jobs:
         with:
           node-version: '26'
           package-manager-cache: false
+
+      - name: Restore SEA compile dependencies
+        uses: ./.github/actions/pulk/download-artifact
+        with:
+          name: sea-deps
+          path: node_modules
 
       - name: Build and verify standalone binary
         timeout-minutes: 5
@@ -109,6 +126,10 @@ jobs:
         uses: ./.github/actions/pulk/download-artifact
         with:
           path: dist/sea
+
+      - name: Prune non-binary build artifacts
+        if: needs.build-binaries.result == 'success'
+        run: rm -rf dist/sea/sea-deps
 
       - name: Resolve release target
         id: target
