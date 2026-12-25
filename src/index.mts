@@ -49,6 +49,11 @@ import { reasonAboutLockfile } from './tasks/lockfile.mts'
 import { generateCodePatch } from './tasks/patch.mts'
 import { assessSecurityFix, decideSecurityFix } from './tasks/security-fix.mts'
 import { summarizeText } from './tasks/summarize.mts'
+import {
+  enforceFontTriageGuardrails,
+  FontTriageSchemaObject,
+  triageFont,
+} from './tasks/font-triage.mts'
 import { triageAlerts } from './tasks/triage.mts'
 import { decideWeeklyUpdate, planWeeklyUpdate } from './tasks/weekly-update.mts'
 
@@ -91,7 +96,10 @@ export {
   selectBackend,
   suggestCommitMessage,
   summarizeText,
+  enforceFontTriageGuardrails,
+  FontTriageSchemaObject,
   triageAlerts,
+  triageFont,
 }
 
 export type { BackendProbeResult } from './availability.mts'
@@ -142,6 +150,15 @@ export type {
 } from './prompts/security-fix.mts'
 export type { TextSummary } from './prompts/summarize.mts'
 export type { AlertTriage } from './prompts/triage.mts'
+export type {
+  FontAllowlistContext,
+  FontTelemetryInput,
+  FontTriage,
+  FontTriageClassification,
+  FontTriageConfidence,
+  FontTriageVerdict,
+} from './prompts/font-triage.mts'
+export type { FontTriageOptions } from './tasks/font-triage.mts'
 export type {
   WeeklyUpdateCandidate,
   WeeklyUpdateExtraction,

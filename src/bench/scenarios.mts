@@ -6,6 +6,7 @@
  *   rubric, the inline scenarios, and the aggregate `allScenarios`.
  */
 
+import { fontTriageScenarios } from './font-triage/scenarios.mts'
 import { intentScenarios } from './intent/scenarios.mts'
 import { lockstepScenarios } from './lockstep/scenarios.mts'
 import { aiahGithubActionsSetupScenario } from './github-actions-scenarios.mts'
@@ -465,6 +466,7 @@ export const allScenarios: Scenario[] = [
   pulkReleasePreflightTriageScenario,
   ...lockstepScenarios,
   alertSummaryScenario,
+  ...fontTriageScenarios,
   ...intentScenarios,
   codePatchScenario,
   codeRepairScenario,

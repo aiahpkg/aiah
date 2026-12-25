@@ -4,6 +4,7 @@
  *   a model server.
  */
 
+import { createFontTriageResponseRules } from './font-triage/scenarios.mts'
 import { createIntentResponseRules } from './intent/scenarios.mts'
 import { createLockstepResponseRules } from './lockstep/scenarios.mts'
 
@@ -33,6 +34,7 @@ import type { ResponseRule } from '../simulator.mts'
 export function createBenchResponseRules(): ResponseRule[] {
   return [
     ...createLockstepResponseRules(),
+    ...createFontTriageResponseRules(),
     ...createIntentResponseRules(),
     {
       response: JSON.stringify({

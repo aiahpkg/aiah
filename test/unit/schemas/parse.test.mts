@@ -27,6 +27,7 @@ import { isValid as isValidClassifyIntent } from '../../../src/schemas/generated
 import { validate as validateCommitMessage } from '../../../src/schemas/generated/commit-message.compiled.mjs'
 import { createCompiledSchemaLike } from '../../../src/schemas/parse.mts'
 import { classifyIntent } from '../../../src/tasks/classify/intent.mts'
+import { FontTriageSchemaObject } from '../../../src/tasks/font-triage.mts'
 import { HoistExtractionSchema } from '../../../src/tasks/hoist.mts'
 import { SecurityFixExtractionSchema } from '../../../src/tasks/security-fix.mts'
 import { WeeklyUpdateExtractionSchema } from '../../../src/tasks/weekly-update.mts'
@@ -37,6 +38,7 @@ const INLINE_SCHEMAS: ReadonlyArray<
   ['LockstepInputSchema', LockstepInputSchema, 'lockstep-input.json'],
   ['LockstepAnalysisSchema', LockstepAnalysisSchema, 'lockstep-analysis.json'],
   ['LockstepProposalSchema', LockstepProposalSchema, 'lockstep-proposal.json'],
+  ['FontTriageSchemaObject', FontTriageSchemaObject, 'font-triage.json'],
   ['HoistExtractionSchema', HoistExtractionSchema, 'hoist-extraction.json'],
   [
     'SecurityFixExtractionSchema',
@@ -246,6 +248,7 @@ describe('createCompiledSchemaLike', () => {
       'src/bench/scenarios.mts -> AlertSummarySchemaObject',
       'src/bench/scenarios.mts -> SafeAlternativeSchemaObject',
       'src/tasks/classify/intent.mts -> responseConstraint',
+      'src/tasks/font-triage.mts -> FontTriageSchemaObject',
       'src/tasks/hoist.mts -> HoistExtractionSchema',
       'src/tasks/lockstep.mts -> LockstepProposalSchema',
       'src/tasks/security-fix.mts -> SecurityFixExtractionSchema',
