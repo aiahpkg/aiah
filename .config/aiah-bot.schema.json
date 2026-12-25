@@ -310,6 +310,52 @@
         }
       }
     },
+    "ciFailure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "workflows",
+        "outputTokens",
+        "timeoutMs",
+        "skipDrafts",
+        "maxAnnotations"
+      ],
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "workflows": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 8192
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 5000,
+          "maximum": 600000
+        },
+        "skipDrafts": {
+          "type": "boolean"
+        },
+        "maxAnnotations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 50
+        }
+      }
+    },
     "checks": {
       "type": "object",
       "additionalProperties": false,

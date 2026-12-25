@@ -123,13 +123,32 @@ describe('aiah-bot GitHub Actions workflow', () => {
     expect(doc.concurrency['cancel-in-progress']).toBe(false)
     expect(doc.concurrency.group).toContain('github.event.issue.number')
     expect(doc.concurrency.group).toContain('github.event.pull_request.number')
+    expect(doc.concurrency.group).toContain(
+      'github.event.workflow_run.pull_requests[0].number',
+    )
     expect(Object.keys(doc.on)).toEqual([
       'issue_comment',
       'pull_request_review',
       'pull_request_review_comment',
       'issues',
       'pull_request',
+      'workflow_run',
     ])
+    expect(doc.on['workflow_run']).toEqual({
+      workflows: ['CI'],
+      types: ['completed'],
+    })
+    expect(doc.jobs['gate']?.if).toContain(
+      "github.event_name != 'workflow_run'",
+    )
+    expect(doc.jobs['gate']?.if).toContain(
+      "github.event.workflow_run.conclusion == 'failure'",
+    )
+    expect(doc.jobs['gate']?.if).toContain(
+      "github.event.workflow_run.event == 'pull_request'",
+    )
+    expect(doc.jobs['gate']?.permissions?.['checks']).toBe('read')
+    expect(doc.jobs['reply']?.permissions?.['checks']).toBe('read')
   })
 
   it('evaluates job if-conditions and checks matrix expressions across all execution and failure paths', async () => {
@@ -389,6 +408,10 @@ describe('aiah-bot GitHub Actions workflow', () => {
       expect(mintStep.if).toContain('github.event.pull_request == null')
       expect(mintStep.if).toContain(
         'github.event.pull_request.head.repo.full_name == github.repository',
+      )
+      expect(mintStep.if).toContain('github.event.workflow_run == null')
+      expect(mintStep.if).toContain(
+        'github.event.workflow_run.head_repository.full_name == github.repository',
       )
       expect(mintStep.with).toMatchObject({
         'client-id': '${{ vars.AIAH_BOT_APP_ID }}',

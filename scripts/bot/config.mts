@@ -81,6 +81,14 @@ export interface AiahBotConfig {
     readonly skipDrafts: boolean
     readonly excludePaths: readonly string[]
   }
+  readonly ciFailure: {
+    readonly enabled: boolean
+    readonly workflows: readonly string[]
+    readonly outputTokens: number
+    readonly timeoutMs: number
+    readonly skipDrafts: boolean
+    readonly maxAnnotations: number
+  }
   readonly checks: {
     readonly maxAutoChecks: number
     readonly maxFollowUpChecks: number
@@ -91,6 +99,15 @@ export interface AiahBotConfig {
 }
 
 export const DEFAULT_CONFIG_RELATIVE_PATH = '.config/aiah-bot.json'
+
+export const DEFAULT_CI_FAILURE_CONFIG: AiahBotConfig['ciFailure'] = {
+  enabled: true,
+  workflows: ['CI'],
+  outputTokens: 1024,
+  timeoutMs: 180_000,
+  skipDrafts: true,
+  maxAnnotations: 10,
+}
 
 const TRIGGER_COMMAND_RE = /^\/[a-z][a-z0-9_-]{0,31}$/
 const CHECK_NAME_RE = /^[a-z][a-z0-9:_-]{0,63}$/
@@ -527,6 +544,53 @@ function validateAutoReview(raw: unknown): AiahBotConfig['autoReview'] {
   }
 }
 
+function validateCiFailure(raw: unknown): AiahBotConfig['ciFailure'] {
+  if (raw === undefined) {
+    return DEFAULT_CI_FAILURE_CONFIG
+  }
+  const keys = [
+    'enabled',
+    'workflows',
+    'outputTokens',
+    'timeoutMs',
+    'skipDrafts',
+    'maxAnnotations',
+  ] as const
+  const obj = asRecord(raw, 'ciFailure', keys, keys)
+  const workflows = asUniqueStringArray(
+    obj['workflows'],
+    'ciFailure.workflows',
+    1,
+    128,
+  )
+  if (workflows.length < 1 || workflows.length > 10) {
+    fail('ciFailure.workflows', 'expected between 1 and 10 workflow name(s)')
+  }
+  return {
+    enabled: asBoolean(obj['enabled'], 'ciFailure.enabled'),
+    workflows,
+    outputTokens: asInteger(
+      obj['outputTokens'],
+      'ciFailure.outputTokens',
+      64,
+      8192,
+    ),
+    timeoutMs: asInteger(
+      obj['timeoutMs'],
+      'ciFailure.timeoutMs',
+      5000,
+      600_000,
+    ),
+    skipDrafts: asBoolean(obj['skipDrafts'], 'ciFailure.skipDrafts'),
+    maxAnnotations: asInteger(
+      obj['maxAnnotations'],
+      'ciFailure.maxAnnotations',
+      0,
+      50,
+    ),
+  }
+}
+
 function validateCheckEntry(name: string, raw: unknown): BotCheckConfig {
   if (!CHECK_NAME_RE.test(name)) {
     fail(`checks.allowed.${name}`, `invalid check name "${name}"`)
@@ -654,6 +718,7 @@ export function validateBotConfig(raw: unknown): AiahBotConfig {
       'budgets',
       'interactive',
       'autoReview',
+      'ciFailure',
       'checks',
     ],
     [
@@ -683,6 +748,7 @@ export function validateBotConfig(raw: unknown): AiahBotConfig {
     budgets: validateBudgets(root['budgets']),
     interactive: validateInteractive(root['interactive']),
     autoReview: validateAutoReview(root['autoReview']),
+    ciFailure: validateCiFailure(root['ciFailure']),
     checks: validateChecks(root['checks']),
   }
 }

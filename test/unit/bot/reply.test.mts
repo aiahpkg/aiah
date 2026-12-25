@@ -32,6 +32,7 @@ import {
   collectUpstreamFailures,
   filterExcludedPaths,
   formatAutoReviewOutput,
+  formatFailingCiChecksSection,
   formatFinalReply,
   formatStructuredTaskOutput,
   formatSuggestionFence,
@@ -2485,5 +2486,683 @@ globalThis.fetch = async (input, init) => {
     } finally {
       rmSync(blankRepo, { recursive: true, force: true })
     }
+  })
+
+  it('deterministically blocks auto-review approve when any non-bot CI check run fails (including mid-run failures) and diagnoses ci-failure workflow_run events', async () => {
+    // 1. Direct formatter guardrail: even if model returns verdict "approve" with zero findings,
+    // failing non-bot CI check runs deterministically force "request-changes" and render annotations.
+    const failingStatus = {
+      headSha,
+      failing: [
+        {
+          id: 301,
+          name: 'Check (shard 2/4)',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: 'https://github.com/aiahpkg/aiah/actions/runs/900/job/301',
+          outputTitle: '3 tests failed',
+        },
+        {
+          id: 302,
+          name: 'Check (shard 3/4)',
+          status: 'completed',
+          conclusion: 'failure',
+          htmlUrl: 'https://github.com/aiahpkg/aiah/actions/runs/900/job/302',
+        },
+      ],
+      pending: [],
+      passed: [],
+      skippedBotChecks: 1,
+      annotationsByCheckRunId: {
+        301: [
+          {
+            path: 'handler.ts',
+            startLine: 1,
+            endLine: 1,
+            annotationLevel: 'failure',
+            title: 'TypeError',
+            message: 'Cannot read properties of undefined',
+          },
+        ],
+      },
+    }
+    const guarded = formatAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'approve',
+        summary: 'Looks clean to me.',
+        findings: [],
+      }),
+      [],
+      ['handler.ts'],
+      undefined,
+      failingStatus,
+    )
+    expect(guarded).toContain('### Failing CI checks')
+    expect(guarded).toContain(
+      '[Check (shard 2/4)](https://github.com/aiahpkg/aiah/actions/runs/900/job/301)',
+    )
+    expect(guarded).toContain(
+      '`handler.ts:1` (failure): TypeError: Cannot read properties of undefined',
+    )
+    expect(guarded).toContain('### Automated review (`request-changes`)')
+    expect(guarded).not.toContain('### Automated review (`approve`)')
+    expect(guarded).toContain(
+      'Changed verdict from `approve` to `request-changes` because 2 non-bot CI check(s) failed',
+    )
+
+    // 2. Race-window guardrail: check runs are in_progress before inference, then FAIL during inference.
+    // Re-checking after inference must still flip verdict from approve -> request-changes.
+    let checkRunPollCount = 0
+    const raceGithub = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async input => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+          checkRunPollCount++
+          const isSecondPoll = checkRunPollCount >= 2
+          return new Response(
+            JSON.stringify({
+              total_count: 2,
+              check_runs: [
+                {
+                  id: 500,
+                  name: 'Generate and post reply',
+                  status: 'in_progress',
+                  conclusion: null,
+                  details_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/777/job/500',
+                  app: { slug: 'github-actions' },
+                },
+                {
+                  id: 601,
+                  name: 'Check (shard 4/4)',
+                  status: isSecondPoll ? 'completed' : 'in_progress',
+                  conclusion: isSecondPoll ? 'failure' : null,
+                  html_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/901/job/601',
+                  app: { slug: 'github-actions' },
+                  output: { annotations_count: isSecondPoll ? 1 : 0 },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/check-runs/601/annotations')) {
+          return new Response(
+            JSON.stringify([
+              {
+                path: 'handler.ts',
+                start_line: 1,
+                end_line: 1,
+                annotation_level: 'failure',
+                message: 'handleError throws on null input',
+              },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/pulls/25')) {
+          return new Response(
+            JSON.stringify({
+              state: 'open',
+              draft: false,
+              title: 'Add handler',
+              body: '',
+              base: {
+                sha: baseSha,
+                ref: 'main',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+              head: {
+                sha: headSha,
+                ref: 'feat',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ message: 'Not Found' }), {
+          status: 404,
+        })
+      },
+    })
+    const autoReq: GateRequestPayload = {
+      mode: 'auto-review',
+      command: {
+        kind: 'review',
+        prompt: 'Review PR',
+        rawRequest: 'review',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 25,
+      title: 'Add handler',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 1200,
+      baseSha,
+      headSha,
+    }
+    const raceOut = await generateBotReply({
+      cwd: tmpDir,
+      request: autoReq,
+      config,
+      endpoint: 'http://127.0.0.1:8080',
+      github: raceGithub,
+      runId: '777',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/777',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'approve',
+                    summary: 'Change looks good.',
+                    findings: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(checkRunPollCount).toBe(2)
+    expect(raceOut.body).toContain('### Failing CI checks')
+    expect(raceOut.body).toContain('Check (shard 4/4)')
+    expect(raceOut.body).toContain('handleError throws on null input')
+    expect(raceOut.body).toContain('### Automated review (`request-changes`)')
+    expect(raceOut.body).not.toContain('### Automated review (`approve`)')
+
+    // 3. Pending non-bot check runs with 0 failures add a note without falsely flagging failure.
+    const pendingGithub = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async input => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+          return new Response(
+            JSON.stringify({
+              total_count: 1,
+              check_runs: [
+                {
+                  id: 701,
+                  name: 'Check (shard 2/4)',
+                  status: 'in_progress',
+                  conclusion: null,
+                  app: { slug: 'github-actions' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/pulls/25')) {
+          return new Response(
+            JSON.stringify({
+              state: 'open',
+              draft: false,
+              title: 'Add handler',
+              body: '',
+              base: {
+                sha: baseSha,
+                ref: 'main',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+              head: {
+                sha: headSha,
+                ref: 'feat',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      },
+    })
+    const pendingOut = await generateBotReply({
+      cwd: tmpDir,
+      request: autoReq,
+      config,
+      endpoint: 'http://127.0.0.1:8080',
+      github: pendingGithub,
+      runId: '778',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/778',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'approve',
+                    summary: 'Clean diff.',
+                    findings: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(pendingOut.body).toContain('1 CI check(s) are still running')
+    expect(pendingOut.body).toContain('### Automated review (`approve`)')
+    expect(pendingOut.body).not.toContain('### Failing CI checks')
+
+    // 4. ci-failure workflow_run mode reports failing checks, annotations, failed job log tails, and model diagnosis.
+    let capturedPrompt = ''
+    const ciFailureGithub = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async input => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+          return new Response(
+            JSON.stringify({
+              total_count: 1,
+              check_runs: [
+                {
+                  id: 801,
+                  name: 'Check (shard 3/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                  html_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/950/job/801',
+                  app: { slug: 'github-actions' },
+                  output: {
+                    title: 'Shard 3 failed',
+                    annotations_count: 1,
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/check-runs/801/annotations')) {
+          return new Response(
+            JSON.stringify([
+              {
+                path: 'handler.ts',
+                start_line: 1,
+                end_line: 1,
+                annotation_level: 'failure',
+                message: 'Expected string return',
+              },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/actions/runs')) {
+          return new Response(
+            JSON.stringify({ workflow_runs: [{ id: 950 }] }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/actions/runs/950/jobs')) {
+          return new Response(
+            JSON.stringify({
+              jobs: [
+                {
+                  id: 801,
+                  name: 'Check (shard 3/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/actions/jobs/801/logs')) {
+          return new Response(
+            'FAIL handler.test.ts\nAssertionError: expected string return\n',
+            { status: 200, headers: { 'content-type': 'text/plain' } },
+          )
+        }
+        if (url.pathname.endsWith('/pulls/25')) {
+          return new Response(
+            JSON.stringify({
+              state: 'open',
+              draft: false,
+              title: 'Add handler',
+              body: '',
+              base: {
+                sha: baseSha,
+                ref: 'main',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+              head: {
+                sha: headSha,
+                ref: 'feat',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ message: 'Not Found' }), {
+          status: 404,
+        })
+      },
+    })
+    const ciFailureReq: GateRequestPayload = {
+      mode: 'ci-failure',
+      command: {
+        kind: 'question',
+        prompt: 'Diagnose why workflow "CI" failed.',
+        rawRequest: 'ci-failure: CI (failure)',
+        truncated: false,
+        agentPrefixed: false,
+      },
+      isPullRequest: true,
+      number: 25,
+      title: 'Add handler',
+      actorLogin: 'alice',
+      threadKind: 'issue-comment',
+      replyCommentId: 1201,
+      baseSha,
+      headSha,
+      workflowRun: {
+        runId: 950,
+        workflowName: 'CI',
+        conclusion: 'failure',
+        headSha,
+        htmlUrl: 'https://github.com/aiahpkg/aiah/actions/runs/950',
+      },
+    }
+    const ciFailureOut = await generateBotReply({
+      cwd: tmpDir,
+      request: ciFailureReq,
+      config,
+      endpoint: 'http://127.0.0.1:8080',
+      github: ciFailureGithub,
+      runId: '779',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/779',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ content?: string }>
+        }
+        capturedPrompt = (body.messages ?? [])
+          .map(m => m.content ?? '')
+          .join('\n')
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    '`handler.ts` needs to guard null errors before reading `err.message`.',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(capturedPrompt).toContain('Failed workflow run: CI')
+    expect(capturedPrompt).toContain('AssertionError: expected string return')
+    expect(ciFailureOut.body).toContain(':mode=ci-failure -->')
+    expect(ciFailureOut.body).toContain('### Failing CI checks')
+    expect(ciFailureOut.body).toContain(
+      'Workflow **CI** finished with `failure` ([workflow run](https://github.com/aiahpkg/aiah/actions/runs/950))',
+    )
+    expect(ciFailureOut.body).toContain(
+      '`handler.ts:1` (failure): Expected string return',
+    )
+    expect(ciFailureOut.body).toContain('### CI failure diagnosis')
+    expect(ciFailureOut.body).toContain(
+      '`handler.ts` needs to guard null errors before reading `err.message`.',
+    )
+
+    // 5. Fallback formatting when workflow_run failed but latest check runs show no active failures.
+    const clearedSection = formatFailingCiChecksSection(
+      {
+        headSha,
+        failing: [],
+        pending: [],
+        passed: [],
+        skippedBotChecks: 0,
+        annotationsByCheckRunId: {},
+      },
+      ciFailureReq.workflowRun,
+    )
+    expect(clearedSection).toContain('### Failing CI checks')
+    expect(clearedSection).toContain('No failing non-bot check runs')
+
+    // 6. Guardrail callout also explains comment -> request-changes escalation when CI fails.
+    const commentEscalated = formatAutoReviewOutput(
+      JSON.stringify({
+        verdict: 'comment',
+        summary: 'Minor note.',
+        findings: [],
+      }),
+      [],
+      ['handler.ts'],
+      undefined,
+      failingStatus,
+    )
+    expect(commentEscalated).toContain(
+      '### Automated review (`request-changes`)',
+    )
+    expect(commentEscalated).toContain(
+      'Changed verdict from `comment` to `request-changes` because 2 non-bot CI check(s) failed',
+    )
+
+    // 7. When 1 shard already failed AND another shard was pending before inference,
+    // post-inference refresh still runs and captures the 2nd shard that failed mid-run.
+    let partialPollCount = 0
+    const partialRaceGithub = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async input => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+          partialPollCount++
+          const isSecond = partialPollCount >= 2
+          return new Response(
+            JSON.stringify({
+              total_count: 2,
+              check_runs: [
+                {
+                  id: 611,
+                  name: 'Check (shard 2/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                  app: { slug: 'github-actions' },
+                  output: { annotations_count: 0 },
+                },
+                {
+                  id: 612,
+                  name: 'Check (shard 3/4)',
+                  status: isSecond ? 'completed' : 'in_progress',
+                  conclusion: isSecond ? 'failure' : null,
+                  app: { slug: 'github-actions' },
+                  output: { annotations_count: 0 },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/pulls/25')) {
+          return new Response(
+            JSON.stringify({
+              state: 'open',
+              draft: false,
+              title: 'Add handler',
+              body: '',
+              base: {
+                sha: baseSha,
+                ref: 'main',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+              head: {
+                sha: headSha,
+                ref: 'feat',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 200 })
+      },
+    })
+    const partialRaceOut = await generateBotReply({
+      cwd: tmpDir,
+      request: autoReq,
+      config,
+      endpoint: 'http://127.0.0.1:8080',
+      github: partialRaceGithub,
+      runId: '780',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/780',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    verdict: 'approve',
+                    summary: 'Clean diff.',
+                    findings: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    })
+    expect(partialPollCount).toBe(2)
+    expect(partialRaceOut.body).toContain('Check (shard 2/4)')
+    expect(partialRaceOut.body).toContain('Check (shard 3/4)')
+    expect(partialRaceOut.body).toContain(
+      'because 2 non-bot CI check(s) failed',
+    )
+
+    // 8. ci-failure log collection directly queries workflowRun.runId (capturing 3 failing shards,
+    // skipping bot jobs, and never calling /actions/runs?head_sha=...).
+    let listedAllRuns = false
+    let multiShardPrompt = ''
+    const directRunGithub = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'test-token',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async input => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/actions/runs')) {
+          listedAllRuns = true
+          return new Response(JSON.stringify({ workflow_runs: [] }), {
+            status: 200,
+          })
+        }
+        if (url.pathname.endsWith('/actions/runs/950/jobs')) {
+          return new Response(
+            JSON.stringify({
+              jobs: [
+                {
+                  id: 901,
+                  name: 'Check (shard 1/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
+                {
+                  id: 902,
+                  name: 'Check (shard 2/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
+                {
+                  id: 903,
+                  name: 'Check (shard 3/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/actions/jobs/901/logs')) {
+          return new Response('FAIL shard-1-err\n', { status: 200 })
+        }
+        if (url.pathname.endsWith('/actions/jobs/902/logs')) {
+          return new Response('FAIL shard-2-err\n', { status: 200 })
+        }
+        if (url.pathname.endsWith('/actions/jobs/903/logs')) {
+          return new Response('FAIL shard-3-err\n', { status: 200 })
+        }
+        if (url.pathname.endsWith(`/commits/${headSha}/check-runs`)) {
+          return new Response(
+            JSON.stringify({ total_count: 0, check_runs: [] }),
+            { status: 200 },
+          )
+        }
+        if (url.pathname.endsWith('/pulls/25')) {
+          return new Response(
+            JSON.stringify({
+              state: 'open',
+              draft: false,
+              title: 'Add handler',
+              body: '',
+              base: {
+                sha: baseSha,
+                ref: 'main',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+              head: {
+                sha: headSha,
+                ref: 'feat',
+                repo: { id: 1, full_name: 'aiahpkg/aiah' },
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({}), { status: 404 })
+      },
+    })
+    await generateBotReply({
+      cwd: tmpDir,
+      request: ciFailureReq,
+      config,
+      endpoint: 'http://127.0.0.1:8080',
+      github: directRunGithub,
+      runId: '781',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/781',
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ content?: string }>
+        }
+        multiShardPrompt = (body.messages ?? [])
+          .map(m => m.content ?? '')
+          .join('\n')
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: 'Fix all 3 shards.' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      },
+    })
+    expect(listedAllRuns).toBe(false)
+    expect(multiShardPrompt).toContain('FAIL shard-1-err')
+    expect(multiShardPrompt).toContain('FAIL shard-2-err')
+    expect(multiShardPrompt).toContain('FAIL shard-3-err')
   })
 })
