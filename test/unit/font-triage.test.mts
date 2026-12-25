@@ -286,11 +286,36 @@ describe('enforceFontTriageGuardrails', () => {
     )
     expect(bypassed.data?.verdict).toBe('allow')
 
+    // Null svg payload does not crash guardrails
+    const nullSvg = enforceFontTriageGuardrails(
+      { ...base, svg: null as never },
+      {
+        classification: 'benign-typography',
+        confidence: 'high',
+        summary: 'Safe.',
+        topSignals: [],
+        verdict: 'allow',
+      },
+    )
+    expect(nullSvg.verdict).toBe('allow')
+
     const nonJson = await triageFont(createMockModel(allowReply), 'not json')
     expect(nonJson.data?.verdict).toBe('allow')
 
     const arrayJson = await triageFont(createMockModel(allowReply), '[1, 2]')
     expect(arrayJson.data?.verdict).toBe('allow')
+
+    const nullNonString = await triageFont(
+      createMockModel(allowReply),
+      null as never,
+    )
+    expect(nullNonString.data?.verdict).toBe('allow')
+
+    const arrayNonString = await triageFont(
+      createMockModel(allowReply),
+      [] as never,
+    )
+    expect(arrayNonString.data?.verdict).toBe('allow')
 
     const failed = await triageFont(createMockModel('not json'), base)
     expect(failed.ok).toBe(false)

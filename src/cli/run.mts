@@ -406,6 +406,10 @@ export async function runConfiguredTask(
     stderr(`raw reply: ${truncateForLog(result.raw)}`)
     return EXIT_TASK_FAILURE
   } catch (error) {
+    if (error instanceof CliUsageError) {
+      stderr(error.message)
+      return EXIT_USAGE
+    }
     stderr(`aiah ${command}: ${errorMessage(error)}`)
     return EXIT_TASK_FAILURE
   } finally {

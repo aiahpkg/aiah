@@ -98,7 +98,7 @@ describe('runTask', () => {
     })
   })
 
-  it('rejects non-JSON and non-object JSON inputs for triage-font', async () => {
+  it('rejects non-JSON and non-object JSON inputs for structured commands', async () => {
     await expect(
       runTask('triage-font', model, 'not json', undefined),
     ).rejects.toThrow(/expects JSON/)
@@ -107,6 +107,19 @@ describe('runTask', () => {
       await expect(
         runTask('triage-font', model, bad, undefined),
       ).rejects.toThrow(/expects a JSON object/)
+    }
+    for (const command of [
+      'dedupe',
+      'hoist',
+      'pricing',
+      'release-bump',
+      'security-fix',
+      'weekly-update',
+    ] as const) {
+      // oxlint-disable-next-line no-await-in-loop -- sequential usage error assertions
+      await expect(runTask(command, model, 'null', undefined)).rejects.toThrow(
+        /expects a JSON object/,
+      )
     }
   })
 

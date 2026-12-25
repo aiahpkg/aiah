@@ -92,7 +92,8 @@ function hasWasmPayload(telemetry: FontTelemetryInput): boolean {
 function hasExecutableSvgPayload(telemetry: FontTelemetryInput): boolean {
   const svg = telemetry.svg
   return (
-    svg !== undefined &&
+    svg !== null &&
+    typeof svg === 'object' &&
     (svg.hasScript === true ||
       svg.hasEventHandler === true ||
       svg.hasForeignObject === true ||
@@ -118,7 +119,9 @@ function parseTelemetryInput(
   input: FontTelemetryInput | string,
 ): FontTelemetryInput | undefined {
   if (typeof input !== 'string') {
-    return input
+    return input !== null && typeof input === 'object' && !Array.isArray(input)
+      ? input
+      : undefined
   }
   try {
     const parsed: unknown = JSON.parse(input)
