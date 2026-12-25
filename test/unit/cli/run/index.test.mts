@@ -415,6 +415,56 @@ describe('runCli input and diagnostics', () => {
       })
     }
   })
+
+  it('titles text offline via aiah title without any LLM backend', async () => {
+    const stdout = createCapture()
+    const stderr = createCapture()
+    const code = await runCli(['title', '--max-length', '30'], {
+      env: {},
+      readStdin: async () =>
+        'Show me all users who signed up last week but never placed an order',
+      stderr: stderr.write,
+      stdout: stdout.write,
+    })
+    expect(code).toBe(0)
+    const payload = JSON.parse(stdout.text()) as { title: string }
+    expect(payload.title.length).toBeGreaterThan(0)
+    expect(payload.title.length).toBeLessThanOrEqual(30)
+
+    const rawOut = createCapture()
+    const rawCode = await runCli(['title', '--raw'], {
+      env: {},
+      readStdin: async () =>
+        'Can you explain how the server replays chats to the window?',
+      stderr: createCapture().write,
+      stdout: rawOut.write,
+    })
+    expect(rawCode).toBe(0)
+    expect(rawOut.text().trim()).toBe(
+      'How the server replays chats to the window',
+    )
+
+    const emptyErr = createCapture()
+    expect(
+      await runCli(['title'], {
+        env: {},
+        readStdin: async () => '   ',
+        stderr: emptyErr.write,
+        stdout: createCapture().write,
+      }),
+    ).toBe(2)
+    expect(emptyErr.text()).toContain('input is empty')
+
+    const missingErr = createCapture()
+    expect(
+      await runCli(['title', '--input', 'no/such/title-input.txt'], {
+        env: {},
+        stderr: missingErr.write,
+        stdout: createCapture().write,
+      }),
+    ).toBe(2)
+    expect(missingErr.text()).toContain('cannot read --input')
+  })
 })
 
 describe('closeBackend', () => {

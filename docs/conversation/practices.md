@@ -38,6 +38,18 @@ const restored = await createAiahConversation({
 })
 ```
 
+## Name a conversation offline
+
+Import `@aiah/core/title` to name a conversation from its first user turn on CPU (~4 ms, no LLM needed):
+
+```js
+import { titleConversation } from '@aiah/core/title'
+
+const label = titleConversation(conversation, { maxLength: 30 })
+```
+
+It stays on its own subpath so the main `@aiah/core` bundle adds zero bytes if you do not import it.
+
 The saved list holds the system prompt plus finished user and assistant turns. Do not pass the same system prompt twice when restoring. Partial replies, canceled turns, and failed structured replies are never saved.
 
 `reset()` goes back to the initial messages. `reset([])` clears everything, including the system prompt. Both stop active and queued work. `destroy()` blocks future calls and is safe to call more than once. Each conversation keeps its own history.

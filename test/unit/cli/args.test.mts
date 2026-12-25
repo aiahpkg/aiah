@@ -140,6 +140,38 @@ describe('parseCliArgs', () => {
     )
   })
 
+  it('accepts title with --max-length and --min-length and rejects bad usage', () => {
+    const parsed = parseCliArgs([
+      'title',
+      '--max-length',
+      '30',
+      '--min-length=8',
+      '--raw',
+    ])
+    expect(parsed).toMatchObject({
+      command: 'title',
+      maxLength: 30,
+      minLength: 8,
+      raw: true,
+    })
+
+    expect(() => parseCliArgs(['title', '--max-length', '-1'])).toThrow(
+      /not a valid length/,
+    )
+    expect(() => parseCliArgs(['title', '--min-length', '1.5'])).toThrow(
+      /not a valid length/,
+    )
+    expect(() => parseCliArgs(['title', '--proof'])).toThrow(
+      /--proof only applies to task commands/,
+    )
+    expect(() => parseCliArgs(['summarize', '--max-length', '20'])).toThrow(
+      /--max-length only applies to the title command/,
+    )
+    expect(() => parseCliArgs(['summarize', '--min-length', '5'])).toThrow(
+      /--min-length only applies to the title command/,
+    )
+  })
+
   it('accepts --help without a command', () => {
     const args = parseCliArgs(['--help'])
     expect(args.help).toBe(true)
@@ -157,6 +189,7 @@ describe('usageText', () => {
       'patch',
       'serve',
       'summarize',
+      'title',
       'triage',
       'triage-font',
     ]) {

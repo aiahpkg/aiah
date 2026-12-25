@@ -110,6 +110,7 @@ export const PACKAGE_COVERAGE_SPECS: Readonly<
       'test/unit/simulator.test.mts',
       'test/unit/stream/',
       'test/unit/tasks/',
+      'test/unit/title.test.mts',
       'test/unit/weekly-update.test.mts',
       'test/integration/bench/',
       'test/integration/decision-fuzz.test.mts',

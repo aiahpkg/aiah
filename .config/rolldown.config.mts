@@ -135,6 +135,19 @@ const benchConfig: RolldownOptions = {
   platform: 'browser',
 }
 
+const titleConfig: RolldownOptions = {
+  ...baseConfig,
+  experimental: createExperimental('title'),
+  input: path.join(srcPath, 'title.mts'),
+  output: {
+    ...baseConfig.output,
+    codeSplitting: false,
+    entryFileNames: 'title/index.js',
+    format: 'cjs',
+  },
+  platform: 'browser',
+}
+
 const metalServeConfig: RolldownOptions = {
   experimental: createExperimental('metal-serve'),
   input: path.join(rootPath, 'scripts', 'boot', 'metal', 'serve.mts'),
@@ -156,6 +169,7 @@ const configs: readonly RolldownOptions[] = [
   nodeConfig,
   rootCliConfig,
   benchConfig,
+  titleConfig,
   metalServeConfig,
 ]
 

@@ -50,6 +50,10 @@ Check each linked file for exact types, options, and validation rules. The brows
 
 `@aiah/core/bench` exports `allScenarios`, `runEval`, `formatReport`, `EvalRunOptions`, `EvalReport`, `Scenario`, and `ScenarioResult`. See [`src/bench/index.mts`](../src/bench/index.mts). You can test against the simulator or a real model. The report shows whether each score came from a real backend, a simulator, or an unverified source. If a scenario throws, the runner logs the failure with `durationMs` and keeps going. Canceling stops the run. When a scenario retries, `verification` records whether the first try passed and which try won. The lint-repair test checks syntax trees so behavior outside the fix stays the same.
 
+## Offline chat titles (`@aiah/core/title`)
+
+`@aiah/core/title` exports `suggestChatTitle`, `titleConversation`, `ChatTitleOptions`, and `ConversationTitleSource` from [`src/title.mts`](../src/title.mts). It runs the tiny MIT `chat-title` model on CPU (~4 ms) with no LLM backend needed, works in Node and browsers, and stays off the main `@aiah/core` entry so base bundles add zero bytes.
+
 ## Browser WebGPU streaming (`@aiah/browser`)
 
 `@aiah/browser` builds on `@aiah/core`. It adds `createWebGpuBackend`, `loadWebGpuModel`, `createWebGpuSession`, `createGgufTokenizer`, `formatChatMessages`, `probeWebGpuAvailability`, `ChunkedModelReader`, `createOpfsChunkStore`, `parseGgufHeader`, `extractModelConfig`, `planModelChunks`, `planTensorBuffers`, and WGSL compute shaders (`buildQ6_KMatvecShader`, `buildQ8_0MatvecShader`, `buildSwiGluShader`, `buildConv1dSiluShader`, `buildDeltaNetShader`, `buildRmsNormShader`, `buildRopeShader`, `buildAttentionShader`, `buildResidualAddShader`, `buildArgmaxShader`, plus tree-shakeable Gemma 4 `buildQ4_0MatvecShader` and `buildGeGluShader`).
@@ -70,7 +74,7 @@ With Qwen3.5-4B `Q6_K` on `llama-server` (`--reasoning-budget 256`), pass a JSON
 
 ## Complete Public Export Index
 
-Auto-generated from `src/index.mts`, `src/node.mts`, `src/browser.mts`, and `src/bench/index.mts` via `pnpm run docs:api -- --sync` (verified by `pnpm run check:codify`).
+Auto-generated from `src/index.mts`, `src/node.mts`, `src/browser.mts`, `src/bench/index.mts`, and `src/title.mts` via `pnpm run docs:api -- --sync` (verified by `pnpm run check:codify`).
 
 ### @aiah/core (`.`)
 
@@ -168,5 +172,12 @@ Auto-generated from `src/index.mts`, `src/node.mts`, `src/browser.mts`, and `src
 | ------------------------------------------------------------ | ----- | ----------------------------------------------- |
 | `allScenarios`, `formatReport`, `runEval`, `truncate`        | Value | [`src/bench/index.mts`](../src/bench/index.mts) |
 | `EvalReport`, `EvalRunOptions`, `Scenario`, `ScenarioResult` | Type  | [`src/bench/index.mts`](../src/bench/index.mts) |
+
+### @aiah/core/title (`./title`)
+
+| Exports                                       | Kind  | Source                              |
+| --------------------------------------------- | ----- | ----------------------------------- |
+| `suggestChatTitle`, `titleConversation`       | Value | [`src/title.mts`](../src/title.mts) |
+| `ChatTitleOptions`, `ConversationTitleSource` | Type  | [`src/title.mts`](../src/title.mts) |
 
 <!-- api-exports:end -->
