@@ -46,7 +46,7 @@ For `weekly-update`, pass `patchedDependencies` with the package names from pnpm
 
 ## Input, output, and exit codes
 
-Tasks read from stdin or `--input`. Results print as JSON unless the command supports `--raw`. Errors and logs go to stderr. `batch` prints one JSON line per entry, including per-task failures.
+Tasks read from stdin or `--input`. Results print as JSON unles the comand suports `--raw`. Errors and logs go to stderr. `batch` prints one JSON line per entry, including per-task failures.
 
 | Exit code | Meaning                                            |
 | --------- | -------------------------------------------------- |

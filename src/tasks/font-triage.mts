@@ -84,7 +84,7 @@ export interface FontTriageOptions {
 function hasWasmPayload(telemetry: FontTelemetryInput): boolean {
   return (
     telemetry.hasWasmTable === true ||
-    (typeof telemetry.wasmBytes === 'number' && telemetry.wasmBytes > 0) ||
+    (typeof telemetry.wasmBytes === 'number' && telemetry.wasmBytes >= 0) ||
     (Array.isArray(telemetry.tables) && telemetry.tables.includes('Wasm'))
   )
 }
