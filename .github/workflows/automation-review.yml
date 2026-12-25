@@ -1,7 +1,5 @@
 name: Aiah automation review
 on:
-  pull_request:
-    paths: ['**/*.md', '**/*.mdx', '**/*.txt', '**/*.rst']
   schedule:
     - cron: '17 8 * * 1'
   workflow_dispatch:
@@ -20,7 +18,7 @@ permissions:
   issues: read
 jobs:
   maintenance:
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch
+    if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -62,7 +60,7 @@ jobs:
 
   dispatch-repair:
     needs: maintenance
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'repair' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true'
+    if: github.ref_name == github.event.repository.default_branch && needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'repair' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     concurrency: aiah-ship-writes
@@ -102,28 +100,21 @@ jobs:
 
   review:
     needs: maintenance
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || (needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'idle' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true')) }}
+    if: ${{ !cancelled() && needs.maintenance.result == 'success' && needs.maintenance.outputs.kind == 'idle' && needs.maintenance.outputs.budget == 'true' && needs.maintenance.outputs.enabled == 'true' }}
     runs-on: ubuntu-24.04
     outputs:
       changes: ${{ steps.patch.outputs.changes }}
     timeout-minutes: 30
     env:
-      KIND: ${{ github.event_name == 'pull_request' && 'prose' || 'dependencies' }}
+      KIND: dependencies
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
-      - if: env.KIND == 'dependencies'
-        uses: ./.github/actions/setup-project
+      - uses: ./.github/actions/setup-project
       - id: discover
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ $KIND == prose ]]; then git fetch --no-tags origin "refs/pull/$PR_NUMBER/head"; fi
-          node scripts/automation/review.mts discover "$KIND" "$RUNNER_TEMP/items.json" "$BASE" "$HEAD_SHA"
+        run: node scripts/automation/review.mts discover "$KIND" "$RUNNER_TEMP/items.json"
       - id: prepare
         if: steps.discover.outputs.work == 'true'
         uses: ./.github/actions/prepare-gemma
@@ -141,7 +132,7 @@ jobs:
           node scripts/automation/review.mts review "$KIND" "$RUNNER_TEMP/items.json" "$ENDPOINT"
       - name: Detect changes eligible for a dependency PR
         id: patch
-        if: env.KIND == 'dependencies' && steps.discover.outputs.work == 'true'
+        if: steps.discover.outputs.work == 'true'
         run: node scripts/ci/automation-review.mts detect-changes
       - name: Install and check candidate updates
         if: steps.patch.outputs.changes == 'true'
@@ -154,7 +145,7 @@ jobs:
 
   open-pr:
     needs: review
-    if: github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch && needs.review.outputs.changes == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
+    if: github.ref_name == github.event.repository.default_branch && needs.review.outputs.changes == 'true' && vars.AIAH_PR_BOT_APP_ID != ''
     runs-on: ubuntu-24.04
     permissions:
       actions: read

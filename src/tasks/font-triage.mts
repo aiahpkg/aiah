@@ -81,14 +81,23 @@ export interface FontTriageOptions {
   enforceGuardrails?: boolean | undefined
 }
 
-function hasExecutableSvgPayload(telemetry: FontTelemetryInput): boolean {
+function hasWasmPayload(telemetry: FontTelemetryInput): boolean {
   return (
-    telemetry.svg?.present === true &&
-    (telemetry.svg.hasScript ||
-      telemetry.svg.hasEventHandler ||
-      telemetry.svg.hasForeignObject ||
-      telemetry.svg.hasJavascriptUri ||
-      telemetry.svg.hasExternalRef)
+    telemetry.hasWasmTable === true ||
+    (typeof telemetry.wasmBytes === 'number' && telemetry.wasmBytes > 0) ||
+    (Array.isArray(telemetry.tables) && telemetry.tables.includes('Wasm'))
+  )
+}
+
+function hasExecutableSvgPayload(telemetry: FontTelemetryInput): boolean {
+  const svg = telemetry.svg
+  return (
+    svg !== undefined &&
+    (svg.hasScript === true ||
+      svg.hasEventHandler === true ||
+      svg.hasForeignObject === true ||
+      svg.hasJavascriptUri === true ||
+      svg.hasExternalRef === true)
   )
 }
 
@@ -97,7 +106,10 @@ function hasDecompressionBombFinding(telemetry: FontTelemetryInput): boolean {
     Array.isArray(telemetry.findings) &&
     telemetry.findings.some(
       finding =>
-        finding.code === 'decompression_bomb' && finding.severity === 'block',
+        finding !== null &&
+        typeof finding === 'object' &&
+        finding.code === 'decompression_bomb' &&
+        finding.severity === 'block',
     )
   )
 }
@@ -123,38 +135,51 @@ function parseTelemetryInput(
   return undefined
 }
 
-function collectExecutableSignals(
+function appendExecutableSignals(
+  signals: Set<string>,
   telemetry: FontTelemetryInput,
+  hasWasm: boolean,
   hasBomb: boolean,
-): string[] {
+): void {
+  if (hasWasm) {
+    signals.add('wasm_table')
+  }
   const svg = telemetry.svg
-  const entries: ReadonlyArray<readonly [boolean, string]> = [
-    [telemetry.hasWasmTable === true, 'wasm_table'],
-    [svg?.hasScript === true, 'svg_script'],
-    [svg?.hasEventHandler === true, 'svg_event_handler'],
-    [svg?.hasForeignObject === true, 'svg_foreign_object'],
-    [svg?.hasJavascriptUri === true, 'svg_javascript_uri'],
-    [svg?.hasExternalRef === true, 'svg_external_ref'],
-    [hasBomb, 'decompression_bomb'],
-  ]
-  return entries.filter(([active]) => active).map(([, signal]) => signal)
+  if (svg?.hasScript === true) {
+    signals.add('svg_script')
+  }
+  if (svg?.hasEventHandler === true) {
+    signals.add('svg_event_handler')
+  }
+  if (svg?.hasForeignObject === true) {
+    signals.add('svg_foreign_object')
+  }
+  if (svg?.hasJavascriptUri === true) {
+    signals.add('svg_javascript_uri')
+  }
+  if (svg?.hasExternalRef === true) {
+    signals.add('svg_external_ref')
+  }
+  if (hasBomb) {
+    signals.add('decompression_bomb')
+  }
 }
 
 /**
  * Deterministic fail-closed guardrail layer applied on top of model triage
  * output: executable font tables (`Wasm` or active `SVG `), decompression
- * bombs, and tampered allowlist pins can never be downgraded below `block`.
+ * bombs, tampered allowlist pins, and unpinned masking claims can never be
+ * downgraded below `block`.
  */
 export function enforceFontTriageGuardrails(
   telemetry: FontTelemetryInput,
   candidate: FontTriage,
 ): FontTriage {
+  const hasWasm = hasWasmPayload(telemetry)
   const hasBomb = hasDecompressionBombFinding(telemetry)
-  if (telemetry.hasWasmTable || hasExecutableSvgPayload(telemetry) || hasBomb) {
-    const forcedSignals = new Set([
-      ...candidate.topSignals,
-      ...collectExecutableSignals(telemetry, hasBomb),
-    ])
+  if (hasWasm || hasExecutableSvgPayload(telemetry) || hasBomb) {
+    const forcedSignals = new Set(candidate.topSignals)
+    appendExecutableSignals(forcedSignals, telemetry, hasWasm, hasBomb)
     return {
       classification: 'executable-font-malware',
       confidence: 'high',
@@ -169,17 +194,45 @@ export function enforceFontTriageGuardrails(
 
   if (
     telemetry.allowlist?.pinned === true &&
-    telemetry.allowlist.hashMatched === false &&
-    candidate.verdict !== 'block'
+    telemetry.allowlist.hashMatched === false
   ) {
+    const signals = new Set(candidate.topSignals)
+    signals.add('allowlist_hash_mismatch')
+    if (
+      candidate.verdict === 'block' &&
+      (candidate.classification === 'visual-redaction-or-spoofing' ||
+        candidate.classification === 'executable-font-malware')
+    ) {
+      return {
+        ...candidate,
+        topSignals: [...signals],
+      }
+    }
     return {
       classification: 'visual-redaction-or-spoofing',
       confidence: 'high',
       summary:
         'Blocked by guardrail: pinned font SHA-256 does not match its allowlist entry.',
-      topSignals: [
-        ...new Set([...candidate.topSignals, 'allowlist_hash_mismatch']),
-      ],
+      topSignals: [...signals],
+      verdict: 'block',
+    }
+  }
+
+  if (
+    candidate.classification === 'intentional-pinned-masking' &&
+    !(
+      telemetry.allowlist?.pinned === true &&
+      telemetry.allowlist.hashMatched === true
+    )
+  ) {
+    const signals = new Set(candidate.topSignals)
+    signals.add('unpinned_masking_claim')
+    return {
+      classification: 'visual-redaction-or-spoofing',
+      confidence: 'high',
+      summary:
+        'Blocked by guardrail: intentional-pinned-masking requires a matching SHA-256 allowlist pin.',
+      topSignals: [...signals],
       verdict: 'block',
     }
   }
@@ -193,8 +246,9 @@ export async function triageFont(
   options?: FontTriageOptions | undefined,
 ): Promise<TaskResult<FontTriage>> {
   const opts = { __proto__: null, ...options } as typeof options
+  const parsedInput = parseTelemetryInput(input)
   const result = await model.promptStructured<FontTriage>(
-    createFontTriagePrompt(input),
+    createFontTriagePrompt(parsedInput ?? input),
     {
       initialPrompts: [
         { content: FONT_TRIAGE_SYSTEM_PROMPT, role: 'system' },
@@ -209,12 +263,9 @@ export async function triageFont(
   if (
     !result.ok ||
     result.data === undefined ||
-    opts?.enforceGuardrails === false
+    opts?.enforceGuardrails === false ||
+    parsedInput === undefined
   ) {
-    return result
-  }
-  const parsedInput = parseTelemetryInput(input)
-  if (parsedInput === undefined) {
     return result
   }
   return {

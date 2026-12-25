@@ -18,6 +18,8 @@ export const CLI_COMMANDS = [
   'verify-proof',
 ].toSorted()
 
+const CLI_COMMAND_SET: ReadonlySet<string> = new Set(CLI_COMMANDS)
+
 export type CliCommand =
   | TaskCommand
   | 'backends'
@@ -112,7 +114,7 @@ export function assignCliCommand(args: CliArgs, token: string): void {
 }
 
 export function isCliCommand(value: string): value is CliCommand {
-  return (CLI_COMMANDS as readonly string[]).includes(value)
+  return CLI_COMMAND_SET.has(value)
 }
 
 export function parseCliArgs(argv: string[]): CliArgs {

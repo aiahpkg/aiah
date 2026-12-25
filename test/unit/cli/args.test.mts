@@ -10,6 +10,7 @@ import { isTaskCommand } from '../../../src/cli/commands.mts'
 describe('parseCliArgs', () => {
   it('distinguishes task commands from management commands', () => {
     expect(isTaskCommand('summarize')).toBe(true)
+    expect(isTaskCommand('triage-font')).toBe(true)
     expect(isTaskCommand('serve')).toBe(false)
     expect(isTaskCommand('not-a-command')).toBe(false)
   })
@@ -157,6 +158,7 @@ describe('usageText', () => {
       'serve',
       'summarize',
       'triage',
+      'triage-font',
     ]) {
       expect(text).toContain(command)
     }
