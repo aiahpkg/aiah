@@ -517,7 +517,7 @@ describe('Homebrew channel (publish-brew + SEA packaging)', () => {
     expect(yml).not.toMatch(/continue-on-error/)
     expect(yml).toMatch(/attestations:\s*write/)
     expect(yml).toMatch(
-      /actions\/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32/,
+      /actions\/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373/,
     )
     expect(yml).toMatch(/RELEASE_GH_TOKEN:\s*\$\{\{\s*github\.token\s*\}\}/)
     expect(yml).toMatch(/scripts\/ci\/publish-brew\.mts verify-release/)
