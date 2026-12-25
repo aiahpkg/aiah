@@ -10,8 +10,10 @@ import { evaluateGate, writeGitHubOutput } from '../../../scripts/bot/gate.mts'
 import {
   formatReplyMarker,
   GitHubClient,
+  isBotCheckRun,
   normalizeGitHubEvent,
   parseLastPageFromLinkHeader,
+  resolveFallbackGitHubToken,
 } from '../../../scripts/bot/github.mts'
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url))
@@ -977,5 +979,543 @@ globalThis.fetch = async (input, init) => {
         comments: [{ path: 'a.ts', line: 0, side: 'RIGHT', body: 'hi' }],
       }),
     ).rejects.toThrow(/Invalid inline review comment/)
+  })
+
+  it('normalizes failed CI workflow_run events, ignores passing/cancelled/push runs, and evaluates ci-failure gate rules', async () => {
+    // Non-completed, passing, cancelled, and non-PR push workflow_run events are ignored.
+    const baseRunPayload = {
+      action: 'completed',
+      repository: { full_name: 'aiahpkg/aiah', default_branch: 'main' },
+      sender: { login: 'alice', type: 'User' },
+      workflow_run: {
+        id: 8801,
+        name: 'CI',
+        event: 'pull_request',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: HEAD_SHA,
+        html_url: 'https://github.com/aiahpkg/aiah/actions/runs/8801',
+        head_repository: { full_name: 'aiahpkg/aiah' },
+        pull_requests: [{ number: 25 }],
+      },
+    }
+    expect(
+      normalizeGitHubEvent('workflow_run', {
+        ...baseRunPayload,
+        action: 'requested',
+      }),
+    ).toBeUndefined()
+    expect(
+      normalizeGitHubEvent('workflow_run', {
+        ...baseRunPayload,
+        workflow_run: { ...baseRunPayload.workflow_run, conclusion: 'success' },
+      }),
+    ).toBeUndefined()
+    expect(
+      normalizeGitHubEvent('workflow_run', {
+        ...baseRunPayload,
+        workflow_run: {
+          ...baseRunPayload.workflow_run,
+          conclusion: 'cancelled',
+        },
+      }),
+    ).toBeUndefined()
+    expect(
+      normalizeGitHubEvent('workflow_run', {
+        ...baseRunPayload,
+        workflow_run: {
+          ...baseRunPayload.workflow_run,
+          event: 'push',
+          pull_requests: [],
+        },
+      }),
+    ).toBeUndefined()
+
+    const normalized = normalizeGitHubEvent('workflow_run', baseRunPayload)
+    expect(normalized).toMatchObject({
+      eventName: 'workflow_run',
+      number: 25,
+      isPullRequest: true,
+      isAutoReview: false,
+      isCiFailure: true,
+      workflowRun: {
+        runId: 8801,
+        workflowName: 'CI',
+        conclusion: 'failure',
+        headSha: HEAD_SHA,
+      },
+    })
+
+    // Allows failed CI on an open same-repo PR with matching head SHA, updating an older ci-failure comment in place.
+    const oldMarker = formatReplyMarker('7700', BASE_SHA, 'ci-failure')
+    const okMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/25': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Add font triage task',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/font-triage',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/25/comments': () => [
+        {
+          id: 910,
+          body: `${oldMarker}\nOld failure`,
+          created_at: '2026-12-24T00:00:00Z',
+        },
+      ],
+      'PATCH /repos/aiahpkg/aiah/issues/comments/910': () => ({ id: 910 }),
+    })
+    const okDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: baseRunPayload,
+      config,
+      github: okMock.client,
+      runId: '9901',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9901',
+    })
+    expect(okDecision.shouldRun).toBe(true)
+    if (okDecision.shouldRun) {
+      expect(okDecision.checksMode).toBe('none')
+      expect(okDecision.request.mode).toBe('ci-failure')
+      expect(okDecision.request.number).toBe(25)
+      expect(okDecision.request.replyCommentId).toBe(910)
+      expect(okDecision.request.workflowRun?.runId).toBe(8801)
+    }
+
+    // Deduplicates already-reported head SHA for ci-failure mode.
+    const sameShaMarker = formatReplyMarker('9901', HEAD_SHA, 'ci-failure')
+    const dupMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/25': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Add font triage task',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/font-triage',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/25/comments': () => [
+        {
+          id: 910,
+          body: `${sameShaMarker}\nAlready reported`,
+          created_at: '2026-12-24T00:00:00Z',
+        },
+      ],
+    })
+    const dupDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: baseRunPayload,
+      config,
+      github: dupMock.client,
+      runId: '9902',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9902',
+    })
+    expect(dupDecision.shouldRun).toBe(false)
+    expect(dupDecision.reason).toMatch(/already reported/i)
+
+    // Falls back to /commits/{sha}/pulls when workflow_run.pull_requests is empty.
+    const emptyPrPayload = {
+      ...baseRunPayload,
+      workflow_run: { ...baseRunPayload.workflow_run, pull_requests: [] },
+    }
+    const fallbackPrMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'maintain',
+      }),
+      [`GET /repos/aiahpkg/aiah/commits/${HEAD_SHA}/pulls`]: () => [
+        { number: 33, state: 'open', head: { sha: HEAD_SHA } },
+      ],
+      'GET /repos/aiahpkg/aiah/pulls/33': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Fallback PR',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/fallback',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/33/comments': () => [],
+      'POST /repos/aiahpkg/aiah/issues/33/comments': () => ({ id: 933 }),
+    })
+    const fallbackDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: emptyPrPayload,
+      config,
+      github: fallbackPrMock.client,
+      runId: '9903',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9903',
+    })
+    expect(fallbackDecision.shouldRun).toBe(true)
+    if (fallbackDecision.shouldRun) {
+      expect(fallbackDecision.request.number).toBe(33)
+      expect(fallbackDecision.request.replyCommentId).toBe(933)
+    }
+
+    // Skips stale commits (PR moved), closed PRs, draft PRs, fork workflow_run, and unlisted workflows.
+    const staleMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/25': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Moved PR',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: MAIN_SHA,
+          ref: 'feat/moved',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+    })
+    const staleDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: baseRunPayload,
+      config,
+      github: staleMock.client,
+      runId: '9904',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9904',
+    })
+    expect(staleDecision.shouldRun).toBe(false)
+    expect(staleDecision.reason).toMatch(/stale/i)
+
+    const closedMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/25': () => ({
+        state: 'closed',
+        draft: false,
+        title: 'Closed PR',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/closed',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+    })
+    const closedDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: baseRunPayload,
+      config,
+      github: closedMock.client,
+      runId: '9905',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9905',
+    })
+    expect(closedDecision.shouldRun).toBe(false)
+    expect(closedDecision.reason).toMatch(/closed pull request/i)
+
+    const forkDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: {
+        ...baseRunPayload,
+        workflow_run: {
+          ...baseRunPayload.workflow_run,
+          head_repository: { full_name: 'outsider/aiah' },
+        },
+      },
+      config,
+      github: createMockGitHub({}).client,
+      runId: '9906',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9906',
+    })
+    expect(forkDecision.shouldRun).toBe(false)
+    expect(forkDecision.reason).toMatch(/fork workflow_run/i)
+
+    const unlistedDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: {
+        ...baseRunPayload,
+        workflow_run: {
+          ...baseRunPayload.workflow_run,
+          name: 'Nightly Bench',
+        },
+      },
+      config,
+      github: createMockGitHub({}).client,
+      runId: '9907',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9907',
+    })
+    expect(unlistedDecision.shouldRun).toBe(false)
+    expect(unlistedDecision.reason).toMatch(
+      /not listed in ciFailure\.workflows/i,
+    )
+
+    // When workflow_run.pull_requests lists a closed PR before an open matching PR, selects the open PR.
+    const multiPrMock = createMockGitHub({
+      'GET /repos/aiahpkg/aiah/collaborators/alice/permission': () => ({
+        permission: 'write',
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/24': () => ({
+        state: 'closed',
+        draft: false,
+        title: 'Closed older PR',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/old',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/pulls/25': () => ({
+        state: 'open',
+        draft: false,
+        title: 'Active PR',
+        body: '',
+        base: {
+          sha: BASE_SHA,
+          ref: 'main',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+        head: {
+          sha: HEAD_SHA,
+          ref: 'feat/active',
+          repo: { id: 1, full_name: 'aiahpkg/aiah' },
+        },
+      }),
+      'GET /repos/aiahpkg/aiah/issues/25/comments': () => [],
+      'POST /repos/aiahpkg/aiah/issues/25/comments': () => ({ id: 925 }),
+    })
+    const multiPrDecision = await evaluateGate({
+      eventName: 'workflow_run',
+      payload: {
+        ...baseRunPayload,
+        workflow_run: {
+          ...baseRunPayload.workflow_run,
+          pull_requests: [{ number: 24 }, { number: 25 }],
+        },
+      },
+      config,
+      github: multiPrMock.client,
+      runId: '9908',
+      runUrl: 'https://github.com/aiahpkg/aiah/actions/runs/9908',
+    })
+    expect(multiPrDecision.shouldRun).toBe(true)
+    if (multiPrDecision.shouldRun) {
+      expect(multiPrDecision.request.number).toBe(25)
+      expect(multiPrDecision.request.replyCommentId).toBe(925)
+    }
+  })
+
+  it('inspects commit check runs, filters self-bot jobs, fetches annotations, and falls back to GH_TOKEN on 403', async () => {
+    expect(
+      resolveFallbackGitHubToken({
+        AIAH_BOT_TOKEN: 'app-token',
+        GH_TOKEN: 'gh-token',
+      }),
+    ).toBe('gh-token')
+    expect(
+      resolveFallbackGitHubToken({
+        GH_TOKEN: 'gh-token',
+      }),
+    ).toBeUndefined()
+
+    expect(
+      isBotCheckRun(
+        {
+          name: 'Generate and post reply',
+          appSlug: 'github-actions',
+          detailsUrl: 'https://github.com/aiahpkg/aiah/actions/runs/500/job/1',
+        },
+        '500',
+      ),
+    ).toBe(true)
+    expect(
+      isBotCheckRun({
+        name: 'Aiah Bot Check',
+        appSlug: 'aiah-bot',
+      }),
+    ).toBe(true)
+    // CI shard checks must never be misclassified as bot checks.
+    expect(
+      isBotCheckRun(
+        {
+          name: 'Check (shard 2/4)',
+          appSlug: 'github-actions',
+          detailsUrl: 'https://github.com/aiahpkg/aiah/actions/runs/777/job/2',
+        },
+        '500',
+      ),
+    ).toBe(false)
+    expect(
+      isBotCheckRun(
+        {
+          name: 'Check',
+          appSlug: 'github-actions',
+          detailsUrl: 'https://github.com/aiahpkg/aiah/actions/runs/777/job/1',
+        },
+        '500',
+      ),
+    ).toBe(false)
+
+    const seenAuthHeaders: string[] = []
+    const client = new GitHubClient({
+      repository: 'aiahpkg/aiah',
+      token: 'app-token-without-checks-read',
+      fallbackToken: 'gh-token-with-checks-read',
+      apiBaseUrl: 'https://api.github.test',
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        const auth = String(
+          (init?.headers as Record<string, string> | undefined)?.[
+            'authorization'
+          ] ?? '',
+        )
+        seenAuthHeaders.push(`${url.pathname}:${auth}`)
+        if (auth === 'Bearer app-token-without-checks-read') {
+          return new Response(
+            JSON.stringify({
+              message: 'Resource not accessible by integration',
+            }),
+            { status: 403 },
+          )
+        }
+        if (url.pathname.endsWith(`/commits/${HEAD_SHA}/check-runs`)) {
+          return new Response(
+            JSON.stringify({
+              total_count: 5,
+              check_runs: [
+                {
+                  id: 10,
+                  name: 'Gate and pin commits',
+                  status: 'completed',
+                  conclusion: 'success',
+                  details_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/500/job/10',
+                  app: { slug: 'github-actions' },
+                },
+                {
+                  id: 11,
+                  name: 'Generate and post reply',
+                  status: 'in_progress',
+                  conclusion: null,
+                  details_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/500/job/11',
+                  app: { slug: 'github-actions' },
+                },
+                {
+                  id: 21,
+                  name: 'Check (shard 2/4)',
+                  status: 'completed',
+                  conclusion: 'failure',
+                  html_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/777/job/21',
+                  details_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/777/job/21',
+                  app: { slug: 'github-actions' },
+                  output: {
+                    title: 'Vitest shard 2/4 failed',
+                    annotations_count: 1,
+                  },
+                },
+                {
+                  id: 22,
+                  name: 'Coverage (@aiah/core)',
+                  status: 'in_progress',
+                  conclusion: null,
+                  html_url:
+                    'https://github.com/aiahpkg/aiah/actions/runs/777/job/22',
+                  app: { slug: 'github-actions' },
+                },
+                {
+                  id: 23,
+                  name: 'Official SDK conformance',
+                  status: 'completed',
+                  conclusion: 'success',
+                  app: { slug: 'github-actions' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (url.pathname.endsWith('/check-runs/21/annotations')) {
+          return new Response(
+            JSON.stringify([
+              {
+                path: 'test/unit/tasks/font-triage.test.mts',
+                start_line: 42,
+                end_line: 42,
+                annotation_level: 'failure',
+                title: 'AssertionError',
+                message: 'expected 0.99 to be greater than or equal to 1',
+              },
+            ]),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({ message: 'Not Found' }), {
+          status: 404,
+        })
+      },
+    })
+
+    const status = await client.inspectCommitCheckRuns(HEAD_SHA, {
+      currentRunId: '500',
+    })
+    expect(status.skippedBotChecks).toBe(2)
+    expect(status.failing.map(c => c.name)).toEqual(['Check (shard 2/4)'])
+    expect(status.pending.map(c => c.name)).toEqual(['Coverage (@aiah/core)'])
+    expect(status.passed.map(c => c.name)).toEqual(['Official SDK conformance'])
+    expect(status.annotationsByCheckRunId[21]).toEqual([
+      {
+        path: 'test/unit/tasks/font-triage.test.mts',
+        startLine: 42,
+        endLine: 42,
+        annotationLevel: 'failure',
+        title: 'AssertionError',
+        message: 'expected 0.99 to be greater than or equal to 1',
+      },
+    ])
+    expect(
+      seenAuthHeaders.some(entry =>
+        entry.includes('Bearer gh-token-with-checks-read'),
+      ),
+    ).toBe(true)
   })
 })

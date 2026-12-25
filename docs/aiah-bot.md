@@ -13,6 +13,7 @@ One JSON file sets all bot rules: [`.config/aiah-bot.json`](../.config/aiah-bot.
 | `pull_request_review_comment` | `created`                                   | Same inline review thread (`replies`) | Allowed                                      |
 | `issues` / `issue_comment`    | `opened` / `created` on issue               | Issue conversation                    | Skipped                                      |
 | `pull_request` (optional)     | `opened`, `synchronize`, `ready_for_review` | Top-level PR conversation             | Skipped (controlled by `autoReview.enabled`) |
+| `workflow_run` (optional)     | `completed` (`CI` failed on PR)             | Top-level PR conversation             | Skipped (controlled by `ciFailure.enabled`)  |
 
 Issue posts get a read-only reply based on the default branch `HEAD`. They never run PR checks.
 
@@ -114,12 +115,13 @@ Rules for `run-named`:
 | `budgets.toolLimits` | `maxGrepQueryChars` / `maxToolOutputLines` / `maxToolOutputChars` / `maxChangedFiles` / `maxFileReadBytes` / `maxLogTailLines` | `256` / `50` / `16000` / `100` / `65536` / `120`                                | Hard limits on read-only git and CI log tools.                        |
 | `interactive`        | `enabled`, `outputTokens`, `timeoutMs`, `events`, `structuredTasks`                                                            | `true`, `1024`, `120000`, all 4 events, `["summarize", "triage", "commit-msg"]` | Rules for interactive `/aiah` replies.                                |
 | `autoReview`         | `enabled`, `outputTokens`, `timeoutMs`, `maxFiles`, `maxPatchChars`, `skipDrafts`, `excludePaths`                              | `true`, `1024`, `180000`, `25`, `16000`, `true`, lockfile/dist/snapshot globs   | Separate rules for auto `pull_request` reviews.                       |
+| `ciFailure`          | `enabled`, `workflows`, `outputTokens`, `timeoutMs`, `skipDrafts`, `maxAnnotations`                                            | `true`, `["CI"]`, `1024`, `180000`, `true`, `10`                                | Auto-report failed PR `CI` runs with check runs and annotations.      |
 | `checks`             | `maxAutoChecks`, `maxFollowUpChecks`, `maxAutoChangedFiles`, `timeoutMinutes`, `allowed`                                       | `3`, `1`, `100`, `15`, 6 checks                                                 | Allowed check commands, file/flag rules, and `/aiah run auto` limits. |
 
 ## Trust, Isolation, and Execution Flow
 
 1. **Gate (`gate` job, trusted default branch)**:
-   - If `vars.AIAH_BOT_APP_ID` and `secrets.AIAH_BOT_PRIVATE_KEY` are set (same-repo events only, never fork `pull_request` events), it mints a scoped `aiah-bot[bot]` token (`metadata: read`, `contents: read`, `issues: write`, `pull-requests: write`, plus `actions: read` in `reply`) as `AIAH_BOT_TOKEN`. If unset, it falls back to `github.token`.
+   - If `vars.AIAH_BOT_APP_ID` and `secrets.AIAH_BOT_PRIVATE_KEY` are set (same-repo events only, never fork `pull_request` or `workflow_run` events), it mints a scoped `aiah-bot[bot]` token (`metadata: read`, `contents: read`, `issues: write`, `pull-requests: write`, plus `actions: read` in `reply`) as `AIAH_BOT_TOKEN`. If unset, it falls back to `github.token` (which also backs up read-only `checks: read` calls).
    - Checks that a human with `write`, `maintain`, or `admin` access sent the event. Blocks bots and fork PRs.
    - Pins `base_sha` and `head_sha`, checks the 1-hour per-thread reply limit, and posts one status comment with a run link.
    - Concurrency group `aiah-bot-<number>` (`cancel-in-progress: false`) runs one reply per thread at a time.
@@ -140,6 +142,8 @@ Rules for `run-named`:
    - Posts inline PR review comments with GitHub ` ```suggestion ` blocks for bug fixes and `.md` spelling or proofreading fixes on changed lines so people can click **Commit suggestion**.
    - Writes reviews, replies, and `.md` edits in a pithy style at a 3rd-grade reading level (short sentences and plain words).
    - When `autoReview.enabled` is `true`, `gate` tracks auto reviews per `head_sha` with the `:mode=auto-review` marker so interactive `/aiah` replies or failed runs never block a real review. On new pushes, it updates that single auto-review comment in place instead of posting a new comment each time.
+   - Before and after inference, `reply` checks non-bot GitHub Check Runs on `head_sha` (`checks: read`). If any non-bot check failed, a hard rule blocks `approve` and sets `request-changes` with the failing checks and annotations.
+   - When `CI` fails on an open same-repo PR (`workflow_run`), the bot posts or updates one `:mode=ci-failure` comment with failing checks, annotations, job log tails, and a short fix diagnosis.
 
 ## Scoped GitHub Apps and Avatars
 

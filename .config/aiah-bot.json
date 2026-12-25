@@ -59,6 +59,14 @@
     "skipDrafts": true,
     "excludePaths": ["pnpm-lock.yaml", "dist/**", "test/snapshots/**"]
   },
+  "ciFailure": {
+    "enabled": true,
+    "workflows": ["CI"],
+    "outputTokens": 1024,
+    "timeoutMs": 180000,
+    "skipDrafts": true,
+    "maxAnnotations": 10
+  },
   "checks": {
     "maxAutoChecks": 3,
     "maxFollowUpChecks": 1,

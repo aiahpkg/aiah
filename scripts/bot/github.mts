@@ -17,7 +17,22 @@ const MAX_TITLE_CHARS = 512
 const DEFAULT_API_TIMEOUT_MS = 20_000
 
 export type BotThreadKind = 'issue-comment' | 'review-comment'
-export type BotReplyMode = 'interactive' | 'auto-review' | 'invalid' | 'failed'
+export type BotReplyMode =
+  | 'interactive'
+  | 'auto-review'
+  | 'ci-failure'
+  | 'invalid'
+  | 'failed'
+
+export interface WorkflowRunContext {
+  readonly runId: number
+  readonly workflowName: string
+  readonly conclusion: string
+  readonly headSha: string
+  readonly htmlUrl?: string | undefined
+  readonly headRepository?: string | undefined
+  readonly pullRequestNumbers?: readonly number[] | undefined
+}
 
 export interface NormalizedBotEvent {
   readonly eventName: string
@@ -27,6 +42,7 @@ export interface NormalizedBotEvent {
   readonly number: number
   readonly isPullRequest: boolean
   readonly isAutoReview: boolean
+  readonly isCiFailure?: boolean | undefined
   readonly isDraft: boolean
   readonly actorLogin: string
   readonly actorType: string
@@ -34,6 +50,7 @@ export interface NormalizedBotEvent {
   readonly title: string
   readonly threadKind: BotThreadKind
   readonly replyToCommentId?: number | undefined
+  readonly workflowRun?: WorkflowRunContext | undefined
   readonly inlineContext?:
     | {
         readonly path: string
@@ -67,6 +84,7 @@ export interface RateLimitCheck {
 export interface GitHubClientOptions {
   readonly repository: string
   readonly token: string
+  readonly fallbackToken?: string | undefined
   readonly apiBaseUrl?: string | undefined
   readonly fetchImpl?: typeof fetch | undefined
   readonly timeoutMs?: number | undefined
@@ -104,6 +122,98 @@ export interface CiJobSummary {
   readonly status: string
   readonly conclusion: string | null
   readonly htmlUrl?: string | undefined
+}
+
+export interface CheckRunSummary {
+  readonly id: number
+  readonly name: string
+  readonly status: string
+  readonly conclusion: string | null
+  readonly htmlUrl?: string | undefined
+  readonly detailsUrl?: string | undefined
+  readonly appSlug?: string | undefined
+  readonly outputTitle?: string | undefined
+  readonly outputSummary?: string | undefined
+  readonly annotationsCount?: number | undefined
+}
+
+export interface CheckRunAnnotation {
+  readonly path: string
+  readonly startLine: number
+  readonly endLine: number
+  readonly annotationLevel: string
+  readonly message: string
+  readonly title?: string | undefined
+}
+
+export interface CiCheckRunStatus {
+  readonly headSha: string
+  readonly failing: readonly CheckRunSummary[]
+  readonly pending: readonly CheckRunSummary[]
+  readonly passed: readonly CheckRunSummary[]
+  readonly skippedBotChecks: number
+  readonly annotationsByCheckRunId: Readonly<
+    Record<number, readonly CheckRunAnnotation[]>
+  >
+}
+
+export const FAILING_WORKFLOW_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'failure',
+  'timed_out',
+  'startup_failure',
+])
+
+export const FAILING_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'failure',
+  'timed_out',
+  'action_required',
+  'startup_failure',
+])
+
+const PASSING_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set([
+  'success',
+  'neutral',
+  'skipped',
+])
+
+const BOT_WORKFLOW_JOB_NAMES: ReadonlySet<string> = new Set([
+  'gate and pin commits',
+  'plan automatic checks',
+  'install dependencies (isolated)',
+  'plan optional follow-up check',
+  'follow-up check',
+  'generate and post reply',
+])
+
+export function isBotCheckRun(
+  checkRun: Pick<
+    CheckRunSummary,
+    'name' | 'appSlug' | 'detailsUrl' | 'htmlUrl'
+  >,
+  currentRunId?: string | undefined,
+): boolean {
+  const safeRunId =
+    currentRunId !== undefined && /^\d+$/.test(currentRunId.trim())
+      ? currentRunId.trim()
+      : undefined
+  if (safeRunId !== undefined) {
+    const marker = `/actions/runs/${safeRunId}/`
+    if (
+      checkRun.detailsUrl?.includes(marker) ||
+      checkRun.htmlUrl?.includes(marker)
+    ) {
+      return true
+    }
+  }
+  if (checkRun.appSlug?.toLowerCase() === 'aiah-bot') {
+    return true
+  }
+  const normalizedName = checkRun.name.trim().toLowerCase()
+  return (
+    BOT_WORKFLOW_JOB_NAMES.has(normalizedName) ||
+    normalizedName.startsWith('aiah bot') ||
+    normalizedName.startsWith('aiah-bot')
+  )
 }
 
 export function formatReplyMarker(
@@ -373,6 +483,95 @@ function normalizePullRequestAutoReview(
   }
 }
 
+function extractWorkflowRunPrNumbers(run: Record<string, unknown>): number[] {
+  const rawPrs = Array.isArray(run['pull_requests']) ? run['pull_requests'] : []
+  const seen = new Set<number>()
+  const numbers: number[] = []
+  for (const item of rawPrs) {
+    const num = asNum(asObj(item)?.['number'])
+    if (num !== undefined && !seen.has(num)) {
+      seen.add(num)
+      numbers.push(num)
+      if (numbers.length >= 5) {
+        break
+      }
+    }
+  }
+  return numbers
+}
+
+function isPullRequestWorkflowRun(
+  run: Record<string, unknown>,
+  prNumbers: readonly number[],
+): boolean {
+  if (prNumbers.length > 0) {
+    return true
+  }
+  const triggerEvent = asStr(run['event'])
+  return (
+    triggerEvent === 'pull_request' || triggerEvent === 'pull_request_target'
+  )
+}
+
+function normalizeWorkflowRun(
+  payload: Record<string, unknown>,
+  base: {
+    action: string
+    repository: string
+    defaultBranch: string
+    actorLogin: string
+    actorType: string
+  },
+): NormalizedBotEvent | undefined {
+  if (base.action !== 'completed') {
+    return undefined
+  }
+  const run = asObj(payload['workflow_run'])
+  if (run === undefined) {
+    return undefined
+  }
+  const conclusion = asStr(run['conclusion'])
+  const headSha = asStr(run['head_sha'])
+  const workflowName = asStr(run['name']).trim()
+  const runId = asNum(run['id'])
+  if (
+    !FAILING_WORKFLOW_CONCLUSIONS.has(conclusion) ||
+    !SHA_RE.test(headSha) ||
+    !workflowName ||
+    runId === undefined
+  ) {
+    return undefined
+  }
+  const prNumbers = extractWorkflowRunPrNumbers(run)
+  if (!isPullRequestWorkflowRun(run, prNumbers)) {
+    return undefined
+  }
+  const htmlUrl = asStr(run['html_url']) || undefined
+  const headRepository =
+    asStr(asObj(run['head_repository'])?.['full_name']) || undefined
+  return {
+    eventName: 'workflow_run',
+    ...base,
+    number: prNumbers[0] ?? 0,
+    isPullRequest: true,
+    isAutoReview: false,
+    isCiFailure: true,
+    isDraft: false,
+    body: '',
+    title: '',
+    threadKind: 'issue-comment',
+    workflowRun: {
+      runId,
+      workflowName,
+      conclusion,
+      headSha,
+      ...(htmlUrl !== undefined ? { htmlUrl } : {}),
+      ...(headRepository !== undefined ? { headRepository } : {}),
+      ...(prNumbers.length > 0 ? { pullRequestNumbers: prNumbers } : {}),
+    },
+  }
+}
+
 export function normalizeGitHubEvent(
   eventName: string,
   rawPayload: unknown,
@@ -403,6 +602,8 @@ export function normalizeGitHubEvent(
       return normalizeIssueOpened(payload, base)
     case 'pull_request':
       return normalizePullRequestAutoReview(payload, base)
+    case 'workflow_run':
+      return normalizeWorkflowRun(payload, base)
     default:
       return undefined
   }
@@ -452,9 +653,152 @@ export function resolveBotGitHubToken(
   )
 }
 
+export function resolveFallbackGitHubToken(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const primary = resolveBotGitHubToken(env)
+  const fallback = env['GH_TOKEN']?.trim() || env['GITHUB_TOKEN']?.trim() || ''
+  return fallback && fallback !== primary ? fallback : undefined
+}
+
+function isReadPermissionError(error: unknown): boolean {
+  const msg = (error as Error).message
+  return msg.includes('HTTP 403') || msg.includes('HTTP 404')
+}
+
+function boundShortText(raw: string, maxChars: number): string | undefined {
+  const cleaned = raw.replaceAll('\r\n', '\n').trim()
+  if (!cleaned) {
+    return undefined
+  }
+  return cleaned.length > maxChars
+    ? cleaned.slice(0, maxChars).trimEnd() + '…'
+    : cleaned
+}
+
+function parseCheckRunOutput(
+  rawOutput: unknown,
+): Pick<CheckRunSummary, 'outputTitle' | 'outputSummary' | 'annotationsCount'> {
+  const output = asObj(rawOutput)
+  const outputTitle = boundShortText(asStr(output?.['title']), 160)
+  const outputSummary = boundShortText(asStr(output?.['summary']), 320)
+  const rawCount = output?.['annotations_count']
+  const annotationsCount =
+    typeof rawCount === 'number' &&
+    Number.isSafeInteger(rawCount) &&
+    rawCount >= 0
+      ? rawCount
+      : undefined
+  return {
+    ...(outputTitle !== undefined ? { outputTitle } : {}),
+    ...(outputSummary !== undefined ? { outputSummary } : {}),
+    ...(annotationsCount !== undefined ? { annotationsCount } : {}),
+  }
+}
+
+function parseCheckRunSummary(raw: unknown): CheckRunSummary | undefined {
+  const obj = asObj(raw)
+  if (obj === undefined) {
+    return undefined
+  }
+  const id = asNum(obj['id'])
+  const name = asStr(obj['name']).trim()
+  if (id === undefined || !name) {
+    return undefined
+  }
+  const htmlUrl = asStr(obj['html_url']) || undefined
+  const detailsUrl = asStr(obj['details_url']) || undefined
+  const appSlug = asStr(asObj(obj['app'])?.['slug']) || undefined
+  return {
+    id,
+    name,
+    status: asStr(obj['status']),
+    conclusion:
+      typeof obj['conclusion'] === 'string' ? obj['conclusion'] : null,
+    ...(htmlUrl !== undefined ? { htmlUrl } : {}),
+    ...(detailsUrl !== undefined ? { detailsUrl } : {}),
+    ...(appSlug !== undefined ? { appSlug } : {}),
+    ...parseCheckRunOutput(obj['output']),
+  }
+}
+
+function classifyCheckRuns(
+  runs: readonly CheckRunSummary[],
+  currentRunId: string | undefined,
+): {
+  failing: CheckRunSummary[]
+  pending: CheckRunSummary[]
+  passed: CheckRunSummary[]
+  skippedBotChecks: number
+} {
+  const failing: CheckRunSummary[] = []
+  const pending: CheckRunSummary[] = []
+  const passed: CheckRunSummary[] = []
+  let skippedBotChecks = 0
+  for (const run of runs) {
+    if (isBotCheckRun(run, currentRunId)) {
+      skippedBotChecks++
+      continue
+    }
+    if (
+      run.conclusion !== null &&
+      FAILING_CHECK_CONCLUSIONS.has(run.conclusion)
+    ) {
+      failing.push(run)
+    } else if (run.status !== 'completed') {
+      pending.push(run)
+    } else if (
+      run.conclusion !== null &&
+      PASSING_CHECK_CONCLUSIONS.has(run.conclusion)
+    ) {
+      passed.push(run)
+    }
+  }
+  return { failing, pending, passed, skippedBotChecks }
+}
+
+function parseCheckRunAnnotation(raw: unknown): CheckRunAnnotation | undefined {
+  const obj = asObj(raw)
+  if (obj === undefined) {
+    return undefined
+  }
+  const message = boundShortText(asStr(obj['message']), 400)
+  if (!message) {
+    return undefined
+  }
+  const path = asStr(obj['path']).trim() || '(workflow)'
+  const startLine = asNum(obj['start_line']) ?? 1
+  const endLine = asNum(obj['end_line']) ?? startLine
+  const annotationLevel = asStr(obj['annotation_level']) || 'failure'
+  const title = boundShortText(asStr(obj['title']), 160)
+  return {
+    path,
+    startLine,
+    endLine,
+    annotationLevel,
+    message,
+    ...(title !== undefined ? { title } : {}),
+  }
+}
+
+function deduplicateLatestCheckRuns(
+  runs: readonly CheckRunSummary[],
+): CheckRunSummary[] {
+  const byKey = new Map<string, CheckRunSummary>()
+  for (const run of runs) {
+    const key = `${run.appSlug?.toLowerCase() ?? ''}:${run.name.toLowerCase()}`
+    const prev = byKey.get(key)
+    if (prev === undefined || run.id > prev.id) {
+      byKey.set(key, run)
+    }
+  }
+  return [...byKey.values()]
+}
+
 export class GitHubClient {
   readonly repository: string
   readonly #token: string
+  readonly #fallbackToken: string | undefined
   readonly #apiBaseUrl: string
   readonly #fetchImpl: typeof fetch
   readonly #timeoutMs: number
@@ -468,6 +812,10 @@ export class GitHubClient {
     }
     this.repository = options.repository
     this.#token = options.token
+    this.#fallbackToken =
+      options.fallbackToken && options.fallbackToken !== options.token
+        ? options.fallbackToken
+        : undefined
     this.#apiBaseUrl = (options.apiBaseUrl ?? 'https://api.github.com').replace(
       /\/+$/,
       '',
@@ -489,19 +837,39 @@ export class GitHubClient {
     return data
   }
 
+  async #requestJsonWithReadFallback<T>(apiPath: string): Promise<T> {
+    try {
+      const { data } = await this.#requestJsonWithHeaders<T>(apiPath, 'GET')
+      return data
+    } catch (error) {
+      if (this.#fallbackToken !== undefined && isReadPermissionError(error)) {
+        const { data } = await this.#requestJsonWithHeaders<T>(
+          apiPath,
+          'GET',
+          undefined,
+          this.#fallbackToken,
+        )
+        return data
+      }
+      throw error
+    }
+  }
+
   async #requestJsonWithHeaders<T>(
     apiPath: string,
     method: 'GET' | 'POST' | 'PATCH' = 'GET',
     body?: object,
+    tokenOverride?: string | undefined,
   ): Promise<{ data: T; headers: Headers }> {
     const signal = AbortSignal.timeout(this.#timeoutMs)
+    const token = tokenOverride ?? this.#token
     const response = await this.#fetchImpl(this.#apiBaseUrl + apiPath, {
       method,
       redirect: 'error',
       cache: 'no-store',
       signal,
       headers: {
-        authorization: `Bearer ${this.#token}`,
+        authorization: `Bearer ${token}`,
         accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
@@ -521,15 +889,19 @@ export class GitHubClient {
     return { data, headers: response.headers }
   }
 
-  async requestText(apiPath: string): Promise<string> {
+  async requestText(
+    apiPath: string,
+    tokenOverride?: string | undefined,
+  ): Promise<string> {
     const signal = AbortSignal.timeout(this.#timeoutMs)
+    const token = tokenOverride ?? this.#token
     const response = await this.#fetchImpl(this.#apiBaseUrl + apiPath, {
       method: 'GET',
       redirect: 'manual',
       cache: 'no-store',
       signal,
       headers: {
-        authorization: `Bearer ${this.#token}`,
+        authorization: `Bearer ${token}`,
         accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',
       },
@@ -728,14 +1100,15 @@ export class GitHubClient {
     return found
   }
 
-  async findAutoReviewComment(
+  async findBotModeComment(
     target: ReplyCommentTarget,
     headSha: string,
+    mode: 'auto-review' | 'ci-failure',
   ): Promise<{
-    alreadyReviewedSha: boolean
+    alreadyPostedSha: boolean
     existingCommentId?: number | undefined
   }> {
-    let alreadyReviewedSha = false
+    let alreadyPostedSha = false
     let existingCommentId: number | undefined
     await this.#scanThreadComments(
       target,
@@ -743,12 +1116,12 @@ export class GitHubClient {
       comment => {
         if (
           SHA_RE.test(headSha) &&
-          isBotReplyForSha(comment.body, headSha, 'auto-review')
+          isBotReplyForSha(comment.body, headSha, mode)
         ) {
-          alreadyReviewedSha = true
+          alreadyPostedSha = true
           return true
         }
-        if (isBotReplyForMode(comment.body, 'auto-review')) {
+        if (isBotReplyForMode(comment.body, mode)) {
           const id = asNum(comment.id)
           if (
             id !== undefined &&
@@ -761,8 +1134,24 @@ export class GitHubClient {
       },
     )
     return {
-      alreadyReviewedSha,
+      alreadyPostedSha,
       ...(existingCommentId !== undefined ? { existingCommentId } : {}),
+    }
+  }
+
+  async findAutoReviewComment(
+    target: ReplyCommentTarget,
+    headSha: string,
+  ): Promise<{
+    alreadyReviewedSha: boolean
+    existingCommentId?: number | undefined
+  }> {
+    const found = await this.findBotModeComment(target, headSha, 'auto-review')
+    return {
+      alreadyReviewedSha: found.alreadyPostedSha,
+      ...(found.existingCommentId !== undefined
+        ? { existingCommentId: found.existingCommentId }
+        : {}),
     }
   }
 
@@ -1024,11 +1413,171 @@ export class GitHubClient {
     }
   }
 
+  async listPullRequestsForCommit(headSha: string): Promise<number[]> {
+    if (!SHA_RE.test(headSha)) {
+      return []
+    }
+    const items = await this.#requestJsonWithReadFallback<
+      Array<{
+        number?: unknown
+        state?: unknown
+        head?: { sha?: unknown }
+      }>
+    >(`/repos/${this.repository}/commits/${headSha}/pulls?per_page=10`)
+    if (!Array.isArray(items)) {
+      return []
+    }
+    const numbers: number[] = []
+    for (const pr of items) {
+      const num = asNum(pr?.number)
+      if (
+        num !== undefined &&
+        asStr(pr?.state) === 'open' &&
+        asStr(pr?.head?.sha) === headSha
+      ) {
+        numbers.push(num)
+      }
+    }
+    return numbers
+  }
+
+  async listCheckRunsForCommit(headSha: string): Promise<CheckRunSummary[]> {
+    if (!SHA_RE.test(headSha)) {
+      return []
+    }
+    const collected: CheckRunSummary[] = []
+    for (let page = 1; page <= 3; page++) {
+      const response = await this.#requestJsonWithReadFallback<{
+        total_count?: unknown
+        check_runs?: unknown
+      }>(
+        `/repos/${this.repository}/commits/${headSha}/check-runs?filter=latest&per_page=100&page=${page}`,
+      )
+      const rawRuns = Array.isArray(response?.check_runs)
+        ? response.check_runs
+        : []
+      for (const raw of rawRuns) {
+        const parsed = parseCheckRunSummary(raw)
+        if (parsed !== undefined) {
+          collected.push(parsed)
+        }
+      }
+      const totalCount = asNum(response?.total_count)
+      if (
+        rawRuns.length < 100 ||
+        (totalCount !== undefined && collected.length >= totalCount)
+      ) {
+        break
+      }
+    }
+    return deduplicateLatestCheckRuns(collected)
+  }
+
+  async listCheckRunAnnotations(
+    checkRunId: number,
+    maxAnnotations = 10,
+  ): Promise<CheckRunAnnotation[]> {
+    if (!Number.isSafeInteger(checkRunId) || checkRunId <= 0) {
+      return []
+    }
+    const limit = Math.max(1, Math.min(50, Math.floor(maxAnnotations)))
+    const rawItems = await this.#requestJsonWithReadFallback<unknown[]>(
+      `/repos/${this.repository}/check-runs/${checkRunId}/annotations?per_page=${limit}`,
+    )
+    if (!Array.isArray(rawItems)) {
+      return []
+    }
+    const annotations: CheckRunAnnotation[] = []
+    for (const item of rawItems) {
+      if (annotations.length >= limit) {
+        break
+      }
+      const parsed = parseCheckRunAnnotation(item)
+      if (parsed !== undefined) {
+        annotations.push(parsed)
+      }
+    }
+    return annotations
+  }
+
+  async inspectCommitCheckRuns(
+    headSha: string,
+    options?: {
+      readonly currentRunId?: string | undefined
+      readonly maxFailingChecksForAnnotations?: number | undefined
+      readonly maxAnnotationsPerCheck?: number | undefined
+    },
+  ): Promise<CiCheckRunStatus> {
+    const runs = await this.listCheckRunsForCommit(headSha)
+    const classified = classifyCheckRuns(runs, options?.currentRunId)
+    const maxFailingForAnnotations =
+      options?.maxFailingChecksForAnnotations ?? 5
+    const maxAnnotationsPerCheck = options?.maxAnnotationsPerCheck ?? 10
+    const annotationsByCheckRunId: Record<
+      number,
+      readonly CheckRunAnnotation[]
+    > = Object.create(null)
+    if (maxAnnotationsPerCheck > 0 && maxFailingForAnnotations > 0) {
+      for (const run of classified.failing.slice(0, maxFailingForAnnotations)) {
+        if (run.annotationsCount === 0) {
+          continue
+        }
+        try {
+          const items = await this.listCheckRunAnnotations(
+            run.id,
+            maxAnnotationsPerCheck,
+          )
+          if (items.length > 0) {
+            annotationsByCheckRunId[run.id] = items
+          }
+        } catch {
+          // Gracefully degrade when annotations are unavailable for a check run.
+        }
+      }
+    }
+    return {
+      headSha,
+      ...classified,
+      annotationsByCheckRunId,
+    }
+  }
+
+  async listJobsForWorkflowRun(runId: number): Promise<CiJobSummary[]> {
+    if (!Number.isSafeInteger(runId) || runId <= 0) {
+      return []
+    }
+    const response = await this.#requestJsonWithReadFallback<{
+      jobs?: Array<{
+        id?: unknown
+        name?: unknown
+        status?: unknown
+        conclusion?: unknown
+        html_url?: unknown
+      }>
+    }>(`/repos/${this.repository}/actions/runs/${runId}/jobs?per_page=100`)
+    const jobs: CiJobSummary[] = []
+    for (const job of response.jobs ?? []) {
+      const id = asNum(job?.id)
+      if (id === undefined) {
+        continue
+      }
+      const htmlUrl = asStr(job.html_url) || undefined
+      jobs.push({
+        id,
+        name: asStr(job.name),
+        status: asStr(job.status),
+        conclusion: typeof job.conclusion === 'string' ? job.conclusion : null,
+        ...(htmlUrl !== undefined ? { htmlUrl } : {}),
+      })
+    }
+    return jobs
+  }
+
   async listCiJobsForCommit(headSha: string): Promise<CiJobSummary[]> {
     if (!SHA_RE.test(headSha)) {
       return []
     }
-    const runs = await this.requestJson<{
+    const runs = await this.#requestJsonWithReadFallback<{
       workflow_runs?: Array<{ id?: unknown }>
     }>(`/repos/${this.repository}/actions/runs?head_sha=${headSha}&per_page=10`)
     const jobs: CiJobSummary[] = []
@@ -1037,37 +1586,20 @@ export class GitHubClient {
       if (runId === undefined) {
         continue
       }
-      const response = await this.requestJson<{
-        jobs?: Array<{
-          id?: unknown
-          name?: unknown
-          status?: unknown
-          conclusion?: unknown
-          html_url?: unknown
-        }>
-      }>(`/repos/${this.repository}/actions/runs/${runId}/jobs?per_page=50`)
-      for (const job of response.jobs ?? []) {
-        const id = asNum(job?.id)
-        if (id === undefined) {
-          continue
-        }
-        const htmlUrl = asStr(job.html_url) || undefined
-        jobs.push({
-          id,
-          name: asStr(job.name),
-          status: asStr(job.status),
-          conclusion:
-            typeof job.conclusion === 'string' ? job.conclusion : null,
-          ...(htmlUrl !== undefined ? { htmlUrl } : {}),
-        })
-      }
+      jobs.push(...(await this.listJobsForWorkflowRun(runId)))
     }
     return jobs
   }
 
   async fetchJobLogText(jobId: number): Promise<string> {
-    return this.requestText(
-      `/repos/${this.repository}/actions/jobs/${jobId}/logs`,
-    )
+    const apiPath = `/repos/${this.repository}/actions/jobs/${jobId}/logs`
+    try {
+      return await this.requestText(apiPath)
+    } catch (error) {
+      if (this.#fallbackToken !== undefined && isReadPermissionError(error)) {
+        return this.requestText(apiPath, this.#fallbackToken)
+      }
+      throw error
+    }
   }
 }

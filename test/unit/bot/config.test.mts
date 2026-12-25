@@ -294,6 +294,14 @@ describe('aiah-bot config schema', () => {
       '--maxWorkers=1',
       '--maxWorkers=2',
     ])
+    expect(config.ciFailure).toEqual({
+      enabled: true,
+      workflows: ['CI'],
+      outputTokens: 1024,
+      timeoutMs: 180_000,
+      skipDrafts: true,
+      maxAnnotations: 10,
+    })
   })
 
   it('validates .config/aiah-bot.json directly against .config/aiah-bot.schema.json with full runtime parity', () => {
@@ -318,6 +326,12 @@ describe('aiah-bot config schema', () => {
         'without optional $schema',
         mutate(cfg => {
           delete cfg['$schema']
+        }),
+      ],
+      [
+        'without optional ciFailure (uses defaults)',
+        mutate(cfg => {
+          delete cfg['ciFailure']
         }),
       ],
       [
@@ -437,6 +451,24 @@ describe('aiah-bot config schema', () => {
         'non-integer maxReplyChars',
         mutate(cfg => {
           ;(cfg['budgets'] as Record<string, unknown>)['maxReplyChars'] = 5000.5
+        }),
+      ],
+      [
+        'empty ciFailure workflows',
+        mutate(cfg => {
+          ;(cfg['ciFailure'] as Record<string, unknown>)['workflows'] = []
+        }),
+      ],
+      [
+        'ciFailure maxAnnotations > 50',
+        mutate(cfg => {
+          ;(cfg['ciFailure'] as Record<string, unknown>)['maxAnnotations'] = 51
+        }),
+      ],
+      [
+        'unknown property in ciFailure',
+        mutate(cfg => {
+          ;(cfg['ciFailure'] as Record<string, unknown>)['extra'] = true
         }),
       ],
     ]

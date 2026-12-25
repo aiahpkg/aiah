@@ -11,21 +11,33 @@ on:
     types: [opened]
   pull_request:
     types: [opened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: ['CI']
+    types: [completed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: aiah-bot-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  group: aiah-bot-${{ github.event.issue.number || github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   gate:
     name: Gate and pin commits
+    if: >-
+      github.event_name != 'workflow_run' ||
+      ((github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'timed_out' ||
+      github.event.workflow_run.conclusion == 'startup_failure') &&
+      (github.event.workflow_run.event == 'pull_request' ||
+      github.event.workflow_run.event == 'pull_request_target' ||
+      github.event.workflow_run.pull_requests[0].number != null))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
+      checks: read
       issues: write
       pull-requests: write
     outputs:
@@ -59,7 +71,7 @@ jobs:
           package-manager-cache: false
       - name: Mint Aiah Bot App token
         id: bot-app
-        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
+        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository) && (github.event.workflow_run == null || github.event.workflow_run.head_repository.full_name == github.repository)
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AIAH_BOT_APP_ID }}
@@ -403,6 +415,7 @@ jobs:
       contents: read
       packages: read
       actions: read
+      checks: read
       issues: write
       pull-requests: write
     steps:
@@ -414,7 +427,7 @@ jobs:
           fetch-depth: 0
       - name: Mint Aiah Bot App token
         id: bot-app
-        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
+        if: vars.AIAH_BOT_APP_ID != '' && (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository) && (github.event.workflow_run == null || github.event.workflow_run.head_repository.full_name == github.repository)
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.AIAH_BOT_APP_ID }}
