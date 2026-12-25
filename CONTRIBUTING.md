@@ -1,6 +1,6 @@
 # Contributing
 
-Run these commands from the repository root.
+Run these commands from the repo root.
 
 ```sh
 pnpm install

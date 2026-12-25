@@ -1,78 +1,47 @@
 # Lockstep assistance
 
-`aiah lockstep` reviews one declared lockstep row. The row uses full or sparse materialization.
-Both modes use the same task, response contract, and verification rules.
-The task proposes a patch or explains why it cannot propose one.
-It does not update upstream pins or apply changes to the working tree.
+`aiah lockstep` reviews one lockstep row from the manifest. It works the same way for full and sparse checkouts. It either suggests a patch or explains why it cannot. It never edits pins or your working tree.
 
 ## Prepare evidence
 
-Use `aiah lockstep` to collect evidence from immutable Git revisions.
-Provide the row identifier and the previous upstream commit explicitly.
-The target defaults to the upstream pin in the manifest.
-Use `--local`, `--tests`, and `--upstream-path` to narrow the selected files when needed.
-Sparse evidence must stay inside the declared sparse cone.
+Build a work item from fixed Git commits. Pass the row id and the old upstream commit. The target defaults to the pin in the manifest. Use `--local`, `--tests`, and `--upstream-path` to narrow the files. Sparse files must stay inside the sparse cone.
 
 ```sh
 pnpm run lockstep:assist prepare --row <row-id> --base <commit-sha> --output <work-item.json>
 aiah lockstep --input <work-item.json>
 ```
 
-Store generated work items and responses outside the checkout, under a temporary directory.
-The work item records both upstream revisions, local files, tests, and declared deviations.
-Missing or truncated evidence produces an abstention before a model runs.
-Narrow the evidence selection when a complete file exceeds the collection budget.
+Keep work items and results in a temp folder outside the repo. Each work item holds both upstream commits, local code, tests, and known diffs. If evidence is missing or cut off, Aiah abstains without calling the model. Narrow the file list if a file is too big for the budget.
 
 ## Validate the response
 
-The public `parseLockstepInput` and `validateLockstepAnalysis` functions validate the input and response.
-A response has a `port`, `no-change`, or `abstain` verdict.
-A `port` response needs an upstream citation, a code patch, and an additive test patch.
-A `no-change` response still needs a citation. An abstention needs an explanation.
-A `port` response must cite the target revision. A `no-change` response must cite every supplied target excerpt.
-The previous upstream revision provides historical context. Matching it does not establish that the local implementation matches the target.
+`parseLockstepInput` and `validateLockstepAnalysis` check inputs and replies. Every reply has one verdict: `port`, `no-change`, or `abstain`.
 
-Validation checks citation identifiers and line ranges against the supplied evidence.
-It does not establish whether the cited text supports the model's conclusion.
-Paths must remain inside the declared local and test areas.
-The patch parser rejects malformed hunks, path traversal, renames, and file mode changes.
-Protected files, including pins and generated outputs, require a separate manual change.
+- `port` needs a target-commit citation, a code patch, and an additive test patch.
+- `no-change` must cite every target excerpt given.
+- `abstain` needs a reason.
 
-The task allows at most three model attempts. A rejected proposal receives its actual validation diagnostic on the next attempt.
-Each attempt uses a fresh request session. Retries inside the structured-output helper are disabled for this task.
-The public `validate` option accepts a diagnostic callback for additional checks.
-Return a string to reject the analysis, or `undefined` to accept it. The callback can be asynchronous.
-For example, a caller can apply proposed changes in memory and parse the result before accepting the response.
-The callback does not establish that a full repository test suite passed.
+The older upstream commit is only context. Matching it does not prove local code matches the new target.
+
+Validation checks citation IDs and line ranges against the given evidence. It does not prove the model's logic is right. All edited paths must stay inside the declared local and test paths. The patch parser blocks bad hunks, `..` paths, renames, and file mode edits. Protected files (like pins and generated files) must be updated by hand.
+
+The model gets at most 3 tries. Each failed try gets its exact error message on the next try in a fresh session. Internal JSON retries are off for this task. You can also pass an async `validate` callback that returns an error string to reject or `undefined` to accept (for example, to apply the patch in memory and parse it). Passing `validate` does not mean the full test suite passed.
 
 ## Verify the proposed change
 
-Run the repository's configured checks with the original work item and response.
-Commands are explicit argument arrays. A model cannot provide or change that list.
-Repeat the mapping overrides used during preparation.
+Run trusted repo checks against the original work item and model reply. Commands are fixed argv arrays that the model cannot change. Pass the same path overrides you used during `prepare`.
 
 ```sh
 pnpm run lockstep:assist verify --input <work-item.json> --result <analysis.json> --checks <checks.json> --json
 ```
 
-The verifier reconstructs the manifest scope and evidence before it checks the response.
-It rejects changed evidence and stale local inputs.
-It copies tracked files and the selected upstream revision into a physical temporary directory.
-Git checks and applies the patch there. The verifier then runs the trusted commands.
-It records exit codes and output, and removes the temporary directory when finished.
-Dependencies must be installed inside that copy when a check needs them.
+The verifier rebuilds the manifest scope and checks that local files and evidence did not go stale. It copies tracked files and the target upstream commit into a temp folder, applies the patch with Git, runs the trusted commands, saves exit codes and output, and deletes the temp folder. Install deps inside that copy if a check needs them.
 
-The copy keeps ordinary patch application outside the working tree.
-It is not an operating system sandbox. Proposed code and installation scripts retain host permissions.
-Use an external sandbox when that code is not trusted to execute on the host.
-A passing command only establishes the behavior that command checks.
-Review the patch and use the row's existing conformance tests before applying it.
+This temp copy keeps your checkout clean, but it is **not** an OS sandbox. Proposed code and install scripts run with your host permissions. Use a real sandbox for untrusted code. Passing a command proves only what that command tests. Review the patch and run conformance tests before applying it.
 
 ## Select and evaluate a model
 
-Run the downloaded Qwen3.5-4B `Q6_K` GGUF through a local `llama-server`. An explicit
-backend selection takes precedence over the default. Batch mode shares one
-backend across entries.
+Run the pinned Qwen3.5-4B `Q6_K` GGUF on a local `llama-server`. An explicit `--backend` beats the default. Batch mode reuses one backend across all entries.
 
 ```sh
 aiah lockstep --backend llama-server --input <work-item.json>
@@ -83,23 +52,12 @@ pnpm run bench --scenario=lockstep --routed --json
 <details>
 <summary>How model proposals are checked and scored</summary>
 
-The prompt supplies one shared example, evidence boundaries, and an abstention rule. Full and sparse materialization use the same response contract, so a second copy of the example is unnecessary.
-The model describes each edit with a local or test evidence identifier, an inclusive line range, an operation, and new text.
-`aiah` reads the old lines from trusted evidence and generates the unified diff.
-This keeps diff headers and unchanged source text out of the model's output while preserving the public patch response for review.
-This is prompt scaffolding. It does not train or modify model weights.
-The full and sparse evaluation cases use values that differ from the prompt examples.
-Their scores require valid citations, applicable changes, the expected value, and a regression assertion that uses the changed export.
-The evaluator parses the changed files. Equivalent formatting and import aliases can pass.
-Separate integration tests apply the generated patches with Git, including files without a final newline.
-They do not measure upstream conformance or prove that a model can implement an unfamiliar port.
+The prompt gives one shared example, clear evidence borders, and an abstain rule. Full and sparse modes share the same format, so one example is enough. The model lists each edit by evidence id, inclusive line range, action, and new text. `aiah` reads the old lines from trusted evidence and builds the unified diff. That keeps headers and unchanged code out of the model reply. This is prompt scaffolding only; it never trains weights.
 
-The default benchmark uses deterministic simulator responses to test the harness.
-Use an explicit backend for a model quality measurement and report its actual identity.
-An unavailable model or a setup timeout provides no model quality score.
-Benchmark success requires every selected scenario to pass.
-The package check also exercises the published Node declarations and browser benchmark bundle.
+Full and sparse eval cases use values different from the prompt example. Passing requires valid citations, clean patch apply, the right value, and a regression test that uses the changed export. The scorer parses the files, so minor formatting and import alias diffs still pass. Separate tests apply the patches with Git, including files with no trailing newline. These tests do not prove upstream conformance or skill on brand-new ports.
+
+By default, `bench` uses the fake simulator to test the harness. Pass an explicit backend to score a real model and report its real name. A missing model or setup timeout is not a quality score. Every selected case must pass for the benchmark to pass. Package checks also test the published Node types and browser bench bundle.
 
 </details>
 
-See [performance practices](../perf/practices.md) for repeated full and sparse measurements and the retained-context experiment.
+See [performance practices](../perf/practices.md) for repeated measurements and the retained-context test.

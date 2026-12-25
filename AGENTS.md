@@ -1,12 +1,12 @@
-# Aiah repository guidance
+# Aiah repo rules
 
-- [Pulk sync](agents/pulk-sync.md) — Preview and apply Pulk repository command updates.
-- [Pull requests](agents/pull-requests.md) — Keep every open PR to one commit (amend/squash and push with `--force-with-lease`).
-- [API and naming](agents/api-and-naming.md) — Sync `src/`, `docs/`, and `test/`, and keep Aiah public naming.
-- [Dependencies and patches](agents/dependencies.md) — Review `patchedDependencies` on updates and verify compatibility contracts.
-- [Benchmarking and iteration](agents/benchmarking.md) — Enforce the `> 3%` regression ceiling, skip re-testing reverted states, and port wins across sibling targets.
-- [Metal weights and OCI coupling](agents/metal-weights.md) — Republish GHCR Layer 2 `mtp.bin` and update `guest.pin` whenever `model.pin` or `mtp.pin` changes.
-- [Bare-metal kernel playbook](docs/metal-kernel-playbook.md) — End-to-end 164-step SOP, 0-ULP laws, triage runbooks, and dead-ends graveyard for Qwen, Gemma, and future model families.
+- [Pulk sync](agents/pulk-sync.md) — Preview and apply Pulk command updates.
+- [Pull requests](agents/pull-requests.md) — Keep every open PR to one commit (amend or squash, then push with `--force-with-lease`).
+- [API and naming](agents/api-and-naming.md) — Update `src/`, `docs/`, and `test/` together, and use Aiah public names.
+- [Dependencies and patches](agents/dependencies.md) — Check every patch on package updates.
+- [Benchmarking and iteration](agents/benchmarking.md) — Never ship a `> 3%` slowdown, skip re-testing reverted states, and port wins to sibling targets.
+- [Metal weights and OCI coupling](agents/metal-weights.md) — Republish GHCR Layer 2 `mtp.bin` and update `guest.pin` when `model.pin` or `mtp.pin` changes.
+- [Bare-metal kernel playbook](docs/metal-kernel-playbook.md) — 164-step SOP, 0-ULP rules, debug guides, and dead-ends list for Qwen, Gemma, and future models.
 
 <!-- scripts-catalog:start -->
 

@@ -1,41 +1,39 @@
 # Automation practices
 
-Aiah automation must work without an agent deciding which command to run next. A script discovers its supported inputs, checks the local state, performs bounded work, verifies the result, and reports a specific repair when it cannot continue. Public entrypoints support machine-readable output and return a nonzero exit code for an incomplete result.
+Scripts must run on their own without an AI choosing the next step. Each script finds its inputs, checks local state, does bounded work, verifies the result, and prints a clear fix when it fails. Public commands support JSON output and exit nonzero when a task is incomplete.
 
-Use deterministic code before asking a model. Formatting, linting, type checks, dependency checks, path checks, cache capacity, model availability, and cleanup have exact answers. Model calls are appropriate for bounded semantic work such as summarizing text or choosing among validated lockstep changes. The caller validates every model result before applying it.
+Use plain code before calling a model. Formatting, linting, types, deps, paths, cache space, model checks, and cleanup have exact answers. Save AI calls for small language tasks like summaries or lockstep patch picks. Always validate every model answer before using it.
 
-Hooks protect commands through deterministic parsing and policy checks. A hook must not start Aiah to decide whether a command is allowed. Model-backed repair remains an explicit command after an ordinary checker has produced a bounded diagnostic.
+Git hooks use plain rules only. A hook must never start Aiah to allow or block a command. Model-backed fixes stay as manual commands that run after a normal checker reports an error.
 
-The [Gemma preparation action](../../../.github/actions/prepare-gemma/action.yml)
-owns model download and readiness in GitHub Actions. It assembles the pinned
-GGUF and starts a job-scoped loopback server for inference.
+The [Gemma preparation action](../../.github/actions/prepare-gemma/action.yml) downloads the pinned GGUF and starts a job-only local server in GitHub Actions.
 
-Tests use temporary homes for spawned tools. Python setup and conformance share downloaded packages and Python installations under `.cache/python/`. The shared Python helper owns the version, dependency arguments, and isolated environment. It imports the cache root from `scripts/paths/python-cache.mts` and sets these paths after clearing personal cache overrides. Both commands disable project discovery so their working directories cannot change the selected Python project. Conformance still writes test files, reports, and home configuration inside its temporary staging directory. Clearing the shared cache requires running `pnpm run setup:e2e --conformance` again to warm it. Package validation creates a temporary consumer and uses `npm pack`, which avoids a dependency on Corepack's pnpm shim.
+Tests use temp home dirs for child tools. Python setup and conformance share packages and Python builds under `.cache/python/`. The shared helper owns the Python version, dep flags, and clean env. It reads the cache root from `scripts/paths/python-cache.mts`, clears personal cache vars, and turns off project auto-discovery. Conformance still writes test files, reports, and home files inside its temp dir. If you clear `.cache/python/`, run `pnpm run setup:e2e --conformance` to warm it again. Package checks build a temp test app and use `npm pack`, so they do not depend on Corepack's pnpm shim.
 
 ## Verify prepared Python caches
 
-Run setup once, then require the conformance runner to resolve Python dependencies offline:
+Run setup once, then force conformance to use only cached Python packages:
 
 ```sh
 pnpm run setup:e2e --conformance
 UV_OFFLINE=1 pnpm run test:conformance
 ```
 
-The offline setting applies to `uv`. The conformance tests still contact the local shim server. A missing cached dependency must fail instead of downloading during this check.
+`UV_OFFLINE=1` applies to `uv`. Conformance tests still talk to the local shim server. If a Python package is missing from cache, this check must fail instead of downloading it.
 
-The verified run reported 5 passing cases, 75 expected failures, and no unexpected failures. Expected failures describe unsupported upstream behavior. They are separate from dependency preparation and do not count as passing cases.
+The checked run got 5 passes, 75 expected failures, and 0 unexpected failures. Expected failures are upstream features Aiah does not support. They are not setup errors and do not count as passes.
 
 ## Automation boundaries
 
-| Entrypoint                               | Deterministic responsibility                                                              | Model use                                              |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------- | ------------------------------------------------------ |
-| Package preparation                      | Install locked dependencies and use the checked-in project tooling.                       | None.                                                  |
-| Hooks, lint, formatting, and type checks | Parse inputs and enforce declared rules.                                                  | None for pass or fail decisions.                       |
-| `setup:e2e --conformance`                | Prepare the pinned upstream files and shared Python dependencies.                         | None.                                                  |
-| `setup:e2e --check`                      | Check the pinned upstream checkout and verify Python dependencies offline.                | None.                                                  |
-| Gemma preparation action                 | Assemble the pinned GGUF and wait for server readiness.                                   | Inference starts after readiness.                      |
-| Packed-package checks                    | Build and install the package in an isolated consumer, then exercise its exports.         | Deterministic providers.                               |
-| Lockstep assistance                      | Validate evidence, restrict edits, construct patches, and reject invalid proposals.       | Bounded proposal generation.                           |
-| Conversation comparisons                 | Alternate retained and replay sessions with identical history and validate each response. | Live generation, with failures retained in the report. |
+| Entrypoint                               | Plain code job                                                          | Model use                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------ |
+| Package setup                            | Install locked deps and use checked-in project tools.                   | None.                                            |
+| Hooks, lint, formatting, and type checks | Parse inputs and enforce rules.                                         | None for pass or fail.                           |
+| `setup:e2e --conformance`                | Set up pinned upstream files and shared Python deps.                    | None.                                            |
+| `setup:e2e --check`                      | Check the pinned upstream tree and verify Python deps offline.          | None.                                            |
+| Gemma preparation action                 | Build the pinned GGUF and wait until the server is ready.               | Inference starts only after the server is ready. |
+| Packed-package checks                    | Build, install in a temp app, and test public exports.                  | Fake providers only.                             |
+| Lockstep assistance                      | Check evidence, limit edits, build patches, and reject bad output.      | Small patch proposals.                           |
+| Conversation checks                      | Alternate kept and replayed sessions with the same history and check it | Live model calls, with failures kept in report.  |
 
-Pulk manages shared repository commands and quality configuration. Project-specific workflows remain in this repository.
+Pulk owns shared repo scripts and quality config. Aiah-only workflows stay in this repo.

@@ -1,40 +1,26 @@
 # Metal weights and OCI coupling
 
-The bare-metal Qwen3.5-4B guest ships pre-packed `mtp.bin` (`98.98 MB` uniform `Q6_K` default; opt-in `AIAH_METAL_MTP_QUANT=q4k_ffn` `80.73 MB` with `Q4_K` FFN `gate/up/down` + `Q6_K` attention/fc `q6k_mask=0x1f`, `q4km` `78.70 MB`, `q4k` `67.89 MB`) as
-uncompressed GHCR OCI Layer 2 (`application/vnd.oci.image.layer.v1.tar`)
-alongside `aiah-metal.elf` (Layer 0) and `aiah-metal-codec` (Layer 1).
+The bare-metal Qwen3.5-4B guest ships `mtp.bin` as uncompressed GHCR OCI Layer 2 (`application/vnd.oci.image.layer.v1.tar`). Layer 0 holds `aiah-metal.elf` and Layer 1 holds `aiah-metal-codec`.
 
-## Required workflow when weights change
+Default `mtp.bin` is uniform `Q6_K` (`98.98 MB`). Opt-in `AIAH_METAL_MTP_QUANT` modes:
 
-Whenever `scripts/smolmaxxing/model.pin`, `scripts/smolmaxxing/mtp.pin`, or the
-default `mtp_quant` packing format is updated, you **must**:
+- `q4k_ffn` (`80.73 MB`): `Q4_K` FFN `gate/up/down` + `Q6_K` attention/fc (`q6k_mask=0x1f`)
+- `q4km` (`78.70 MB`)
+- `q4k` (`67.89 MB`)
 
-1. Dispatch the `Boot Gemma on metal` workflow with `sweep=publish-metal`
-   (and `mtp_quant=q6k|q4k_ffn|q4km|q4k` as needed; non-default `mtp_quant`
-   automatically bypasses Layer 2 reuse and triggers a fresh `aiah-mtp-pack`
-   repack) so `release.mts` repacks `mtp.bin` from the pinned BF16 shards and
-   `publish-oci.mts` publishes a new GHCR manifest with updated Layer 0
-   (`model.sha256`, `mtp.sha256`, `mtp.pin.sha256`) and Layer 2 (`mtp.bin`).
-2. Update `scripts/boot/metal/guest.pin` with the emitted 6-field pin line:
+## Steps when weights change
+
+When you change `scripts/smolmaxxing/model.pin`, `scripts/smolmaxxing/mtp.pin`, or the default `mtp_quant`:
+
+1. Run the `Boot Gemma on metal` workflow with `sweep=publish-metal` (and `mtp_quant=q6k|q4k_ffn|q4km|q4k` if needed). A non-default `mtp_quant` skips Layer 2 reuse and repacks `mtp.bin` via `aiah-mtp-pack`. `release.mts` repacks from pinned BF16 shards, and `publish-oci.mts` pushes a new GHCR manifest with fresh Layer 0 hashes (`model.sha256`, `mtp.sha256`, `mtp.pin.sha256`) and Layer 2 (`mtp.bin`).
+2. Copy the new 6-field pin line into `scripts/boot/metal/guest.pin`:
    `ghcr.io/<repo>@sha256:<manifest> <elf> <model> <tokenizer> <mtp> <mtp_pin>`.
-3. Verify the runtime pull before merging.
+3. Test the runtime pull before merging.
 
-## Codify enforcement
+## Built-in checks
 
-Do not attempt to reuse a stale GHCR Layer 2 `mtp.bin` after changing either
-weight pin or the MTP quant profile:
+Never reuse an old GHCR Layer 2 `mtp.bin` after changing a weight pin or MTP quant profile:
 
-- `scripts/boot/metal/publish-oci.mts` requires `mtp.bin` (`MTP1` magic) and
-  `mtp.pin.sha256` by default (unless `--no-mtp`), embeds `mtp.sha256` and
-  `mtp.pin.sha256` in Layer 0 and OCI manifest annotations, and emits the
-  6-field `guest.pin`.
-- `scripts/boot/metal/stage.mts` exports `verifyWeightPinCoupling()`, which
-  throws `PinCouplingError` if `model.pin` or `mtp.pin` diverges from
-  `scripts/boot/metal/guest.pin`, and `hasValidMtpBin()`, which validates the
-  `MTP1` header's `weight_type`, `q6k_mask`, and `total_bytes` against the
-  active `AIAH_METAL_MTP_QUANT` profile.
-- `scripts/boot/metal/guest.mts` calls `verifyWeightPinCoupling()` before
-  staging, verifies Layer 0 `mtp.pin.sha256` content and Layer 2 `mtp.bin`
-  SHA-256 + `hasValidMtpBin()` header match on pull, and falls back to
-  repacking via `aiah-mtp-pack` when a non-default `AIAH_METAL_MTP_QUANT` is
-  requested.
+- `scripts/boot/metal/publish-oci.mts` requires `mtp.bin` (`MTP1` magic) and `mtp.pin.sha256` unless `--no-mtp` is set. It writes both hashes into Layer 0 and manifest tags, then prints the 6-field `guest.pin`.
+- `scripts/boot/metal/stage.mts` exports `verifyWeightPinCoupling()` (throws `PinCouplingError` if `model.pin` or `mtp.pin` drifts from `guest.pin`) and `hasValidMtpBin()` (checks `MTP1` `weight_type`, `q6k_mask`, and `total_bytes` against `AIAH_METAL_MTP_QUANT`).
+- `scripts/boot/metal/guest.mts` calls `verifyWeightPinCoupling()` before staging, checks Layer 0 `mtp.pin.sha256` and Layer 2 `mtp.bin` SHA-256 + `hasValidMtpBin()` on pull, and repacks with `aiah-mtp-pack` when a non-default `AIAH_METAL_MTP_QUANT` is requested.

@@ -2,7 +2,7 @@
 
 <picture><img src="https://raw.githubusercontent.com/aiahpkg/aiah/HEAD/packages/node/assets/coverage.svg?v=4b7ce6d0e5bf" height="20" alt="Coverage" /></picture>
 
-Node.js runtime, `aiah` CLI, Kev decision client, and native macOS Apple Foundation Models shim for [`@aiah/core`](../../README.md).
+Node.js runtime, `aiah` CLI, Kev client, and macOS Apple Foundation Models shim for [`@aiah/core`](../../README.md).
 
 ## Install
 

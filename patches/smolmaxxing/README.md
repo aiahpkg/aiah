@@ -1,29 +1,29 @@
 # Aiah’s smolmaxxing runtime
 
-Aiah distributes [one combined patch](aiah.patch) and [build-time includes](includes/) containing Hyperion AI’s smolmaxxing TV-box changes and Aiah’s additions. Apply it once to the [pinned llama.cpp commit](../../scripts/smolmaxxing/runtime.pin) using `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY`. The script applies the combined patch, then copies the includes into the source tree. The CPU sources include these files directly. The patch embeds the original MIT copyright and license notices, including Mohamed Rashad’s smolmaxxing notice. Keep these notices with redistributed copies.
+Aiah ships [one combined patch](aiah.patch) and [build includes](includes/) with Hyperion AI's smolmaxxing changes plus Aiah's fixes. Apply it to the [pinned llama.cpp commit](../../scripts/smolmaxxing/runtime.pin) with `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY`. That script applies the patch and copies the includes into the source tree. Keep the embedded MIT copyright and license notices (including Mohamed Rashad's smolmaxxing notice) on any shared copy.
 
-Maintainers edit the small overlays below and track Hyperion through the [pinned submodule](../../upstream/smolmaxxing). Run `scripts/smolmaxxing/runtime.sh generate` to refresh the combined patch and `scripts/smolmaxxing/runtime.sh check` to verify it against its inputs.
+Maintainers edit the small overlays below and track Hyperion via the [pinned submodule](../../upstream/smolmaxxing). Run `scripts/smolmaxxing/runtime.sh generate` to rebuild `aiah.patch` and `scripts/smolmaxxing/runtime.sh check` to verify it.
 
-The [v1.0.0 port](llama-v1-port.diff) adapts five files in Hyperion’s v0.8.0 patch during generation. It preserves the newer graph and model APIs, including state embeddings, rotary position handling, and shared-expert weight scales.
+[llama-v1-port.diff](llama-v1-port.diff) updates five files from Hyperion's v0.8.0 patch during generation so newer graph and model APIs (state embeddings, RoPE, shared-expert scales) keep working.
 
 ## What Hyperion contributed
 
-- **Lower memory during model loading.** After copying weights into a backend buffer, the Linux loader releases the corresponding mapped source pages. With the same Gemma 4 E2B binary, releasing those pages reduced cold peak memory from 3.87 to 2.96 GiB. Both cold repeats reproduced the difference. [Controlled experiment](https://github.com/aiahpkg/aiah/actions/runs/44632977572)
-- **Optional ways to run models larger than available RAM.** Hyperion added disk-backed weight streaming, a mixture-of-experts pager, prefetching and a reusable repack cache. The validated Gemma configuration leaves explicit weight streaming off. [Hyperion’s implementation guide](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/docs/how-it-works.md)
-- **Device and model optimizations.** Hyperion added low-bit CPU kernels, guided matrix scheduling, pruned output heads for selected architectures, and device-specific tuning. Which paths execute depends on the hardware, model and quantization. [Full upstream patch](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/patches/llama.cpp-v0.8.0-tvbox.patch)
+- **Lower load-time RAM.** After copying weights into a backend buffer, Linux drops the mapped source pages. On Gemma 4 E2B, cold peak RAM fell from 3.87 GiB to 2.96 GiB across both cold runs. [Controlled experiment](https://github.com/aiahpkg/aiah/actions/runs/44632977572)
+- **Optional modes for models bigger than RAM.** Adds disk weight streaming, an MoE pager, prefetching, and a repack cache. Our verified Gemma setup leaves weight streaming off. [Hyperion's guide](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/docs/how-it-works.md)
+- **CPU and model speedups.** Adds low-bit CPU kernels, guided matrix scheduling, pruned heads, and device tuning. Active paths depend on CPU, model, and quant type. [Upstream patch](https://github.com/hyperionaidev/smolmaxxing/blob/c600635b4e23d8c53ee84e35b7d3c320c7b13ed6/patches/llama.cpp-v0.8.0-tvbox.patch)
 
 ## What Aiah adds
 
-| Overlay, in application order                      | Purpose                                                                                                                                                                                              |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [linux-cpu.patch](linux-cpu.patch)                 | Guard the ARM-only half-precision router storage on x64. Include the standard C++ header required by the graph builder. Together these fixes let GCC compile the full patch on Ubuntu.               |
-| [chunk-multiplier.patch](chunk-multiplier.patch)   | Validate `GGML_CHUNK_MULT` before dividing work. Zero, malformed and out-of-range inputs emit a warning and use four chunks per thread. Compute the thread product in 64 bits.                       |
-| [retain-file-cache.patch](retain-file-cache.patch) | When `AIAH_KEEP_MODEL_FILE_CACHE=1`, release the process’s temporary mapping but allow Linux to cache the GGUF for later processes. Unset or `0` preserves Hyperion’s original reclamation behavior. |
+| Overlay (in order)                                 | Purpose                                                                                                                                        |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| [linux-cpu.patch](linux-cpu.patch)                 | Guard ARM-only fp16 router storage on x64 and add a missing C++ header so GCC builds cleanly on Ubuntu.                                        |
+| [chunk-multiplier.patch](chunk-multiplier.patch)   | Check `GGML_CHUNK_MULT` before dividing work. Warn and default to `4` chunks/thread on bad values, and compute the thread count in 64 bits.    |
+| [retain-file-cache.patch](retain-file-cache.patch) | When `AIAH_KEEP_MODEL_FILE_CACHE=1`, unmap the process view but let Linux keep the GGUF in page cache. Default `0` keeps Hyperion's drop mode. |
 
 ### Choosing the file-cache setting
 
-For single-use CI jobs and 3 GiB workers, keep the default. For repeated launches of the same GGUF on a persistent worker with memory headroom, set `AIAH_KEEP_MODEL_FILE_CACHE=1` when starting the server. On a two-core runner with a 5 GiB service limit, warm startup fell from 7.17–7.19 seconds to 2.79 seconds in both repeats. Cold peak memory rose from 2.96 to 3.87 GiB. At a 3 GiB cap, the switch saved about 0.2 seconds on warm startup and hit the limit during cold load. All 16 profiles produced the same greedy 80-token continuation. File cache is host memory, and the warm process’s cgroup can exclude pages already charged elsewhere. [Matched cold and warm trials](https://github.com/aiahpkg/aiah/actions/runs/44635421892)
+Keep the default (`0`) on one-shot CI jobs and 3 GiB machines. On a long-lived worker with extra RAM that restarts the same GGUF often, set `AIAH_KEEP_MODEL_FILE_CACHE=1`. On a 2-core 5 GiB runner, warm startup dropped from 7.17–7.19s to 2.79s while cold peak RAM rose from 2.96 to 3.87 GiB. On a 3 GiB cap it saved only ~0.2s and hit the limit on cold load. All 16 runs gave the exact same 80 greedy tokens. Page cache lives in host RAM and may not count inside a warm cgroup. [Matched cold and warm trials](https://github.com/aiahpkg/aiah/actions/runs/44635421892)
 
-Aiah also supplies the sparse update review, provider-independent prebake recipe, stripped binary, license files, checksums and live Gemma JSON check. The 24% memory reduction above is attributable to Hyperion. Our experimental scheduler tweak did not run on the tested Gemma kernel. [Independent scheduler test](https://github.com/aiahpkg/aiah/actions/runs/44634424448)
+Aiah also provides sparse update checks, the CI-neutral prebake script, stripped binary, licenses, checksums, and live JSON check. Hyperion deserves credit for the 24% RAM drop; our test scheduler tweak did not trigger on Gemma. [Independent scheduler test](https://github.com/aiahpkg/aiah/actions/runs/44634424448)
 
-For build commands, runner selection and pin updates, see the [prebake guide](../../docs/smolmaxxing.md).
+See the [prebake guide](../../docs/smolmaxxing.md) for build commands, runners, and pin updates.
