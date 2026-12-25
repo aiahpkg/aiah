@@ -71,7 +71,7 @@ With `serve: 'true'`, the action starts one container, mounts the GGUF read-only
 
 Other repos can use [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma) or `aiahpkg/aiah/.github/actions/prepare-gemma@<commit>`.
 
-The automation review workflow checks for real work before logging in to GHCR or downloading the model. Weekly and manual runs use Taze to apply patch updates in a temp tree, let `aiah weekly-update` review them, install the updated lockfile, and run the Vitiate fuzzer before publishing a patch. PR runs review added lines in changed Markdown, MDX, reStructuredText, and text files, skipping deletes and empty diffs. Batches share one server and write suggestions to the job summary.
+The automation review workflow checks for real work before logging in to GHCR or downloading the model. Weekly and manual runs use Taze to apply patch updates in a temp tree, let `aiah weekly-update` review them, install the updated lockfile, and run the Vitiate fuzzer before publishing a patch. Batches share one server and write results to the job summary. PR Markdown reviews run in `aiah-bot` with clickable suggestions instead.
 
 Cold-download logs print each range's bytes, retries, time to first byte, and transfer/verify time. Server startup logs container-to-health time next to llama.cpp's model-loaded timestamp.
 

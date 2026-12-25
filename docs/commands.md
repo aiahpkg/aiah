@@ -18,6 +18,7 @@ The `aiah` CLI runs task commands, backend tools, and a local server. Task names
 | `security-fix`  | Pick a safe package update for a security alert.   | Advisory and package info as JSON. |
 | `summarize`     | Return a short summary and key points.             | Text.                              |
 | `triage`        | Explain grouped security findings.                 | Findings JSON or text.             |
+| `triage-font`   | Triage font telemetry for security threats.        | Font telemetry JSON on stdin.      |
 | `weekly-update` | Plan soak-gated dependency updates.                | JSON on stdin.                     |
 
 `src/cli/commands.mts` marks `lockstep` and `patch` as heavy tasks. See [`src/cli/dispatch.mts`](../src/cli/dispatch.mts) for command routing and input shapes.
@@ -61,8 +62,9 @@ The default timeout is `120000` ms. Change it with `--timeout <ms>` or `AIAH_TIM
 ```sh
 git diff | aiah commit-msg
 aiah summarize --input README.md
+aiah triage-font --input font-telemetry.json
 aiah patch --input src/greet.js --instruction 'Use a template literal.'
-printf '%s\n' '{"id":"review","task":"commit-msg","input":"diff content"}' | aiah batch
+printf '%s\n' '{"id":"review","task":"commit-msg","input":"diff content"}' '{"id":"font","task":"triage-font","input":{"container":"woff2","hasWasmTable":false}}' | aiah batch
 aiah backends
 aiah serve --port 0
 ```

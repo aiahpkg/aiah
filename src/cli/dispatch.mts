@@ -1,21 +1,23 @@
 /**
  * @file Aiah CLI task dispatch. Maps a parsed CLI command to its task function
- *   over the model interface — text tasks take the raw stdin string; the
- *   structured dep-update tasks (dedupe / hoist / security-fix / weekly-update)
- *   take a JSON object parsed from stdin. Split from run.mts so the command
- *   runner (stdin, timeout, backend lifecycle) and this pure dispatch table
- *   stay independently testable.
+ *   over the model interface — text tasks take the raw stdin string; structured
+ *   tasks (dedupe / hoist / lockstep / pricing / release-bump / security-fix /
+ *   triage-font / weekly-update) take a JSON object parsed from stdin. Split
+ *   from run.mts so the command runner (stdin, timeout, backend lifecycle) and
+ *   this pure dispatch table stay independently testable.
  */
 
 import { joinOr } from '../_pulk/arrays/join.mts'
 
 import { analyzeLockstep } from '../tasks/lockstep.mts'
 import { parseLockstepInput } from '../lockstep/validate.mts'
-import { TASK_NAMES } from './commands.mts'
+import { isTaskCommand, TASK_NAMES } from './commands.mts'
+import type { TaskCommand } from './commands.mts'
 import { classifyDependencyChange } from '../tasks/classify/deps.mts'
 import { classifyReleaseBump } from '../tasks/release-bump.mts'
 import { suggestCommitMessage } from '../tasks/commit.mts'
 import { dedupeDependencies } from '../tasks/dedupe.mts'
+import { triageFont } from '../tasks/font-triage.mts'
 import { assessHoistSafety } from '../tasks/hoist.mts'
 import { reasonAboutLockfile } from '../tasks/lockfile.mts'
 import { generateCodePatch } from '../tasks/patch.mts'
@@ -26,6 +28,7 @@ import { triageAlerts } from '../tasks/triage.mts'
 import { planWeeklyUpdate } from '../tasks/weekly-update.mts'
 import { CliUsageError } from './args.mts'
 import type { CliCommand } from './args.mts'
+import type { FontTelemetryInput } from '../prompts/font-triage.mts'
 import type { HoistInput } from '../prompts/hoist.mts'
 import type { PricingInput } from '../prompts/pricing.mts'
 import type { SecurityFixInput } from '../prompts/security-fix.mts'
@@ -34,11 +37,16 @@ import type { ReleaseBumpInput } from '../prompts/release-bump.mts'
 import type { AiahModel } from '../model/index.mts'
 import type { TaskResult } from '../types.mts'
 
+type TaskRunner = (
+  model: AiahModel,
+  input: string,
+  instruction: string | undefined,
+) => Promise<TaskResult<unknown>>
+
 /**
  * Parse a command's stdin as the JSON input object a structured task expects.
  * Throws a usage error with the expected shape when the input is not valid
- * JSON — the structured commands (dedupe, hoist, security-fix, weekly-update)
- * take an object, not a plain string.
+ * JSON — the structured commands take an object, not a plain string.
  */
 export function parseJsonInput(
   input: string,
@@ -54,100 +62,121 @@ export function parseJsonInput(
   }
 }
 
+function parseJsonObjectInput<T>(
+  input: string,
+  command: CliCommand,
+  shape: string,
+): T {
+  const parsed = parseJsonInput(input, command, shape)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CliUsageError(
+      `aiah: ${command} expects a JSON object on stdin shaped ${shape}.`,
+    )
+  }
+  return parsed as T
+}
+
+const TASK_RUNNERS: Readonly<Record<TaskCommand, TaskRunner>> = {
+  'classify-deps': (model, input) => classifyDependencyChange(model, input),
+  'commit-msg': (model, input) => suggestCommitMessage(model, input),
+  dedupe: (model, input) => {
+    const parsed = parseJsonInput(
+      input,
+      'dedupe',
+      '{ "manifest": "<package.json>", "lockfile": "<lock excerpt>" }',
+    ) as { lockfile: string; manifest: string }
+    return dedupeDependencies(model, parsed.manifest, parsed.lockfile)
+  },
+  hoist: (model, input) =>
+    assessHoistSafety(
+      model,
+      parseJsonInput(
+        input,
+        'hoist',
+        '{ "changelog", "currentVersion", "targetVersion", "minNodeSupported" }',
+      ) as HoistInput,
+    ),
+  lockfile: (model, input) => reasonAboutLockfile(model, input),
+  lockstep: (model, input) =>
+    analyzeLockstep(
+      model,
+      parseLockstepInput(
+        parseJsonInput(
+          input,
+          'lockstep',
+          '{ version: 1, row, evidence, truncated }',
+        ),
+      ),
+    ),
+  patch: (model, input, instruction) => {
+    if (instruction === undefined) {
+      throw new CliUsageError(
+        'aiah: patch needs --instruction <text> describing the change.',
+      )
+    }
+    return generateCodePatch(model, input, instruction)
+  },
+  pricing: (model, input) =>
+    extractPrices(
+      model,
+      parseJsonInput(
+        input,
+        'pricing',
+        '{ "models": ["<model id>"], "sourceText": "<pricing page text>" }',
+      ) as PricingInput,
+    ),
+  'release-bump': (model, input) =>
+    classifyReleaseBump(
+      model,
+      parseJsonInput(
+        input,
+        'release-bump',
+        '{ "firstRelease": boolean, "commits": ["<commit summary>"] }',
+      ) as ReleaseBumpInput,
+    ),
+  'security-fix': (model, input) =>
+    assessSecurityFix(
+      model,
+      parseJsonInput(
+        input,
+        'security-fix',
+        '{ "advisory", "affectedRange", "availableVersions", "currentVersion" }',
+      ) as SecurityFixInput,
+    ),
+  summarize: (model, input) => summarizeText(model, input),
+  triage: (model, input) => triageAlerts(model, input),
+  'triage-font': (model, input) =>
+    triageFont(
+      model,
+      parseJsonObjectInput<FontTelemetryInput>(
+        input,
+        'triage-font',
+        '{ "container", "sha256", "hasWasmTable", "svg", "gsub", ... }',
+      ),
+    ),
+  'weekly-update': (model, input) =>
+    planWeeklyUpdate(
+      model,
+      parseJsonInput(
+        input,
+        'weekly-update',
+        '{ "outdated": "<dep list>", "soakWindowDays": 7, ' +
+          '"patchedDependencies": ["<package name>"] }',
+      ) as WeeklyUpdateInput,
+    ),
+}
+
 export async function runTask(
   command: CliCommand,
   model: AiahModel,
   input: string,
   instruction: string | undefined,
 ): Promise<TaskResult<unknown>> {
-  switch (command) {
-    case 'classify-deps':
-      return await classifyDependencyChange(model, input)
-    case 'commit-msg':
-      return await suggestCommitMessage(model, input)
-    case 'dedupe': {
-      const parsed = parseJsonInput(
-        input,
-        'dedupe',
-        '{ "manifest": "<package.json>", "lockfile": "<lock excerpt>" }',
-      ) as { lockfile: string; manifest: string }
-      return await dedupeDependencies(model, parsed.manifest, parsed.lockfile)
-    }
-    case 'hoist':
-      return await assessHoistSafety(
-        model,
-        parseJsonInput(
-          input,
-          'hoist',
-          '{ "changelog", "currentVersion", "targetVersion", "minNodeSupported" }',
-        ) as HoistInput,
-      )
-    case 'lockstep':
-      return await analyzeLockstep(
-        model,
-        parseLockstepInput(
-          parseJsonInput(
-            input,
-            'lockstep',
-            '{ version: 1, row, evidence, truncated }',
-          ),
-        ),
-      )
-    case 'lockfile':
-      return await reasonAboutLockfile(model, input)
-    case 'patch': {
-      if (instruction === undefined) {
-        throw new CliUsageError(
-          'aiah: patch needs --instruction <text> describing the change.',
-        )
-      }
-      return await generateCodePatch(model, input, instruction)
-    }
-    case 'security-fix':
-      return await assessSecurityFix(
-        model,
-        parseJsonInput(
-          input,
-          'security-fix',
-          '{ "advisory", "affectedRange", "availableVersions", "currentVersion" }',
-        ) as SecurityFixInput,
-      )
-    case 'pricing':
-      return await extractPrices(
-        model,
-        parseJsonInput(
-          input,
-          'pricing',
-          '{ "models": ["<model id>"], "sourceText": "<pricing page text>" }',
-        ) as PricingInput,
-      )
-    case 'release-bump':
-      return await classifyReleaseBump(
-        model,
-        parseJsonInput(
-          input,
-          'release-bump',
-          '{ "firstRelease": boolean, "commits": ["<commit summary>"] }',
-        ) as ReleaseBumpInput,
-      )
-    case 'summarize':
-      return await summarizeText(model, input)
-    case 'triage':
-      return await triageAlerts(model, input)
-    case 'weekly-update':
-      return await planWeeklyUpdate(
-        model,
-        parseJsonInput(
-          input,
-          'weekly-update',
-          '{ "outdated": "<dep list>", "soakWindowDays": 7, ' +
-            '"patchedDependencies": ["<package name>"] }',
-        ) as WeeklyUpdateInput,
-      )
-    default:
-      throw new CliUsageError(
-        `aiah: "${command}" is not a prompt command; expected ` +
-          `${joinOr(TASK_NAMES)}.`,
-      )
+  if (!isTaskCommand(command)) {
+    throw new CliUsageError(
+      `aiah: "${command}" is not a prompt command; expected ` +
+        `${joinOr(TASK_NAMES)}.`,
+    )
   }
+  return await TASK_RUNNERS[command](model, input, instruction)
 }

@@ -353,6 +353,14 @@ describe('metal review runtime wiring', () => {
     expect(automationWorkflow).toContain(
       "inputs.runtime || (vars.AIAH_RUNTIME_IMAGE && 'llama-server' || 'metal')",
     )
+    // PR prose reviews moved to aiah-bot with clickable inline suggestions;
+    // automation-review.yml owns only scheduled/manual dependency & maintenance runs.
+    expect(automationWorkflow).not.toMatch(/^\s*pull_request:/m)
+    expect(automationWorkflow).not.toContain(
+      "KIND: ${{ github.event_name == 'pull_request'",
+    )
+    expect(automationWorkflow).toContain("cron: '17 8 * * 1'")
+    expect(automationWorkflow).toContain('KIND: dependencies')
   })
 
   it('rejects full-GGUF Actions caching on hosted runners, missing cache credentials, and repo workflows', async () => {

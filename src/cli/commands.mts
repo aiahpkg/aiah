@@ -47,6 +47,11 @@ export const TASK_COMMANDS = {
     description: 'explain aggregate security findings in plain language',
     heavy: false,
   },
+  'triage-font': {
+    description:
+      'triage font inspection telemetry for security threats (JSON stdin)',
+    heavy: false,
+  },
   'weekly-update': {
     description: 'plan soak-gated dependency updates (JSON stdin)',
     heavy: false,

@@ -161,17 +161,34 @@ export const FONT_TRIAGE_SYNONYM_MAP: Record<string, string[]> = {
   verdict: ['action', 'decision', 'status'],
 }
 
+const FENCE_ESCAPE_TEST_RE = /FONT_TELEMETRY|[\u2028\u2029]/
+const FENCE_ESCAPE_REPLACE_RE =
+  /<<<FONT_TELEMETRY|FONT_TELEMETRY|[\u2028\u2029]/g
+
+function escapeFenceMarkers(value: string): string {
+  if (!FENCE_ESCAPE_TEST_RE.test(value)) {
+    return value
+  }
+  return value.replace(FENCE_ESCAPE_REPLACE_RE, match => {
+    if (match === '<<<FONT_TELEMETRY') {
+      return '<<<FONT_TELEMETRY_ESCAPED'
+    }
+    if (match === 'FONT_TELEMETRY') {
+      return 'FONT_TELEMETRY_ESCAPED'
+    }
+    return match === '\u2028' ? '\\u2028' : '\\u2029'
+  })
+}
+
 function serializeFencedPayload(input: FontTelemetryInput | string): string {
   if (typeof input !== 'string') {
-    return JSON.stringify(input)
+    return escapeFenceMarkers(JSON.stringify(input))
   }
   const trimmed = input.trim()
   try {
-    return JSON.stringify(JSON.parse(trimmed))
+    return escapeFenceMarkers(JSON.stringify(JSON.parse(trimmed)))
   } catch {
-    return trimmed
-      .replaceAll('<<<FONT_TELEMETRY', '<<<FONT_TELEMETRY_ESCAPED')
-      .replaceAll('FONT_TELEMETRY', 'FONT_TELEMETRY_ESCAPED')
+    return escapeFenceMarkers(trimmed)
   }
 }
 

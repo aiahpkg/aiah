@@ -435,6 +435,86 @@ describe('runCli — batch end-to-end', () => {
     expect(stderr.text()).toContain('Provisioning:')
   })
 
+  it('runs triage-font entries in batch with guardrails and in-band error isolation', async () => {
+    const model = createMockModel(
+      JSON.stringify({
+        classification: 'benign-typography',
+        confidence: 'high',
+        summary: 'Looks safe.',
+        topSignals: ['benign'],
+        verdict: 'allow',
+      }),
+    )
+    const entries = parseBatchManifest(
+      [
+        JSON.stringify({
+          id: 'wasm-obj',
+          task: 'triage-font',
+          input: { container: 'sfnt_true_type', hasWasmTable: true },
+        }),
+        JSON.stringify({
+          id: 'bad-array',
+          task: 'triage-font',
+          input: '[]',
+        }),
+        JSON.stringify({
+          id: 'clean-str',
+          task: 'triage-font',
+          input: JSON.stringify({ container: 'woff2', hasWasmTable: false }),
+        }),
+      ].join('\n'),
+    )
+    const out = createCapture()
+    await runBatchEntries(model, entries, 5000, out.write)
+    expect(out.lines).toHaveLength(3)
+    expect(JSON.parse(out.lines[0]!)).toMatchObject({
+      id: 'wasm-obj',
+      ok: true,
+      value: {
+        classification: 'executable-font-malware',
+        verdict: 'block',
+      },
+    })
+    expect(JSON.parse(out.lines[1]!)).toMatchObject({
+      id: 'bad-array',
+      ok: false,
+    })
+    expect(JSON.parse(out.lines[2]!)).toMatchObject({
+      id: 'clean-str',
+      ok: true,
+      value: {
+        classification: 'benign-typography',
+        verdict: 'allow',
+      },
+    })
+  })
+
+  it('exits 0 for standalone aiah triage-font via runCli', async () => {
+    const stdout = createCapture()
+    const stderr = createCapture()
+    const code = await runCli(['triage-font'], {
+      backend: createSimulatorBackend({
+        fallback: JSON.stringify({
+          classification: 'benign-typography',
+          confidence: 'high',
+          summary: 'Looks benign.',
+          topSignals: ['low_gsub_ratio'],
+          verdict: 'allow',
+        }),
+      }),
+      env: {},
+      readStdin: async () =>
+        JSON.stringify({ container: 'sfnt_true_type', hasWasmTable: true }),
+      stderr: stderr.write,
+      stdout: stdout.write,
+    })
+    expect(code).toBe(0)
+    expect(JSON.parse(stdout.lines[0]!)).toMatchObject({
+      classification: 'executable-font-malware',
+      verdict: 'block',
+    })
+  })
+
   it('exits 2 when --raw is passed with batch', async () => {
     const stderr = createCapture()
     const code = await runCli(['batch', '--raw'], {

@@ -71,9 +71,51 @@ describe('runTask', () => {
     )
   })
 
+  it('routes triage-font and enforces deterministic guardrails', async () => {
+    const fontModel = createMockModel(
+      JSON.stringify({
+        classification: 'benign-typography',
+        confidence: 'high',
+        summary: 'Looks safe.',
+        topSignals: ['benign'],
+        verdict: 'allow',
+      }),
+    )
+    const result = await runTask(
+      'triage-font',
+      fontModel,
+      JSON.stringify({
+        container: 'sfnt_true_type',
+        hasWasmTable: true,
+        wasmBytes: 4096,
+      }),
+      undefined,
+    )
+    expect(result.ok).toBe(true)
+    expect(result.data).toMatchObject({
+      classification: 'executable-font-malware',
+      verdict: 'block',
+    })
+  })
+
+  it('rejects non-JSON and non-object JSON inputs for triage-font', async () => {
+    await expect(
+      runTask('triage-font', model, 'not json', undefined),
+    ).rejects.toThrow(/expects JSON/)
+    for (const bad of ['null', '[]', '"text"', '42']) {
+      // oxlint-disable-next-line no-await-in-loop -- sequential usage error assertions
+      await expect(
+        runTask('triage-font', model, bad, undefined),
+      ).rejects.toThrow(/expects a JSON object/)
+    }
+  })
+
   it('rejects a command that is not a prompt task', async () => {
     await expect(
       runTask('backends' as never, model, 'x', undefined),
+    ).rejects.toThrow(/not a prompt command/)
+    await expect(
+      runTask('toString' as never, model, 'x', undefined),
     ).rejects.toThrow(/not a prompt command/)
   })
 })

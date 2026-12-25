@@ -8,7 +8,7 @@ import { joinOr } from '../_pulk/arrays/join.mts'
 import { errorMessage } from '../_pulk/errors/message.mts'
 
 import { CliUsageError } from './args.mts'
-import { TASK_NAMES } from './commands.mts'
+import { isTaskCommand, TASK_NAMES } from './commands.mts'
 import type { TaskCommand } from './commands.mts'
 import { runTask } from './dispatch.mts'
 import { withTimeout } from './runtime.mts'
@@ -35,7 +35,7 @@ export type BatchResultLine =
   | { id: string; ok: false; error: string; proof?: InferenceProof | undefined }
 
 export function isBatchTaskCommand(value: string): value is BatchTaskCommand {
-  return (BATCH_TASK_COMMANDS as readonly string[]).includes(value)
+  return isTaskCommand(value)
 }
 
 export function parseBatchId(

@@ -87,6 +87,7 @@ export const PACKAGE_COVERAGE_SPECS: Readonly<
       'test/unit/control-tokens.test.mts',
       'test/unit/conversation/',
       'test/unit/debounce.test.mts',
+      'test/unit/font-triage.test.mts',
       'test/unit/generate-verify.test.mts',
       'test/unit/hoist.test.mts',
       'test/unit/is-main-module.test.mts',
