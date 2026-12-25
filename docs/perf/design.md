@@ -1,67 +1,44 @@
 # Performance design
 
-`@aiah/core` has separate browser, Node, CLI, and benchmark entry points.
-The Node and CLI entries share emitted chunks. Their published entry paths stay unchanged.
-The browser benchmark embeds a WebAssembly parser to verify generated JavaScript.
-That parser accounts for most of the optional benchmark bundle.
+`@aiah/core` builds separate browser, Node, CLI, and benchmark entries. Node and CLI share common chunks, and public entry paths stay the same. The optional browser benchmark embeds a WebAssembly parser to check generated JS. That parser makes up most of its bundle size.
 
 ## Distribution and cache storage
 
-The regular entries use the declared `@sinclair/typebox` dependency and bundle the value helpers they import.
-An experiment externalized those helpers. It reduced emitted bytes but increased measured module import time, so it was rejected.
-Package measurements include shared chunks and distinguish installed dependencies from emitted files.
+Regular entries depend on `@sinclair/typebox` and bundle the value helpers they use. We tried externalizing those helpers. It shrank emitted bytes but slowed module load time, so we kept them bundled. Size reports count shared chunks and separate installed deps from built files.
 
-`decmpfs` provides two different mechanisms. Filesystem compression reduces allocated space while preserving file contents.
-Its executable packer adds a native launcher that materializes an executable before running it.
-That launcher does not fit importable JavaScript modules.
+`decmpfs` does two different things. Filesystem compression saves disk space while keeping normal files intact. Its binary packer wraps executables in a native launcher, which does not fit importable JS modules.
 
-The copied-file measurements support investigating optional cache compression on supported filesystems.
-They do not justify adding a native dependency to the normal browser or Node entry.
-The measured Gemma weights compressed much less than JavaScript.
-Compression cost and read performance need separate evaluation before making it a default cache operation.
+Copy tests show optional APFS cache compression is worth looking into, not adding a native dep to browser or Node entries. Gemma weights shrank far less than JS files. Compression cost and read speed still need their own tests before turning it on by default.
 
 ## Streaming responses
 
-`streamPrompt` merges each chunk as it arrives. It emits its early-field callback once, when the first configured field becomes parseable.
-The callback can run while generation continues. Its output is provisional and does not replace final task validation.
+`streamPrompt` merges chunks as they arrive. It calls the early-field callback once as soon as the first target field can be parsed. That callback can fire before the model finishes. Treat it as a preview, not final validated output.
 
-Cancellation stops local waiting and requests stream cleanup. Reader locks are released on completion and failure.
-The llama-server adapter forwards cancellation to the HTTP request.
-The streaming helper does not destroy a session owned by its caller.
+Canceling stops waiting and cleans up the stream. Reader locks always release on finish or error. The `llama-server` adapter forwards abort to the HTTP call. Streaming helpers never destroy a session owned by the caller.
 
 ## Persistent conversations
 
-Current task requests clone or recreate a session and dispose of that request session afterward.
-This isolates tasks and prevents one task's result from becoming another task's input.
-The [conversation API](../conversation/practices.md) provides an explicit session with retained messages.
+Normal task calls clone or create a fresh session and throw it away after. That keeps tasks from leaking state into each other. Use the [conversation API](../conversation/practices.md) when you want kept chat history.
 
-The llama-server adapter sends the committed transcript with each request. A
-caller can save the transcript and replay it after a process restart.
+The `llama-server` adapter sends the saved transcript on each call, so you can save and restore chats across restarts.
 
 <details>
 <summary>Conversation guarantees and provider behavior</summary>
 
-The conversation API provides the following behavior:
+| Requirement        | Behavior                                                                                         |
+| ------------------ | ------------------------------------------------------------------------------------------------ |
+| Initial context    | Bind system instructions once. Do not resend task-level system messages on every turn.           |
+| Ordering           | Run turns one at a time in a conversation. Keep different conversations separate.                |
+| Committed history  | Save only finished, valid turns. Never save partial or failed output.                            |
+| Recovery           | Drop broken native state after cancel or error, then rebuild from saved history.                 |
+| Reset and disposal | Ignore late replies after reset or destroy. Make `destroy()` safe to call more than once.        |
+| Context limits     | Cap kept history and report native overflow. Saved history can be larger than the native window. |
+| Persistence        | Let the caller store history. Return copies from `messages()` and never write chat text to disk. |
 
-| Requirement        | Behavior                                                                                                                    |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------- |
-| Initial context    | Bind system instructions once. Do not resend task-level system messages on every turn.                                      |
-| Ordering           | Serialize requests within one conversation. Keep separate conversations independent.                                        |
-| Committed history  | Record completed, validated turns. Do not retain partial or failed output as successful history.                            |
-| Recovery           | Discard an uncertain native session after cancellation or failure and restore committed history before continuing.          |
-| Reset and disposal | Reject late results after reset or destruction. Make destruction safe to repeat.                                            |
-| Context limits     | Bound retained history and report native overflow. A stored transcript can be larger than the native retained window.       |
-| Persistence        | Let the caller choose storage. Export defensive copies of messages without automatically writing conversation text to disk. |
+Providers must declare native memory clearly. The Apple shim clone starts a new process. The llama adapter sends messages per call without keeping server state. Having a `clone()` method does not prove persistent context.
 
-Provider capabilities must be explicit. The Apple shim clone starts a fresh process.
-The current llama adapter sends the supplied request messages without retaining them between calls.
-The existence of a `clone()` method therefore does not establish persistent context support.
+The simulator has no native memory, so it uses the replay path. Stateful mock providers verify ordering, replay, isolation, and cleanup, not real model quality or speed.
 
-The current simulator does not retain native history. The conversation API supplies its committed transcript through the replay path.
-Stateful test factories verify ordering, replay, isolation, and cleanup.
-Such tests do not establish live model quality or inference speed.
-
-A failed constrained prompt propagates its error.
-The conversation disposes uncertain native state and restores committed messages before another attempt.
+A failed constrained prompt throws its error. The conversation drops uncertain native state and restores saved history before the next try.
 
 </details>

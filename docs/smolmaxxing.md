@@ -1,6 +1,6 @@
 # Smolmaxxing runtime prebake
 
-Build Aiah’s complete Linux x64 runtime from the [Hyperion patch and Aiah overlays](../patches/smolmaxxing/README.md). The same shell recipe builds and verifies the artifact on GitHub-hosted runners, Depot GitHub Actions runners, and other Ubuntu 24.04 x64 CI workers.
+Build Aiah's full Linux x64 runtime from the [Hyperion patch and Aiah overlays](../patches/smolmaxxing/README.md). The same shell script builds and tests the binary on GitHub-hosted runners, Depot runners, and other Ubuntu 24.04 x64 CI machines.
 
 ## Run the recipe
 
@@ -10,63 +10,50 @@ From a normal Git checkout with submodule metadata, run:
 scripts/prebake/smolmaxxing.sh prebake
 ```
 
-The output directory must be new. Install Bash, Git with partial-clone support, GCC/G++, CMake, Ninja, GNU binutils and coreutils, the development libraries required by llama.cpp, curl and Python 3. Use a worker with two cores, room for the compiler and model, and network access to the pinned sources. To reuse a downloaded test model, set `AIAH_TEST_GGUF` to the verified Qwen3.5-4B `Q6_K` GGUF (`scripts/smolmaxxing/model.pin`).
+The output folder must be new. Install Bash, Git (with partial clone), GCC/G++, CMake, Ninja, GNU binutils and coreutils, llama.cpp dev libs, `curl`, and Python 3. Use a 2-core worker with disk room for the compiler and model, plus network access to the pinned sources. To reuse a local model, set `AIAH_TEST_GGUF` to the verified Qwen3.5-4B `Q6_K` GGUF (`scripts/smolmaxxing/model.pin`).
 
-The recipe strips the server, removes its temporary build tree, runs a live JSON test and writes the binary, Aiah and upstream licenses, source revisions and SHA256 checksums to the output directory. The test GGUF is separate. Once an artifact has been downloaded, run `sha256sum -c SHA256SUMS` inside its directory and restore the executable bit with `chmod +x llama-server`.
+The script strips `llama-server`, deletes temp build files, runs a live JSON test, and writes the binary, licenses, source commits, and `SHA256SUMS` to the output folder. The test GGUF stays separate. After downloading an artifact, run `sha256sum -c SHA256SUMS` and `chmod +x llama-server`.
 
-| Provider                    | How to run it                                                                                                                                                                                                                                     |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GitHub Actions              | The [workflow](../.github/workflows/smolmaxxing-prebake.yml) uses `ubuntu-24.04` by default and uploads the output.                                                                                                                               |
-| Depot GitHub Actions runner | Connect Depot to the repository and set the Actions repository variable `AIAH_RUNTIME_RUNNER=depot-ubuntu-24.04`. The same workflow runs on Depot’s two-core x64 runner. [Depot runner types](https://depot.dev/docs/github-actions/runner-types) |
-| Other Linux CI              | Invoke the shell command above and publish the resulting directory with the provider’s artifact storage. The recipe runs without GitHub tokens or Actions environment variables.                                                                  |
+| Provider                    | How to run it                                                                                                                                                                                               |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GitHub Actions              | The [workflow](../.github/workflows/smolmaxxing-prebake.yml) runs on `ubuntu-24.04` and uploads the output.                                                                                                 |
+| Depot GitHub Actions runner | Connect Depot and set repo variable `AIAH_RUNTIME_RUNNER=depot-ubuntu-24.04`. The same workflow runs on Depot's 2-core x64 runner. [Depot runner types](https://depot.dev/docs/github-actions/runner-types) |
+| Other Linux CI              | Run the shell command above and upload the output folder with your CI's artifact store. No GitHub token or Actions env vars needed.                                                                         |
 
-The GitHub workflow runs on `main` when published inputs change. This includes
-the pinned runtime, patches, licenses, container recipe, and model pin
-(`scripts/smolmaxxing/model.pin`). Other pushes and pull requests use pinned artifacts and regular CI
-checks. Before allocating the build runner, a small job compares the exact
-previous and new push tips. It skips unchanged inputs even after a squash or
-force-push. If it cannot recover the previous tip, the build remains off.
-Use a manual dispatch from the default branch when a build helper
-changes the output or when recovering a missing image.
+The GitHub workflow runs on `main` only when build inputs change: pinned runtime, patches, licenses, container recipe, or `scripts/smolmaxxing/model.pin`. Other pushes and PRs use pinned artifacts. A tiny pre-job compares the old and new push tips so unchanged inputs skip the build even after a squash or force-push. If it cannot find the old tip, the build stays off. Dispatch the workflow manually on `main` when a build script changes or an image is missing.
 
-The workflow retains its build handoff artifact for three days. Dispatch a
-full rebuild if an expired artifact prevents retrying a downstream job.
+The build handoff artifact stays for 3 days. If it expires before a retry, run a full rebuild.
 
 ## Reclaim disk space quickly
 
-On a **disposable Linux worker**, optionally run `scripts/prebake/reclaim-linux.sh --disposable-runner` before building. It unlinks named Android and .NET SDK files and prioritizes the Android NDK. The default deletion budget is roughly eight seconds. A job requiring a particular amount of free disk can set `AIAH_PREBAKE_MIN_FREE_GIB`. If free space is still below that target, the helper tries remaining SDK directories within the original 25-second total budget. It reports the actual change in free disk using `df`. The GitHub-hosted workflow does this automatically. For an equivalent disposable third-party runner, set `AIAH_PREBAKE_EPHEMERAL=true`. Persistent and shared hosts use only the recipe’s cleanup of its own temporary paths.
+On a **disposable Linux worker**, you can run `scripts/prebake/reclaim-linux.sh --disposable-runner` before building. It deletes unused Android and .NET SDKs (Android NDK first) within an ~8-second budget. Set `AIAH_PREBAKE_MIN_FREE_GIB` if a job needs more free disk; it will try more SDK folders up to a 25-second cap and print the `df` change. GitHub-hosted workflows run this automatically. On disposable third-party runners, set `AIAH_PREBAKE_EPHEMERAL=true`. Persistent or shared machines only clean up their own temp dirs.
 
 ## Review an upstream update
 
-An ordinary checkout leaves `upstream/smolmaxxing` uninitialized. The helper initializes a shallow, blob-filtered checkout of `patches/` when needed. Git cone mode also includes root files. The sparse version-pin row is `smolmaxxing-runtime-pin` in [the lockstep manifest](../.config/lockstep.json).
+Normal checkouts leave `upstream/smolmaxxing` empty. The helper does a shallow, blob-filtered checkout of `patches/` (plus root files via Git cone mode) when needed. The sparse pin row is `smolmaxxing-runtime-pin` in [the lockstep manifest](../.config/lockstep.json).
 
 ```sh
 scripts/smolmaxxing/runtime.sh status
 scripts/smolmaxxing/runtime.sh review
 ```
 
-Status compares the indexed pin with upstream main without initializing the submodule. Review fetches upstream main and shows its patch-directory diff. To update the runtime pins, start from a commit containing your current overlays and run:
+`status` checks the pin against upstream `main` without checking out the submodule. `review` fetches upstream `main` and shows the `patches/` diff. To bump the runtime pins, start from a commit with your current overlays and run:
 
 ```sh
 scripts/smolmaxxing/update.sh ../aiah-runtime-update
 ```
 
-The updater uses GitHub’s latest listed tag for each repository. If no tags are listed, it checks published releases, then falls back to the default branch’s exact commit. The runtime pin records both full commit SHAs and their UTC committer timestamps. Use `--smol-ref REF` to override Hyperion’s revision. It creates a detached candidate worktree, pins both commits, regenerates the combined patch and includes, checks reproducibility, and tests applying them to clean sources. If upstream changes conflict, inspect the reported hunks in the candidate, adjust the integration, then rerun `runtime.sh generate` and `runtime.sh check`. Run the prebake before committing the candidate on a branch. The separate llama-server API conformance pin follows its own upgrade cycle.
+The updater picks GitHub's latest tag for each repo, then falls back to releases, then the default branch commit. The pin records both full SHAs and UTC commit timestamps. Use `--smol-ref REF` to pick a specific Hyperion commit. It creates a detached worktree, pins both commits, rebuilds the combined patch and includes, checks determinism, and test-applies them to clean sources. If hunks conflict, fix them in the candidate worktree, then run `runtime.sh generate` and `runtime.sh check`. Run the prebake before committing on a branch. The `llama-server` API conformance pin updates on its own schedule.
 
-Use `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY` to inspect the patched sources. Rebase or retire local overlay hunks as needed and commit the reviewed gitlink, overlays, generated patch and license notices together. Recheck model accuracy and peak memory before promoting a new pin.
+Run `scripts/smolmaxxing/runtime.sh prepare NEW_DIRECTORY` to inspect patched code. Rebase or drop old local hunks, then commit the gitlink, overlays, generated patch, and licenses together. Recheck model accuracy and peak RAM before shipping a new pin.
 
 ## The aiah-llama container
 
-`ghcr.io/aiahpkg/aiah-llama` runs the Linux x64 `llama-server` executable
-from Aiah’s patched llama.cpp. The untagged pull resolves to `:latest` and
-contains the runtime, which includes the loader, shared libraries, CA
-certificates, and license notices. The prepare action downloads the model
-in parallel and mounts it read-only. A model-only update can reuse the pinned
-runtime after checking its build fingerprint and testing inference.
+`ghcr.io/aiahpkg/aiah-llama` ships the Linux x64 `llama-server` built from Aiah's patched llama.cpp. Pulling without a tag fetches `:latest` with the loader, shared libs, CA certs, and licenses. The prepare action downloads the model in parallel and mounts it read-only. A model-only bump can reuse the pinned runtime after checking its fingerprint and running a live test.
 
 ## Start a short-lived automation job
 
-On Linux x64, check out Aiah. For a private package, grant `packages: read` and pass the job token as shown below. Public packages only need anonymous pull access. The action uses the runtime digest in `images.pin`. Pass `image` to override it.
+On Linux x64, check out Aiah. For a private image, grant `packages: read` and pass `token`. Public images need no token. The action uses the digest in `images.pin` unless you pass `image`.
 
 ```yaml
 - id: gemma
@@ -76,16 +63,16 @@ On Linux x64, check out Aiah. For a private package, grant `packages: read` and 
     serve: 'true'
 ```
 
-The action checks local disk for the verified GGUF while preparing the server image. On a fresh runner it downloads the model in pinned 32 MiB ranges, with up to 16 requests active at once. Each range is checked against its expected `Content-Range`, byte count, and SHA-256 before the complete model is published. Existing local and restored files use the whole-file SHA-256. Remote Actions caching of the full 3.53 GB (`3.28 GiB`) GGUF (`cache: 'true'`, key `aiah-gguf-v1-<digest>`) is rejected on `github-hosted` and `depot.dev` runners (to protect bounded hosted cache quotas; override with `AIAH_ALLOW_HOSTED_GGUF_CACHE=true`), when cache runtime credentials are unavailable, or when fewer than 6 GiB of free disk space remain; prefer `cache: 'false'` (default) or a persistent `AIAH_MODEL_CACHE_DIR` on self-hosted runners.
+The action checks local disk for the verified GGUF while pulling the server image. On a fresh runner, it fetches the model in pinned 32 MiB ranges with up to 16 parallel requests. Every range is verified for `Content-Range`, byte count, and SHA-256 before the file is saved. Local or restored files check the whole-file SHA-256. Remote Actions cache for the full 3.53 GB (`3.28 GiB`) GGUF (`cache: 'true'`, key `aiah-gguf-v1-<digest>`) is blocked on `github-hosted` and `depot.dev` runners to save cache quota (override with `AIAH_ALLOW_HOSTED_GGUF_CACHE=true`), when cache tokens are missing, or when free disk is under 6 GiB. Keep `cache: 'false'` (default) or use `AIAH_MODEL_CACHE_DIR` on self-hosted runners.
 
-Transient HTTP, connection, and truncated-response failures retry up to three attempts. The downloader honors a bounded `Retry-After` value when supplied; otherwise it uses short exponential backoff with jitter. Invalid ranges, digest mismatches, and local file errors stop the download without retrying. Network operations use a 20-second timeout. On failure, queued work is canceled, active workers are drained before returning, and the model-preparation subprocess group is terminated and reaped. A worker already blocked on network I/O can take up to one request timeout to drain.
+Network errors, disconnects, and cut-off replies retry up to 3 times. The downloader respects bounded `Retry-After` headers or uses short backoff with jitter. Bad ranges, hash mismatches, and disk errors stop right away with no retry. Network calls time out at 20s. On error, queued work cancels, active workers drain (up to one 20s timeout), and child processes are killed and reaped.
 
-With `serve: 'true'`, the action starts one container, mounts the verified model read-only, and waits for readiness. Pass `${{ steps.gemma.outputs.endpoint }}` as the OpenAI-compatible base URL to subsequent steps. Multiple requests share the loaded model. The action removes the container at job teardown. For file-only preparation omit `serve` and use `${{ steps.gemma.outputs.model }}`.
+With `serve: 'true'`, the action starts one container, mounts the GGUF read-only, and waits until it is healthy. Pass `${{ steps.gemma.outputs.endpoint }}` as the OpenAI base URL to later steps. All calls share one loaded model, and the container stops at job teardown. Omit `serve` for file-only setup and read `${{ steps.gemma.outputs.model }}`.
 
-Jobs in another repository can use the standalone [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma) action, or reference the in-repo action as `aiahpkg/aiah/.github/actions/prepare-gemma@<commit>`.
+Other repos can use [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma) or `aiahpkg/aiah/.github/actions/prepare-gemma@<commit>`.
 
-The automation review workflow discovers work before authenticating to GHCR or preparing Gemma. Weekly and manual runs use Taze to apply patch-level updates in the disposable checkout. Aiah’s weekly-update CLI reviews the candidates. CI installs the updated lockfile and runs the Vitiate fuzzer before publishing a patch for review. Pull requests review added lines in changed Markdown, MDX, reStructuredText, and text files. Deletions and empty diffs skip inference. Review batches share one server and write suggestions to the job summary.
+The automation review workflow checks for real work before logging in to GHCR or downloading the model. Weekly and manual runs use Taze to apply patch updates in a temp tree, let `aiah weekly-update` review them, install the updated lockfile, and run the Vitiate fuzzer before publishing a patch. PR runs review added lines in changed Markdown, MDX, reStructuredText, and text files, skipping deletes and empty diffs. Batches share one server and write suggestions to the job summary.
 
-Cold-download logs report each range's bytes, retry count, time to first byte, and remaining transfer and verification time. Server startup reports time from container launch to successful health check alongside llama.cpp's model-loaded log timestamp.
+Cold-download logs print each range's bytes, retries, time to first byte, and transfer/verify time. Server startup logs container-to-health time next to llama.cpp's model-loaded timestamp.
 
 ## Backlog

@@ -2,29 +2,25 @@
 
 <picture><img src="https://raw.githubusercontent.com/aiahpkg/aiah/HEAD/assets/coverage.svg?v=4b7ce6d0e5bf" height="20" alt="Coverage" /></picture>
 
-Aiah runs local AI tasks with Qwen3.5-4B (`Q6_K`, bounded thinking ≤256 tokens) across Node, browsers, and bare-metal Linux
-KVM. It validates structured output, exposes OpenAI/Anthropic loopback HTTP
-endpoints for agent clients, and provides a benchmark harness for testing local
-models on real tasks.
+Aiah runs local AI with Qwen3.5-4B (`Q6_K`, thinking capped at 256 tokens). It works in Node, browsers, and bare-metal Linux KVM. It checks JSON output, serves local OpenAI and Anthropic HTTP APIs, and runs model benchmarks.
 
 ## Packages
 
-| Package                                       | Description                                                                                                                                                           |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@aiah/core`](README.md)                     | Runtime-agnostic core API (`createAiahModel`, structured tasks, conversation API, streaming, `./bench`) with zero `node:*` imports.                                   |
-| [`@aiah/node`](packages/node/README.md)       | Node.js runtime, `aiah` CLI (`serve`, `batch`, `lockstep`, etc.), Kev local decision client, and native macOS Apple Foundation Models shim.                           |
-| [`@aiah/browser`](packages/browser/README.md) | Browser-safe bundle with a chunked WebGPU + OPFS Qwen3.5 streaming backend (`createWebGpuBackend`), zero-WASM GGUF BPE tokenizer, and `Q6_K`/`Q8_0`/DeltaNet shaders. |
+| Package                                       | What it does                                                                                                                               |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| [`@aiah/core`](README.md)                     | Core API (`createAiahModel`, structured tasks, chat, streaming, `./bench`). Uses zero `node:*` imports.                                    |
+| [`@aiah/node`](packages/node/README.md)       | Node.js runtime, `aiah` CLI (`serve`, `batch`, `lockstep`), Kev client, and macOS Apple Foundation Models shim.                            |
+| [`@aiah/browser`](packages/browser/README.md) | Browser bundle with WebGPU + OPFS Qwen3.5 streaming (`createWebGpuBackend`), zero-WASM GGUF tokenizer, and `Q6_K`/`Q8_0`/DeltaNet shaders. |
 
 ## Install
 
 ```sh
-pnpm install @aiah/core        # runtime-agnostic core
+pnpm install @aiah/core        # core library
 pnpm install @aiah/node        # Node runtime + `aiah` CLI
 pnpm install @aiah/browser     # browser WebGPU Qwen3.5 streaming
 ```
 
-From the Aiah checkout, download the pinned Qwen3.5-4B `Q6_K` GGUF and serve it with
-`llama-server` on your machine:
+From this repo, download the pinned Qwen3.5-4B `Q6_K` GGUF and run `llama-server`:
 
 ```sh
 python3 scripts/smolmaxxing/download-model.py ./model.gguf
@@ -33,10 +29,10 @@ llama-server --model ./model.gguf --host 127.0.0.1 --port 8080 --jinja --reasoni
 
 ## Model builds & runtimes
 
-- **Smolmaxxing `llama-server`** — Linux x64 prebake with Hyperion's mapped-page reclamation and optional warm-start cache (`AIAH_KEEP_MODEL_FILE_CACHE=1`) serving the pinned Qwen3.5-4B `Q6_K` (`3.28 GiB`, `--reasoning-budget 256`). See [patch credits](patches/smolmaxxing/README.md) and [prebake guide](docs/smolmaxxing.md).
-- **Bare-metal boot (`metal` + `aiah-kvm`)** — Modular 64-bit x86-64 unikernel (`aiah-metal.elf`, compile-time model family selection `qwen35` default / `gemma4` optional with zero dead code via `--gc-sections`) booting Qwen3.5-4B `Q6_K` directly on `/dev/kvm` (QEMU fallback) with 1–4 vCPUs, AVX-512 VNNI / AVX2, `Q6_K`/`Q8_0` kernels, Gated DeltaNet + partial-RoPE GQA, 2 MiB hugepages, `32,768` context, and persistent prefix checkpoints. See [Bare-metal boot](docs/gemma-boot.md).
-- **GitHub Action (`aiahpkg/setup-gemma` / `prepare-gemma`)** — Zero-key CI action for both `metal` and `llama-server` with parallel 32 MiB SHA-256-verified downloads from `scripts/smolmaxxing/model.pin`. Pin by commit SHA from [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma/releases).
-- **Browser WebGPU (`@aiah/browser`)** — `32–256 MiB` chunked HTTP `Range`/shard streaming into OPFS, zero-WASM GGUF GPT-2 BPE (and SentencePiece) tokenizer, bounded thinking (`≤256` tokens), and WGSL `Q6_K`/`Q8_0`/DeltaNet/SwiGLU compute shaders (with tree-shakeable Gemma 4 `Q4_0`/GeGLU fundamentals). See [`@aiah/browser`](packages/browser/README.md).
+- **Smolmaxxing `llama-server`** — Prebuilt Linux x64 server with fast page reuse and optional warm cache (`AIAH_KEEP_MODEL_FILE_CACHE=1`). Serves pinned Qwen3.5-4B `Q6_K` (`3.28 GiB`, `--reasoning-budget 256`). See [patch credits](patches/smolmaxxing/README.md) and [prebake guide](docs/smolmaxxing.md).
+- **Bare-metal boot (`metal` + `aiah-kvm`)** — Small 64-bit x86-64 guest (`aiah-metal.elf`, `qwen35` default or `gemma4` optional, trimmed with `--gc-sections`). Boots Qwen3.5-4B `Q6_K` on `/dev/kvm` (or QEMU) with 1–4 vCPUs, AVX-512 VNNI / AVX2, `Q6_K`/`Q8_0` kernels, Gated DeltaNet + GQA, 2 MiB hugepages, `32,768` context, and saved prefix state. See [Bare-metal boot](docs/gemma-boot.md).
+- **GitHub Action (`aiahpkg/setup-gemma` / `prepare-gemma`)** — Keyless CI action for `metal` and `llama-server`. Downloads 32 MiB SHA-256-checked chunks from `scripts/smolmaxxing/model.pin`. Pin it by commit SHA from [`aiahpkg/setup-gemma`](https://github.com/aiahpkg/setup-gemma/releases).
+- **Browser WebGPU (`@aiah/browser`)** — Streams `32–256 MiB` chunks into OPFS. Ships a zero-WASM GGUF GPT-2 BPE (and SentencePiece) tokenizer, 256-token thinking cap, and WGSL `Q6_K`/`Q8_0`/DeltaNet/SwiGLU shaders (plus tree-shakeable Gemma 4 `Q4_0`/GeGLU shaders). See [`@aiah/browser`](packages/browser/README.md).
 
 ## Usage
 
@@ -50,16 +46,19 @@ const { raw } = await model.promptStreaming(
 console.log(raw)
 ```
 
-`createAiahModel` picks a backend by precedence: the explicit `backend`
-option, then the `AIAH_BACKEND` env var, then the availability probe order of
-`llama-server`, `apple-fm`, then `windows-phi-silica`.
-Select `simulator` explicitly for testing.
+`createAiahModel` picks the first ready backend in this order:
+
+1. The `backend` option you pass.
+2. The `AIAH_BACKEND` env var.
+3. Auto-probe: `llama-server`, `apple-fm`, then `windows-phi-silica`.
+
+Pick `simulator` directly for tests.
 
 ### Command suggestions
 
 <!-- wh:fold allow -->
 
-Node consumers can classify a request against their own action catalog:
+Node apps can match a user request to a fixed list of actions:
 
 ```js
 import { classifyIntent, withAiahModel } from '@aiah/core'
@@ -80,25 +79,16 @@ const result = await withAiahModel(
 )
 ```
 
-A successful result contains an allowed `actionId` or `null` for abstention.
-The caller owns argument validation and execution.
-Invalid output returns a failed task result.
-Cancellation and backend errors reject the operation.
+A good result returns one allowed `actionId`, or `null` if unsure. Your app checks the args and runs the action. Bad model output returns a failed result. Cancel signals and backend errors throw.
 
-`withAiahModel` requires an already running, cancellable loopback `llama-server` backend.
-It performs no model installation or backend preparation.
-Its shared deadline covers discovery, prompts, and session cleanup.
-The callback's second argument supplies `abortSignal` for additional cancellable work.
-`probeBackendAvailability` checks the same eligible backend without creating a model session.
+`withAiahModel` needs a running local `llama-server`. It does not download or start a model. One shared timeout covers lookup, prompts, and cleanup. The callback's second arg gives you `abortSignal`. Use `probeBackendAvailability` to check the backend without starting a session.
 
 ### CLI
 
-[`@aiah/node`](packages/node/README.md) ships an `aiah` bin for single-shot,
-keyless AI steps in scripts and CI. Input arrives on stdin or `--input`; the
-parsed result prints as one JSON line on stdout, diagnostics go to stderr.
+[`@aiah/node`](packages/node/README.md) ships the `aiah` CLI for quick, keyless AI steps in scripts and CI. Pass input on stdin or with `--input`. It prints one JSON line to stdout and logs to stderr.
 
 <details>
-<summary>Command examples, the exit-code contract, and batch mode</summary>
+<summary>Command examples, exit codes, and batch mode</summary>
 
 ```sh
 git diff | aiah commit-msg
@@ -111,85 +101,66 @@ aiah backends
 printf '%s\n' '{"id":"a","task":"summarize","input":"release notes..."}' '{"id":"b","task":"commit-msg","input":"diff --git..."}' | aiah batch
 ```
 
-Every prompt runs under a hard budget - `--timeout <ms>` or the
-`AIAH_TIMEOUT_MS` env var, default 120000 - so a wedged engine can never hang
-a job. Exit codes are the CI contract:
+Every call has a hard time limit (`--timeout <ms>` or `AIAH_TIMEOUT_MS`, default `120000`). A stuck model cannot hang CI.
 
-| code | meaning                                                         |
-| ---- | --------------------------------------------------------------- |
-| 0    | success - parsed JSON on stdout                                 |
-| 1    | model or task failure - invalid reply, timeout, or engine error |
-| 2    | usage error                                                     |
-| 69   | no backend available - treat as a clean skip in CI              |
+| Code | Meaning                                            |
+| ---- | -------------------------------------------------- |
+| 0    | Success — JSON printed to stdout                   |
+| 1    | Model or task error — bad reply, timeout, or crash |
+| 2    | Bad CLI flags or input                             |
+| 69   | No backend ready — safe to skip in CI              |
 
-When nothing is provisioned the CLI prints the exact provisioning steps for
-each backend and exits 69; `aiah backends` prints per-backend availability
-JSON with the reason for every unavailable engine.
+If no backend is ready, `aiah` prints setup steps and exits `69`. Run `aiah backends` to see why each backend is ready or not.
 
-`aiah batch` reads a JSONL manifest (stdin or `--input`), runs every task over a single backend launch, and prints one JSON line per entry in manifest order - `{"id","ok":true,"value":…}` or `{"id","ok":false,"error":…}`. It exits 0 when the batch ran even if every task failed (failures are in-band lines), 2 on a malformed manifest (checked in full before any task runs), and 69 when no backend is available. `--timeout` is the per-task budget; `--raw` is not accepted.
+`aiah batch` reads JSONL from stdin or `--input`. It runs all tasks on one backend launch and prints one JSON line per item in order: `{"id","ok":true,"value":…}` or `{"id","ok":false,"error":…}`. It exits `0` when the batch runs (even if items fail), `2` on bad JSONL, and `69` if no backend is ready. `--timeout` sets the per-task limit. `--raw` is not allowed.
 
 </details>
 
 ### Lockstep
 
-`aiah lockstep` analyzes one lockstep row with full or sparse materialization.
-It validates cited evidence and proposed patches before returning a result.
-Pulk checks changes with the repository's configured commands.
-See [lockstep assistance](docs/lockstep/practices.md) for preparation, verification, and model evaluation.
+`aiah lockstep` checks one lockstep row with full or sparse files. It verifies every cited line and patch before it returns. Pulk checks the edits with your repo's commands. See [lockstep guide](docs/lockstep/practices.md).
 
-Use the [conversation API](docs/conversation/practices.md) when requests need shared context.
-It supports transcript restore, streaming, cancellation, and bounded history across native and replay providers.
+Use the [conversation API](docs/conversation/practices.md) when turns share history. It handles restore, streaming, cancel signals, and history limits.
 
 ### Serve
 
-`aiah serve` turns any backend into a loopback HTTP server speaking both wire
-formats `llama-server` does, on one port: the Anthropic Messages API
-(`POST /v1/messages`, `/v1/messages/count_tokens`) and the OpenAI
-chat-completions API (`POST /v1/chat/completions`,
-`/v1/chat/completions/input_tokens`, `GET /v1/models`), plus `/health`. aiah
-already talks to `llama-server` as a client, so serving the same routes lets
-anything pointed at a local OpenAI base URL treat aiah as the server it would
-otherwise run. Tool calling works on both sides and is emulated for plain-text
-engines: the shim teaches the model a one-line JSON tool-call protocol in the
-system prompt and reads the reply back into `tool_use` blocks or `tool_calls`,
-with the same JSON repair hardening the tasks use.
+`aiah serve` puts a local HTTP server in front of any backend. One port speaks both `llama-server` wire formats:
+
+- Anthropic Messages API: `POST /v1/messages`, `/v1/messages/count_tokens`
+- OpenAI Chat API: `POST /v1/chat/completions`, `/v1/chat/completions/input_tokens`, `GET /v1/models`
+- Health check: `GET /health`
+
+Any tool that talks to a local OpenAI or Anthropic URL can talk to `aiah serve`. Tool calls work on both sides. For plain-text backends, Aiah adds a one-line JSON tool format to the system prompt and turns replies into `tool_use` or `tool_calls`.
 
 ```sh
-aiah serve                  # 127.0.0.1:8402, backend from the registry probe
-aiah serve --port 0         # let the OS pick a free port
+aiah serve                  # 127.0.0.1:8402, auto-picks a backend
+aiah serve --port 0         # pick any free port
 aiah serve --backend llama-server
 ```
 
 <details>
-<summary><b>Pointing a client at it</b> - the two base-URL forms, and the one request field the shim ignores</summary>
+<summary><b>Pointing a client at it</b> — base URLs and token limits</summary>
 
-Point any Anthropic-speaking client at the printed URL with
-`ANTHROPIC_BASE_URL` and any non-empty `ANTHROPIC_API_KEY` (loopback only, no
-auth). For example, [communique](https://github.com/jdx/communique) runs its
-release-notes agent loop against local inference with no code changes:
+Point Anthropic clients at the server with `ANTHROPIC_BASE_URL` and any non-empty `ANTHROPIC_API_KEY` (loopback only, no auth). For example, [communique](https://github.com/jdx/communique) works out of the box:
 
 ```sh
 communique --provider anthropic --model local \
   --base-url http://127.0.0.1:8402
 ```
 
-An OpenAI-speaking client points at the same port's `/v1` prefix, the way it
-would at `llama-server`:
+Point OpenAI clients at the `/v1` path:
 
 ```sh
 OPENAI_BASE_URL=http://127.0.0.1:8402/v1 OPENAI_API_KEY=anything
 ```
 
-The generic shim uses the backend's output-token budget. If the backend
-reports that it reached the limit, the shim returns the partial text with
-OpenAI's `length` finish reason or Anthropic's `max_tokens` stop reason.
+The shim uses the backend's token cap. When a reply hits the cap, Aiah returns the partial text with OpenAI `length` or Anthropic `max_tokens`.
 
 </details>
 
 ### Bench
 
-Run the `bench` evaluation harness against the built-in simulator, or score a
-real backend with `--backend`:
+Run the `bench` suite on the built-in simulator, or test a real backend with `--backend`:
 
 ```sh
 pnpm run bench
@@ -197,16 +168,15 @@ pnpm run bench --backend=llama-server
 pnpm run bench --scenario=lockstep --backend=llama-server --json
 ```
 
-The default simulator checks the evaluation harness. Use an explicit backend to measure a real model.
-The lockstep cases check response contracts. Run `pnpm run test:conformance` to verify upstream behavior.
+The simulator tests the harness itself. Pass `--backend` to score a real model. Run `pnpm run test:conformance` to test `llama-server` wire rules.
 
-See the [performance practices](docs/perf/practices.md) for package measurements and local model evaluation.
-The [performance journal](docs/perf/journal.md) records measured results, rejected changes, and model limitations.
-The [automation practices](docs/automation/practices.md) define deterministic setup, validation, and model fallback boundaries.
+See [performance practices](docs/perf/practices.md), [performance journal](docs/perf/journal.md), and [automation practices](docs/automation/practices.md).
 
 ### Documentation
 
-See the [API reference](./docs/api.md) for package exports and runtime guidance, the [command reference](./docs/commands.md) for every `aiah` subcommand and task, and the [service reference](./docs/service.md) for loopback HTTP routes and protocol behavior.
+- [API reference](./docs/api.md) — package exports and runtime tips
+- [Command reference](./docs/commands.md) — every `aiah` CLI command and task
+- [Service reference](./docs/service.md) — local HTTP routes and wire formats
 
 ## Development
 
@@ -219,7 +189,7 @@ pnpm run check
 pnpm run test
 ```
 
-Refresh the source coverage badge with a Vitest coverage summary.
+Update the coverage badge from a Vitest summary:
 
 ```sh
 pnpm exec vitest run --coverage --coverage.include='src/**/*.{mts,ts,mjs,cjs,js}' --coverage.exclude='**/*.d.{ts,mts,cts}' --coverage.reporter=json-summary

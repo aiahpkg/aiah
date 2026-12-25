@@ -1,6 +1,6 @@
 # Persistent conversations
 
-Use a conversation when later requests need earlier messages. Ordinary task helpers keep each request isolated.
+Use a conversation when later prompts need earlier turns. Regular task helpers run each call on its own.
 
 ```js
 import { createAiahConversation } from '@aiah/core'
@@ -24,13 +24,11 @@ try {
 }
 ```
 
-Use `createConversation(factory, options)` with a custom provider.
-The first prompt creates the provider session. Creating the conversation object does not start generation.
+Use `createConversation(factory, options)` with a custom provider. Creating the conversation does not call the model yet. The first prompt opens the session.
 
 ## Save and restore messages
 
-`messages()` returns a copy of committed messages. Choose your own storage and retain the message order.
-The library does not write conversation text to disk.
+`messages()` returns a copy of saved turns in order. You pick where to store them. Aiah never writes chat history to disk.
 
 ```js
 const messages = conversation.messages()
@@ -40,13 +38,9 @@ const restored = await createAiahConversation({
 })
 ```
 
-The transcript contains the initial system instructions and completed user and assistant turns.
-Do not supply the same system instructions again when restoring that transcript.
-Partial output, cancelled turns, and failed structured responses do not enter committed history.
+The saved list holds the system prompt plus finished user and assistant turns. Do not pass the same system prompt twice when restoring. Partial replies, canceled turns, and failed structured replies are never saved.
 
-`reset()` restores the original initial messages. `reset([])` clears all messages, including the system instructions.
-Both forms cancel active and queued work. `destroy()` also prevents future requests and is safe to repeat.
-Separate conversations have separate histories.
+`reset()` goes back to the initial messages. `reset([])` clears everything, including the system prompt. Both stop active and queued work. `destroy()` blocks future calls and is safe to call more than once. Each conversation keeps its own history.
 
 ## Stream and validate output
 
@@ -59,34 +53,21 @@ const result = await conversation.promptStreaming('Explain the next change.', {
 })
 ```
 
-Streaming callbacks receive provisional text. The completed response is committed after generation succeeds.
-An abort rejects the operation and prevents its result from appearing in later context.
+Stream callbacks receive draft text as it arrives. The final reply is saved only after generation finishes. Aborting rejects the call and keeps that turn out of history.
 
-`promptStructured()` accepts a schema with a `parse(value)` method.
-Only a response that passes that schema becomes a completed turn.
-Corrective attempts use committed history and discard the failed attempt's native state.
+`promptStructured()` takes a schema with a `parse(value)` method. Only a valid reply is saved to history. Retries rebuild from saved history and throw away failed native state.
 
 ## Bound retained context
 
-The defaults are 32 turns and 32,768 UTF-16 code units. Set `maxTurns` and `maxCharacters` for the application.
-The library rejects excess context instead of silently removing earlier messages.
-These text limits are separate from a model's token window.
-`contextStatus()` reports available native usage and window information.
-A reported native overflow rejects the turn and discards the uncertain session.
+The defaults are 32 turns and 32,768 UTF-16 characters. Set `maxTurns` and `maxCharacters` to fit your app. Aiah rejects extra input instead of silently dropping old messages. These text limits are separate from the model's token window. `contextStatus()` shows native usage and window size when available. If native context overflows, the turn fails and the broken session is dropped.
 
-Calls within one conversation run in order. Cancellation invalidates the active session before another turn continues.
-The next request rebuilds native state from committed messages.
-This recovery also applies after generation fails or the response fails validation.
+Calls on one conversation run one by one in order. Canceling drops the active session before the next turn starts. The next call rebuilds native state from saved messages. The same recovery runs after a failed generation or bad schema output.
 
 ## Provide a session factory
 
-A factory declares `contextMode: 'native'` only when its sessions retain submitted messages and generated responses.
-Native sessions must provide `contextStatus()` and report overflow.
-The library does not infer retained history from a `clone()` method.
+Set `contextMode: 'native'` only when your provider keeps past turns inside the session. Native sessions must provide `contextStatus()` and report overflow. Aiah does not guess native support from a `clone()` method.
 
-Factories with `contextMode: 'replay'`, or no declared mode, receive the full committed transcript for each new request.
-The replay path creates a fresh session for each attempt. It works with the existing simulator and stateless adapters.
-It preserves conversation behavior while avoiding dependence on provider-owned history.
+Factories with `contextMode: 'replay'` (or no mode set) receive the full saved history on every call. Replay starts a fresh session each time. It works with the simulator and stateless adapters without relying on provider memory.
 
 ## Verify the public API
 
@@ -94,14 +75,10 @@ It preserves conversation behavior while avoiding dependence on provider-owned h
 pnpm run check:package
 ```
 
-Packed-package checks cover browser and Node imports, transcript restore,
-streaming, and reset with deterministic providers. Unit tests cover
-cancellation, ordering, validation, bounds, and disposal.
+Package checks test browser and Node imports, restore, streaming, and reset with fake providers. Unit tests cover cancel, order, validation, limits, and cleanup.
 
 ## Require exact output explicitly
 
-Conversation history preserves messages. It does not guarantee that the model follows a requested output format.
+Chat history keeps past facts, but it does not guarantee strict output format.
 
-Use `promptStructured()` with a schema when downstream code requires a specific format. Validate the value before using it.
-Do not silently strip arbitrary prose from a response or treat semantic recall as an exact-format pass.
-The benchmark keeps these distinctions and returns failure when an exact-output assertion fails.
+Use `promptStructured()` with a schema whenever code needs an exact shape. Validate the value before using it. Never strip random text to fake a pass, and never count a loose answer as an exact format pass. Benchmarks follow this rule and fail when exact output breaks.

@@ -1,87 +1,38 @@
 # Local AI in automation
 
-Aiah can run model tasks without a cloud API key when a local backend and its
-model are available. The default is a loopback `llama-server`. Apple
-Foundation Models and Windows Phi Silica are also supported.
-Use `aiah backends` to see what the current machine can run.
+Aiah runs model tasks with no cloud API key whenever a local backend is ready. The default is a local `llama-server`. Apple Foundation Models and Windows Phi Silica also work. Run `aiah backends` to see what your machine can run.
 
 ```sh
 printf '%s\n' 'Summarize this change.' | aiah summarize --timeout 60000
 ```
 
-The CLI reads a task from standard input and writes a structured result. Give
-unattended tasks an explicit timeout and handle the unavailable-backend result
-as a clean skip or use a documented local fallback. Aiah does not send prompts
-to a hosted service or require provider API keys.
+The CLI reads from stdin and prints structured JSON. Always set a timeout for unattended jobs. If no backend is ready, skip cleanly or use a documented local fallback. Aiah never sends prompts to a cloud service or asks for cloud API keys.
 
 ## Provisioning
 
-Use the pinned on-disk Qwen3.5-4B `Q6_K` model with a loopback `llama-server`. The
-[model preparation action](../.github/actions/prepare-gemma/action.yml)
-downloads the pinned GGUF and starts a job-scoped server. The [runtime guide](smolmaxxing.md)
-covers image selection, parallel downloads, and model caching.
+Use the pinned Qwen3.5-4B `Q6_K` model on a local `llama-server`. The [model preparation action](../.github/actions/prepare-gemma/action.yml) downloads the pinned GGUF and starts a job-only server. See the [runtime guide](smolmaxxing.md) for image pins, parallel downloads, and caching.
 
 ## CI checks
 
-Repository validation is managed by Pulk. Run `pnpm run check` for the
-configured format, lint, typecheck, test, and build steps. Keep model inference
-as a separate job from ordinary checks so backend availability does not hide a
-code or test failure.
+Pulk manages repo checks. Run `pnpm run check` for format, lint, typecheck, test, and build. Keep AI jobs separate from normal CI checks so a missing backend never hides a real code bug.
 
-Measure a model/backend combination with `pnpm run bench`. Treat the result as
-specific to the model, prompt, runtime, and hardware tested. A passing local
-benchmark does not guarantee the same backend is available on every CI runner.
+Measure a model and backend with `pnpm run bench`. Scores apply only to that exact model, prompt, runtime, and hardware. A local pass does not mean every CI runner has the same backend.
 
 ## Run local models in GitHub Actions
 
-Use `./.github/actions/prepare-gemma` with `serve: 'true'`. Pass its `endpoint`
-output to the next step or set `AIAH_LLAMA_URL` to the same URL without the
-`/v1` suffix. The [Pullfrog workflow](../.github/workflows/pullfrog.yml) shows
-how to start `aiah serve` against that endpoint. See the [`/aiah` bot guide](aiah-bot.md)
-for interactive PR/issue replies, exact command grammar, config schema, and isolated check execution.
+Use `./.github/actions/prepare-gemma` with `serve: 'true'`. Pass its `endpoint` output to the next step, or set `AIAH_LLAMA_URL` without the `/v1` suffix. See [`.github/workflows/pullfrog.yml`](../.github/workflows/pullfrog.yml) for how `aiah serve` connects to it. See the [`/aiah` bot guide](aiah-bot.md) for PR/issue replies, command syntax, config schema, and isolated checks.
 
-Select `runtime: metal` to use the prebuilt guest for inference. The same
-GHCR package supplies its host tokenizer. Focused Pullfrog reviews and
-automation reviews select metal by default, as does supervised repair with
-standalone OpenCode v2. Manual runs can select either
-runtime. An explicit automation server image selects `llama-server` on scheduled and PR runs. The job exposes a loopback endpoint
-and cleans up the processes, model mount, and temporary credentials on exit.
-See [Bare-metal boot](gemma-boot.md) for local setup and verification.
+Set `runtime: metal` to run inference on our prebuilt bare-metal guest. The same GHCR image includes its host tokenizer. Focused Pullfrog reviews, automation reviews, and OpenCode v2 supervised repair use `metal` by default. Manual runs can pick either runtime. Setting an automation server image selects `llama-server` on scheduled and PR runs. The action exposes a local URL and cleans up processes, mounts, and temp tokens on exit. See [Bare-metal boot](gemma-boot.md) for local setup.
 
 ## Set up the PR, Release, and Check bots
 
-Run `pnpm run setup:actions --workflow OWNER/REPO --bots` to walk through
-creating three private GitHub Apps, installing each on the selected repository,
-and saving their separate credentials. Add `--preview` to inspect the steps.
-For 100% codified OpenCode `browse` + `gh` automation per role, run
-`node scripts/bot/pr.mts`, `node scripts/bot/release.mts`, or
-`node scripts/bot/check.mts` (defaults to `--dry-run`; pass `--apply` to
-register, install exclusively on the target repository, generate and verify a
-key, wire the variable/secret, and remove the local PEM).
-Use the numeric App ID as a repository variable and its PEM as a repository
-secret. GitHub supplies Metadata read for all three installations.
+Run `pnpm run setup:actions --workflow OWNER/REPO --bots` to create three private GitHub Apps, install each on one repo, and save their credentials. Add `--preview` to see the steps first. To automate each bot with OpenCode `browse` and `gh`, run `node scripts/bot/pr.mts`, `node scripts/bot/release.mts`, or `node scripts/bot/check.mts`. They default to `--dry-run`; pass `--apply` to create the app, install it on the target repo only, verify a new key, save the variable and secret, and delete the local PEM. Save the numeric App ID as a repo variable and the PEM as a repo secret. GitHub grants Metadata read to all three apps.
 
-For the GitHub App name, use `@<user>/pr-bot`, `@<user>/release-bot`, and
-`@<user>/check-bot`.
-For example, `@jdalton/pr-bot` appears in the App settings and GitHub uses
-`jdalton-pr-bot` in the App URL. Choose globally unique names within GitHub’s
-34-character limit. Use the repository URL as the homepage, disable webhooks,
-and choose **Only on this account**. During installation, select **Only select
-repositories** and choose the repository that runs the workflow.
-[GitHub App registration guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
+Name the apps `@<user>/pr-bot`, `@<user>/release-bot`, and `@<user>/check-bot` (for example, `@jdalton/pr-bot`, URL `jdalton-pr-bot`). Names must be globally unique and at most 34 chars. Use the repo URL as homepage, turn off webhooks, and choose **Only on this account**. During install, choose **Only select repositories** and pick the repo that runs the workflow. [GitHub App registration guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app)
 
-Use Pulk’s `setting-up-private-github-apps/scripts/prepare-badge.mts`
-with `--owner OWNER --out bot-avatar.png`. It resolves the GitHub avatar and
-renders the shared robot SVG at 112 px on a 200 px badge with a 6 px white
-silhouette contour. The contour sits 8 px from the right and 4 px from the
-top or bottom. The generator selects the quieter corner by measuring detail
-and contrast under the silhouette, preferring the bottom on a tie. Use the
-printed background color and check the circular preview at 32 px.
+Use Pulk's `setting-up-private-github-apps/scripts/prepare-badge.mts` with `--owner OWNER --out bot-avatar.png`. It fetches the GitHub avatar and draws the robot SVG at 112 px on a 200 px badge with a 6 px white outline, 8 px from the right and 4 px from the top or bottom. It picks the calmer corner (preferring the bottom on a tie). Check the printed hex color and the 32 px circle preview.
 
-In each App’s **General → Display information**, upload the generated PNG,
-choose **Set new avatar**, and enter the printed hex value in **Badge
-background color**.
-[GitHub badge guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-custom-badge-for-your-github-app)
+In each app's **General -> Display information**, upload the PNG under **Set new avatar** and paste the hex color into **Badge background color**. [GitHub badge guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-custom-badge-for-your-github-app)
 
 | Bot     | App ID variable         | Private key secret           | Repository permissions                        |
 | ------- | ----------------------- | ---------------------------- | --------------------------------------------- |
@@ -89,24 +40,10 @@ background color**.
 | Release | AIAH_RELEASE_BOT_APP_ID | AIAH_RELEASE_BOT_PRIVATE_KEY | Contents write                                |
 | Check   | AIAH_CHECK_BOT_APP_ID   | AIAH_CHECK_BOT_PRIVATE_KEY   | Administration read-only, Variables read-only |
 
-The Check bot holds zero write permissions and replaces any static PAT for
-pre-flight verification: ship and automation workflows mint a short-lived token
-from `AIAH_CHECK_BOT_APP_ID` / `AIAH_CHECK_BOT_PRIVATE_KEY` requesting only
-`permission-administration: read` and `permission-actions-variables: read` to
-verify repository rulesets or branch protection, native auto-merge settings,
-and the live `AIAH_SHIP_ENABLED` stop switch before any write bot acts.
+The Check bot has zero write rights and replaces static PATs for preflight checks. Ship workflows mint a short-lived token from `AIAH_CHECK_BOT_APP_ID` / `AIAH_CHECK_BOT_PRIVATE_KEY` with only `permission-administration: read` and `permission-actions-variables: read`. It checks branch rulesets, auto-merge settings, and the `AIAH_SHIP_ENABLED` kill switch before any write bot runs.
 
-The Monday dependency review publishes its tested patch as an artifact. With
-the PR bot configured, a separate job opens a pull request from that patch.
-Run **Aiah automation review** manually on the default branch to exercise the
-same flow. The Release bot publishes a GitHub release after a `v*` tag passes
-release checks. Configure it before pushing a release tag. Each delivery job
-mints a short-lived token for the current repository.
+The Monday dep review uploads a tested patch artifact. If the PR bot is configured, another job opens a PR from it. Run **Aiah automation review** manually on `main` to test the same flow. The Release bot creates the GitHub Release after a `v*` tag passes release checks, so configure it before pushing a tag. Every delivery job mints a short-lived token scoped to this repo.
 
 ### Verify a weekly maintenance run locally
 
-From the Aiah checkout, run `node scripts/update/check-brace-expansion.mts VERSION`
-to test an unpatched candidate in an isolated package. Weekly discovery includes
-eligible patched candidates in the review and holds their manifest changes
-for patch maintenance. Run `pnpm install --frozen-lockfile`, `pnpm run check`,
-and `node scripts/check/snapshot-files.mts` after refreshing a patch.
+Run `node scripts/update/check-brace-expansion.mts VERSION` from the Aiah checkout to test an unpatched version in a temp folder. Weekly runs include patched packages in the review and hold their `package.json` edits for manual patch checks. After updating a patch, run `pnpm install --frozen-lockfile`, `pnpm run check`, and `node scripts/check/snapshot-files.mts`.

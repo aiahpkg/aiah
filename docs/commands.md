@@ -1,33 +1,28 @@
 # Command Reference
 
-The `aiah` executable accepts task commands, backend operations, and a loopback server command. Task names and descriptions come from [`src/cli/commands.mts`](../src/cli/commands.mts). The CLI also accepts `--input`, `--timeout`, `--backend`, `--raw`, `--proof`, `--instruction`, and command-specific options parsed in [`src/cli/args.mts`](../src/cli/args.mts).
+The `aiah` CLI runs task commands, backend tools, and a local server. Task names live in [`src/cli/commands.mts`](../src/cli/commands.mts). Common flags like `--input`, `--timeout`, `--backend`, `--raw`, `--proof`, and `--instruction` are parsed in [`src/cli/args.mts`](../src/cli/args.mts).
 
 ## Task commands
 
-| Command         | Purpose                                                         | Input                                  |
-| --------------- | --------------------------------------------------------------- | -------------------------------------- |
-| `classify-deps` | Classify a narrowed dependency change as routine or unexpected. | Dependency diff JSON or text.          |
-| `commit-msg`    | Suggest a Conventional Commit subject.                          | Diff text.                             |
-| `dedupe`        | Identify package versions that can be consolidated.             | JSON on stdin.                         |
-| `hoist`         | Assess a cross-major dependency hoist.                          | Changelog evidence as JSON.            |
-| `lockfile`      | Explain a lockfile excerpt.                                     | Lockfile text or JSON input.           |
-| `lockstep`      | Analyze full or sparse upstream lockstep evidence.              | JSON on stdin.                         |
-| `patch`         | Generate a unified diff for a file.                             | File plus `--instruction`.             |
-| `pricing`       | Extract per-token model prices from a pricing page.             | Page content as JSON.                  |
-| `release-bump`  | Classify a release from commits.                                | Commit evidence as JSON.               |
-| `security-fix`  | Select a safe dependency update for an advisory.                | Advisory and package evidence as JSON. |
-| `summarize`     | Return a summary and key points.                                | Text.                                  |
-| `triage`        | Explain aggregate security findings.                            | Findings JSON or text.                 |
-| `weekly-update` | Plan soak-gated dependency updates.                             | JSON on stdin.                         |
+| Command         | Purpose                                            | Input                              |
+| --------------- | -------------------------------------------------- | ---------------------------------- |
+| `classify-deps` | Mark a dependency change as routine or unexpected. | Dependency diff JSON or text.      |
+| `commit-msg`    | Suggest a Conventional Commit title.               | Diff text.                         |
+| `dedupe`        | Find package versions you can merge.               | JSON on stdin.                     |
+| `hoist`         | Check if a cross-major version bump is safe.       | Changelog evidence as JSON.        |
+| `lockfile`      | Explain a lockfile diff or snippet.                | Lockfile text or JSON.             |
+| `lockstep`      | Review full or sparse upstream lockstep evidence.  | JSON on stdin.                     |
+| `patch`         | Create a unified diff for one file.                | File plus `--instruction`.         |
+| `pricing`       | Pull per-token model prices from a pricing page.   | Page content as JSON.              |
+| `release-bump`  | Pick major, minor, or patch from commits.          | Commit evidence as JSON.           |
+| `security-fix`  | Pick a safe package update for a security alert.   | Advisory and package info as JSON. |
+| `summarize`     | Return a short summary and key points.             | Text.                              |
+| `triage`        | Explain grouped security findings.                 | Findings JSON or text.             |
+| `weekly-update` | Plan soak-gated dependency updates.                | JSON on stdin.                     |
 
-`src/cli/commands.mts` marks `lockstep` and `patch` as heavy tasks. The command dispatch and each task's accepted shape are in [`src/cli/dispatch.mts`](../src/cli/dispatch.mts).
+`src/cli/commands.mts` marks `lockstep` and `patch` as heavy tasks. See [`src/cli/dispatch.mts`](../src/cli/dispatch.mts) for command routing and input shapes.
 
-For `weekly-update`, pass `patchedDependencies` as the package names listed in
-the repository's pnpm `patchedDependencies` map. If an eligible update matches
-one of those names, the result includes a `patchReview` nudge. Check whether
-the patch still applies and is still needed: regenerate it for the new version,
-or remove it when the unpatched version satisfies the documented compatibility contract.
-The update planner never assumes a patch should carry forward automatically.
+For `weekly-update`, pass `patchedDependencies` with the package names from pnpm's `patchedDependencies` map. If an update matches a patched package, the result adds a `patchReview` note. Check whether the patch still applies and is still needed. Update the patch for the new version, or drop it if the unpatched package passes our checks. The planner never assumes a patch carries over on its own.
 
 ```json
 {
@@ -39,27 +34,27 @@ The update planner never assumes a patch should carry forward automatically.
 
 ## Backend and server commands
 
-| Command        | Behavior                                                       | Options                                                |
-| -------------- | -------------------------------------------------------------- | ------------------------------------------------------ |
-| `backends`     | Print availability details for registered backends.            | None.                                                  |
-| `serve`        | Start the loopback compatibility server.                       | `--port`, `--backend`.                                 |
-| `batch`        | Run JSONL tasks over one backend launch.                       | `--input`, `--timeout`; `--raw` is rejected.           |
-| `verify-proof` | Offline verification of `X-Aiah-Proof` headers or transcripts. | `--input`; `--proof` is rejected; no backend required. |
+| Command        | What it does                                          | Options                                             |
+| -------------- | ----------------------------------------------------- | --------------------------------------------------- |
+| `backends`     | Show which local backends work on this machine.       | None.                                               |
+| `serve`        | Start the local OpenAI and Anthropic server.          | `--port`, `--backend`.                              |
+| `batch`        | Run many JSONL tasks over one backend start.          | `--input`, `--timeout`; `--raw` is rejected.        |
+| `verify-proof` | Verify `X-Aiah-Proof` headers or transcripts offline. | `--input`; `--proof` is rejected; no backend needed |
 
-The server listens on `127.0.0.1`; `--port 0` requests an available port. See the [service reference](./service.md) for routes and supported request behavior.
+`aiah serve` listens on `127.0.0.1`. Pass `--port 0` to pick any free port. See the [service reference](./service.md) for routes and payloads.
 
 ## Input, output, and exit codes
 
-Task input comes from stdin or `--input`. Successful results print as JSON unless `--raw` is supported by the command. Diagnostics go to stderr. Batch output contains one JSON line per manifest entry; task failures are represented in those lines.
+Tasks read from stdin or `--input`. Results print as JSON unless the command supports `--raw`. Errors and logs go to stderr. `batch` prints one JSON line per entry, including per-task failures.
 
-| Exit code | Meaning                                                         |
-| --------- | --------------------------------------------------------------- |
-| `0`       | Command ran successfully.                                       |
-| `1`       | Model or task failure, invalid reply, timeout, or engine error. |
-| `2`       | Invalid command usage or malformed batch manifest.              |
-| `69`      | No backend is available.                                        |
+| Exit code | Meaning                                            |
+| --------- | -------------------------------------------------- |
+| `0`       | Command succeeded.                                 |
+| `1`       | Model or task error, bad reply, timeout, or crash. |
+| `2`       | Bad CLI flags or invalid batch manifest.           |
+| `69`      | No local backend is available.                     |
 
-The timeout defaults to 120000ms. Set `--timeout <ms>` or `AIAH_TIMEOUT_MS` to choose another task budget. Batch timeout applies to each task.
+The default timeout is `120000` ms. Change it with `--timeout <ms>` or `AIAH_TIMEOUT_MS`. In `batch` mode, the timeout applies to each task.
 
 ## Examples
 

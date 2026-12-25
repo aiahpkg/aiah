@@ -1,12 +1,5 @@
 # Dependencies and patches
 
-When planning dependency updates, pass package names from the repository's
-pnpm `patchedDependencies` map to `weekly-update`. A matching eligible update
-must prompt a review of the patch against the target version: refresh the patch
-if the workaround is still needed, or remove it once the unpatched version
-satisfies its compatibility contract. Never assume a version bump keeps a patch
-valid or necessary.
+When you plan updates, pass every package in `patchedDependencies` to `weekly-update`. Check the patch against each new version. Refresh the patch if we still need it, or drop it if upstream fixed the issue. Never assume a patch still works after a bump.
 
-Check the documented compatibility contract as well as current consumers.
-For brace-expansion, retain the default alias in both module formats until an
-unpatched candidate provides it. Verify a frozen install and repository checks.
+Check both the written contract and real callers. For `brace-expansion`, keep the `default` export in both CJS and ESM until upstream ships it. Run a frozen install and full repo checks before merging.

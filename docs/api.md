@@ -1,16 +1,14 @@
 # API Reference
 
-The `@aiah/core` package exports the runtime-agnostic entrypoint (`.`) and the benchmark subpath (`./bench`). Platform-specific packages build on top of `@aiah/core`: `@aiah/node` provides Node-only CLI, Kev decision client, and native backend helpers, and `@aiah/browser` provides the browser-safe bundle. The package export map in [`package.json`](../package.json) identifies the core declarations.
+`@aiah/core` exports the core API (`.`) and the benchmark subpath (`./bench`). `@aiah/node` adds the Node CLI, Kev client, and native backend helpers. `@aiah/browser` ships the browser-safe bundle. See [`package.json`](../package.json) for the export map.
 
-For local Qwen3.5-4B (`Q6_K`), use `createAiahModel({ backend: 'llama-server' })` or `createAiahConversation({ backend: 'llama-server' })` with a running loopback server. See the [local model setup instructions](../README.md#install).
+To use local Qwen3.5-4B (`Q6_K`), start a loopback server and call `createAiahModel({ backend: 'llama-server' })` or `createAiahConversation({ backend: 'llama-server' })`. See the [local model setup steps](../README.md#install).
 
-Custom session adapters can declare `streamChunkMode: 'delta'` for new text
-or `streamChunkMode: 'snapshot'` for the full response so far. Sessions that
-omit the field keep the existing automatic detection.
+Custom session adapters can set `streamChunkMode: 'delta'` for new text or `streamChunkMode: 'snapshot'` for the full text so far. If omitted, Aiah detects the mode for you.
 
 ## Main model API
 
-The main entrypoint exports model factories, task helpers, backend selection, and control-token utilities from [`src/index.mts`](../src/index.mts).
+The main entry exports model factories, task helpers, backend pickers, and control-token tools from [`src/index.mts`](../src/index.mts).
 
 | Export                                                                                                         | Declaration                                                           |
 | -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
@@ -31,11 +29,11 @@ The main entrypoint exports model factories, task helpers, backend selection, an
 | `CONTROL_TOKENS`, `formatControlTokens`, `parseControlTokens`                                                  | [Control-token protocol](../src/control-tokens.mts)                   |
 | `parseProofHeader`, `formatProofHeader`, `formatProofBadge`, `formatProofCommentBadge`, `readProofFromHeaders` | [Proof-of-Inference receipts](../src/proof.mts)                       |
 
-Function signatures, option fields, return types, and validation rules are documented in the linked declarations. The browser entrypoint does not export Node built-ins.
+Check each linked file for exact types, options, and validation rules. The browser entry never exports Node built-ins.
 
 ## Node API
 
-The Node subpath exports task and prompt helpers, backend interfaces, CLI execution, and conversation lifecycle helpers from [`src/node.mts`](../src/node.mts).
+[`src/node.mts`](../src/node.mts) exports Node task helpers, backend tools, CLI runners, and lifecycle helpers.
 
 | Export group                                                                                                              | Source                                                                                      |
 | ------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
@@ -46,30 +44,27 @@ The Node subpath exports task and prompt helpers, backend interfaces, CLI execut
 | `analyzeLockstep`, `parseLockstepInput`, `validateLockstepAnalysis`                                                       | [Lockstep operations](../src/tasks/lockstep.mts)                                            |
 | `computeInferenceReceipt`, `verifyInferenceReceipt`, `verifyProofHeader`, `verifyProofPayload`, `verifyReceiptTranscript` | [Offline proof verification](../src/proof-verify.mts)                                       |
 
-The same `src/node.mts` declaration lists Node-only option and result types. The package's [`src/types.mts`](../src/types.mts) module provides the shared public API contract and helpers for consumers that need standalone type imports.
+[`src/node.mts`](../src/node.mts) also lists Node-only types. Use [`src/types.mts`](../src/types.mts) for shared public types.
 
 ## Benchmark API
 
-The `@aiah/core/bench` subpath exports `allScenarios`, `runEval`, `formatReport`, and the `EvalRunOptions`, `EvalReport`, `Scenario`, and `ScenarioResult` types. See [`src/bench/index.mts`](../src/bench/index.mts) for the signatures. Evaluation can use the simulator or a supplied model; report evidence identifies whether results came from a real backend, simulator, or unverified source. A scenario that throws is recorded as a failure with its elapsed `durationMs` and evaluation continues. Cancellation ends the run. For scenarios with verified retries, `verification` reports whether the first attempt passed and which attempt was accepted. The lint-repair benchmark compares syntax trees to preserve behavior outside the diagnosed fixes.
+`@aiah/core/bench` exports `allScenarios`, `runEval`, `formatReport`, `EvalRunOptions`, `EvalReport`, `Scenario`, and `ScenarioResult`. See [`src/bench/index.mts`](../src/bench/index.mts). You can test against the simulator or a real model. The report shows whether each score came from a real backend, a simulator, or an unverified source. If a scenario throws, the runner logs the failure with `durationMs` and keeps going. Canceling stops the run. When a scenario retries, `verification` records whether the first try passed and which try won. The lint-repair test checks syntax trees so behavior outside the fix stays the same.
 
 ## Browser WebGPU streaming (`@aiah/browser`)
 
-`@aiah/browser` builds on `@aiah/core` and adds `createWebGpuBackend`, `loadWebGpuModel`, `createWebGpuSession`, `createGgufTokenizer`, `formatChatMessages`, `probeWebGpuAvailability`, `ChunkedModelReader`, `createOpfsChunkStore`, `parseGgufHeader`, `extractModelConfig`, `planModelChunks`, `planTensorBuffers`, and WGSL compute shader builders (`buildQ6_KMatvecShader`, `buildQ8_0MatvecShader`, `buildSwiGluShader`, `buildConv1dSiluShader`, `buildDeltaNetShader`, `buildRmsNormShader`, `buildRopeShader`, `buildAttentionShader`, `buildResidualAddShader`, `buildArgmaxShader`, plus tree-shakeable Gemma 4 `buildQ4_0MatvecShader` and `buildGeGluShader`). Models stream in bounded chunks (`32 MiB` default, up to `256 MiB`) via HTTP `Range` requests or pre-split shards, verify optional SHA-256 digests, cache chunks in OPFS, slice large tensors to fit `maxStorageBufferBindingSize`, enforce bounded thinking (`DEFAULT_WEBGPU_REASONING_BUDGET = 256`), and run an autoregressive prefill/decode loop with the embedded GGUF GPT-2 BPE (or SentencePiece) tokenizer.
+`@aiah/browser` builds on `@aiah/core`. It adds `createWebGpuBackend`, `loadWebGpuModel`, `createWebGpuSession`, `createGgufTokenizer`, `formatChatMessages`, `probeWebGpuAvailability`, `ChunkedModelReader`, `createOpfsChunkStore`, `parseGgufHeader`, `extractModelConfig`, `planModelChunks`, `planTensorBuffers`, and WGSL compute shaders (`buildQ6_KMatvecShader`, `buildQ8_0MatvecShader`, `buildSwiGluShader`, `buildConv1dSiluShader`, `buildDeltaNetShader`, `buildRmsNormShader`, `buildRopeShader`, `buildAttentionShader`, `buildResidualAddShader`, `buildArgmaxShader`, plus tree-shakeable Gemma 4 `buildQ4_0MatvecShader` and `buildGeGluShader`).
+
+Models stream in bounded chunks (`32 MiB` default, up to `256 MiB`) over HTTP `Range` requests or pre-split shards. The loader checks optional SHA-256 hashes, caches chunks in OPFS, and slices big tensors to fit `maxStorageBufferBindingSize`. It caps thinking (`DEFAULT_WEBGPU_REASONING_BUDGET = 256`) and runs prefill and decode using the GGUF GPT-2 BPE or SentencePiece tokenizer.
 
 ## Runtime behavior and related references
 
-- See the [command reference](./commands.md) for the CLI command set, input forms, and exit codes.
-- See the [service reference](./service.md) for loopback HTTP routes and client compatibility.
-- See the [keyless CI guide](./keyless-ci-ai.md) for backend provisioning and unattended use.
+- [Command reference](./commands.md) — CLI commands, inputs, and exit codes.
+- [Service reference](./service.md) — Local HTTP routes and client support.
+- [Keyless CI guide](./keyless-ci-ai.md) — Backend setup for CI runs.
 
 ### Strict JSON with local Qwen3.5-4B
 
-With Qwen3.5-4B `Q6_K` served by llama.cpp (`--reasoning-budget 256`), pass a JSON Schema as
-`responseConstraint` to `promptStructured`. Use `required` for mandatory
-fields, `additionalProperties: false` for fixed objects, and an `enum` for
-a single-choice field. Aiah requests schema-constrained decoding, asks for
-one JSON value without Markdown fences, and parses the complete reply.
-Use the task's `schema.parse` to validate the result before acting on it.
+With Qwen3.5-4B `Q6_K` on `llama-server` (`--reasoning-budget 256`), pass a JSON Schema in `responseConstraint` to `promptStructured`. Use `required` for must-have fields, `additionalProperties: false` for fixed objects, and `enum` for single-choice fields. Aiah asks for one raw JSON value with no Markdown fences and parses the full reply. Always run the task's `schema.parse` before using the result.
 
 <!-- api-exports:start -->
 
